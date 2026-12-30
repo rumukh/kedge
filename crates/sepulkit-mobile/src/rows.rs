@@ -208,6 +208,8 @@ pub enum Content {
     Choice {
         device: Option<String>,
         is_view_only: bool,
+        /// Besides yes and no, there's a yes to everything from now on.
+        offers_all: bool,
         known: Known,
         /// The answer that's on its way to the host.
         answer: Option<bool>,
@@ -597,6 +599,7 @@ fn content(content: &document::Content, host: &HostId) -> Content {
         From::Choice(choice) => Content::Choice {
             device: choice.device.clone(),
             is_view_only: choice.is_view_only,
+            offers_all: choice.offers_all,
             known: match choice.known {
                 call::Known::All => Known::All,
                 call::Known::Coming => Known::Coming,

@@ -256,6 +256,15 @@ pub enum Failure {
          you try it again."
     )]
     Unclear,
+    /// Only for what [counts now](Client::request_now).
+    #[error("There's no connection at the moment, so nothing has changed.")]
+    Away,
+    /// The same if the connection was lost before the answer came.
+    #[error(
+        "The connection was lost before there was an answer. It may have been done anyway, so look \
+         before you try it again."
+    )]
+    Lost,
 }
 
 impl Failure {
@@ -276,6 +285,8 @@ pub struct Client {
     looks: Arc<watch::Sender<u64>>,
     /// Whether nobody needs a connection [at the moment](Self::pause).
     pauses: Arc<watch::Sender<bool>>,
+    /// The number of the connection that's there, or 0.
+    there: Arc<AtomicUsize>,
     /// Tells the driver that somebody still needs it.
     _interest: watch::Receiver<()>,
 }
@@ -285,6 +296,8 @@ enum Order {
         method: String,
         params: Value,
         answer: Answer,
+        /// The only [connection](Client::there) that this may go over, if it only counts now.
+        only: Option<usize>,
     },
     Subscribe {
         channel: Uri,
@@ -369,11 +382,14 @@ impl Client {
             brake: brake::Brake::new(),
             own_zone,
             zone: None,
+            connections: 0,
+            there: Arc::default(),
         };
         let client = Self {
             orders,
             looks: looks.into(),
             pauses: pauses.into(),
+            there: driver.there.clone(),
             _interest,
         };
         (client, received, driver)
@@ -391,6 +407,29 @@ impl Client {
         method: &str,
         params: impl Serialize,
     ) -> Result<R, Failure> {
+        self.request_over(None, method, params).await
+    }
+
+    /// The same for something that must not happen later, because the user may have said something else by
+    /// then. It only goes over the connection that's there, and only once. So it fails with
+    /// [`Failure::Away`] if there's none, and with [`Failure::Lost`] as soon as that one is lost.
+    pub async fn request_now<R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<R, Failure> {
+        match self.there.load(Ordering::Relaxed) {
+            0 => Err(Failure::Away),
+            there => self.request_over(Some(there), method, params).await,
+        }
+    }
+
+    async fn request_over<R: DeserializeOwned>(
+        &self,
+        only: Option<usize>,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<R, Failure> {
         let params =
             serde_json::to_value(params).map_err(|error| Failure::Strange(error.to_string()))?;
         let (answer, answered) = oneshot::channel();
@@ -399,6 +438,7 @@ impl Client {
             method,
             params,
             answer,
+            only,
         })?;
         understand(answered).await
     }
@@ -516,6 +556,10 @@ struct Driver {
     own_zone: fn() -> Option<String>,
     /// The one that the host knows.
     zone: Option<String>,
+    /// How many connections there have been.
+    connections: usize,
+    /// See [`Client::there`].
+    there: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -538,6 +582,8 @@ struct Open {
     /// `None` if only this task wants to know.
     answer: Option<Answer>,
     subscribes: Option<(Uri, Option<u32>)>,
+    /// See [`Client::request_now`].
+    counts_only_now: bool,
 }
 
 struct Connection {
@@ -850,8 +896,19 @@ impl Driver {
         }
     }
 
+    /// What [only counts now](Client::request_now) isn't sent once more over another connection.
+    fn give_up(&mut self) {
+        for (_, open) in self.open.extract_if(.., |_, open| open.counts_only_now) {
+            if let Some(answer) = open.answer {
+                let _ = answer.send(Err(Failure::Lost));
+            }
+        }
+    }
+
     fn tell_connected(&mut self, restarted: bool) {
         (self.is_lost, self.told) = (false, None);
+        self.connections += 1;
+        self.there.store(self.connections, Ordering::Relaxed);
         if let Some(host) = &self.host {
             let host = Box::new(host.clone());
             self.tell(Event::Connected { host, restarted });
@@ -864,6 +921,8 @@ impl Driver {
             return;
         }
         self.is_lost = true;
+        self.there.store(0, Ordering::Relaxed);
+        self.give_up();
         tracing::debug!("the connection is lost");
         self.tell(Event::Lost {
             since: self.last_word.1,
@@ -1081,8 +1140,14 @@ impl Driver {
                 method,
                 mut params,
                 answer,
+                only,
             } => {
                 if answer.is_closed() {
+                    return;
+                }
+                let there = self.there.load(Ordering::Relaxed);
+                if only.is_some_and(|only| only != there) {
+                    let _ = answer.send(Err(Failure::Away));
                     return;
                 }
                 if method == extension::DISPATCH {
@@ -1101,6 +1166,7 @@ impl Driver {
                     params,
                     answer: Some(answer),
                     subscribes: None,
+                    counts_only_now: only.is_some(),
                 }
             }
             Order::Subscribe {
@@ -1386,6 +1452,7 @@ impl Driver {
         let is_over = |channel: &&Uri| !self.channels.contains_key(*channel);
         let over = channels.iter().filter(is_over);
         over.for_each(|channel| connection.unsubscribe(channel));
+        self.give_up();
         self.welcome(hello);
         self.open
             .retain(|_, open| !open.is_ping() && !open.is_abandoned());
@@ -1659,6 +1726,7 @@ impl Open {
             params: json!(params),
             answer,
             subscribes: Some((channel, turns)),
+            counts_only_now: false,
         }
     }
 
@@ -1668,6 +1736,7 @@ impl Open {
             params: json!({ "channel": ROOT_RESOURCE_URI }),
             answer: None,
             subscribes: None,
+            counts_only_now: false,
         }
     }
 
@@ -2207,6 +2276,56 @@ mod tests {
             )
         });
         assert_eq!(restarts.count(), 1);
+    }
+
+    /// Hours later, nobody expects it any more.
+    #[tokio::test]
+    async fn what_only_counts_now_never_waits_for_a_connection() {
+        let far = Far::new().await;
+        let (client, mut events) = far.client_with(Duration::from_secs(3_600));
+        let ask_now = || {
+            let client = client.clone();
+            tokio::spawn(async move { client.request_now::<Value>("now", json!({})).await })
+        };
+        let end_of = async |asked: JoinHandle<Result<Value, Failure>>| {
+            let known = timeout(Duration::from_secs(20), asked).await;
+            known.expect("nobody hears of it").unwrap().unwrap_err()
+        };
+        assert!(matches!(end_of(ask_now()).await, Failure::Away));
+
+        let host = Uuid::now_v7();
+        let mut first = far.accept().await;
+        first.say_hello(host).await;
+        while !matches!(events.recv().await, Some(Event::Connected { .. })) {}
+        let hears = async |line: &mut Line| loop {
+            let message = line.hear().await;
+            let method = message["method"].as_str().unwrap_or_default();
+            if ["now", "later"].contains(&method) {
+                return method.to_owned();
+            }
+        };
+        let now = ask_now();
+        assert_eq!(hears(&mut first).await, "now");
+        let asking = client.clone();
+        let later = async move { asking.request::<Value>("later", json!({})).await };
+        let later = tokio::spawn(later);
+        assert_eq!(hears(&mut first).await, "later");
+        // The network is another one now, and nobody knows yet that this connection is dead.
+        client.look_again();
+        let mut second = far.accept().await;
+        second.say_hello(host).await;
+        assert!(matches!(end_of(now).await, Failure::Lost));
+        assert_eq!(hears(&mut second).await, "later");
+
+        let now = ask_now();
+        assert_eq!(hears(&mut second).await, "now");
+        drop(second);
+        assert!(matches!(end_of(now).await, Failure::Lost));
+        assert!(matches!(end_of(ask_now()).await, Failure::Away));
+        let mut third = far.accept().await;
+        third.say_hello(host).await;
+        assert_eq!(hears(&mut third).await, "later");
+        assert!(!later.is_finished(), "nobody has answered");
     }
 
     /// A host that has heard that it should end, but hasn't answered yet.

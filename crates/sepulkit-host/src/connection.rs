@@ -1000,8 +1000,13 @@ impl Client {
                 match (Channel::parse(&params.channel), params.on) {
                     (Some(Channel::Session(name)), on) => {
                         if let Some(reply) = reply.take() {
-                            self.give(names::session_id(name), Job::AllowAll(on, reply));
+                            let call = params.call;
+                            self.give(names::session_id(name), Job::AllowAll { on, call, reply });
                         }
+                    }
+                    (Some(Channel::Host), _) if params.call.is_some() => {
+                        let message = "A question belongs to a session.";
+                        return Err(Fault::invalid(message));
                     }
                     (Some(Channel::Host), Some(on)) => {
                         answer_later(&self.host, reply, move || {

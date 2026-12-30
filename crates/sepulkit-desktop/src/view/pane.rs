@@ -945,9 +945,12 @@ impl Pane {
             }
             want => {
                 let action = want.action();
-                let is_all = matches!(want, Want::ApproveAll { .. });
+                let all = match &want {
+                    Want::ApproveAll { call, .. } => Some(call.clone()),
+                    _ => None,
+                };
                 let refusal = self.host(cx).refusal(Instant::now());
-                if let Some(refusal) = refusal.filter(|_| action.is_some() || is_all) {
+                if let Some(refusal) = refusal.filter(|_| action.is_some() || all.is_some()) {
                     self.stopping = None;
                     let _ = transcript.update(cx, |transcript, cx| {
                         transcript.failed(&want, refusal, cx);
@@ -961,12 +964,12 @@ impl Pane {
                 let session = self.key.session.clone();
                 let on = self.own_choice(true, cx);
                 let done = cx.background_spawn(async move {
-                    match (action, cursor) {
-                        (Some(action), _) => link.dispatch(&chat, &action).await.map(drop),
-                        (None, Some(cursor)) => link.load_older(&chat, &cursor).await,
+                    match (action, cursor, all) {
+                        (Some(action), ..) => link.dispatch(&chat, &action).await.map(drop),
+                        (None, Some(cursor), _) => link.load_older(&chat, &cursor).await,
                         // The host answers this question and all others with yes.
-                        (None, None) if is_all => link.allow_all(&session, on).await,
-                        (None, None) => link.sign_in(None).await,
+                        (None, None, Some(call)) => link.answer_allow_all(&session, call, on).await,
+                        (None, None, None) => link.sign_in(None).await,
                     }
                 });
                 cx.spawn(async move |this, cx| {

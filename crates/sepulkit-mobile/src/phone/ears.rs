@@ -629,5 +629,8 @@ impl Core {
 }
 
 fn is_answer(want: &Want) -> bool {
-    matches!(want, Want::Approve { .. } | Want::Deny { .. })
+    matches!(
+        want,
+        Want::Approve { .. } | Want::ApproveAll { .. } | Want::Deny { .. }
+    )
 }

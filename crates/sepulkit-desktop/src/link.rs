@@ -283,6 +283,15 @@ impl Link {
         self.client().await.request(method, params).await
     }
 
+    /// See [`Client::request_now`].
+    pub async fn request_now<R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<R, Failure> {
+        self.client().await.request_now(method, params).await
+    }
+
     /// Changes something in a session or a chat. Returns once the host has saved it.
     pub async fn dispatch(
         &self,

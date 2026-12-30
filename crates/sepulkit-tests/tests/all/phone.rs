@@ -13,13 +13,14 @@ use base64::{Engine as _, prelude::BASE64_STANDARD};
 use sepulkit_desktop::{key::SessionKey, work::When};
 use sepulkit_link::{
     devices::{DEVICES, PAIR, PairingCode, Rights, StartPairing},
+    extension::HOST,
     remote::{address::Address, invitation::Invitation},
 };
 use sepulkit_mobile::{
     message::{
-        self, Alerts, Attached, Choice, Connection, Did, Folders, InBackground, List, Model,
-        Notice, NoticeKind, Order, Pairing, PanelKey, PanelName, Picture, Piece, Ready, Section,
-        Seen, Show, State, Way,
+        self, Alerts, AllowsAll, Answer, Attached, Choice, Connection, Did, Folders, InBackground,
+        List, Model, Notice, NoticeKind, Order, Pairing, PanelKey, PanelName, Picture, Piece,
+        Ready, Section, Seen, Show, State, Way,
     },
     parts::Node,
     phone::{Phone, Start},
@@ -31,6 +32,7 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 use crate::{
+    allow_all::{allow, risky},
     extensions::{ext, publish, start_on},
     pair::{self, Line, Weather},
     remote::fine,
@@ -565,6 +567,31 @@ impl App {
         });
         (question, ticket)
     }
+
+    /// What they say to a question that they've read.
+    fn answer(&self, talk: &Talk, (question, ticket): (u32, u32), answer: Answer) {
+        self.order(Order::Answer {
+            session: self.key(talk),
+            question,
+            ticket,
+            answer,
+        });
+    }
+
+    /// A question says something new, so the user has to read it again.
+    fn forget_what_was_read(&mut self, talk: &Talk) {
+        let screen = self.screen.talks.get_mut(&talk.session).unwrap();
+        screen.ready.clear();
+    }
+
+    /// Waits until the conversation says this about "Allow all".
+    fn until_allows(&mut self, talk: &Talk, expected: AllowsAll) {
+        let what = format!("{expected:?}");
+        self.until(&what, |screen| {
+            let about = &screen.talks.get(&talk.session)?.about;
+            (about.allows_all == expected).then_some(())
+        });
+    }
 }
 
 impl Drop for App {
@@ -767,13 +794,8 @@ async fn a_phone_can_do_what_matters_most() {
     for part in ["a.txt", "from the phone"] {
         assert!(app.words(&talk).contains(part), "all of it is there");
     }
-    let (question, ticket) = app.read_question(&talk);
-    app.order(Order::Answer {
-        session: app.key(&talk),
-        question,
-        ticket,
-        allow: true,
-    });
+    let read = app.read_question(&talk);
+    app.answer(&talk, read, Answer::Allow);
     app.wait_for_words(&talk, "It's done.");
     let written = fs::read_to_string(server.project().join("a.txt"));
     assert_eq!(written.unwrap(), "from the phone");
@@ -999,14 +1021,9 @@ async fn a_phone_rests_when_nothing_happens() {
         &prompt("Write it", &[write, say("Done.")]),
         When::Now,
     );
-    let (question, ticket) = app.read_question(&talk);
+    let read = app.read_question(&talk);
     app.until_it_rests("a question");
-    app.order(Order::Answer {
-        session: app.key(&talk),
-        question,
-        ticket,
-        allow: true,
-    });
+    app.answer(&talk, read, Answer::Allow);
     app.wait_for_words(&talk, "Done.");
     app.until_it_rests("a conversation");
 
@@ -1464,20 +1481,13 @@ async fn nothing_is_allowed_that_nobody_has_read() {
         rows.find(|row| matches!(row.content, Content::Choice { .. }))
             .map(|row| row.id)
     });
-    let session = app.key(&talk);
-    let answer = |ticket| Order::Answer {
-        session: session.clone(),
-        question,
-        ticket,
-        allow: true,
-    };
-    app.order(answer(0));
+    app.answer(&talk, (question, 0), Answer::Allow);
     app.until("a reason", |screen| screen.problems.first().cloned());
     assert!(!server.project().join("a.txt").exists());
     let (_, ticket) = app.read_question(&talk);
-    app.order(answer(ticket + 1));
+    app.answer(&talk, (question, ticket + 1), Answer::AllowAll);
     app.until("another reason", |screen| screen.problems.get(1).cloned());
-    app.order(answer(ticket));
+    app.answer(&talk, (question, ticket), Answer::Allow);
     wait_until("the file", || server.project().join("a.txt").exists());
 }
 
@@ -1485,6 +1495,12 @@ async fn nothing_is_allowed_that_nobody_has_read() {
 /// more. So it doesn't count, and the user gets to know that at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_is_allowed_while_nobody_can_hear_it() {
+    for answer in [Answer::Allow, Answer::AllowAll] {
+        answer_without_a_connection(answer).await;
+    }
+}
+
+async fn answer_without_a_connection(answer: Answer) {
     let (server, line) = server().await;
     let mut there = server.client().await;
     let talk = there.new_session(&server).await;
@@ -1492,27 +1508,14 @@ async fn nothing_is_allowed_while_nobody_can_hear_it() {
     app.open(&talk);
     let write = call("write", json!({ "path": "a.txt", "content": "x" }));
     app.send(&talk, &prompt("Write it", &[write]), When::Now);
-    let session = app.key(&talk);
-    let answer = |(question, ticket)| Order::Answer {
-        session: session.clone(),
-        question,
-        ticket,
-        allow: true,
-    };
     let read = app.read_question(&talk);
     line.set(Weather::Gone);
     line.forget();
     app.until("the end of the connection", |screen| {
         (screen.hosts[0].connection == Connection::Away).then_some(())
     });
-    app.order(answer(read));
-    let problem = app.until("a reason", |screen| {
-        let mut rows = screen.talks[&talk.session].rows.iter();
-        rows.find_map(|row| match &row.content {
-            Content::Choice { problem, .. } => problem.clone(),
-            _ => None,
-        })
-    });
+    app.answer(&talk, read, answer);
+    let problem = app.until("a reason", |screen| refusal(screen, &talk));
     assert!(
         problem.ends_with(" isn't there at the moment."),
         "{problem}"
@@ -1520,12 +1523,198 @@ async fn nothing_is_allowed_while_nobody_can_hear_it() {
     line.set(Weather::Fine);
     app.until_there();
     assert!(!server.project().join("a.txt").exists());
-    // It says something new, so the user has to read it again.
-    let screen = app.screen.talks.get_mut(&talk.session).unwrap();
-    screen.ready.clear();
+    app.forget_what_was_read(&talk);
     let read = app.read_question(&talk);
-    app.order(answer(read));
+    app.answer(&talk, read, answer);
     wait_until("the file", || server.project().join("a.txt").exists());
+}
+
+/// Why the answer to a question didn't get through.
+fn refusal(screen: &Screen, talk: &Talk) -> Option<String> {
+    let mut rows = screen.talks[&talk.session].rows.iter();
+    rows.find_map(|row| match &row.content {
+        Content::Choice { problem, .. } => problem.clone(),
+        _ => None,
+    })
+}
+
+/// Whether a question on the screen can be answered with "Allow all".
+fn offers_all(screen: &Screen, talk: &Talk) -> Option<bool> {
+    let mut rows = screen.talks.get(&talk.session)?.rows.iter();
+    rows.find_map(|row| match row.content {
+        Content::Choice { offers_all, .. } => Some(offers_all),
+        _ => None,
+    })
+}
+
+/// Whoever is tired of saying yes says it once. From then on, nothing asks in this session, until they
+/// want that again.
+#[tokio::test(flavor = "multi_thread")]
+async fn everything_can_be_allowed_from_the_phone() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    app.send(&talk, &risky("a"), When::Now);
+    let read = app.read_question(&talk);
+    assert_eq!(offers_all(&app.screen, &talk), Some(true));
+    app.until_allows(&talk, AllowsAll::No);
+    app.answer(&talk, read, Answer::AllowAll);
+    // Its second call doesn't ask any more.
+    app.wait_for_words(&talk, "a is done.");
+    app.until_allows(&talk, AllowsAll::Here);
+    assert_eq!(
+        there.list().await[0].meta.as_ref().unwrap()["sepulkit"]["allowsAll"],
+        true
+    );
+
+    app.order(Order::AskAgain {
+        session: app.key(&talk),
+    });
+    app.until_allows(&talk, AllowsAll::No);
+    app.send(&talk, &risky("b"), When::Now);
+    app.read_question(&talk);
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
+/// Nobody knows yet that the network is gone when the user taps on "Allow all". Then they say no at the
+/// computer. That's their last word, however late the other one arrives there.
+#[tokio::test(flavor = "multi_thread")]
+async fn allow_all_does_not_count_after_a_no() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    app.send(&talk, &risky("a"), When::Now);
+    let read = app.read_question(&talk);
+    let question = there.question(&talk).await;
+    line.set(Weather::Gone);
+    app.answer(&talk, read, Answer::AllowAll);
+    there.answer(&talk, &question, false, None).await.unwrap();
+    app.until("the end of the connection", |screen| {
+        (screen.hosts[0].connection != Connection::There).then_some(())
+    });
+    line.set(Weather::Fine);
+    app.until_there();
+    // So the next call asks as well.
+    let read = app.read_question(&talk);
+    app.answer(&talk, read, Answer::Deny);
+    app.wait_for_words(&talk, "a is done.");
+    app.until_allows(&talk, AllowsAll::No);
+    assert!(!server.project().join("a.txt").exists());
+}
+
+/// It got lost on its way. Nothing keeps it until there's a connection again, and the user hears that.
+/// Whoever wants to be asked again doesn't have to care.
+#[tokio::test(flavor = "multi_thread")]
+async fn allow_all_does_not_wait_for_a_connection() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    app.send(&talk, &risky("a"), When::Now);
+    let read = app.read_question(&talk);
+    line.set(Weather::Gone);
+    line.forget();
+    app.answer(&talk, read, Answer::AllowAll);
+    let problem = app.until("a reason", |screen| refusal(screen, &talk));
+    assert!(problem.contains("may have been done"), "{problem}");
+    app.until("the end of the connection", |screen| {
+        (screen.hosts[0].connection != Connection::There).then_some(())
+    });
+    line.set(Weather::Fine);
+    app.until_there();
+    app.forget_what_was_read(&talk);
+    let read = app.read_question(&talk);
+    app.until_allows(&talk, AllowsAll::No);
+    app.answer(&talk, read, Answer::AllowAll);
+    app.wait_for_words(&talk, "a is done.");
+    app.until_allows(&talk, AllowsAll::Here);
+
+    line.set(Weather::Gone);
+    line.forget();
+    app.order(Order::AskAgain {
+        session: app.key(&talk),
+    });
+    line.set(Weather::Fine);
+    app.until_allows(&talk, AllowsAll::No);
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
+/// The user has allowed everything in all sessions. The phone says so, and one session can be different.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_counts_for_all_sessions_counts_on_the_phone() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    app.send(&talk, &risky("a"), When::Now);
+    app.read_question(&talk);
+    allow(&there, HOST, Some(true)).await.unwrap();
+    app.wait_for_words(&talk, "a is done.");
+    app.until_allows(&talk, AllowsAll::Everywhere);
+
+    // In a new session, nobody claims that the agent would ask.
+    app.order(Order::WorkIn {
+        host: app.screen.hosts[0].id.clone(),
+        folder: server.project().to_string_lossy().into_owned(),
+        session: None,
+    });
+    let (session, folder) = app.until("a new session", |screen| screen.begun.clone());
+    let new = Talk::named(session.session.rsplit('/').next().unwrap());
+    app.order(Order::Open {
+        session,
+        folder: Some(folder),
+    });
+    let note = app.until("the question whether it's trusted", |screen| {
+        let about = &screen.talks.get(&new.session)?.about;
+        let note = about.notes.first().filter(|it| it.way == Way::Trust)?;
+        (about.allows_all == AllowsAll::Everywhere).then(|| note.text.clone())
+    });
+    assert!(
+        note.ends_with("because you allow all in all sessions."),
+        "{note}"
+    );
+
+    app.order(Order::AskAgain {
+        session: app.key(&talk),
+    });
+    app.until_allows(&talk, AllowsAll::No);
+    app.send(&talk, &risky("b"), When::Now);
+    let read = app.read_question(&talk);
+    app.answer(&talk, read, Answer::AllowAll);
+    app.wait_for_words(&talk, "b is done.");
+    app.until_allows(&talk, AllowsAll::Everywhere);
+    // It's like all others again, so it asks as soon as they do.
+    allow(&there, HOST, Some(false)).await.unwrap();
+    app.until_allows(&talk, AllowsAll::No);
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_that_only_watches_sees_that_nothing_asks() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::ViewOnly).await;
+    app.open(&talk);
+    there.prompt(&talk, "a", &risky("a")).await.unwrap();
+    let offers = app.until("a question", |screen| offers_all(screen, &talk));
+    assert!(!offers);
+    allow(&there, &talk.session, Some(true)).await.unwrap();
+    app.wait_for_words(&talk, "a is done.");
+    app.until_allows(&talk, AllowsAll::Here);
+    app.order(Order::AskAgain {
+        session: app.key(&talk),
+    });
+    let problem = app.until("a reason", |screen| screen.problems.first().cloned());
+    assert!(problem.contains("only watch"), "{problem}");
+    there.prompt(&talk, "b", &risky("b")).await.unwrap();
+    app.wait_for_words(&talk, "b is done.");
 }
 
 /// The phone is in a pocket, and the agents work. It only wakes up when somebody is needed, and
@@ -1658,14 +1847,8 @@ async fn what_the_user_wants_gets_there_from_the_pocket() {
     app.order(Order::Listen { always: true });
     let write = call("write", json!({ "path": "a.txt", "content": "x" }));
     app.send(&talk, &prompt("Write it", &[write]), When::Now);
-    let (question, ticket) = app.read_question(&talk);
-    let session = app.key(&talk);
-    app.order(Order::Answer {
-        session: session.clone(),
-        question,
-        ticket,
-        allow: true,
-    });
+    let read = app.read_question(&talk);
+    app.answer(&talk, read, Answer::Allow);
     app.order(Order::Look { is_visible: false });
     wait_until("the file", || server.project().join("a.txt").exists());
 

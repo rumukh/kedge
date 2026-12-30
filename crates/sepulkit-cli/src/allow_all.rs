@@ -31,8 +31,14 @@ pub async fn change(link: &mut Link, talk: Option<&Talk>, on: Option<bool>) -> R
     let params = AllowAll {
         channel: talk.map_or_else(|| HOST.into(), |talk| talk.session.clone()),
         on,
+        call: None,
     };
-    link.request::<Value>(ALLOW_ALL, params).await.map(drop)
+    let done = match on {
+        Some(false) => link.request::<Value>(ALLOW_ALL, params).await,
+        // The user may have said something else by the time that there's a connection again.
+        _ => link.request_now(ALLOW_ALL, params).await,
+    };
+    done.map(drop)
 }
 
 /// How it is in this session. `command` changes it, for example `/allow-all`.

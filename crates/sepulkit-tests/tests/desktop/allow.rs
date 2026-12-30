@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{App, MouseButton, test::TestWindowExt as _};
 use sepulkit_desktop::{
+    host::is_asking,
     settings::Appearance,
     view::{change_settings, frame::Frame},
 };
@@ -17,7 +18,8 @@ use serde_json::{Value, json};
 use crate::{
     devices::{find, make_session, server, with_server},
     driver::{Driver, Part, Test, pictures, play as play_with},
-    rig::Rig,
+    pair::Weather,
+    rig::{Rig, Talk, calls},
     tests::{choose_folder, is_called, send, state_of, tell_the_rig, until_told},
 };
 
@@ -47,6 +49,25 @@ pub const ALL: &[Test] = &[
             assert!(pair.laptop.ledger().is_empty());
         });
     }),
+    ("allow_all_does_not_count_after_a_no", || {
+        with_server(Rights::Full, async |pair| {
+            let mut owner = pair.server.client().await;
+            make_session(&mut owner, &pair.server, "Made there").await;
+            let part = Part::start(&pair.laptop, "allow/late");
+            pair.laptop.wait_for_file("asks");
+            let session = owner.list().await[0].resource.clone();
+            let talk = Talk::named(session.rsplit('/').next().unwrap());
+            let question = owner.question(&talk).await;
+            // Nobody in the window knows yet that nothing gets through any more.
+            pair.line.set(Weather::Gone);
+            std::fs::write(pair.laptop.place.folder.join("gone"), "").unwrap();
+            pair.laptop.wait_for_file("clicked");
+            owner.answer(&talk, &question, false, None).await.unwrap();
+            pair.line.set(Weather::Fine);
+            part.finish();
+            assert_eq!(pair.server.ledger().get("1"), None);
+        });
+    }),
     ("whoever_only_watches_sees_that_nothing_asks", || {
         with_server(Rights::ViewOnly, async |pair| {
             let mut owner = pair.server.client().await;
@@ -56,6 +77,7 @@ pub const ALL: &[Test] = &[
             let params = AllowAll {
                 channel: owner.list().await[0].resource.clone(),
                 on: Some(true),
+                call: None,
             };
             let allowed = owner.client.request::<Value>(ALLOW_ALL, params);
             allowed.await.unwrap();
@@ -70,6 +92,7 @@ pub fn play(part: &str) {
         "allow/session" => play_with(in_a_session),
         "allow/everywhere" => play_with(in_all_sessions),
         "allow/there" => play_with(on_another_device),
+        "allow/late" => play_with(too_late),
         "allow/watch" => play_with(only_watched),
         _ => panic!("nobody knows the part {part}"),
     }
@@ -317,6 +340,33 @@ async fn on_another_device(app: &mut Driver) {
     until_says(app, ALLOW).await;
     send(app, "Once more", &[asks("3"), say("Done.")]).await;
     app.until_turns(3).await;
+}
+
+/// They click here, and then they say no at the other device. That's what counts there.
+async fn too_late(app: &mut Driver) {
+    app.until_it("the session of the server", |frame, cx| {
+        state_of(frame, "Made there", cx).is_some()
+    })
+    .await;
+    find(app, "server", "Made there").await;
+    app.until_turns(1).await;
+    send(app, "Tidy up", &[asks("1"), asks("2"), say("It's tidy.")]).await;
+    until_asked(app).await;
+    app.until_enabled("allow-all").await;
+    tell_the_rig("asks");
+    until_told(app, "gone").await;
+    app.click("allow-all");
+    tell_the_rig("clicked");
+    app.until_chat("the second question", |chat| {
+        let turn = chat.active_turn.as_ref();
+        let calls = turn.map(|turn| calls(&turn.response_parts).count());
+        calls == Some(2) && is_asking(chat)
+    })
+    .await;
+    until_says(app, ASK).await;
+    app.answer(true).await;
+    app.until_turns(2).await;
+    until_says(app, ASK).await;
 }
 
 async fn only_watched(app: &mut Driver) {

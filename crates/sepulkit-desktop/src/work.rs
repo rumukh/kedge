@@ -181,7 +181,8 @@ impl Link {
 
 /// Automations.
 impl Link {
-    /// Starts one now, whatever its times say.
+    /// Starts one now, whatever its times say. If there's no connection, it doesn't start later either: by then,
+    /// nobody expects it any more, and it costs something.
     pub async fn run_automation(&self, automation: &str) -> Done {
         let params = RunAutomationParams {
             channel: AUTOMATIONS.into(),
@@ -189,9 +190,8 @@ impl Link {
             request_id: Uuid::now_v7().to_string(),
             meta: None,
         };
-        self.request::<Value>("runAutomation", params)
-            .await
-            .map(drop)
+        let done = self.request_now::<Value>("runAutomation", params).await;
+        done.map(drop)
     }
 
     /// If it gets another command that looks first, that one looks right away, and nothing has changed if
@@ -479,12 +479,34 @@ impl Link {
     }
 
     /// Whether nothing asks the user in a session, or with [`HOST`] in all of them. See [`ALLOW_ALL`].
-    pub async fn allow_all(&self, channel: &str, on: Option<bool>) -> Done {
+    /// `allows` is what they want, and `on` is how to say it.
+    pub async fn allow_all(&self, channel: &str, allows: bool, on: Option<bool>) -> Done {
         let params = AllowAll {
             channel: channel.to_owned(),
             on,
+            call: None,
         };
-        self.request::<Value>(ALLOW_ALL, params).await.map(drop)
+        self.say_allow_all(allows, params).await
+    }
+
+    /// The same for a session, as a yes to the question about this call. If somebody has answered that in
+    /// the meantime, nothing changes.
+    pub async fn answer_allow_all(&self, session: &str, call: String, on: Option<bool>) -> Done {
+        let params = AllowAll {
+            channel: session.to_owned(),
+            on,
+            call: Some(call),
+        };
+        self.say_allow_all(true, params).await
+    }
+
+    async fn say_allow_all(&self, allows: bool, params: AllowAll) -> Done {
+        let done = match allows {
+            // Hours later, nobody expects any more that everything is allowed.
+            true => self.request_now::<Value>(ALLOW_ALL, params).await,
+            false => self.request(ALLOW_ALL, params).await,
+        };
+        done.map(drop)
     }
 
     /// How it goes on is in the state of the host.

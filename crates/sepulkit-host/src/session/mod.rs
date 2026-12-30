@@ -120,7 +120,11 @@ pub enum Job {
     /// From now on, the agent works in this folder.
     MoveTo(PathBuf, Reply),
     /// See [`Open::allow_all`].
-    AllowAll(Option<bool>, Reply),
+    AllowAll {
+        on: Option<bool>,
+        call: Option<String>,
+        reply: Reply,
+    },
     /// A file for the agent.
     AddFile(AddFile, Reply),
     /// This goes on in the background, and shouldn't any more. `None` means everything there.
@@ -223,7 +227,7 @@ impl Job {
             | Self::Act { .. }
             | Self::UseModel(..)
             | Self::MoveTo(..)
-            | Self::AllowAll(..)
+            | Self::AllowAll { .. }
             | Self::AddFile(..)
             | Self::StopBackground { .. }
             | Self::ReadBackground(..)
@@ -676,9 +680,9 @@ impl Actor {
                 };
                 self.answer(Answer::Reply(reply), done);
             }
-            Job::AllowAll(on, reply) => {
+            Job::AllowAll { on, call, reply } => {
                 let done = match self.open() {
-                    Ok(open) => open.allow_all(on, by),
+                    Ok(open) => open.allow_all(on, call.as_deref(), by),
                     Err(fault) => Err(fault.into()),
                 };
                 self.answer(Answer::Reply(reply), done);

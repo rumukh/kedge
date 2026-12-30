@@ -14,10 +14,10 @@ use sepulkit_desktop::{
 use sepulkit_link::{remote::invitation::Invitation, versions::Decision};
 use sepulkit_mobile::{
     message::{
-        Alerts, Attached, Change, Choice, Command, CommandName, Connection, Context, Did, Field,
-        Folder, Folders, Host, InBackground, List, Model, Need, Note, Notice, NoticeKind, Order,
-        Page, Pairing, Panel, PanelKey, PanelName, Picture, Piece, Place, Question, Ready, Section,
-        Seen, Session, Show, State, Strip, Talk, Waiting, Way, WayOut,
+        Alerts, AllowsAll, Answer, Attached, Change, Choice, Command, CommandName, Connection,
+        Context, Did, Field, Folder, Folders, Host, InBackground, List, Model, Need, Note, Notice,
+        NoticeKind, Order, Page, Pairing, Panel, PanelKey, PanelName, Picture, Piece, Place,
+        Question, Ready, Section, Seen, Session, Show, State, Strip, Talk, Waiting, Way, WayOut,
     },
     parts::{Board, Cell, Choice as PartChoice, Form, Lines, Node, Shape, Style, Tone},
     pictures::Image,
@@ -191,11 +191,8 @@ fn orders() -> Vec<Order> {
             rows: Vec::new(),
             is_watched: false,
         },
-        Order::Answer {
+        Order::AskAgain {
             session: session.clone(),
-            question: 9,
-            ticket: 2,
-            allow: true,
         },
         Order::Stop {
             session: session.clone(),
@@ -306,6 +303,13 @@ fn orders() -> Vec<Order> {
             is_yes: true,
         },
     ];
+    let answers = [Answer::Deny, Answer::Allow, Answer::AllowAll];
+    orders.extend(answers.map(|answer| Order::Answer {
+        session: self::session(),
+        question: 9,
+        ticket: 2,
+        answer,
+    }));
     orders.extend(dids().map(|what| Order::InPanel {
         panel: panel(),
         what,
@@ -423,6 +427,7 @@ fn kind_of_order(order: &Order) -> usize {
         Order::Confirm { .. } => 54,
         Order::MoveDraft { .. } => 55,
         Order::Copy { .. } => 56,
+        Order::AskAgain { .. } => 57,
     }
 }
 
@@ -543,6 +548,7 @@ fn shows() -> Vec<Show> {
         place: "Server".into(),
         folder: some("/home/example/code"),
         is_trusted: Some(true),
+        allows_all: AllowsAll::Here,
         is_new: true,
         is_archived: true,
         model: some("Example Large, high"),
@@ -684,6 +690,14 @@ fn shows() -> Vec<Show> {
         Show::Talk {
             session: session.clone(),
             talk: talk.into(),
+        },
+        Show::Talk {
+            session: session.clone(),
+            talk: Talk {
+                allows_all: AllowsAll::Everywhere,
+                ..Talk::default()
+            }
+            .into(),
         },
         Show::Talk {
             session: session.clone(),
@@ -1346,6 +1360,7 @@ fn contents() -> Vec<Content> {
     contents.extend(all.map(|known| Content::Choice {
         device: some("Server"),
         is_view_only: known == Known::Hidden,
+        offers_all: known == Known::All,
         known,
         answer: (known == Known::All).then_some(true),
         problem: (known == Known::Failed).then(|| "Nobody answers.".into()),
@@ -1413,7 +1428,7 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 56));
+    assert!(has_all(orders.iter().map(kind_of_order), 57));
     assert!(has_all(shows.iter().map(kind_of_show), 26));
     assert!(has_all(contents().iter().map(kind_of_content), 20));
     // The spacer is in a row.
