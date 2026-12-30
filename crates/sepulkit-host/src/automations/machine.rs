@@ -133,6 +133,9 @@ pub struct Automation {
     /// has wanted after they've repaired something.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gave_up: bool,
+    /// The session where it goes on is in the archive. It may have stopped before that, for another reason.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_away: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_out: Option<LeftOut>,
     /// What its command had printed the last time, unless nobody has cared for that yet.
@@ -278,6 +281,10 @@ pub struct Run {
     /// They may go on, but maybe the host hasn't got to say so yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     is_lifted: bool,
+    /// It had stopped at the limit when the automation was paused. So it takes more than a higher one to let
+    /// it go on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_paused: bool,
     /// After its failure, the user has written something else in its session. So it can't go on any more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_taken_over: bool,
@@ -779,6 +786,7 @@ impl Machine {
             failures: 0,
             problem: None,
             gave_up: false,
+            is_away: false,
             left_out: None,
             known: Vec::new(),
             looked: None,
@@ -956,6 +964,9 @@ impl Automation {
         } else if self.only_run.is_some() || is_late {
             self.problem = None;
             self.is_over = true;
+        } else if self.gave_up && self.is_away {
+            // The user has archived its session in the meantime.
+            self.stop(ARCHIVED.into());
         } else if self.gave_up {
             self.start_again(now);
         }
@@ -966,12 +977,14 @@ impl Automation {
     fn follow_session(&mut self, now: Timestamp, to: Whereabouts) {
         let once = self.plan.as_ref().is_some_and(|plan| plan.once);
         let repeats = self.definition.enabled && !once;
+        let was_away = self.is_in_archive() || self.is_brought_back();
+        self.is_away = to == Whereabouts::InArchive && !once;
         match to {
-            Whereabouts::InArchive if repeats => self.stop(ARCHIVED.into()),
+            Whereabouts::InArchive if repeats || was_away => self.stop(ARCHIVED.into()),
             Whereabouts::InList if self.is_in_archive() => self.start_again(now),
             // Nobody has said that they want this again.
             Whereabouts::BroughtBack if self.is_in_archive() => self.stop(BROUGHT_BACK.into()),
-            Whereabouts::Nowhere if repeats || self.is_in_archive() => self.stop(DELETED.into()),
+            Whereabouts::Nowhere if repeats || was_away => self.stop(DELETED.into()),
             _ => {}
         }
     }
@@ -979,6 +992,11 @@ impl Automation {
     /// Whether it has stopped because its session is archived.
     fn is_in_archive(&self) -> bool {
         self.problem.as_deref() == Some(ARCHIVED)
+    }
+
+    /// Whether that's why, but a reminder has brought its session back since then.
+    fn is_brought_back(&self) -> bool {
+        self.problem.as_deref() == Some(BROUGHT_BACK)
     }
 
     /// The name of its session, if it has stopped because that's in the archive.
@@ -1036,7 +1054,7 @@ impl Automation {
         }
         let is_own = self.by == Some(grant);
         // Otherwise, it would start again one day, and each of its runs would be over at once.
-        let could_go_on = self.gave_up || self.is_in_archive();
+        let could_go_on = self.gave_up || self.is_in_archive() || self.is_brought_back();
         if is_lost || is_own && could_go_on {
             self.stop(not_any_more(is_own));
         }
@@ -1221,6 +1239,7 @@ impl Automation {
             helpers: Vec::new(),
             halted: Vec::new(),
             is_lifted: false,
+            is_paused: false,
             is_taken_over: false,
             ended: None,
         };
@@ -1489,7 +1508,8 @@ impl Automation {
             News::TakenBack => {
                 run.begin_anew();
                 run.end(stopped(now));
-                let is_own = run.by == self.by;
+                // Whoever has said something to its agent answers for this run, but not for the next one.
+                let is_own = self.by.is_some() && run.by == self.by;
                 if self.only_run == Some(id) {
                     self.problem.get_or_insert_with(|| not_any_more(is_own));
                 } else if is_own && self.definition.enabled {
@@ -1499,6 +1519,7 @@ impl Automation {
             }
             News::Gone(problem) => {
                 let is_own = run.is_own;
+                let (was_on, failures) = (self.definition.enabled, self.failures);
                 // Whoever deletes a session while the agent works there knows of that. But maybe they
                 // don't know that a prompt was waiting there.
                 let was_at_work = matches!(run.waits, None | Some(Waits::Command));
@@ -1514,8 +1535,12 @@ impl Automation {
                     self.lose_run(now, id, problem.clone());
                 }
                 // Otherwise, the next run gets a new one. And what's paused stays like that.
-                if !is_own && self.definition.enabled {
-                    self.stop(problem);
+                if !is_own {
+                    // Nothing is wrong with the automation.
+                    self.failures = failures;
+                    if was_on {
+                        self.stop(problem);
+                    }
                 }
             }
         }
@@ -1618,6 +1643,7 @@ impl Automation {
             return false;
         };
         let ended = run.ended.take();
+        run.is_paused = false;
         if is_newest && ended.is_some_and(|ended| run.is_failure(&ended)) {
             // It's still the same one, however often somebody takes it up.
             self.failures = self.failures.saturating_sub(1);
@@ -1723,6 +1749,13 @@ impl Automation {
         if new.pauses {
             (self.problem, self.gave_up) = (None, false);
         }
+        for run in &mut self.runs {
+            // What's still at work goes on.
+            run.is_paused = match self.definition.enabled {
+                true => false,
+                false => run.is_paused || new.pauses && run.ended.is_some(),
+            };
+        }
         // Whoever only pauses it doesn't want it.
         if new.work.is_none() && (self.definition.enabled || has_new_limit) {
             self.pay_for_itself();
@@ -1746,7 +1779,7 @@ impl Automation {
                 self.definition.enabled |= is_under_way;
             } else if self.is_under_way() {
                 self.definition.enabled = false;
-            } else if is_wanted || is_higher {
+            } else if is_wanted || is_higher && self.run(only).is_some_and(|run| !run.is_paused) {
                 self.definition.enabled = false;
                 goes_on = Some(only);
             }
@@ -1786,6 +1819,7 @@ impl Automation {
             self.stop_looking();
         }
         if is_elsewhere {
+            self.is_away = false;
             for run in &mut self.runs {
                 // Whatever hasn't begun does so there, if somebody wants it to go on.
                 if run.started.is_none() && (run.ended.is_some() || run.again.is_some()) {
@@ -1831,20 +1865,21 @@ impl Automation {
     }
 
     /// Whether the other agents that had to stop because of the limit go on by themselves with a higher one.
-    /// If the user has stopped this run or taken it over, or there was another one since then, nobody needs
-    /// them any more. And as long as it's stopped at the limit itself, they'd work for nobody.
+    /// If the user has stopped this run, paused it or taken it over, or there was another one since then, nobody
+    /// needs them any more. And as long as it's stopped at the limit itself, they'd work for nobody.
     pub fn goes_on_with(&self, run: &Run) -> bool {
         let Some(ended) = &run.ended else {
             return true;
         };
         let is_last = self.runs.front().is_some_and(|last| last.id == run.id);
-        let is_wanted = !self.is_removed && run.may_go_on() && !ended.is_at_limit();
-        is_wanted && (is_last || run.goes_on_without())
+        let is_wanted = !self.is_removed && run.may_go_on() && !run.is_paused;
+        is_wanted && !ended.is_at_limit() && (is_last || run.goes_on_without())
     }
 
     /// The last run, if the limit has stopped it and it can still go on.
     fn stopped_at_limit(&self) -> Option<Uuid> {
-        let last = self.runs.front().filter(|_| !self.is_removed)?;
+        let last = self.runs.front();
+        let last = last.filter(|run| !self.is_removed && !run.is_paused)?;
         let is_at_limit = last.ended.as_ref().is_some_and(Ended::is_at_limit);
         (is_at_limit && last.may_go_on()).then_some(last.id)
     }
@@ -1867,6 +1902,7 @@ impl Automation {
             }
             None => Action::Start(automation, id),
         });
+        run.is_paused = false;
         if self.only_run == Some(id) {
             self.problem = None;
         }

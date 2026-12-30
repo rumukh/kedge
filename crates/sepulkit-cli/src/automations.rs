@@ -79,12 +79,14 @@ pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -
             say(link, &changed, has_place.then_some(how.here), json);
         }
         AutomationCommand::Pause { automation } => {
-            let changed = set_enabled(link, &automation, false).await?;
+            let entry = find(link, &automation).await?;
+            let changed = set_enabled(link, &entry, false).await?;
             say(link, &changed, None, json);
         }
         AutomationCommand::Resume { automation } => {
+            let entry = find(link, &automation).await?;
             count_here(link).await?;
-            let changed = set_enabled(link, &automation, true).await?;
+            let changed = set_enabled(link, &entry, true).await?;
             say(link, &changed, None, json);
         }
         AutomationCommand::Remove { automation } => {
@@ -200,7 +202,7 @@ async fn change(
 ) -> Result<ChangedAutomation> {
     let old = &entry.definition;
     let mut new = old.clone();
-    let says_when = when.is_some();
+    let (says_when, says_limit) = (when.is_some(), how.limit.is_some());
     if let Some(name) = name {
         new.title = name.trim().to_owned();
     }
@@ -210,30 +212,49 @@ async fn change(
     details(how, when).apply(&mut new, &now_there(how)?)?;
     set_place(link, how, &mut new, how.here, false).await?;
     if new == *old {
-        return Err(match says_when {
-            true => {
+        let goes_on = format!("`{} automation resume` lets it go on", link.program());
+        let is_paused = standing(entry) == Standing::Paused;
+        let shares_limit = EntryExtra::of(entry).paid_by.is_some();
+        return match says_limit && shares_limit {
+            // From now on, it has a limit of its own, also with the same number.
+            true if !is_paused => set_enabled(link, entry, true).await,
+            true => Err(format!(
+                "It's paused. {goes_on}, and then this limit is only for this one."
+            )),
+            false if says_when => {
                 let when = describe_when(old, only_time(entry), &now_of_user());
-                format!("It already runs {when}.")
+                Err(match standing(entry) {
+                    Standing::Stopped(_) => {
+                        format!("It's for {when} already, but it has stopped. {goes_on}.")
+                    }
+                    Standing::Paused => {
+                        format!("It's for {when} already, but it's paused. {goes_on}.")
+                    }
+                    _ => format!("It already runs {when}."),
+                })
             }
-            false => {
+            false => Err(
                 "Nothing would change. Say what should be different, for example with `--when`."
-                    .into()
-            }
-        });
+                    .into(),
+            ),
+        };
     }
     // Whoever repairs it wants it to go on.
     new.enabled |= EntryExtra::of(entry).problem.is_some();
     update(link, entry, automations::difference(old, new)).await
 }
 
-async fn set_enabled(link: &mut Link, name: &str, enabled: bool) -> Result<ChangedAutomation> {
-    let entry = find(link, name).await?;
+async fn set_enabled(
+    link: &mut Link,
+    entry: &AutomationEntry,
+    enabled: bool,
+) -> Result<ChangedAutomation> {
     // It says so also if nothing is different, because one that has stopped is only off by itself.
     let changes = AutomationDefinitionPatch {
         enabled: Some(enabled),
         ..AutomationDefinitionPatch::default()
     };
-    update(link, &entry, changes).await
+    update(link, entry, changes).await
 }
 
 async fn update(

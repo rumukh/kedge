@@ -119,8 +119,10 @@ impl Open {
                 self.tell_session(action.clone());
             }
             StateAction::SessionIsReadChanged(change) => {
-                // Whoever wants to see it again doesn't want it to go away.
-                self.marks.archive_later &= change.is_read;
+                if !change.is_read {
+                    // Whoever wants to see it again doesn't want it to go away.
+                    self.stay_in_list();
+                }
                 self.set_read(change.is_read);
             }
             StateAction::SessionIsArchivedChanged(change) => {

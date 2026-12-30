@@ -120,6 +120,10 @@ fn the_user_can_do_everything_with_automations() {
 
     let paused = automation(&rig, &["pause", "News"]);
     assert!(paused.contains("\n  Paused.\n"), "{paused}");
+    let same = refused(&rig, &["change", "News", "--when", "every day at 8"]);
+    let expected = "It's for every day at 8:00 already, but it's paused. `sepulkit automation \
+                    resume` lets it go on.";
+    assert!(same.contains(expected), "{same}");
     // Another name doesn't switch it on again.
     for (old, new) in [("News", "The news"), ("The news", "News")] {
         let renamed = automation(&rig, &["change", old, "--name", new]);

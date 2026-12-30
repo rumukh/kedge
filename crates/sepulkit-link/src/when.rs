@@ -92,6 +92,10 @@ const PARTS: [(&str, &str, &str, Range<u32>); 3] = [
     ("evening", "18:00", "pm", 17..24),
 ];
 
+/// The answer to `Friday at midnight`. Many people mean the night after that day.
+const WHICH_MIDNIGHT: &str = "Is midnight the start or the end of that day? Say `Friday at 0:00` for the start of \
+                              Friday, and `Saturday at 0:00` for its end.";
+
 /// The end of an error about words that nobody understands.
 pub const EXAMPLES: &str = "These work, for example: `every 10 minutes`, `every hour from 8:00 to 18:00 on \
                         weekdays`, `every weekday at 9:00`, `every Monday and Thursday at 7:30`, `every \
@@ -469,6 +473,10 @@ impl When {
         if let Ok(at) = text.parse::<Timestamp>() {
             return Self::once(at, now);
         }
+        // `2027-01-31T18:00[America/New_York]`
+        if let Some((text, place)) = text.strip_suffix(']').and_then(|it| it.rsplit_once('[')) {
+            return Self::read_times(text, &now.with_time_zone(zone(place)?));
+        }
         if text.contains(':')
             && let Ok(at) = text.parse::<DateTime>()
             && let Ok(at) = at.to_zoned(now.time_zone().clone())
@@ -635,6 +643,9 @@ fn read_words(words: &[&str], now: &Zoned) -> Read {
                 (_, None) => USUAL_TIME,
             };
             let (date, again) = read_date(day, now)?;
+            if !day.is_empty() && time == ["midnight"] {
+                return Some(Err(WHICH_MIDNIGHT.into()));
+            }
             let mut at = at_time(date, time, now)?;
             if at <= now.timestamp() {
                 at = at_time(date.checked_add(again.days()).ok()?, time, now)?;
@@ -801,7 +812,11 @@ fn read_again(words: &[&str], now: &Zoned) -> Read {
                     weekdays(&read_days(days)?)
                 }
             };
-            return match read_times(times.unwrap_or(USUAL_TIME))? {
+            let words = times.unwrap_or(USUAL_TIME);
+            return match read_times(words)? {
+                Ok(_) if days != "* * *" && words.contains(&"midnight") => {
+                    Some(Err(WHICH_MIDNIGHT.into()))
+                }
                 Ok(times) => again(&times, &days),
                 Err(problem) => Some(Err(problem)),
             };
@@ -827,6 +842,9 @@ fn read_again(words: &[&str], now: &Zoned) -> Read {
             "24:00" | "midnight" => DAY - 1,
             end => read_time(end)?,
         };
+        if let Some(question) = which_half(&[*start, *end]) {
+            return Some(Err(question));
+        }
         rest = more;
     }
     let days = match rest {
@@ -853,15 +871,23 @@ fn read_times(words: &[&str]) -> Option<Result<BTreeSet<u32>, String>> {
         .iter()
         .map(|it| read_time(it))
         .collect::<Option<_>>()?;
-    let has_half = |word: &&str| word.ends_with('m');
-    let is_open = |word: &&str| read_time(&format!("{word}pm")).is_some();
-    if words.iter().any(has_half) && words.iter().any(is_open) {
-        // `at 9 and 10 pm`
-        let problem = "Is that in the morning or in the evening? Say am or pm for each time, or \
-                       write it like 21:00.";
-        return Some(Err(problem.into()));
+    if let Some(question) = which_half(&words) {
+        return Some(Err(question));
     }
     (!times.is_empty()).then_some(Ok(times))
+}
+
+/// Asks if one of these times could be in the morning or in the evening: `9 and 10 pm`, or `noon and 3`.
+fn which_half(times: &[&str]) -> Option<String> {
+    let has_half = |time: &&str| time.ends_with('m');
+    let has_name = |time: &&str| matches!(*time, "noon" | "midnight");
+    let is_open = |time: &&str| read_time(&format!("{time}pm")).is_some();
+    let is_number = |time: &&str| is_open(time) && !time.contains(':');
+    let is_unclear = times.iter().any(has_half) && times.iter().any(is_open)
+        || times.iter().any(has_name) && times.iter().any(is_number);
+    let question = "Is that in the morning or in the evening? Say am or pm for each number, or write \
+                    it like 21:00.";
+    is_unclear.then(|| question.into())
 }
 
 /// `on the 1st and 15th`.
@@ -1524,6 +1550,15 @@ mod tests {
             ("2027-07-01T09:00:00", "2027-07-01T07:00:00Z"),
             ("2027-07-01T09:00:01Z", "2027-07-01T09:01:00Z"),
             ("2027-07-01T09:00:00-05:00", "2027-07-01T14:00:00Z"),
+            (
+                "2027-01-31T09:00:00[America/New_York]",
+                "2027-01-31T14:00:00Z",
+            ),
+            (
+                "2027-01-31T09:00:00-05:00[!America/New_York]",
+                "2027-01-31T14:00:00Z",
+            ),
+            ("2027-01-31[America/New_York]", "2027-01-31T14:00:00Z"),
             ("tomorrow 18:00", "2026-12-30T17:00:00Z"),
             ("on 31 January 9:30pm", "2027-01-31T20:30:00Z"),
             ("on 31 January at 9:00", "2027-01-31T08:00:00Z"),
@@ -1614,12 +1649,25 @@ mod tests {
             ),
             ("tomorrow afternoon", "once: tomorrow at 15:00"),
             ("every day at noon", "every day at 12:00"),
+            ("every day at midnight", "every day at 0:00"),
             ("every day at noon and midnight", "every 12 hours"),
             ("every day at noon and 6 pm", "every day at 12:00 and 18:00"),
             ("every day at 9:00 and noon", "every day at 9:00 and 12:00"),
             (
                 "every hour from noon to midnight",
                 "every hour from 12:00 to 23:00",
+            ),
+            (
+                "every hour from 1 pm to 5 pm",
+                "every hour from 13:00 to 17:00",
+            ),
+            (
+                "every hour from 8 am to 18:00",
+                "every hour from 8:00 to 18:00",
+            ),
+            (
+                "every hour from 7:00 to midnight on Fridays",
+                "every hour from 7:00 to 23:00 on Fridays",
             ),
             ("tomorrow at noon", "once: tomorrow at 12:00"),
             // With a time as well, that one counts.
@@ -1711,7 +1759,7 @@ mod tests {
             (" 5pm", "17:00"),
             (" 5 o'clock", "5:00"),
             (" at noon", "12:00"),
-            (" midnight", "0:00"),
+            (" 0:00", "0:00"),
             (" morning", "9:00"),
             (" afternoon at 3", "15:00"),
             (" evening 8:15", "20:15"),
@@ -1876,7 +1924,30 @@ mod tests {
             ("every 3 weeks", "can't count days or weeks"),
             ("every other Monday", "can't count days or weeks"),
             ("every second Friday", "can't count days or weeks"),
+            // In the morning, or in the evening?
             ("every day at 9 and 10 pm", "am or pm"),
+            ("every hour from 1 to 5 pm", "am or pm"),
+            ("every hour from 9 am to 5", "am or pm"),
+            ("every 30 minutes from 8 to 10 pm", "am or pm"),
+            ("every hour from 8 to midnight", "am or pm"),
+            ("every day at noon and 3", "am or pm"),
+            ("every day at 12 and midnight", "am or pm"),
+            // At the start of that day, or at its end?
+            ("31 December at midnight", "the start or the end"),
+            ("tomorrow at midnight", "the start or the end"),
+            ("Friday at midnight", "the start or the end"),
+            ("today at midnight", "the start or the end"),
+            ("every Friday at noon and midnight", "the start or the end"),
+            ("weekly at midnight", "the start or the end"),
+            (
+                "on the 1st of every month at midnight",
+                "the start or the end",
+            ),
+            ("sometimes at midnight", "every weekday at 9:00"),
+            (
+                "2027-01-31T09:00:00[Middle/Earth]",
+                "time zone \"Middle/Earth\"",
+            ),
             ("every 0 hours from 8:00 to 9:00", "doesn't fit"),
             ("0 9 * * 1 and 3", "every weekday at 9:00"),
             ("0 9 * * 1 and 0 9 31 2 *", "`0 9 31 2 *` never comes"),

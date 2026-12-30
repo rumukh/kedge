@@ -756,10 +756,13 @@ impl World {
 
     fn archive(&mut self, is_archived: bool) {
         self.is_archived = is_archived;
-        let to = match is_archived {
+        self.move_to(match is_archived {
             true => Whereabouts::InArchive,
             false => Whereabouts::InList,
-        };
+        });
+    }
+
+    fn move_to(&mut self, to: Whereabouts) {
         let session = "one".into();
         self.tell(Event::Moved { session, to }).unwrap();
     }
@@ -1206,6 +1209,65 @@ fn what_is_paused_only_goes_on_if_the_user_wants_that() {
     }
 }
 
+/// It has come to a limit, its own or the one that it shares, and the user pauses it. When they raise that limit later,
+/// they don't say anything about this one.
+#[test]
+fn a_higher_limit_brings_nothing_back_that_the_user_has_paused() {
+    for how in ["own", "single", "shared"] {
+        let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+        let when = match how {
+            "single" => "today at 13:00",
+            _ => "every day at 13:00",
+        };
+        world.add_with("a", when, |extra| extra.limit = Some(5));
+        let id = match how {
+            "shared" => {
+                world.agent.takes = SignedDuration::from_mins(3);
+                world.go_on_until(world.at("2027-01-04T13:30"));
+                world.set_up("a", "b", "every day at 14:00", Some(50));
+                "b"
+            }
+            _ => "a",
+        };
+        world.agent.takes = SignedDuration::from_mins(20);
+        world.go_on_until(world.at("2027-01-04T14:30"));
+        let state = |world: &World| {
+            let it = world.host.find(id).unwrap();
+            let last = it.runs[0].ended.as_ref();
+            assert!(last.is_some_and(Ended::is_at_limit), "{how}: {last:?}");
+            (it.runs.len(), it.cost_of_day(world.now))
+        };
+        let before = state(&world);
+        world.pause(id);
+        world.change("a", set_limit(Some(60)));
+        world.go_on_until(world.at("2027-01-04T15:00"));
+        assert_eq!(state(&world), before, "{how}");
+
+        // Now they say it.
+        world.change(id, |definition| definition.enabled = true);
+        world.go_on_until(world.at("2027-01-04T15:30"));
+        if how == "single" {
+            assert_eq!((world.host.find(id), world.talks.len()), (None, 1));
+            continue;
+        }
+        assert_eq!(state(&world), before, "{how}: it comes tomorrow");
+
+        // They try it while it's paused, and that's another run. If they want more for this one, it goes on.
+        world.pause(id);
+        world.agent.takes = SignedDuration::from_mins(70);
+        world.run_by_hand(id, "1", None).unwrap();
+        world.go_on_until(world.at("2027-01-04T17:00"));
+        let (runs, cost) = state(&world);
+        assert_eq!(runs, before.0 + 1);
+        world.change(id, set_limit(Some(200)));
+        world.go_on_until(world.at("2027-01-04T19:00"));
+        let it = world.host.find(id).unwrap();
+        assert!(it.cost_of_day(world.now) > cost, "{how}");
+        let last = it.runs[0].ended.as_ref().unwrap();
+        assert_eq!((&last.how, it.definition.enabled), (&End::Completed, false));
+    }
+}
+
 /// The user removes one. It stays for a while, because it pays for a reminder, or an agent is still at work for it.
 #[test]
 fn what_was_removed_never_starts_again() {
@@ -1313,6 +1375,74 @@ fn what_repeats_in_a_session_stops_and_goes_on_with_it() {
     world.archive(true);
     world.archive(false);
     assert_eq!(state(&world)[0], stopped);
+
+    // They've repaired it and try it, but put its session away before that's through. So it's fine again, but only goes
+    // on with the session.
+    world.agent.how = End::Completed;
+    world.run_by_hand("a", "1", None).unwrap();
+    world.archive(true);
+    world.go_on(SignedDuration::from_mins(10));
+    assert!(world.one().runs[0].ended.is_some());
+    assert_eq!(world.one().problem.as_deref(), Some(ARCHIVED));
+    world.archive(false);
+    assert_eq!(state(&world)[0], on);
+}
+
+/// It has failed twice, and by its next time, its session is in the archive. That's no failure of the automation, so it
+/// says what has happened, and goes on with the session like any other.
+#[test]
+fn an_archived_session_is_no_failure() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.agent.how = failure(Why::Other);
+    world.add_with("a", "every hour", in_session);
+    world.go_on_until(world.at("2027-01-04T14:30"));
+    let run = due(&mut world, "2027-01-04T15:00");
+    hear(&mut world, run, News::Gone(ARCHIVED.into()));
+    let it = world.one();
+    assert_eq!((it.problem.as_deref(), it.failures), (Some(ARCHIVED), 2));
+    world.archive(false);
+    assert!(world.one().definition.enabled);
+}
+
+/// A reminder has brought the session back, and the user decides about it once more. What repeats there says what
+/// counts now.
+#[test]
+fn what_a_reminder_has_brought_back_can_go_once_more() {
+    let brought_back = || {
+        let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+        world.add_with("a", "every hour", in_session);
+        world.archive(true);
+        world.move_to(Whereabouts::BroughtBack);
+        assert_eq!(world.one().problem.as_deref(), Some(BROUGHT_BACK));
+        world
+    };
+    let mut world = brought_back();
+    // That's where it is already.
+    world.move_to(Whereabouts::InList);
+    assert_eq!(world.one().problem.as_deref(), Some(BROUGHT_BACK));
+    world.archive(true);
+    assert_eq!(world.one().problem.as_deref(), Some(ARCHIVED));
+    world.archive(false);
+    assert!(world.one().definition.enabled && world.one().problem.is_none());
+
+    let mut world = brought_back();
+    world.move_to(Whereabouts::Nowhere);
+    assert_eq!(world.one().problem.as_deref(), Some(DELETED));
+}
+
+/// The user of this computer has set it up. On a laptop, somebody tells its agent what to do instead, and then the
+/// laptop is locked out. That ends this run, and nothing else.
+#[test]
+fn a_device_that_has_only_said_something_does_not_stop_an_automation() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add("every hour");
+    let run = due(&mut world, "2027-01-04T13:00");
+    for news in [News::By(None), News::Given(None), News::TakenBack] {
+        hear(&mut world, run, news);
+    }
+    let it = world.one();
+    assert_eq!(it.runs[0].ended.as_ref().unwrap().how, End::Cancelled);
+    assert!(it.definition.enabled && it.problem.is_none());
 }
 
 #[test]

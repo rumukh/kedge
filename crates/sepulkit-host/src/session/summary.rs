@@ -62,9 +62,14 @@ pub struct Marks {
     /// While a run is going on: whether the user had read everything before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_before_run: Option<bool>,
-    /// The same for the archive.
+    /// The user has put it into the archive, and it's only in the list for a run. If that has nothing to
+    /// say, it goes back there.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub archived_before_run: bool,
+    /// The same, but there's something to see, so it stays in the list. The user hasn't said that they want it
+    /// there.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub brought_back: bool,
     /// If the user hadn't read everything before the last run, and that one has said nothing new.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unseen: Option<Unseen>,

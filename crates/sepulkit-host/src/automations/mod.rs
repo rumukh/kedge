@@ -33,8 +33,9 @@ use sepulkit_core::{
     agent::{FailureKind, TurnEnd},
     id::{GrantId, PromptId, SessionId},
 };
+use sepulkit_import::Source;
 use sepulkit_link::{save, when};
-use sepulkit_store::StoreError;
+use sepulkit_store::{SessionInfo, StoreError};
 use sepulkit_tools::Commands;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -369,7 +370,9 @@ impl Owner {
         for session in sessions {
             let (host, name) = (self.host.clone(), session.clone());
             let place = spawn_blocking(move || whereabouts(&host, &name)).await;
-            if let Ok(Some(to @ (Whereabouts::InList | Whereabouts::Nowhere))) = place {
+            if let Ok(Some(to)) = place
+                && to != Whereabouts::InArchive
+            {
                 self.waiting.push_back(Event::Moved { session, to });
             }
         }
@@ -751,7 +754,7 @@ fn without_marks(line: &str) -> String {
 fn folder_of(host: &Host, session: &str, once: bool) -> Result<Result<PathBuf, String>, String> {
     let reader = host.store.read(names::session_id(session));
     match reader.and_then(|reader| reader.info()) {
-        Ok(info) if !once && Marks::of(&info).archived == Some(true) => Err(ARCHIVED.into()),
+        Ok(info) if !once && is_archived(&info, &Marks::of(&info)) => Err(ARCHIVED.into()),
         Ok(info) => Ok(Ok(info.folder)),
         Err(StoreError::NotFound) => Err(DELETED.into()),
         Err(error) => Ok(Err(error.to_string())),
@@ -764,16 +767,22 @@ fn whereabouts(host: &Host, session: &str) -> Option<Whereabouts> {
     match reader.and_then(|reader| reader.info()) {
         Ok(info) => {
             let marks = Marks::of(&info);
-            // It may only be in the list for a reminder, and go back after that.
-            let is_archived = marks.archived == Some(true) || marks.archived_before_run;
-            Some(match is_archived {
-                true => Whereabouts::InArchive,
-                false => Whereabouts::InList,
+            Some(if marks.brought_back {
+                Whereabouts::BroughtBack
+            } else if marks.archived_before_run || is_archived(&info, &marks) {
+                Whereabouts::InArchive
+            } else {
+                Whereabouts::InList
             })
         }
         Err(StoreError::NotFound) => Some(Whereabouts::Nowhere),
         Err(_) => None,
     }
+}
+
+/// Also if that was in the program that it comes from.
+fn is_archived(info: &SessionInfo, marks: &Marks) -> bool {
+    marks.is_archived(info, Source::of(info).as_ref())
 }
 
 pub const ARCHIVED: &str = "Its session is archived. Once it's out of the archive, this goes on.";

@@ -272,8 +272,7 @@ impl Actor {
             return vec![News::Busy];
         }
         if is_archived {
-            open.marks.archived_before_run = true;
-            open.set_archived(false);
+            open.bring_back();
         }
         match run {
             // The last host may have died before it could save that.
@@ -418,6 +417,8 @@ impl Open {
     pub fn user_has_moved_it(&mut self, is_archived: bool) {
         // They've decided about it, so it stays where it is now.
         self.marks.archived_before_run = false;
+        self.marks.brought_back = false;
+        self.marks.archive_later = false;
         self.set_archived(is_archived);
         self.tell_automations(match is_archived {
             true => Whereabouts::InArchive,
@@ -436,14 +437,40 @@ impl Open {
         }
     }
 
+    /// The user has put it into the archive, but this has to come all the same.
+    fn bring_back(&mut self) {
+        self.marks.archived_before_run = true;
+        self.set_archived(false);
+    }
+
+    /// There's something to see, so the user finds it in the list, and decides about what repeats here.
+    fn show_it(&mut self) {
+        if self.marks.archived_before_run && !mem::replace(&mut self.marks.brought_back, true) {
+            self.marks_have_changed();
+            self.tell_automations(Whereabouts::BroughtBack);
+        }
+    }
+
+    /// From now on, it doesn't go into the archive by itself any more.
+    pub fn stay_in_list(&mut self) {
+        self.show_it();
+        (self.marks.archived_before_run, self.marks.archive_later) = (false, false);
+        self.marks_have_changed();
+    }
+
     /// Into the archive with this session. That would end what goes on in its background, so it waits
     /// for that.
     fn put_away(&mut self) {
-        if self.agent.agent().background().is_empty() {
-            return self.set_archived(true);
+        let has_to_wait = !self.agent.agent().background().is_empty();
+        self.marks.archive_later = has_to_wait;
+        self.marks.archived_before_run &= has_to_wait;
+        if mem::take(&mut self.marks.brought_back) {
+            self.tell_automations(Whereabouts::InArchive);
         }
-        self.marks.archive_later = true;
-        self.marks_have_changed();
+        match has_to_wait {
+            true => self.marks_have_changed(),
+            false => self.set_archived(true),
+        }
     }
 
     /// Its agent is about to go on, and nothing of a run may do so that has reached its limit. The automation
@@ -656,7 +683,7 @@ impl Open {
         if self.is_archived() {
             // Whoever has archived it is done with it.
             match self.marks.run.is_some() {
-                _ if brings_back => self.set_archived(false),
+                _ if brings_back => self.bring_back(),
                 true => return vec![gone()],
                 false => return vec![News::Gone(ARCHIVED.into())],
             }
@@ -699,21 +726,22 @@ impl Open {
         let is_read = self.marks.read;
         self.marks.read_before_run = is_run.then_some(is_read);
         self.marks.unseen = (is_run && !is_read).then(|| self.unseen());
-        self.marks.archive_later = false;
         // It has waited behind another turn, and the user was faster. Or there was nothing to report until
         // now, and another agent has found something.
         let comes_back = match is_first {
             true => prompts::brings_back(extra),
             false => self.is_only_for_run(),
         };
-        if !is_run {
-            if mem::take(&mut self.marks.archived_before_run) {
-                // The user goes on here, so it stays in the list.
-                self.tell_automations(Whereabouts::InList);
+        if is_run {
+            self.marks.archive_later = false;
+            if comes_back && self.is_archived() {
+                self.bring_back();
+            } else if is_first && self.marks.brought_back {
+                // Whatever comes of this one, there's something to see from before.
+                self.marks.archived_before_run = false;
             }
-        } else if comes_back && self.is_archived() {
-            self.marks.archived_before_run = true;
-            self.set_archived(false);
+        } else if !prompts::is_from_agent(extra) || !self.marks.archived_before_run {
+            self.stay_in_list();
         }
         self.marks_have_changed();
         if let Some(work) = work {
@@ -813,8 +841,7 @@ impl Open {
 
         let agent = self.agent.agent();
         if self.marks.archive_later && agent.background().is_empty() && agent.is_done() {
-            self.marks.archive_later = false;
-            self.set_archived(true);
+            self.put_away();
         }
     }
 
@@ -824,6 +851,7 @@ impl Open {
         let is_hidden = self.failed_run() == Some(work) && self.agent.agent().has_outage();
         if is_hidden && self.marks.read_before_run.take().is_some() {
             self.marks.unseen = None;
+            self.show_it();
             self.marks_have_changed();
             if self.marks.read {
                 self.set_run_read(false);
@@ -851,26 +879,25 @@ impl Open {
                 End::Failed { why, .. } => (is_quiet, Some(why)),
                 End::Completed | End::Cancelled => (is_quiet, None),
             },
-            _ => return,
+            _ => (false, None),
         };
         // It goes on by itself, maybe a few times. So nobody has to do anything about it.
         let is_known = self.host.automations.reporter(work, self.id).is_some();
         let is_outage = failure == Some(Why::Outage) && is_known;
         let goes_on = is_outage || !self.phase_of(work).is_over();
         // After any other failure, somebody can let it go on, too.
-        let (was_read, was_archived) = match goes_on || failure.is_some() {
-            true => (self.marks.read_before_run, false),
-            false => (
-                self.marks.read_before_run.take(),
-                mem::take(&mut self.marks.archived_before_run),
-            ),
+        let is_over = !goes_on && failure.is_none();
+        let was_read = match is_over {
+            true => self.marks.read_before_run.take(),
+            false => self.marks.read_before_run,
         };
         if !is_quiet && !goes_on {
             self.marks.unseen = None;
-            if was_archived {
-                // It stays in the list, because there's something to see.
-                self.tell_automations(Whereabouts::BroughtBack);
+            match is_over {
+                true => self.stay_in_list(),
+                false => self.show_it(),
             }
+            self.marks_have_changed();
             return;
         }
         if let Some(unseen) = self.marks.unseen.as_mut().filter(|_| is_outage) {
@@ -882,6 +909,7 @@ impl Open {
             self.set_run_read(true);
         }
         // If there's still something to see from before, it stays.
+        let was_archived = self.marks.archived_before_run;
         if !goes_on && (was_archived || was_read && self.is_only_for_run()) {
             self.put_away();
         }

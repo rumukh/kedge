@@ -665,6 +665,14 @@ async fn what_an_agent_sets_up_for_later_shares_the_limit() {
         let paid_by = client.until("what repeats", added).await;
         assert_eq!(paid_by.as_deref(), payer);
     }
+    // They can give it a limit of its own, also with the same number.
+    let own = ["automation", "change", "on", "--limit", "200"];
+    fine(&end(start(&mut rig.sepulkit(&own))));
+    let is_own = |it: &Follower| {
+        let paid_by = EntryExtra::of(&named(it, "on")?).paid_by;
+        paid_by.is_none().then_some(())
+    };
+    client.until("a limit of its own", is_own).await;
     // The user has set this one up. An agent can move it, but it's still theirs. And nobody but them says what
     // may be used up.
     let when = When::read(soon, &Zoned::now()).unwrap();
