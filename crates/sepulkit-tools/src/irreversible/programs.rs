@@ -446,8 +446,8 @@ const WRAPPERS: &[(&str, &str, &str, usize)] = &[
     (
         "uv poetry pdm hatch pipenv rye pixi pipx",
         "run",
-        "--with --python -p --package --from --group --only-group --extra --directory --project \
-         --env-file -e",
+        "--with --python -p --package --from --spec --group --only-group --extra --directory \
+         --project --env-file -e",
         0,
     ),
     ("deno", "run", "", 0),
@@ -464,8 +464,13 @@ const WRAPPERS: &[(&str, &str, &str, usize)] = &[
     ("mise", "exec|x", "", UP_TO_DASHES),
     ("asdf", "exec", "", 0),
     ("volta fnm", "exec|run", "--using --node --npm", 0),
-    ("systemd-run", "", "-u -p --unit --property --slice", 0),
-    ("dotenv", "", "-e -f -c", 0),
+    (
+        "systemd-run",
+        "",
+        "-u -p -E --unit --property --slice --setenv",
+        0,
+    ),
+    ("dotenv", "", "-e -f -c -v", 0),
     ("direnv", "exec", "", 1),
     (
         "wsl",
@@ -605,6 +610,8 @@ pub fn inner(name: &str, arguments: &[String]) -> Option<Vec<String>> {
     if is_about_itself {
         return None;
     }
+    // `env A=B program`. For all others, it's part of what they run.
+    let takes_variables = ["env", "cross-env", "sudo", "doas", "time"].contains(&name);
     let mut rest = arguments;
     let mut word = Some(*word).filter(|word| !word.is_empty());
     let mut own = *own;
@@ -616,8 +623,8 @@ pub fn inner(name: &str, arguments: &[String]) -> Option<Vec<String>> {
             continue;
         } else if first == "--" && own == UP_TO_DASHES {
             own = 0;
-        } else if is_option(first) || first.contains('=') {
-            // `env A=B program` as well. No program has such a name.
+        } else if is_option(first) || takes_variables && first.contains('=') {
+            // It's for the program that starts the other one.
         } else if word.is_some() {
             return None;
         } else if own > 0 {
