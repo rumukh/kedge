@@ -67,7 +67,7 @@ impl Command {
         let about = match (it.ended, it.kind) {
             (Some(how), _) => ended(how),
             (None, BackgroundKind::Server) => "server".into(),
-            (None, BackgroundKind::Task) if it.wakes => "the agent waits for it".into(),
+            (None, BackgroundKind::Task) if it.awaited => "the agent waits for it".into(),
             (None, BackgroundKind::Task) => String::new(),
         };
         Self {
@@ -102,7 +102,8 @@ mod tests {
             started_at: "2026-06-10T12:00:00Z".into(),
             turn: None,
             file: None,
-            wakes: kind == BackgroundKind::Task,
+            awaited: kind == BackgroundKind::Task,
+            silent: false,
             ended,
         }
     }
@@ -139,7 +140,7 @@ mod tests {
         );
         // Then it doesn't wait for anything any more.
         let task = InBackground {
-            wakes: false,
+            awaited: false,
             ..task
         };
         let stopped = "The agent has stopped, but this goes on:";

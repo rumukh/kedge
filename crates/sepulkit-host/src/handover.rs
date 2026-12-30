@@ -253,6 +253,7 @@ impl Handover {
             model: None,
             by: None,
             ended: None,
+            silent: None,
             extra: Value::Null,
         });
         notes.collect()

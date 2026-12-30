@@ -498,7 +498,7 @@ pub fn server() -> Value {
 pub fn build(is_awaited: bool) -> Value {
     let command = "cargo test --workspace --release -- --include-ignored";
     let mut build = in_background("2", "task", command, 4);
-    build["wakes"] = is_awaited.into();
+    build["awaited"] = is_awaited.into();
     build
 }
 

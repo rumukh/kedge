@@ -655,7 +655,7 @@ pub struct SessionExtra {
 impl SessionExtra {
     /// Whether the agent will go on by itself, although no turn is running.
     pub fn will_go_on(&self) -> bool {
-        self.background.iter().any(|it| it.wakes)
+        self.background.iter().any(|it| it.awaited)
     }
 }
 
@@ -675,9 +675,14 @@ pub struct InBackground {
     /// Gets everything that it writes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<Uri>,
-    /// When it has ended, the agent goes on by itself, even if its turn is over by then.
+    /// The agent waits for its end and then goes on by itself, even if its turn is over by now. So
+    /// what somebody wanted from it isn't done yet.
     #[serde(default, skip_serializing_if = "is_false")]
-    pub wakes: bool,
+    pub awaited: bool,
+    /// The agent doesn't wait for it any more, because it has done hardly anything for a long time.
+    /// Maybe it hangs, or it's a server after all. If it ends one day, the agent goes on all the same.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub silent: bool,
     /// Missing as long as it's running. After that, it's only here until the agent knows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<BackgroundEnd>,

@@ -46,6 +46,15 @@ impl Rig {
         self.send(Input::BackgroundEnded { call, outcome }).unwrap()
     }
 
+    fn is_silent(&mut self, call: ExecutionId) -> Taken {
+        let parts = vec![Part::Text("It's silent.".into())];
+        self.send(Input::BackgroundSilent { call, parts }).unwrap()
+    }
+
+    fn waits_for(&self) -> Vec<ExecutionId> {
+        self.agent.waits_for().map(|it| it.call).collect()
+    }
+
     fn stop(&mut self, call: ExecutionId, why: Stopped) -> Option<ExecutionId> {
         self.send(Input::StopBackground { call, why }).unwrap();
         self.stops()
@@ -83,6 +92,7 @@ fn the_end_of_a_task_wakes_the_agent() {
         turn: Some(id(1)),
         details: json!({ "folder": "/" }),
         by: Vec::new(),
+        is_silent: false,
     };
     assert_eq!(*task, expected);
     assert!(rig.agent.is_at_rest() && rig.agent.is_unfinished() && !rig.agent.is_done());
@@ -92,8 +102,10 @@ fn the_end_of_a_task_wakes_the_agent() {
     assert_eq!(rig.end(call, "It's built."), Taken::Done);
     assert_eq!(rig.end(call, "It's built."), Taken::TooLate);
     assert!(rig.asks_nothing() && !rig.agent.is_done());
-    let waits_for: Vec<_> = rig.agent.waits_for().map(|it| it.call).collect();
-    assert_eq!((waits_for, rig.agent.background()), (vec![call], &[][..]));
+    assert_eq!(
+        (rig.waits_for(), rig.agent.background()),
+        (vec![call], &[][..])
+    );
     rig.wait(A_MOMENT);
     let sent = rig.reply(vec![text("It's ready.")]);
     assert_eq!(
@@ -175,6 +187,58 @@ fn a_server_wakes_nobody() {
     assert_eq!(sent.last().unwrap(), "Sepulkit: Exit code: 1");
 }
 
+/// It may hang, or it's a server that was taken for a task.
+#[test]
+fn nobody_waits_forever_for_a_task_that_does_nothing() {
+    let (mut rig, calls) = Rig::with_background(&[Background::Task, Background::Server]);
+    let [task, server] = calls[..] else {
+        panic!("they don't go on");
+    };
+    assert_eq!(rig.is_silent(server), Taken::TooLate, "that's normal");
+    assert_eq!(rig.is_silent(task), Taken::Done);
+    assert_eq!(rig.is_silent(task), Taken::Already, "once is enough");
+    // Until the agent has heard of it, it isn't done.
+    assert_eq!(rig.waits_for(), [task]);
+    assert!(rig.asks_nothing() && !rig.agent.is_done());
+    rig.wait(A_MOMENT);
+    assert_eq!(rig.waits_for(), []);
+    assert!(!rig.agent.is_done());
+    let sent = rig.reply(vec![text("It's fine.")]);
+    assert_eq!(sent.last().unwrap(), "Sepulkit: It's silent.");
+    assert!(rig.agent.is_done() && rig.agent.is_unfinished());
+    assert_eq!(rig.agent.background().len(), 2);
+
+    // Nothing changes that, and the next host knows it, too.
+    rig.hand_over();
+    assert_eq!(rig.is_silent(task), Taken::Already);
+    rig.wait(LATER);
+    assert!(rig.asks_nothing() && rig.agent.is_done());
+
+    rig.end(task, "It's built.");
+    assert_eq!(rig.waits_for(), [task]);
+    rig.wait(A_MOMENT);
+    let sent = rig.reply(vec![text("It's ready.")]);
+    assert_eq!(sent.last().unwrap(), "Sepulkit: It's built.");
+    assert!(rig.agent.is_done());
+}
+
+/// It can go on with something else, but the agent has to know it all the same.
+#[test]
+fn while_a_turn_runs_a_silence_comes_with_the_next_request() {
+    let (mut rig, calls) = Rig::with_background(&[Background::Task]);
+    rig.send(say(2, "Test it, too.", Delivery::Queue)).unwrap();
+    rig.reply(vec![call("shell", "{\"test\":1}")]);
+    let test = rig.check(false, None);
+    assert_eq!(rig.is_silent(calls[0]), Taken::Done);
+    assert_eq!(rig.waits_for(), [], "a call may wait for this");
+    rig.ran(test, outcome("PASS", false));
+    let sent = rig.reply(vec![text("done")]);
+    let last = &sent[sent.len() - 2..];
+    assert_eq!(last, ["Result: PASS", "Sepulkit: It's silent."]);
+    rig.wait(LATER);
+    assert!(rig.asks_nothing() && rig.agent.is_done());
+}
+
 #[test]
 fn nothing_wakes_an_agent_that_was_stopped_or_has_failed() {
     for fails in [false, true] {
@@ -191,6 +255,9 @@ fn nothing_wakes_an_agent_that_was_stopped_or_has_failed() {
         // Stopping the agent doesn't stop this, but nobody has to wait for it any more.
         assert_eq!(rig.agent.background().len(), 1);
         assert!(rig.agent.is_done());
+        rig.is_silent(calls[0]);
+        rig.wait(LATER);
+        assert!(rig.asks_nothing() && rig.agent.is_done());
         rig.end(calls[0], "It's built.");
         rig.wait(LATER);
         assert!(rig.asks_nothing());

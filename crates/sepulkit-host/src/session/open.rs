@@ -1109,6 +1109,7 @@ impl Open {
                     extra: extra.clone(),
                     by: None,
                     ended: None,
+                    silent: None,
                 };
                 events.insert(index, Event::PromptWaiting(waiting));
             }

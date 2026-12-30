@@ -662,6 +662,25 @@ fn end_of(
     }
 }
 
+/// The same for a task that has done hardly anything for a long time. It may hang. Or it's a server that
+/// the agent has taken for a task, and then everybody would wait for its end.
+fn silence_of(command: &Watched, id: &str) -> String {
+    let output = command.output();
+    let does_little = match command.used() {
+        Some(_) => ", but uses hardly any processor time",
+        None => "",
+    };
+    format!(
+        "This has printed nothing for {}: {}\n{}It's still running{does_little}. Find out if it still \
+         works. If it hangs, stop it: sepulkit running --stop {id}\nIf it's fine, for example because \
+         it's a server, there's nothing to do. You're told when it has ended.\n{}",
+        in_words(output.silence()),
+        in_short(command.text()),
+        with_line_end(output.latest(output::LAST)),
+        output.place(),
+    )
+}
+
 /// One line, to tell it from other commands.
 fn in_short(command: &str) -> String {
     const LONGEST: usize = 200;

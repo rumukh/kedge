@@ -101,53 +101,64 @@ pub async fn stop(
     let until = Instant::now() + LONGEST_STOP;
     let mut lines = Vec::new();
     for Running { talk, it, .. } in named {
-        let ended = timeout_at(until, end_of(link, talk, &it.id)).await;
-        lines.push(match ended {
-            Ok(Ok(None)) => format!("Stopped: {}", it.command),
-            Ok(Ok(Some(how))) => format!("{}: {}", in_words(how), it.command),
-            Ok(Err(problem)) => return Err(problem),
-            Err(_) => {
-                return Err(format!(
-                    "This was told to stop, but it's still running: {}",
-                    it.command
-                ));
-            }
-        });
+        let ended = timeout_at(until, follow(link, talk, &it.id, |_| false)).await;
+        lines.push(
+            match ended.map(|found| Ok(found?.and_then(|it| it.ended))) {
+                Ok(Ok(None)) => format!("Stopped: {}", it.command),
+                Ok(Ok(Some(how))) => format!("{}: {}", in_words(how), it.command),
+                Ok(Err(problem)) => return Err(problem),
+                Err(_) => {
+                    return Err(format!(
+                        "This was told to stop, but it's still running: {}",
+                        it.command
+                    ));
+                }
+            },
+        );
     }
     Ok(lines)
 }
 
-/// Returns when this one has ended.
+/// Returns when this one has ended, or when nobody should wait for it any longer.
 pub async fn wait(link: &mut Link, all: &[Running], name: &str) -> Result<String> {
     let program = link.program();
     let found = named(all, name, &program)?;
     let [Running { talk, it, .. }] = found[..] else {
         return Err("Which one? This can only wait for one of them.".into());
     };
-    let how = match it.ended {
-        Some(how) => Some(how),
-        None => end_of(link, talk, &it.id).await?,
-    };
-    Ok(match how {
-        Some(how) => format!("{}.", in_words(how)),
+    // Whoever knows that it's silent and waits all the same has a reason.
+    let was_silent = it.silent;
+    let found = follow(link, talk, &it.id, |it| it.silent && !was_silent).await?;
+    Ok(match found.map(|it| it.ended) {
+        Some(Some(how)) => format!("{}.", in_words(how)),
+        Some(None) => {
+            "It's still running, but it has done hardly anything for a long time. Find out \
+                       if it still works."
+                .into()
+        }
         None => "It has ended.".into(),
     })
 }
 
-/// Waits for its end, and says how that was. `None` if somebody has stopped it, or if the agent was so
-/// quick that nobody else has heard of it.
-async fn end_of(link: &mut Link, talk: &Talk, id: &str) -> Result<Option<BackgroundEnd>> {
+/// Waits until this one has ended, or until that's `enough`. `None` if it's gone: somebody has stopped
+/// it, or the agent was so quick that nobody else has heard of its end.
+async fn follow(
+    link: &mut Link,
+    talk: &Talk,
+    id: &str,
+    is_enough: impl Fn(&InBackground) -> bool,
+) -> Result<Option<InBackground>> {
     link.follow_session(talk).await?;
-    let ended = link.until(|mirror| {
+    let found = link.until(|mirror| {
         let session = mirror.sessions.get(&talk.session);
         let extra = session.and_then(|it| extension::from_meta::<SessionExtra>(it.meta.as_ref()));
         let mut all = extra.unwrap_or_default().background.into_iter();
         match all.find(|it| it.id == id) {
             None => Some(None),
-            Some(it) => it.ended.map(Some),
+            Some(it) => (it.ended.is_some() || is_enough(&it)).then_some(Some(it)),
         }
     });
-    ended.await
+    found.await
 }
 
 fn in_words(how: BackgroundEnd) -> String {
@@ -222,7 +233,7 @@ pub fn describe_rest(all: &[InBackground], how_to_stop: &str) -> Option<String> 
 
 /// The commands that are running and whose end the agent waits for.
 pub fn waits_for(all: &[InBackground]) -> Vec<String> {
-    let running = all.iter().filter(|it| it.wakes && it.ended.is_none());
+    let running = all.iter().filter(|it| it.awaited && it.ended.is_none());
     running.map(|it| it.command.clone()).collect()
 }
 
@@ -234,7 +245,7 @@ pub fn news(before: &[InBackground], now: &[InBackground]) -> Vec<String> {
             .iter()
             .any(|old| old.id == it.id && old.ended.is_none())
     };
-    let ended = now.iter().filter(|it| !it.wakes && was_there(it));
+    let ended = now.iter().filter(|it| !it.awaited && was_there(it));
     ended
         .filter_map(|it| Some(format!("{}: {}", in_words(it.ended?), it.command)))
         .collect()
@@ -255,7 +266,8 @@ mod tests {
                 started_at: jiff::Timestamp::now().to_string(),
                 turn: None,
                 file: None,
-                wakes: false,
+                awaited: false,
+                silent: false,
                 ended: None,
             },
         }
@@ -301,7 +313,7 @@ mod tests {
         );
         assert_eq!(news(&before, &all), ["It has ended with exit code 1: a"]);
         assert!(news(&all, &all).is_empty(), "once is enough");
-        all[0].wakes = true;
+        all[0].awaited = true;
         assert!(news(&before, &all).is_empty(), "the agent will say it");
         assert!(
             news(&before, &all[1..]).is_empty(),

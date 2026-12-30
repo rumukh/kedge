@@ -15,7 +15,7 @@ use sepulkit_link::{
     },
 };
 use sepulkit_tests::{
-    FORGET,
+    FORGET, SILENCE,
     script::{Step, call, calls, prompt, say},
 };
 use serde_json::{Value, json};
@@ -53,7 +53,7 @@ impl Follower {
     ) -> Vec<InBackground> {
         self.until(&format!("{wanted:?}"), |it| {
             let background = it.extra(talk).background;
-            let short = background.iter().map(|it| (it.kind, it.ended, it.wakes));
+            let short = background.iter().map(|it| (it.kind, it.ended, it.awaited));
             short.eq(wanted.iter().copied()).then_some(background)
         })
         .await
@@ -90,7 +90,7 @@ fn an_agent_goes_on_when_its_task_has_ended() {
         panic!("only one is there");
     };
     assert_eq!(
-        (it.kind, it.wakes, it.ended),
+        (it.kind, it.awaited, it.ended),
         (BackgroundKind::Task, true, RUNS)
     );
     assert!(it.command.contains("'build' 0 0"), "{it:?}");
@@ -268,6 +268,8 @@ async fn what_ends_together_is_said_together() {
     client
         .background(&talk, &[(task, RUNS, true), (task, RUNS, true)])
         .await;
+    rig.command("a").await;
+    rig.command("b").await;
     rig.release("a");
     rig.release("b");
     let turn = client.turn(&talk, 1).await;
@@ -489,6 +491,112 @@ async fn what_everybody_has_forgotten_is_stopped() {
     assert_eq!(client.chat(&talk).turns.len(), 1);
     let next = json!(client.ask(&talk, "Still there?").await).to_string();
     assert!(next.contains("hardly anything for a day"), "{next}");
+}
+
+/// The agent has taken a server for a task. It looks once whether that still works, and then the user
+/// hears that the agent is done.
+#[test]
+fn nobody_waits_forever_for_a_task_that_does_nothing() {
+    let rig = Rig::new();
+    rig.start_host_with(&[(SILENCE, "2400")]);
+    let session = new_session(&rig);
+    rig.hold_aloud("server");
+    let steps = [
+        run("server", "task"),
+        say("It runs."),
+        say("It's fine."),
+        say("It's gone."),
+    ];
+    let asking = prompt("Start it", &steps);
+    let asking = start(&mut rig.sepulkit(&["prompt", &session, &asking]));
+    wait_until("the end of the turn", || {
+        fine(&rig, &["list"]).contains("  waits  ")
+    });
+    rig.hold("server");
+    let done = end(asking);
+    assert_eq!(
+        (done.code, &*done.out),
+        (0, "It runs.\n\nIt's fine.\n\n"),
+        "{done:?}"
+    );
+    assert_eq!(rig.ledger()["server"], (1, 0), "it still runs");
+    let [it] = &listed(&rig, &session).background[..] else {
+        panic!("only one is there");
+    };
+    assert_eq!(
+        (it.kind, it.awaited, it.silent, it.ended),
+        (BackgroundKind::Task, false, true, RUNS)
+    );
+    let list = fine(&rig, &["list"]);
+    assert!(
+        !list.contains("waits") && list.contains("1 in the background"),
+        "{list}"
+    );
+    // Once is enough.
+    std::thread::sleep(Duration::from_secs(5));
+    let shown = json(&rig, &["show", &session, "--all"]);
+    let turns = shown["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2, "{shown}");
+    let said = turns[1]["message"]["text"].as_str().unwrap();
+    let first = said.lines().next().unwrap();
+    assert!(first.starts_with("This has printed nothing for "), "{said}");
+    let how = format!("sepulkit running --stop {}", &it.id[30..]);
+    assert!(said.contains(&how), "{said}");
+
+    rig.release("server");
+    wait_until("the end of the server", || {
+        let shown = json(&rig, &["show", &session, "--all"]);
+        shown["turns"].as_array().unwrap().len() == 3
+    });
+    fine(&rig, &["wait", &session]);
+    let shown = fine(&rig, &["show", &session]);
+    assert!(shown.contains("It's gone."), "{shown}");
+}
+
+/// The agent waits in a call of its own for a task that hangs.
+#[test]
+fn an_agent_hears_that_its_task_hangs() {
+    let rig = Rig::new();
+    rig.start_host_with(&[(SILENCE, "2400")]);
+    let session = new_session(&rig);
+    rig.hold_aloud("tests");
+    rig.hold("waiting");
+    let steps = [
+        run("tests", "task"),
+        call("run", json!({ "id": "waiting" })),
+        say("They hang."),
+    ];
+    let asking = start(&mut rig.sepulkit(&["prompt", &session, &prompt("Test it", &steps)]));
+    wait_for(&rig, "waiting");
+    let id = listed(&rig, &session).background[0].id.clone();
+    let agent = |what: &str| {
+        let mut command = rig.sepulkit(&["running", what, &id[30..]]);
+        command.env(AGENT_MARK, "1").env(SESSION_MARK, &session);
+        start(&mut command)
+    };
+    let connections = || rig.log().matches("a client says hello").count();
+    let before = connections();
+    let waiting = agent("--wait");
+    wait_until("the agent waits", || connections() > before);
+    rig.hold("tests");
+    let waited = end(waiting);
+    assert_eq!(waited.code, 0, "{waited:?}");
+    assert!(
+        waited.out.starts_with("It's still running, but "),
+        "{waited:?}"
+    );
+    assert!(end(agent("--stop")).out.starts_with("Stopped: "));
+    rig.release("waiting");
+    let done = end(asking);
+    assert_eq!((done.code, &*done.out), (0, "They hang.\n\n"), "{done:?}");
+    let shown = json(&rig, &["show", &session, "--all"]);
+    let turns = shown["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 1, "{shown}");
+    let notes = shown.to_string();
+    let notes = notes.matches("This has printed nothing for ").count();
+    assert_eq!(notes, 1, "{shown}");
+    assert_eq!(rig.ledger()["tests"], (1, 0));
+    assert_eq!(listed(&rig, &session).background, []);
 }
 
 /// An agent uses the same commands, and hears nothing twice.

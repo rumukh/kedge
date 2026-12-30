@@ -875,6 +875,15 @@ async fn a_task_goes_on_after_its_call_and_says_how_it_ended() {
         assert_eq!(text(&outcome), expected);
         assert_eq!(fs::read_to_string(&file).unwrap().trim(), "first");
         assert_eq!(shell.ongoing().look(call).unwrap().output, "first\n");
+        let silence = shell.ongoing().silence_of(call).unwrap();
+        let [Part::Text(silence)] = &silence[..] else {
+            panic!("{silence:?}");
+        };
+        let start = format!("s: `{command}`\nfirst\nIt's still running");
+        assert!(silence.starts_with("This has printed nothing for "));
+        assert!(silence.contains(&start), "{silence}");
+        assert!(silence.contains(&format!("--stop {}\n", &id[id.len() - 6..])));
+        assert!(silence.ends_with(&*file.to_string_lossy()), "{silence}");
         assert_eq!(outcome.details["command"], command);
         assert_eq!(shell.ongoing().of(session.place(&shell).session), [call]);
 
