@@ -16,12 +16,13 @@ use std::{
 
 use sepulkit_core::{
     id::{ExecutionId, SessionId},
+    message::Part,
     tool::{Background, ToolOutcome},
 };
 use tokio::{sync::watch, time::sleep};
 use tokio_util::sync::CancellationToken;
 
-use super::output::{Collected, Output};
+use super::output::{Collected, Output, RECENT};
 use crate::process::{Limit, Stop};
 
 /// How many of them a session can have. The user sees all of them, and each one takes memory.
@@ -133,14 +134,19 @@ impl Ongoing {
     pub fn look(&self, call: ExecutionId) -> Option<Look> {
         let command = self.get(call)?;
         let output = command.output();
-        let used = command.used.load(Ordering::Relaxed);
         Some(Look {
             command: command.text.clone(),
             file: output.file().to_owned(),
-            output: output.recent(),
+            output: output.latest(RECENT),
             silence: output.silence(),
-            used: (used != UNKNOWN).then(|| Duration::from_millis(used)),
+            used: command.used(),
         })
+    }
+
+    /// What the agent has to know about a task that has done hardly anything for a long time.
+    pub fn silence_of(&self, call: ExecutionId) -> Option<Vec<Part>> {
+        let text = super::silence_of(&*self.get(call)?, &self.name_of(call)?);
+        Some(vec![Part::Text(text)])
     }
 
     /// Why this session can't have another one.
@@ -243,6 +249,12 @@ impl Watched {
     pub fn has_used(&self, time: Duration) {
         let time = u64::try_from(time.as_millis()).unwrap_or(UNKNOWN);
         self.used.store(time, Ordering::Relaxed);
+    }
+
+    /// See [`Look::used`].
+    pub fn used(&self) -> Option<Duration> {
+        let used = self.used.load(Ordering::Relaxed);
+        (used != UNKNOWN).then(|| Duration::from_millis(used))
     }
 
     /// Waits until its call should return without it, and says as what it goes on.

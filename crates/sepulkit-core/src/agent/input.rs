@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     id::{ExecutionId, GrantId, PromptId, RequestId},
-    message::{Picture, Usage, UserMessage},
+    message::{Part, Picture, Usage, UserMessage},
     model::{ModelError, ModelErrorKind, ModelInfo, ReplyEvent},
     tool::{CallCheck, ToolOutcome},
 };
@@ -108,6 +108,14 @@ pub enum Input {
         call: ExecutionId,
         outcome: ToolOutcome,
     },
+    /// A [task](crate::tool::Background::Task) has done hardly anything for a long time. It may hang, or
+    /// it never comes to an end, so the agent has to look. This only counts once: from then on, it
+    /// doesn't wait for the task any more.
+    BackgroundSilent {
+        call: ExecutionId,
+        /// What the agent gets to know.
+        parts: Vec<Part>,
+    },
     /// Somebody doesn't want it any more. Like for a call, it takes a moment until it has ended.
     StopBackground {
         call: ExecutionId,
@@ -157,6 +165,9 @@ pub struct Prompt {
     /// Only in notes of the agent itself: this has ended in the background, and the note says how.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Box<BackgroundEnd>>,
+    /// The same, but this goes on and is [silent](InBackground::is_silent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent: Option<ExecutionId>,
 }
 
 /// For whoever shows to the user what an agent hasn't heard yet.

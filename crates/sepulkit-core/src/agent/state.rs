@@ -106,6 +106,10 @@ pub struct InBackground {
     /// The rights with which it was set going, see [`Prompt::by`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub by: Vec<GrantId>,
+    /// It has done hardly anything for a long time, and the agent was told. Nobody waits for it any
+    /// more, but its end still wakes the agent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_silent: bool,
 }
 
 /// How often the conversation was [kept](super::keep) in the server's cache.
@@ -625,6 +629,10 @@ impl State {
             Some(turn) => turn.stop.is_some(),
             None => carried.paused,
         };
+        let mut background = carried.background.iter_mut();
+        if let Some(silent) = background.find(|it| Some(it.call) == prompt.silent) {
+            silent.is_silent = true;
+        }
         if prompt.delivery.is_note() {
             // It may have been a prompt until now. A note doesn't start anything.
             carried.next.take_if(|next| *next == prompt.id);
@@ -863,6 +871,7 @@ impl State {
                 turn: turn.map(|turn| turn.id),
                 details: ended.details.clone(),
                 by: all,
+                is_silent: false,
             });
         }
     }

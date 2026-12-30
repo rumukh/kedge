@@ -515,7 +515,9 @@ impl Job {
             | Self::StopBackground { reply, .. } => {
                 Answer::Reply(reply).send(hub, Err(fault.clone()));
             }
-            Self::AddFile(_, reply) => reply.send(Err::<(), _>(fault.clone())),
+            Self::AddFile(_, reply) | Self::ReadBackground(_, reply) => {
+                reply.send(Err::<(), _>(fault.clone()));
+            }
             Self::Prompt { answer, .. } => answer.send(hub, Err(fault.clone())),
             Self::Where(work) => work(Err(fault.clone())),
             // It finds out by itself.

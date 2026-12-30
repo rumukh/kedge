@@ -97,6 +97,8 @@ pub struct Host {
     pub linger: Duration,
     /// See [`Parts::forget`].
     pub forget: Duration,
+    /// See [`Parts::silence`].
+    pub silence: Duration,
     /// See [`Parts::keep_content`].
     pub keep_content: Duration,
     /// The clients that are connected.
@@ -217,6 +219,7 @@ impl Host {
             sessions: Sessions::default(),
             linger: parts.linger,
             forget: parts.forget,
+            silence: parts.silence,
             keep_content: parts.keep_content,
             connections: TaskTracker::new(),
             work,

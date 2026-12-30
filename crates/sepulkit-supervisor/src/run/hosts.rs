@@ -117,12 +117,15 @@ impl Hosts {
         });
     }
 
-    /// For a host that somebody else has started.
-    pub fn watch(&mut self, instance: Uuid, process: Process) {
+    /// For a host that somebody else has started. `may_end` as in [`Self::may_end`].
+    pub fn watch(&mut self, instance: Uuid, process: Process, may_end: bool) {
         if self.watched.contains_key(&instance) {
             return;
         }
-        let watched = Arc::<Watched>::default();
+        let watched = Arc::new(Watched {
+            may_end: may_end.into(),
+            ..Watched::default()
+        });
         self.watched.insert(instance, watched.clone());
         let (inbox, groups) = (self.inbox.clone(), self.groups.clone());
         // This forgets those that are done.
@@ -292,7 +295,7 @@ mod tests {
         let (mut hosts, mut events) = hosts();
         let (mut host, process) = idler();
         let instance = Uuid::new_v4();
-        hosts.watch(instance, process);
+        hosts.watch(instance, process, false);
         sleep(Duration::from_secs(1)).await;
         let looks = looks_at(&process);
         assert!(looks <= 1, "{looks} looks in a second");
@@ -307,13 +310,31 @@ mod tests {
         host.wait().unwrap();
     }
 
+    /// The last supervisor may have told it to end. If this one took that for a crash, it would also
+    /// end the commands that have just moved to the next host.
+    #[tokio::test]
+    async fn a_host_that_may_end_has_ended_in_order() {
+        for may_end in [true, false] {
+            let (mut hosts, mut events) = hosts();
+            let (mut host, process) = idler();
+            hosts.watch(Uuid::new_v4(), process, may_end);
+            host.kill().unwrap();
+            host.wait().unwrap();
+            let was_in_order = match next(&mut events).await {
+                Some(Event::Input(Input::Exited(_, end))) => end == End::Fine,
+                _ => panic!("it has heard something else"),
+            };
+            assert_eq!(was_in_order, may_end);
+        }
+    }
+
     /// If the next supervisor doesn't work, this one starts afresh, and watches all of them anew. The
     /// last one wouldn't know what they were told since then.
     #[tokio::test]
     async fn nobody_watches_a_host_twice() {
         let (mut hosts, mut events) = hosts();
         let (mut host, process) = idler();
-        hosts.watch(Uuid::new_v4(), process);
+        hosts.watch(Uuid::new_v4(), process, false);
         sleep(Duration::from_millis(100)).await;
         drop(hosts);
         assert!(next(&mut events).await.is_none());

@@ -261,6 +261,46 @@
       "text": "An image is missing."
     },
     {
+      "do": "stopBackground",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "command": "command-1"
+    },
+    {
+      "do": "stopBackground",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "command": null
+    },
+    {
+      "do": "showOutput",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "command": "command-1"
+    },
+    {
+      "do": "showOutput",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "command": null
+    },
+    {
+      "do": "hideEnd",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "command": "command-1"
+    },
+    {
       "do": "again",
       "session": {
         "host": "3k9q-example",
@@ -748,6 +788,7 @@
             "unsent": 1,
             "isRead": true,
             "isArchived": false,
+            "background": "nothing",
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -767,6 +808,7 @@
             "unsent": 1,
             "isRead": true,
             "isArchived": false,
+            "background": "nothing",
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -786,6 +828,7 @@
             "unsent": 1,
             "isRead": true,
             "isArchived": false,
+            "background": "nothing",
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -805,6 +848,7 @@
             "unsent": 1,
             "isRead": true,
             "isArchived": false,
+            "background": "runs",
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -824,6 +868,7 @@
             "unsent": 1,
             "isRead": true,
             "isArchived": false,
+            "background": "nothing",
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -843,6 +888,7 @@
             "unsent": 1,
             "isRead": false,
             "isArchived": false,
+            "background": "nothing",
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -862,6 +908,7 @@
             "unsent": 1,
             "isRead": true,
             "isArchived": true,
+            "background": "hasEnded",
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": null
@@ -881,6 +928,7 @@
             "unsent": 1,
             "isRead": true,
             "isArchived": false,
+            "background": "nothing",
             "changed": 1798500000000,
             "started": 1798400000000,
             "damage": "The file is damaged."
@@ -1024,6 +1072,31 @@
             "way": "hide"
           }
         ],
+        "background": {
+          "head": "2 in the background",
+          "canFold": true,
+          "canStopAll": true,
+          "commands": [
+            {
+              "id": "command-1",
+              "line": "npm run dev",
+              "about": "server",
+              "since": 1798500000000,
+              "isRunning": true,
+              "isStopping": true,
+              "output": "ready on port 5173"
+            },
+            {
+              "id": "command-2",
+              "line": "cargo test",
+              "about": "has ended with exit code 1",
+              "since": null,
+              "isRunning": false,
+              "isStopping": false,
+              "output": null
+            }
+          ]
+        },
         "waiting": [
           {
             "id": "prompt-1",
@@ -1062,6 +1135,7 @@
         "isGone": false,
         "isComing": false,
         "notes": [],
+        "background": null,
         "waiting": []
       }
     },

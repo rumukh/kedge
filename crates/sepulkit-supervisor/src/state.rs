@@ -202,6 +202,10 @@ pub struct Known {
     /// `None` while it's just being started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<Process>,
+    /// Where it takes over commands, as soon as it has said so. The next supervisor may need that
+    /// before it hears it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takes_commands: Option<PathBuf>,
 }
 
 /// A process. The system gives a number to others when it's free again, so there's the time of the

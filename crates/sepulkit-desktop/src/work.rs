@@ -28,8 +28,9 @@ use sepulkit_link::{
         Rights, STOP_PAIRING, StartPairing, StopPairing, TakenBack,
     },
     extension::{
-        self, FindFiles, FoundFiles, HOST, ImportSessions, MoveSession, ReadImage, SmallerImage,
-        StartSignIn, TrustFolder, UseModel,
+        self, BackgroundOutput, FindFiles, FoundFiles, HOST, ImportSessions, MoveSession,
+        ReadBackground, ReadImage, SmallerImage, StartSignIn, StopBackground, TrustFolder,
+        UseModel,
     },
     files,
     remote::key::DeviceId,
@@ -262,6 +263,17 @@ impl Link {
         let change = json!({ "type": "chat/turnCancelled", "turnId": turn, "duration": 0 });
         self.dispatch(chat, &action(change)).await.map(drop)
     }
+
+    /// Stops this in the background, or everything that goes on there. It takes a moment to end.
+    pub async fn stop_background(&self, chat: &str, id: Option<String>) -> Done {
+        let params = StopBackground {
+            channel: chat.to_owned(),
+            id,
+            by_agent: false,
+        };
+        let done = self.request::<Value>(extension::STOP_BACKGROUND, params);
+        done.await.map(drop)
+    }
 }
 
 /// Contents.
@@ -278,6 +290,16 @@ impl Link {
 
     pub async fn read(&self, params: ResourceReadParams) -> Result<ResourceReadResult, Failure> {
         self.request("resourceRead", params).await
+    }
+
+    /// The latest lines of something in the background.
+    pub async fn read_background(&self, chat: &str, id: &str) -> Result<String, Failure> {
+        let params = ReadBackground {
+            channel: chat.to_owned(),
+            id: id.to_owned(),
+        };
+        let output = self.request::<BackgroundOutput>(extension::READ_BACKGROUND, params);
+        Ok(output.await?.text)
     }
 
     /// An image for a conversation. If the host `is_far`, only as many pixels come as anybody can see,
