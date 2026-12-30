@@ -398,7 +398,10 @@ impl App {
             let rest = PATIENCE.saturating_sub(start.elapsed());
             match self.shows.recv_timeout(rest) {
                 Ok(json) => self.screen.take(serde_json::from_str(&json).unwrap()),
-                Err(RecvTimeoutError::Timeout) => panic!("waited too long for {what}"),
+                Err(RecvTimeoutError::Timeout) => {
+                    let panel: Vec<_> = nodes(&self.screen.panel).map(words_of).collect();
+                    panic!("waited too long for {what}. The panel says {panel:?}")
+                }
                 Err(RecvTimeoutError::Disconnected) => panic!("it has ended before {what}"),
             }
         }
@@ -2842,14 +2845,16 @@ async fn a_panel_works_on_the_phone() {
     // A second tap still means the last one.
     let second = app.screen.panel.question.clone().unwrap();
     app.does(&kit, answer(first.number, true));
-    let elsewhere = Did::Cell {
-        board: "field".into(),
-        row: 1,
-        column: 1,
-        is_long: false,
-    };
-    app.does(&kit, elsewhere);
-    app.wait_for_panel_words("Last: a tap on 1/1.");
+    app.does(
+        &kit,
+        Did::Cell {
+            board: "field".into(),
+            row: 0,
+            column: 0,
+            is_long: false,
+        },
+    );
+    app.wait_for_panel_words("Last: a tap on 0/0.");
     assert_eq!(app.screen.panel.question.as_ref(), Some(&second));
     app.does(&kit, answer(second.number, true));
     app.wait_for_panel_words("Last: nothing at all.");
@@ -2942,6 +2947,67 @@ async fn a_panel_works_on_the_phone() {
     assert_eq!(app.screen.problems, [""; 0]);
 }
 
+/// Writes down all keys.
+const PIANO: &str = r#"
+import { extension, text } from "sepulkit";
+
+export default extension({
+  name: "piano",
+  description: "Knows what was played.",
+  sessionState: { played: "" },
+  panels: {
+    main: {
+      title: "Piano",
+      view: ({ sessionState: it }) => text(`Played: ${it.played}.`),
+      onKey: (key, { sessionState: it }) => void (it.played += key),
+    },
+  },
+});
+"#;
+
+/// Nothing overtakes what somebody has done in a panel before it, however fast they are. That also goes for
+/// what has to wait: until the panel is open on the computer, or until there's a connection again.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_somebody_does_in_a_panel_arrives_in_order() {
+    let (server, line) = pair::server().await;
+    let (server, mut there, talk) = start_on(server.and_extensions()).await;
+    server.file("piano.ts", PIANO);
+    let steps = [publish("piano.ts"), say("It's live.")];
+    there.ask(&talk, &prompt("Make a piano", &steps)).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    let piano = app.open_panel(&talk, "Piano");
+    app.wait_for_panel_words("Played: .");
+    let mut played = String::new();
+    // More than 20 at once would be lost, and those before may still be on their way.
+    let mut play = |app: &App, keys: &str| {
+        for key in keys.chars() {
+            app.does(&piano, Did::Key { key: key.into() });
+        }
+        played += keys;
+        format!("Played: {played}.")
+    };
+    app.order(Order::ClosePanel {
+        panel: piano.clone(),
+    });
+    app.order(Order::OpenPanel {
+        panel: piano.clone(),
+    });
+    let expected = play(&app, "abcdefghij");
+    app.wait_for_panel_words(&expected);
+    let expected = play(&app, "klmnopqrst");
+    app.wait_for_panel_words(&expected);
+
+    line.set(Weather::Gone);
+    line.cut();
+    app.until("the end of the connection", |screen| {
+        (screen.hosts[0].connection != Connection::There).then_some(())
+    });
+    let expected = play(&app, "0123456789");
+    line.set(Weather::Fine);
+    app.wait_for_panel_words(&expected);
+    assert_eq!(app.screen.problems, [""; 0]);
+}
 /// Nobody has to wait for an extension while they write, and what they have written stays.
 #[tokio::test(flavor = "multi_thread")]
 async fn whatever_was_written_into_a_panel_stays_there() {

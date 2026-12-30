@@ -2,7 +2,7 @@
 //! in the loop of an agent. What they are and how they run is in [`sepulkit_extensions`].
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
     time::Duration,
@@ -68,8 +68,7 @@ pub struct Extensions {
     outlet: Arc<Outlet>,
     shown: Shown,
     once: Once,
-    /// The panels of clients that have come back and don't know the newest state yet.
-    returning: Mutex<HashSet<(ConnectionId, PanelKey)>>,
+    returning: Returning,
 }
 
 /// What it takes to have extensions, except for what every host has.
@@ -117,14 +116,8 @@ impl Extensions {
                 problem,
             }),
             once: Once::default(),
-            returning: Mutex::default(),
+            returning: Returning::default(),
         })
-    }
-
-    fn returning(&self) -> MutexGuard<'_, HashSet<(ConnectionId, PanelKey)>> {
-        self.returning
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// From now on, extensions can reach sessions.
@@ -253,6 +246,47 @@ impl sepulkit_extensions::Host for Outlet {
     }
 }
 
+/// A panel, and a client that has come back to it.
+type Visit = (ConnectionId, PanelKey);
+
+/// Clients that have come back don't know the newest state of a panel yet, and that comes first. So whatever
+/// they do there waits in the queue of the session. What comes after that must not overtake it, so it waits,
+/// too, until nothing of theirs is in there any more.
+#[derive(Clone, Default)]
+struct Returning(Arc<Mutex<HashMap<Visit, usize>>>);
+
+/// Something of a client is in the queue for as long as this is there.
+struct Queued(Returning, Visit);
+
+impl Returning {
+    fn lock(&self) -> MutexGuard<'_, HashMap<Visit, usize>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn come_back(&self, visit: Visit) -> Queued {
+        *self.lock().entry(visit.clone()).or_default() += 1;
+        Queued(self.clone(), visit)
+    }
+
+    /// `None` if there's nothing that this has to wait for.
+    fn queue(&self, visit: Visit) -> Option<Queued> {
+        *self.lock().get_mut(&visit)? += 1;
+        Some(Queued(self.clone(), visit))
+    }
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        let mut all = self.0.lock();
+        if let Some(count) = all.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                all.remove(&self.1);
+            }
+        }
+    }
+}
+
 /// Requests that a client repeats after a lost connection, although they must happen only once.
 #[derive(Default)]
 struct Once(Mutex<Requests>);
@@ -369,9 +403,12 @@ pub fn subscribe(host: &Arc<Host>, connection: ConnectionId, panel: Panel<'_>, t
 /// The same for a client that has come back. It still knows an older state.
 pub fn subscribe_again(host: &Arc<Host>, connection: ConnectionId, panel: Panel<'_>) {
     let (here, key, channel) = (host.clone(), key(panel), panel.uri());
-    let returning = (connection, key.clone());
-    host.extensions.returning().insert(returning.clone());
+    let queued = host
+        .extensions
+        .returning
+        .come_back((connection, key.clone()));
     with_place(host, key.session, move |place| {
+        let _queued = queued;
         let catch_up = |state: &PanelState| {
             here.hub
                 .catch_up(connection, &channel, &panel_changed(state))
@@ -392,7 +429,6 @@ pub fn subscribe_again(host: &Arc<Host>, connection: ConnectionId, panel: Panel<
                 });
             }
         }
-        here.extensions.returning().remove(&returning);
     });
 }
 
@@ -472,24 +508,25 @@ pub fn pass_on(
             } = rpc::params(params)?;
             let key = panel_key(&channel)?;
             let (session, mut reply) = (key.session, reply.take());
-            let is_returning = host
-                .extensions
-                .returning()
-                .contains(&(connection, key.clone()));
+            let queued = host.extensions.returning.queue((connection, key.clone()));
             let begin = move || {
                 answer_once(&here, &mut reply, id, || {
                     let done = all.event(&key, event, confirmed);
                     done.map(|done| done.map_err(fault)).boxed()
                 });
             };
-            match is_returning {
+            match queued {
                 // It may ask for something once more, and what has changed since comes before the
                 // answer to that.
-                true => {
+                Some(queued) => {
+                    let begin = move || {
+                        begin();
+                        drop(queued);
+                    };
                     let job = Job::Then(Box::new(begin));
                     host.sessions.send(host, session, job);
                 }
-                false => begin(),
+                None => begin(),
             }
         }
         link::RUN_COMMAND => {
@@ -851,6 +888,29 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[test]
+    fn nothing_overtakes_what_a_client_has_done_before() {
+        let returning = Returning::default();
+        let panel = PanelKey {
+            session: SessionId::new(),
+            extension: "piano".into(),
+            panel: "main".into(),
+        };
+        let visit = |client| (client, panel.clone());
+        let [back, other] = [1, 2];
+        assert!(returning.queue(visit(back)).is_none());
+        let coming = returning.come_back(visit(back));
+        let first = returning.queue(visit(back)).unwrap();
+        assert!(returning.queue(visit(other)).is_none());
+        drop(coming);
+        // It knows the newest state by now, but what it has done before that is still in the queue.
+        let second = returning.queue(visit(back)).unwrap();
+        drop(first);
+        assert!(returning.queue(visit(back)).is_some());
+        drop(second);
+        assert!(returning.queue(visit(back)).is_none());
+    }
 
     #[tokio::test]
     async fn a_repeated_request_never_runs_twice() {
