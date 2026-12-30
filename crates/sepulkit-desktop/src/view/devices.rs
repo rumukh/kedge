@@ -598,7 +598,11 @@ impl DevicesPage {
     /// How the last change on this host has ended, and what has ended with it.
     fn outcome(&self, id: &HostId, cx: &mut Context<Self>) -> Option<Div> {
         let change = self.changed.as_ref().filter(|change| change.host == *id)?;
-        let result = Self::result(Some(&change.result), cx);
+        let result = Self::result(Some(&change.result), cx).map(|line| {
+            let (Ok(text) | Err(text)) = change.result.clone();
+            let line = line.id("outcome").test_support();
+            div().child(line.role(Role::Label).aria_label(text))
+        });
         let Some(ended) = &change.ended else {
             return result;
         };
@@ -1016,17 +1020,28 @@ impl DevicesPage {
     /// The same for other devices. So a lost one can be locked out everywhere.
     fn elsewhere(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let hosts = self.hosts.read(cx).places();
-        let hosts = hosts.filter(|host| host.is_connected() && host.guests.is_some());
         let hosts: Vec<_> = hosts
-            .filter_map(|host| Some((host.id.clone(), host.place()?.to_owned())))
+            .filter_map(|host| {
+                let is_there = host.is_connected() && host.guests.is_some();
+                Some((host.id.clone(), host.place()?.to_owned(), is_there))
+            })
             .collect();
-        let sections = hosts.into_iter().map(|(id, name)| {
-            let guests = self.guests(&id, cx);
+        let sections = hosts.into_iter().filter_map(|(id, name, is_there)| {
+            let change = self.changed.as_ref().filter(|change| change.host == id);
+            // If something hasn't worked, that may be because the device isn't there any more.
+            if !is_there && change.is_none_or(|change| change.result.is_ok()) {
+                return None;
+            }
             let outcome = self.outcome(&id, cx);
-            section(cx)
+            let guests = match is_there {
+                true => self.guests(&id, cx),
+                false => Vec::new(),
+            };
+            let section = section(cx)
                 .child(Self::title(format!("Who gets in on {name}")))
                 .children(guests)
-                .children(outcome)
+                .children(outcome);
+            Some(section)
         });
         sections.collect()
     }

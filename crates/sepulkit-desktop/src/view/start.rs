@@ -265,7 +265,7 @@ impl Start {
         self.has_trusted = true;
         self.problem = None;
         let link = self.host(cx).link.clone();
-        let done = cx.background_spawn(async move { link.trust(&folder, true).await });
+        let done = cx.background_spawn(async move { link.trust_before_prompt(&folder).await });
         cx.spawn(async move |this, cx| {
             if let Err(problem) = done.await {
                 let _ = this.update(cx, |this, cx| {

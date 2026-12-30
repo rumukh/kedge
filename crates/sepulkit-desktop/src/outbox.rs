@@ -741,7 +741,7 @@ impl Destination {
             ))
         })?;
         if *is_trusted {
-            link.trust(folder, true).await?;
+            link.trust_with_prompt(folder).await?;
         }
         link.create(session, &uri).await?;
         link.subscribe(session, None).await?;
