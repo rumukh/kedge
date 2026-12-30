@@ -599,10 +599,10 @@ impl Driver {
             if is_there {
                 return;
             }
-            assert!(
-                start.elapsed() < self.patience,
-                "the prompt doesn't get the focus"
-            );
+            if start.elapsed() > self.patience {
+                self.picture("no-focus");
+                panic!("the prompt doesn't get the focus");
+            }
             self.wait(Duration::from_millis(5)).await;
         }
     }

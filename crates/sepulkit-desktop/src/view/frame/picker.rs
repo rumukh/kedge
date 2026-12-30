@@ -29,9 +29,8 @@ impl Frame {
         cx: &mut Context<Self>,
     ) {
         self.close_viewer(window, cx);
-        if let Some(open) = self.picker.take()
-            && open.placeholder == placeholder
-        {
+        let is_open = |open: &Picker| open.placeholder == placeholder;
+        if self.picker.as_ref().is_some_and(is_open) {
             return self.close_picker(window, cx);
         }
         let choices = cx.new(|cx| Choices::new(placeholder, choices, window, cx));
@@ -57,8 +56,11 @@ impl Frame {
     }
 
     fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.picker = None;
-        self.focus_pane(window, cx);
+        let picker = self.picker.take();
+        // Otherwise, somebody else has the keys by now.
+        if picker.is_some_and(|picker| picker.choices.read(cx).has_focus(window, cx)) {
+            self.focus_pane(window, cx);
+        }
         cx.notify();
     }
 

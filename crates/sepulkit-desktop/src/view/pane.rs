@@ -29,7 +29,7 @@ use sepulkit_panels::{Extensions, commands::Order};
 use sepulkit_transcript::{
     document::Position,
     gallery::Look,
-    view::{Scrolled, Transcript},
+    view::{self as transcript_view, Progressed, Scrolled, Transcript},
     want::Want,
 };
 
@@ -53,6 +53,7 @@ use crate::{
 
 mod background;
 mod composer;
+mod find;
 mod models;
 mod notes;
 mod orders;
@@ -62,6 +63,9 @@ mod waiting;
 
 /// How many turns come at first. The transcript asks for older ones when the user gets there.
 const TURNS: u32 = 10;
+
+/// A chat with more turns than this needs a lot of memory.
+const MOST_TURNS: usize = 100;
 
 /// How long the second Escape can take.
 const INTERRUPT: Duration = Duration::from_secs(2);
@@ -98,6 +102,9 @@ pub struct Pane {
     /// Only while there's no such session yet.
     start: Option<Entity<Start>>,
     transcript: Option<Entity<Transcript>>,
+    /// As long as the user looks for something in there, and what that was the last time.
+    finder: Option<find::Finder>,
+    sought: SharedString,
     /// Where the user was the last time, until the chat is there.
     place: Option<Position>,
     pub editor: Entity<Editor>,
@@ -258,6 +265,8 @@ impl Pane {
             focus: cx.focus_handle(),
             start: None,
             transcript: None,
+            finder: None,
+            sought: SharedString::default(),
             place: None,
             editor,
             when: None,
@@ -391,6 +400,7 @@ impl Pane {
         self.trouble = None;
         self.is_unsure = false;
         self.transcript = None;
+        self.finder = None;
         self.place = None;
         self.stopping = None;
         self.hidden.clear();
@@ -419,6 +429,14 @@ impl Pane {
     /// Whether nothing gets lost if this isn't here any more.
     pub fn can_close(&self, cx: &App) -> bool {
         self.is_blank(cx) && self.outbox.is_empty() && self.editor.read(cx).draft().is_empty()
+    }
+
+    /// Whether it has many more turns than the user would miss if it was opened again. That's so after a
+    /// search, because that has loaded all of them.
+    pub fn is_overlong(&self, cx: &App) -> bool {
+        let is_at_end = self.place(cx) == Some(None) && !self.is_finding();
+        let turns = self.state(cx).map_or(0, |chat| chat.turns.len());
+        is_at_end && turns > MOST_TURNS
     }
 
     /// `None` as long as nobody knows it.
@@ -530,6 +548,7 @@ impl Pane {
     fn has_gone(&mut self, cx: &mut Context<Self>) {
         self.trouble = Some(Trouble::Gone);
         self.transcript = None;
+        self.finder = None;
         self.look_for_obstacles(cx);
         if self.is_unsure {
             cx.emit(Event::NeverThere);
@@ -664,13 +683,15 @@ impl Pane {
         let moves = cx.subscribe(&transcript, |_, _, _: &Scrolled, cx| {
             cx.emit(Event::Scrolled);
         });
-        self._subscriptions.extend([wants, moves]);
+        let progress = cx.subscribe(&transcript, |_, _, _: &Progressed, cx| cx.notify());
+        self._subscriptions.extend([wants, moves, progress]);
         self.transcript = Some(transcript);
         self.tell_device(cx);
         self.tell_models(cx);
         self.tell_painters(cx);
         self.chat_changed(cx);
         self.learn_earlier_prompts(cx);
+        self.look_for_text(cx);
     }
 
     /// Each question in the conversation says on which device something would happen.
@@ -802,6 +823,17 @@ impl Pane {
                 })
                 .detach();
             }
+            Want::ReadForSearch(read) => {
+                let params = read.params(chat);
+                let content = cx.background_spawn(async move { link.read(params).await });
+                cx.spawn(async move |_, cx| {
+                    let content = content.await.map_err(|problem| problem.to_string());
+                    let _ = transcript.update(cx, |transcript, cx| {
+                        transcript.read_for_search(&read, content, cx);
+                    });
+                })
+                .detach();
+            }
             Want::Image(order) => {
                 let is_far = self.host(cx).device.is_some();
                 let read = {
@@ -877,7 +909,10 @@ impl Pane {
     }
 
     /// People press Escape for many reasons. So the first time only says what the second one does.
-    fn interrupt(&mut self, cx: &mut Context<Self>) {
+    fn interrupt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stop_finding(window, cx) {
+            return;
+        }
         let can_stop = self.turn(cx).is_some() && self.host(cx).can_change();
         if !can_stop || self.stopping.is_some() {
             return cx.propagate();
@@ -1225,7 +1260,12 @@ impl Pane {
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.focus.is_focused(window) && self.focus_handle(cx) != self.focus {
-            cx.defer_in(window, |this, window, cx| this.focus(window, cx));
+            cx.defer_in(window, |this, window, cx| {
+                // A key that came just then may have led somewhere else, such as to the search.
+                if this.focus.is_focused(window) {
+                    this.focus(window, cx);
+                }
+            });
         }
         let body = self.body(cx);
         let can_write = self.can_write(cx);
@@ -1263,11 +1303,31 @@ impl Render for Pane {
                 true => commands::CHAT,
                 false => commands::READ_ONLY,
             })
-            .on_action(cx.listener(|this, _: &commands::Interrupt, _, cx| this.interrupt(cx)))
+            .on_action(cx.listener(|this, _: &commands::Interrupt, window, cx| {
+                this.interrupt(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &commands::Leave, window, cx| {
+                if !this.stop_finding(window, cx) {
+                    cx.propagate();
+                }
+            }))
+            // The conversation itself would only let go of what's selected.
+            .capture_action(cx.listener(|this, _: &transcript_view::Leave, window, cx| {
+                if this.stop_finding(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_drag_move(cx.listener(|this, event, _, cx| this.files_moved(event, cx)))
             .on_file_drop_exit(cx.listener(|this, _, _, _| this.dropping = None))
             .child(Self::drop_area(cx))
-            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(body)
+                    .children(self.finder(cx)),
+            )
             .children(below)
     }
 }

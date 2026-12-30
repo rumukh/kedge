@@ -44,6 +44,9 @@ const LONGEST_PROBLEM: usize = 300;
 /// How much a question says about why it's asked.
 const LONGEST_REASON: usize = 10_000;
 
+/// Stands for something that's still on its way.
+pub(crate) const LOADING: &str = "Loading…";
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Status {
     /// The model is still writing what it should do.
@@ -601,7 +604,7 @@ impl Call {
                 let language = details.map(|_| Language::Json);
                 return body.add_code(Role::Values, &safe::code(text), language);
             }
-            Arguments::Coming => return body.add(Section::Input, note("Loading…")),
+            Arguments::Coming => return body.add(Section::Input, note(LOADING)),
             Arguments::Failed(why) => {
                 let text = format!("This couldn't be loaded: {why}");
                 return body.add(Section::Input, problem(&text));
@@ -684,7 +687,7 @@ impl Call {
                         continue;
                     }
                     match contents.get(&part.uri, part.nonce.as_deref(), part.size_hint) {
-                        Content::Coming => others.push(note("Loading…")),
+                        Content::Coming => others.push(note(LOADING)),
                         Content::Text(start, None) => add(&self.without_addresses(start)),
                         Content::Text(start, Some((missing, end))) => {
                             let (start, end) =

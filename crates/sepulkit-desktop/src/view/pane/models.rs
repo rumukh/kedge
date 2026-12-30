@@ -93,9 +93,12 @@ impl Pane {
     }
 
     fn close_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.models.menu = None;
+        let menu = self.models.menu.take();
         self.models.closed = Some(Instant::now());
-        self.focus_editor(window, cx);
+        // Otherwise, somebody else has the keys by now.
+        if menu.is_some_and(|menu| menu.choices.read(cx).has_focus(window, cx)) {
+            self.focus_editor(window, cx);
+        }
         cx.notify();
     }
 

@@ -44,7 +44,7 @@ use crate::{
     copilot::Copilot,
     devices,
     driver::{Driver, Part as Process, Test, play as play_with},
-    endurance, extensions, pictures,
+    endurance, extensions, finding, pictures,
     rig::{Rig, calls},
 };
 #[cfg(windows)]
@@ -464,6 +464,9 @@ pub fn play(part: &str) {
         "gone/after" => play_with(start_over),
         "reading" => play_with(read_while_the_host_restarts),
         "host" => play_with(while_the_host_restarts),
+        finding::PART => finding::play(),
+        finding::LONG_PART => finding::play_long(),
+        finding::PANEL_PART => finding::play_beside_a_panel(),
         #[cfg(windows)]
         "measure" => speed::play_measure(),
         #[cfg(windows)]
@@ -1823,6 +1826,21 @@ async fn change_settings(app: &mut Driver) {
     start(app).await;
     app.write("A prompt that says how large everything is.");
     let _runtime = install(app);
+    // A list is only open as long as it has the keys. Otherwise, it would take them away from the page
+    // at the first click.
+    let first = ("choice", 0_usize);
+    for list in ["ctrl-m", "f1"] {
+        app.press(list);
+        app.until_there(first).await;
+        app.press("ctrl-,");
+        app.until_dialog(true).await;
+        assert!(!app.is_there(first), "{list} is still open");
+        let middle = app.window(|window, _| window.viewport_size().width) * 0.5;
+        app.click_at(point(middle, px(45.0)), MouseButton::Left, 1);
+        app.press("escape");
+        app.until_dialog(false).await;
+        app.until_editor().await;
+    }
     app.press("ctrl-,");
     app.wait(Duration::from_millis(500)).await;
     if cfg!(windows) {
