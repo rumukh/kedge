@@ -29,6 +29,9 @@ const OVERWRITES: &str = "can remove commits from the server";
 const COMMITS: &str = "deletes commits that nothing else leads to";
 const CLOUD: &str = "changes things in the cloud without asking again";
 const AGENTS: &str = "stops what all agents are doing";
+/// The command that this is about is still checked.
+pub const LATER: &str = "makes this computer do something by itself later, where you don't see it. With \
+                         `sepulkit automation`, you would";
 
 // What only the user should do with Sepulkit itself. `sepulkit` refuses it when an agent calls, but it only
 // knows that from a variable.
@@ -685,8 +688,35 @@ const GROUPS: &[Group] = &[
             ("git", "gc --prune=now | gc --prune=all"),
         ],
     },
+    // Whoever agrees to a command doesn't always see that it isn't only for now. For that, there's
+    // `sepulkit automation`, which asks before anything repeats, and shows what's there and what it costs.
     Group {
-        does: "replaces everything that this computer does at certain times",
+        does: LATER,
+        is_remote: false,
+        is_guess: false,
+        rules: &[
+            ("schtasks", "/create | /change"),
+            (
+                "register-scheduledtask register-scheduledjob set-scheduledtask set-scheduledjob \
+                 enable-scheduledtask enable-scheduledjob",
+                "",
+            ),
+            ("at batch", "!-l !-r !-d !-c !-V"),
+            (
+                "systemctl",
+                "enable *.timer | start *.timer | reenable *.timer",
+            ),
+            (
+                "systemd-run",
+                "--on-calendar | --on-active | --on-boot | --on-startup | --on-unit-active \
+                 | --on-unit-inactive",
+            ),
+            ("launchctl", "load | bootstrap | submit"),
+        ],
+    },
+    Group {
+        does: "replaces everything that this computer does at certain times. With `sepulkit automation`, \
+               you'd see what comes later",
         is_remote: false,
         is_guess: false,
         rules: &[("crontab", "!-l !-r !-e !-V !-T")],

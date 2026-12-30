@@ -1453,7 +1453,11 @@ impl<'a> Walker<'a> {
         };
         if !is_only_a_test && let Some((culprit, does)) = rules::look_up(&name, &line, &around) {
             let culprit = format!("{shown} {culprit}");
-            return Err(format!("{} {does}.", trust::quote(culprit.trim())));
+            let reason = format!("{} {does}.", trust::quote(culprit.trim()));
+            if does != rules::LATER {
+                return Err(reason);
+            }
+            self.note(reason);
         }
         // Only the shell itself knows all of its functions, and none of the programs that it starts.
         let is_shell = [
