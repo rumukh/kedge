@@ -32,6 +32,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
+use sepulkit_link::memory;
 
 use crate::{
     contents::{self, Read},
@@ -234,10 +235,7 @@ impl Drop for Transcript {
         let document = std::mem::take(&mut self.document);
         let index = self.finding.as_mut().and_then(|it| it.take_index());
         if document.rows().len() > MANY_ROWS {
-            // If there's no thread for it, that's done here.
-            let _ = std::thread::Builder::new()
-                .name("free-transcript".into())
-                .spawn(move || drop((document, index)));
+            memory::free((document, index));
         }
     }
 }

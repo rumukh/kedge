@@ -39,6 +39,9 @@ windows-sys = { workspace = true, features = [
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process", "system"] }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2.192"
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

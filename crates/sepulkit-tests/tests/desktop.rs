@@ -84,6 +84,8 @@ mod wander;
 mod windows;
 
 fn main() {
+    // As the app itself does it.
+    sepulkit_link::memory::prepare();
     // With this, only the one test runs that's meant for the screen.
     #[cfg(windows)]
     if std::env::var_os(screen::ON_SCREEN).is_none() {

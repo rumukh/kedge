@@ -77,7 +77,8 @@ fn main() -> ExitCode {
         // Cargo doesn't always put all programs into the same folder.
         let probe = std::env::var_os("SEPULKIT_TEST_PROBE").map_or(probe, Into::into);
         let crash = place.folder.join("crash");
-        let leak = Leak::from_env(&probe);
+        let leak = Leak::from_env(&probe).map(Arc::new);
+        models.leak.clone_from(&leak);
         let real = Tools::new(Vec::new())?;
         let ongoing = real.ongoing().clone();
         ongoing.look_after(Duration::from_millis(300));

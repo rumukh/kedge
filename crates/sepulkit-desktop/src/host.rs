@@ -5,7 +5,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    mem, thread,
+    mem,
     time::{Duration, Instant},
 };
 
@@ -27,6 +27,7 @@ use sepulkit_link::{
     extension::{
         self, CONTEXT_TIER, DEFAULT_CONTEXT, HostState, SessionExtra, THINKING_LEVEL, Welcome,
     },
+    memory,
     remote::known,
 };
 use sepulkit_transcript::document::Document;
@@ -550,8 +551,7 @@ impl Host {
 /// Taking a long chat apart takes a while, and the window shouldn't wait for that.
 fn drop_elsewhere<T: Send + 'static>(old: Option<T>) {
     if let Some(old) = old {
-        // Without another thread, it happens right here.
-        let _ = thread::Builder::new().spawn(move || drop(old));
+        memory::free(old);
     }
 }
 

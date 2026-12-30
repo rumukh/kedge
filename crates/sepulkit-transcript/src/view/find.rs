@@ -17,6 +17,7 @@ use std::{
 
 use ahp_types::commands::ResourceReadResult;
 use gpui_kit::*;
+use sepulkit_link::memory;
 
 use super::Transcript;
 use crate::{
@@ -369,8 +370,7 @@ impl Transcript {
         {
             self.select_hit(hit);
         }
-        let index = finding.take_index();
-        cx.background_spawn(async move { drop(index) }).detach();
+        memory::free(finding.take_index());
         self.selection_changed(cx);
     }
 
