@@ -31,6 +31,7 @@ use crate::{
 
 mod anything;
 mod drawings;
+mod find;
 mod images;
 
 /// What an app has around the transcript.
@@ -110,6 +111,7 @@ impl<'a> User<'a> {
                 let is_reading = matches!(
                     want,
                     Want::Read(_)
+                        | Want::ReadForSearch(_)
                         | Want::Image(_)
                         | Want::LoadOlder { .. }
                         | Want::Open(_)

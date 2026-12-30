@@ -716,7 +716,7 @@ fn a_question_says_if_a_file_would_be_replaced() {
         arguments,
         "It's in another folder.",
     );
-    let title = "#? The agent wants to do this: Replace notes.md: It's in another folder.";
+    let title = "#? The agent wants to replace a file: It's in another folder.";
     assert_eq!(show(&Document::new(&chat.state))[1], title);
 }
 
@@ -1105,6 +1105,24 @@ fn a_position_is_right_after_a_restart() {
     chat.state.turns.remove(0);
     assert_eq!(Document::new(&chat.state).find_position(&gone), None);
     assert_eq!(before.position(1_000, 0.0), None);
+}
+
+/// Some models begin with an empty text. Then a group of steps has the number of that.
+#[test]
+fn a_position_in_a_group_is_right() {
+    let mut chat = Chat::default();
+    chat.prompt("Go");
+    chat.say("");
+    for name in ["a.png", "b.png", "c.png"] {
+        chat.look_at(name, &format!("x:/{name}"));
+    }
+    chat.end(1_000);
+    let document = Document::new(&chat.state);
+    assert!(show(&document)[2].contains("Strip"));
+    for row in 0..document.rows().len() {
+        let position = document.position(row, 0.25).unwrap();
+        assert_eq!(document.find_position(&position), Some((row, 0.25)));
+    }
 }
 
 /// Whatever happens in a chat, and however much of it comes at once.

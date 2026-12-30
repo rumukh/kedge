@@ -17,6 +17,7 @@ use sepulkit_link::extensions::{Place as Cell, PrivilegeKind};
 use super::{
     Transcript,
     board::Boards,
+    find::Ranges,
     icon::Icon,
     palette::{Class, Look, Palette},
     parts::Controls,
@@ -140,6 +141,9 @@ const NARROW: f32 = 24.0;
 pub struct State {
     /// The part of its text that's selected.
     pub selected: Option<Range<usize>>,
+    /// Those that the user is looking for, and the one where they are.
+    pub found: Ranges,
+    pub found_now: Option<Range<usize>>,
     /// What the keyboard has reached.
     pub current: Option<Spot>,
     /// Whether the buttons of a question count.
@@ -244,6 +248,16 @@ impl RowView {
         }
     }
 
+    /// Marks what the user has found in the text of this row, and what they've selected.
+    fn marked(&self, passage: Passage) -> Passage {
+        let palette = self.palette();
+        let found = self.state.found.iter().cloned();
+        found
+            .fold(passage, |passage, it| passage.mark(Some(it), palette.found))
+            .mark(self.state.found_now.clone(), palette.found_now)
+            .mark(self.state.selected.clone(), palette.selection)
+    }
+
     /// A text of this row that shows what's selected in it. It starts at this place in the text of
     /// the row.
     pub(super) fn passage(&self, text: &Rich, start: usize, look: &Look) -> Passage {
@@ -255,9 +269,8 @@ impl RowView {
             }
             _ => None,
         };
-        self.plain_passage(text, start, look)
-            .mark(current, palette.ring.opacity(0.35))
-            .mark(self.state.selected.clone(), palette.selection)
+        let passage = self.plain_passage(text, start, look);
+        self.marked(passage.mark(current, palette.ring.opacity(0.35)))
     }
 
     fn text(&self, text: &Rich, class: Class) -> Div {
@@ -755,9 +768,8 @@ impl RowView {
         // It says nothing bad then. So it goes first, because the title says what this is about.
         let can_go = line.what == What::Call(Status::Done);
         let has_note = !note.is_empty() && (!can_go || has_room());
-        let passage = Passage::new(text, runs, Place::new(&self.row, 0), &self.shared.texts)
-            .in_one_line(title.clone())
-            .mark(self.state.selected.clone(), palette.selection);
+        let passage = Passage::new(text, runs, Place::new(&self.row, 0), &self.shared.texts);
+        let passage = self.marked(passage.in_one_line(title.clone()));
         let chevron = line.is_open.map(|is_open| {
             let icon = if is_open { Icon::Open } else { Icon::Closed };
             self.icon(icon, palette.muted.opacity(0.7))
@@ -954,7 +966,7 @@ impl RowView {
             let changed = (from < end).then_some(start + from..start + end);
             passage = passage.mark(changed, color.opacity(0.22));
         }
-        let passage = passage.mark(self.state.selected.clone(), palette.selection);
+        let passage = self.marked(passage);
         self.boxed(is_first, is_last)
             .group("code")
             .child(sized(&look).w_full().pl(width).cursor_text().child(passage))

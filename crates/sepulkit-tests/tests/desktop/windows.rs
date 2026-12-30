@@ -42,20 +42,21 @@ use windows_sys::{
             },
             SystemServices::GUID_CONSOLE_DISPLAY_STATE,
             Threading::{
-                GetSystemTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-                PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW,
-                TerminateProcess, WaitForSingleObject,
+                GetCurrentThreadId, GetSystemTimes, OpenProcess, PROCESS_NAME_WIN32,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+                QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
             },
             WindowsProgramming::QueryProcessCycleTime,
         },
         UI::{
             Input::KeyboardAndMouse::{MOUSEEVENTF_MOVE, mouse_event},
             WindowsAndMessaging::{
-                DEVICE_NOTIFY_CALLBACK, EnumWindows, GA_ROOT, GetAncestor, GetClientRect,
-                GetForegroundWindow, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
-                GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-                SHOW_WINDOW_CMD, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER,
-                SetWindowPos, ShowWindow, WINDOWPLACEMENT, WM_APP, WM_CHAR, WM_CLOSE, WM_KEYDOWN,
+                DEVICE_NOTIFY_CALLBACK, EnumWindows, GA_ROOT, GUI_POPUPMENUMODE, GUITHREADINFO,
+                GetAncestor, GetClientRect, GetForegroundWindow, GetGUIThreadInfo,
+                GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+                GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SHOW_WINDOW_CMD,
+                SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+                ShowWindow, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CHAR, WM_CLOSE, WM_KEYDOWN,
                 WM_KEYUP, WindowFromPoint,
             },
         },
@@ -235,6 +236,26 @@ pub fn write(window: isize, text: &str) {
 /// A message that means nothing, except that something happens.
 pub fn nudge(window: isize) {
     unsafe { PostMessageW(window as HWND, WM_APP, 0, 0) };
+}
+
+/// A right click on some fields opens a menu of Windows itself. Its window does nothing else until
+/// somebody chooses something, and on a desktop that nobody sees, that would be never. So another
+/// thread closes it after a moment. Call this on the thread of the window.
+pub fn close_menus() {
+    let thread = unsafe { GetCurrentThreadId() };
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_millis(200));
+            let mut info = GUITHREADINFO {
+                cbSize: mem::size_of::<GUITHREADINFO>() as u32,
+                ..unsafe { mem::zeroed() }
+            };
+            let is_known = unsafe { GetGUIThreadInfo(thread, &raw mut info) } != 0;
+            if is_known && info.flags & GUI_POPUPMENUMODE != 0 {
+                unsafe { PostMessageW(info.hwndMenuOwner, WM_CANCELMODE, 0, 0) };
+            }
+        }
+    });
 }
 
 /// What a process has needed so far.

@@ -28,6 +28,7 @@ pub mod contents;
 pub mod diff;
 pub mod document;
 pub mod drawings;
+pub mod find;
 pub mod gallery;
 pub mod guard;
 pub mod link;

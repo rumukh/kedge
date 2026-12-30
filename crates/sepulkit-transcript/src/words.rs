@@ -36,7 +36,8 @@ pub fn count(number: usize, one: &str, many: &str) -> String {
     }
 }
 
-fn grouped(number: usize) -> String {
+/// `2,000`
+pub fn grouped(number: usize) -> String {
     let digits = number.to_string();
     let mut grouped = String::new();
     for (index, digit) in digits.char_indices() {

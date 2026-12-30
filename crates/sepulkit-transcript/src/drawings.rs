@@ -119,6 +119,13 @@ pub enum Shown {
 }
 
 impl Drawings {
+    pub fn off() -> Self {
+        Self {
+            is_off: true,
+            ..Self::default()
+        }
+    }
+
     pub fn painter(&self, language: &str) -> Option<&Painter> {
         self.painters.get(language).filter(|_| !self.is_off)
     }

@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     blocking,
     files::{self, explain},
-    irreversible::{Found, Language, Situation, why_ask},
+    irreversible::{Found, Language, Situation, Start, in_time, read_settings, why_ask},
     paths,
     process::{End, Launch, Limit, Outcome, Running, Stop, Variables, Watch, no_error_dialogs},
     shell::{OwnPrograms, variables},
@@ -249,27 +249,45 @@ impl Access {
     }
 
     /// Why the user has to be asked before this runs, because it can't be undone. `None` if it can
-    /// just run.
-    pub fn why_ask(&self, program: &str, arguments: &[String], folder: &Path) -> Option<String> {
+    /// just run. The input counts, too: some programs take commands from there.
+    pub fn why_ask(
+        &self,
+        program: &str,
+        arguments: &[String],
+        input: &str,
+        folder: &Path,
+    ) -> Option<String> {
         let mut command = quote(program);
         for argument in arguments {
             command.push(' ');
             command.push_str(&quote(argument));
         }
-        let project = paths::real(folder).unwrap_or_else(|_| folder.into());
-        why_ask(
-            &command,
-            &Situation {
-                // It's only about the words, and bash has the simplest way to write them.
-                language: Language::Bash,
-                project: &project,
-                scratch: None,
-                folder: &project,
-                variable: &|name| self.variables.get(name)?.to_str().map(Into::into),
-                own_settings: &self.own_settings.get(),
-                look: &Found::at,
-            },
-        )
+        if !input.is_empty() {
+            command.push_str(" <<< ");
+            command.push_str(&quote(input));
+        }
+        let (access, folder) = (self.clone(), folder.to_owned());
+        let check = move || {
+            let project = paths::real(&folder).unwrap_or(folder);
+            let variable = |name: &str| access.variables.get(name)?.to_str().map(Into::into);
+            why_ask(
+                &command,
+                &Situation {
+                    // It's only about the words, and bash has the simplest way to write them.
+                    language: Language::Bash,
+                    project: &project,
+                    session: &project,
+                    scratch: None,
+                    folder: &project,
+                    variable: &variable,
+                    start: &Start::of(&variable),
+                    own_settings: &access.own_settings.get(),
+                    look: &|path| Found::from(&project, path),
+                    read: &|path| read_settings(&project, path),
+                },
+            )
+        };
+        in_time(check).unwrap_or_else(Some)
     }
 
     /// Whether there's a program with this name.
@@ -752,15 +770,20 @@ mod tests {
     fn what_cannot_be_undone_is_found_without_a_shell() {
         let it = Folder::new(&[]);
         let project = it.folder.path().join("project");
-        let ask = |words: &str| {
+        let ask = |words: &str, input: &str| {
             let mut words = words.split(' ').map(ToOwned::to_owned);
             let program = words.next().unwrap();
-            it.access
-                .why_ask(&program, &words.collect::<Vec<_>>(), &project)
+            let words = words.collect::<Vec<_>>();
+            it.access.why_ask(&program, &words, input, &project)
         };
-        assert_eq!(ask("git push"), None);
-        assert_eq!(ask("git status"), None);
-        assert!(ask("git push --force").is_some());
-        assert!(ask("npm publish").is_some());
+        assert_eq!(ask("git push", ""), None);
+        assert_eq!(ask("git status", ""), None);
+        assert!(ask("git push --force", "").is_some());
+        assert!(ask("npm publish", "").is_some());
+        // Some programs take commands from their input.
+        assert_eq!(ask("bash -s", "echo \"it's fine\""), None);
+        assert_eq!(ask("git commit -F -", "git push --force"), None);
+        assert!(ask("bash -s", "echo \"it's fine\"\ngit push --force").is_some());
+        assert!(ask("psql -h db.example.com", "DROP TABLE a").is_some());
     }
 }

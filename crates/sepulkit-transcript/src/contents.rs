@@ -108,6 +108,21 @@ impl Contents {
         &self.known[&name]
     }
 
+    /// Whether it's still on its way, at least some of it.
+    pub fn is_coming(&self, name: &str) -> bool {
+        match self.known.get(name) {
+            Some(Content::Coming) => true,
+            // Its end comes after its start.
+            Some(Content::Text(_, Some((_, end)))) => end.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Nobody needs it any more.
+    pub fn forget(&mut self, name: &str) {
+        self.known.remove(name);
+    }
+
     /// The names of the contents that were asked for since the last time.
     pub fn take_used(&mut self) -> Vec<String> {
         std::mem::take(&mut self.used)

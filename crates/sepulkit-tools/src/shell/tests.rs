@@ -726,12 +726,9 @@ async fn a_command_says_what_was_stopped_with_it() {
         format!("Start-Process {program} -NoNewWindow -RedirectStandardOutput a {more}")
     };
     let ping = start("ping", "-ArgumentList '-n 100 127.0.0.1'");
-    let cmd = start("cmd", "-ArgumentList '/c ping -n 100 127.0.0.1' -PassThru");
-    // On a busy computer, it takes a while until it has started the other one.
-    let cmd = format!(
-        "$it = {cmd}; $child = \"Name='PING.EXE' and ParentProcessId=$($it.Id)\"; while (-not \
-         (Get-CimInstance Win32_Process -Filter $child)) {{ Start-Sleep -Milliseconds 50 }}"
-    );
+    // It ends once the other one has begun as well.
+    let cmd = start("cmd", "-ArgumentList '/c ping -n 100 127.0.0.1'")
+        + "; while (!(Get-Content a)) { Start-Sleep -Milliseconds 10 }";
     let is_told_to_end = format!("$it = {ping} -PassThru; Stop-Process $it");
     for shell in shells() {
         for (command, expected) in [
