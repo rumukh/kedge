@@ -49,8 +49,9 @@ use crate::{
 /// How long a new host waits for one that's about to end.
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
 
-/// How long everything that runs may take to stop. Sessions give up a little earlier.
-const LONGEST_END: Duration = Duration::from_secs(28);
+/// How long everything may take to stop, from the moment when the host has to end. That includes what
+/// [moves](heir::give) to the next host. Sessions give up a little earlier, and the supervisor later.
+const LONGEST_END: Duration = Duration::from_secs(31);
 
 /// If this can't be written, the disk is full or nobody may write there, and no host would work. In
 /// bytes.
@@ -409,18 +410,21 @@ fn run(
             }
         };
 
-        tokio::select! {
-            () = stop.cancelled() => {}
+        let heir = tokio::select! {
+            () = stop.cancelled() => None,
             () = wanted_by_system() => {
                 tracing::info!("the system wants the host to end");
                 host.handover.leave();
+                None
             }
             heir = wanted_by_supervisor => {
                 tracing::info!(?heir, "the supervisor wants the host to end");
-                if let Some(heir) = heir {
-                    heir::give(&host, &heir).await;
-                }
+                heir
             }
+        };
+        let until = Instant::now() + LONGEST_END;
+        if let Some(heir) = heir {
+            heir::give(&host, &heir).await;
         }
         stop.cancel();
         host.sessions.tell_all(|| Job::Stop);
@@ -428,7 +432,8 @@ fn run(
             let host = host.clone();
             work.spawn_blocking(move || {
                 host.imports.stop();
-                host.sessions.wait_until_empty(LONGEST_END)
+                let left = until.saturating_duration_since(Instant::now());
+                host.sessions.wait_until_empty(left)
             })
         };
         if !waiting.await.unwrap_or(false) {

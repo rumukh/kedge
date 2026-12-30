@@ -29,7 +29,7 @@ use crate::{
     extensions::notes,
     rig::{
         CLI, Follower, LAUNCHER, PROBE, Rig, SUPERVISOR, Talk, eventually, is_complete, text,
-        turn_started, wait_until,
+        wait_until,
     },
 };
 
@@ -371,47 +371,45 @@ async fn commands_go_on_in_the_next_version() {
     );
 }
 
-/// Somebody else has the file of a session for a moment, for example a backup. What has run in there for
-/// hours doesn't wait for that.
+/// The disk is busy, or a backup has the file of the session for a moment. What has run in there for hours
+/// doesn't wait for that. A call that's still waiting for its command does, and there's time for it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_command_goes_on_although_its_session_has_something_to_save() {
+async fn commands_go_on_although_it_takes_long_to_save_that() {
     let rig = Rig::supervised();
     rig.add_version("second", Flavour::Good);
     let mut client = start(&rig).await;
     let talk = client.new_session(&rig).await;
-    rig.hold("film");
-    let film = call("run", json!({ "id": "film", "background": "task" }));
-    let steps = [film, say("It takes hours."), say("It's ready.")];
-    client.ask(&talk, &prompt("Render it", &steps)).await;
-    rig.command("film").await;
-
+    for id in ["film", "tests"] {
+        rig.hold(id);
+    }
+    let steps = [
+        call("run", json!({ "id": "film", "background": "task" })),
+        call("run", json!({ "id": "tests", "shell": true })),
+        say("They run."),
+        say("Both have ended."),
+    ];
+    let both = prompt("Do both", &steps);
+    client.prompt(&talk, "both", &both).await.unwrap();
+    rig.command("tests").await;
     let file = rig.lock_file_of(&talk);
-    let later = {
-        let (link, chat) = (client.client.clone(), talk.chat.clone());
-        let prompt = turn_started("later", &prompt("Later", &[say("Here I am.")]));
-        tokio::spawn(async move { link.dispatch(&chat, &prompt).await })
-    };
-    wait_until("the trouble", || rig.log().contains("couldn't save a step"));
     let id = client.want_at_once("second").await;
-    wait_until("the move", || {
-        rig.log()
-            .contains("these commands go on in the next version")
+    wait_until("the film", || {
+        rig.log().contains("a command goes on in this version")
     });
+    tokio::time::sleep(Duration::from_secs(4)).await;
     drop(file);
     assert_eq!(client.end(id).await.problem, None);
-    later.await.unwrap().unwrap();
-    let turn = client.end_of(&talk, "later").await;
-    assert_eq!(text(&turn), "Here I am.");
-    assert_eq!(client.extra(&talk).background.len(), 1);
-    assert_eq!(rig.ledger()["film"], (1, 0));
-    rig.release("film");
-    let turn = |it: &Follower| it.chat(&talk).turns.get(2).cloned();
-    let turn = client.until("the end of the film", turn).await;
-    assert!(
-        turn.message.text.contains(" with exit code 0: "),
-        "{turn:?}"
-    );
-    assert_eq!(rig.ledger()["film"], (1, 1));
+    let turn = client.end_of(&talk, "both").await;
+    assert_eq!(text(&turn), "They run.");
+    assert_eq!(client.extra(&talk).background.len(), 2);
+    let film_and_tests = || ["film", "tests"].map(|id| rig.ledger()[id]);
+    assert_eq!(film_and_tests(), [(1, 0); 2]);
+    for id in ["film", "tests"] {
+        rig.release(id);
+    }
+    let are_through = |it: &Follower| it.extra(&talk).background.is_empty().then_some(());
+    client.until("the end of both", are_through).await;
+    assert_eq!(film_and_tests(), [(1, 1); 2]);
 }
 
 /// The owner of a server that nobody needs may change versions every day. If each host started to count

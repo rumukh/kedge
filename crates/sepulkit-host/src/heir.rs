@@ -55,12 +55,14 @@ use crate::{host::Host, session::Job};
 /// more, it gets another number.
 const FORMAT: u32 = 1;
 
-/// How long the old host gives its commands away. The supervisor ends it if it takes much longer.
-const LONGEST: Duration = Duration::from_secs(3);
+/// How long the old host gives its commands away. Usually, that's a matter of milliseconds. But if the
+/// computer is busy, for example because agents build something, a session can take seconds to save
+/// anything.
+const LONGEST: Duration = Duration::from_secs(10);
 
 /// How long its sessions have to let go of what they still wait for. It includes the last second that a
 /// command gets to end by itself.
-const LONGEST_LETTING_GO: Duration = Duration::from_secs(2);
+const LONGEST_LETTING_GO: Duration = Duration::from_secs(9);
 
 /// How long it may take to find out whether it works at all.
 const LONGEST_TRY: Duration = Duration::from_secs(3);
