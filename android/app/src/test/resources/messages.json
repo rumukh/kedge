@@ -79,12 +79,14 @@
       "session": {
         "host": "3k9q-example",
         "session": "ahp-session:/example"
-      }
+      },
+      "isUnsent": true
     },
     {
       "do": "list",
       "search": "two words",
-      "most": 50
+      "most": 50,
+      "isArchive": true
     },
     {
       "do": "lookInto",
@@ -156,6 +158,14 @@
     },
     {
       "do": "tryAgain",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "row": 4
+    },
+    {
+      "do": "copy",
       "session": {
         "host": "3k9q-example",
         "session": "ahp-session:/example"
@@ -366,6 +376,17 @@
       "text": "Half a thou"
     },
     {
+      "do": "moveDraft",
+      "from": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "to": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      }
+    },
+    {
       "do": "send",
       "session": {
         "host": "3k9q-example",
@@ -412,6 +433,11 @@
         "extension": "charts",
         "panel": "main"
       }
+    },
+    {
+      "do": "confirm",
+      "number": 1,
+      "isYes": true
     },
     {
       "do": "inPanel",
@@ -569,6 +595,7 @@
       },
       "what": {
         "is": "answer",
+        "number": 3,
         "isYes": true
       }
     },
@@ -616,6 +643,7 @@
           "connection": "connecting",
           "problem": null,
           "seen": 1798500000000,
+          "isForgotten": false,
           "version": "0.3.0",
           "alerts": "looking",
           "need": {
@@ -635,6 +663,7 @@
           "connection": "there",
           "problem": null,
           "seen": 1798500000000,
+          "isForgotten": false,
           "version": "0.3.0",
           "alerts": "on",
           "need": {
@@ -706,6 +735,7 @@
           "connection": "there",
           "problem": null,
           "seen": 1798500000000,
+          "isForgotten": false,
           "version": "0.3.0",
           "alerts": "tooOld",
           "need": {
@@ -735,6 +765,7 @@
           "connection": "away",
           "problem": "Nobody answers.",
           "seen": 1798500000000,
+          "isForgotten": false,
           "version": "0.3.0",
           "alerts": "away",
           "need": null
@@ -747,6 +778,7 @@
           "connection": "away",
           "problem": "Nobody answers.",
           "seen": 1798500000000,
+          "isForgotten": true,
           "version": "0.3.0",
           "alerts": "off",
           "need": null
@@ -759,6 +791,7 @@
           "connection": "lockedOut",
           "problem": null,
           "seen": 1798500000000,
+          "isForgotten": false,
           "version": "0.3.0",
           "alerts": "lockedOut",
           "need": null
@@ -768,6 +801,10 @@
     {
       "show": "hosts",
       "hosts": []
+    },
+    {
+      "show": "forgotten",
+      "host": "3k9q-example"
     },
     {
       "show": "list",
@@ -935,6 +972,7 @@
           }
         ],
         "more": 12,
+        "archived": 3,
         "isComing": true
       }
     },
@@ -1040,6 +1078,7 @@
         "trouble": "The session can't be shown.",
         "isGone": false,
         "isComing": true,
+        "since": 1781092800000,
         "notes": [
           {
             "text": "The folder isn't trusted.",
@@ -1134,6 +1173,7 @@
         "trouble": null,
         "isGone": false,
         "isComing": false,
+        "since": null,
         "notes": [],
         "background": null,
         "waiting": []
@@ -2210,7 +2250,7 @@
       }
     },
     {
-      "show": "panels",
+      "show": "extensions",
       "host": "3k9q-example",
       "panels": [
         {
@@ -2219,7 +2259,26 @@
           "title": "Charts",
           "canRefresh": true
         }
+      ],
+      "commands": [
+        {
+          "name": "charts.clear",
+          "title": "Remove all charts"
+        }
       ]
+    },
+    {
+      "show": "said",
+      "host": "3k9q-example",
+      "extension": "charts",
+      "text": "All are gone."
+    },
+    {
+      "show": "asks",
+      "host": "3k9q-example",
+      "number": 1,
+      "extension": "charts",
+      "question": "\"Remove all?\""
     },
     {
       "show": "panel",
@@ -2846,7 +2905,10 @@
         "problem": "The extension has crashed.",
         "isOld": true,
         "failed": "There's no such file.",
-        "question": "\"Delete all?\"",
+        "question": {
+          "number": 3,
+          "text": "\"Delete all?\""
+        },
         "isRefreshing": true,
         "hearsKeys": true,
         "fields": {
@@ -2882,6 +2944,10 @@
     },
     {
       "show": "checked"
+    },
+    {
+      "show": "copied",
+      "text": "cargo test"
     },
     {
       "show": "problem",

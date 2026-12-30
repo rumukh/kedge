@@ -36,6 +36,7 @@ class App : Application() {
                 override fun onStop(owner: LifecycleOwner) {
                     core.phone.save()
                     core.order(Order.Look(false))
+                    background.close()
                 }
             }
         ProcessLifecycleOwner.get().lifecycle.addObserver(look)

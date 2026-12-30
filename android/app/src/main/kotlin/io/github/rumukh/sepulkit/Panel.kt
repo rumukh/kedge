@@ -30,6 +30,13 @@ class Panel(val key: PanelKey, val pictures: Pictures, private val send: (Order)
         state = new
     }
 
+    /** Nothing of what the extension has drawn stays. */
+    fun clear() {
+        rows = Pieces(emptyList())
+        state = null
+        viewed = null
+    }
+
     fun view(image: Image) {
         viewed = Viewed(image, key.session)
     }

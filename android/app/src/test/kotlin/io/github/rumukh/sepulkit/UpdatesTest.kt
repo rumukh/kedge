@@ -1,8 +1,12 @@
 package io.github.rumukh.sepulkit
 
 import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.os.Looper
 import android.provider.Settings
+import androidx.core.content.edit
 import androidx.test.core.app.ApplicationProvider
 import com.sun.net.httpserver.HttpServer
 import java.net.InetAddress
@@ -25,7 +29,7 @@ class UpdatesTest {
     private val context = ApplicationProvider.getApplicationContext<Application>()
     private val server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0)
     private val address = "http://127.0.0.1:${server.address.port}"
-    private val updates = Updates(context, "$address/latest", "0.5.0")
+    private var updates = Updates(context, "$address/latest", "0.5.0")
 
     /** What the server says for each path. */
     private val answers = mutableMapOf<String, Pair<Int, ByteArray>>()
@@ -106,7 +110,7 @@ class UpdatesTest {
             listOf(
                 release("v0.5.0", app(1_000, hash)),
                 release("v0.4.9", app(1_000, null)),
-                // The app comes a few minutes after everything else.
+                // The one of 0.6.0 has never come.
                 release("v0.6.0", """{ "name": "SHA256SUMS", "size": 1, "browser_download_url": "x" }"""),
             )) {
             answer("/latest", other)
@@ -140,6 +144,50 @@ class UpdatesTest {
         }
         assertEquals(context.packageName, installer.mySessions.single().appPackageName)
         waitForAnswer()
+    }
+
+    /** This is how 0.6.1 has written it down, so nobody may change these words. */
+    @Test
+    fun `what the user has chosen in an earlier version still counts`() {
+        context.getSharedPreferences("wishes", Context.MODE_PRIVATE).edit(commit = true) {
+            putString("asks", "Always").putString("hears", "AtOnce")
+            putString("skipped", "0.7.0").putBoolean("lostKey", true)
+        }
+        val wishes = Wishes(context)
+        assertEquals(Asks.Always to Hears.AtOnce, wishes.asks to wishes.hears)
+        assertEquals("0.7.0" to true, wishes.skipped to wishes.hasLostKey)
+    }
+
+    @Test
+    fun `only a version for tests gives way to one with another key`() {
+        answer("/latest", release("v0.6.0", app(1_000, null)))
+        for ((version, page) in listOf("0.6.0-ci.6" to "$address/about", "0.5.0" to null)) {
+            updates = Updates(context, "$address/latest", version)
+            later()
+            val state = refuse(PackageInstaller.STATUS_FAILURE_CONFLICT)
+            assertEquals(page, state.page)
+            assertEquals(page != null, "remove this app" in state.problem)
+        }
+    }
+
+    /** Once that begins in somebody's country, no later version could tell them any more. */
+    @Test
+    fun `the user hears what to do if Google doesn't know the developer`() {
+        answer("/latest", release("v0.6.0", app(1_000, null)))
+        for ((why, word) in listOf(0 to "Developer options", 1 to "no connection", 2 to "Developer options")) {
+            later()
+            val state = refuse(PackageInstaller.STATUS_FAILURE_ABORTED) {
+                putExtra("android.content.pm.extra.DEVELOPER_VERIFICATION_FAILURE_REASON", why)
+            }
+            assertTrue(state.problem, word in state.problem)
+        }
+    }
+
+    /** Android doesn't install it, and says why. */
+    private fun refuse(status: Int, more: Intent.() -> Unit = {}): Updates.State.Failed {
+        val answer = Intent("installed").setPackage(context.packageName)
+        context.sendBroadcast(answer.putExtra(PackageInstaller.EXTRA_STATUS, status).apply(more))
+        return waitFor<Updates.State.Failed>() as Updates.State.Failed
     }
 
     @Test

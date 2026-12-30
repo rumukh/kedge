@@ -150,8 +150,7 @@ impl Core {
     }
 
     fn start_changed(&mut self, session: &SessionKey) {
-        let saved = self.desk(session).pack();
-        self.store.save_draft(saved);
+        self.save_desk(session);
         self.list_news.note();
         if let Some(talk) = self.talk(session) {
             talk.about.note();

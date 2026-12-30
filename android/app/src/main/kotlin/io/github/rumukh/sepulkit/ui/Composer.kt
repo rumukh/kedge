@@ -73,26 +73,28 @@ fun Composer(
             .debounce(PAUSE)
             .collect { conversation.save() }
     }
-    Column(Modifier.fillMaxWidth().background(look.background)) {
-        HorizontalDivider(color = look.border)
-        about.onlyWatched?.let {
-            val padding = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
-            return@Column Column(padding, Arrangement.spacedBy(12.dp)) {
-                about.background?.let { InBackground(it, conversation, canStop = false) }
-                Text(it, style = look.small)
+    OnFloor {
+        Column(Modifier.fillMaxWidth().background(look.background)) {
+            HorizontalDivider(color = look.border)
+            about.onlyWatched?.let {
+                val padding = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                return@Column Column(padding, Arrangement.spacedBy(12.dp)) {
+                    about.background?.let { InBackground(it, conversation, canStop = false) }
+                    Text(it, style = look.small)
+                }
             }
-        }
-        Column(
-            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-            Arrangement.spacedBy(6.dp),
-        ) {
-            // For a new session, they're above this, where there's more room.
-            if (!about.isNew) {
-                about.notes.forEach { NoteView(it, conversation, chooseModel, chooseFolder) }
+            Column(
+                Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                Arrangement.spacedBy(6.dp),
+            ) {
+                // For a new session, they're above this, where there's more room.
+                if (!about.isNew) {
+                    about.notes.forEach { NoteView(it, conversation, chooseModel, chooseFolder) }
+                }
+                about.background?.let { InBackground(it, conversation, canStop = true) }
+                about.waiting.forEach { WaitingPrompt(it) { conversation.takeBack(it) } }
+                Field(conversation, about, attaching, chooseModel)
             }
-            about.background?.let { InBackground(it, conversation, canStop = true) }
-            about.waiting.forEach { WaitingPrompt(it) { conversation.takeBack(it) } }
-            Field(conversation, about, attaching, chooseModel)
         }
     }
 }

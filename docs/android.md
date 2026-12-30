@@ -21,14 +21,24 @@ needs for that is in [Sepulkit on a server](server.md).
 
 - **What needs you comes first,** in the list and in the notifications. A tap leads straight to the
   question. "Allow" only works once you've seen all of it.
-- **Hold a session** to rename it, to mark it as new, to put it away or to delete it. A search also finds
-  what's in the archive.
-- **Without a connection,** you can still write, add pictures and start sessions. That goes out as soon
-  as a computer is there again, and only once.
+- **Hold a session** to rename it, to mark it as new, to put it away or to delete it. The archive is at the
+  end of the list, and a search also finds what's in there.
+- **Without a connection,** you can still read the last ten conversations that you've opened, write, add
+  pictures and start sessions. What you've sent goes out as soon as a computer is there again, and only
+  once.
 - **After a restart of a PC,** the phone only reaches it once Sepulkit is open there. With "Start with
   Windows" in its settings, signing in is enough.
-- **Panels of extensions** are behind the puzzle piece of a conversation. Hold a cell of a board for what a
-  right click does on a computer. If a panel wants keys, it has a button for the keyboard.
+- **Share a link, a text or a screenshot** from another app with Sepulkit, and choose the session it's
+  for. It's in what you're writing there then, and nothing is sent before you do that.
+- **A server or a long job** that an agent has started goes on in the background. It's above the prompt, with
+  what it prints and a button that stops it.
+- **Copy** code with the button above it, and all of an answer with the one below it. By selecting, you only
+  get what's on the screen.
+- **If somebody deletes a session** while you write in it, your text is still there. It's in the list as not
+  sent, and can go to another session.
+- **Panels of extensions** are behind the puzzle piece of a conversation, and so are their commands, such
+  as `/todo.add Buy milk`. Hold a cell of a board for what a right click does on a computer. If a panel
+  wants keys, it has a button for the keyboard.
 - **How you hear from your agents** is your choice, in the settings: at once, within a quarter of an
   hour, or not at all while the app is closed. "At once" needs a small notification that's always there,
   because Android ends such an app otherwise. No push service of anybody is involved. Some phones, such
@@ -38,8 +48,9 @@ needs for that is in [Sepulkit on a server](server.md).
   unlocked in the last five minutes. That's in the settings, too.
 - **A later version:** the settings can look for one, and only do that when you want it. If a computer
   has a later version than the app, the list says so.
-- **A lost phone** is locked out with `sepulkit devices revoke NAME` on the computer. If it wasn't
-  locked, read [A lost device](server.md#a-lost-device).
+- **A lost phone** is locked out with `sepulkit devices revoke NAME` on the computer. As soon as the phone
+  notices that, it forgets everything that it knows from that computer. It also does that if it can't reach
+  a computer for two weeks. If it wasn't locked, read [A lost device](server.md#a-lost-device).
 
 The rest of this page is for whoever works on the app.
 

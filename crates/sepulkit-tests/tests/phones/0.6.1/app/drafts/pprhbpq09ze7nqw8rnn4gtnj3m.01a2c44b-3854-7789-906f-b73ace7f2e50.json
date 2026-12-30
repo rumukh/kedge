@@ -1,0 +1,38 @@
+{
+  "session": {
+    "host": "pprhbpq09ze7nqw8rnn4gtnj3m",
+    "session": "ahp-session:/01a2c44b-3854-7789-906f-b73ace7f2e50"
+  },
+  "chat": "ahp-chat:/01a2c44b-3854-7789-906f-b73ace7f2e50",
+  "draft": {
+    "prompt": [],
+    "selection": {
+      "anchor": 0,
+      "head": 0
+    },
+    "sent": [
+      {
+        "id": "01a2c44b-ad71-73bc-83d8-c25372e5d2bb",
+        "prompt": [
+          {
+            "text": "A new session that waits"
+          }
+        ]
+      }
+    ]
+  },
+  "outbox": [
+    {
+      "id": "01a2c44b-ad71-73bc-83d8-c25372e5d2bb",
+      "name": "01a2c44b-ad71-73bc-83d8-c25372e5d2bb",
+      "what": "new",
+      "when": "now"
+    }
+  ],
+  "start": {
+    "folder": "C:\\Users\\ada\\website",
+    "has_declined": true,
+    "has_trusted": false,
+    "model": null
+  }
+}
