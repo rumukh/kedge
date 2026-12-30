@@ -888,12 +888,13 @@ impl Pane {
                     _ => None,
                 };
                 let session = self.key.session.clone();
+                let on = self.own_choice(true, cx);
                 let done = cx.background_spawn(async move {
                     match (action, cursor) {
                         (Some(action), _) => link.dispatch(&chat, &action).await.map(drop),
                         (None, Some(cursor)) => link.load_older(&chat, &cursor).await,
                         // The host answers this question and all others with yes.
-                        (None, None) if is_all => link.allow_all(&session, Some(true)).await,
+                        (None, None) if is_all => link.allow_all(&session, on).await,
                         (None, None) => link.sign_in(None).await,
                     }
                 });
