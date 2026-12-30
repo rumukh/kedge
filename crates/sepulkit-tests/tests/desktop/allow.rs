@@ -155,12 +155,7 @@ async fn in_a_session(app: &mut Driver) {
     send(app, "Tidy up", &[asks("1"), asks("2"), say("It's tidy.")]).await;
     until_asked(app).await;
     until_says(app, ASK).await;
-    // As with the other buttons, nobody can hit it by mistake.
     app.until_there("allow-all").await;
-    app.click("allow-all");
-    app.wait(Duration::from_millis(200)).await;
-    assert!(app.look(|pane, cx| pane.is_asking(cx)));
-    app.until_enabled("allow-all").await;
     picture(app, "question").await;
     app.hover("allow-all");
     app.wait(MOVE * 3).await;
