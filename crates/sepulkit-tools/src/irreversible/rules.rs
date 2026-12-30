@@ -876,10 +876,36 @@ const VALUES: &[(&str, &str)] = &[
     ),
     ("gsutil", "-o -h -u -x"),
     (
-        "curl",
-        "-X -H -d -b -c -o -u -A -e -F -T -m -w --request --header --data --data-raw \
-         --data-binary --json --cookie --cookie-jar --output --user --user-agent --form \
-         --max-time --write-out --upload-file",
+        "curl curlie",
+        "-X -H -d -b -c -o -u -A -e -F -T -m -w -D -E -K -U -x -r -C -z -y -Y -Q -P --request \
+         --header --data --data-raw --data-binary --data-ascii --data-urlencode --json --cookie \
+         --cookie-jar --output --output-dir --user --user-agent --referer --form --form-string \
+         --max-time --write-out --upload-file --dump-header --cert --cert-type --key --key-type \
+         --pass --cacert --capath --ciphers --config --proxy --proxy-user --proxy-header --noproxy \
+         --preproxy --socks4 --socks5 --socks5-hostname --range --continue-at --time-cond \
+         --limit-rate --rate --speed-limit --speed-time --connect-timeout --retry --retry-delay \
+         --retry-max-time --max-redirs --max-filesize --resolve --connect-to --interface \
+         --local-port --dns-servers --url-query --unix-socket --abstract-unix-socket --aws-sigv4 \
+         --oauth2-bearer --stderr --trace --trace-ascii --netrc-file --variable",
+    ),
+    (
+        "wget",
+        "-O -o -a -i -P -e -t -T -w -Q -U -l -A -R -D -I -X -B --output-document --output-file \
+         --append-output --input-file --directory-prefix --execute --tries --timeout --wait \
+         --quota --limit-rate --user --password --user-agent --referer --header --method \
+         --body-data --body-file --post-data --post-file --ca-certificate --certificate \
+         --private-key --load-cookies --save-cookies --base --level --accept --reject --domains",
+    ),
+    (
+        "http https xh",
+        "-a --auth -A --auth-type --bearer --session --session-read-only -o --output -p --print \
+         --pretty -s --style --format-options --timeout --proxy --verify --cert --cert-key \
+         --max-redirects --interface --resolve",
+    ),
+    (
+        "oras",
+        "-u --username -p --password --config --registry-config -a --annotation --annotation-file \
+         --artifact-type --concurrency",
     ),
     (
         "kubectl oc",
@@ -953,7 +979,7 @@ const DESTINATIONS: &[(&str, &[&str], ByName)] = &[
     ("podman buildah", &["-t", "--tag"], ByName::Last),
     ("skopeo crane gcrane regctl helm", &[], ByName::Last),
     (
-        "npm pnpm yarn bun lerna nx changeset changesets np rush",
+        "npm pnpm yarn bun lerna nx rush",
         &["--registry"],
         ByName::Never,
     ),
@@ -1212,11 +1238,17 @@ pub fn is_only_a_test(program: &str, arguments: &[String]) -> bool {
         "robocopy" => arguments.iter().any(|it| it.eq_ignore_ascii_case("/l")),
         _ => false,
     };
+    const OFF: [&str; 5] = ["false", "none", "no", "off", "0"];
+    let nexts = arguments.iter().skip(1).map(Some).chain([None]);
     is_shorthand
-        || arguments.iter().any(|argument| {
+        || arguments.iter().zip(nexts).any(|(argument, next)| {
             let argument = argument.to_lowercase();
+            // `--dry-run false`
+            if next.is_some_and(|next| OFF.contains(&&**next)) {
+                return false;
+            }
             match argument.split_once(['=', ':']) {
-                Some(("--dry-run", value)) => !["false", "none", "no", "off", "0"].contains(&value),
+                Some(("--dry-run", value)) => !OFF.contains(&value),
                 Some(("-whatif", value)) => value == "true",
                 _ => [
                     "--dry-run",
@@ -1244,7 +1276,7 @@ fn asks_for_help(program: &str, arguments: &[String]) -> bool {
     ["-h", "-help", "-?", "/?"].contains(&last) && !OTHERS.split(' ').any(|it| it == program)
         || last == "--help"
         || last == "help" && program == "aws"
-        || last == "--version" && arguments.len() == 1
+        || ["--version", "-V"].contains(&last) && arguments.len() == 1
 }
 
 /// Whether a program for disks only shows what's on one.
@@ -1282,6 +1314,7 @@ fn is_told_to_try(arguments: &[String], variable: &dyn Fn(&str) -> Option<String
     const OPTIONS: [&str; 5] = ["--check", "--list", "--status", "--diff", "--plan"];
     const WORDS: [&str; 7] = ["help", "status", "logs", "plan", "diff", "check", "list"];
     const VARIABLES: [&str; 2] = ["DRY_RUN", "DRYRUN"];
+    const PLACES: [&str; 4] = ["ENV", "ENVIRONMENT", "STAGE", "TARGET"];
     let is_on = |value: &str| ["1", "true", "yes", "on", "y"].contains(&&*value.to_lowercase());
     // `gh workflow run x -f dry_run=true` as well.
     let is_set = |argument: &String| {
@@ -1301,19 +1334,23 @@ fn is_told_to_try(arguments: &[String], variable: &dyn Fn(&str) -> Option<String
         // With something behind it, it's the one that gets deployed.
         || arguments.last().is_some_and(|last| last == "--version")
         || names.any(|name| variable(name).is_some_and(|value| is_on(&value)))
+        // `ENV=local ./deploy.sh`
+        || PLACES.iter().any(|name| variable(name).is_some_and(|value| value == "local"))
+            && !arguments.iter().any(|it| is_the_real_thing(named("", it).1))
 }
 
 /// Whether what's published only gets to a registry for tests, to one in the user's own network, or
 /// into a folder. All places that are named have to be like that.
 fn stays_private(program: &str, words: &[&str], arguments: &[String], around: &Around) -> bool {
-    const ENDS: [&str; 4] = [".local", ".lan", ".internal", ".home.arpa"];
-    let is_private = |host: &str| {
-        let address = host.parse::<Ipv4Addr>();
-        is_this_computer(host)
-            || address.is_ok_and(|address| address.is_private())
-            || ENDS.iter().any(|end| host.ends_with(end))
-            || host == "test.pypi.org"
-    };
+    /// What `podman` puts into a file or a folder.
+    const FILES: [&str; 6] = [
+        "docker-archive:",
+        "oci-archive:",
+        "docker-daemon:",
+        "containers-storage:",
+        "oci:",
+        "dir:",
+    ];
     let mut known = DESTINATIONS.iter();
     let known = known.find(|(names, ..)| names.split(' ').any(|name| name == program));
     let Some((_, options, by_name)) = known else {
@@ -1339,20 +1376,35 @@ fn stays_private(program: &str, words: &[&str], arguments: &[String], around: &A
         options.contains(&"--source") && (place.contains(['/', '\\']) || place.starts_with('.'))
     };
     // `192.168.1.5:5000/app`
-    let registry = |image: &str| {
-        let (registry, _) = image.split_once('/')?;
-        registry.split(':').next().map(is_private)
-    };
+    let has_registry = |image: &str| image.contains('/') && is_private(computer(image));
     let is_fine = |place: &String| match host(place) {
         Some(host) => is_private(host),
         None if is_node => false,
         None => {
             ["testpypi", "test"].contains(&place.as_str())
                 || is_folder(place)
-                || registry(place).unwrap_or(false)
+                || has_registry(place)
+                || !matches!(by_name, ByName::Never)
+                    && FILES.iter().any(|start| place.starts_with(start))
         }
     };
     !places.is_empty() && places.iter().all(is_fine)
+}
+
+/// Whether only this computer or the user's own network has it, or everybody knows that it's for tests.
+fn is_private(host: &str) -> bool {
+    const ENDS: [&str; 4] = [".local", ".lan", ".internal", ".home.arpa"];
+    let address = host.parse::<Ipv4Addr>();
+    is_this_computer(host)
+        || address.is_ok_and(|address| address.is_private())
+        || ENDS.iter().any(|end| host.ends_with(end))
+        || host == "test.pypi.org"
+}
+
+/// The computer in `https://host:80/x`, `host:80/x` or `host`.
+fn computer(address: &str) -> &str {
+    let start = address.split('/').next().unwrap_or_default();
+    host(address).unwrap_or_else(|| start.split(':').next().unwrap_or_default())
 }
 
 /// Whether a text in GraphQL has a field such as `deleteIssue`. What's in quotes is only a text.
@@ -1465,10 +1517,19 @@ fn concerns_only_this_computer(program: &str, arguments: &[String], is_script: b
     for argument in arguments {
         let previous = mem::replace(&mut before, argument);
         let (name, given) = named(previous, argument);
-        // Those with a space in them are texts.
-        if argument.contains(' ') {
+        // Those with a space in them are texts. A server that listens everywhere is no target.
+        if argument.contains(' ') || is_script && given.contains("0.0.0.0") {
             continue;
         }
+        if is_script && is_the_real_thing(given) {
+            return false;
+        }
+        // `--local`, and `-Local` in PowerShell
+        is_here |= is_script
+            && is_option(argument)
+            && argument
+                .trim_start_matches('-')
+                .eq_ignore_ascii_case("local");
         let is_target = is_about_the_target(name);
         match host(given) {
             Some(host) if is_this_computer(host) => is_here |= is_target,
@@ -1489,6 +1550,11 @@ fn concerns_only_this_computer(program: &str, arguments: &[String], is_script: b
     is_here
 }
 
+fn is_the_real_thing(name: &str) -> bool {
+    let names = ["prod", "production", "live", "staging"];
+    names.iter().any(|it| it.eq_ignore_ascii_case(name))
+}
+
 /// The addresses that a client for the web gets, or `None` if it's another program.
 fn addresses<'a>(program: &str, arguments: &'a [String]) -> Option<Vec<&'a str>> {
     let mut words = words(program, arguments);
@@ -1507,10 +1573,9 @@ fn addresses<'a>(program: &str, arguments: &'a [String]) -> Option<Vec<&'a str>>
         }
         "invoke-restmethod" | "invoke-webrequest" => {
             let parameters = Parameters::new(arguments);
-            return Some(match parameters.get("uri") {
-                Some(address) => vec![address],
-                None => parameters.plain,
-            });
+            let address = parameters.get("uri");
+            let address = address.or_else(|| parameters.plain.first().copied());
+            return Some(address.into_iter().collect());
         }
         _ => return None,
     }
@@ -1546,7 +1611,8 @@ fn is_about_the_target(name: &str) -> bool {
     const TARGETS: &str = "host hosts hostname server servers address addr url uri endpoint endpoints \
          endpoint-url s3-endpoint blob-endpoint base-url api-url deploy-host deploy-target deploy-url \
          bootstrap-server bootstrap-servers http-addr target to remote registry domain env environment \
-         stage";
+         stage network node rpc rpc-url provider api ssh dest destination ip machine computername img \
+         image";
     let name = name.trim_start_matches('-').to_lowercase();
     let name = name.replace(['_', '.'], "-");
     name.is_empty() || TARGETS.split_whitespace().any(|it| it == name)
@@ -1625,16 +1691,23 @@ const DATABASES: [&str; 8] = [
     "PGDATABASE",
 ];
 
-/// Whether a variable can be the reason why nobody gets asked: `DRY_RUN=1`, `FLAGS=--dry-run` or
-/// `RUN=echo`. Without a name, it's about what a script writes.
+/// Whether a variable can be the reason why nobody gets asked: `DRY_RUN=1`, `FLAGS=--dry-run`,
+/// `RUN=echo` or `HOST=localhost`. Without a name, it's about what a script writes.
 pub fn can_be_an_excuse(name: &str, values: &[String]) -> bool {
     const OTHERS: &str = "AWS_ENDPOINT_URL KUBECONFIG HELM_KUBECONTEXT npm_config_registry DRY_RUN \
          DRYRUN PGHOST MYSQL_HOST";
     let name = name.strip_prefix("env:").unwrap_or(name);
     let mut names = OTHERS.split_whitespace().chain(DATABASES);
+    let is_word = |word: &str| {
+        is_option(word)
+            || word.eq_ignore_ascii_case("/l")
+            || word == "local"
+            || is_local_cluster(word)
+            || is_private(computer(word))
+    };
     let is_one = |value: &String| {
         let mut words = value.split_whitespace();
-        words.clone().next() == Some("echo") || words.any(is_option)
+        words.clone().next() == Some("echo") || words.any(is_word)
     };
     names.any(|it| it.eq_ignore_ascii_case(name)) || values.iter().any(is_one)
 }
@@ -1689,10 +1762,18 @@ pub fn words<'a>(program: &str, arguments: &'a [String]) -> Vec<&'a str> {
         .iter()
         .find(|(programs, _)| programs.split(' ').any(|name| name == program))
         .map_or("", |(_, options)| options);
+    let has_value = |option: &str| values.split_whitespace().any(|it| it == option);
+    // `-so file`
+    let ends_with_one = |argument: &str| {
+        let letters = argument.strip_prefix('-').unwrap_or_default();
+        let mut each = letters.chars();
+        let first = each.position(|letter| has_value(&format!("-{letter}")));
+        first.is_some() && each.next().is_none()
+    };
     let mut words = Vec::new();
     let mut arguments = arguments.iter().peekable();
     while let Some(argument) = arguments.next() {
-        if values.split_whitespace().any(|option| option == argument) {
+        if has_value(argument) || !argument.starts_with("--") && ends_with_one(argument) {
             arguments.next();
         } else if program == "make" && argument == "-j" {
             // The number may be missing.

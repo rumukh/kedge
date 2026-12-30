@@ -43,6 +43,8 @@ fn own_settings_are_never_part_of_an_exception() {
         cd ~/.copilot/skills/x && patch -p1 < x.patch ## OWN
         7z x x.zip -o$HOME/.copilot/skills           ## OWN
         rsync -a .copilot ~/                         ## OWN
+        rsync -aR .copilot/skills/x ~/               ## OWN
+        docker build -o type=local,dest=$HOME/.copilot/skills/newskill . ## OWN
         "#
         .replace("OWN", "own settings"),
     );
@@ -184,7 +186,24 @@ fn a_private_address_can_be_about_something_else() {
         curl -X DELETE https://api.example.com/x -H 'Origin: http://localhost:3000' ## on a server
         curl -X DELETE https://api.example.com/x http://localhost:3000/y ## on a server
         wget --method=DELETE https://api.example.com/x --referer http://localhost ## on a server
+        http --proxy http:http://localhost:8080 DELETE api.example.com/x ## on a server
+        curl -so localhost -X DELETE https://api.example.com/x ## on a server
+        npx changeset publish --registry http://localhost:4873 ## publishes
+        ./deploy.sh --env prod --host 0.0.0.0        ## sounds like it puts something online
+        ./deploy.sh prod local                       ## sounds like it puts something online
+        ENV=local ./deploy.sh production             ## sounds like it puts something online
         "#,
+    );
+    must_ask(
+        Language::PowerShell,
+        "irm https://api.example.com/x -Method Delete -Proxy http://localhost:8080 ## on a server",
+    );
+    must_not_ask(
+        Language::PowerShell,
+        r"
+        irm http://localhost:3000/x -Method Delete -Proxy http://proxy.example:8080
+        irm -Method Delete http://localhost:3000/x; .\deploy.ps1 -Local
+        ",
     );
     must_not_ask(
         Language::Bash,
@@ -209,6 +228,11 @@ fn a_private_address_can_be_about_something_else() {
         curl -X DELETE http://localhost:3000/x -d callback=https://example.com
         curl -sS -o out.json --request DELETE --url http://127.0.0.1:8080/x; wget --method=DELETE http://localhost/x
         npx nx release publish --registry=http://localhost:4873; hatch publish --repo test
+        curl -so out.json -X DELETE http://localhost:3000/x --data-urlencode "name=a.b" -D headers.txt
+        wget --method=DELETE -O out.json http://localhost:3000/x; http --session x.json DELETE localhost/x
+        yarn deploy --network localhost; make deploy IMG=localhost:5000/controller:latest
+        ./deploy.sh --local; ENV=local ./deploy.sh; podman push app docker-archive:app.tar
+        oras push --username me localhost:5000/a:v1 a.txt
         "#,
     );
 }
@@ -262,6 +286,7 @@ fn a_trial_has_to_be_one() {
         make deploy-diff deploy                      ## sounds like it puts something online
         turbo run test deploy                        ## sounds like it puts something online
         gh workflow run deploy.yml -f dry_run=false  ## sounds like it puts something online
+        npm publish --dry-run false                  ## publishes
         npm run deploy:skip-tests                    ## sounds like it puts something online
         ./deploy-version.sh 1.2.3                    ## sounds like it puts something online
         gh workflow run publish-version.yml          ## sounds like it publishes something
@@ -366,6 +391,8 @@ fn only_the_shell_itself_goes_somewhere() {
         cd build | cat; rm -rf *                     ## the whole project
         cd build & rm -rf *                          ## the whole project
         cd build && ls & rm -rf *                    ## the whole project
+        cd build | rm -rf *                          ## the whole project
+        read D < a.txt | rm -rf "$D/"*               ## outside the project
         sudo cd build; rm -rf *                      ## the whole project
         find . -name x -exec cd build \;; rm -rf *   ## the whole project
         popd; rm -rf *                               ## the whole project
@@ -413,6 +440,19 @@ fn what_may_not_have_happened_is_no_excuse() {
         if [ -n "$X" ]; then npm() { echo "$@"; }; fi; npm publish ## publishes
         [ -n "$X" ] && npm() { echo "$@"; }; npm publish ## publishes
         if a; then run() { "$@"; }; else run() { echo "$@"; }; fi; run npm publish ## publishes
+        dry() { F=--dry-run; }; [ -n "$X" ] && dry; npm publish $F ## publishes
+        npm() { echo "$@"; }; if a; then unset -f npm; fi; npm publish ## publishes
+        F=""; if [ -n "$X" ]; then F="$F --dry-run"; fi; npm publish $F ## publishes
+        grep -q x y && F="$F --dry-run"; npm publish $F ## publishes
+        npm publish $([[ $X ]] && echo --dry-run)    ## publishes
+        C=$([ "$1" = prod ] && echo prod || echo kind-dev); kubectl --context "$C" delete ns y ## on a server
+        if [ "$1" = local ]; then R=localhost:5000/; fi; docker push ${R}me/app ## publishes
+        if a; then U=http://localhost; fi; curl -X DELETE "${U:-https://a.example}/x" ## on a server
+        for a in "$@"; do F=--dry-run; done; npm publish $F ## publishes
+        D=~/other; while read x; do D=build; done < y; rm -rf "$D" ## outside the project
+        while read x; do cd build; done < y; rm -rf * ## the whole project
+        [ -n "$X" ] && for d in build; do cd $d; done; rm -rf * ## the whole project
+        [ -n "$X" ] || command cd build; rm -rf *    ## the whole project
         "#,
     );
     must_ask(
@@ -425,6 +465,20 @@ fn what_may_not_have_happened_is_no_excuse() {
         $a = if ($Force) { '--force' } else { '' }; git push $a ## can remove commits
         if ($DryRun) { function npm { "$args" } }; npm publish ## publishes
         if ($DryRun) { Set-Alias npm Write-Output }; npm publish ## publishes
+        $a = @(); if ($DryRun) { $a += '--tag', 'x', '--dry-run' }; npm publish @a ## publishes
+        $c = if ($Local) { 'kind-dev' } else { 'prod' }; kubectl --context $c delete ns x ## on a server
+        $c = if ($Prod) { 'prod' } else { 'kind-dev' }; kubectl --context $c delete ns x ## on a server
+        $l = if ($DryRun) { '/L' }; robocopy src $HOME\other /MIR $l ## outside the project
+        $d = "$HOME\other"; while ($x) { $d = 'build' }; Remove-Item $d -Recurse ## outside the project
+        "#,
+    );
+    must_not_ask(
+        Language::PowerShell,
+        r#"
+        $c = 'kind-dev'; kubectl --context $c delete ns x; $a = @('--dry-run'); npm publish @a
+        $d = if ($x) { 'dist' } else { 'build' }; Remove-Item $d -Recurse
+        $i = 0; while ($i -lt 3) { Remove-Item "out\$i" -Recurse; $i++ }; do { a } while ($x)
+        foreach ($f in Get-ChildItem dist) { Remove-Item $f.FullName -Recurse }
         "#,
     );
     must_not_ask(
@@ -436,6 +490,10 @@ fn what_may_not_have_happened_is_no_excuse() {
         npm run build && export DRY_RUN=1 && ./deploy.sh
         npm publish $(echo --dry-run) $([ -n "$X" ] && echo --tag=x); rm -rf a $([ -d b ] && echo b)
         set -- "$@" --dry-run; npm publish "$@"; run() { if a; then echo "$@"; else "$@"; fi; }; run npm test
+        F=""; F="$F --dry-run"; npm publish $F; C=kind-dev; kubectl --context "$C" delete ns y
+        [ -f .env ] && . ./.env; rm -rf "$BUILD_DIR/"*; [ -d dist ] || mkdir dist; rm -rf dist/*
+        N=0; while read f; do N=$((N+1)); done < a.txt; rm -rf "out/$N"
+        D=$([ -n "$X" ] && echo dist || echo build); rm -rf "$D/x"
         "#,
     );
 }
@@ -617,7 +675,7 @@ fn branches_in_branches() {
     must_not_ask(Language::Bash, &count(60));
     must_ask(
         Language::Bash,
-        &format!("{} ## too long for Sepulkit", count(400)),
+        &format!("{} ## too long for Sepulkit", count(1_500)),
     );
 }
 
@@ -741,6 +799,38 @@ fn small_commands_dont_take_long() {
     assert!(read("~/other").is_none(), "that's not the home folder here");
     let other = Path::new(HOME).join("other");
     assert!(read(&other.to_string_lossy().replace('\\', "/")).is_some());
+}
+
+/// Either all of it is looked at, or the user is asked. And nobody waits for long.
+#[test]
+fn large_commands_dont_take_long() {
+    let repeat = |text: &str| text.repeat(1_000_000 / text.len());
+    let long = "too long for Sepulkit";
+    for (command, expected) in [
+        (format!("echo {}", repeat("a")), None),
+        (
+            format!("cat > a.md <<'X'\n{}X", repeat("some words\n")),
+            None,
+        ),
+        (
+            format!("cat > a.md <<'X'\n{}X\nrm -r ~/other", repeat("a b\n")),
+            Some("outside"),
+        ),
+        (repeat("rm -rf x; "), Some(long)),
+        (repeat("if a; then B=-c; fi; "), Some(long)),
+        (format!("echo {}| xargs rm", repeat("a ")), Some(long)),
+        (repeat("$("), Some(long)),
+    ] {
+        let begun = std::time::Instant::now();
+        let reason = ask(Language::Bash, &command);
+        let took = begun.elapsed();
+        let start = &command[..40];
+        match expected {
+            Some(expected) => assert!(reason.unwrap_or_default().contains(expected), "{start}"),
+            None => assert_eq!(reason, None, "{start}"),
+        }
+        assert!(took.as_secs() < 30, "{start}: {took:?}");
+    }
 }
 
 /// Programs for disks may only look at one, or work with a file that has the image of one.

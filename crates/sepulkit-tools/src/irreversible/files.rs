@@ -84,7 +84,9 @@ pub fn harms(name: &str, arguments: &[String], input: &[String]) -> Vec<(Harm, S
                 _ => words(name, arguments),
             };
             let keeps = ["-b", "--backup", "--ignore-existing"];
-            return copied(given, keeps.into_iter().any(has));
+            // Then all of the path is part of the name.
+            let is_relative = name == "rsync" && (has("-R") || has("--relative"));
+            return copied(given, keeps.into_iter().any(has), is_relative);
         }
         // Of those that are the same, one stays.
         "fdupes" | "jdupes" if has("-d") || has("--delete") => {
@@ -401,7 +403,7 @@ pub fn synced(name: &str, arguments: &[String]) -> Option<Vec<String>> {
 
 /// What copying these to the last one may replace here. What's in folders only counts if it's one of
 /// the user's own settings, because hardly anybody could say what else is in there.
-fn copied(mut given: Vec<&str>, keeps: bool) -> Vec<(Harm, String)> {
+fn copied(mut given: Vec<&str>, keeps: bool, is_relative: bool) -> Vec<(Harm, String)> {
     let Some(to) = given
         .pop()
         .filter(|to| !given.is_empty() && !is_on_server(to))
@@ -409,9 +411,10 @@ fn copied(mut given: Vec<&str>, keeps: bool) -> Vec<(Harm, String)> {
         return Vec::new();
     };
     // `me@host:a.txt`
-    let names = given
-        .iter()
-        .filter_map(|from| from.rsplit(['/', '\\', ':']).next());
+    let names = given.iter().filter_map(|from| match is_relative {
+        true => from.rsplit(':').next(),
+        false => from.rsplit(['/', '\\', ':']).next(),
+    });
     let names = names.filter(|name| !name.is_empty() && !name.contains(['*', '?', '[', UNKNOWN]));
     let files = names.take(MOST_VALUES).map(|name| within(to, name));
     let files = files.chain([to.to_owned()]).collect::<Vec<_>>();
@@ -880,7 +883,10 @@ const WITH_VALUES: &str = "path literalpath lp filepath destination destinationp
      include exclude erroraction ea errorvariable ev warningaction wa informationaction infa \
      progressaction outvariable ov outbuffer pipelinevariable variable stream credential encoding \
      value itemtype type name newname target childpath additionalchildpath depth outfile uri \
-     method headers body contenttype delimiter inputobject command";
+     method headers body contenttype delimiter inputobject command proxy proxycredential infile \
+     timeoutsec useragent websession sessionvariable certificate certificatethumbprint \
+     authentication token form maximumredirection maximumretrycount retryintervalsec \
+     transferencoding custommethod";
 
 impl<'a> Parameters<'a> {
     pub fn new(arguments: &'a [String]) -> Self {

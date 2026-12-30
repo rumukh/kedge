@@ -188,7 +188,13 @@ pub fn built_in(name: &str, arguments: &[String]) -> Vec<String> {
     ];
     let mut told = TOLD.iter();
     let told = told.find(|(names, _)| names.split(' ').any(|it| it == name));
-    told.map_or_else(Vec::new, |(_, options)| values(arguments, options))
+    let told = told.map_or_else(Vec::new, |(_, options)| values(arguments, options));
+    // `docker build -o type=local,dest=x`
+    let place = |told: String| match told.split_once("dest=") {
+        Some((_, place)) => place.split(',').next().unwrap_or_default().into(),
+        None => told,
+    };
+    told.into_iter().map(place).collect()
 }
 
 /// The arguments with which a program can change something.

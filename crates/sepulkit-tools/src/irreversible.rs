@@ -259,8 +259,12 @@ impl Step {
             Self::Pipeline(commands) if commands.len() == 1 => &commands[0],
             _ => return "",
         };
-        let program = command.words.first().and_then(Word::as_text);
-        program.unwrap_or_default()
+        let words = command.words.iter();
+        // `command cd x`
+        let mut words = words.skip_while(|word| {
+            ["command", "builtin"].contains(&word.as_text().unwrap_or_default())
+        });
+        words.next().and_then(Word::as_text).unwrap_or_default()
     }
 
     /// Whether it goes to another folder.

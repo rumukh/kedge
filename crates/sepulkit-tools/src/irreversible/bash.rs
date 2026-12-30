@@ -93,13 +93,12 @@ impl<'a> Parser<'a> {
 
     fn steps(&mut self, end: End) -> Vec<Step> {
         let mut steps = Vec::new();
-        // Whether the next command depends on the last one in the same line: `[ -d a ] && A=a`. Only
-        // after `&&`, most of them run anyway.
+        // Whether the next command only runs under some condition: `[ -d a ] && b` or `a || b`. What
+        // comes behind `a &&` mostly runs.
         let mut is_conditional = false;
         // Whether it may not run at all, strictly speaking.
         let mut is_unsure = false;
-        // All that follows in the line belongs to such a branch if something in it changes: `[ -d a ]
-        // && cd a && b`. It's the same after `cd a &&`.
+        // All that follows in the line belongs to such a branch. It's the same after `cd a &&`.
         let mut open: Vec<Open> = Vec::new();
         let mut is_branch = false;
         let mut is_fallback = false;
@@ -161,9 +160,9 @@ impl<'a> Parser<'a> {
                     let is_test = new.iter().all(is_test);
                     let is_sure = new.iter().all(works);
                     let goes = !is_negated && new.last().is_some_and(Step::goes);
-                    let changes = is_conditional && new.iter().any(changes_state)
+                    let may_not_run = is_conditional && !new.is_empty()
                         || is_unsure && new.iter().any(can_excuse);
-                    if changes && !is_branch {
+                    if may_not_run && !is_branch {
                         open.push((count, Step::Maybe));
                         is_branch = true;
                     }
@@ -264,7 +263,9 @@ impl<'a> Parser<'a> {
             }
         }
         if self.eat_word("while") || self.eat_word("until") {
-            return Some(vec![Step::While(self.steps(End::Word("done")))]);
+            let mut steps = self.steps(End::Word("do"));
+            steps.push(Step::Maybe(self.steps(End::Word("done"))));
+            return Some(vec![Step::While(steps)]);
         }
         if self.eat_word("for") || self.eat_word("select") {
             return Some(self.each());
@@ -1025,15 +1026,6 @@ fn has_alternatives(text: &str) -> bool {
     false
 }
 
-/// Whether what follows can be different after a step.
-fn changes_state(step: &Step) -> bool {
-    const CHANGING: [&str; 6] = ["cd", "pushd", "popd", "export", "read", "set"];
-    match step {
-        Step::Assign(..) | Step::Function(..) => true,
-        _ => CHANGING.contains(&step.program()) || chooses_cluster(step),
-    }
-}
-
 /// Whether a step can be the reason why nobody gets asked about something later.
 fn can_excuse(step: &Step) -> bool {
     match step {
@@ -1046,10 +1038,14 @@ fn can_excuse(step: &Step) -> bool {
     }
 }
 
-/// The words, as far as they don't depend on anything.
+/// The words without anything in them that depends on something else.
 fn texts(words: &[Word]) -> Vec<String> {
+    let text = |piece: &Piece| match piece {
+        Piece::Text(text) => text.clone(),
+        _ => String::new(),
+    };
     let words = words.iter();
-    let words = words.map(|word| word.as_text().unwrap_or_default().to_owned());
+    let words = words.map(|word| word.pieces.iter().map(text).collect());
     words.collect()
 }
 
@@ -1166,7 +1162,7 @@ mod tests {
     #[test]
     fn commands_are_told_apart() {
         check("a b c", "a b c");
-        check("a; b && c || d & e\nf", "a\n(b; c; d)\ne\nf");
+        check("a; b && c || d & e\nf", "a\n(b; c; maybe {d})\ne\nf");
         check("a | b |& c 2>&1 | d", "a | b | c | d");
         check("a \\\n  b # c; d\ne", "a b\ne");
         check("(cd x; rm y) && z", "(cd x; rm y)\nz");
@@ -1293,7 +1289,7 @@ mod tests {
         );
         check(
             "[ a ] && A=b; [[ a ]] || A=b && c; d && A=b; [ a ] &&\nb",
-            "[ a ]\nmaybe {A = b}\nmaybe {A = b}\nc\nd\nA = b\n[ a ]\nb",
+            "[ a ]\nmaybe {A = b}\nmaybe {A = b}\nmaybe {c}\nd\nA = b\n[ a ]\nmaybe {b}",
         );
         check(
             "for x in a \"$B\" c*; do rm $x; done > y",
@@ -1303,15 +1299,15 @@ mod tests {
         check("(( a == b || 1 <= c, d += 2, --e )); f", "d = ?\ne = ?\nf");
         check(
             "find . | while read -r f; do rm \"$f\"; done",
-            "find . | {while {read -r f; rm $f}}",
+            "find . | {while {read -r f; maybe {rm $f}}}",
         );
         check(
             "while read x; do if a; then b; fi; done < <(c d); e",
-            "< $(c d) {while {read x; a; maybe {b}}}\ne",
+            "< $(c d) {while {read x; maybe {a; maybe {b}}}}\ne",
         );
         check(
             "until read x\ndo a\ndone <<X\nb\nX\nc",
-            "< b\\n {while {read x; a}}\nc",
+            "< b\\n {while {read x; maybe {a}}}\nc",
         );
         check("if a; then (b); fi | c", "{a; maybe {(b)}} | c");
         check("if\\\n a; then\\\n b; fi", "a\nmaybe {b}");
@@ -1336,8 +1332,11 @@ mod tests {
             "f() {a}\ng() {b}\nh() {(c)}\nf x",
         );
         check("fi; a; } done; b", "a\nb");
-        check("[[ $a > b && ( c ) ]] && d", "d");
-        check("cd a || cd b && c; d || e", "cd a\nmaybe {cd b}\nc\nd\ne");
+        check("[[ $a > b && ( c ) ]] && d", "maybe {d}");
+        check(
+            "cd a || cd b && c; d || e",
+            "cd a\nmaybe {cd b}\nmaybe {c}\nd\nmaybe {e}",
+        );
         check("cd a && b; ! cd c && d", "cd a\nwent {b}\ncd c\nd");
         check(
             "a && B=c; a && B=-c && d; echo && B=-c",
@@ -1346,7 +1345,7 @@ mod tests {
         check("cd a && b & c", "(cd a; went {b})\nc");
         check(
             "[ -d a ] && cd a && b || c; [ d ] && e && F=g && h",
-            "[ -d a ]\nmaybe {cd a; went {b}}\nc\n[ d ]\ne\nmaybe {F = g; h}",
+            "[ -d a ]\nmaybe {cd a; went {b}}\nmaybe {c}\n[ d ]\nmaybe {e; F = g; h}",
         );
         check(
             "cd a && cd b && c\nd && cd e && f; if cd g; then h; fi; [[ -d i ]] && cd i",

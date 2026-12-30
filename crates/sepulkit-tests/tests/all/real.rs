@@ -301,6 +301,27 @@ fn trust_doesnt_cover_what_cant_be_undone() {
     assert!(last.contains("Never do that"), "{last}");
 }
 
+/// The user sees why, and the agent goes on after their answer.
+#[test]
+fn a_command_that_nobody_can_check_is_a_question() {
+    let real = Real::new();
+    real.fine(&["trust"]);
+    let nested = format!("echo {}a{}", "$(echo ".repeat(40), ")".repeat(40));
+    let steps = [
+        call("shell", json!({ "command": nested })),
+        say("Then not."),
+    ];
+    let (code, _, asked) = real.sepulkit(&["new", "--id", "nested", &prompt("Run it", &steps)]);
+    assert_eq!(code, 3, "{asked}");
+    assert!(asked.contains("too long for Sepulkit to check"), "{asked}");
+    real.fine(&["deny", "nested", "Not", "like", "that"]);
+    real.fine(&["wait", "nested"]);
+    let requests = real.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    let last = requests[1].to_string();
+    assert!(last.contains("Not like that"), "{last}");
+}
+
 /// If nobody is there to answer, a question about that would only cost time. But what others have made
 /// for themselves is none of its business.
 #[test]

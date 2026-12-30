@@ -34,6 +34,9 @@ pub const MOST: usize = 64;
 /// after that isn't looked at.
 pub const MOST_VALUES: usize = 1_000;
 
+/// So often a script is followed with only some of its branches.
+const MOST_ROUNDS: usize = 30;
+
 /// So many reasons are in a question.
 const MOST_REASONS: usize = 5;
 
@@ -101,14 +104,12 @@ pub struct Walker<'a> {
 }
 
 /// Nobody knows which way a script goes. So it's followed several times.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(PartialEq)]
 enum Round {
     /// All branches change something for what follows.
     All,
-    /// No branch does, as if none of the conditions held.
-    None,
-    /// Only one.
-    Only(usize),
+    /// Only these do, as if the other conditions didn't hold.
+    Some(Vec<usize>),
 }
 
 /// Something that's at another place for the rest of the script.
@@ -248,11 +249,15 @@ impl<'a> Walker<'a> {
         let start = self.state.clone();
         self.round_of(command);
         let changing = mem::take(&mut self.changing);
-        let mut rounds = vec![Round::None];
-        if let [_, _, ..] = &*changing {
-            rounds.extend(changing.into_iter().map(Round::Only));
-        } else if changing.is_empty() {
-            rounds.clear();
+        let mut rounds = Vec::new();
+        if !changing.is_empty() {
+            rounds.push(Round::Some(Vec::new()));
+        }
+        if changing.len() > 1 {
+            // Each on its own. If there are many, those count together that are far from each other.
+            let groups = changing.len().min(MOST_ROUNDS);
+            let group = |first: usize| changing[first..].iter().step_by(groups).copied();
+            rounds.extend((0..groups).map(|first| Round::Some(group(first).collect())));
         }
         for round in rounds {
             if self.has_more_reasons || self.left.get() == 0 {
@@ -474,6 +479,9 @@ impl<'a> Walker<'a> {
                 Step::Scope(steps) => written.extend(self.apart(|this| this.steps(steps))?),
                 Step::For(name, words, body) => {
                     let mut values = self.arguments(words)?;
+                    // There may be nothing at all.
+                    let is_something = |it: &String| !it.is_empty() && !it.contains(UNKNOWN);
+                    let is_known = values.iter().any(is_something);
                     if values.is_empty() {
                         values = unknown();
                     }
@@ -483,7 +491,13 @@ impl<'a> Walker<'a> {
                             break;
                         }
                         self.set(name, vec![one_of(&value)]);
-                        written.extend(self.again(branch, |this| this.steps(body))?);
+                        written.extend(self.again(branch, |this| {
+                            if is_known {
+                                return this.steps(body);
+                            }
+                            this.fork.clone_from(&this.state.folder);
+                            this.branch(body)
+                        })?);
                     }
                 }
                 Step::While(body) => {
@@ -520,12 +534,7 @@ impl<'a> Walker<'a> {
                 Step::Unclear(why) => self.unclear = Some(why),
                 Step::Pipeline(commands) => {
                     self.state.missing = None;
-                    // Each part of a pipe is a process of its own in bash.
-                    let is_apart = commands.len() > 1 && self.state.language == Language::Bash;
-                    written.extend(match is_apart {
-                        true => self.apart(|this| this.pipeline(commands)),
-                        false => self.pipeline(commands),
-                    });
+                    written.extend(self.pipeline(commands));
                 }
             }
         }
@@ -536,13 +545,19 @@ impl<'a> Walker<'a> {
 
     /// Follows commands that are connected with `|`.
     fn pipeline(&mut self, commands: &[Command]) -> Vec<String> {
+        let is_bash = self.state.language == Language::Bash;
         // In bash, whatever reads first gets what the script has got.
-        let mut flow = match self.state.language {
-            Language::Bash => Rc::clone(&self.state.input),
-            Language::PowerShell => Input::default(),
+        let mut flow = match is_bash {
+            true => Rc::clone(&self.state.input),
+            false => Input::default(),
         };
         for command in commands {
-            let written = self.command(command, flow).unwrap_or_else(|reason| {
+            // Each part of a pipe is a process of its own there.
+            let written = match is_bash && commands.len() > 1 {
+                true => self.apart(|this| this.command(command, flow)),
+                false => self.command(command, flow),
+            };
+            let written = written.unwrap_or_else(|reason| {
                 self.note(reason);
                 unknown()
             });
@@ -573,15 +588,15 @@ impl<'a> Walker<'a> {
         fork: &str,
         mut written: Vec<String>,
     ) -> Vec<String> {
-        let forgets = match self.round {
+        let forgets = match &self.round {
             Round::All => false,
-            Round::None => true,
             // It can also be a branch of this one.
-            Round::Only(only) => only < branch || only >= self.branches,
+            Round::Some(some) => !some.iter().any(|it| (branch..self.branches).contains(it)),
         };
         let mut changes = self.state.folder != fork;
         if forgets || !changes {
             self.state.folder = before.folder;
+            self.state.pushed_folders = before.pushed_folders;
         }
         // Most scripts only use a new variable if they've set it. But what speaks against a question
         // has to be there for sure.
@@ -596,7 +611,8 @@ impl<'a> Walker<'a> {
             before.is_some_and(|before| Rc::ptr_eq(before, function))
         };
         let count = |arguments: &Option<Arguments>| arguments.as_ref().map_or(0, |it| it.len());
-        if !self.state.functions.iter().all(is_same)
+        if self.state.functions.len() != before.functions.len()
+            || !self.state.functions.iter().all(is_same)
             || self.state.aliases != before.aliases
             || count(&self.state.arguments) > count(&before.arguments)
         {
@@ -626,10 +642,9 @@ impl<'a> Walker<'a> {
             if Rc::ptr_eq(now, &values) {
                 continue;
             }
-            // One that was empty is usually meant to get its value there. Only an option can also
-            // stay away.
-            let is_optional = now.iter().all(|value| is_option(value));
-            if is_optional || values.iter().any(|value| !value.is_empty()) {
+            // One that was empty is usually meant to get its value there.
+            let is_excuse = rules::can_be_an_excuse(&name, now);
+            if is_excuse || values.iter().any(|value| !value.is_empty()) {
                 changes = true;
                 if forgets {
                     self.state.variables.insert(name, values);
@@ -1886,8 +1901,12 @@ impl<'a> Walker<'a> {
                 }
             }
             "unset" => {
+                let is_function = find_option(arguments, "-f").is_some();
                 for name in plain(arguments, "") {
-                    self.set(&name, Vec::new());
+                    match is_function {
+                        true => drop(self.state.functions.remove(&name)),
+                        false => self.set(&name, Vec::new()),
+                    }
                 }
             }
             "set-alias" | "new-alias" => {

@@ -97,9 +97,10 @@ impl<'a> Parser<'a> {
     /// Up to `end`, or to the end of the script.
     fn steps(&mut self, end: Option<char>) -> Vec<Step> {
         let mut steps = Vec::new();
-        // What only runs if there was a folder: `cd a && b`
+        // What only runs if there was a folder, or if something else has failed: `cd a && b || c`
         let mut open: Vec<Open> = Vec::new();
         let mut is_next = false;
+        let mut was_fallback = false;
         self.reader.depth += 1;
         if self.reader.depth > DEEPEST {
             self.reader.give_up();
@@ -114,14 +115,22 @@ impl<'a> Parser<'a> {
                 break;
             }
             let start = self.reader.at;
-            if self.reader.eat("&&") {
+            let is_fallback = self.reader.eat("||");
+            if is_fallback || self.reader.eat("&&") {
                 is_next = true;
-                if steps.last().is_some_and(Step::goes) {
+                if is_fallback || was_fallback {
+                    close(&mut open, &mut steps);
+                }
+                if is_fallback {
+                    open.push((steps.len(), Step::Maybe));
+                } else if steps.last().is_some_and(Step::goes) {
                     open.push((steps.len(), Step::Went));
                 }
+                was_fallback = is_fallback;
             } else if !matches!(next, ';' | '|' | ')' | '}' | ',') {
                 if !is_next {
                     close(&mut open, &mut steps);
+                    was_fallback = false;
                 }
                 is_next = false;
                 self.statement(&mut steps);
@@ -167,7 +176,10 @@ impl<'a> Parser<'a> {
         if self.eat_word("switch") {
             return self.switch(steps);
         }
-        let is_catch = self.is_at("catch");
+        // The rest of a `try` doesn't run after something has failed in it.
+        let may_not_run = ["try", "catch", "while"]
+            .iter()
+            .any(|word| self.is_at(word));
         if AROUND.iter().any(|word| self.eat_word(word)) {
             self.skip_spaces();
             // The type of a `catch`.
@@ -180,7 +192,7 @@ impl<'a> Parser<'a> {
                 steps.extend(self.steps(Some(')')));
             }
             self.skip_lines();
-            if is_catch && self.reader.eat("{") {
+            if may_not_run && self.reader.eat("{") {
                 steps.push(Step::Maybe(self.steps(Some('}'))));
             }
             return;
@@ -243,9 +255,16 @@ impl<'a> Parser<'a> {
             return;
         }
         let commands = self.pipeline();
-        if !commands.is_empty() {
-            steps.push(Step::Pipeline(commands));
+        if commands.is_empty() {
+            return;
         }
+        let step = Step::Pipeline(commands);
+        let is_job = self.reader.starts_with("&") && !self.reader.starts_with("&&");
+        // `cd a &` runs in a process of its own.
+        steps.push(match is_job && self.reader.eat("&") {
+            true => Step::Scope(vec![step]),
+            false => step,
+        });
     }
 
     /// `switch -Regex (value) { a { ... } default { ... } }`, after the first word.
@@ -1429,7 +1448,10 @@ mod tests {
     #[test]
     fn commands_are_told_apart() {
         check("a b -c d", "a b -c d");
-        check("a; b && c || d\ne | f |\n g", "a\nb\nc\nd\ne | f | g");
+        check(
+            "a; b && c || d\ne | f |\n g",
+            "a\nb\nc\nmaybe {d}\ne | f | g",
+        );
         check("a `\n  b # c; d\ne <# f\n g #> h", "a b\ne h");
         // A lone `\r` is as good as any other line end.
         for end in ["\r", "\r\n"] {
@@ -1666,7 +1688,7 @@ mod tests {
         );
         check(
             "$a = foreach ($b in c) { d }; $e = try { f } catch { g }; h",
-            "a = $(for b = $(c) {d})\ne = $(f; maybe {g})\nh",
+            "a = $(for b = $(c) {d})\ne = $(maybe {f}; maybe {g})\nh",
         );
         check(
             "foreach ($x in 'a', $b) { rm $x }; c",
@@ -1680,8 +1702,14 @@ mod tests {
             "for ($i = 0; $i -lt 3; $i++) { a }",
             "i = 0\nwrite-output ?{$i 3}\nwrite-output $i\na",
         );
-        check("try { a } catch [X] { b } finally { c }", "a\nmaybe {b}\nc");
-        check("try { cd a; b } catch { c }; d", "cd a\nb\nmaybe {c}\nd");
+        check(
+            "try { a } catch [X] { b } finally { c }",
+            "maybe {a}\nmaybe {b}\nc",
+        );
+        check(
+            "try { cd a; b } catch { c }; d",
+            "maybe {cd a; b}\nmaybe {c}\nd",
+        );
         check(
             "cd a && b && c; d\nsl e && f",
             "cd a\nwent {b; c}\nd\nsl e\nwent {f}",
@@ -1704,9 +1732,9 @@ mod tests {
         );
         check("gci | % { rm $_ } | ? Name", "gci | % {rm $_} | ? Name");
         check("return a; exit 1", "a\nwrite-output 1");
-        check(":a while (b) { c; continue a }", "b\nc\na");
+        check(":a while (b) { c; continue a }", "b\nmaybe {c; a}");
         check("using module a; b\nclass c { d }; e", "b\n() {d}\ne");
-        check("a & . b; c &. d; e &&. f", "a\nb\nc\nd\ne\nf");
+        check("a & . b; c &. d; e &&. f", "(a)\nb\n(c)\nd\ne\nf");
         check("$i++\na\n$i--; b", "write-output $i\na\nwrite-output $i\nb");
     }
 }
