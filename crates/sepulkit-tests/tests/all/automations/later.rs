@@ -621,3 +621,60 @@ async fn a_run_that_waits_ends_with_the_rights_of_its_device() {
     owner.open(&talk, None).await;
     assert_eq!(owner.chat(&talk).turns.len(), 1);
 }
+
+/// It waits behind a turn that the user stops, and then they put the session away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reminder_that_waits_comes_back_from_the_archive_at_once() {
+    for has_more in [false, true] {
+        let rig = Rig::new();
+        set_clock(&rig, &at("08:00:00"));
+        rig.start_host();
+        let mut client = follow(&rig).await;
+        let talk = client.new_session(&rig).await;
+        let remind = prompt("Remind", &[say("Call Anna.")]);
+        let remind = define_in(&rig, &talk, "Anna", "at 9:00", &remind);
+        add(&client, "anna", remind).await.unwrap();
+        let news = prompt("News", &[say("Nothing new.")]);
+        let news = define_in(&rig, &talk, "News", "every day at 9:00", &news);
+        add(&client, "news", news).await.unwrap();
+        rig.hold("build");
+        let build = prompt("Build it", &[call("run", json!({ "id": "build" }))]);
+        client.prompt(&talk, "build", &build).await.unwrap();
+        rig.command("build").await;
+        set_clock(&rig, &at("08:59:59"));
+        waits_for(&mut client, "anna", Some(Waits::Turn)).await;
+        waits_for(&mut client, "news", Some(Waits::Turn)).await;
+        if has_more {
+            let next = prompt("And then", &[say("Never.")]);
+            client.prompt(&talk, "next", &next).await.unwrap();
+        }
+        client.stop(&talk, "build").await.unwrap();
+        waits_for(&mut client, "anna", Some(Waits::User)).await;
+        archive(&client, &talk).await;
+
+        // What repeats has nowhere to go any more, and says so.
+        let news = |it: &Follower| {
+            let state = EntryExtra::of(find(it, "news")?);
+            state
+                .problem
+                .filter(|_| !find(it, "news").unwrap().definition.enabled)
+        };
+        let why = client.until("the end of the news", news).await;
+        assert_eq!(why, "Its session is archived.");
+        settle(&mut client).await;
+        assert!(!is(
+            &summary_of(&client, &talk).await,
+            SessionStatus::IsArchived
+        ));
+        let waiting = client.chat(&talk).queued_messages.iter().flatten().count();
+        if has_more {
+            // Nothing of the user starts without them.
+            assert_eq!(client.chat(&talk).turns.len(), 1);
+            assert_eq!(waiting, 2);
+            waits_for(&mut client, "anna", Some(Waits::User)).await;
+        } else {
+            assert_eq!(turn(&mut client, &talk, 2).await, "Call Anna.");
+            assert_eq!(waiting, 0);
+        }
+    }
+}

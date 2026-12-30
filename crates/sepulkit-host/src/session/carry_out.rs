@@ -123,7 +123,12 @@ impl Open {
                 self.marks.archive_later &= change.is_read;
                 self.set_read(change.is_read);
             }
-            StateAction::SessionIsArchivedChanged(change) => self.set_archived(change.is_archived),
+            StateAction::SessionIsArchivedChanged(change) => {
+                self.set_archived(change.is_archived);
+                if change.is_archived {
+                    self.leave_nothing_waiting();
+                }
+            }
             StateAction::SessionActiveClientSet(change) => {
                 let new = &change.active_client;
                 if new.client_id != client {

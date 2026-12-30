@@ -408,6 +408,32 @@ impl Open {
         }
     }
 
+    /// The user is done with this session, but the prompt of an automation may still wait here. What repeats
+    /// stops with that. A reminder has to come in any case, so it comes now. If something of the user waits as
+    /// well, that would start, too. So then they have to decide about it first.
+    pub fn leave_nothing_waiting(&mut self) {
+        let waiting = self.agent.agent().waiting().iter();
+        let waiting = waiting.filter(|prompt| !prompt.delivery.is_note());
+        let (runs, others): (Vec<&Prompt>, Vec<&Prompt>) =
+            waiting.partition(|prompt| prompt.work == Some(prompt.id));
+        let is_alone = others.is_empty();
+        let runs = runs.into_iter().map(|prompt| {
+            let comes_back = prompts::brings_back(&prompt.extra);
+            (prompt.id, comes_back)
+        });
+        for (id, comes_back) in runs.collect::<Vec<_>>() {
+            let is_paused = self.agent.agent().is_paused();
+            if !comes_back {
+                self.tell(id, News::Gone(ARCHIVED.into()));
+                self.report(Input::RemovePrompt(id));
+            } else if is_paused && is_alone {
+                self.report(Input::StartPrompt(id));
+            } else if is_paused {
+                self.set_archived(false);
+            }
+        }
+    }
+
     /// Into the archive with this session. That would end what goes on in its background, so it waits
     /// for that.
     fn put_away(&mut self) {
