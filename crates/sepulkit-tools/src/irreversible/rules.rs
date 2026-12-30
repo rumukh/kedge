@@ -725,6 +725,11 @@ const GROUPS: &[Group] = &[
         rules: &[
             // Another folder may be one that the user trusts.
             ("sepulkit", "trust | approve | allow | move"),
+            (
+                "sepulkit",
+                "allow-all ... on | allow-all ... reset | yolo ... on | yolo ... reset | ... --allow-all \
+                 | ... --yolo",
+            ),
             // For its own ones, an agent has the tool `ext`, which asks about privileges.
             (
                 "sepulkit",

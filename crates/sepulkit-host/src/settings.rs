@@ -19,7 +19,7 @@ use sepulkit_link::{choices::What, files::real_path, place::SETTINGS, remote::ad
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use crate::handover::Wish;
+use crate::{handover::Wish, session::allow_all::AllowAll};
 
 /// A virus scanner or a backup may keep a file busy for a moment.
 const LONGEST_BUSY: Duration = Duration::from_secs(5);
@@ -136,6 +136,9 @@ pub struct Memory {
     /// Sepulkit before it asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub questions: Option<Questions>,
+    /// Whether nothing asks the user before a call. Missing if it does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_all: Option<AllowAll>,
     /// What only a newer version knows.
     #[serde(flatten)]
     pub more: Map<String, Value>,
@@ -239,6 +242,10 @@ impl Remembered {
             *self.lock() = changed;
         }
         Ok(())
+    }
+
+    pub fn allow_all(&self) -> Option<AllowAll> {
+        self.lock().allow_all
     }
 
     /// Whether there's still a model with this name. `None` if nobody knows any models yet.

@@ -4,6 +4,7 @@
 //! the user can do, and [`extensions`] what they can do with those. [`once`] does one of these
 //! things and ends, [`talk`] stays.
 
+mod allow_all;
 mod args;
 mod autostart;
 mod choices;
@@ -163,7 +164,7 @@ enum Next {
 }
 
 async fn start(arguments: Arguments) -> Result<Next> {
-    let on = arguments.on.as_deref();
+    let (on, allows_all) = (arguments.on.as_deref(), arguments.allow_all);
     match (&arguments.command, on) {
         (Some(Command::StopHost), None) => {
             return once::stop_host_here().await.map(Next::End);
@@ -185,6 +186,9 @@ async fn start(arguments: Arguments) -> Result<Next> {
             return Ok(Next::End(code));
         }
     };
+    if allows_all {
+        allow_all::change(&mut link, Some(&talk), Some(true)).await?;
+    }
     Ok(Next::Talk(Box::new(link), talk))
 }
 

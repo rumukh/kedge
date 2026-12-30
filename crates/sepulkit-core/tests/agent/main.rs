@@ -810,6 +810,98 @@ fn an_approval_survives_a_restart_and_is_answered_once() {
     assert!(sent[3].ends_with("the user didn't allow it. They say: Keep it."));
 }
 
+/// How often clients have seen a question.
+fn count_questions(rig: &Rig) -> usize {
+    let is_question = |event: &&Event| match event {
+        Event::CallChanged { call, .. } => matches!(call.state, CallState::NeedsApproval { .. }),
+        _ => false,
+    };
+    rig.events.iter().filter(is_question).count()
+}
+
+#[test]
+fn nobody_is_asked_after_the_user_has_allowed_everything() {
+    const NOBODY: &str = "Sepulkit: The user has allowed everything in this session";
+    const AGAIN: &str = "Sepulkit: From now on, the user is asked again";
+    let mut rig = Rig::new();
+    rig.send(say(1, "clean up", Delivery::Queue)).unwrap();
+    rig.reply(vec![call("shell", "{\"rm\":1}")]);
+    let open = rig.check(false, Some("It deletes files."));
+    assert!(rig.runs().is_empty());
+
+    // That's the answer, and the tool gets to know what it was about.
+    assert_eq!(rig.send(Input::AllowAll(true)), Ok(Taken::Done));
+    assert_eq!(rig.send(Input::AllowAll(true)), Ok(Taken::Already));
+    let runs = rig.runs();
+    assert_eq!((runs.len(), runs[0].call), (1, open));
+    assert_eq!(runs[0].approved.as_deref(), Some("It deletes files."));
+    rig.ran(open, outcome("gone", false));
+
+    // The model hears it once, and all others only see that the calls run.
+    let sent = rig.reply(vec![call("shell", "{\"rm\":2}")]);
+    assert_eq!(sent.len(), 4);
+    assert!(sent[3].starts_with(NOBODY), "{sent:?}");
+    let next = rig.check(false, Some("Also this one."));
+    let runs = rig.runs();
+    assert_eq!((runs.len(), runs[0].call), (1, next));
+    assert_eq!(runs[0].approved.as_deref(), Some("Also this one."));
+    assert_eq!(count_questions(&rig), 1);
+    rig.ran(next, outcome("gone, too", false));
+    let heard = |sent: &[String], what: &str| {
+        let lines = sent.iter().filter(|line| line.starts_with(what));
+        lines.count()
+    };
+
+    // After a restart, the host says it again, and the model still knows it.
+    rig.crash_and_look();
+    rig.send(Input::AllowAll(true)).unwrap();
+    rig.send(Input::Release).unwrap();
+    let sent = rig.reply(vec![text("Done.")]);
+    assert_eq!((heard(&sent, NOBODY), heard(&sent, AGAIN)), (1, 0));
+
+    // It only hears of a change when there's something to do.
+    assert_eq!(rig.send(Input::AllowAll(false)), Ok(Taken::Done));
+    assert!(rig.asks_nothing());
+    rig.send(say(2, "once more", Delivery::Queue)).unwrap();
+    let sent = rig.reply(vec![call("shell", "{\"rm\":3}")]);
+    assert_eq!((heard(&sent, NOBODY), heard(&sent, AGAIN)), (1, 1));
+    assert!(sent.last().unwrap().starts_with(AGAIN), "{sent:?}");
+    rig.check(false, Some("And this one."));
+    assert!(rig.runs().is_empty());
+    assert_eq!(rig.agent.status(), Status::NeedsApproval);
+    // Nobody hears anything of it if it was never on.
+    let mut rig = Rig::new();
+    rig.send(say(1, "hi", Delivery::Queue)).unwrap();
+    assert_eq!(rig.reply(vec![text("Hi.")]), ["User: hi"]);
+}
+
+/// A device has switched it on, and then it's lost.
+#[test]
+fn what_a_lost_device_has_allowed_ends() {
+    let mut rig = Rig::new();
+    let lost = GrantId(Uuid::from_u128(7));
+    rig.send(say(1, "clean up", Delivery::Queue)).unwrap();
+    rig.reply(vec![
+        call("shell", "{\"rm\":1}"),
+        call("shell", "{\"rm\":2}"),
+    ]);
+    rig.send_by(Some(lost), Input::AllowAll(true));
+    let first = rig.check(false, Some("It deletes files."));
+    assert_eq!(rig.runs().len(), 1);
+    let under_way = rig.take_back(lost);
+    assert_eq!((under_way.turn, under_way.calls), (None, vec![first]));
+    let cancel = rig.take(|action| match action {
+        Action::Cancel { call } => Some(*call),
+        _ => None,
+    });
+    assert_eq!(cancel, Some(first));
+    rig.ran(first, outcome("half of it", false));
+    // The user hasn't lost anything, so their agent goes on, and asks them.
+    rig.check(false, Some("Also this one."));
+    assert!(rig.runs().is_empty());
+    assert_eq!(rig.agent.status(), Status::NeedsApproval);
+}
+
 #[test]
 fn only_reading_happens_side_by_side() {
     let mut setup = setup();

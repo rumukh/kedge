@@ -510,7 +510,7 @@ impl Job {
             }
             Self::Subscribe { to, .. } => to.refuse(fault.clone()),
             Self::Act { answer, .. } => answer.send(hub, Err(fault.clone())),
-            Self::UseModel(_, reply) | Self::MoveTo(_, reply) => {
+            Self::UseModel(_, reply) | Self::MoveTo(_, reply) | Self::AllowAll(_, reply) => {
                 Answer::Reply(reply).send(hub, Err(fault.clone()));
             }
             Self::AddFile(_, reply) => reply.send(Err::<(), _>(fault.clone())),

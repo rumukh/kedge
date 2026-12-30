@@ -69,6 +69,8 @@ struct Live {
     consulting: Option<RequestId>,
     /// See [`Agent::keeps_cache`].
     keeps_cache: bool,
+    /// See [`Input::AllowAll`]. The inner one is the right with which somebody has said that.
+    allows_all: Option<Option<GrantId>>,
     refreshing: Option<RequestId>,
     asking: Option<Asking>,
     work: HashMap<ExecutionId, Progress>,
@@ -416,6 +418,7 @@ impl Agent {
                 }
                 _ => Err(Refusal::NotResumable),
             },
+            Input::AllowAll(allows) => Ok(self.allow_all(fx, allows)),
             Input::UseModel(model) => Ok(self.use_model(fx, model)),
             Input::Moved { from, to } => self.move_to(fx, &from, &to),
             Input::TakeBack(grants) => Ok(self.take_back(fx, &grants)),
@@ -449,6 +452,41 @@ impl Agent {
                 Ok(Taken::Done)
             }
         }
+    }
+
+    fn allow_all(&mut self, fx: &mut Effects, allows: bool) -> Taken {
+        let allows = allows.then_some(fx.by);
+        if self.live.allows_all == allows {
+            return Taken::Already;
+        }
+        self.live.allows_all = allows;
+        if let Some(by) = allows {
+            let calls = self.state.calls.iter();
+            let open = calls.filter(|call| matches!(call.phase, Phase::Asked { .. }));
+            for id in open.map(|call| call.id).collect::<Vec<_>>() {
+                self.save(fx, Record::Approved { call: id, by });
+                self.show_call(fx, id);
+            }
+        }
+        Taken::Done
+    }
+
+    /// Says whether anybody is asked about calls, unless that's what the model has heard last. If a
+    /// summary has replaced it, it hears it once more.
+    fn tell_who_is_asked(&mut self, fx: &mut Effects, turn: PromptId) {
+        let is = |message: &Message, text| matches!(message, Message::User(it) if *it == words::note(text));
+        let mut history = self.state.history.iter().rev();
+        let heard = history.find_map(|message| match () {
+            () if is(message, words::NOBODY_IS_ASKED) => Some(true),
+            () if is(message, words::USER_IS_ASKED) => Some(false),
+            () => None,
+        });
+        let text = match self.live.allows_all {
+            Some(_) if heard != Some(true) => words::NOBODY_IS_ASKED,
+            None if heard == Some(true) => words::USER_IS_ASKED,
+            _ => return,
+        };
+        self.note(fx, turn, text, NoteReason::News);
     }
 
     fn use_model(&mut self, fx: &mut Effects, model: ModelChoice) -> Taken {
@@ -572,6 +610,8 @@ impl Agent {
     }
 
     fn take_back(&mut self, fx: &mut Effects, grants: &[GrantId]) -> Taken {
+        let is_lost = |by: &mut Option<GrantId>| by.is_some_and(|by| grants.contains(&by));
+        self.live.allows_all.take_if(is_lost);
         let goes_on = self.state.goes_on();
         let grants = grants.iter().map(|grant| self.under_way(*grant));
         let lost: Vec<UnderWay> = grants.filter(|it| *it != UnderWay::default()).collect();
@@ -1123,6 +1163,7 @@ impl Agent {
             return self.consult(fx);
         }
         self.take_notes(fx, turn.id);
+        self.tell_who_is_asked(fx, turn.id);
         self.ask(fx, turn.id)
     }
 
@@ -1257,7 +1298,10 @@ impl Agent {
                             if let Some(reason) = check.needs_approval.clone() {
                                 let details = check.details.clone();
                                 self.want_approval(fx, planned.id, about, reason, details);
-                                return wait;
+                                return match self.live.allows_all {
+                                    Some(_) => Next::Again,
+                                    None => wait,
+                                };
                             }
                             (about, None)
                         }
@@ -1331,7 +1375,11 @@ impl Agent {
                 details,
             },
         );
-        self.show_call(fx, id);
+        match self.live.allows_all {
+            // Nobody sees a question that has its answer already.
+            Some(by) => self.save(fx, Record::Approved { call: id, by }),
+            None => self.show_call(fx, id),
+        }
     }
 
     fn start_call(

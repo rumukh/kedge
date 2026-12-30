@@ -41,8 +41,9 @@ use sepulkit_link::{
     choices::{CHOOSE, Choose},
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{
-        self, AddFile, Dispatched, FindFiles, FoundFiles, ImportSessions, Introduction,
-        MoveSession, ReadImage, Resume, StartSignIn, StopHost, TrustFolder, UseModel, Welcome,
+        self, AddFile, AllowAll, Dispatched, FindFiles, FoundFiles, ImportSessions, Introduction,
+        MoveSession, NewSession, ReadImage, Resume, StartSignIn, StopHost, TrustFolder, UseModel,
+        Welcome,
     },
     files::STYLE,
     frugal::Frugal,
@@ -79,7 +80,7 @@ use crate::{
     network,
     once::Key,
     rpc::{self, Fault, Frame, Incoming, RequestId},
-    session::{Answer, Job, Part, Subscriber},
+    session::{Answer, Job, Part, Subscriber, allow_all},
     take_back::take_back,
     updates,
 };
@@ -866,6 +867,27 @@ impl Client {
                     host.trust(&params.folder, params.trusted)
                 });
             }
+            extension::ALLOW_ALL => {
+                let params: AllowAll = rpc::params(params)?;
+                match (Channel::parse(&params.channel), params.on) {
+                    (Some(Channel::Session(name)), on) => {
+                        if let Some(reply) = reply.take() {
+                            self.give(names::session_id(name), Job::AllowAll(on, reply));
+                        }
+                    }
+                    (Some(Channel::Host), Some(on)) => {
+                        answer_later(&self.host, reply, move || {
+                            host.devices.check(by)?;
+                            host.allow_all(on, by)
+                        });
+                    }
+                    (Some(Channel::Host), None) => {
+                        let message = "For all sessions, it's either on or off.";
+                        return Err(Fault::invalid(message));
+                    }
+                    _ => return Err(no_channel()),
+                }
+            }
             CHOOSE => {
                 let params: Choose = rpc::params(params)?;
                 answer_later(&self.host, reply, move || {
@@ -1445,14 +1467,36 @@ impl Client {
             }
             self.active_in.insert(session);
         }
-        if let Some(reply) = reply.take() {
-            let job = Job::Create {
-                name,
-                folder,
-                client: params.active_client.map(|client| (client, self.id)),
-                reply,
-            };
-            self.give(session, job);
+        let Some(reply) = reply.take() else {
+            return Ok(());
+        };
+        let client = params.active_client.map(|client| (client, self.id));
+        let create = move |allow_all| Job::Create {
+            name,
+            folder,
+            client,
+            allow_all,
+            reply,
+        };
+        let new: Option<NewSession> = extension::from_meta(params.meta.as_ref());
+        let starter = new.and_then(|new| new.by_agent_of);
+        let starter = starter.map(|uri| session_name(&uri).map(names::session_id));
+        match starter.transpose()?.filter(|starter| *starter != session) {
+            None => self.give(session, create(None)),
+            Some(starter) => {
+                let (host, by) = (self.host.clone(), self.who.grant());
+                let answer = move |allow_all: Option<allow_all::AllowAll>| {
+                    // Whoever creates it answers for that.
+                    let by_them = |said: allow_all::AllowAll| allow_all::AllowAll {
+                        by: by.or(said.by),
+                        ..said
+                    };
+                    let job = create(allow_all.map(by_them)).by(by);
+                    host.sessions.send(&host, session, job);
+                };
+                let job = Job::PassOnAllowAll(Box::new(answer));
+                self.host.sessions.send(&self.host, starter, job);
+            }
         }
         Ok(())
     }

@@ -23,6 +23,7 @@ use sepulkit_store::{Listed, SessionInfo, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::allow_all::AllowAll;
 use crate::{models::PROVIDER, names};
 
 /// The title of the chat with the agent of a session. It never changes, because AHP can't tell the
@@ -49,6 +50,9 @@ pub struct Marks {
     /// See [`project_of`]. `None` if that's the same as what the import says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<Project>,
+    /// `None` if the session goes by what counts for all of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_all: Option<AllowAll>,
 }
 
 impl Marks {
@@ -190,6 +194,11 @@ pub fn summary(
         }]
     };
     let is_archived = marks.is_archived(info, source);
+    let extra = SessionExtra {
+        import: source.map(|source| import(info, source)),
+        allows_all: marks.allow_all.map(|said| said.on),
+        ..SessionExtra::default()
+    };
     SessionSummary {
         provider: PROVIDER.into(),
         title: title(info),
@@ -203,12 +212,9 @@ pub fn summary(
         created_at: names::time(info.created),
         modified_at: names::time(info.changed),
         changes: None,
-        meta: source.and_then(|source| {
-            extension::to_meta(&SessionExtra {
-                import: Some(import(info, source)),
-                ..SessionExtra::default()
-            })
-        }),
+        meta: Some(extra)
+            .filter(|extra| *extra != SessionExtra::default())
+            .and_then(|extra| extension::to_meta(&extra)),
         // An imported session can have hundreds of them, one for each sub-agent. They're only in
         // its state.
         chats: source.is_none().then(chats),
@@ -306,11 +312,11 @@ pub fn changes(old: &SessionSummary, new: &SessionSummary) -> Option<PartialSess
     let mut changes = PartialSessionSummary {
         title: news(&old.title, &new.title),
         status: news(&old.status, &new.status),
-        // Nothing stands for no change, so it takes an empty text to clear it.
+        // Nothing stands for no change, so it takes something empty to clear one of these.
         activity: news(&old.activity, &new.activity).map(Option::unwrap_or_default),
+        meta: news(&old.meta, &new.meta).map(Option::unwrap_or_default),
         project: news(&old.project, &new.project).flatten(),
         working_directories: news(&old.working_directories, &new.working_directories).flatten(),
-        meta: news(&old.meta, &new.meta).flatten(),
         chats: news(&old.chats, &new.chats).flatten(),
         ..PartialSessionSummary::default()
     };
