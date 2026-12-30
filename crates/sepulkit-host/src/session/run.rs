@@ -407,7 +407,9 @@ impl Open {
     /// What repeats here only goes on as long as the user wants this session. This comes last, because if the
     /// host dies right after it, the next one goes by what's saved here.
     pub fn tell_automations(&mut self, to: Whereabouts) {
-        self.save_marks();
+        if self.marks_due.is_some() {
+            self.save_marks();
+        }
         if let Some(names::Channel::Session(name)) = names::Channel::parse(&self.session_uri) {
             self.host.automations.has_moved(name, to);
         }
@@ -415,19 +417,25 @@ impl Open {
 
     /// The user is done with this session, or wants it back, and what repeats here follows that. Its prompt
     /// may just be waiting here for the end of a turn. A reminder comes all the same, and brings the session
-    /// back.
-    pub fn user_has_moved_it(&mut self, is_archived: bool) {
+    /// back. Nobody hears of it before it's saved. Otherwise, it would be undone if the host died right then.
+    pub fn user_has_moved_it(&mut self, is_archived: bool) -> Result<(), Fault> {
+        let before = self.marks.clone();
         // They've decided about it, so it stays where it is now.
         self.marks.archived_before_run = false;
         self.marks.brought_back = false;
         self.marks.archive_later = false;
-        self.set_archived(is_archived);
+        self.marks.archived = Some(is_archived);
+        if !self.save_marks() {
+            self.marks = before;
+            return Err(Fault::internal("This can't be saved at the moment."));
+        }
+        self.show_archived(is_archived);
         self.tell_automations(match is_archived {
             true => Whereabouts::InArchive,
             false => Whereabouts::InList,
         });
         if !is_archived {
-            return;
+            return Ok(());
         }
         let waiting = self.agent.agent().waiting().iter();
         let runs = waiting.filter(|prompt| {
@@ -437,6 +445,7 @@ impl Open {
             self.tell(run, News::Gone(ARCHIVED.into()));
             self.report(Input::RemovePrompt(run));
         }
+        Ok(())
     }
 
     /// The user has put it into the archive, but this has to come all the same.

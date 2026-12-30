@@ -1463,7 +1463,7 @@ fn what_a_reminder_has_brought_back_can_go_once_more() {
     assert!(world.one().definition.enabled && world.one().problem.is_none());
 
     let mut world = brought_back();
-    world.move_to(Whereabouts::Nowhere);
+    world.move_to(Whereabouts::Nowhere(None));
     assert_eq!(world.one().problem.as_deref(), Some(DELETED));
 }
 
@@ -3709,6 +3709,46 @@ fn nothing_starts_before_everything_is_counted() {
     assert_eq!(world.host.step(world.now, Event::Tick).unwrap(), []);
     let why = world.one().left_out.as_ref().map(|it| it.why);
     assert_eq!(why, Some(LeaveReason::Limit));
+}
+
+/// What the user has allowed was about all runs that would have followed. Once there are none, nobody remembers it, also
+/// if there are some again one day. And with a device, it goes as well.
+#[test]
+fn everything_is_only_allowed_where_there_are_more_runs() {
+    let laptop = GrantId(Uuid::from_u128(1));
+    let say = |world: &mut World, by| {
+        let said = Some(AllowAll { on: true, by });
+        let id = "a".into();
+        world.tell(Event::AllowAll { id, said, by })
+    };
+    let session = |definition: &mut AutomationDefinition| {
+        let mut extra = DefinitionExtra::of(definition);
+        extra.session = Some("ahp-session:/one".into());
+        extra.put_into(definition);
+    };
+    let once = |definition: &mut AutomationDefinition| shared::set_once(definition, true);
+    for change in [&session as &dyn Fn(&mut AutomationDefinition), &once] {
+        let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+        world.add("every hour");
+        say(&mut world, None).unwrap();
+        world.change("a", |definition| definition.title = "Another name".into());
+        assert!(world.one().allow_all.is_some());
+        world.change("a", change);
+        assert_eq!(world.one().allow_all, None);
+        assert!(say(&mut world, None).is_err());
+    }
+
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add("every hour");
+    say(&mut world, Some(laptop)).unwrap();
+    world.lose_device(GrantId(Uuid::from_u128(2)));
+    assert!(world.one().allow_all.is_some());
+    world.lose_device(laptop);
+    assert_eq!(world.one().allow_all, None);
+    assert!(
+        world.one().definition.enabled,
+        "it goes on, and only asks again"
+    );
 }
 
 /// Every client that opens the session makes it say once more that there's no connection.

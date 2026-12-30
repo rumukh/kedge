@@ -24,12 +24,12 @@ pub fn check(link: &Link) -> Result<()> {
     for_all(link).map(drop)
 }
 
-/// For one session, or for all of them. `None` is only for one, and means that it's like all others
-/// again. Returns when it's saved.
-pub async fn change(link: &mut Link, talk: Option<&Talk>, on: Option<bool>) -> Result<()> {
+/// For a session or an automation with this address, or for all sessions. `on` is only `None` for one, and
+/// means that it's as if nobody had said anything about it. Returns when it's saved.
+pub async fn change(link: &mut Link, one: Option<&str>, on: Option<bool>) -> Result<()> {
     check(link)?;
     let params = AllowAll {
-        channel: talk.map_or_else(|| HOST.into(), |talk| talk.session.clone()),
+        channel: one.unwrap_or(HOST).to_owned(),
         on,
         call: None,
     };
@@ -44,17 +44,25 @@ pub async fn change(link: &mut Link, talk: Option<&Talk>, on: Option<bool>) -> R
 /// How it is in this session. `command` changes it, for example `/allow-all`.
 pub fn describe(link: &Link, talk: &Talk, command: &str) -> String {
     let extra = work::extra_of(link, talk);
-    let all = match extra.allows_all {
-        Some(_) => "",
-        None => ", like in all others",
+    let place = match (extra.for_all_runs, extra.allows_all) {
+        (true, Some(_)) => "in the runs of this automation",
+        (true, None) => "in the runs of this automation, like in all other sessions",
+        (false, Some(_)) => "in this session",
+        (false, None) => "in this session, like in all others",
     };
-    match link.host().allows_all_in(&extra) {
-        true => format!(
-            "Nothing asks you before a call in this session{all}. `{command} off` changes that."
-        ),
+    describe_in(link.host().allows_all_in(&extra), place, command)
+}
+
+/// The same for all runs of the automation with this name.
+pub fn describe_runs(allows_all: bool, name: &str, command: &str) -> String {
+    describe_in(allows_all, &format!("in the runs of \"{name}\""), command)
+}
+
+fn describe_in(allows_all: bool, place: &str, command: &str) -> String {
+    match allows_all {
+        true => format!("Nothing asks you before a call {place}. `{command} off` changes that."),
         false => format!(
-            "The agent asks you before some of its calls in this session{all}. `{command} on` changes \
-             that."
+            "The agent asks you before some of its calls {place}. `{command} on` changes that."
         ),
     }
 }

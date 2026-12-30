@@ -134,6 +134,22 @@ pub struct EntryExtra {
     /// not after that either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only_time: Option<String>,
+    /// What the user has said about [`ALLOW_ALL`](crate::extension::ALLOW_ALL) in all of its runs. Missing if
+    /// these go by the session whose agent has set it up, and by what counts for all sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allows_all: Option<bool>,
+    /// The session where it went on was deleted. So it can't run before somebody gives it another place, for
+    /// example [new sessions](set_folder) in the folder of that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_session: Option<LostSession>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LostSession {
+    /// Where its agent has worked. Missing if nobody knows it any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<Uri>,
 }
 
 impl EntryExtra {
@@ -310,6 +326,29 @@ pub fn message(prompt: &str) -> Message {
         meta: None,
         extra: Map::new(),
     }
+}
+
+/// From now on, each run gets a new session in this folder.
+pub fn set_folder(definition: &mut AutomationDefinition, folder: Uri) {
+    let extra = DefinitionExtra {
+        session: None,
+        ..DefinitionExtra::of(definition)
+    };
+    extra.put_into(definition);
+    definition.session.working_directories = Some(vec![folder]);
+}
+
+/// Those that go on in this session, so they'd lose their place with it.
+pub fn going_on_in<'a>(
+    entries: &'a [AutomationEntry],
+    session: &str,
+    now: Timestamp,
+) -> impl Iterator<Item = &'a AutomationEntry> {
+    let is_there = move |it: &&AutomationEntry| {
+        let place = DefinitionExtra::of(&it.definition).session;
+        place.as_deref() == Some(session) && !is_over(it, now)
+    };
+    entries.iter().filter(is_there)
 }
 
 /// From now on, it's due at these times. With `once`, only until it has run.

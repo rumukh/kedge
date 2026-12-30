@@ -46,6 +46,10 @@ impl Automations for Check {
                 sepulkit_paths::other_computer(folder, &[call.session_folder]).is_none()
                     && files::real_path(folder).is_ok_and(|it| host.remembered.is_trusted(&it))
             },
+            allows_all: &|extra, definition| match DefinitionExtra::of(definition).session {
+                Some(session) => host.allows_all_in_runs(None, Some(&session)),
+                None => host.allows_all_in_runs(extra.allows_all, extra.set_up_in.as_deref()),
+            },
         };
         world.effect(call)
     }
@@ -66,6 +70,8 @@ struct World<'a> {
     /// In the time zone of the user.
     now: Zoned,
     is_trusted: &'a dyn Fn(&Path) -> bool,
+    /// Whether nothing asks the user in the runs of what's there already.
+    allows_all: &'a dyn Fn(&EntryExtra, &AutomationDefinition) -> bool,
 }
 
 /// Where the command looks that comes first.
@@ -178,7 +184,7 @@ impl World<'_> {
                     quote(&it.definition.title)
                 );
                 let folder = self.folder(call, &Details::default(), false, Some(&it.definition));
-                self.of_repeating(&start, &it.definition)
+                self.of_repeating(&start, &it.definition, Some(it))
                     .with(self.of_look(&it.definition, folder))
             }),
             (Wish::Remove(name), None) => self.of_known(&name, |it| {
@@ -243,6 +249,7 @@ impl World<'_> {
         // One that has stopped by itself goes on after this. Maybe that was because the user doesn't
         // trust its folder any more.
         let goes_on = known.is_some_and(|it| EntryExtra::of(it).problem.is_some());
+        let entry = known;
         let known = known.map(|it| &it.definition);
         let zone = details.zone.as_deref().map(when::zone);
         let zone = zone.unwrap_or_else(|| Ok(self.now.time_zone().clone()));
@@ -254,7 +261,7 @@ impl World<'_> {
             // `sepulkit` says the same, and changes nothing.
             return AutomationEffect::default();
         }
-        let effect = self.of_repeating(start, &new);
+        let effect = self.of_repeating(start, &new, entry);
         let has_place = details.here || details.session.is_some() || details.folder.is_some();
         if known.is_some() && details.look.is_none() && !has_place && !goes_on {
             // The command that looks first was checked before.
@@ -270,8 +277,13 @@ impl World<'_> {
         effect.with(self.of_look(&new, folder))
     }
 
-    /// Whoever agrees to this has to know what they agree to.
-    fn of_repeating(&self, start: &str, definition: &AutomationDefinition) -> AutomationEffect {
+    /// Whoever agrees to this has to know what they agree to. `known` is what's there already.
+    fn of_repeating(
+        &self,
+        start: &str,
+        definition: &AutomationDefinition,
+        known: Option<&AutomationEntry>,
+    ) -> AutomationEffect {
         if !automations::repeats(definition) {
             return AutomationEffect::default();
         }
@@ -286,8 +298,14 @@ impl World<'_> {
             None => "There's no limit for what that costs.".into(),
         };
         let when = describe_fully(definition);
+        // Otherwise, they'd agree to another prompt for an agent that doesn't have to ask them any more.
+        let allows_all = known.is_some_and(|it| (self.allows_all)(&EntryExtra::of(it), definition));
+        let asks = match allows_all {
+            true => " You've allowed everything there, so nothing asks you while it works.",
+            false => "",
+        };
         ask(format!(
-            "{start} {when}, until somebody ends it.{look} {limit}"
+            "{start} {when}, until somebody ends it.{look} {limit}{asks}"
         ))
     }
 
@@ -371,6 +389,7 @@ mod tests {
             known: known.to_vec(),
             now: "2026-12-29T18:53:36+01:00[Europe/Berlin]".parse().unwrap(),
             is_trusted: &|folder| folder.starts_with(PROJECT),
+            allows_all: &|extra, _| extra.allows_all.unwrap_or_default(),
         };
         let AutomationEffect { why_ask, look } = world.effect(&AutomationCall {
             session: Some(session),
@@ -564,6 +583,19 @@ mod tests {
             ("automation|pause|News", String::new()),
         ] {
             assert_eq!(ask(line), expected, "{line}");
+        }
+    }
+
+    /// The agent gives another prompt to one that doesn't have to ask the user any more. So they have to know that.
+    #[test]
+    fn whoever_agrees_to_a_change_knows_that_nothing_asks_there() {
+        let known = [entry("News", "every hour", |entry| {
+            let meta = json!({ "sepulkit": { "allowsAll": true } });
+            entry.meta = serde_json::from_value(meta).unwrap();
+        })];
+        for line in ["automation|change|News|Delete it", "automation|resume|News"] {
+            let asked = effect(SessionId::new(), &known, line);
+            assert!(asked.contains("You've allowed everything there"), "{asked}");
         }
     }
 

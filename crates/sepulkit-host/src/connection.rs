@@ -997,28 +997,35 @@ impl Client {
             }
             extension::ALLOW_ALL => {
                 let params: AllowAll = rpc::params(params)?;
-                match (Channel::parse(&params.channel), params.on) {
-                    (Some(Channel::Session(name)), on) => {
-                        if let Some(reply) = reply.take() {
-                            let call = params.call;
-                            self.give(names::session_id(name), Job::AllowAll { on, call, reply });
-                        }
+                let (call, on) = (params.call, params.on);
+                if let Some(Channel::Session(name)) = Channel::parse(&params.channel) {
+                    if let Some(reply) = reply.take() {
+                        self.give(names::session_id(name), Job::AllowAll { on, call, reply });
                     }
-                    (Some(Channel::Host), _) if params.call.is_some() => {
-                        let message = "A question belongs to a session.";
-                        return Err(Fault::invalid(message));
-                    }
-                    (Some(Channel::Host), Some(on)) => {
-                        answer_later(&self.host, reply, move || {
-                            host.devices.check(by)?;
-                            host.allow_all(on, by)
-                        });
-                    }
-                    (Some(Channel::Host), None) => {
-                        let message = "For all sessions, it's either on or off.";
-                        return Err(Fault::invalid(message));
-                    }
-                    _ => return Err(no_channel()),
+                    return Ok(());
+                }
+                if call.is_some() {
+                    let message = "A question belongs to a session.";
+                    return Err(Fault::invalid(message));
+                }
+                if let Some(id) = names::automation_id(&params.channel) {
+                    let id = id.to_owned();
+                    answer_later(&self.host, reply, move || {
+                        host.devices.check(by)?;
+                        host.allow_all_in_runs(&id, on, by)
+                    });
+                } else if let (Some(Channel::Host), Some(on)) =
+                    (Channel::parse(&params.channel), on)
+                {
+                    answer_later(&self.host, reply, move || {
+                        host.devices.check(by)?;
+                        host.allow_all(on, by)
+                    });
+                } else if on.is_none() {
+                    let message = "For all sessions, it's either on or off.";
+                    return Err(Fault::invalid(message));
+                } else {
+                    return Err(no_channel());
                 }
             }
             CHOOSE => {

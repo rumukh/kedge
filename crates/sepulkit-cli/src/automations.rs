@@ -42,10 +42,14 @@ pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -
         AutomationCommand::List => {
             let now = now_of_user();
             let program = link.program();
+            let allowed = match json {
+                true => Vec::new(),
+                false => allowed(link).await?,
+            };
             let all = follow(link).await?;
             match json {
                 true => print_json(&in_order(all)),
-                false => show(&describe_all(all, &now, &program)),
+                false => show(&describe_all(all, &allowed, &now, &program)),
             }
         }
         AutomationCommand::Add {
@@ -60,10 +64,12 @@ pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -
         }
         AutomationCommand::Show { automation } => {
             let entry = find(link, &automation).await?;
-            match json {
-                true => print_json(&entry),
-                false => show(&describe_one(link, &entry, &now_of_user())),
+            if json {
+                print_json(&entry);
+                return Ok(DONE);
             }
+            let allows_all = allowed(link).await?.contains(&entry.resource);
+            show(&describe_one(link, &entry, allows_all, &now_of_user()));
         }
         AutomationCommand::Change {
             automation,
@@ -133,6 +139,63 @@ async fn find(link: &mut Link, name: &str) -> Result<AutomationEntry> {
     let found = automations::find(follow(link).await?, name);
     let found = found.map_err(|problem| format!("{problem} `{program} automation` shows all."))?;
     Ok(found.clone())
+}
+
+/// If this name is about the runs of an automation that all go by the same choice about "Allow all", that one.
+pub async fn find_by_runs(link: &mut Link, name: &str) -> Result<Option<AutomationEntry>> {
+    let origin = match name {
+        "last" => None,
+        name => work::automation_of(link, name).await?,
+    };
+    let Some(origin) = origin else {
+        return Ok(None);
+    };
+    if link.mirror().automations.is_none() && !link.follow_if_there(AUTOMATIONS).await? {
+        return Ok(None);
+    }
+    let entries = follow(link).await?;
+    let found = match origin {
+        Some(origin) => entries.iter().find(|it| it.resource == origin),
+        None => automations::find(entries, name).ok(),
+    };
+    Ok(found.filter(|it| shares_allow_all(it)).cloned())
+}
+
+/// Whether one choice about "Allow all" is for all of its runs. What only runs once has no others, and in a
+/// session of the user, theirs counts.
+fn shares_allow_all(entry: &AutomationEntry) -> bool {
+    let definition = &entry.definition;
+    repeats(definition) && DefinitionExtra::of(definition).session.is_none()
+}
+
+/// What the user has said about these runs.
+pub async fn said(link: &mut Link, resource: &str) -> Result<Option<bool>> {
+    let entry = follow(link)
+        .await?
+        .iter()
+        .find(|it| it.resource == resource);
+    Ok(entry.and_then(|entry| EntryExtra::of(entry).allows_all))
+}
+
+/// Those in whose runs the user has allowed everything, as far as that isn't so in all sessions. If they haven't said
+/// anything about these, it's the session that counts where they go on, or the one whose agent has set them up.
+pub async fn allowed(link: &mut Link) -> Result<Vec<String>> {
+    let entries = follow(link).await?.iter();
+    let known = entries.map(|entry| {
+        let own = DefinitionExtra::of(&entry.definition).session;
+        let extra = EntryExtra::of(entry);
+        let session = own.or(extra.set_up_in);
+        (entry.resource.clone(), extra.allows_all, session)
+    });
+    let known: Vec<_> = known.collect();
+    let open = known.iter().filter(|(_, said, _)| said.is_none());
+    let sessions: Vec<String> = open.filter_map(|(.., session)| session.clone()).collect();
+    let sessions = work::allowed_in(link, &sessions).await?;
+    let is_allowed = |(_, said, session): &(String, Option<bool>, Option<String>)| {
+        said.unwrap_or_else(|| session.as_ref().is_some_and(|it| sessions.contains(it)))
+    };
+    let allowed = known.into_iter().filter(is_allowed);
+    Ok(allowed.map(|(resource, ..)| resource).collect())
 }
 
 /// The host over there knows nothing of a session here. So the one here counts what its agents set going
@@ -459,7 +522,8 @@ fn describe_change(
     program: &str,
 ) -> Vec<String> {
     let once = !repeats(&entry.definition);
-    let mut lines = describe_short(entry, now, program);
+    let allows_all = EntryExtra::of(entry).allows_all == Some(true);
+    let mut lines = describe_short(entry, allows_all, now, program);
     if let Some(printed) = printed {
         let count = printed
             .lines()
@@ -483,7 +547,12 @@ fn describe_change(
     lines
 }
 
-fn describe_all(entries: &[AutomationEntry], now: &Zoned, program: &str) -> Vec<String> {
+fn describe_all(
+    entries: &[AutomationEntry],
+    allowed: &[String],
+    now: &Zoned,
+    program: &str,
+) -> Vec<String> {
     if entries.is_empty() {
         return vec![format!(
             "There are no automations yet. Tell an agent what you want, such as \"Look at the new \
@@ -492,7 +561,10 @@ fn describe_all(entries: &[AutomationEntry], now: &Zoned, program: &str) -> Vec<
     }
     let entries = in_order(entries).into_iter();
     entries
-        .flat_map(|entry| describe_short(entry, now, program))
+        .flat_map(|entry| {
+            let allows_all = allowed.contains(&entry.resource);
+            describe_short(entry, allows_all, now, program)
+        })
         .collect()
 }
 
@@ -500,8 +572,13 @@ fn next_run(entry: &AutomationEntry) -> Option<Timestamp> {
     entry.next_run_at.as_ref()?.parse().ok()
 }
 
-/// The name, when it runs, and how it's doing.
-fn describe_short(entry: &AutomationEntry, now: &Zoned, program: &str) -> Vec<String> {
+/// The name, when it runs, and how it's doing. `allows_all` if nothing asks the user in its runs.
+fn describe_short(
+    entry: &AutomationEntry,
+    allows_all: bool,
+    now: &Zoned,
+    program: &str,
+) -> Vec<String> {
     let when = describe_when(&entry.definition, only_time(entry), now);
     let mut lines = vec![format!("{}: {when}", entry.definition.title)];
     let about = DefinitionExtra::of(&entry.definition);
@@ -541,6 +618,15 @@ fn describe_short(entry: &AutomationEntry, now: &Zoned, program: &str) -> Vec<St
         Standing::Paused => "  Paused.".into(),
         Standing::Waits => format!("  {}", next.unwrap_or_default()),
     });
+    if allows_all {
+        let name = match (shares_allow_all(entry), &about.session) {
+            (false, Some(session)) => short_name(session),
+            _ => format!("\"{}\"", entry.definition.title),
+        };
+        lines.push(format!(
+            "  ! Nothing asks you in its runs. `{program} allow-all off {name}` changes that."
+        ));
+    }
     if let Some(run) = entry.runs.iter().find(|run| ended_at(run).is_some()) {
         lines.push(format!("  Last run: {}", describe_run(run)));
     }
@@ -608,12 +694,17 @@ fn describe_place(link: &Link, definition: &AutomationDefinition) -> String {
 }
 
 /// Everything about one.
-fn describe_one(link: &Link, entry: &AutomationEntry, now: &Zoned) -> Vec<String> {
+fn describe_one(
+    link: &Link,
+    entry: &AutomationEntry,
+    allows_all: bool,
+    now: &Zoned,
+) -> Vec<String> {
     let definition = &entry.definition;
     let extra = EntryExtra::of(entry);
     let about = DefinitionExtra::of(definition);
     let program = link.program();
-    let mut lines = describe_short(entry, now, &program);
+    let mut lines = describe_short(entry, allows_all, now, &program);
     lines.retain(|line| !line.starts_with("  Last run"));
     lines.push(describe_place(link, definition));
     let cost = |cost: &Option<_>| {

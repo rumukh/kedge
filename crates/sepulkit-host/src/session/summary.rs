@@ -17,7 +17,7 @@ use sepulkit_core::{agent::Status, id::SessionId};
 use sepulkit_import::{COPILOT, Client, Found, Project, Source};
 use sepulkit_link::{
     attention::Need,
-    extension::{self, Chain, ImportClient, ImportExtra, InBackground, SessionExtra, Starter},
+    extension::{self, Chain, ImportClient, ImportExtra, SessionExtra, Starter},
     files,
 };
 use sepulkit_store::{Listed, SessionInfo, Store};
@@ -244,12 +244,13 @@ fn project(info: &SessionInfo, marks: &Marks, source: Option<&Source>) -> Option
     })
 }
 
-/// `source` has to be what [`Source::of`] says about it.
+/// `source` has to be what [`Source::of`] says about it. `add` is for what isn't in there.
 pub fn summary(
     info: &SessionInfo,
     marks: &Marks,
     source: Option<&Source>,
     activity: Option<String>,
+    add: impl FnOnce(&mut SessionExtra),
 ) -> SessionSummary {
     let name = name(info, marks);
     let chat = names::chat_uri(&name);
@@ -266,13 +267,15 @@ pub fn summary(
         }]
     };
     let is_archived = marks.is_archived(info, source);
-    let extra = SessionExtra {
+    let mut extra = SessionExtra {
         import: source.map(|source| import(info, source)),
         started_by: marks.started_by.clone(),
         for_agents: marks.for_agents,
         allows_all: marks.allow_all.map(|said| said.on),
+        only_run: marks.run.is_some() && !marks.taken,
         ..SessionExtra::default()
     };
+    add(&mut extra);
     SessionSummary {
         provider: PROVIDER.into(),
         title: title(info),
@@ -293,17 +296,6 @@ pub fn summary(
         // its state.
         chats: source.is_none().then(chats),
         default_chat: Some(chat),
-    }
-}
-
-/// Only open sessions have something there.
-pub fn add_background(summary: &mut SessionSummary, background: Vec<InBackground>) {
-    if !background.is_empty() {
-        let extra = extension::from_meta::<SessionExtra>(summary.meta.as_ref());
-        summary.meta = extension::to_meta(&SessionExtra {
-            background,
-            ..extra.unwrap_or_default()
-        });
     }
 }
 
@@ -329,13 +321,20 @@ fn client(client: Client) -> ImportClient {
 pub fn of_closed(store: &Store, session: SessionId) -> Option<SessionSummary> {
     let info = store.read(session).and_then(|reader| reader.info()).ok()?;
     let source = Source::of(&info);
-    Some(summary(&info, &Marks::of(&info), source.as_ref(), None))
+    let marks = Marks::of(&info);
+    Some(summary(&info, &marks, source.as_ref(), None, |_| {}))
 }
 
 pub fn listed(listed: &Listed) -> SessionSummary {
+    listed_with(listed, |_, _| {})
+}
+
+/// `add` is for what isn't in the store.
+pub fn listed_with(listed: &Listed, add: impl FnOnce(&Marks, &mut SessionExtra)) -> SessionSummary {
     let info = &listed.info;
-    let source = Source::of(info);
-    let mut summary = summary(info, &Marks::of(info), source.as_ref(), None);
+    let (marks, source) = (Marks::of(info), Source::of(info));
+    let add = |extra: &mut SessionExtra| add(&marks, extra);
+    let mut summary = summary(info, &marks, source.as_ref(), None, add);
     if let Some(problem) = &listed.damaged {
         summary.status = SessionStatus::Error.bits();
         summary.meta = extension::to_meta(&SessionExtra {
@@ -370,7 +369,7 @@ pub fn found(found: &Found, problem: Option<String>) -> SessionSummary {
         project: found.project.clone(),
         ..Marks::default()
     };
-    let listed = summary(&info, &marks, None, None);
+    let listed = summary(&info, &marks, None, None, |_| {});
     SessionSummary {
         meta: extension::to_meta(&SessionExtra {
             import: Some(ImportExtra {

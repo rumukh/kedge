@@ -23,8 +23,9 @@ use ahp_types::{
 use jiff::{Timestamp, ToSpan as _};
 use sepulkit_core::message::{Cost, CostUnit};
 use sepulkit_link::{
-    automations::{AUTOMATIONS, EntryExtra, LeftOut, RunExtra},
+    automations::{AUTOMATIONS, EntryExtra, LeftOut, LostSession, RunExtra},
     extension::{self, to_meta},
+    files,
 };
 use serde_json::Map;
 use tokio::sync::watch;
@@ -259,6 +260,10 @@ fn entry(it: &Automation, all: &[Automation], now: Timestamp) -> AutomationEntry
             is_at_limit: it.is_held_up(now),
             paid_by: payer.map(|it| it.definition.title.clone()),
             only_time: it.only_time.map(time),
+            allows_all: it.allow_all.map(|said| said.on),
+            lost_session: it.lost.as_ref().map(|lost| LostSession {
+                folder: lost.folder.as_deref().map(files::uri),
+            }),
         }),
     }
 }

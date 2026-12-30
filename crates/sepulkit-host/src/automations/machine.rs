@@ -18,6 +18,7 @@
 
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
+    path::PathBuf,
     sync::Arc,
 };
 
@@ -36,7 +37,7 @@ use super::{
     ARCHIVED, BROUGHT_BACK, DELETED,
     plan::{Place, Plan},
 };
-use crate::names;
+use crate::{names, session::allow_all::AllowAll};
 
 /// Nobody has so many. If there are more, an agent has gone wild.
 pub const MOST: usize = 100;
@@ -136,6 +137,9 @@ pub struct Automation {
     /// The session where it goes on is in the archive. It may have stopped before that, for another reason.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     is_away: bool,
+    /// The same if it was deleted. Until somebody gives it another place, it can only fail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<Lost>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_out: Option<LeftOut>,
     /// What its command had printed the last time, unless nobody has cared for that yet.
@@ -163,6 +167,10 @@ pub struct Automation {
     /// What that one may still use today. It follows from the rest, see [`Machine::share_limits`].
     #[serde(skip)]
     rest: Option<(u64, Reached)>,
+    /// What the user has said about "Allow all" in its runs, see [`Automation::shares_allow_all`]. `None` if
+    /// these go by the session whose agent has set it up, and by what counts for all sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_all: Option<AllowAll>,
     /// Maybe nobody was asked about its command, because the user trusted the folder.
     #[serde(default)]
     pub needs_trust: bool,
@@ -176,6 +184,14 @@ pub struct Automation {
     /// still does or may do, so that the limit counts for that, too.
     #[serde(default)]
     pub is_removed: bool,
+}
+
+/// The session where it went on isn't there any more.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lost {
+    /// Where its agent has worked. `None` if nobody knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
 }
 
 /// A run whose agent has set up something for later by itself. Its automation has no payer and never gets one:
@@ -427,12 +443,18 @@ pub enum Event {
         session: String,
         to: Whereabouts,
     },
+    /// The user says it for all runs of this automation. `None` takes back what they've said before.
+    AllowAll {
+        id: String,
+        said: Option<AllowAll>,
+        by: Option<GrantId>,
+    },
     /// Nobody has this right any more.
     TakeBack(GrantId),
 }
 
 /// Where a session is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Whereabouts {
     /// The user wants it there, or has never wanted anything else.
     InList,
@@ -440,8 +462,8 @@ pub enum Whereabouts {
     InArchive,
     /// They had, and a reminder has brought it back.
     BroughtBack,
-    /// They have deleted it.
-    Nowhere,
+    /// They have deleted it. Its agent has worked in this folder, if somebody still knows that.
+    Nowhere(Option<PathBuf>),
 }
 
 impl Event {
@@ -449,7 +471,7 @@ impl Event {
     pub fn by(&self) -> Option<GrantId> {
         match self {
             Self::Add(new) | Self::Change(new) => new.by,
-            Self::Run { by, .. } => *by,
+            Self::Run { by, .. } | Self::AllowAll { by, .. } => *by,
             _ => None,
         }
     }
@@ -633,7 +655,16 @@ impl Machine {
             Event::Moved { session, to } => {
                 let all = self.all.iter_mut();
                 let theirs = all.filter(|it| it.goes_on_in(&session));
-                theirs.for_each(|it| it.follow_session(now, to));
+                theirs.for_each(|it| it.follow_session(now, &to));
+            }
+            Event::AllowAll { id, said, .. } => {
+                let it = self.find_mut(&id)?;
+                if !it.shares_allow_all() {
+                    let problem =
+                        "It only runs once, or it goes on in a session of yours. Say it there.";
+                    return Err(problem.into());
+                }
+                it.allow_all = said;
             }
             Event::TakeBack(grant) => {
                 let all = self.all.iter_mut();
@@ -810,6 +841,7 @@ impl Machine {
             problem: None,
             gave_up: false,
             is_away: false,
+            lost: None,
             left_out: None,
             known: Vec::new(),
             looked: None,
@@ -817,6 +849,7 @@ impl Machine {
             runs: VecDeque::new(),
             costs: BTreeMap::new(),
             chain: new.chain,
+            allow_all: None,
             needs_trust: new.needs_trust,
             is_over: false,
             is_hidden: false,
@@ -1012,17 +1045,21 @@ impl Automation {
 
     /// Whoever archives a session is done with it. So what repeats there stops at once, and not only when it's
     /// due, because nobody would see why. What only comes once brings its session back.
-    fn follow_session(&mut self, now: Timestamp, to: Whereabouts) {
+    fn follow_session(&mut self, now: Timestamp, to: &Whereabouts) {
         let once = self.plan.as_ref().is_some_and(|plan| plan.once);
         let repeats = self.definition.enabled && !once;
         let was_away = self.is_in_archive() || self.is_brought_back();
-        self.is_away = to == Whereabouts::InArchive && !once;
+        self.is_away = *to == Whereabouts::InArchive && !once;
+        if let Whereabouts::Nowhere(folder) = to {
+            let lost = self.lost.get_or_insert_default();
+            lost.folder = folder.clone().or(lost.folder.take());
+        }
         match to {
             Whereabouts::InArchive if repeats || was_away => self.stop(ARCHIVED.into()),
             Whereabouts::InList if self.is_in_archive() => self.start_again(now),
             // Nobody has said that they want this again.
             Whereabouts::BroughtBack if self.is_in_archive() => self.stop(BROUGHT_BACK.into()),
-            Whereabouts::Nowhere if repeats || was_away => self.stop(DELETED.into()),
+            Whereabouts::Nowhere(_) if repeats || was_away => self.stop(DELETED.into()),
             _ => {}
         }
     }
@@ -1071,6 +1108,14 @@ impl Automation {
         self.look.take_if(is_timed);
     }
 
+    /// Whether one choice about "Allow all" is for all of its runs, because each has a session of its own. What
+    /// only runs once has no others. And in a session of the user, theirs counts.
+    pub fn shares_allow_all(&self) -> bool {
+        let has_new_ones = |plan: &Plan| !plan.once && matches!(plan.place, Place::New(_));
+        let is_there = !self.is_removed && !self.is_over;
+        is_there && self.plan.as_ref().is_some_and(has_new_ones)
+    }
+
     /// Whether something stops for good if nobody has this right any more.
     pub fn needs(&self, grant: GrantId) -> bool {
         let is_only = |run: &Run| {
@@ -1083,6 +1128,7 @@ impl Automation {
     /// Nobody has this right any more. If an agent is at work, its session knows whether that's still with
     /// this one, and [says so](News::TakenBack) if it has to stop.
     fn take_back(&mut self, now: Timestamp, grant: GrantId) {
+        self.allow_all.take_if(|said| said.by == Some(grant));
         let is_lost = self.needs(grant);
         let runs = self.runs.iter_mut();
         let waits = |run: &&mut Run| run.ended.is_none() && run.again.is_some();
@@ -1558,6 +1604,9 @@ impl Automation {
             News::Gone(problem) => {
                 let is_own = run.is_own;
                 let (was_on, failures) = (self.definition.enabled, self.failures);
+                if !is_own && problem == DELETED {
+                    self.lost.get_or_insert_default();
+                }
                 // Whoever deletes a session while the agent works there knows of that. But maybe they
                 // don't know that a prompt was waiting there.
                 let was_at_work = matches!(run.waits, None | Some(Waits::Command));
@@ -1786,6 +1835,13 @@ impl Automation {
         }
         if new.pauses {
             (self.problem, self.gave_up) = (None, false);
+        }
+        if is_elsewhere {
+            self.lost = None;
+        }
+        if !self.shares_allow_all() {
+            // It wasn't about this. If it has runs of that kind again one day, nobody remembers.
+            self.allow_all = None;
         }
         for run in &mut self.runs {
             // What's still at work goes on.

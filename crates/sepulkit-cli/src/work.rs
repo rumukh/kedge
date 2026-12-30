@@ -12,7 +12,7 @@ use ahp_types::{
     state::{
         ChatState, ChatSummary, Customization, CustomizationLoadState, DirectoryCustomization,
         MessageKind, ModelSelection, PendingMessage, PendingMessageKind, SessionModelInfo,
-        SessionState, SessionStatus, SessionSummary, Turn, TurnState,
+        SessionOrigin, SessionState, SessionStatus, SessionSummary, Turn, TurnState,
     },
 };
 use sepulkit_link::{
@@ -141,6 +141,23 @@ pub async fn find_session(link: &mut Link, name: &str) -> Result<Talk> {
     }
 }
 
+/// The automation whose runs these sessions are from, if all that this name fits are from the same one. `None`
+/// inside if it fits no session at all.
+pub async fn automation_of(link: &mut Link, name: &str) -> Result<Option<Option<String>>> {
+    let sessions = link.list().await?;
+    let mut origins = fitting(&sessions.items, name)
+        .into_iter()
+        .map(|it| match &it.origin {
+            Some(SessionOrigin::Automation(origin)) => Some(origin.automation.clone()),
+            _ => None,
+        });
+    let Some(first) = origins.next() else {
+        return Ok(Some(None));
+    };
+    let is_same = origins.all(|origin| origin == first);
+    Ok(first.filter(|_| is_same).map(Some))
+}
+
 fn no_sessions(link: &Link) -> String {
     let (program, on) = (link.program(), on(link));
     format!("There are no sessions{on} yet. `{program} new` creates one.")
@@ -160,6 +177,17 @@ fn extra(summary: &SessionSummary) -> SessionExtra {
 pub fn extra_of(link: &Link, talk: &Talk) -> SessionExtra {
     let meta = link.session(talk).ok().and_then(|it| it.meta.as_ref());
     extension::from_meta(meta).unwrap_or_default()
+}
+
+/// Those of these sessions where the user has allowed everything.
+pub async fn allowed_in(link: &mut Link, sessions: &[String]) -> Result<Vec<String>> {
+    if sessions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let all = link.list().await?.items.into_iter();
+    let allowed = all.filter(|it| extra(it).allows_all == Some(true));
+    let allowed = allowed.map(|it| it.resource);
+    Ok(allowed.filter(|it| sessions.contains(it)).collect())
 }
 
 /// Whether nothing asks the user in it.

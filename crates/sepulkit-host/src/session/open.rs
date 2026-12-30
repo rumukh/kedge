@@ -111,7 +111,7 @@ pub struct Open {
     need: Option<Option<Need>>,
     pub marks: Marks,
     /// When to save the marks. `None` if they haven't changed.
-    marks_due: Option<Instant>,
+    pub marks_due: Option<Instant>,
     /// If another program has recorded it.
     source: Option<Source>,
     /// Why the last import didn't bring what's new.
@@ -276,7 +276,8 @@ impl Open {
             true => info.folder.clone(),
             false => real_or_same(&info.folder),
         };
-        let summary = summary::summary(info, &marks, source.as_ref(), None);
+        let add = |extra: &mut SessionExtra| host.show_allow_all_in(&marks, extra);
+        let summary = summary::summary(info, &marks, source.as_ref(), None, add);
         let branches = branches.iter().map(|branch| branches::show(&name, branch));
         let chats = [chat_summary(&chat)].into_iter();
         let chats = chats.chain(branches.map(|branch| chat_summary(&branch)));
@@ -1230,8 +1231,12 @@ impl Open {
     pub fn update_list(&self) -> SessionSummary {
         let activity = self.chat.activity.clone();
         let source = self.source.as_ref();
-        let mut summary = summary::summary(self.agent.info(), &self.marks, source, activity);
-        summary::add_background(&mut summary, self.in_background());
+        let add = |extra: &mut SessionExtra| {
+            extra.background = self.in_background();
+            self.host.show_allow_all_in(&self.marks, extra);
+        };
+        let info = self.agent.info();
+        let mut summary = summary::summary(info, &self.marks, source, activity, add);
         for chat in summary.chats.iter_mut().flatten() {
             // The marks only follow at the end of the step.
             chat.status = Some(self.chat.status);
@@ -1495,7 +1500,7 @@ impl Open {
         let context = self.gauges.context.filter(|_| is_cached);
         let known = &self.host.remembered;
         let of_new_level = context.and_then(|it| known.cost_of_new_effort(&model.model, it.used));
-        extension::to_meta(&SessionExtra {
+        let mut extra = SessionExtra {
             trusted: Some(self.is_trusted()),
             model: Some(models::selection(&model)),
             damaged: None,
@@ -1506,13 +1511,17 @@ impl Open {
             held: self.held(),
             for_agents: self.marks.for_agents,
             allows_all: self.marks.allow_all.map(|said| said.on),
+            for_all_runs: false,
+            only_run: self.is_only_for_run(),
             context: self.gauges.context,
             cost: self.gauges.cost.clone(),
             cost_of_keeping: self.gauges.cost_of_keeping.clone(),
             cost_of_new_level: of_new_level.map(show::cost),
             time_zone: self.marks.zone.clone(),
             background: self.in_background(),
-        })
+        };
+        self.host.show_allow_all_in(&self.marks, &mut extra);
+        extension::to_meta(&extra)
     }
 
     /// The names of the prompts that only go on if the user wants that.
@@ -1542,6 +1551,10 @@ impl Open {
     pub fn set_archived(&mut self, is_archived: bool) {
         self.marks.archived = Some(is_archived);
         self.marks_have_changed();
+        self.show_archived(is_archived);
+    }
+
+    pub fn show_archived(&mut self, is_archived: bool) {
         let action = SessionIsArchivedChangedAction { is_archived };
         self.tell_session(StateAction::SessionIsArchivedChanged(action));
     }

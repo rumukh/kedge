@@ -422,7 +422,8 @@ pub enum Command {
     /// Whether an agent follows the instructions in a folder still depends on `sepulkit trust`.
     #[command(visible_alias = "yolo")]
     AllowAll {
-        /// `on` or `off`. For a session, there's also `reset`: then it's like all others again.
+        /// `on` or `off`. For a session, there's also `reset`: then it's like all others again. If it's from
+        /// an automation that repeats, it's about all of its runs, and the name of that one is enough.
         #[arg(value_enum, hide_possible_values = true)]
         wish: Option<Allow>,
         #[arg(help = session_help!("Only in this one. Otherwise, it's in all where you haven't said anything else. "))]

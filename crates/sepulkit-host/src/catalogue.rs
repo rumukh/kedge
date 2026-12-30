@@ -7,7 +7,7 @@ use ahp_types::{
     state::SessionSummary,
 };
 use sepulkit_core::id::ExecutionId;
-use sepulkit_link::extension::{self, FindCalls, FoundCall, FoundCalls, ListExtra};
+use sepulkit_link::extension::{self, FindCalls, FoundCall, FoundCalls, ListExtra, SessionExtra};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -18,7 +18,7 @@ use crate::{
     hub::ConnectionId,
     names,
     rpc::Fault,
-    session::summary,
+    session::summary::{self, Marks},
 };
 
 /// So many calls fit into one answer.
@@ -41,7 +41,8 @@ pub fn list(host: &Host, params: &ListSessionsParams) -> Result<Answer, Fault> {
     let items = listed.iter().map(|listed| {
         found.remove(&listed.info.id);
         let open = open.get(&listed.info.id).cloned();
-        open.unwrap_or_else(|| summary::listed(listed))
+        let add = |marks: &Marks, extra: &mut SessionExtra| host.show_allow_all_in(marks, extra);
+        open.unwrap_or_else(|| summary::listed_with(listed, add))
     });
     let mut items: Vec<SessionSummary> = items.collect();
     items.extend(found.into_values());

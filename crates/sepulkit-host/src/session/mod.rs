@@ -1080,6 +1080,9 @@ impl Actor {
         let Ending::Delete { name, replies, .. } = ending else {
             return;
         };
+        let info = self.host.store.read(self.id).and_then(|it| it.info());
+        let folder = info.map(|info| info.folder).ok();
+        let folder = folder.filter(|folder| !folder.as_os_str().is_empty());
         let deleted = self.delete_now();
         if let Some(coming) = self.coming.take() {
             for job in coming.end(deleted.is_ok()) {
@@ -1087,7 +1090,7 @@ impl Actor {
             }
         }
         if deleted.is_ok() {
-            self.tell_deleted(&name);
+            self.tell_deleted(&name, folder);
             self.host.extensions.forget_session(&self.host.hub, &name);
         }
         for reply in replies {
@@ -1115,11 +1118,13 @@ impl Actor {
         }
     }
 
-    fn tell_deleted(&self, name: &str) {
+    /// `folder` is where it was, for whatever has to go on somewhere else.
+    fn tell_deleted(&self, name: &str, folder: Option<PathBuf>) {
         let host = &self.host;
         host.sessions.forget(self.id);
         host.notices.set(host, self.id, None);
-        host.automations.has_moved(name, Whereabouts::Nowhere);
+        let to = Whereabouts::Nowhere(folder);
+        host.automations.has_moved(name, to);
         let (session, chat) = (names::session_uri(name), names::chat_uri(name));
         let gone = StateAction::SessionChatRemoved(SessionChatRemovedAction { chat: chat.clone() });
         host.hub.publish(&session, &gone, None);

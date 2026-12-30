@@ -649,14 +649,19 @@ pub struct TrustFolder {
 /// While it's on, nothing in a session asks the user before a call, also in a folder that they don't
 /// trust, and the question that's open is answered with yes. Only the user can switch it on, never an
 /// agent. If a device has done that and loses its rights, it's off again.
+///
+/// An automation can have a new session for each of its runs. There's one choice for all of them then, whether
+/// somebody says it in one of these or about the automation, see [`SessionExtra::for_all_runs`].
 pub const ALLOW_ALL: &str = "x-sepulkit/allowAll";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AllowAll {
-    /// A session, or [`HOST`] for all of them.
+    /// A session, an automation, or [`HOST`] for all sessions.
     pub channel: Uri,
-    /// `None` is only for a session, and means that it goes by [`HostState::allows_all`] again.
+    /// `None` takes back what was said before, so that a session goes by [`HostState::allows_all`] again. The
+    /// runs of an automation go by the session whose agent has set it up before that. For [`HOST`], it's
+    /// either on or off.
     #[serde(default)]
     pub on: Option<bool>,
     /// The ID of the tool call whose question the user answers with this. If that isn't open any more,
@@ -767,6 +772,14 @@ pub struct SessionExtra {
     /// [`HostState::allows_all`], see [`HostState::allows_all_in`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allows_all: Option<bool>,
+    /// An automation has made this session for one of its runs, and what the user says here about
+    /// [`ALLOW_ALL`] is for all of its runs, also for those that are still to come. Not if it only runs once.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub for_all_runs: bool,
+    /// An automation has made this session for a run, and the user hasn't done anything here themselves. So
+    /// there's nothing in it but what has come of that run.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub only_run: bool,
     /// How full the model's memory is. Missing in lists, and before the first question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Context>,

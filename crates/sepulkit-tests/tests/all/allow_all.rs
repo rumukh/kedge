@@ -34,7 +34,7 @@ pub async fn allow(client: &Follower, channel: &str, on: Option<bool>) -> Result
 }
 
 /// The same as the answer to this question.
-async fn answer(
+pub async fn answer(
     client: &Follower,
     channel: &str,
     on: Option<bool>,

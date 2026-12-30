@@ -367,7 +367,7 @@ impl View {
         let (summary, marks) = match info {
             Some(info) => {
                 let (marks, source) = (Marks::of(&info), Source::of(&info));
-                let summary = summary::summary(&info, &marks, source.as_ref(), None);
+                let summary = summary::summary(&info, &marks, source.as_ref(), None, |_| {});
                 (summary, marks)
             }
             None => {

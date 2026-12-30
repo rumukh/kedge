@@ -21,7 +21,7 @@ mod wish;
 
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
-    fs, io,
+    fs, io, mem,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -65,8 +65,10 @@ use crate::{
     Clock,
     host::Host,
     models, names,
+    rpc::Fault,
     session::{
         Job,
+        allow_all::AllowAll,
         run::{NewSession, RunJob, What, costs_of},
         summary::Marks,
     },
@@ -84,6 +86,9 @@ const SHORT_PAUSE: Duration = Duration::from_millis(250);
 /// How long the host reads at its start what the sessions know about the costs. If that takes longer, somebody
 /// else blocks one of them, and all others shouldn't wait for that.
 const LONGEST_CATCH_UP: Duration = Duration::from_secs(2);
+
+/// How long a session waits until something about its automation is saved.
+const LONGEST_ANSWER: Duration = Duration::from_secs(5);
 
 /// How long a command may look whether there's something to do.
 const LONGEST_LOOK: Duration = Duration::from_secs(120);
@@ -112,6 +117,9 @@ pub struct Automations {
     pub shown: Catalogue,
     /// All runs by their prompts. Every session asks this about each turn that belongs to one.
     runs: Mutex<HashMap<PromptId, Known>>,
+    /// What the user has said about "Allow all" in the runs of those where that's one choice for all of them.
+    /// The key is the ID.
+    allowed: Mutex<HashMap<String, Option<AllowAll>>>,
     looks: Semaphore,
 }
 
@@ -175,6 +183,7 @@ impl Automations {
             messages: tokio::sync::Mutex::new(messages),
             shown: Catalogue::default(),
             runs: Mutex::default(),
+            allowed: Mutex::default(),
             looks: Semaphore::new(MOST_LOOKS),
         }
     }
@@ -190,6 +199,32 @@ impl Automations {
 
     fn runs(&self) -> MutexGuard<'_, HashMap<PromptId, Known>> {
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn allowed(&self) -> MutexGuard<'_, HashMap<String, Option<AllowAll>>> {
+        self.allowed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the user has said about "Allow all" in all runs of this automation. The outer `Option` is `None` if
+    /// each of its sessions goes by its own choice. See [`Catalogue::wait`] for whoever needs to be sure.
+    pub fn allows_all(&self, id: &str) -> Option<Option<AllowAll>> {
+        self.allowed().get(id).copied()
+    }
+
+    /// They say it. Blocks until that's saved, and all sessions of its runs hear of it.
+    pub fn allow_all(
+        &self,
+        host: &Host,
+        id: &str,
+        said: Option<AllowAll>,
+        by: Option<GrantId>,
+    ) -> Result<(), Fault> {
+        let id = id.to_owned();
+        let asked = self.ask(Event::AllowAll { id, said, by }, None);
+        let asked = async { timeout(LONGEST_ANSWER, asked).await };
+        let answer = host.work.block_on(asked);
+        let answer = answer.unwrap_or_else(|_| Err(Refused::NotSaved("It takes too long.".into())));
+        answer.map_err(wish::fault)
     }
 
     /// Whoever wants to know what this session has to tell about this prompt, if it's the one of a run.
@@ -612,6 +647,12 @@ impl Owner {
             })
         });
         *self.host.automations.runs() = known.collect();
+        let shares = machine.all.iter().filter(|it| it.shares_allow_all());
+        let new = shares.map(|it| (it.id.clone(), it.allow_all)).collect();
+        let old = mem::replace(&mut *self.host.automations.allowed(), new);
+        if old != *self.host.automations.allowed() {
+            self.host.sessions.tell_all(|| Job::AllowAllChanged);
+        }
     }
 
     /// `machine` is the state from which that follows.
@@ -848,7 +889,7 @@ fn whereabouts(host: &Host, session: &str) -> Option<Whereabouts> {
                 Whereabouts::InList
             })
         }
-        Err(StoreError::NotFound) => Some(Whereabouts::Nowhere),
+        Err(StoreError::NotFound) => Some(Whereabouts::Nowhere(None)),
         Err(error) => {
             tracing::warn!(session, %error, "couldn't find out whether a session is archived");
             None
@@ -865,6 +906,9 @@ pub const ARCHIVED: &str = "Its session is archived. Once it's out of the archiv
 pub const BROUGHT_BACK: &str = "You had archived its session. That's back in the list now, but this only goes on \
                                 if you say so.";
 pub const DELETED: &str = "Its session was deleted.";
+/// The same for whoever wants it to go on all the same.
+const NEEDS_PLACE: &str = "Its session was deleted, so it needs another place first. It can get a new session \
+                           for each run, or go on in another one.";
 
 #[cfg(test)]
 mod tests {

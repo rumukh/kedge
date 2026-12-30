@@ -112,7 +112,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             let folder = work::folder(link, folder.as_deref()).await?;
             let talk = work::create(link, &folder, how.id.as_deref()).await?;
             if how.allow_all {
-                allow_all::change(link, Some(&talk), Some(true)).await?;
+                allow_all::change(link, Some(&talk.session), Some(true)).await?;
             }
             if prompt.is_empty() {
                 if let Some(model) = &how.model {
@@ -151,7 +151,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         } => {
             let talk = work::find_session(link, &session).await?;
             if how.allow_all {
-                allow_all::change(link, Some(&talk), Some(true)).await?;
+                allow_all::change(link, Some(&talk.session), Some(true)).await?;
             }
             return prompt_and_wait(link, &talk, &prompt, steer, how, json).await;
         }
@@ -1240,14 +1240,32 @@ async fn allow_all(
     if (wish, session) == (Some(None), None) {
         return Err("`reset` is for a session. For all of them, it's either on or off.".into());
     }
+    let command = format!("{} allow-all", link.program());
+    // All sessions of its runs have the same name, and they share this.
+    if let Some(name) = session
+        && let Some(entry) = automations::find_by_runs(link, name).await?
+    {
+        if let Some(wish) = wish {
+            allow_all::change(link, Some(&entry.resource), wish).await?;
+        }
+        let of_runs = automations::allowed(link).await?.contains(&entry.resource);
+        let said = automations::said(link, &entry.resource).await?;
+        let now = of_runs || said.is_none() && allow_all::for_all(link)?;
+        let title = &entry.definition.title;
+        match json {
+            true => print_json(&json!({ "automation": entry.resource, "allowsAll": now })),
+            false => line(&allow_all::describe_runs(now, title, &command)),
+        }
+        return Ok(());
+    }
     let talk = match session {
         Some(session) => Some(open(link, session).await?),
         None => None,
     };
     if let Some(wish) = wish {
-        allow_all::change(link, talk.as_ref(), wish).await?;
+        let session = talk.as_ref().map(|talk| talk.session.as_str());
+        allow_all::change(link, session, wish).await?;
     }
-    let command = format!("{} allow-all", link.program());
     let (now, text) = match &talk {
         Some(talk) => {
             // What counts there comes with the session, and it's here before the answer.

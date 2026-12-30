@@ -242,3 +242,29 @@ async fn what_repeats_stops_with_a_session_that_another_program_has_archived() {
     let is_brought_back = has_stopped("hourly", BROUGHT_BACK);
     client.until("another reason", is_brought_back).await;
 }
+
+/// The disk is in trouble when the user archives a session. They hear that, and nothing has changed, neither for the
+/// session nor for what repeats there.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_cannot_archive_a_session_hears_of_it() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    let daily = define_in(&rig, &talk, "Daily", "every day at 12:00", "Daily");
+    add(&client, "daily", daily).await.unwrap();
+    // Somebody else is writing into its file, and doesn't come to an end.
+    let file = rusqlite::Connection::open(rig.file_of(&talk)).unwrap();
+    file.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let archive = json!({ "type": "session/isArchivedChanged", "isArchived": true });
+    let archive: StateAction = serde_json::from_value(archive).unwrap();
+    let refused = client.client.dispatch(&talk.session, &archive).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("This can't be saved"), "{refused}");
+    drop(file);
+    let summary = summary_of(&client, &talk).await;
+    assert!(!is(&summary, SessionStatus::IsArchived));
+    super::later::settle(&mut client).await;
+    assert!(find(&client, "daily").unwrap().definition.enabled);
+}

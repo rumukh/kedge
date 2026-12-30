@@ -41,8 +41,10 @@ use sepulkit_tests::{
 use serde_json::json;
 use tokio::time::sleep;
 
+mod allowed;
 mod archive;
 mod beside;
+mod gone;
 mod later;
 mod others;
 

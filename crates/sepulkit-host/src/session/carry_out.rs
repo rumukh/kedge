@@ -126,7 +126,7 @@ impl Open {
                 self.set_read(change.is_read);
             }
             StateAction::SessionIsArchivedChanged(change) => {
-                self.user_has_moved_it(change.is_archived);
+                self.user_has_moved_it(change.is_archived)?;
             }
             StateAction::SessionActiveClientSet(change) => {
                 let new = &change.active_client;

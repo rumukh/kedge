@@ -3,6 +3,11 @@
 //! They say that for all sessions, or for one of them, and then that's what counts there. Only they can:
 //! `sepulkit` refuses it if an agent calls, and the check of commands asks if one gets around that.
 //!
+//! If an automation has a new session for each run, that's one choice for all of them. Whoever says it at night
+//! doesn't want to be asked by the next one either. So it's kept with the automation, see
+//! [`Automation::allow_all`](crate::automations). A session of the user goes by its own choice, also if an
+//! automation goes on there.
+//!
 //! What somebody has switched on from another device only counts as long as that one may do so. Each
 //! session looks at it before each job, and [`Devices::check`](crate::devices::Devices::check) knows it
 //! from the memory. So no lost device keeps it on, whatever the disk does.
@@ -13,6 +18,7 @@ use sepulkit_core::{
     agent::{Input, Refusal},
     id::{ExecutionId, GrantId},
 };
+use sepulkit_link::extension::SessionExtra;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -42,18 +48,42 @@ impl Host {
         !said.on || self.devices.check(said.by).is_ok()
     }
 
-    /// Whether everything is allowed in a session where the user has said this. The inner `Option` is the
-    /// right with which they've allowed it.
-    fn allowed(&self, own: Option<AllowAll>) -> Option<Option<GrantId>> {
-        let counts = |said: &AllowAll| self.still_counts(said);
-        let for_all = || self.remembered.allow_all().filter(counts);
-        let said = own.filter(counts).or_else(for_all)?;
+    /// Whether everything is allowed where the user has said this. The first that counts is it, and what they've
+    /// said about all sessions comes after that. The inner `Option` is the right with which they've allowed it.
+    fn allowed(&self, said: &[Option<AllowAll>]) -> Option<Option<GrantId>> {
+        let for_all = self.remembered.allow_all();
+        let mut said = said.iter().copied().chain([for_all]).flatten();
+        let said = said.find(|said| self.still_counts(said))?;
         said.on.then_some(said.by)
     }
 
     /// The same where they haven't said anything about the session itself.
     pub fn allows_all(&self) -> bool {
-        self.allowed(None).is_some()
+        self.allowed(&[]).is_some()
+    }
+
+    /// Whether nothing asks in the runs of an automation. `said` is what they've said about these, and `session`
+    /// where the agent has set it up, or where all of them go on. Blocks.
+    pub fn allows_all_in_runs(&self, said: Option<bool>, session: Option<&str>) -> bool {
+        let said = said.map(|on| AllowAll { on, by: None });
+        let said = [said, self.allowed_like_in(session, None)];
+        self.allowed(&said).is_some()
+    }
+
+    /// If this session was made for a run, and there's one choice for all runs of its automation, what the user
+    /// has said about that.
+    fn said_of_runs(&self, marks: &Marks) -> Option<Option<AllowAll>> {
+        let run = marks.run.as_ref()?;
+        self.automations.allows_all(&run.automation)
+    }
+
+    /// Adds to what clients see of a session what they have to know about that, if it's one of these.
+    pub fn show_allow_all_in(&self, marks: &Marks, extra: &mut SessionExtra) {
+        if let Some(said) = self.said_of_runs(marks) {
+            let said = said.filter(|said| self.still_counts(said));
+            extra.allows_all = said.or(marks.allow_all).map(|said| said.on);
+            extra.for_all_runs = true;
+        }
     }
 
     /// Says it for all sessions where they haven't said anything else. Blocks.
@@ -68,6 +98,24 @@ impl Host {
         );
         self.show_allow_all();
         self.sessions.tell_all(|| Job::AllowAllChanged);
+        Ok(())
+    }
+
+    /// Says it for all runs of this automation. Blocks.
+    pub fn allow_all_in_runs(
+        &self,
+        automation: &str,
+        on: Option<bool>,
+        by: Option<GrantId>,
+    ) -> Result<(), Fault> {
+        let said = on.map(|on| AllowAll { on, by });
+        self.automations.allow_all(self, automation, said, by)?;
+        tracing::info!(
+            automation,
+            ?on,
+            by_device = by.is_some(),
+            "what's allowed in the runs of an automation"
+        );
         Ok(())
     }
 
@@ -106,7 +154,8 @@ impl Host {
 }
 
 impl Open {
-    /// The user says it for this session. `None` means that it goes by what counts for all of them.
+    /// The user says it for this session, or for all runs of its automation. `None` means that it goes by what
+    /// counts without that.
     ///
     /// With a `call`, that's how they answer the question about it. From another device, it may have
     /// been on its way for long. If they've said no here in the meantime, that's what counts. Otherwise,
@@ -117,23 +166,41 @@ impl Open {
         call: Option<&str>,
         by: Option<GrantId>,
     ) -> Result<Accepted, Trouble> {
+        let of_runs = self.host.said_of_runs(&self.marks);
+        // What counts if they say nothing. A run has taken the second one over from the session of an agent.
+        let is_allowed_anyway = || match of_runs {
+            Some(_) => self.host.allowed(&[self.marks.allow_all]).is_some(),
+            None => self.host.allows_all(),
+        };
         let on = match (call, on) {
             (Some(call), _) if !self.asks_about(call) => return Err(Refusal::NotOpen.into()),
-            (Some(_), None | Some(true)) => (!self.host.allows_all()).then_some(true),
+            (Some(_), None | Some(true)) => (!is_allowed_anyway()).then_some(true),
             (_, on) => on,
         };
         let said = on.map(|on| AllowAll { on, by });
-        let before = mem::replace(&mut self.marks.allow_all, said);
-        if before == said {
+        if of_runs.unwrap_or(self.marks.allow_all) == said {
             return Ok(Accepted::Already);
         }
-        if !self.save_marks() {
-            self.marks.allow_all = before;
-            return Err(Fault::internal("This can't be saved at the moment.").into());
+        match &self.marks.run {
+            Some(run) if of_runs.is_some() => {
+                self.host.allow_all_in_runs(&run.automation, on, by)?;
+            }
+            _ => self.allow_all_here(said)?,
         }
-        tracing::info!(session = %self.id, ?on, by_device = by.is_some(), "what's allowed in a session");
         self.look_at_allow_all();
         Ok(Accepted::Done)
+    }
+
+    fn allow_all_here(&mut self, said: Option<AllowAll>) -> Result<(), Fault> {
+        let before = mem::replace(&mut self.marks.allow_all, said);
+        if !self.save_marks() {
+            self.marks.allow_all = before;
+            return Err(Fault::internal("This can't be saved at the moment."));
+        }
+        let on = said.map(|said| said.on);
+        let by_device = said.is_some_and(|said| said.by.is_some());
+        tracing::info!(session = %self.id, ?on, by_device, "what's allowed in a session");
+        Ok(())
     }
 
     /// Whether the user still has to decide about this call.
@@ -150,7 +217,12 @@ impl Open {
         if self.marks.allow_all.take_if(is_lost).is_some() {
             self.marks_have_changed();
         }
-        let allowed = host.allowed(self.marks.allow_all);
+        if self.marks.run.is_some() {
+            // Right after the start, nobody knows yet what the user has said about its automation.
+            host.automations.shown.wait();
+        }
+        let of_runs = host.said_of_runs(&self.marks).flatten();
+        let allowed = host.allowed(&[of_runs, self.marks.allow_all]);
         if self.allowed == allowed {
             return;
         }
