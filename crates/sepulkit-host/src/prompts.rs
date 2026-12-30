@@ -200,6 +200,13 @@ pub fn goes_on(work: PromptId, name: &str, problem: &str) -> Prompt {
     }
 }
 
+/// Whose [work](Prompt::work) this is, if another agent has sent it that works for an automation.
+pub fn work_of(message: &Message) -> Option<PromptId> {
+    let sender: MessageExtra = extension::from_meta(message.meta.as_ref())?;
+    let is_agent = message.origin.kind == MessageKind::Agent;
+    sender.work.filter(|_| is_agent).map(PromptId)
+}
+
 /// Turns the message of a client into a prompt. `model` is the one that the client has chosen for
 /// it. Blocks if the message has images, because those are saved.
 pub fn read(
@@ -255,8 +262,6 @@ pub fn read(
             own.remove(field);
         }
     }
-    let sender: Option<MessageExtra> = extension::from_meta(message.meta.as_ref());
-    let work = sender.filter(|_| is_agent).and_then(|it| it.work);
     let extra = Extra {
         id: names::is_special(name).then(|| name.to_owned()),
         message: fields,
@@ -275,7 +280,7 @@ pub fn read(
         delivery,
         model,
         extra,
-        work: work.map(PromptId),
+        work: work_of(message),
         by: None,
         ended: None,
         silent: None,

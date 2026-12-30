@@ -241,3 +241,79 @@ async fn a_failure_of_another_agent_holds_up_nobody() {
     let again = ["prompt", OTHER, &again];
     fine(&end(start(&mut agent(&rig, "check", None, &again))));
 }
+
+/// Its agent has nothing to report at first, so its session is in the archive when the other one has found
+/// something. It comes back for that, and goes out of the way like any other when the next run comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_another_agent_finds_later_is_not_lost_in_the_archive() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let mut phone = phone(&rig).await;
+    rig.hold("ask");
+    rig.hold("look");
+    let ask = prompt("Ask", &[runs("ask"), say(NOTHING)]);
+    let ask = define(&rig, "Ask", "every hour", &ask);
+    add(&client, "ask", ask).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    rig.command("ask").await;
+    let asked = start(&mut asks(&rig, "ask", &[runs("look"), say("It's red.")]));
+    rig.command("look").await;
+    rig.release("ask");
+    let own = talk_of(&ran(&mut client, "ask", 1).await);
+    let state = async |client: &Follower, is_read: bool, is_archived: bool| {
+        eventually("the state of its session", || async {
+            let it = summary_of(client, &own).await;
+            let state = (
+                is(&it, SessionStatus::IsRead),
+                is(&it, SessionStatus::IsArchived),
+            );
+            (state == (is_read, is_archived)).then_some(())
+        })
+        .await;
+    };
+    state(&client, true, true).await;
+    rig.release("look");
+    fine(&end(asked));
+    let id = own.session.rsplit('/').next().unwrap();
+    for (says, is_quiet) in [(NOTHING, true), ("The tests are red.", false)] {
+        let found = prompt("I've found something", &[say(says)]);
+        let found = ["prompt", id, &found];
+        fine(&end(start(&mut agent(&rig, "ask", Some(OTHER), &found))));
+        state(&client, is_quiet, is_quiet).await;
+    }
+    assert_eq!(needs(&mut phone).await, ["The tests are red."]);
+    let seen = json!({ "type": "session/isReadChanged", "isRead": true });
+    act(&client, &own.session, seen).await;
+    rig.hold("ask");
+    set_clock(&rig, &at("09:59:59"));
+    rig.command("ask").await;
+    state(&client, true, true).await;
+}
+
+/// The other agent has reached the limit, and then the user goes on with it. So a higher limit changes nothing
+/// there any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_goes_on_where_the_user_has_taken_over() {
+    let rig = Rig::new();
+    let (mut client, mut check) = waiting_run(&rig, 1).await;
+    let stopped = end(start(&mut asks(&rig, "check", &[much(), say("Never.")])));
+    stops_at_limit(&stopped, "Check");
+    let other = Talk::named(OTHER);
+    client.open(&other, None).await;
+    client
+        .ask(&other, &prompt("Leave it", &[say("Fine.")]))
+        .await;
+    let count = rig.requests().len();
+    extra(&mut check, |it| it.limit = Some(5));
+    let higher = AutomationDefinitionPatch {
+        meta: check.meta,
+        ..Default::default()
+    };
+    update(&client, "check", higher).await.unwrap();
+    settle(&mut client).await;
+    assert_eq!(client.chat(&other).turns.len(), 2);
+    assert_eq!(rig.requests().len(), count);
+    waits_for(&mut client, "check", Some(Waits::Command)).await;
+}

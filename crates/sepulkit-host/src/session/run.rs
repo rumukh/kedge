@@ -580,13 +580,14 @@ impl Open {
         let is_over = matches!(self.phase_of(work), Phase::Over { .. });
         let end = is_over.then(|| self.end_of_run(work).ok().flatten());
         // Whoever has given some of its work to this agent has to see how it goes, and maybe has done it
-        // themselves by now. But they don't know that somebody has raised the limit.
+        // themselves by now. But they don't know that somebody has raised the limit. If anybody has gone on
+        // here since then, it isn't about that any more.
         let is_home = self.has_prompt(work);
         let problem = match end.flatten() {
             Some(News::Ended {
                 how: End::Failed { why, message },
                 ..
-            }) if is_home || why == Why::Limit => message,
+            }) if is_home || why == Why::Limit && failed.is_some() => message,
             // It's still at work or waits for something, or it has come to another end since then.
             _ => return self.how_is(work),
         };
@@ -616,19 +617,18 @@ impl Open {
     }
 
     /// What whoever writes this prompt calls 9:00 is 9:00 in this time zone. And if an automation has made
-    /// this session, it belongs to them now.
+    /// this session, it belongs to them now, unless it's another agent that works for the same run.
     pub fn note_zone(&mut self, action: &StateAction, zone: Option<&str>) {
-        let is_prompt = matches!(
-            action,
-            StateAction::ChatTurnStarted(_) | StateAction::ChatPendingMessageSet(_)
-        );
-        if !is_prompt {
-            return;
-        }
+        let message = match action {
+            StateAction::ChatTurnStarted(new) => &new.message,
+            StateAction::ChatPendingMessageSet(new) => &new.message,
+            _ => return,
+        };
+        let is_own = prompts::work_of(message).is_some_and(|work| self.has_prompt(work));
         let zone = zone.map(str::to_owned).or(self.marks.zone.clone());
         let is_run = self.marks.run.is_some();
         let before = (self.marks.taken, self.marks.zone.take());
-        self.marks.taken |= is_run;
+        self.marks.taken |= is_run && !is_own;
         self.marks.zone = zone;
         if before != (self.marks.taken, self.marks.zone.clone()) {
             self.marks_have_changed();
@@ -646,10 +646,15 @@ impl Open {
         self.marks.read_before_run = is_run.then_some(is_read);
         self.marks.unseen = (is_run && !is_read).then(|| self.unseen());
         self.marks.archive_later = false;
+        // It has waited behind another turn, and the user was faster. Or there was nothing to report until
+        // now, and another agent has found something.
+        let comes_back = match is_first {
+            true => prompts::brings_back(extra),
+            false => self.is_only_for_run(),
+        };
         if !is_run {
             self.marks.archived_before_run = false;
-        } else if is_first && prompts::brings_back(extra) && self.is_archived() {
-            // It has waited behind another turn, and the user was faster.
+        } else if comes_back && self.is_archived() {
             self.marks.archived_before_run = true;
             self.set_archived(false);
         }
