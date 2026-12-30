@@ -241,6 +241,7 @@ impl Session<'_> {
             folder: self.place.folder.clone(),
             scratch: self.world.folder.path().join("scratch"),
             trusted: self.place.trusted,
+            trusted_folder: None,
             state: None,
             shell_folder: None,
         }

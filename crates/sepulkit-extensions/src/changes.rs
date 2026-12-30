@@ -8,6 +8,9 @@ use similar::{ChangeTag, TextDiff};
 /// In bytes. Nobody reads more than that before they answer a question.
 const LONGEST_DIFF: usize = 20_000;
 
+/// Very different files can take long. After this time, a diff that isn't the shortest one will do.
+pub const PATIENCE: Duration = Duration::from_millis(500);
+
 pub fn describe_changes(before: Option<&Manifest>, now: &Manifest) -> Vec<String> {
     let old = before.map(|before| privileges(&before.needs));
     let old = old.unwrap_or_default();
@@ -59,11 +62,8 @@ pub fn other_changes(before: Option<&Manifest>, now: &Manifest) -> Vec<String> {
 
 /// How much of its code is different, in words and as a diff.
 pub fn compare_code(old: &str, new: &str) -> (String, Option<String>) {
-    // Very different files can take long, and then a diff that isn't the shortest one will do.
     let mut config = TextDiff::configure();
-    let diff = config
-        .timeout(Duration::from_millis(500))
-        .diff_lines(old, new);
+    let diff = config.timeout(PATIENCE).diff_lines(old, new);
     let count = |tag| {
         let changes = diff.iter_all_changes();
         changes.filter(|change| change.tag() == tag).count()

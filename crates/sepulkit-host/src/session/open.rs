@@ -617,6 +617,7 @@ impl Open {
             folder: self.agent.info().folder.clone(),
             scratch: self.host.store.scratch_path(self.id),
             trusted: self.is_trusted(),
+            trusted_folder: self.host.remembered.trusted_folder(&self.folder),
             state,
             shell_folder: shell.and_then(sepulkit_tools::shell_folder),
         }

@@ -1,6 +1,6 @@
 //! Changes in a file, line by line.
 
-use std::{borrow::Cow, ops::Range};
+use std::{borrow::Cow, ops::Range, time::Duration};
 
 use sepulkit_highlight::{Language, Span, State};
 use similar::{ChangeTag, TextDiff};
@@ -27,6 +27,10 @@ const ALIKE: f32 = 0.5;
 
 /// Finding out which lines have replaced each other isn't worth more comparisons than this.
 const MOST_COMPARISONS: usize = 1_000;
+
+/// After this long, the rest of two texts counts as completely different. Somebody waits for the
+/// result, because it's a part of a question.
+const PATIENCE: Duration = Duration::from_millis(300);
 
 /// Some lines that follow each other.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -185,7 +189,8 @@ pub fn between(old: &str, new: &str, language: Option<Language>) -> Vec<Piece> {
     // For some programs, a lone carriage return ends a line. For others, it doesn't.
     let old: Vec<&str> = old.split_inclusive('\n').collect();
     let new: Vec<&str> = new.split_inclusive('\n').collect();
-    let diff = TextDiff::from_slices(&old, &new);
+    let mut diff = TextDiff::configure();
+    let diff = diff.timeout(PATIENCE).diff_slices(&old, &new);
     let mut lines = Vec::new();
     // Up to this one, all old lines are there.
     let mut done = 0;
@@ -714,6 +719,32 @@ mod tests {
             "_ _ @@",
         ];
         assert_eq!(shown, expected);
+    }
+
+    #[test]
+    fn very_different_texts_dont_take_long() {
+        // The same lines again and again in any order are the hardest to compare. All of it would
+        // take long, and it would even need more stack than a thread has.
+        const LINES: usize = 300_000;
+        let mut number = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut line = || {
+            number ^= number << 13;
+            number ^= number >> 7;
+            number ^= number << 17;
+            format!("{}\n", number % 1_000)
+        };
+        let old: String = (0..LINES).map(|_| line()).collect();
+        let new: String = (0..LINES).map(|_| line()).collect();
+        let start = std::time::Instant::now();
+        let pieces = between(&old, &new, None);
+        let time = start.elapsed();
+        assert!(time < Duration::from_secs(20), "{time:?}");
+        let count = |changes: [Change; 2]| {
+            let lines = pieces.iter().flat_map(|piece| &piece.lines);
+            lines.filter(|line| changes.contains(&line.change)).count()
+        };
+        assert_eq!(count([Change::Removed, Change::Same]), LINES);
+        assert_eq!(count([Change::Added, Change::Same]), LINES);
     }
 
     #[test]

@@ -56,6 +56,19 @@ impl Key {
         }
     }
 
+    pub(crate) fn turn(&self) -> u32 {
+        self.turn
+    }
+
+    pub(crate) fn part(&self) -> u32 {
+        self.part
+    }
+
+    /// Whether it comes after all parts of its turn.
+    pub(crate) fn is_end_of_turn(&self) -> bool {
+        matches!(self.place, Place::Working | Place::Footer)
+    }
+
     /// The number of the block in its text.
     pub(super) fn block(&self) -> Option<u32> {
         match self.place {

@@ -589,7 +589,7 @@ impl Driver {
 
     /// Does one thing, and says which one it was.
     fn do_something(&mut self, dice: &mut Dice) -> String {
-        match dice.roll(33) {
+        match dice.roll(34) {
             0..6 => {
                 let with_keys = COMMANDS.iter().filter(|command| !command.keys.is_empty());
                 let commands: Vec<_> = with_keys.filter(|it| it.name != "Quit").collect();
@@ -675,6 +675,14 @@ impl Driver {
                 self.click_at(place, MouseButton::Left, 1);
                 format!("a click at {place:?}")
             }
+            32 => {
+                let text = *dice.pick(&["e", "hello", "letters", "nowhere", "привет"]);
+                self.press("ctrl-f");
+                self.write(text);
+                let keys = *dice.pick(&["enter", "shift-enter", "f3", "shift-f3", "escape"]);
+                self.press(keys);
+                format!("looks for {text} and {keys}")
+            }
             23 => {
                 self.send_from_elsewhere(&prompt("From elsewhere", &steps(dice, 60, false)));
                 "somebody else sends a prompt".into()
@@ -738,6 +746,8 @@ impl Driver {
 pub async fn walk(app: &mut Driver) {
     // Whoever does anything also closes the window at times.
     app.may_end.set(true);
+    #[cfg(windows)]
+    crate::windows::close_menus();
     let mut dice = Dice(number(SEED).unwrap());
     let longest = longest_walk();
     let seconds = longest / 8 + dice.number() % (longest * 7 / 8);

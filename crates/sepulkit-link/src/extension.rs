@@ -761,6 +761,11 @@ pub struct MessageExtra {
     pub sender: String,
 }
 
+impl MessageExtra {
+    /// Under this, `sender` is in there. Only the host says who that is.
+    pub const SENDER: &str = "sender";
+}
+
 /// Under [`META`] in an attachment that's an image: its size in pixels, if the host knows it. Then a
 /// client can keep a place for it before it's loaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

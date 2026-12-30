@@ -210,6 +210,20 @@ pub fn length(content: &Content) -> usize {
     }
 }
 
+/// All texts of a row, and where they start.
+pub fn texts(content: &Content) -> Vec<(usize, &Rich)> {
+    match content {
+        Content::View(view) => {
+            let texts = view.texts().iter();
+            texts.map(|text| (text.start, &text.rich)).collect()
+        }
+        Content::Block { block, .. } if let Kind::Table(table) = &block.kind => {
+            table.cells().map(|cell| (cell.start, cell.text)).collect()
+        }
+        content => content.text().map(|text| (0, text)).into_iter().collect(),
+    }
+}
+
 /// One of the texts of a row, and where it starts. Only tables and views have several.
 fn text(content: &Content, number: usize) -> Option<(&Rich, usize)> {
     if let Content::View(view) = content {

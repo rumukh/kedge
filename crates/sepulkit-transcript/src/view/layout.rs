@@ -15,6 +15,7 @@ use gpui_kit::{
 use super::{
     Scrolled, Transcript,
     board::Pointed,
+    find::Finding,
     icon::Icon,
     images,
     mouse::link_at,
@@ -102,7 +103,7 @@ impl Transcript {
             }
             let ready = ready.get(&row.key).copied();
             let marks = Marks { ready, ..marks };
-            let state = state(placed.index, row, marks);
+            let state = state(placed.index, row, marks, self.finding.as_deref());
             let is_same = match self.views.get(&row.key) {
                 Some(view) => view.update(cx, |view, _| view.show(state)) && !is_choice,
                 None => {
@@ -128,6 +129,9 @@ impl Transcript {
         let is_there: Vec<Key> = placed.map(|row| document_rows[row.index].key).collect();
         self.views.retain(|key, _| is_there.contains(key));
         self.shared.keep(|key| is_there.contains(&key));
+        if let Some(finding) = &self.finding {
+            finding.keep(|key| is_there.contains(&key));
+        }
         self.bar
             .update(bounds, self.scroll.position(), self.scroll.total());
         Layout { rows, above }
@@ -139,11 +143,11 @@ impl Transcript {
         let marks = self.marks(window);
         let rows = self.document.rows();
         let (views, shared, width) = (&mut self.views, &self.shared, self.width);
-        let scale = self.scale;
+        let (scale, finding) = (self.scale, self.finding.as_deref());
         let mut measured = HashMap::new();
         self.scroll.lay_out(|index| {
             let row = &rows[index];
-            let state = state(index, row, marks);
+            let state = state(index, row, marks, finding);
             let view = match views.get(&row.key) {
                 Some(view) => {
                     view.update(cx, |view, _| view.update(row, state, width));
@@ -303,6 +307,7 @@ impl Transcript {
             }
             self.look_for_images(cx);
         }
+        self.check_hit(window, cx);
         let has_clock = |view: &Entity<RowView>| view.read(cx).has_clock();
         let is_clock_needed = self.views.values().any(has_clock);
         if is_clock_needed && self.clock.is_none() {
@@ -484,12 +489,15 @@ impl Transcript {
 }
 
 /// What a row shows besides its content.
-fn state(index: usize, row: &Row, marks: Marks) -> State {
+fn state(index: usize, row: &Row, marks: Marks, finding: Option<&Finding>) -> State {
     let current = marks.current.filter(|(key, _)| *key == row.key);
     let has_board = matches!(&*row.content, Content::View(view) if !view.boards.is_empty());
     let pointed = marks.pointed.filter(|pointed| pointed.row == row.key);
     let selected = marks.selected;
+    let (found, found_now) = finding.map(|it| it.marks(row)).unwrap_or_default();
     State {
+        found,
+        found_now,
         selected: selected.and_then(|selected| selected.part(index, &row.content)),
         current: current.map(|(_, spot)| spot),
         ready: marks.ready.unwrap_or_default(),

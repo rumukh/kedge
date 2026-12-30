@@ -754,14 +754,13 @@ async fn a_phone_can_do_what_matters_most() {
         &prompt("Write it", &[write, say("It's done.")]),
         When::Now,
     );
-    app.wait_for_words(&talk, "The agent wants to do this: Write a.txt");
+    app.wait_for_words(&talk, "The agent wants to write a file");
     app.until("that it needs the user", |screen| {
         (screen.list.sessions[0].section == Section::NeedsYou).then_some(())
     });
-    assert!(
-        app.words(&talk).contains("from the phone"),
-        "all of it is there"
-    );
+    for part in ["a.txt", "from the phone"] {
+        assert!(app.words(&talk).contains(part), "all of it is there");
+    }
     let (question, ticket) = app.read_question(&talk);
     app.order(Order::Answer {
         session: app.key(&talk),

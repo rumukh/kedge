@@ -43,7 +43,7 @@ pub enum Event {
     Chosen(usize),
     /// The user is looking at another one now.
     Moved,
-    /// The user wants none of them.
+    /// The user wants none of them, or does something else now.
     Left,
 }
 
@@ -61,7 +61,7 @@ pub struct Choices {
     selected: usize,
     search: Entity<InputState>,
     scroll: UniformListScrollHandle,
-    _heard: Subscription,
+    _heard: [Subscription; 2],
 }
 
 impl EventEmitter<Event> for Choices {}
@@ -88,13 +88,20 @@ impl Choices {
             InputEvent::PressEnter { .. } => this.choose(cx),
             _ => {}
         });
+        // The keys go somewhere else now, for example to a dialog. If only the window isn't in front
+        // any more, that's something else.
+        let left = cx.on_focus_out(&search.focus_handle(cx), window, |this, _, window, cx| {
+            if !this.has_focus(window, cx) {
+                cx.emit(Event::Left);
+            }
+        });
         let mut choices = Self {
             all,
             rows: Vec::new(),
             selected: 0,
             search,
             scroll: UniformListScrollHandle::new(),
-            _heard: heard,
+            _heard: [heard, left],
         };
         choices.find(cx);
         choices
@@ -112,6 +119,10 @@ impl Choices {
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle(cx), cx);
+    }
+
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus_handle(cx).is_focused(window)
     }
 
     /// What the user is looking at.

@@ -20,7 +20,7 @@ use crate::{
     arguments, blocking, call_check,
     diff::Diff,
     failure, files,
-    irreversible::{Found, Language, Situation, may_change},
+    irreversible::{Found, Language, Situation, Start, may_change, project},
     is_unclear, paths,
     text::{self, Encoding},
     trust::{CurrentSettings, MOVED_AWAY, OWN, OwnSettings, UNTRUSTED, away, quote},
@@ -254,17 +254,22 @@ fn why_ask(target: &Path, place: &Workplace, own_settings: &OwnSettings) -> Opti
     if !place.trusted {
         return Some(UNTRUSTED.into());
     }
-    let project = paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone());
+    let start = Start::of(&|name| env::var(name).ok());
+    let session = paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone());
+    let project = project(&session, place.trusted_folder.as_deref(), &start);
     let scratch = paths::scratch(&place.scratch);
     let situation = Situation {
         project: &project,
+        session: &session,
         scratch: scratch.as_deref(),
         variable: &|name| env::var(name).ok(),
+        start: &start,
         own_settings,
-        look: &Found::at,
-        // Only commands need these two.
+        look: &|path| Found::from(&session, path),
+        // Only commands need these.
+        read: &|_| None,
         language: Language::Bash,
-        folder: &project,
+        folder: &session,
     };
     (!may_change(target, &situation)).then(|| {
         let target = quote(&target.display().to_string());
