@@ -517,14 +517,19 @@ pub fn windows_can_die_at_any_moment_of_a_change() {
             println!(
                 "after {delay:?}: {} of {} are killed",
                 killed.count(),
-                whose
+                victims.len()
             );
 
+            // If the last app is gone, the next one may be about to go as well. So only a window that
+            // stays counts.
             let quiet = Instant::now();
-            while test.windows().is_empty() && quiet.elapsed() < Duration::from_secs(15) {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut has_window = false;
+            while !has_window && quiet.elapsed() < Duration::from_secs(15) {
+                has_window = !test.windows().is_empty();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                has_window &= !test.windows().is_empty();
             }
-            if test.windows().is_empty() {
+            if !has_window {
                 println!("the user has to start it again");
                 test.app = start_app(&test.rig);
             }
