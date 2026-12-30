@@ -536,7 +536,7 @@ async fn there(app: &mut Driver) {
     until_background(app, DARK).await;
 }
 
-async fn until_note(app: &mut Driver) {
+pub async fn until_note(app: &mut Driver) {
     let start = Instant::now();
     while app.window(|window, cx| window.notifications(cx).is_empty()) {
         assert!(start.elapsed() < Duration::from_secs(20), "there's no note");
