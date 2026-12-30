@@ -53,11 +53,11 @@ pub async fn change(
         Some(agent) => Some(ask_about(host, &agent.session).await?),
         None => None,
     };
+    let work = agent.and_then(|agent| agent.work);
     let who = Who {
-        // Whoever has started the agent answers for it.
-        by: by.or(about.as_ref().and_then(|it| it.by)),
+        by: by.or_else(|| right_of(host, work, about.as_ref())),
         about,
-        work: agent.and_then(|agent| agent.work),
+        work,
     };
     host.devices.check(who.by)?;
     match action {
@@ -76,6 +76,13 @@ pub async fn change(
     }
 }
 
+/// Whoever has started the agent answers for it. If it works for a run, that's still so while no turn is
+/// running, for example in a script in the background.
+fn right_of(host: &Host, work: Option<PromptId>, about: Option<&About>) -> Option<GrantId> {
+    let of_run = work.and_then(|work| host.automations.right_of(work));
+    of_run.or(about?.by)
+}
+
 /// Starts a run, whenever the automation would be due.
 pub async fn run_now(
     host: &Arc<Host>,
@@ -84,13 +91,13 @@ pub async fn run_now(
 ) -> Result<RunAutomationResult, Fault> {
     let id = automation_id(&params.automation)?;
     let RunWish { session, work } = from_meta(params.meta.as_ref()).unwrap_or_default();
-    may_go_on(host, work.map(PromptId))?;
+    let work = work.map(PromptId);
+    may_go_on(host, work)?;
     let about = match &session {
         Some(session) => Some(ask_about(host, session).await?),
         None => None,
     };
-    // Whoever has started the agent answers for it.
-    let by = by.or(about.as_ref().and_then(|it| it.by));
+    let by = by.or_else(|| right_of(host, work, about.as_ref()));
     host.devices.check(by)?;
     // Otherwise, two of them could start each other for ever.
     let chain = match &session {
@@ -103,7 +110,7 @@ pub async fn run_now(
         wish: wish.clone(),
         by,
         chain,
-        work: work.map(PromptId),
+        work,
     };
     host.automations.ask(event, None).await.map_err(fault)?;
     let known = host.automations.find(id).await.ok_or_else(gone)?;
@@ -442,7 +449,7 @@ async fn give_work(host: &Arc<Host>, session: &str) -> Result<Chain, Fault> {
             answer: Box::new(|given| drop(answer.send(given))),
         })
     });
-    Ok(given.await?.chain)
+    Ok(given.await?.from.chain)
 }
 
 async fn ask<T>(

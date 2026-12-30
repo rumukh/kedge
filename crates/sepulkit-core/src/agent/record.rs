@@ -326,6 +326,8 @@ pub enum TurnEnd {
     /// from another program, which was still at work or was closed. A [note](NoteReason::Unfinished)
     /// before this says so.
     Unfinished,
+    /// Whoever wanted it [may not](super::Input::TakeBack) do that any more. Nobody has stopped anything else.
+    TakenBack,
     /// The user stopped it.
     // Also stands for anything a newer version may add, so it has to come last. Nothing starts by
     // itself after this.

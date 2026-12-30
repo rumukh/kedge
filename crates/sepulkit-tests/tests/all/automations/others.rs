@@ -6,7 +6,7 @@ use ahp_types::state::{ResponsePart, Turn};
 use sepulkit_link::{AGENT_MARK, SESSION_MARK, WORK_MARK, attention::Attention};
 
 use super::{
-    beside::needs,
+    beside::{end_of, needs},
     later::{is_at_limit, is_result, left, settle, turn},
     *,
 };
@@ -321,6 +321,44 @@ async fn nobody_goes_on_where_the_user_has_taken_over() {
     waits_for(&mut client, "check", Some(Waits::Command)).await;
 }
 
+/// The other agent is busy with something of the user, so it hasn't even begun when the run uses up the limit. With a
+/// higher one, it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_higher_limit_gets_to_whoever_has_not_begun_yet() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    rig.hold("mine");
+    rig.hold("slow");
+    let mine = prompt("Mine", &[runs("mine"), say("Yours.")]);
+    client.prompt(&talk, "mine", &mine).await.unwrap();
+    rig.command("mine").await;
+    let steps = [runs("slow"), much(), say("Done.")];
+    let mut check = define(&rig, "Check", "every day at 9:00", &prompt("Check", &steps));
+    extra(&mut check, |it| it.limit = Some(1));
+    add(&client, "check", check.clone()).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    rig.command("slow").await;
+    let look = prompt("Look at it", &[say("It's fine.")]);
+    let look = ["prompt", talk.name(), "--no-wait", &look];
+    fine(&end(start(&mut agent(&rig, "check", None, &look))));
+    rig.release("slow");
+    is_at_limit(&ran(&mut client, "check", 1).await);
+    rig.release("mine");
+    end_of(&mut client, &talk, 2).await;
+
+    extra(&mut check, |it| it.limit = Some(5));
+    let higher = AutomationDefinitionPatch {
+        meta: check.meta,
+        ..Default::default()
+    };
+    update(&client, "check", higher).await.unwrap();
+    assert_eq!(turn(&mut client, &talk, 2).await, "It's fine.");
+    ran(&mut client, "check", 1).await;
+}
+
 /// The run waits until the network is there again, and the other agent, which had no trouble with it, uses up
 /// the rest in the meantime. So nobody asks the model once more, and the user hears that it doesn't go on.
 #[tokio::test(flavor = "multi_thread")]
@@ -508,6 +546,10 @@ async fn whoever_works_for_a_lost_device_stops() {
     waits_for(&mut owner, "check", Some(Waits::Command)).await;
     let asked = start(&mut asks(server, "check", &[runs("look"), say("Never.")]));
     server.command("look").await;
+    // No turn is running just now, so this is from a script that it has left there.
+    let soon = "every 10 minutes, until it has run once";
+    let later = ["automation", "add", "Later", "--when", soon, "Never."];
+    fine(&end(start(&mut agent(server, "check", None, &later))));
     let count = server.requests().len();
     let id = pair.laptop_id();
     let ended = as_json(&mut server.sepulkit(&["devices", "revoke", id.as_str()]));
@@ -516,11 +558,63 @@ async fn whoever_works_for_a_lost_device_stops() {
     let run = ran(&mut owner, "check", 1).await;
     let is_cancelled = matches!(run.lifecycle, AutomationRunLifecycle::Cancelled(_));
     assert!(is_cancelled, "{run:?}");
+    set_clock(server, &at("09:30:00"));
     settle(&mut owner).await;
-    let problem = EntryExtra::of(find(&owner, "check").unwrap()).problem;
+    let entries = owner.mirror.automations.as_ref().unwrap().entries.iter();
+    let problems = entries.map(|entry| EntryExtra::of(entry).problem);
     let expected = "The device that had set it up may not do that any more.";
-    assert_eq!(problem.as_deref(), Some(expected));
+    let expected = vec![Some(expected.to_owned()); 2];
+    assert_eq!(problems.collect::<Vec<_>>(), expected);
     assert_eq!(server.requests().len(), count);
+}
+
+/// Something that's only for once has failed, and somebody lets it go on in its session. From then on, it's theirs. If
+/// the device is locked out that had set it up, that's nothing to them, and the limit still counts. If it's theirs,
+/// it says so and stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_goes_on_with_a_run_answers_for_it() {
+    for is_laptops in [true, false] {
+        let (server, line) = pair::server().await;
+        set_clock(&server, &at("08:00:00"));
+        server.start_host_with(&[(RETRIES, "0")]);
+        let pair = Pair::between(server, line, Rights::Full).await;
+        let server = &pair.server;
+        let (mut owner, laptop) = (follow(server).await, pair.client().await);
+        let fails = Step {
+            fail: 1,
+            error: Some(script::Failure::SignInNeeded),
+            ..runs("slow")
+        };
+        let once = prompt("Once", &[fails, much(), much(), say("Never.")]);
+        let mut once = define(server, "Once", "today at 9:00", &once);
+        extra(&mut once, |it| it.limit = Some(1));
+        let by = if is_laptops { &laptop } else { &owner };
+        add(by, "once", once).await.unwrap();
+        server.hold("slow");
+        set_clock(server, &at("08:59:59"));
+        let talk = talk_of(&ran(&mut owner, "once", 1).await);
+        owner.open(&talk, None).await;
+        let failed = owner.chat(&talk).turns[0].id.clone();
+        let resume = json!({ "type": "chat/turnResume", "turnId": failed });
+        let by = if is_laptops { &owner } else { &laptop };
+        act(by, &talk.chat, resume).await;
+        server.command("slow").await;
+        let id = pair.laptop_id();
+        as_json(&mut server.sepulkit(&["devices", "revoke", id.as_str()]));
+        let count = server.requests().len();
+        server.release("slow");
+        settle(&mut owner).await;
+        let entry = find(&owner, "once").unwrap();
+        let problem = EntryExtra::of(entry).problem.unwrap();
+        if is_laptops {
+            is_at_limit(&entry.runs[0]);
+            assert_eq!(server.requests().len(), count + 1);
+        } else {
+            let expected = "The device that it was running for may not do that any more.";
+            assert_eq!(problem, expected);
+            assert_eq!(server.requests().len(), count);
+        }
+    }
 }
 
 /// What the other agent costs can't be saved at the moment. It has to stop all the same.
@@ -563,9 +657,10 @@ async fn what_an_agent_sets_up_for_later_shares_the_limit() {
         all.find(|it| it.definition.title == name).cloned()
     };
     // The user has agreed to what repeats, and so to its limit, unless nobody asks them any more.
+    let daily = "every day at 5:00";
     for (allow_all, payer) in [("off", None), ("on", Some("Check"))] {
         fine(&end(start(&mut rig.sepulkit(&["allow-all", allow_all]))));
-        fine(&later(allow_all, "every day at 5:00", &[say("Never.")]));
+        fine(&later(allow_all, daily, &[say("Never.")]));
         let added = |it: &Follower| Some(EntryExtra::of(&named(it, allow_all)?).paid_by);
         let paid_by = client.until("what repeats", added).await;
         assert_eq!(paid_by.as_deref(), payer);
@@ -580,7 +675,7 @@ async fn what_an_agent_sets_up_for_later_shares_the_limit() {
         let change = [&["automation", "change", name], what].concat();
         end(start(&mut agent(&rig, "check", None, &change)))
     };
-    fine(&change("Mine", &["--name", "Moved", "--when", hourly]));
+    fine(&change("Mine", &["--name", "Moved", "--when", daily]));
     let moved = |it: &Follower| Some(EntryExtra::of(&named(it, "Moved")?).paid_by);
     assert_eq!(client.until("the change", moved).await, None);
     for name in ["Check", "Moved", "Second"] {
@@ -606,7 +701,7 @@ async fn what_an_agent_sets_up_for_later_shares_the_limit() {
 
     let count = rig.requests().len();
     stops_at_limit(&later("Third", soon, &[say("Never.")]), "Check");
-    let own = define(&rig, "Own", "every day at 5:00", "Never.");
+    let own = define(&rig, "Own", daily, "Never.");
     add(&client, "own", own).await.unwrap();
     let run = ["automation", "run", "Own"];
     let run = end(start(&mut agent(&rig, "check", None, &run)));

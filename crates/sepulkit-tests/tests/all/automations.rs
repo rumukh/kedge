@@ -659,12 +659,12 @@ async fn a_run_does_not_wait_for_what_the_user_has_stopped() {
     client.prompt(&talk, "pack", &pack).await.unwrap();
     set_clock(&rig, &at("08:59:59"));
     waits_for(&mut client, "later", Some(Waits::Turn)).await;
-    assert!(!client.extra(&talk).is_paused);
+    assert_eq!(client.extra(&talk).held, [""; 0]);
     client.stop(&talk, "build").await.unwrap();
     rig.command("later").await;
-    let is_paused = |it: &Follower| it.extra(&talk).is_paused.then_some(());
+    let is_held = |it: &Follower| (it.extra(&talk).held == ["pack"]).then_some(());
     client
-        .until("a prompt that waits for the user", is_paused)
+        .until("a prompt that waits for the user", is_held)
         .await;
     // The next host knows the difference, too.
     rig.kill_host();
@@ -688,7 +688,7 @@ async fn a_run_does_not_wait_for_what_the_user_has_stopped() {
     assert_eq!(said, ["Fine.", "Me, too."]);
     let waiting = chat.queued_messages.iter().flatten();
     assert_eq!(waiting.map(|it| &*it.id).collect::<Vec<_>>(), ["pack"]);
-    assert!(client.extra(&talk).is_paused);
+    assert_eq!(client.extra(&talk).held, ["pack"]);
 
     let mut start = serde_json::to_value(turn_started("pack", &pack)).unwrap();
     start["queuedMessageId"] = "pack".into();
@@ -696,7 +696,7 @@ async fn a_run_does_not_wait_for_what_the_user_has_stopped() {
     client.end_of(&talk, "pack").await;
     let last = client.chat(&talk).turns.last().unwrap();
     assert_eq!(crate::rig::text(last), "Packed.");
-    let goes_on = |it: &Follower| (!it.extra(&talk).is_paused).then_some(());
+    let goes_on = |it: &Follower| it.extra(&talk).held.is_empty().then_some(());
     client.until("nothing that waits", goes_on).await;
 }
 

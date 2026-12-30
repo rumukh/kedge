@@ -2032,7 +2032,7 @@ fn what_a_lost_device_has_sent_ends_and_the_rest_goes_on() {
             Some(false) => rig.send(Input::Release).map(drop).unwrap(),
         }
 
-        assert_eq!(rig.turn(1).head.ended.unwrap().end, TurnEnd::Stopped);
+        assert_eq!(rig.turn(1).head.ended.unwrap().end, TurnEnd::TakenBack);
         for next in ["User: third", "User: fourth"] {
             assert_eq!(rig.agent.grants(), [OTHER]);
             let sent = rig.reply(vec![text("Done.")]);
@@ -2147,7 +2147,7 @@ fn a_no_with_a_message_counts_like_a_prompt() {
         assert_eq!(rig.agent.under_way(OTHER).turn, Some(id(1)));
         if has_wish {
             assert_eq!(rig.take_back(LOST).turn, Some(id(1)));
-            assert_eq!(rig.ends(), [(id(1), TurnEnd::Stopped)]);
+            assert_eq!(rig.ends(), [(id(1), TurnEnd::TakenBack)]);
         } else {
             assert_eq!(rig.agent.grants(), [OTHER]);
             rig.reply(vec![text("Then I'm done.")]);
@@ -2171,7 +2171,7 @@ fn whoever_gets_a_turn_going_answers_for_it() {
     rig.send_by(Some(LOST), Input::Resume { turn: id(1) });
     rig.crash();
     assert_eq!(rig.take_back(LOST).turn, Some(id(1)));
-    assert_eq!(rig.turn(1).head.ended.unwrap().end, TurnEnd::Stopped);
+    assert_eq!(rig.turn(1).head.ended.unwrap().end, TurnEnd::TakenBack);
 
     // The other one goes on. Once that's stopped, too, somebody starts the last one.
     rig.send(say(3, "third", Delivery::Queue)).unwrap();

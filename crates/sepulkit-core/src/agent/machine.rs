@@ -1673,7 +1673,11 @@ impl Agent {
             return Next::Wait(Some(until));
         }
         self.note(fx, turn.id, words::STOPPED, NoteReason::Stopped);
-        self.end_turn(fx, TurnEnd::Stopped);
+        let end = match turn.is_taken_back {
+            true => TurnEnd::TakenBack,
+            false => TurnEnd::Stopped,
+        };
+        self.end_turn(fx, end);
         Next::Again
     }
 

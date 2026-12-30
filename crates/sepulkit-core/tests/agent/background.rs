@@ -533,6 +533,48 @@ fn nobody_gets_in_before_what_the_user_has_said() {
     assert_eq!(heard, expected.map(|text| format!("User: {text}")));
 }
 
+/// The user has stopped their agent, and something that they had written waits. A task of theirs goes on. Then another
+/// agent has something to say, maybe even before theirs has really stopped. That's all that starts.
+#[test]
+fn another_agent_brings_nothing_back_that_the_user_has_stopped() {
+    let (later, now) = (Delivery::Queue, Delivery::Steer);
+    for (is_early, delivery) in [(false, later), (false, now), (true, later), (true, now)] {
+        let mut rig = Rig::new();
+        rig.send(say(1, "build", Delivery::Queue)).unwrap();
+        let users = rig.leave(Background::Task);
+        rig.reply(vec![call("shell", "{\"n\":2}")]);
+        let build = rig.check(false, None);
+        rig.runs();
+        rig.send(say(2, "Deploy it", Delivery::Queue)).unwrap();
+        rig.send(Input::Stop { turn: id(1) }).unwrap();
+        let report = agent_says(None, 3, "My part is done", delivery);
+        if is_early {
+            rig.send(report.clone()).unwrap();
+        }
+        rig.ran(build, outcome("Stopped.", true));
+        if !is_early {
+            assert!(rig.asks_nothing());
+            rig.send(report).unwrap();
+        }
+        // What it does because of that goes on as always.
+        assert_eq!(rig.agent.turn(), Some(id(3)));
+        let own = rig.leave(Background::Task);
+        rig.reply(vec![text("Then I'm testing it.")]);
+        rig.end(users, "It's built.");
+        rig.end(own, "PASS");
+        rig.crash();
+        assert_eq!(rig.hears(), "Sepulkit: PASS");
+        rig.wait(LATER);
+        assert!(rig.asks_nothing() && rig.agent.is_done());
+
+        rig.send(say(4, "How is it?", Delivery::Queue)).unwrap();
+        let heard = [(); 2].map(|()| rig.hears());
+        assert!(heard.contains(&"User: Deploy it".to_owned()), "{heard:?}");
+        let works = rig.works().into_iter().map(|(_, work)| work);
+        assert!(works.skip(1).all(|work| work.is_none()));
+    }
+}
+
 /// The user stops an automation in a session where something of their own goes on.
 #[test]
 fn whoever_stops_an_automation_stops_nothing_of_their_own() {

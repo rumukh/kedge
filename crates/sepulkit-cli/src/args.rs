@@ -845,8 +845,8 @@ pub enum AutomationCommand {
     },
     /// Let one go on that was paused or has stopped.
     ///
-    /// If it's only for once and its run couldn't begin or has reached the limit, that run goes on now. If
-    /// its only time is over, it needs another one.
+    /// If it's only for once and its run has failed, couldn't begin or has reached the limit, that run goes
+    /// on now. If its only time is over, it needs another one.
     Resume {
         #[arg(help = AUTOMATION_HELP)]
         automation: String,

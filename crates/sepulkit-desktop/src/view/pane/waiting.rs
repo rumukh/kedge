@@ -1,7 +1,7 @@
 //! Prompts that wait: which ones there are, when the agent gets them, and what can be done with
 //! them.
 
-use ahp_types::state::{Message, MessageKind, PendingMessage};
+use ahp_types::state::PendingMessage;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
@@ -13,8 +13,6 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder as _,
 };
-
-use sepulkit_link::extension::{MessageExtra, from_meta};
 
 use super::{Pane, When};
 use crate::{
@@ -44,14 +42,13 @@ impl Waiting {
     }
 }
 
-/// Whether this is for the run of an automation, and not for the user.
-fn is_for_run(message: &Message) -> bool {
-    let extra: Option<MessageExtra> = from_meta(message.meta.as_ref());
-    message.origin.kind == MessageKind::Automation || extra.is_some_and(|it| it.work.is_some())
-}
-
 /// What the user does with them.
 impl Pane {
+    /// Whether it only goes on when the user says so.
+    fn is_held(&self, waiting: &PendingMessage, cx: &App) -> bool {
+        self.extra(cx).held.contains(&waiting.id)
+    }
+
     /// The names of the prompts in the list: those that wait at the host, and those that it doesn't
     /// have yet.
     fn listed(&self, cx: &App) -> Vec<String> {
@@ -380,8 +377,7 @@ impl Pane {
         let new = self.new_version(waiting);
         let when = new.map_or(When::of(waiting.kind), |new| new.when);
         // After a stop, an automation can be at work, and that changes nothing about it.
-        let is_paused = self.extra(cx).is_paused && !is_for_run(&waiting.message);
-        let goes_on = self.turn(cx).is_some() && !is_paused;
+        let goes_on = self.turn(cx).is_some() && !self.is_held(waiting, cx);
         let is_changing = self.editor.read(cx).changing() == Some(&*waiting.id);
         let note: SharedString = match (when, new) {
             (_, Some(new)) if new.is_slow() => self.on_its_way(new, cx),

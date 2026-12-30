@@ -353,7 +353,7 @@ fn turn_state(end: &TurnEnd) -> TurnState {
     match end {
         TurnEnd::Completed | TurnEnd::Steered | TurnEnd::Refused => TurnState::Complete,
         TurnEnd::Failed(_) => TurnState::Error,
-        TurnEnd::Stopped | TurnEnd::Unfinished => TurnState::Cancelled,
+        TurnEnd::Stopped | TurnEnd::TakenBack | TurnEnd::Unfinished => TurnState::Cancelled,
     }
 }
 
@@ -1137,7 +1137,7 @@ fn turn_ended(turn_id: String, end: &TurnEnd, duration: i64) -> Vec<StateAction>
             part: error(failure),
             meta: None,
         })],
-        TurnEnd::Stopped | TurnEnd::Unfinished => {
+        TurnEnd::Stopped | TurnEnd::TakenBack | TurnEnd::Unfinished => {
             vec![StateAction::ChatTurnCancelled(ChatTurnCancelledAction {
                 turn_id,
                 duration,

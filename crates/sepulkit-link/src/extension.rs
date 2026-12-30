@@ -745,11 +745,11 @@ pub struct SessionExtra {
     /// Missing if the user has started it, or if nobody knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<Starter>,
-    /// The user has stopped the agent here, or it has failed. So what they had written before stays where it is
-    /// until they want it. An automation doesn't care about that, so a turn may be running all the same.
-    /// Missing in lists, and if nothing waits.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub is_paused: bool,
+    /// The names of the prompts that only go on once the user wants that, because they've stopped the agent,
+    /// or it has failed. Others don't care about that, so a turn may be running all the same. Missing in
+    /// lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<String>,
     /// Only other agents have asked for what's new here, and they wait for it themselves. So no device
     /// rings when it's done, only if something has failed or if the agent asks something.
     #[serde(default, skip_serializing_if = "is_false")]

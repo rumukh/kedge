@@ -110,6 +110,11 @@ fn the_user_can_do_everything_with_automations() {
         nothing.contains("Say what should be different"),
         "{nothing}"
     );
+    let same = refused(&rig, &["change", "News", "--when", "every day at 8"]);
+    assert!(
+        same.contains("It already runs every day at 8:00."),
+        "{same}"
+    );
     let much = refused(&rig, &["change", "News", "--limit", "much"]);
     assert!(much.contains("\"much\" isn't a limit"), "{much}");
 
@@ -160,7 +165,7 @@ fn an_automation_says_what_its_command_has_found() {
     assert!(once.contains(expected), "{once}");
 
     let broken = refused(&rig, &["change", "Known", "--if", "exit 3"]);
-    assert!(broken.contains("nothing has changed"), "{broken}");
+    assert!(broken.contains("Your change isn't saved"), "{broken}");
     let changed = automation(&rig, &["change", "Known", "--if", ""]);
     assert!(!changed.contains("Looks first"), "{changed}");
 

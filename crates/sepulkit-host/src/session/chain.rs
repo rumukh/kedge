@@ -15,7 +15,7 @@
 use ahp_types::{errors::ahp_error_codes as ahp, state::MessageKind};
 use sepulkit_core::{
     agent::Left,
-    id::{PromptId, SessionId},
+    id::{GrantId, PromptId, SessionId},
     message::{Author, UserMessage},
 };
 use sepulkit_link::extension::{Chain, FromAgent, Starter};
@@ -38,6 +38,13 @@ const TOO_DEEP: &str = "You can't start another agent. One has started you, and 
 const NOBODY_LEFT: &str = "The session where the user has said what they want doesn't exist any more. So \
                            ask them in your answer whether other agents should still work on this.";
 
+/// An agent that gives work to somebody.
+pub struct Giver {
+    pub from: FromAgent,
+    /// With which right it works itself. Whatever comes of this ends with that as well.
+    pub by: Option<GrantId>,
+}
+
 /// An agent wants to give work to another one.
 pub struct Wish {
     /// Whether it starts that one. An automation doesn't, not even in a new session: whoever has set it
@@ -46,24 +53,24 @@ pub struct Wish {
     /// Whether it counts. Otherwise this only finds out whether it's fine.
     pub counts: bool,
     /// Who wants that. `None` if it's the agent of the session that gets this.
-    pub from: Option<FromAgent>,
-    pub answer: Box<dyn FnOnce(Result<FromAgent, Fault>) + Send>,
+    pub from: Option<Giver>,
+    pub answer: Box<dyn FnOnce(Result<Giver, Fault>) + Send>,
 }
 
 impl Actor {
     /// This first comes to the session of the agent, and then to the one that counts.
     pub fn give_work(&mut self, mut wish: Wish) {
-        let from = match wish.from.take() {
-            Some(from) => Ok(from),
+        let giver = match wish.from.take() {
+            Some(giver) => Ok(giver),
             None => self.next_in_chain(wish.starts_agent),
         };
-        let from = match from {
-            Ok(from) => from,
+        let giver = match giver {
+            Ok(giver) => giver,
             Err(fault) => return (wish.answer)(Err(fault)),
         };
-        let root = from.chain.root.map(SessionId);
+        let root = giver.from.chain.root.map(SessionId);
         if let Some(root) = root.filter(|root| *root != self.id) {
-            wish.from = Some(from);
+            wish.from = Some(giver);
             let host = &self.host;
             return host.sessions.send(host, root, Job::GiveWork(wish));
         }
@@ -72,27 +79,28 @@ impl Actor {
             None => Ok(()),
         };
         (wish.answer)(match counted {
-            Ok(()) => Ok(from),
+            Ok(()) => Ok(giver),
             Err(fault) if fault.code == ahp::SESSION_NOT_FOUND => Err(Fault::invalid(NOBODY_LEFT)),
             Err(fault) => Err(fault),
         });
     }
 
     /// What the agent of this session passes on.
-    fn next_in_chain(&mut self, starts_agent: bool) -> Result<FromAgent, Fault> {
+    fn next_in_chain(&mut self, starts_agent: bool) -> Result<Giver, Fault> {
         let id = self.id;
         let open = match self.open() {
             Ok(open) => open,
             // Somebody tries out another Sepulkit, for example, and the agent is from the usual one.
             // Nobody here knows how far it has gone, so this is where it ends.
             Err(fault) if fault.code == ahp::SESSION_NOT_FOUND => {
-                return Ok(FromAgent {
+                let from = FromAgent {
                     starter: Starter::default(),
                     chain: Chain {
                         root: None,
                         level: MOST_LEVELS,
                     },
-                });
+                };
+                return Ok(Giver { from, by: None });
             }
             Err(fault) => return Err(fault),
         };
@@ -100,7 +108,7 @@ impl Actor {
         if starts_agent && own.level >= MOST_LEVELS {
             return Err(Fault::invalid(TOO_DEEP));
         }
-        Ok(FromAgent {
+        let from = FromAgent {
             starter: Starter {
                 session: Some(open.session_uri.clone()),
                 title: open.agent.info().title.clone(),
@@ -109,7 +117,9 @@ impl Actor {
                 root: own.root.or(Some(id.0)),
                 level: own.level + u32::from(starts_agent),
             },
-        })
+        };
+        let by = open.right_of_agent();
+        Ok(Giver { from, by })
     }
 }
 

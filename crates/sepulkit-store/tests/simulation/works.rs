@@ -28,9 +28,13 @@ pub struct Works {
     others: BTreeSet<PromptId>,
     /// In whose turn something was left in the background, also after its end.
     left_in: HashMap<ExecutionId, Work>,
+    /// The user has stopped this turn of their own. When another agent wanted something after that, these prompts
+    /// were still waiting.
+    set_aside: HashMap<PromptId, PromptId>,
 
     /// Of the last turn, also after its end.
     turn: Work,
+    id: Option<PromptId>,
     is_running: bool,
     /// The user has stopped it.
     is_stopping: bool,
@@ -43,6 +47,8 @@ pub struct Works {
 
     /// The user's own doesn't go on by itself.
     is_paused: bool,
+    /// Because they've stopped this turn.
+    stopped: Option<PromptId>,
     broken_off: HashMap<PromptId, Why>,
     /// The user has gone on in their place, so everything of them is theirs, whenever it comes.
     taken_over: HashSet<PromptId>,
@@ -71,7 +77,7 @@ impl Works {
         let task = prompt.ended.as_ref().map(|it| it.what.call);
         match task.or(prompt.silent) {
             Some(call) => self.of_task(call),
-            None => self.owner(prompt.work),
+            None => self.owner(self.set_aside.get(&prompt.id).copied().or(prompt.work)),
         }
     }
 
@@ -163,15 +169,34 @@ impl Works {
 
     fn goes_on_with(&mut self, work: Work) {
         match work {
-            None => self.is_paused = false,
+            None => (self.is_paused, self.stopped) = (false, None),
             Some(work) => _ = self.broken_off.remove(&work),
         }
+    }
+
+    /// What another agent wants starts. But whatever else is the user's stays as they've stopped it.
+    fn lets_in(&mut self, new: PromptId) {
+        let Some(turn) = self.stopped else { return };
+        self.goes_on_with(None);
+        let is_users = |works: &Self, it: &Prompt| works.of_prompt(it).is_none() && it.id != new;
+        let waiting = self.waiting.iter().filter(|it| is_users(self, it));
+        let waiting: Vec<PromptId> = waiting.map(|it| it.id).collect();
+        let tasks = self.left_in.keys().copied();
+        let tasks: Vec<ExecutionId> = tasks.filter(|it| self.of_task(*it).is_none()).collect();
+        for call in tasks {
+            self.left_in.insert(call, Some(turn));
+        }
+        self.set_aside
+            .extend(waiting.into_iter().map(|it| (it, turn)));
+        self.others.insert(turn);
+        self.broken_off.insert(turn, Why::Stopped);
     }
 
     fn accepted(&mut self, prompt: &Prompt) {
         self.known.insert(prompt.id);
         self.others.extend(prompt.work);
         self.older.remove(&prompt.id);
+        self.set_aside.remove(&prompt.id);
         let place = self.waiting.iter().position(|it| it.id == prompt.id);
         match place {
             Some(place) => self.waiting[place] = prompt.clone(),
@@ -179,6 +204,9 @@ impl Works {
         }
         let work = self.of_prompt(prompt);
         let why = work.and_then(|work| self.broken_off.get(&work).copied());
+        if prompt.from_agent && work.is_none() {
+            self.lets_in(prompt.id);
+        }
         if prompt.delivery.is_note() {
             self.first.take_if(|first| *first == prompt.id);
             let is_about_task = prompt.ended.is_some() || prompt.silent.is_some();
@@ -232,7 +260,7 @@ impl Works {
         self.waits_no_more(turn);
         self.goes_on_with(work);
         self.has_just_failed = None;
-        self.turn = work;
+        (self.turn, self.id) = (work, Some(turn));
         (self.is_running, self.is_stopping, self.goes_on) = (true, false, false);
     }
 
@@ -250,14 +278,22 @@ impl Works {
                 self.has_failed(work, !failure.kind.is_outage());
             }
 
-            (TurnEnd::Stopped | TurnEnd::Unfinished, None) => {
-                self.is_paused |= !self.goes_on && !has_answer;
+            (TurnEnd::Stopped | TurnEnd::TakenBack | TurnEnd::Unfinished, None) => {
+                if !self.goes_on && !has_answer {
+                    (self.is_paused, self.stopped) = (true, self.id);
+                    let first = self.waiting.iter().find(|it| Some(it.id) == self.first);
+                    let first = first.filter(|it| self.of_prompt(it).is_none());
+                    let first = first.map(|it| it.id);
+                    first.into_iter().for_each(|first| self.lets_in(first));
+                }
             }
             // The user has already said what comes next.
-            (TurnEnd::Stopped | TurnEnd::Unfinished, Some(work)) if has_answer => {
+            (TurnEnd::Stopped | TurnEnd::TakenBack | TurnEnd::Unfinished, Some(work))
+                if has_answer =>
+            {
                 self.taken_over(work);
             }
-            (TurnEnd::Stopped | TurnEnd::Unfinished, Some(work)) => {
+            (TurnEnd::Stopped | TurnEnd::TakenBack | TurnEnd::Unfinished, Some(work)) => {
                 match self.known.contains(&work) {
                     true => _ = self.broken_off.insert(work, Why::Stopped),
                     // Only somebody in another session knows how it goes on.

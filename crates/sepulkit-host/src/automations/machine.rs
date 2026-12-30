@@ -272,9 +272,12 @@ pub struct Run {
     /// theirs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub helpers: Vec<SessionId>,
-    /// Everybody who works for it had to stop because of the limit.
+    /// In these sessions, whoever works for it had to stop because of the limit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub halted: Vec<SessionId>,
+    /// They may go on, but maybe the host hasn't got to say so yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub is_halted: bool,
+    is_lifted: bool,
     /// After its failure, the user has written something else in its session. So it can't go on any more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_taken_over: bool,
@@ -459,6 +462,8 @@ pub struct New {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum News {
+    /// With which right the agent is at work on it now. Whoever takes a run up after a failure answers for it.
+    By(Option<GrantId>),
     /// The session has the prompt, and either the agent is at work on it, or this is what it waits for.
     Given(Option<Waits>),
     /// The session can't take it yet: what's in there waits for the model as well.
@@ -481,8 +486,8 @@ pub enum News {
     },
     /// It can't run, and it never has.
     Refused(String),
-    /// Its prompt was waiting there, and whoever has wanted it may not do that any more. So it's gone, and it
-    /// can't come back.
+    /// Whoever has wanted it may not do that any more. So its prompt is gone if it was still waiting, or its
+    /// turn was stopped. It can't go on there.
     TakenBack,
     /// Its session can't take any prompt any more, neither this one nor the next.
     Gone(String),
@@ -800,7 +805,14 @@ impl Machine {
     }
 }
 
-const NOT_ANY_MORE: &str = "The device that had set it up may not do that any more.";
+/// Why it has stopped if nobody has this right any more: its own, or only the one of its run.
+fn not_any_more(is_own: bool) -> String {
+    let device = match is_own {
+        true => "had set it up",
+        false => "it was running for",
+    };
+    format!("The device that {device} may not do that any more.")
+}
 
 impl Automation {
     pub fn run(&self, id: Uuid) -> Option<&Run> {
@@ -982,19 +994,18 @@ impl Automation {
         self.by == Some(grant) && self.is_on() || self.runs.iter().any(is_only)
     }
 
-    /// Nobody has this right any more. If an agent works with it, its session stops it.
+    /// Nobody has this right any more. If an agent is at work, its session knows whether that's still with
+    /// this one, and [says so](News::TakenBack) if it has to stop.
     fn take_back(&mut self, now: Timestamp, grant: GrantId) {
         let is_lost = self.needs(grant);
         let runs = self.runs.iter_mut();
-        for run in runs.filter(|run| run.by == Some(grant) && run.ended.is_none()) {
+        let waits = |run: &&mut Run| run.ended.is_none() && run.again.is_some();
+        for run in runs.filter(|run| run.by == Some(grant)).filter(waits) {
             // After a failure, somebody else can still let it go on.
-            if run.again.is_none() {
-                run.begin_anew();
-            }
             run.end(stopped(now));
         }
         if is_lost {
-            self.stop(NOT_ANY_MORE.into());
+            self.stop(not_any_more(self.by == Some(grant)));
         }
     }
 
@@ -1006,6 +1017,8 @@ impl Automation {
         {
             actions.push(Action::Look(id.clone(), look.id));
         }
+        let lifted = self.runs.iter().filter(|run| run.is_lifted);
+        actions.extend(lifted.map(|run| Action::Lift(id.clone(), run.id)));
         self.ask(actions);
         if let Some(run) = self.runs.front().filter(|run| run.has_failed()) {
             // Maybe the last host didn't get to say this, or to hear that somebody has taken it up again.
@@ -1043,6 +1056,9 @@ impl Automation {
             actions.push(Action::Look(id.clone(), look.id));
         }
         for run in &mut self.runs {
+            if std::mem::take(&mut run.is_lifted) {
+                run.halted.clear();
+            }
             if run.ended.is_none() && run.again.take_if(|at| is_time(now, *at)).is_some() {
                 actions.push(match run.started {
                     None => Action::Start(id.clone(), run.id),
@@ -1170,7 +1186,8 @@ impl Automation {
             chain,
             leaves: false,
             helpers: Vec::new(),
-            is_halted: false,
+            halted: Vec::new(),
+            is_lifted: false,
             is_taken_over: false,
             ended: None,
         };
@@ -1341,11 +1358,15 @@ impl Automation {
                 return;
             }
             // How the run is, its own session says.
-            News::Gone(_) | News::Refused(_) if from != home => {
+            News::Gone(_) | News::Refused(_) | News::TakenBack if from != home => {
                 run.helpers.retain(|helper| *helper != from);
                 return;
             }
             _ if from != home => return,
+            News::By(by) => {
+                run.by = by;
+                return;
+            }
             News::TakenOver => {
                 run.is_taken_over = true;
                 if run.ended.is_none() {
@@ -1375,7 +1396,7 @@ impl Automation {
         }
         match news {
             // These were for all runs, also for those that are over.
-            News::Cost { .. } | News::Leaves(_) | News::TakenOver => {}
+            News::Cost { .. } | News::Leaves(_) | News::By(_) | News::TakenOver => {}
             News::Given(waits) => {
                 run.waits = waits;
                 run.again = None;
@@ -1430,7 +1451,11 @@ impl Automation {
             News::Refused(problem) => self.lose_run(now, id, problem),
             News::TakenBack => {
                 run.begin_anew();
-                self.lose_run(now, id, NOT_ANY_MORE.into());
+                run.end(stopped(now));
+                if self.only_run == Some(id) {
+                    let is_own = run.by == self.by;
+                    self.problem.get_or_insert_with(|| not_any_more(is_own));
+                }
             }
             News::Gone(problem) => {
                 let is_own = run.is_own;
@@ -1518,7 +1543,11 @@ impl Automation {
         if let Some(run) = self.runs.iter_mut().find(|run| run.id == id)
             && !actions.contains(&halt)
         {
-            run.is_halted = true;
+            let all = run.sessions().into_iter();
+            let new = all.filter(|session| !run.halted.contains(session));
+            let new: Vec<SessionId> = new.collect();
+            run.halted.extend(new);
+            run.is_lifted = false;
             actions.push(halt);
         }
     }
@@ -1741,17 +1770,20 @@ impl Automation {
         Ok(())
     }
 
-    /// It may cost more now. So wherever something goes on, the limit from before doesn't count any more.
-    /// It has also stopped the other agents that were at work for the last run. If the user has taken over
-    /// that one, nobody needs them any more.
+    /// It may cost more now, so the limit from before doesn't count any more, wherever it had stopped somebody.
     fn lift(&mut self, actions: &mut Vec<Action>) {
-        for (number, run) in self.runs.iter_mut().enumerate() {
-            let is_last = number == 0 && !run.is_taken_over;
-            let matters = is_last || run.ended.is_none() || run.goes_on_without();
-            if matters && std::mem::take(&mut run.is_halted) {
+        for run in &mut self.runs {
+            if !run.halted.is_empty() && !std::mem::replace(&mut run.is_lifted, true) {
                 actions.push(Action::Lift(self.id.clone(), run.id));
             }
         }
+    }
+
+    /// Whether the other agents that had to stop because of the limit go on by themselves with a higher one.
+    /// If the user has taken over this run, or there was another one since then, nobody needs them any more.
+    pub fn goes_on_with(&self, run: &Run) -> bool {
+        let is_last = self.runs.front().is_some_and(|last| last.id == run.id);
+        is_last && !run.is_taken_over || run.ended.is_none() || run.goes_on_without()
     }
 
     /// The last run, if the limit has stopped it and it can still go on.

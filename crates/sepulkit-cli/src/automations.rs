@@ -112,7 +112,7 @@ async fn follow(link: &mut Link) -> Result<&[AutomationEntry]> {
         if !link.follow_if_there(AUTOMATIONS).await? {
             let (on, program) = (work::on(link), link.program());
             return Err(format!(
-                "Sepulkit{on} is a version without automations. `{program} update` gets the latest one."
+                "Sepulkit{on} is too old for automations. `{program} update` gets the latest version."
             ));
         }
         let is_there = |mirror: &Mirror| mirror.automations.as_ref().map(drop);
@@ -196,6 +196,7 @@ async fn change(
 ) -> Result<ChangedAutomation> {
     let old = &entry.definition;
     let mut new = old.clone();
+    let says_when = when.is_some();
     if let Some(name) = name {
         new.title = name.trim().to_owned();
     }
@@ -205,7 +206,16 @@ async fn change(
     details(how, when).apply(&mut new, &now_there(how)?)?;
     set_place(link, how, &mut new, how.here, false).await?;
     if new == *old {
-        return Err("Say what should be different, for example with `--when`.".into());
+        return Err(match says_when {
+            true => {
+                let when = describe_when(old, only_time(entry), &now_of_user());
+                format!("It already runs {when}.")
+            }
+            false => {
+                "Nothing would change. Say what should be different, for example with `--when`."
+                    .into()
+            }
+        });
     }
     // Whoever repairs it wants it to go on.
     new.enabled |= EntryExtra::of(entry).problem.is_some();

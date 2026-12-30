@@ -390,9 +390,10 @@ impl Checks {
             Record::TurnEnded { turn, end } => {
                 assert_eq!(self.turn.take(), Some(*turn));
                 self.all_calls_have_ended();
-                assert!(*end == TurnEnd::Stopped || !self.has_lost_turn());
+                let is_stop = matches!(end, TurnEnd::Stopped | TurnEnd::TakenBack);
+                assert!(is_stop || !self.has_lost_turn());
                 match end {
-                    TurnEnd::Stopped => self.counts.stopped += 1,
+                    TurnEnd::Stopped | TurnEnd::TakenBack => self.counts.stopped += 1,
                     TurnEnd::Failed(failure) if failure.kind == FailureKind::Limit => {
                         self.counts.halted += 1;
                     }

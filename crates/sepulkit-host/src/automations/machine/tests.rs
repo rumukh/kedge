@@ -2219,7 +2219,7 @@ fn a_lost_device_ends_what_waits_for_the_network() {
     world.go_on(SignedDuration::from_mins(65));
     assert!(world.one().is_on(), "the user has to hear of it");
     world.tell(Event::TakeBack(lost)).unwrap();
-    assert_eq!(world.one().problem.as_deref(), Some(NOT_ANY_MORE));
+    assert_eq!(world.one().problem, Some(not_any_more(true)));
     world.agent.how = End::Completed;
     world.go_on(SignedDuration::from_hours(3));
     assert!(world.one().runs[0].ended.is_some());
@@ -3158,8 +3158,10 @@ fn nobody_goes_on_with_what_the_user_has_taken_over() {
     hear(&mut world, next, News::TakenOver);
     let new = world.changed("a", set_limit(Some(100)));
     let changed = Event::Change(Box::new(new));
-    // The other agents that had to stop with it don't go on either.
-    assert_eq!(world.host.step(world.now, changed).unwrap(), []);
+    let lift = Action::Lift("a".into(), next);
+    assert_eq!(world.host.step(world.now, changed).unwrap(), [lift]);
+    // The other agents that had to stop with it don't go on either, unless somebody asks them.
+    assert!(!world.one().goes_on_with(&world.one().runs[0]));
     world.now += SignedDuration::from_hours(1);
     world.host.step(world.now, Event::Tick).unwrap();
     assert_ne!(world.one().runs[0].id, next);
@@ -3196,7 +3198,7 @@ fn a_reminder_of_a_lost_device_that_waits_in_line_stays() {
             hear(&mut world, run, ended(End::Cancelled));
         }
         world.host.step(world.now, Event::Tick).unwrap();
-        assert_eq!(world.one().problem.as_deref(), Some(NOT_ANY_MORE));
+        assert_eq!(world.one().problem, Some(not_any_more(true)));
 
         let actions = go_on(&mut world);
         assert_eq!(actions, [Action::Start("a".into(), run)]);
@@ -3416,10 +3418,13 @@ fn a_run_that_ends_with_a_lost_device_says_so() {
         }
         assert!(world.one().needs(laptop));
         world.host.step(world.now, Event::TakeBack(laptop)).unwrap();
-        // Its session says that as well.
-        hear(&mut world, run, ended(End::Cancelled));
+        // As long as somebody is at work, only the session knows whether that's still for this device.
+        assert_eq!(world.one().is_busy(), !waits);
+        if !waits {
+            hear(&mut world, run, News::TakenBack);
+        }
         world.host.step(world.now, Event::Tick).unwrap();
-        assert_eq!(world.one().problem.as_deref(), Some(NOT_ANY_MORE));
+        assert_eq!(world.one().problem, Some(not_any_more(!is_changed)));
         assert!(!world.one().is_busy());
 
         // Somebody else lets it go on. What was stopped there can't come back.
@@ -3430,6 +3435,81 @@ fn a_run_that_ends_with_a_lost_device_says_so() {
         };
         assert_eq!(actions, [expected]);
     }
+}
+
+/// It has failed, and somebody else lets it go on in its session. So from then on, it's theirs, whoever has set it
+/// up. If they may not do that any more, it still says so.
+#[test]
+fn whoever_takes_a_run_up_answers_for_it() {
+    let laptop = GrantId(Uuid::from_u128(7));
+    for (by, resumed_by) in [(Some(laptop), None), (None, Some(laptop))] {
+        let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+        let new = world.new_one("a", "today at 13:00", |extra| extra.limit = Some(2));
+        let new = Event::Add(Box::new(New { by, ..new }));
+        world.host.step(world.now, new).unwrap();
+        let run = due(&mut world, "2027-01-04T13:00");
+        hear(&mut world, run, News::By(by));
+        hear(&mut world, run, News::Given(None));
+        hear(&mut world, run, failed(Why::Other));
+        hear(&mut world, run, News::By(resumed_by));
+        hear(&mut world, run, News::Given(None));
+        world.host.step(world.now, Event::TakeBack(laptop)).unwrap();
+        assert_eq!(world.one().under_way().count(), 1);
+        if resumed_by.is_some() {
+            hear(&mut world, run, News::TakenBack);
+            world.host.step(world.now, Event::Tick).unwrap();
+            assert_eq!(world.one().problem, Some(not_any_more(false)));
+        } else {
+            // The limit still counts.
+            let halt = [Action::Halt("a".into(), run)];
+            assert_eq!(hear(&mut world, run, costs(2 * CREDIT)), halt);
+            hear(&mut world, run, ended(End::Completed));
+            world.host.step(world.now, Event::Tick).unwrap();
+            assert_eq!(world.host.find("a"), None);
+        }
+    }
+}
+
+/// Others have worked for it, and had to stop at its limit. One of them hasn't cost anything, and the host dies before
+/// it can say that they may go on.
+#[test]
+fn a_higher_limit_gets_to_everybody_who_had_to_stop() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add_with("a", "every hour", |extra| extra.limit = Some(5));
+    let run = due(&mut world, "2027-01-04T13:00");
+    let others = [7, 8].map(|number| SessionId(Uuid::from_u128(number)));
+    let theirs = |world: &mut World, from, news| {
+        let from = Some(from);
+        let heard = Event::Heard { run, from, news };
+        world.host.step(world.now, heard).unwrap()
+    };
+    theirs(&mut world, others[0], News::Leaves(true));
+    theirs(&mut world, others[1], costs(5 * CREDIT));
+    theirs(&mut world, others[0], News::Leaves(false));
+    hear(&mut world, run, ended(at_limit()));
+    let home = world.one().runs[0].home();
+    let mut had_to_stop = world.one().runs[0].halted.clone();
+    had_to_stop.sort();
+    let mut all = vec![others[0], others[1], home];
+    all.sort();
+    assert_eq!(had_to_stop, all);
+
+    let more = Event::Change(Box::new(world.changed("a", set_limit(Some(9)))));
+    let lift = Action::Lift("a".into(), run);
+    let actions = world.host.step(world.now, more).unwrap();
+    assert!(actions.contains(&lift));
+    let (all, gone) = (world.host.all.clone(), world.host.gone.clone());
+    let saved = serde_json::to_string(&Saved { all, gone }).unwrap();
+    let saved: Saved = serde_json::from_str(&saved).unwrap();
+    world.host = Machine::new(saved.all, saved.gone);
+    let actions = world.host.step(world.now, Event::Started).unwrap();
+    assert!(actions.contains(&lift), "{actions:?}");
+    assert_eq!(world.one().runs[0].halted.len(), 3);
+    // Now it has said so.
+    world.host.step(world.now, Event::Tick).unwrap();
+    assert_eq!(world.one().runs[0].halted, []);
+    let actions = world.host.step(world.now, Event::Started).unwrap();
+    assert!(!actions.contains(&lift));
 }
 
 /// For a day, nothing could be saved. Then the session can take the prompt after all.

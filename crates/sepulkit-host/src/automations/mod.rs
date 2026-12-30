@@ -592,9 +592,9 @@ impl Owner {
                 if let Some((it, run)) = find(id, *run)
                     && let Some(plan) = &it.plan
                 {
-                    for session in run.sessions() {
-                        let name = plan.name.clone();
-                        self.give(session, run, What::Lift { name });
+                    for session in &run.halted {
+                        let name = it.goes_on_with(run).then(|| plan.name.clone());
+                        self.give(*session, run, What::Lift { name });
                     }
                 }
             }
@@ -677,13 +677,15 @@ fn read(path: &Path) -> io::Result<Saved> {
     })
 }
 
-/// How a turn has ended, for the automation that has started it.
-pub fn end_of(end: &TurnEnd) -> End {
+/// How a turn has ended, for the automation that has started it. `None` if the device that wanted it is
+/// locked out, see [`News::TakenBack`].
+pub fn end_of(end: &TurnEnd) -> Option<End> {
     let failed = |why, message: &str| End::Failed {
         why,
         message: message.to_owned(),
     };
-    match end {
+    Some(match end {
+        TurnEnd::TakenBack => return None,
         TurnEnd::Completed => End::Completed,
         // Whoever steers it has taken over.
         TurnEnd::Steered | TurnEnd::Stopped | TurnEnd::Unfinished => End::Cancelled,
@@ -696,21 +698,37 @@ pub fn end_of(end: &TurnEnd) -> End {
             };
             failed(why, &failure.message)
         }
-    }
+    })
 }
 
-/// How an answer starts, in one line.
+/// How an answer starts, in one line. "Two new issues:" alone says little, so what comes next belongs to it.
 pub fn first_line(answer: &str) -> String {
-    let lines = answer.lines().map(|line| {
-        let line = line.trim_start_matches(['#', '>', '-', '*', ' ']);
-        line.replace("**", "").trim().to_owned()
-    });
-    let line = lines.into_iter().find(|line| !line.is_empty());
-    let line = line.unwrap_or_default();
+    let lines = answer.lines().map(without_marks);
+    let mut lines = lines.filter(|line| !line.is_empty() && !line.starts_with("```"));
+    let mut line = lines.next().unwrap_or_default();
+    // The head of a table says nothing either.
+    if line.ends_with(':')
+        && let Some(next) = lines.next().filter(|next| !next.starts_with('|'))
+    {
+        line = format!("{line} {next}");
+    }
     match line.char_indices().nth(LONGEST_SAID) {
         Some((end, _)) => format!("{}…", line[..end].trim_end()),
         None => line,
     }
+}
+
+/// Without the marks of Markdown. `#12` is an issue and no heading.
+fn without_marks(line: &str) -> String {
+    let mut line = line.trim();
+    loop {
+        let (marks, rest) = line.split_once(' ').unwrap_or((line, ""));
+        if marks.is_empty() || marks.contains(|it| !"#>-*".contains(it)) {
+            break;
+        }
+        line = rest.trim_start();
+    }
+    line.replace("**", "").trim().to_owned()
 }
 
 /// Where a session works that an automation wakes. If it does so only once, it may be archived, see
@@ -741,6 +759,14 @@ mod tests {
                 "**CI is red.** It's the test for",
                 "CI is red. It's the test for",
             ),
+            (
+                "Two new issues since yesterday:\n\n- **#12** Flickers\n- #13",
+                "Two new issues since yesterday: #12 Flickers",
+            ),
+            ("It fails:\n```\nerror: no", "It fails: error: no"),
+            ("Today:\n\n| Issue | Title |\n|---|---|", "Today:"),
+            ("Two new issues:\n", "Two new issues:"),
+            ("---\n> - #12 flickers", "#12 flickers"),
             ("", ""),
         ] {
             assert_eq!(first_line(answer), line);

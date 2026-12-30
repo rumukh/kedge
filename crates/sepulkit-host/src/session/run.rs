@@ -20,7 +20,9 @@ use ahp_types::{
     state::{ResponsePart, SessionStatus, Turn, TurnState},
 };
 use sepulkit_core::{
-    agent::{Delivery, Event, Input, Left, ModelChoice, Prompt, Status, TurnEnd, TurnHead},
+    agent::{
+        Delivery, Event, Input, Left, ModelChoice, Prompt, Status, Stopped, TurnEnd, TurnHead,
+    },
     id::{GrantId, PromptId},
     message::Usage,
     tool::Background,
@@ -83,11 +85,10 @@ pub enum What {
     /// It has used up what it may cost. Its turn ends after its step, and none that something in the
     /// background would start later gets to the model.
     Halt(Reached),
-    /// It may cost more now, so that doesn't count any more. If another agent had to stop here because of
-    /// it, that one goes on. For the run itself, there's [`What::Resume`].
+    /// It may cost more now, so that doesn't count any more. For the run itself, there's [`What::Resume`].
     Lift {
-        /// The automation.
-        name: String,
+        /// The automation. With this, another agent goes on that had to stop here because of the limit.
+        name: Option<String>,
     },
     /// It won't go on by itself any more.
     GiveUp,
@@ -197,9 +198,9 @@ impl Actor {
                     }
                     What::Lift { name } => {
                         open.lift(prompt);
-                        match open.has_prompt(prompt) {
-                            true => Vec::new(),
-                            false => open.resume_run(prompt, &name, by, false),
+                        match name.filter(|_| !open.has_prompt(prompt)) {
+                            None => Vec::new(),
+                            Some(name) => open.resume_run(prompt, &name, by, false),
                         }
                     }
                     What::GiveUp => {
@@ -318,6 +319,7 @@ impl Actor {
 fn refused(fault: &Fault) -> News {
     match fault.code {
         rpc::INTERNAL_ERROR => News::Trouble(fault.message.clone()),
+        ahp::PERMISSION_DENIED => News::TakenBack,
         _ => News::Refused(fault.message.clone()),
     }
 }
@@ -332,14 +334,12 @@ fn not_taken(trouble: Trouble) -> News {
 
 impl Open {
     pub fn about(&self) -> About {
-        let agent = self.agent.agent();
-        let mut grants = agent.grants().into_iter();
         About {
             session: self.session_uri.clone(),
             folder: self.agent.info().folder.clone(),
             is_archived: self.is_archived(),
             zone: self.marks.zone.clone(),
-            by: grants.find(|grant| agent.under_way(*grant).turn.is_some()),
+            by: self.right_of_agent(),
             allows_all: self.allowed.is_some(),
         }
     }
@@ -547,7 +547,7 @@ impl Open {
     /// The same without what it has cost.
     fn news_of(&self, work: PromptId, phase: Phase) -> Vec<News> {
         match phase {
-            Phase::Works => return vec![News::Given(None)],
+            Phase::Works => return vec![News::By(self.right_of_turn()), News::Given(None)],
             Phase::Waits(waits) => return vec![News::Given(Some(waits))],
             Phase::Over { .. } | Phase::BrokenOff => {}
         }
@@ -576,21 +576,26 @@ impl Open {
             Some(match end {
                 // Otherwise, nobody could have let it go on.
                 TurnEnd::Failed(_) | TurnEnd::Refused if !is_broken_off => News::TakenOver,
-                TurnEnd::Completed if self.has_stopped_task(work) => gone(),
+                TurnEnd::Completed => match self.stopped_task(work) {
+                    Some(Stopped::NoRight) => News::TakenBack,
+                    Some(_) => gone(),
+                    None => ended_with(end, &show::turn(self.id.into(), &turn)),
+                },
                 end => ended_with(end, &show::turn(self.id.into(), &turn)),
             })
         }))
     }
 
-    /// Whether the user has stopped something in the background that this run was waiting for, or its device
-    /// was locked out. So nothing comes of it any more.
-    fn has_stopped_task(&self, work: PromptId) -> bool {
+    /// Why something in the background was stopped that this run was waiting for, if that's so. So nothing
+    /// comes of it any more.
+    fn stopped_task(&self, work: PromptId) -> Option<Stopped> {
         let mut notes = self.agent.agent().waiting().iter();
-        notes.any(|note| {
-            let ended = note.ended.as_ref();
-            let is_task = ended.is_some_and(|ended| ended.what.kind == Background::Task);
+        notes.find_map(|note| {
+            let ended = note.ended.as_ref()?;
+            let is_task = ended.what.kind == Background::Task;
             // Otherwise, its end would wake the agent.
-            note.work == Some(work) && is_task && note.delivery == Delivery::Note
+            let is_it = note.work == Some(work) && is_task && note.delivery == Delivery::Note;
+            is_it.then(|| ended.why.unwrap_or(Stopped::ByUser))
         })
     }
 
@@ -703,10 +708,30 @@ impl Open {
         let run = self.find_run(work);
         run.told = Some(Phase::Works);
         let news = match run.is_home {
-            true => News::Given(None),
-            false => News::Leaves(true),
+            true => self.news_of(work, Phase::Works),
+            false => vec![News::Leaves(true)],
         };
-        self.tell(work, news);
+        news.into_iter().for_each(|news| self.tell(work, news));
+    }
+
+    /// With which right somebody has started or resumed the running turn.
+    fn right_of_turn(&self) -> Option<GrantId> {
+        let agent = self.agent.agent();
+        let mut grants = agent.grants().into_iter();
+        grants.find(|grant| agent.under_way(*grant).turn.is_some())
+    }
+
+    /// With which right its agent does something just now. If no turn is running, that's something in the
+    /// background, such as a script.
+    pub fn right_of_agent(&self) -> Option<GrantId> {
+        let agent = self.agent.agent();
+        match agent.turn() {
+            Some(_) => self.right_of_turn(),
+            None => agent
+                .background()
+                .iter()
+                .find_map(|it| it.by.first().copied()),
+        }
     }
 
     /// What's in here for the user before the next turn starts.
@@ -880,7 +905,9 @@ fn ended_with(end: &TurnEnd, turn: &Turn) -> News {
         _ => None,
     });
     let said = said.map(String::as_str).unwrap_or_default();
-    let how = end_of(end);
+    let Some(how) = end_of(end) else {
+        return News::TakenBack;
+    };
     News::Ended {
         is_quiet: how == End::Completed && is_nothing(said),
         said: match &how {

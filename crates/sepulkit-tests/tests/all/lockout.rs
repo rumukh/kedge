@@ -11,6 +11,7 @@ use ahp_types::{
     state::{PendingMessageKind, ToolCallState, TurnState},
 };
 use sepulkit_link::{
+    AGENT_MARK, SESSION_MARK,
     devices::Rights,
     extension::{self, CallEnding, CallExtra, HOST, SignIn},
     extensions::{self as link, CommandDone, RunCommand},
@@ -311,6 +312,51 @@ async fn what_a_lost_device_has_left_in_the_background_ends() {
         };
         assert!(next.contains(said), "{next}");
     }
+}
+
+/// Its agent has started another one, and has written to one that's busy with something of the owner. All of that was
+/// for this device, too.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_agent_of_a_lost_device_has_asked_others_for_ends_as_well() {
+    let mut scene = Scene::new().await;
+    let server = &scene.pair.server;
+    for id in ["mine", "theirs", "look"] {
+        server.hold(id);
+    }
+    let owners = prompt(
+        "Mine",
+        &[call("run", json!({ "id": "mine" })), say("Mine.")],
+    );
+    let sent = scene.owner.prompt(&scene.talk, "mine", &owners);
+    sent.await.unwrap();
+    let own = scene.from_laptop.new_session(server).await;
+    let theirs = runs("theirs");
+    let sent = scene.from_laptop.prompt(&own, "theirs", &theirs);
+    sent.await.unwrap();
+    server.command("theirs").await;
+    let agent = |arguments: &[&str]| {
+        let mut agent = server.sepulkit(arguments);
+        agent.env(AGENT_MARK, "1").env(SESSION_MARK, own.name());
+        let done = end(start(&mut agent));
+        assert_eq!(done.code, 0, "{done:?}");
+    };
+    let (look, more) = (runs("look"), runs("more"));
+    agent(&["new", "--no-wait", "--id", "look", &look]);
+    agent(&["prompt", scene.talk.name(), "--no-wait", &more]);
+    server.command("look").await;
+    server.command("mine").await;
+
+    let ended = scene.lose(Loss::LockedOut);
+    assert_eq!(ended["sessions"].as_array().unwrap().len(), 3, "{ended}");
+    for id in ["mine", "theirs", "look"] {
+        server.release(id);
+    }
+    let turn = scene.owner.end_of(&scene.talk, "mine").await;
+    assert_eq!(text(&turn), "Mine.");
+    sleep(Duration::from_secs(2)).await;
+    let mut asked = asked(server);
+    asked.sort();
+    assert_eq!(asked, ["Mine", "Mine", "look", "theirs"]);
 }
 
 /// The session hasn't even got it yet.

@@ -42,7 +42,7 @@ async fn both_wait(rig: &Rig, limit: Option<u32>, steps: &[Step]) -> (Follower, 
 }
 
 /// The end of this turn, whatever it is.
-async fn end_of(client: &mut Follower, talk: &Talk, number: usize) -> Turn {
+pub async fn end_of(client: &mut Follower, talk: &Talk, number: usize) -> Turn {
     let there = |it: &Follower| it.chat(talk).turns.get(number - 1).cloned();
     client
         .until(&format!("the end of turn {number}"), there)

@@ -16,7 +16,7 @@ use std::{
     future::pending,
     io,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -90,7 +90,10 @@ use crate::{
     network,
     once::Key,
     rpc::{self, Fault, Frame, Incoming, RequestId},
-    session::{Answer, Job, Part, Subscriber, chain::Wish},
+    session::{
+        Answer, Job, Part, Subscriber,
+        chain::{Giver, Wish},
+    },
     take_back::take_back,
     updates, web,
 };
@@ -203,7 +206,6 @@ impl Who {
         }
     }
 
-    /// Goes with everything that this one wants to change, see [`Job::By`].
     fn grant(&self) -> Option<GrantId> {
         match self {
             Self::Here => None,
@@ -463,6 +465,7 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
         zone: None,
         wanted: HashSet::new(),
         active_in: HashSet::new(),
+        right_of_agent: Arc::default(),
     };
     if let Who::Device(visit) = &client.who {
         tracing::info!(
@@ -618,6 +621,8 @@ struct Client {
     wanted: HashSet<Uri>,
     /// The sessions it takes part in, see AHP's `session/activeClientSet`.
     active_in: HashSet<SessionId>,
+    /// If an agent on this computer gives work to another one from here, with which right it works itself.
+    right_of_agent: Arc<OnceLock<GrantId>>,
 }
 
 impl Client {
@@ -739,7 +744,7 @@ impl Client {
     ) -> Result<(), Fault> {
         let host = self.host.clone();
         let connection = self.id;
-        let by = self.who.grant();
+        let by = self.grant();
         match method {
             "subscribe" => {
                 let params: Subscribe = rpc::params(params)?;
@@ -942,11 +947,18 @@ impl Client {
                 let session = names::session_id(session_name(&params.channel)?);
                 automations::may_go_on(&host, params.work.map(PromptId))?;
                 if let Some(reply) = reply.take() {
+                    let right = self.right_of_agent.clone();
+                    let answer = move |giver: Result<Giver, Fault>| {
+                        if let Ok(Giver { by: Some(by), .. }) = &giver {
+                            let _ = right.set(*by);
+                        }
+                        reply.send(giver.map(|giver| giver.from));
+                    };
                     let wish = Wish {
                         starts_agent: params.is_new,
                         counts: !params.is_new,
                         from: None,
-                        answer: Box::new(|from| reply.send(from)),
+                        answer: Box::new(answer),
                     };
                     self.give(session, Job::GiveWork(wish));
                 }
@@ -1183,7 +1195,7 @@ impl Client {
                     };
                     self.act(part, name, &params, answer);
                 } else if let Some(Channel::Automations) = Channel::parse(&params.channel) {
-                    let (host, id, by) = (self.host.clone(), self.id, self.who.grant());
+                    let (host, id, by) = (self.host.clone(), self.id, self.grant());
                     let Ok(permit) = self.who.permit().await else {
                         return;
                     };
@@ -1608,9 +1620,15 @@ impl Client {
         }
     }
 
+    /// Goes with everything that comes from here, see [`Job::By`].
+    fn grant(&self) -> Option<GrantId> {
+        let of_agent = || self.right_of_agent.get().copied();
+        self.who.grant().or_else(of_agent)
+    }
+
     /// For everything that changes something.
     fn give(&self, session: SessionId, job: Job) {
-        let job = job.by(self.who.grant());
+        let job = job.by(self.grant());
         self.host.sessions.send(&self.host, session, job);
     }
 

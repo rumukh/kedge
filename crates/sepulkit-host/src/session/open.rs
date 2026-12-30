@@ -1495,7 +1495,7 @@ impl Open {
             folder_missing: self.is_folder_missing,
             import,
             started_by: self.marks.started_by.clone(),
-            is_paused: self.is_paused(),
+            held: self.held(),
             for_agents: self.marks.for_agents,
             allows_all: self.marks.allow_all.map(|said| said.on),
             context: self.gauges.context,
@@ -1507,12 +1507,12 @@ impl Open {
         })
     }
 
-    /// Whether something waits here that only goes on if the user wants that.
-    fn is_paused(&self) -> bool {
+    /// The names of the prompts that only go on if the user wants that.
+    fn held(&self) -> Vec<String> {
         let agent = self.agent.agent();
-        let mut waiting = agent.waiting().iter();
-        let is_theirs = |prompt: &Prompt| prompt.work.is_none() && !prompt.delivery.is_note();
-        agent.is_broken_off(None) && waiting.any(is_theirs)
+        let is_held = |it: &&Prompt| !it.delivery.is_note() && agent.is_broken_off(it.work);
+        let held = agent.waiting().iter().filter(is_held);
+        held.map(|it| prompts::name(it.id, &it.extra)).collect()
     }
 
     /// Whether the user has to choose another one first.
