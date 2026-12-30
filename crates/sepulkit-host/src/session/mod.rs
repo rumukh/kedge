@@ -634,7 +634,10 @@ impl Actor {
             }
             Job::Prompt { prompt, answer } => {
                 let done = match self.open() {
-                    Ok(open) => open.take_prompt(prompt, by),
+                    Ok(open) => {
+                        open.note_taken();
+                        open.take_prompt(prompt, by)
+                    }
                     Err(fault) => Err(fault.into()),
                 };
                 self.answer(answer, done);

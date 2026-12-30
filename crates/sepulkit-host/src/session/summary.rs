@@ -53,12 +53,16 @@ pub struct Marks {
     /// If it was made for a run of an automation, which one that was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<RunOf>,
-    /// The user has done something in that session since then, so it's theirs now.
+    /// Something else has happened in that session since then, so there's more in it than that run. Mostly
+    /// it was the user who has gone on with it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub taken: bool,
     /// While a run is going on: whether the user had read everything before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_before_run: Option<bool>,
+    /// The same for the archive.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub archived_before_run: bool,
     /// How many automations have led to what the agent does, without a word of the user in between.
     #[serde(skip_serializing_if = "is_zero")]
     pub links: u32,

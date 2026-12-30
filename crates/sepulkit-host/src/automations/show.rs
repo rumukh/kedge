@@ -90,7 +90,7 @@ impl Catalogue {
     /// Tells everyone what's different now.
     pub fn update(&self, hub: &Hub, all: &[Automation], now: Timestamp) {
         let mut shown = self.lock();
-        let new = all.iter().map(|it| Shown {
+        let new = all.iter().filter(|it| !it.is_removed).map(|it| Shown {
             entry: entry(it, now),
             runs: it.runs.iter().map(|run| state(it, run)).collect(),
         });

@@ -483,6 +483,59 @@ async fn an_outage_disturbs_nobody() {
     ran(&mut client, "issues", 2).await;
 }
 
+/// Both go on in the same session, and there's no connection. The second one mustn't put an end to the
+/// first.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_that_wait_in_one_session_both_run() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host_with(&[(RETRIES, "0")]);
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    let broken = Step {
+        fail: 1,
+        error: Some(script::Failure::Connection),
+        ..say("The first is done.")
+    };
+    for (id, when, step) in [
+        ("first", "at 9:00", broken),
+        ("second", "at 9:05", say("The second is done.")),
+    ] {
+        let mut definition = define(&rig, id, when, &prompt("Go on", &[step]));
+        definition.session = Default::default();
+        extra(&mut definition, |it| {
+            it.session = Some(talk.session.clone())
+        });
+        add(&client, id, definition).await.unwrap();
+    }
+    set_clock(&rig, &at("08:59:59"));
+    let failed = |it: &Follower| {
+        let turn = it.chat(&talk).turns.first()?;
+        (turn.state == TurnState::Error).then_some(())
+    };
+    client.until("the failure of the first one", failed).await;
+    set_clock(&rig, &at("09:05:30"));
+    let waits = |it: &Follower| {
+        let run = find(it, "second")?.runs.first()?;
+        matches!(run.lifecycle, AutomationRunLifecycle::Pending(_)).then_some(())
+    };
+    client.until("the second one to wait", waits).await;
+    for time in ["09:15:00", "09:30:00"] {
+        set_clock(&rig, &at(time));
+        sleep(Duration::from_millis(300)).await;
+    }
+    let are_gone = |it: &Follower| {
+        let is_gone = |id: &str| find(it, id).is_none();
+        (is_gone("first") && is_gone("second")).then_some(())
+    };
+    client.until("the end of both", are_gone).await;
+    let turns = client.chat(&talk).turns.iter().map(crate::rig::text);
+    let turns: Vec<String> = turns.collect();
+    assert_eq!(turns.len(), 2, "{turns:?}");
+    assert!(turns[0].ends_with("The first is done."), "{turns:?}");
+    assert!(turns[1].ends_with("The second is done."), "{turns:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn it_wakes_a_session_once_the_agent_has_time() {
     let rig = Rig::new();
@@ -528,13 +581,20 @@ async fn a_reminder_brings_its_session_back_from_the_archive() {
     rig.start_host();
     let mut client = follow(&rig).await;
     let mut talks = Vec::new();
-    for (id, when, look) in [
-        ("reminder", "at 9:00", None),
-        ("waits", "every minute, until it has run once", Some(LOOK)),
-        ("repeats", "every hour", None),
+    let nothing = prompt("Look", &[say(NOTHING)]);
+    for (id, when, look, says) in [
+        ("reminder", "at 9:00", None, "Say it"),
+        (
+            "waits",
+            "every minute, until it has run once",
+            Some(LOOK),
+            "Say it",
+        ),
+        ("repeats", "every hour", None, "Say it"),
+        ("quiet", "at 9:00", None, &nothing),
     ] {
         let talk = client.new_session(&rig).await;
-        let mut definition = define(&rig, id, when, "Say it");
+        let mut definition = define(&rig, id, when, says);
         definition.session = Default::default();
         extra(&mut definition, |it| {
             it.session = Some(talk.session.clone());
@@ -556,7 +616,7 @@ async fn a_reminder_brings_its_session_back_from_the_archive() {
         archived.collect::<Vec<_>>()
     };
     eventually("the archive", || async {
-        (archived(&client).await == [true; 3]).then_some(())
+        (archived(&client).await == [true; 4]).then_some(())
     })
     .await;
 
@@ -564,12 +624,17 @@ async fn a_reminder_brings_its_session_back_from_the_archive() {
     set_clock(&rig, &at("08:59:59"));
     let are_over = |it: &Follower| {
         let problem = EntryExtra::of(find(it, "repeats")?).problem?;
-        let is_gone = |id: &str| find(it, id).is_none();
-        (is_gone("reminder") && is_gone("waits")).then_some(problem)
+        let are_gone = ["reminder", "waits", "quiet"].iter();
+        let mut are_gone = are_gone.map(|id| find(it, id).is_none());
+        are_gone.all(|is_gone| is_gone).then_some(problem)
     };
-    let problem = client.until("the end of all three", are_over).await;
+    let problem = client.until("the end of all four", are_over).await;
     assert_eq!(problem, "Its session is archived.");
-    assert_eq!(archived(&client).await, [false, false, true]);
+    // With nothing to report, it's as if it had never been there.
+    eventually("the archive as it was", || async {
+        (archived(&client).await == [false, false, true, true]).then_some(())
+    })
+    .await;
     let list = client.list().await;
     let first = list.iter().find(|it| it.resource == talks[0].session);
     assert!(!is(first.unwrap(), SessionStatus::IsRead));
@@ -828,6 +893,122 @@ async fn what_is_due_while_sepulkit_changes_runs_once() {
         };
         assert!(runs.iter().all(is_complete), "{runs:?}");
     }
+}
+
+/// A run without news can set up a look later. What that has found isn't deleted with the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_found_later_is_never_deleted() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let nothing = prompt("Look", &[say(NOTHING)]);
+    let definition = define(&rig, "Looks", "every minute", &nothing);
+    add(&client, "looks", definition).await.unwrap();
+    set_clock(&rig, &at("08:00:59"));
+    let first = ran(&mut client, "looks", 1).await;
+    let session = first.primary_session.clone().unwrap();
+    let broken = prompt("Look again", &[say("It's broken.")]);
+    let mut later = define(&rig, "Later", "at 8:02", &broken);
+    later.session = Default::default();
+    extra(&mut later, |it| it.session = Some(session.clone()));
+    add(&client, "later", later).await.unwrap();
+    let mut last = first.resource;
+    for minute in 2..=24 {
+        set_clock(&rig, &at(&format!("08:{:02}:59", minute - 1)));
+        let next = |it: &Follower| {
+            let run = find(it, "looks")?.runs.first()?;
+            (run.resource != last && is_over(run)).then(|| run.resource.clone())
+        };
+        let next = client.until(&format!("run {minute}"), next).await;
+        if minute == 2 {
+            let is_gone = |it: &Follower| find(it, "later").is_none().then_some(());
+            client.until("what it found later", is_gone).await;
+            let seen = json!({ "type": "session/isReadChanged", "isRead": true });
+            let seen: StateAction = serde_json::from_value(seen).unwrap();
+            client.client.dispatch(&session, &seen).await.unwrap();
+        }
+        last = next;
+    }
+    // The other ones that are that old are gone.
+    eventually("the old ones to be deleted", || async {
+        (client.list().await.len() == 21).then_some(())
+    })
+    .await;
+    let list = client.list().await;
+    let kept = list.iter().find(|it| it.resource == session);
+    assert!(!is(kept.unwrap(), SessionStatus::IsArchived));
+}
+
+/// The disk may fail just when the host starts again. The agent goes on once it works, and until then,
+/// nothing starts in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_outlasts_a_disk_that_fails() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    rig.hold("build");
+    let build = call("run", json!({ "id": "build" }));
+    let build = prompt("Build", &[build, say("That's it.")]);
+    let definition = define(&rig, "Builds", "every hour", &build);
+    add(&client, "builds", definition).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    rig.command("build").await;
+    let begun = |it: &Follower| find(it, "builds")?.runs.first()?.primary_session.clone();
+    let session = client.until("its session", begun).await;
+    rig.kill_host();
+    let id = session.strip_prefix("ahp-session:/").unwrap();
+    let file = rig.place.folder.join("sessions").join(format!("{id}.db"));
+    let aside = file.with_extension("aside");
+    fs::rename(&file, &aside).unwrap();
+    fs::create_dir(&file).unwrap();
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    set_clock(&rig, &at("09:59:59"));
+    let left_out = |it: &Follower| EntryExtra::of(find(it, "builds")?).left_out;
+    let left_out = client.until("what was left out", left_out).await;
+    assert_eq!(left_out.why, LeaveReason::Running);
+    fs::remove_dir(&file).unwrap();
+    fs::rename(&aside, &file).unwrap();
+    let run = ran(&mut client, "builds", 1).await;
+    assert_eq!(about(&run).said, "That's it.");
+    assert_eq!(rig.ledger()["build"].0, 1, "it has never started again");
+}
+
+/// After an outage, the run still has the right of its device, and no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_goes_on_still_belongs_to_its_device() {
+    let (server, line) = pair::server().await;
+    set_clock(&server, &at("08:00:00"));
+    server.start_host_with(&[(RETRIES, "0")]);
+    let pair = Pair::between(server, line, Rights::Full).await;
+    let server = &pair.server;
+    let (mut owner, laptop) = (follow(server).await, pair.client().await);
+    server.hold("build");
+    let broken = Step {
+        fail: 1,
+        error: Some(script::Failure::Connection),
+        ..call("run", json!({ "id": "build" }))
+    };
+    let build = prompt("Build", &[broken, say("Built.")]);
+    let theirs = define(server, "Theirs", "every hour", &build);
+    add(&laptop, "theirs", theirs).await.unwrap();
+    set_clock(server, &at("08:59:59"));
+    eventually("the failure of the run", || async {
+        let list = owner.list().await;
+        is(list.first()?, SessionStatus::Error).then_some(())
+    })
+    .await;
+    set_clock(server, &at("09:15:00"));
+    server.command("build").await;
+    let id = pair.laptop_id();
+    let mut revoke = server.sepulkit(&["devices", "revoke", id.as_str()]);
+    let ended = as_json(&mut revoke)["ended"].take();
+    assert_eq!(ended["sessions"][0]["turn"], true, "{ended}");
+    let run = ran(&mut owner, "theirs", 1).await;
+    let is_cancelled = matches!(run.lifecycle, AutomationRunLifecycle::Cancelled(_));
+    assert!(is_cancelled, "{run:?}");
 }
 
 /// Otherwise, whoever has a lost laptop could keep an agent at work for ever.

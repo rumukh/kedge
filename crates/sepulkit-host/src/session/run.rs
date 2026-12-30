@@ -3,19 +3,20 @@
 //! Everything in here can come again after a crash, with the same IDs. So it first looks what's there
 //! already.
 
-use std::path::PathBuf;
+use std::{mem, path::PathBuf};
 
 use ahp_types::{
     actions::{ChatIsReadChangedAction, StateAction},
     common::Uri,
-    errors::ahp_error_codes as ahp,
-    state::{MessageKind, ResponsePart, SessionStatus, Turn},
+    errors::{ahp_error_codes as ahp, json_rpc_error_codes as rpc},
+    state::{MessageKind, ResponsePart, SessionStatus, Turn, TurnState},
 };
 use sepulkit_core::{
     agent::{Delivery, Event, Input, ModelChoice, Prompt, TurnEnd},
     id::{GrantId, PromptId},
 };
 use sepulkit_link::automations::is_nothing;
+use sepulkit_store::StoreError;
 use uuid::Uuid;
 
 use super::{Actor, Create, carry_out::Trouble, open::Open, summary::RunOf};
@@ -103,6 +104,7 @@ impl Actor {
             what,
             reporter,
         } = job;
+        let by = self.by;
         let news = match what {
             What::Start {
                 prompt,
@@ -110,10 +112,10 @@ impl Actor {
                 links,
                 brings_back,
             } => self.start_run(*prompt, new, links, brings_back),
-            what => match self.open() {
+            what => match self.open_for_run() {
                 Ok(open) => match what {
                     What::Start { .. } | What::HowIsIt => open.how_is(prompt),
-                    What::Resume => open.resume_run(prompt),
+                    What::Resume => open.resume_run(prompt, by),
                     What::Halt(message) => {
                         open.report(Input::Halt {
                             turn: prompt,
@@ -126,10 +128,22 @@ impl Actor {
                         Vec::new()
                     }
                 },
-                Err(fault) => vec![no_session(fault)],
+                Err(news) => news,
             },
         };
         news.into_iter().for_each(|news| reporter.send(news));
+    }
+
+    /// The error is what the automation has to hear. If the disk is full, that's nothing: the agent may
+    /// still be at work, and the automation asks again in a while.
+    fn open_for_run(&mut self) -> Result<&mut Open, Vec<News>> {
+        if self.ending.is_none()
+            && let Err(StoreError::Disk(problem)) = self.open_it()
+        {
+            tracing::warn!(session = %self.id, problem, "a run can't get at its session now");
+            return Err(Vec::new());
+        }
+        self.open().map_err(|fault| vec![no_session(fault)])
     }
 
     fn start_run(
@@ -139,7 +153,7 @@ impl Actor {
         links: u32,
         brings_back: bool,
     ) -> Vec<News> {
-        let by = self.by;
+        let (by, is_own) = (self.by, new.is_some());
         if let Some(new) = new {
             let created = self.create(Create {
                 title: new.title,
@@ -151,27 +165,41 @@ impl Actor {
                 ..Create::new(new.name, new.folder)
             });
             match created {
-                Err(fault) if fault.code != ahp::SESSION_ALREADY_EXISTS => {
-                    return vec![News::Refused(fault.message)];
+                Ok(()) => {}
+                Err(fault) if fault.code == ahp::SESSION_ALREADY_EXISTS => {}
+                // As above.
+                Err(fault) if fault.code == rpc::INTERNAL_ERROR => {
+                    let problem = fault.message;
+                    tracing::warn!(session = %self.id, problem, "a run can't get a session now");
+                    return Vec::new();
                 }
-                _ => {}
+                Err(fault) => return vec![News::Refused(fault.message)],
             }
         }
-        let open = match self.open() {
+        let open = match self.open_for_run() {
             Ok(open) => open,
-            Err(fault) => return vec![no_session(fault)],
+            Err(news) => return news,
         };
         if open.knows(prompt.id) {
             return open.how_is(prompt.id);
         }
-        if open.is_archived() {
-            if !brings_back {
-                return vec![News::Gone(ARCHIVED.into())];
+        let is_archived = open.is_archived();
+        if is_archived && !brings_back {
+            return vec![News::Gone(ARCHIVED.into())];
+        }
+        if open.waits_for_user() || open.waits_for_run() {
+            // The user has to see what it waits for.
+            if is_archived {
+                open.set_archived(false);
             }
+            return vec![News::Busy];
+        }
+        if is_archived {
+            open.marks.archived_before_run = true;
             open.set_archived(false);
         }
-        if open.waits_for_user() {
-            return vec![News::Busy];
+        if !is_own {
+            open.note_taken();
         }
         let id = prompt.id;
         match open.take_prompt(prompt, by) {
@@ -234,6 +262,14 @@ impl Open {
         self.marks.run.is_some() && !self.marks.taken
     }
 
+    /// There's more in here now than the run that it was made for. So nothing of it goes by itself.
+    pub fn note_taken(&mut self) {
+        if self.is_only_for_run() {
+            self.marks.taken = true;
+            self.marks_have_changed();
+        }
+    }
+
     fn knows(&self, prompt: PromptId) -> bool {
         self.how_is(prompt) != [gone()]
     }
@@ -245,6 +281,17 @@ impl Open {
         let mut waiting = agent.waiting().iter();
         let is_note = |prompt: &Prompt| prompt.delivery == Delivery::Note;
         !agent.is_unfinished() && !waiting.all(is_note)
+    }
+
+    /// The last turn has failed because of an outage, and the run that it belongs to goes on by itself.
+    /// Another prompt would put an end to that.
+    fn waits_for_run(&self) -> bool {
+        let last = self.chat.turns.last();
+        let failed = last.filter(|turn| turn.state == TurnState::Error);
+        failed.is_some_and(|turn| {
+            let prompt = names::prompt_id(&turn.id);
+            self.agent.agent().turn().is_none() && self.host.automations.reporter(prompt).is_some()
+        })
     }
 
     /// What came of this prompt until now.
@@ -273,12 +320,15 @@ impl Open {
         news
     }
 
-    fn resume_run(&mut self, prompt: PromptId) -> Vec<News> {
+    /// `by` is the right that the run has. Whoever loses it ends what goes on with it.
+    fn resume_run(&mut self, prompt: PromptId, by: Option<GrantId>) -> Vec<News> {
         let agent = self.agent.agent();
         if agent.turn() == Some(prompt) {
             return Vec::new();
         }
+        self.by = by;
         self.report(Input::Resume { turn: prompt });
+        self.by = None;
         if self.agent.agent().turn() == Some(prompt) {
             return Vec::new();
         }
@@ -336,8 +386,13 @@ impl Open {
         }
     }
 
-    /// The user can stop waiting for it now.
+    /// The user can stop waiting for it now. Each host says this once more when it starts, but they only
+    /// have to hear it once.
     fn give_up(&mut self, prompt: PromptId) {
+        if self.marks.read_before_run.take().is_none() {
+            return;
+        }
+        self.marks_have_changed();
         let last = self.chat.turns.last();
         let is_last = last.is_some_and(|turn| names::prompt_id(&turn.id) == prompt);
         if is_last && self.agent.agent().turn().is_none() && self.marks.read {
@@ -377,16 +432,19 @@ impl Open {
         if let Some(reporter) = reporter {
             reporter.send(news);
         }
-        let was_read = match goes_on {
-            true => self.marks.read_before_run,
-            false => self.marks.read_before_run.take(),
+        let (was_read, was_archived) = match goes_on {
+            true => (self.marks.read_before_run, false),
+            false => (
+                self.marks.read_before_run.take(),
+                mem::take(&mut self.marks.archived_before_run),
+            ),
         };
         let is_own = self.is_only_for_run();
         if (is_quiet || goes_on) && (is_own || was_read == Some(true)) {
             self.set_run_read(true);
-            if is_own && is_quiet {
-                self.set_archived(true);
-            }
+        }
+        if is_quiet && (is_own || was_archived) {
+            self.set_archived(true);
         }
     }
 }

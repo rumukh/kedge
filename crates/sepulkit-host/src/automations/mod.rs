@@ -360,8 +360,8 @@ impl Owner {
                 let _ = answer.send(done);
             }
             Message::Find(id, answer) => {
-                let found = self.machine.find(&id).cloned().map(Box::new);
-                let _ = answer.send(found);
+                let found = self.machine.find(&id).filter(|it| !it.is_removed);
+                let _ = answer.send(found.cloned().map(Box::new));
             }
             Message::TakeBack(grant, answer) => {
                 let is_lost = |it: &&Automation| it.by == Some(grant) && it.is_on();
