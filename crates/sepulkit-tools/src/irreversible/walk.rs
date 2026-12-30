@@ -1572,7 +1572,9 @@ impl<'a> Walker<'a> {
             }
             for (harm, path) in harms(&name, &line, input) {
                 self.judge(harm, shown, &path)?;
-                let path = path.strip_suffix("/*").unwrap_or(&path);
+                let inside = path.strip_suffix('*');
+                let inside = inside.and_then(|it| it.strip_suffix(['/', '\\']));
+                let path = inside.unwrap_or(&path);
                 let is_known = !path.is_empty() && !path.contains([UNKNOWN, '*', '?', '[']);
                 if harm == Harm::Deletes && is_known && !self.state.is_contained {
                     self.files.gone.push(self.place(path));
@@ -1662,11 +1664,11 @@ impl<'a> Walker<'a> {
         let Some(folder) = network::built(name, arguments).map(|folder| self.place(&folder)) else {
             return;
         };
-        let Some((whole, _)) = self.unpacked_with(&folder) else {
+        if self.unpacked_with(&folder).is_none() {
             return;
-        };
+        }
         // With other files next to them, it was about these.
-        let folders = match folder == self.place(".") && self.has_others(whole) {
+        let folders = match folder == self.place(".") && self.has_others(&folder) {
             true => RESULTS.map(|name| within(&folder, name)).into(),
             false => vec![folder],
         };
@@ -1733,19 +1735,30 @@ impl<'a> Walker<'a> {
         let to = self.place(&moved.to);
         let is_folder = self.places.look(Path::new(&to)).kind == Kind::Folder;
         for from in &moved.from {
+            // `x/*` and `x/.` are only what's in there. For some programs, so is `x/`.
+            let is_only_content = from.ends_with(['*', '.']) && from != ".";
+            let is_content = from.ends_with(['/', '\\']) || is_only_content;
             let from = self.place(from);
             let Some(text) = self.text_of(&from).cloned() else {
                 continue;
             };
-            let name = from.rsplit('/').next().unwrap_or_default();
-            let is_one = !name.contains(['*', '?', '[']);
-            let to = match is_folder && is_one && !moved.is_itself {
-                true => within(&to, name),
-                false => to.clone(),
-            };
-            self.remember(&to, slice::from_ref(&text), false);
-            if network::number_of(&text).is_some() {
-                self.files.unpacked.push((to, text));
+            let mut places = Vec::new();
+            if is_folder && !moved.is_itself && !is_only_content {
+                let name = from.rsplit('/').next().unwrap_or_default();
+                places.push(within(&to, name));
+            }
+            if !is_folder || moved.is_itself || is_content {
+                places.push(to.clone());
+            }
+            let is_unpacked = self.files.unpacked.iter().any(|(it, _)| *it == from);
+            let is_whole = is_content || is_unpacked && !self.files.texts.contains_key(&from);
+            for place in places {
+                if !is_whole {
+                    self.remember(&place, slice::from_ref(&text), false);
+                }
+                if network::number_of(&text).is_some() {
+                    self.files.unpacked.push((place, text.clone()));
+                }
             }
         }
     }
@@ -1807,7 +1820,7 @@ impl<'a> Walker<'a> {
         let loaded = self.files.loaded.iter().filter(|_| !has_folder);
         let mut files: Vec<String> = loaded.filter(is_it).cloned().collect();
         let started = network::started_files(name, arguments).into_iter();
-        files.extend(started.filter(|it| !network::opens(name) || !self.is_only_shown(it)));
+        files.extend(started.filter(|it| !network::opens(name) || !self.is_only_shown(name, it)));
         let text = self.loaded_text(&files);
         let text = text.or_else(|| Some(self.mark_for(network::started_from(name, arguments)?)));
         // The program itself can be an argument, too.
@@ -1830,17 +1843,24 @@ impl<'a> Walker<'a> {
         programs::folders_in(&path).any(is_it)
     }
 
-    /// Whether only something is shown if that's started: a document, a folder, or an address from the
-    /// network.
-    fn is_only_shown(&self, file: &str) -> bool {
-        let place = self.place(file.trim_end_matches(['/', '\\']));
-        let is_address = network::number_of(file).is_some();
+    /// Whether a program only shows something if it gets that to start: a document, a folder, or an
+    /// address.
+    fn is_only_shown(&self, name: &str, file: &str) -> bool {
+        let file = file.trim_end_matches(['/', '\\']);
+        let place = self.place(file);
+        let is_from_network = network::number_of(file).is_some();
         // What has only got another name is in both lists.
         let is_file = self.files.texts.contains_key(&place);
         let is_folder = || self.files.unpacked.iter().any(|(it, _)| *it == place);
-        network::is_document(file)
-            || is_address && self.text_of(&place).is_none()
+        // Without an ending, Windows doesn't run it.
+        let end = file.rsplit(['/', '\\']).next().unwrap_or_default();
+        let has_no_ending = || !end.contains(['.', UNKNOWN]);
+        file.starts_with("http://")
+            || file.starts_with("https://")
+            || network::is_document(file)
+            || is_from_network && self.text_of(&place).is_none()
             || !is_file && is_folder()
+            || ["explorer", "invoke-item"].contains(&name) && has_no_ending()
     }
 
     /// Judges what code does, as far as it says that itself.
@@ -2572,7 +2592,7 @@ impl<'a> Walker<'a> {
             }
             "start-process" => {
                 let (line, folder) = programs::started(arguments);
-                if line.first().is_some_and(|file| self.is_only_shown(file)) {
+                if line.first().is_some_and(|it| self.is_only_shown(name, it)) {
                     return Ok(Some(Vec::new()));
                 }
                 self.apart(|this| {
@@ -2581,6 +2601,17 @@ impl<'a> Walker<'a> {
                     }
                     this.line(line, &[], &nothing)
                 })?
+            }
+            "[diagnostics.process]::start" => {
+                let Some((program, given)) = arguments.split_first() else {
+                    return Ok(None);
+                };
+                if self.is_only_shown(name, program) {
+                    return Ok(Some(Vec::new()));
+                }
+                let given = given.iter().flat_map(|it| programs::split(it));
+                let line = iter::once(program.clone()).chain(given);
+                self.line(line.collect(), &[], &nothing)?
             }
             // `parallel a {} ::: b c`
             "parallel" => {

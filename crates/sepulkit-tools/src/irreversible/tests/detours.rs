@@ -301,6 +301,10 @@ fn commands_in_other_places() {
         ssh me@host 'rm -rf /tmp/../srv/a'                      ## on another computer
         docker run --rm -v /:/host alpine rm -rf /host/srv/x    ## outside the project
         echo 'rm -rf ~/other' | at now                          ## outside the project
+        KUBECONFIG=<(sops -d k.yaml) kubectl delete ns prod     ## `kubectl delete`
+        kubectl --kubeconfig=<(sops -d k.yaml) delete ns prod   ## `kubectl delete`
+        X=<(echo a) rm -rf ~/other                              ## outside the project
+        diff --a=<(rm -rf ~/other) b                            ## outside the project
         sudo -i <<< 'rm -rf /opt/x'                             ## outside the project
         bash /dev/stdin <<< 'rm -rf ~/other'                    ## outside the project
         printf 'rm -rf %s\n' ~/other ~/x | sh                   ## outside the project
@@ -320,6 +324,7 @@ fn commands_in_other_places() {
         heroku run bash; gcloud compute ssh x; fly ssh console
         ssh me@host 'A=1 ./x.sh; docker run -d -e A=x a; ls /srv'; ssh -o A=b me@host
         ssh me@host DRY_RUN=1 ./deploy.sh
+        kubectl --kubeconfig=<(sops -d k.yaml) get pods; X=<(ls) ls; diff --color=always <(ls a) <(ls b)
         ansible all -m ping; ansible all -a 'uptime'
         ssh me@host 'rm -rf /tmp/x'
         "#,
