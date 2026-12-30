@@ -1,11 +1,14 @@
 //! What an agent can do: run commands, and read and change files. What extensions add has a tool of
 //! its own, see `sepulkit-extensions`.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use sepulkit_core::{
     message::Part,
-    tool::{CallCheck, Tool, ToolOutcome},
+    tool::{CallCheck, Tool, ToolOutcome, Workplace},
 };
 use sepulkit_paths as paths;
 use serde::Deserialize;
@@ -31,6 +34,7 @@ pub use access::{Access, Ended, Program, Reach};
 use edit::{Edit, Write};
 use files::Permit;
 use read::Read;
+pub use shell::folder as shell_folder;
 use shell::{OwnPrograms, Shell};
 use trust::CurrentSettings;
 
@@ -140,6 +144,17 @@ fn arguments<'a, T: Deserialize<'a>>(value: &'a Value) -> Result<T, String> {
     T::deserialize(value).map_err(|problem| format!("Invalid arguments: {problem}."))
 }
 
+/// Whether a path from a model means something else in its shell. If that has gone into a subfolder, the
+/// model may believe that `read` and the others start there, too. So their results name the whole path.
+fn is_unclear(path: &str, place: &Workplace) -> bool {
+    let is_relative = paths::absolute(Path::new(""), path).is_relative();
+    let shell = place.shell_folder.as_ref().filter(|_| is_relative);
+    let real = |folder: &Path| paths::real(folder).unwrap_or_else(|_| folder.into());
+    shell.is_some_and(|shell| {
+        paths::away_from(&place.folder, shell).is_some() || real(shell) != real(&place.folder)
+    })
+}
+
 /// A number of things, from 1. Some models write whole numbers as `10.0`.
 #[derive(Clone, Copy, Deserialize)]
 #[serde(try_from = "f64")]
@@ -220,6 +235,7 @@ mod tests {
             scratch: folder.join("scratch"),
             trusted: true,
             state: None,
+            shell_folder: None,
         };
         let mut all = tools.all().iter();
         let tool = all.find(|tool| tool.spec().name == name).unwrap();

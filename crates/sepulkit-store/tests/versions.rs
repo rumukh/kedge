@@ -27,8 +27,8 @@ use sepulkit_core::{
     blob::BlobId,
     id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
     message::{
-        AssistantMessage, AssistantPart, Author, Cost, CostUnit, NativeReply, Part, Picture,
-        StopReason, ToolCall, Usage, UserMessage,
+        AssistantMessage, AssistantPart, Author, Cost, CostUnit, Message, NativeReply, Part,
+        Picture, StopReason, ToolCall, Usage, UserMessage,
     },
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
@@ -389,13 +389,21 @@ fn write_everything(folder: &Path) -> Vec<String> {
     lines(&sent)
 }
 
+/// What a model gets of a request.
 fn lines(request: &ModelRequest) -> Vec<String> {
     let mut lines = vec![
         serde_json::to_string(&*request.system).unwrap(),
         serde_json::to_string(&*request.tools).unwrap(),
     ];
-    let history = request.history.iter();
-    lines.extend(history.map(|message| serde_json::to_string(message).unwrap()));
+    let history = request.history.iter().map(|message| {
+        let mut message = Message::clone(message);
+        if let Message::ToolResult(result) = &mut message {
+            // Only Sepulkit itself needs this one.
+            result.execution = None;
+        }
+        serde_json::to_string(&message).unwrap()
+    });
+    lines.extend(history);
     lines
 }
 

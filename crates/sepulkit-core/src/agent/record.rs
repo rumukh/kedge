@@ -373,6 +373,9 @@ pub enum NoteReason {
     CutOff,
     /// The user stopped the turn. Clients that show the end of the turn don't need this.
     Stopped,
+    /// A prompt that [steers](super::Delivery::Steer) came before the agent was done. The same goes for
+    /// this one.
+    Steered,
     /// Somebody who was [consulted](super::Action::Consult) had something to say.
     Advice,
     /// The same, but it only tells the model what it can do. Users don't need to read it.

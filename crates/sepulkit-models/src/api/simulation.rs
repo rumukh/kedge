@@ -173,6 +173,7 @@ impl Talk {
                 parts: vec![Part::Text(format!("result of {call_id}"))],
                 call_id,
                 is_error: false,
+                execution: None,
             })));
         }
         let mut say = |author| {

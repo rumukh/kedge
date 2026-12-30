@@ -831,7 +831,10 @@ impl State {
         if !all_ended {
             return;
         }
-        for PlannedCall { call, phase, .. } in std::mem::take(&mut self.calls) {
+        for PlannedCall {
+            id, call, phase, ..
+        } in std::mem::take(&mut self.calls)
+        {
             let Phase::Ended(ended) = phase else { continue };
             self.carried.streak.count(&call, &ended);
             if ended.end == CallEnd::Denied {
@@ -841,6 +844,7 @@ impl State {
                 call_id: call.id,
                 parts: ended.parts,
                 is_error: ended.is_error,
+                execution: Some(id),
             }));
         }
     }
