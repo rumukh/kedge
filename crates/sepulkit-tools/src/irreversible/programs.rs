@@ -597,7 +597,7 @@ pub fn inner(name: &str, arguments: &[String]) -> Option<Vec<String>> {
     while let [first, others @ ..] = rest {
         if word.is_some_and(|word| word.split('|').any(|word| word == first)) {
             word = None;
-        } else if values.split(' ').any(|option| option == first) {
+        } else if takes_next(values, first).is_some() {
             rest = others.get(1..).unwrap_or_default();
             continue;
         } else if first == "--" && own == UP_TO_DASHES {
@@ -729,10 +729,10 @@ fn contained(arguments: &[String]) -> Option<(Vec<String>, Option<Container>)> {
         }
         let (option, value) = match argument.split_once('=') {
             Some((option, value)) => (option, Some(value)),
-            None if CONTAINER_VALUES.split_whitespace().any(|it| it == argument) => {
-                (argument.as_str(), arguments.next().map(String::as_str))
-            }
-            None => (argument.as_str(), None),
+            None => match takes_next(CONTAINER_VALUES, argument) {
+                Some(option) => (option, arguments.next().map(String::as_str)),
+                None => (argument.as_str(), None),
+            },
         };
         match (option, value) {
             ("-w" | "--workdir", value) => container.folder = value.map(Into::into),
@@ -775,6 +775,19 @@ fn mount(text: &str) -> Option<(String, String)> {
     value(&["source", "src"]).zip(value(&["target", "destination", "dst"]))
 }
 
+/// Which of these options takes the next argument. Of several letters, that can only be the last
+/// one: `-itv a:b`
+pub fn takes_next<'a>(options: &'a str, argument: &str) -> Option<&'a str> {
+    let find = |argument: &str| options.split_whitespace().find(|it| *it == argument);
+    let letters = argument.strip_prefix('-').unwrap_or_default();
+    let is_group = letters.chars().all(|letter| letter.is_ascii_alphanumeric());
+    find(argument).or_else(|| {
+        let mut each = letters.chars().filter(|_| is_group);
+        let first = each.find_map(|letter| find(&format!("-{letter}")));
+        first.filter(|_| each.next().is_none())
+    })
+}
+
 /// The script that an interpreter runs, or `python -m module`, with its arguments.
 fn script<'a>(name: &str, arguments: &'a [String]) -> Option<&'a [String]> {
     let (_, values) = INTERPRETERS
@@ -788,7 +801,7 @@ fn script<'a>(name: &str, arguments: &'a [String]) -> Option<&'a [String]> {
             // for mistakes in it.
             "-" | "-c" | "-e" | "-p" | "--eval" | "--print" | "--check" | "-l" => return None,
             "-r" if name == "php" => return None,
-            option if values.split(' ').any(|it| it == option) => {
+            option if takes_next(values, option).is_some() => {
                 rest = others.get(1..).unwrap_or_default();
             }
             option if is_option(option) => rest = others,
@@ -1108,6 +1121,9 @@ mod tests {
     fn wrappers_come_off() {
         for (line, expected) in [
             ("sudo -u root rm x", Some("rm x")),
+            ("sudo -Hu root rm x", Some("rm x")),
+            ("sudo -Hnuroot rm x", Some("rm x")),
+            ("xargs -0tI % rm %", Some("rm %")),
             ("env -i A=1 B= rm x", Some("rm x")),
             ("timeout -k 5 10m rm -f x", Some("rm -f x")),
             ("npx --yes rimraf x", Some("rimraf x")),
@@ -1145,6 +1161,7 @@ mod tests {
             ("flock -w 5 /x a -b", Some("a -b")),
             ("runuser -u me -- a", Some("a")),
             ("tmux -L x new -d -s y \"a b\"", Some("a b")),
+            ("tmux new -ds y \"a b\"", Some("a b")),
             ("tmux ls", None),
             (
                 "git submodule foreach --recursive a b",
@@ -1165,6 +1182,7 @@ mod tests {
             ("docker run --rm alpine rm -rf /x", "rm -rf /x"),
             ("docker run -v /:/a x y", "y, /:/a"),
             ("docker run -d postgres", ""),
+            ("docker run -dp 1:2 -itv /:/a x y", "y, /:/a"),
             ("docker ps", ""),
             (
                 "docker run -v C:/a:/b -v c:/d -v ./e:/f:ro,z --volume=~/g:/h:z x y",

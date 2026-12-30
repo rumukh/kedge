@@ -102,6 +102,7 @@ impl<'a> Parser<'a> {
         let mut open: Vec<Open> = Vec::new();
         let mut is_branch = false;
         let mut is_fallback = false;
+        let mut is_after_going = false;
         // Where the current list of commands starts, and whether it goes on.
         let mut first = 0;
         let mut goes_on = false;
@@ -163,11 +164,19 @@ impl<'a> Parser<'a> {
                     let may_not_run = is_conditional && !new.is_empty()
                         || is_unsure && new.iter().any(can_excuse);
                     if may_not_run && !is_branch {
-                        open.push((count, Step::Maybe));
+                        open.push(match is_after_going {
+                            true => (count, Step::Else),
+                            false => (count, Step::Maybe),
+                        });
                         is_branch = true;
                     }
                     let was_fallback = is_fallback;
                     is_fallback = self.reader.eat("||");
+                    is_after_going = is_fallback && goes && (is_conditional || is_unsure);
+                    if is_after_going {
+                        // Behind `a && cd b ||`, the shell is where it was before.
+                        steps.insert(count, Step::Maybe(Vec::new()));
+                    }
                     let is_next = !is_fallback && self.reader.eat("&&");
                     // In `a || b && c`, the last one also runs after the first one.
                     if !is_next || was_fallback {
@@ -314,6 +323,8 @@ impl<'a> Parser<'a> {
         if let Some(body) = self.structure() {
             steps.push(Step::Function(name, body.into()));
         }
+        // `f() { a; } && f`
+        self.skip_spaces();
     }
 
     /// `for name in words; do ...; done`, after the first word.
@@ -1343,6 +1354,7 @@ mod tests {
             "a\nB = c\na\nmaybe {B = -c; d}\necho\nB = -c",
         );
         check("cd a && b & c", "(cd a; went {b})\nc");
+        check("cd a && f() { b; } && f; c", "cd a\nwent {f() {b}; f}\nc");
         check(
             "[ -d a ] && cd a && b || c; [ d ] && e && F=g && h",
             "[ -d a ]\nmaybe {cd a; went {b}}\nmaybe {c}\n[ d ]\nmaybe {e; F = g; h}",

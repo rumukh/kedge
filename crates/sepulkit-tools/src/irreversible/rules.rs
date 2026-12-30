@@ -10,7 +10,7 @@ use std::{mem, net::Ipv4Addr};
 use super::{
     UNKNOWN,
     files::{Parameters, is_on_server, synced, value, values},
-    programs::{find_option, is_option},
+    programs::{find_option, is_option, takes_next},
 };
 
 struct Group {
@@ -940,6 +940,9 @@ const RSYNC_VALUES: &str = "-e -f -M -T -B --rsh --rsync-path --exclude --includ
      --address --sockopts --block-size --chmod --chown --usermap --groupmap --modify-window \
      --compress-level --compress-choice --skip-compress --info --debug --iconv --protocol";
 
+/// These take several short options at once, and the last one can have a value: `curl -so file`
+const WITH_LETTERS: &str = "curl curlie wget http https xh rsync scp gsutil make";
+
 /// Programs whose arguments say which server they talk to. For all others, the address of one is about
 /// something else: `terraform apply -var origin=http://localhost`
 const TALKING: &str = "curl curlie wget http https xh invoke-restmethod invoke-webrequest aws az gsutil \
@@ -1039,7 +1042,10 @@ pub fn look_up(
     }
     let words = words(program, arguments);
     let without_values = without_values(&words, arguments);
-    let is_told_to_try = || is_told_to_try(given_to_script(program, arguments), around.variable);
+    // What runs on a server doesn't get the variables.
+    let is_away = ["gh", "glab"].contains(&program);
+    let variable = |name: &str| (around.variable)(name).filter(|_| !is_away);
+    let is_told_to_try = || is_told_to_try(given_to_script(program, arguments), &variable);
     let is_here =
         |is_script| !around.is_remote && concerns_only_this_computer(program, arguments, is_script);
     let is_harmless = || match program {
@@ -1235,18 +1241,13 @@ pub fn is_only_a_test(program: &str, arguments: &[String]) -> bool {
         "make" => has('n', "CfIjloW"),
         "wipefs" | "sfdisk" => has('n', "otLNXY"),
         "apt" | "apt-get" | "aptitude" => has('s', "oct"),
+        "cargo" => has('n', "pFjZC"),
         "robocopy" => arguments.iter().any(|it| it.eq_ignore_ascii_case("/l")),
         _ => false,
     };
-    const OFF: [&str; 5] = ["false", "none", "no", "off", "0"];
-    let nexts = arguments.iter().skip(1).map(Some).chain([None]);
     is_shorthand
-        || arguments.iter().zip(nexts).any(|(argument, next)| {
+        || turned_on(arguments).any(|argument| {
             let argument = argument.to_lowercase();
-            // `--dry-run false`
-            if next.is_some_and(|next| OFF.contains(&&**next)) {
-                return false;
-            }
             match argument.split_once(['=', ':']) {
                 Some(("--dry-run", value)) => !OFF.contains(&value),
                 Some(("-whatif", value)) => value == "true",
@@ -1265,6 +1266,16 @@ pub fn is_only_a_test(program: &str, arguments: &[String]) -> bool {
                 .contains(&&*argument),
             }
         })
+}
+
+const OFF: [&str; 5] = ["false", "none", "no", "off", "0"];
+
+/// The arguments without an option such as `--dry-run false`.
+fn turned_on(arguments: &[String]) -> impl Iterator<Item = &String> {
+    let nexts = arguments.iter().skip(1).map(Some).chain([None]);
+    let all = arguments.iter().zip(nexts);
+    all.filter(|(_, next)| !next.is_some_and(|next| OFF.contains(&&**next)))
+        .map(|(argument, _)| argument)
 }
 
 /// Whether it only shows how to use a program. `-h` can also be in front of the name of a computer, but
@@ -1316,12 +1327,17 @@ fn is_told_to_try(arguments: &[String], variable: &dyn Fn(&str) -> Option<String
     const VARIABLES: [&str; 2] = ["DRY_RUN", "DRYRUN"];
     const PLACES: [&str; 4] = ["ENV", "ENVIRONMENT", "STAGE", "TARGET"];
     let is_on = |value: &str| ["1", "true", "yes", "on", "y"].contains(&&*value.to_lowercase());
+    let is_for_real = arguments.iter().any(|it| {
+        let (name, given) = named("", it);
+        is_for_real(name, given)
+    });
     // `gh workflow run x -f dry_run=true` as well.
     let is_set = |argument: &String| {
         let set = argument.split_once('=');
         set.is_some_and(|(name, value)| {
             let name = name.to_uppercase().replace('-', "_");
-            VARIABLES.contains(&&*name) && is_on(value)
+            let is_it = VARIABLES.contains(&&*name) || name == "LOCAL" && !is_for_real;
+            is_it && is_on(value)
         })
     };
     let mut names = VARIABLES.iter();
@@ -1329,14 +1345,15 @@ fn is_told_to_try(arguments: &[String], variable: &dyn Fn(&str) -> Option<String
     let is_word = |word: &String| arguments.len() == 1 && WORDS.contains(&word.as_str());
     // `-DryRun` in PowerShell
     let is_dry = |it: &String| is_option(it) && it.replace('-', "").eq_ignore_ascii_case("dryrun");
-    let mut all = arguments.iter();
+    let mut all = turned_on(arguments);
     all.any(|it| OPTIONS.contains(&it.as_str()) || is_dry(it) || is_set(it) || is_word(it))
         // With something behind it, it's the one that gets deployed.
         || arguments.last().is_some_and(|last| last == "--version")
         || names.any(|name| variable(name).is_some_and(|value| is_on(&value)))
-        // `ENV=local ./deploy.sh`
-        || PLACES.iter().any(|name| variable(name).is_some_and(|value| value == "local"))
-            && !arguments.iter().any(|it| is_the_real_thing(named("", it).1))
+        // `ENV=local ./deploy.sh` and `LOCAL=1 ./deploy.sh`
+        || !is_for_real
+            && (PLACES.iter().any(|name| variable(name).is_some_and(|value| value == "local"))
+                || variable("LOCAL").is_some_and(|value| is_on(&value)))
 }
 
 /// Whether what's published only gets to a registry for tests, to one in the user's own network, or
@@ -1397,7 +1414,9 @@ fn is_private(host: &str) -> bool {
     let address = host.parse::<Ipv4Addr>();
     is_this_computer(host)
         || address.is_ok_and(|address| address.is_private())
-        || ENDS.iter().any(|end| host.ends_with(end))
+        || ENDS
+            .iter()
+            .any(|end| host.len() > end.len() && host.ends_with(end))
         || host == "test.pypi.org"
 }
 
@@ -1521,7 +1540,7 @@ fn concerns_only_this_computer(program: &str, arguments: &[String], is_script: b
         if argument.contains(' ') || is_script && given.contains("0.0.0.0") {
             continue;
         }
-        if is_script && is_the_real_thing(given) {
+        if is_script && is_for_real(name, given) {
             return false;
         }
         // `--local`, and `-Local` in PowerShell
@@ -1550,9 +1569,12 @@ fn concerns_only_this_computer(program: &str, arguments: &[String], is_script: b
     is_here
 }
 
-fn is_the_real_thing(name: &str) -> bool {
+/// Whether a script hears that it's not only about this computer: `prod`, `--production` or
+/// `ENV=prod`, but not `NODE_ENV=production`.
+fn is_for_real(name: &str, given: &str) -> bool {
     let names = ["prod", "production", "live", "staging"];
-    names.iter().any(|it| it.eq_ignore_ascii_case(name))
+    let given = given.trim_start_matches('-');
+    is_about_the_target(name) && names.iter().any(|it| it.eq_ignore_ascii_case(given))
 }
 
 /// The addresses that a client for the web gets, or `None` if it's another program.
@@ -1695,7 +1717,9 @@ const DATABASES: [&str; 8] = [
 /// `RUN=echo` or `HOST=localhost`. Without a name, it's about what a script writes.
 pub fn can_be_an_excuse(name: &str, values: &[String]) -> bool {
     const OTHERS: &str = "AWS_ENDPOINT_URL KUBECONFIG HELM_KUBECONTEXT npm_config_registry DRY_RUN \
-         DRYRUN PGHOST MYSQL_HOST";
+         DRYRUN LOCAL PGHOST MYSQL_HOST";
+    /// Instead of what follows, they only do this.
+    const MOCKS: [&str; 4] = ["echo", "printf", ":", "true"];
     let name = name.strip_prefix("env:").unwrap_or(name);
     let mut names = OTHERS.split_whitespace().chain(DATABASES);
     let is_word = |word: &str| {
@@ -1707,7 +1731,8 @@ pub fn can_be_an_excuse(name: &str, values: &[String]) -> bool {
     };
     let is_one = |value: &String| {
         let mut words = value.split_whitespace();
-        words.clone().next() == Some("echo") || words.any(is_word)
+        let first = words.clone().next();
+        first.is_some_and(|it| MOCKS.contains(&it)) || words.any(is_word)
     };
     names.any(|it| it.eq_ignore_ascii_case(name)) || values.iter().any(is_one)
 }
@@ -1762,18 +1787,15 @@ pub fn words<'a>(program: &str, arguments: &'a [String]) -> Vec<&'a str> {
         .iter()
         .find(|(programs, _)| programs.split(' ').any(|name| name == program))
         .map_or("", |(_, options)| options);
-    let has_value = |option: &str| values.split_whitespace().any(|it| it == option);
-    // `-so file`
-    let ends_with_one = |argument: &str| {
-        let letters = argument.strip_prefix('-').unwrap_or_default();
-        let mut each = letters.chars();
-        let first = each.position(|letter| has_value(&format!("-{letter}")));
-        first.is_some() && each.next().is_none()
+    let has_letters = WITH_LETTERS.split(' ').any(|name| name == program);
+    let has_value = |argument: &str| match has_letters {
+        true => takes_next(values, argument).is_some(),
+        false => values.split_whitespace().any(|it| it == argument),
     };
     let mut words = Vec::new();
     let mut arguments = arguments.iter().peekable();
     while let Some(argument) = arguments.next() {
-        if has_value(argument) || !argument.starts_with("--") && ends_with_one(argument) {
+        if has_value(argument) {
             arguments.next();
         } else if program == "make" && argument == "-j" {
             // The number may be missing.

@@ -3,10 +3,11 @@
 
 use std::{
     path::{Component, Path, PathBuf},
-    sync::OnceLock,
+    sync::{OnceLock, mpsc},
+    time::{Duration, Instant},
 };
 
-use super::{Found, Kind, Language, Situation, Start, may_change, why_ask};
+use super::{Found, Kind, Language, Situation, Start, may_change, why_ask, within};
 use crate::trust::OwnSettings;
 
 mod detours;
@@ -82,6 +83,27 @@ fn with_situation<T>(look: &Look, language: Language, action: impl FnOnce(&Situa
         look,
         read: &|_| None,
     })
+}
+
+/// Nobody has looked at such a command, so the user decides.
+#[test]
+fn a_check_that_fails_or_hangs_is_a_question() {
+    let limit = Duration::from_secs(60);
+    assert_eq!(within(limit, || None), Ok(None));
+    assert_eq!(within(limit, || Some("a".into())), Ok(Some("a".into())));
+    let failed = within(limit, || panic!("the test wants the check to crash"));
+    assert_eq!(failed, Ok(Some("Sepulkit couldn't check this.".into())));
+    // Like a drive that doesn't answer for as long as the test runs.
+    let (_drive, answer) = mpsc::channel::<()>();
+    let hangs = move || {
+        let _ = answer.recv();
+        None
+    };
+    let begun = Instant::now();
+    let asked = within(Duration::from_millis(50), hangs);
+    let expected = "Sepulkit couldn't check this in time.";
+    assert_eq!(asked, Ok(Some(expected.into())));
+    assert!(begun.elapsed() < limit);
 }
 
 /// `edit` and `write` go by the same rule as commands.

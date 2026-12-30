@@ -230,29 +230,6 @@ fn irreversible_commands_need_approval() {
     }
 }
 
-/// Nobody has looked at such a command, so the user decides.
-#[test]
-fn a_check_that_fails_or_hangs_is_a_question() {
-    let limit = Duration::from_secs(60);
-    assert_eq!(in_time(limit, || None), Ok(None));
-    assert_eq!(in_time(limit, || Some("a".into())), Ok(Some("a".into())));
-    let failed = in_time(limit, || panic!("the test wants the check to crash"));
-    assert_eq!(failed, Ok(Some("Sepulkit couldn't check this.".into())));
-    // Like a drive that doesn't answer for as long as the test runs.
-    let (_drive, answer) = mpsc::channel::<()>();
-    let hangs = move || {
-        let _ = answer.recv();
-        None
-    };
-    let begun = Instant::now();
-    let asked = in_time(Duration::from_millis(50), hangs);
-    assert_eq!(
-        asked,
-        Ok(Some("Sepulkit couldn't check this in time.".into()))
-    );
-    assert!(begun.elapsed() < limit);
-}
-
 #[tokio::test]
 async fn an_unknown_command_doesnt_stop_the_rest() {
     let _turn = turn().await;

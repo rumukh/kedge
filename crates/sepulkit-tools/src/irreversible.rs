@@ -15,6 +15,8 @@ use std::{
     fs, io, mem,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::mpsc::{self, RecvTimeoutError},
+    thread,
     time::Duration,
 };
 
@@ -219,6 +221,34 @@ impl Found {
 /// of its own.
 pub fn why_ask(command: &str, situation: &Situation) -> Option<String> {
     walk::Walker::new(situation).look_at(command)
+}
+
+/// How long to wait for a check. Usually it takes a few milliseconds, but a drive may not answer
+/// any more.
+const LONGEST_CHECK: Duration = Duration::from_secs(10);
+
+/// Runs a check. If it fails or takes too long, it's better to ask than to run something that nobody
+/// has looked at. Fails if it can't even start.
+pub fn in_time(
+    check: impl FnOnce() -> Option<String> + Send + 'static,
+) -> Result<Option<String>, String> {
+    within(LONGEST_CHECK, check)
+}
+
+fn within(
+    limit: Duration,
+    check: impl FnOnce() -> Option<String> + Send + 'static,
+) -> Result<Option<String>, String> {
+    let (sender, answer) = mpsc::channel();
+    // After a panic, there's nobody left who could send an answer.
+    let check = move || drop(sender.send(check()));
+    let started = thread::Builder::new().name("check".into()).spawn(check);
+    started.map_err(|problem| format!("Sepulkit couldn't check the command: {problem}"))?;
+    Ok(match answer.recv_timeout(limit) {
+        Ok(why_ask) => why_ask,
+        Err(RecvTimeoutError::Disconnected) => Some("Sepulkit couldn't check this.".into()),
+        Err(RecvTimeoutError::Timeout) => Some("Sepulkit couldn't check this in time.".into()),
+    })
 }
 
 /// Whether a file may be changed without asking. The same goes for a command that replaces it, so

@@ -351,7 +351,9 @@ impl<'a> Walker<'a> {
     /// Follows something that doesn't change anything for the commands after it.
     fn apart<T>(&mut self, follow: impl FnOnce(&mut Self) -> T) -> T {
         let before = self.state_so_far();
+        let fork = self.fork.clone();
         let result = follow(self);
+        self.fork = fork;
         let after = mem::replace(&mut self.state, before);
         // That's written down in a file, so everybody gets to know it.
         if !after.is_remote && !after.is_contained {
@@ -471,10 +473,13 @@ impl<'a> Walker<'a> {
                 Step::Went(steps) => written.extend(match self.state.missing.take() {
                     None => self.steps(steps)?,
                     // It may be there after all. Whatever comes after this runs in the old one.
-                    Some(folder) => self.apart(|this| {
-                        this.go_to(folder);
-                        this.steps(steps)
-                    })?,
+                    Some(folder) => {
+                        self.fork.clone_from(&self.state.folder);
+                        self.apart(|this| {
+                            this.go_to(folder);
+                            this.steps(steps)
+                        })?
+                    }
                 }),
                 Step::Scope(steps) => written.extend(self.apart(|this| this.steps(steps))?),
                 Step::For(name, words, body) => {
@@ -651,6 +656,9 @@ impl<'a> Walker<'a> {
                 }
             }
         }
+        // Without a branch inside of it, this one could change something as well.
+        let inside = branch..self.branches;
+        changes |= self.changing.iter().any(|it| inside.contains(it));
         if changes && self.round == Round::All && !self.changing.contains(&branch) {
             self.changing.push(branch);
         }
@@ -2034,6 +2042,10 @@ impl<'a> Walker<'a> {
     /// A shell stays where it is if there's no such folder, and goes on with the next command. A script
     /// can also end there, but then it wouldn't do anything at all.
     fn try_to_go_to(&mut self, folder: &str) {
+        // It's an empty variable then.
+        if folder.is_empty() {
+            return;
+        }
         let folder = self.absolute(folder);
         let is_elsewhere = self.state.is_remote || self.state.is_contained;
         let is_known = !is_elsewhere && !folder.contains(UNKNOWN);

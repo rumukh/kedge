@@ -9,10 +9,7 @@ use std::{
     fmt::Write,
     io,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        mpsc::{self, RecvTimeoutError},
-    },
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -29,7 +26,7 @@ use tokio::sync::oneshot;
 
 use crate::{
     AGENT_MARK, SESSION_MARK, arguments, call_check, failure,
-    irreversible::{Found, Situation, Start, project, read_settings, why_ask},
+    irreversible::{Found, Situation, Start, in_time, project, read_settings, why_ask},
     paths,
     process::{self, End, Finished, Stop, Variables},
     trust::{CurrentSettings, UNTRUSTED},
@@ -54,10 +51,6 @@ const DEFAULT_LIMIT: Duration = Duration::from_secs(600);
 
 /// How long the smallest command may take, on a computer that's busy with something else.
 const LONGEST_TRY: Duration = Duration::from_secs(60);
-
-/// How long to wait for the check of a command. Usually it takes a few milliseconds, but a drive may not
-/// answer any more.
-const LONGEST_CHECK: Duration = Duration::from_secs(10);
 
 /// How long to wait for a command that was told to stop. Usually it takes a few milliseconds, and
 /// processes that can't be stopped are given up much earlier.
@@ -248,9 +241,7 @@ impl Tool for Shell {
             let interpreter = Arc::clone(&self.interpreter);
             let own_settings = Arc::clone(&self.own_settings);
             let place = place.clone();
-            in_time(LONGEST_CHECK, move || {
-                look_at(&call, &place, &interpreter, &own_settings)
-            })?
+            in_time(move || look_at(&call, &place, &interpreter, &own_settings))?
         } else {
             Some(UNTRUSTED.into())
         };
@@ -330,24 +321,6 @@ fn look_at(
             read: &|path| read_settings(&session, path),
         },
     )
-}
-
-/// If the check itself fails or takes too long, it's better to ask than to run something that nobody has
-/// looked at.
-fn in_time(
-    limit: Duration,
-    check: impl FnOnce() -> Option<String> + Send + 'static,
-) -> Result<Option<String>, String> {
-    let (sender, answer) = mpsc::channel();
-    // After a panic, there's nobody left who could send an answer.
-    let check = move || drop(sender.send(check()));
-    let started = thread::Builder::new().name("check".into()).spawn(check);
-    started.map_err(|problem| format!("Sepulkit couldn't check the command: {problem}"))?;
-    Ok(match answer.recv_timeout(limit) {
-        Ok(why_ask) => why_ask,
-        Err(RecvTimeoutError::Disconnected) => Some("Sepulkit couldn't check this.".into()),
-        Err(RecvTimeoutError::Timeout) => Some("Sepulkit couldn't check this in time.".into()),
-    })
 }
 
 struct FireOnDrop(Arc<Stop>);

@@ -192,6 +192,13 @@ fn a_private_address_can_be_about_something_else() {
         ./deploy.sh --env prod --host 0.0.0.0        ## sounds like it puts something online
         ./deploy.sh prod local                       ## sounds like it puts something online
         ENV=local ./deploy.sh production             ## sounds like it puts something online
+        ./deploy.sh --production --host localhost    ## sounds like it puts something online
+        ENV=local gh workflow run deploy.yml         ## sounds like it puts something online
+        LOCAL=1 ./deploy.sh prod                     ## sounds like it puts something online
+        ./deploy.sh --dry-run false                  ## sounds like it puts something online
+        mvn -Dargs deploy                            ## publishes
+        ./gradlew -Plib publish; gradle -Pmodule=web publish ## publishes
+        mysqladmin -uroot -psmith drop app           ## deletes data
         "#,
     );
     must_ask(
@@ -232,6 +239,8 @@ fn a_private_address_can_be_about_something_else() {
         wget --method=DELETE -O out.json http://localhost:3000/x; http --session x.json DELETE localhost/x
         yarn deploy --network localhost; make deploy IMG=localhost:5000/controller:latest
         ./deploy.sh --local; ENV=local ./deploy.sh; podman push app docker-archive:app.tar
+        LOCAL=1 ./deploy.sh; make deploy LOCAL=1; make deploy HOST=localhost NODE_ENV=production
+        cargo publish -n; cargo publish -np app
         oras push --username me localhost:5000/a:v1 a.txt
         "#,
     );
@@ -405,6 +414,9 @@ fn only_the_shell_itself_goes_somewhere() {
         Language::Bash,
         r#"
         cd build && ls | cat; rm -rf *
+        cd build && f() { ls; } && rm -rf *; if [ -n "$D" ]; then cd "$D"; fi; rm -rf dist
+        a && cd ~/other || rm -rf dist; cd - && cd build || exit 1; rm -rf *
+        D=; pushd "$D"; rm -rf dist; cd "$D"; rm -rf dist
         npm run dev & cd build; rm -rf *; kill %1
         pushd build; rm -rf *; popd; ls | while read x; do rm -rf "out/$x"; done
         command cd build; rm -rf *
@@ -445,6 +457,13 @@ fn what_may_not_have_happened_is_no_excuse() {
         F=""; if [ -n "$X" ]; then F="$F --dry-run"; fi; npm publish $F ## publishes
         grep -q x y && F="$F --dry-run"; npm publish $F ## publishes
         npm publish $([[ $X ]] && echo --dry-run)    ## publishes
+        run() { "$@"; } && run rm -rf ~/other        ## outside the project
+        cd ~/other && f() { ls; } && rm -rf dist     ## outside the project
+        if a; then RUN=:; fi; $RUN rm -rf ~/other    ## outside the project
+        cd sub; if a; then b || cd sub; cd ..; fi; rm -rf * ## the whole project
+        a && cd sub || rm -rf *                      ## the whole project
+        cd ~/other; a && cd "$OLDPWD" || rm -rf dist ## outside the project
+        if a; then RUN="printf %s"; fi; $RUN npm publish ## publishes
         C=$([ "$1" = prod ] && echo prod || echo kind-dev); kubectl --context "$C" delete ns y ## on a server
         if [ "$1" = local ]; then R=localhost:5000/; fi; docker push ${R}me/app ## publishes
         if a; then U=http://localhost; fi; curl -X DELETE "${U:-https://a.example}/x" ## on a server
@@ -478,6 +497,7 @@ fn what_may_not_have_happened_is_no_excuse() {
         $c = 'kind-dev'; kubectl --context $c delete ns x; $a = @('--dry-run'); npm publish @a
         $d = if ($x) { 'dist' } else { 'build' }; Remove-Item $d -Recurse
         $i = 0; while ($i -lt 3) { Remove-Item "out\$i" -Recurse; $i++ }; do { a } while ($x)
+        try { Set-Location build -ErrorAction Stop } catch { exit 1 }; Remove-Item * -Recurse
         foreach ($f in Get-ChildItem dist) { Remove-Item $f.FullName -Recurse }
         "#,
     );

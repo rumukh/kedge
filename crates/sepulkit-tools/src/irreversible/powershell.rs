@@ -100,6 +100,7 @@ impl<'a> Parser<'a> {
         // What only runs if there was a folder, or if something else has failed: `cd a && b || c`
         let mut open: Vec<Open> = Vec::new();
         let mut is_next = false;
+        let mut was_next = false;
         let mut was_fallback = false;
         self.reader.depth += 1;
         if self.reader.depth > DEEPEST {
@@ -118,10 +119,18 @@ impl<'a> Parser<'a> {
             let is_fallback = self.reader.eat("||");
             if is_fallback || self.reader.eat("&&") {
                 is_next = true;
+                let goes = steps.last().is_some_and(Step::goes);
+                let is_after_going = is_fallback && was_next && goes;
+                if is_after_going {
+                    // Behind `a && cd b ||`, the shell is where it was before.
+                    steps.insert(steps.len() - 1, Step::Maybe(Vec::new()));
+                }
                 if is_fallback || was_fallback {
                     close(&mut open, &mut steps);
                 }
-                if is_fallback {
+                if is_after_going {
+                    open.push((steps.len(), Step::Else));
+                } else if is_fallback {
                     open.push((steps.len(), Step::Maybe));
                 } else if steps.last().is_some_and(Step::goes) {
                     open.push((steps.len(), Step::Went));
@@ -132,6 +141,7 @@ impl<'a> Parser<'a> {
                     close(&mut open, &mut steps);
                     was_fallback = false;
                 }
+                was_next = is_next;
                 is_next = false;
                 self.statement(&mut steps);
             }
@@ -176,10 +186,10 @@ impl<'a> Parser<'a> {
         if self.eat_word("switch") {
             return self.switch(steps);
         }
-        // The rest of a `try` doesn't run after something has failed in it.
         let may_not_run = ["try", "catch", "while"]
             .iter()
             .any(|word| self.is_at(word));
+        let is_try = self.is_at("try");
         if AROUND.iter().any(|word| self.eat_word(word)) {
             self.skip_spaces();
             // The type of a `catch`.
@@ -193,7 +203,14 @@ impl<'a> Parser<'a> {
             }
             self.skip_lines();
             if may_not_run && self.reader.eat("{") {
-                steps.push(Step::Maybe(self.steps(Some('}'))));
+                let mut inside = self.steps(Some('}'));
+                if is_try && !inside.is_empty() {
+                    // Only the rest doesn't run after something has failed.
+                    steps.push(inside.remove(0));
+                }
+                if !inside.is_empty() {
+                    steps.push(Step::Maybe(inside));
+                }
             }
             return;
         }
@@ -1688,7 +1705,7 @@ mod tests {
         );
         check(
             "$a = foreach ($b in c) { d }; $e = try { f } catch { g }; h",
-            "a = $(for b = $(c) {d})\ne = $(maybe {f}; maybe {g})\nh",
+            "a = $(for b = $(c) {d})\ne = $(f; maybe {g})\nh",
         );
         check(
             "foreach ($x in 'a', $b) { rm $x }; c",
@@ -1702,13 +1719,10 @@ mod tests {
             "for ($i = 0; $i -lt 3; $i++) { a }",
             "i = 0\nwrite-output ?{$i 3}\nwrite-output $i\na",
         );
-        check(
-            "try { a } catch [X] { b } finally { c }",
-            "maybe {a}\nmaybe {b}\nc",
-        );
+        check("try { a } catch [X] { b } finally { c }", "a\nmaybe {b}\nc");
         check(
             "try { cd a; b } catch { c }; d",
-            "maybe {cd a; b}\nmaybe {c}\nd",
+            "cd a\nmaybe {b}\nmaybe {c}\nd",
         );
         check(
             "cd a && b && c; d\nsl e && f",
