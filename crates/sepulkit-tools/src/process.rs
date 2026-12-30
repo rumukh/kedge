@@ -52,6 +52,10 @@ pub struct Finished {
     pub notes: Vec<u8>,
     /// Something didn't end within [`PATIENCE`], although the system was told to end it.
     pub survivors: bool,
+    /// The names of what the command has started itself and left running, and of what that has started.
+    /// All of it was stopped. Bash knows this by itself, so it's only here on Windows.
+    #[cfg(windows)]
+    pub left_running: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

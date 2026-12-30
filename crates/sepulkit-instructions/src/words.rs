@@ -39,7 +39,7 @@ const WORK: [&str; 14] = [
     // changes.
     "What helps the user with their own work, such as a panel with TODO comments or test results, \
      belongs in Sepulkit and not in their project. That's what `ext` is for.",
-    // Sepulkit puts such a prompt between two steps and says nothing about it.
+    // Such a prompt comes between two steps. Only the calls that didn't run because of it say so.
     "If the user writes while you're at work, take it into account, then finish what's left, \
      unless they want something else instead.",
     "Before you change code, read what's around it. Follow the conventions you find, and use what's \
@@ -67,7 +67,8 @@ const WORK: [&str; 14] = [
      example a change and then its test. They all run in that order, even if one fails.",
     // Some models watch how full their context is, and hurry when it gets full.
     "When the conversation gets too long, Sepulkit shortens its older part, and you can go on. So its \
-     length is no reason to stop early.",
+     length is no reason to stop early. What your calls have returned is still saved: \
+     `sepulkit output` lists all of them, and `sepulkit output ID` shows one.",
 ];
 
 /// Only in a folder that the user trusts. Sepulkit doesn't look for these files itself, because that

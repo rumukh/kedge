@@ -4,7 +4,7 @@
 use std::{fs, path::Path};
 
 use sepulkit_tests::{
-    leaks::{KINDS, LEAK},
+    leaks::{KINDS, LEAK, MEMORY},
     measure::{files, processes, started_by, used},
     script::{prompt, say},
 };
@@ -20,7 +20,7 @@ fn look(rig: &Rig, temp: &Path) -> [f64; MEASURED] {
     let now = used(host).unwrap();
     let children = started_by(host, &processes().unwrap()).len();
     [
-        now.memory as f64 / 20_000.0,
+        now.memory as f64 / MEMORY as f64,
         now.handles.unwrap() as f64,
         now.threads as f64,
         children as f64,

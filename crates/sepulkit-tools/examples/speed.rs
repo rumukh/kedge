@@ -174,6 +174,7 @@ impl Lab {
                 scratch: self.folder.join("scratch"),
                 trusted: true,
                 state: None,
+                shell_folder: None,
             },
             scratch: self.folder.join("scratch"),
             blobs: Arc::new(NoBlobs),
