@@ -757,6 +757,7 @@ pub(crate) fn read_heads(
             model,
             effort,
             extra,
+            after,
         })) = record
         else {
             continue;
@@ -771,6 +772,7 @@ pub(crate) fn read_heads(
             model,
             effort,
             extra,
+            after,
             started: timestamp(row, 0)?,
             ended: ended.map(|ended| Ended {
                 end: ended.end,

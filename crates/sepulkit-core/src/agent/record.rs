@@ -59,6 +59,10 @@ pub enum Record {
         /// See [`Prompt::extra`].
         #[serde(default, skip_serializing_if = "Value::is_null")]
         extra: Value,
+        /// If it has started by itself: the turns whose work it goes on with. They had left something in
+        /// the background, and that has ended or is silent.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        after: Vec<PromptId>,
     },
     TurnResumed {
         turn: PromptId,
@@ -352,6 +356,8 @@ pub enum FailureKind {
     OutputLimit,
     /// The agent kept making the same failing call.
     Repeating,
+    /// Somebody had set a limit for what it may cost, see [`Input::Halt`](super::Input::Halt).
+    Limit,
     /// Something that only a newer version knows.
     #[serde(other)]
     Other,

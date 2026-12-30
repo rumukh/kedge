@@ -475,7 +475,7 @@ impl Turn {
         let extra: Option<UsageExtra> =
             usage.and_then(|usage| extension::from_meta(usage.meta.as_ref()));
         match (extra, usage) {
-            (Some(extra), _) => parts.push(words::cost(&extra.cost)),
+            (Some(extra), _) => parts.push(extra.cost.words()),
             (None, Some(usage)) => {
                 let tokens = [usage.input_tokens, usage.output_tokens];
                 let tokens: i64 = tokens.iter().flatten().sum();

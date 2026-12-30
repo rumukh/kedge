@@ -9,21 +9,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ahp::reducers::{apply_action_to_chat, apply_action_to_session};
+use ahp::reducers::{apply_action_to_automation, apply_action_to_chat, apply_action_to_session};
 use ahp_types::{
     actions::StateAction,
     common::Uri,
     state::{
-        ChatInteractivity, ChatState, ChatSummary, ChildCustomization, Customization,
-        CustomizationLoadState, DirectoryCustomization, ModelSelection, ResponsePart,
-        SessionModelInfo, SessionState, ToolCallState,
+        AutomationEntry, AutomationState, ChatInteractivity, ChatState, ChatSummary,
+        ChildCustomization, Customization, CustomizationLoadState, DirectoryCustomization,
+        ModelSelection, ResponsePart, SessionModelInfo, SessionState, ToolCallState,
     },
 };
 use jiff::Timestamp;
 use sepulkit_link::{
+    automations::AUTOMATIONS,
     client::NOT_WELCOME,
     devices::{DEVICES, DevicesState, Rights},
-    extension::{self, CONTEXT_TIER, HostState, SessionExtra, THINKING_LEVEL, Welcome},
+    extension::{
+        self, CONTEXT_TIER, DEFAULT_CONTEXT, HostState, SessionExtra, THINKING_LEVEL, Welcome,
+    },
     remote::known,
 };
 use sepulkit_transcript::document::Document;
@@ -103,6 +106,10 @@ pub struct Host {
     pub models: Vec<SessionModelInfo>,
     /// The devices that get in there, as long as somebody wants to know that.
     pub guests: Option<DevicesState>,
+    /// The prompts there that start by themselves. `None` until it says something about them.
+    pub automations: Option<AutomationState>,
+    /// It's a version that doesn't know what an automation is.
+    pub lacks_automations: bool,
     pub sessions: Sessions,
     /// Those that the user has seen, as long as the host doesn't know that.
     seen: HashSet<Uri>,
@@ -126,6 +133,7 @@ pub enum News {
     Models,
     /// Which devices get in there.
     Guests,
+    Automations,
     /// Something in the list of sessions.
     List,
     /// A session has come to a point that the user may want to know about.
@@ -156,6 +164,8 @@ impl Host {
             update: Progress::default(),
             models: Vec::new(),
             guests: None,
+            automations: None,
+            lacks_automations: false,
             seen: HashSet::new(),
             open: HashMap::new(),
             chats: HashMap::new(),
@@ -316,6 +326,11 @@ impl Host {
                 self.guests = Some(*guests);
                 vec![News::Guests]
             }
+            Update::Automations(automations) => {
+                self.automations = Some(*automations);
+                self.lacks_automations = false;
+                vec![News::Automations]
+            }
             Update::Sessions(summaries) => {
                 let seen = self.only_seen_here();
                 let mut moments = self.sessions.replace(summaries);
@@ -415,6 +430,10 @@ impl Host {
             apply_action_to_chat(chat, action);
             return vec![News::Chat(channel.to_owned())];
         }
+        if let Some(automations) = self.automations.as_mut().filter(|_| channel == AUTOMATIONS) {
+            apply_action_to_automation(automations, action);
+            return vec![News::Automations];
+        }
         let Some(session) = self.open.get_mut(channel) else {
             return Vec::new();
         };
@@ -434,6 +453,10 @@ impl Host {
             self.guests = None;
             return vec![News::Guests];
         }
+        if channel == AUTOMATIONS {
+            // It has changed to an older version.
+            return self.lack_automations();
+        }
         drop_elsewhere(self.documents.remove(&channel));
         if let Some(chat) = self.chats.remove(&channel) {
             drop_elsewhere(Some(chat));
@@ -448,6 +471,18 @@ impl Host {
         drop_elsewhere(Some((session, states)));
         let all = [channel].into_iter().chain(gone);
         all.map(News::Gone).collect()
+    }
+
+    pub fn automation(&self, automation: &str) -> Option<&AutomationEntry> {
+        let mut all = self.automations.iter().flat_map(|it| &it.entries);
+        all.find(|entry| entry.resource == automation)
+    }
+
+    /// It's a version that doesn't know what an automation is.
+    pub fn lack_automations(&mut self) -> Vec<News> {
+        self.automations = None;
+        self.lacks_automations = true;
+        vec![News::Automations]
     }
 
     /// Nobody looks at this session or this chat any more.
@@ -584,6 +619,23 @@ pub fn contexts(model: &SessionModelInfo) -> Vec<Context> {
 pub fn context<'a>(choice: &ModelSelection, model: &'a [Context]) -> Option<&'a Context> {
     let tier = choice.config.as_ref()?.get(CONTEXT_TIER)?.as_str()?;
     model.iter().find(|context| context.tier == tier)
+}
+
+/// A model, how hard it thinks, and whether it may take long conversations, in words.
+pub fn describe(choice: &ModelSelection, host: &Host) -> String {
+    let model = host.model(&choice.id);
+    let name = model.map_or(&choice.id, |model| &model.name);
+    let contexts = model.map(contexts).unwrap_or_default();
+    let context = context(choice, &contexts);
+    // Only one that may cost more is worth a word.
+    let context = context.filter(|context| context.tier != DEFAULT_CONTEXT);
+    let context = context.map(|context| context.label.to_lowercase());
+    let words = [
+        Some(name.clone()),
+        level(choice).map(str::to_owned),
+        context,
+    ];
+    words.into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
 /// Whether the agent waits until the user allows something.
@@ -847,6 +899,45 @@ mod tests {
         });
         host.take(Update::About(serde_json::from_value(about).unwrap()));
         assert!(!host.trusts(&site), "the user has taken it back there");
+    }
+
+    #[test]
+    fn a_host_says_which_automations_it_has_unless_it_is_too_old() {
+        let entry = |id: &str, title: &str| {
+            json!({
+                "resource": id, "runs": [], "operations": [],
+                "createdAt": "2026-06-10T12:00:00Z", "modifiedAt": "2026-06-10T12:00:00Z",
+                "definition": {
+                    "title": title, "enabled": true, "triggers": [], "session": {},
+                    "message": { "text": "Look", "origin": { "kind": "automation" } },
+                },
+            })
+        };
+        let set = |id: &str, title: &str| {
+            let action = json!({ "type": "automation/set", "automation": entry(id, title) });
+            changed(AUTOMATIONS, action)
+        };
+        let mut host = there(Rights::Full);
+        assert_eq!(host.take(set("a", "Too early")), []);
+        let all = json!({ "entries": [entry("a", "News")] });
+        let news = host.take(Update::Automations(serde_json::from_value(all).unwrap()));
+        assert_eq!(news, [News::Automations]);
+        assert_eq!(host.take(set("b", "Backups")), [News::Automations]);
+        assert_eq!(host.take(set("a", "Issues")), [News::Automations]);
+        let title = |host: &Host, id: &str| Some(host.automation(id)?.definition.title.clone());
+        assert_eq!(title(&host, "a").as_deref(), Some("Issues"));
+        assert_eq!(title(&host, "b").as_deref(), Some("Backups"));
+        let removed = json!({ "type": "automation/removed", "resource": "a" });
+        host.take(changed(AUTOMATIONS, removed));
+        assert_eq!(title(&host, "a"), None);
+
+        // It goes back to an older version.
+        assert!(!host.lacks_automations);
+        assert_eq!(
+            host.take(Update::Gone(AUTOMATIONS.into())),
+            [News::Automations]
+        );
+        assert!(host.lacks_automations && host.automations.is_none());
     }
 
     #[test]

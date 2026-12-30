@@ -85,6 +85,12 @@ fn with_situation<T>(look: &Look, language: Language, action: impl FnOnce(&Situa
         }),
         look,
         read: &|_| None,
+        automation: &|folder, is_remote, arguments, before| {
+            let place = if is_remote { "far away" } else { folder };
+            let place = place.replace(&HOME.replace('\\', "/"), "~");
+            let number = before.len() + 1;
+            Some(format!("{number}. {place}: {}", arguments.join("|")))
+        },
     })
 }
 
@@ -1452,6 +1458,105 @@ fn deciding_for_the_user() {
         Start-Process sepulkit -ArgumentList 'trust', '.' -Wait    ## lets agents do more
         '/wait', 'y' | sepulkit open last                          ## lets agents do more
         ",
+    );
+}
+
+/// An agent that should remind somebody tomorrow has tried it like this.
+#[test]
+fn starting_something_later() {
+    let everywhere = r#"
+        schtasks /Create /TN x /TR "node x.js" /SC DAILY           ## `schtasks /Create` makes this computer do something by itself later, where you don't see it. With `sepulkit automation`, you would.
+        schtasks.exe /change /tn x /tr "node y.js"                 ## `schtasks /change` makes this computer
+        systemctl --user enable --now backup.timer                 ## `systemctl enable backup.timer` makes
+        sudo systemctl start backup.timer                          ## makes this computer do something
+        systemd-run --user --on-active=1h make                     ## `systemd-run --on-active=1h` makes
+        systemd-run --on-calendar '*-*-* 9:00' make                ## makes this computer do something
+        launchctl load ~/Library/LaunchAgents/x.plist              ## `launchctl load` makes
+        launchctl bootstrap gui/501 x.plist                        ## makes this computer do something
+        wsl schtasks.exe /create /tn x /tr y /sc once /st 09:00    ## makes this computer do something
+    "#;
+    let harmless = "
+        schtasks /query /tn x; schtasks /run /tn x; schtasks /create /?
+        systemctl list-timers; systemctl --user status backup.timer; systemctl enable nginx
+        systemd-run --user --scope make; launchctl list; launchctl print gui/501
+        at -l; atq; crontab -l
+    ";
+    for language in [Language::Bash, Language::PowerShell] {
+        must_ask(language, everywhere);
+        must_not_ask(language, harmless);
+    }
+    must_ask(
+        Language::Bash,
+        r#"
+        echo "notify-send 'Call Anna'" | at 9:00 tomorrow          ## `at` makes this computer
+        at -f remind.sh now + 1 hour                               ## `at` makes this computer
+        (crontab -l; echo "0 9 * * * ./look.sh") | crontab -       ## at certain times. With `sepulkit automation`, you'd see what comes later.
+        crontab jobs.txt                                           ## `crontab` replaces everything
+        schtasks //create //tn x //tr y //sc daily                 ## `schtasks /create` makes
+        "#,
+    );
+    // What it would do later matters as well.
+    let both = ask(Language::Bash, "echo 'rm -rf ~/other' | at 9:00").unwrap();
+    assert!(both.contains("something by itself later"), "{both}");
+    assert!(both.contains("outside the project"), "{both}");
+    must_ask(
+        Language::PowerShell,
+        r#"
+        Register-ScheduledTask -TaskName x -Action $a -Trigger $t  ## `Register-ScheduledTask` makes this computer
+        $a = New-ScheduledTaskAction node; Register-ScheduledTask x -Action $a -AsJob  ## something by itself later
+        Enable-ScheduledTask x                                     ## `Enable-ScheduledTask` makes
+        Get-ScheduledTask x | Set-ScheduledTask -Trigger $t        ## `Set-ScheduledTask` makes
+        "#,
+    );
+    must_not_ask(
+        Language::PowerShell,
+        "Get-ScheduledTask | Get-ScheduledTaskInfo; $t = New-ScheduledTaskTrigger -Daily -At 9am
+         Start-ScheduledTask x; Disable-ScheduledTask x",
+    );
+}
+
+/// What the user has to know about these, only the host can say. So this only says what gets there.
+#[test]
+fn changing_automations() {
+    let commands = r#"
+        sepulkit automation add News --when "every day at 9" Look  ## ~/project: automation|add|News|--when|every day at 9|Look
+        sepulkit --on server automations remove News               ## ~/project: --on|server|automations|remove|News
+        cd sub; sepulkit --json automation                         ## ~/project/sub: --json|automation
+        cargo run -q -p sepulkit-cli -- automation resume News     ## ~/project: automation|resume|News
+        ssh server 'sepulkit automation add News Look'             ## far away: automation|add|News|Look
+    "#;
+    for language in [Language::Bash, Language::PowerShell] {
+        must_ask(language, commands);
+        must_not_ask(
+            language,
+            "sepulkit show automation; sepulkit new 'an automation'",
+        );
+    }
+    must_ask(
+        Language::Bash,
+        r#"
+        W='every hour'; ./sepulkit automation add X --when "$W" "$(cat x)"  ## automation|add|X|--when|every hour|
+        "#,
+    );
+    must_ask(
+        Language::PowerShell,
+        r#"
+        $w = 'every hour'; & C:\x\sepulkit.exe automation add X --when $w y  ## automation|add|X|--when|every hour|y
+        "#,
+    );
+    // A script with a condition is followed more than once. That doesn't make more calls of these.
+    let script = "cd sub || exit\nif true; then cd deep; fi; sepulkit automation run A; \
+                  sepulkit automation run B";
+    let asked = ask(Language::Bash, script).unwrap();
+    let calls: Vec<&str> = asked.lines().collect();
+    assert_eq!(
+        calls,
+        [
+            "1. ~/project/sub/deep: automation|run|A",
+            "2. ~/project/sub/deep: automation|run|B",
+            "1. ~/project/sub: automation|run|A",
+            "2. ~/project/sub: automation|run|B",
+        ]
     );
 }
 

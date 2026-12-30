@@ -36,6 +36,7 @@ pub enum Icon {
     Person,
     Chats,
     Start,
+    Pause,
     Clock,
     Grip,
     Copy,
@@ -113,6 +114,7 @@ impl Icon {
                  6.4h.4c.6 0 1 .4 1 1v5.4l-2.6-1.8H7.6c-.5 0-.9-.3-1-.7'/>"
             }
             Self::Start => "<path d='M5.4 3.6v8.8L12.2 8z'/>",
+            Self::Pause => "<path d='M6 4.2v7.6M10 4.2v7.6'/>",
             Self::Clock => "<circle cx='8' cy='8' r='5.4'/><path d='M8 5v3.2l2.1 1.3'/>",
             Self::Grip => {
                 "<g fill='black' stroke='none'><circle cx='6' cy='4.4' r='.9'/><circle cx='10' \

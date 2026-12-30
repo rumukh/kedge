@@ -5,6 +5,7 @@
 //! things and ends, [`talk`] stays.
 
 mod args;
+mod automations;
 mod autostart;
 mod calls;
 mod choices;

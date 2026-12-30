@@ -167,6 +167,8 @@ enum WishKind {
     RemovePrompt,
     OrderPrompts,
     Stop,
+    /// Because of what it has cost.
+    Halt,
     Resume,
     Model,
     /// To another folder.
@@ -282,6 +284,9 @@ impl<D: Disk> World<D> {
         }
         for _ in 0..if is_long { 4 } else { 0 } {
             self.wish(end, WishKind::Model);
+        }
+        if self.rng.percent(50) {
+            self.wish(end, WishKind::Halt);
         }
         for _ in 0..self.rng.below(4) {
             let time = self.rng.below(end);
@@ -1116,6 +1121,11 @@ impl<D: Disk> World<D> {
             WishKind::Stop => {
                 let turn = self.client.turns.last()?;
                 Input::Stop { turn: turn.head.id }
+            }
+            WishKind::Halt => {
+                let turns = vec![self.client.turns.last()?.head.id];
+                let message = "It has cost enough.".into();
+                Input::Halt { turns, message }
             }
             WishKind::Resume => {
                 let turn = self.client.turns.last()?;

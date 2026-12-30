@@ -113,6 +113,22 @@ See again what one of your calls has returned, also if it isn't in your conversa
   sepulkit output | rg 'npm test'   lists only those with this in their title
   sepulkit output 2b68b7            prints what this one has returned, as it was then
 
+Do something later or regularly, or as soon as something has happened. This starts an agent by
+itself, so it's also how to remind or warn the user:
+  sepulkit automation add 'Merge' --when 'tomorrow at 18:00' 'Merge it if nobody objects.'
+  What comes only once goes on here, in your session. So end your turn after this.
+  sepulkit automation add 'New issues' --when 'every weekday at 9:00' 'Look at the new issues.'
+  What repeats starts a new agent each time. It knows nothing but this prompt.
+  sepulkit automation add 'Build 12' --when 'every 2 minutes' --once --if 'gh run view 12 --json conclusion --jq .conclusion' 'It is through. Go on.'
+  With `--if`, a command looks first, and you only start once it prints something. So let it print
+  something if the build has failed, too. Without `--once`, an agent starts whenever there's a new
+  line, such as a new issue. Looking costs nothing.
+  For a command that you start yourself, you don't need this. If it runs with `background`, you go on
+  when it has ended.
+  sepulkit automation               lists all that there is, also reminders and warnings
+  sepulkit automation change 'Merge' --when 'today at 20:00'
+  sepulkit automation remove 'Merge'
+
 Have another agent check your work with fresh eyes, once it's done:
   sepulkit new 'Check the uncommitted changes in this folder. They should make imports twice as
     fast and change nothing else. Look for mistakes and for what is missing, run the tests, and
@@ -424,6 +440,16 @@ pub enum Command {
         #[command(subcommand)]
         what: Option<ExtensionCommand>,
     },
+    /// List the automations, or do something with one. They start an agent by themselves: at a time, or
+    /// when a command has found something to do.
+    ///
+    /// Just tell an agent what you want, such as "Look at the new issues every weekday at 9", and it sets
+    /// this up for you.
+    #[command(visible_alias = "automations")]
+    Automation {
+        #[command(subcommand)]
+        what: Option<AutomationCommand>,
+    },
     /// Search the web, or print a page of it as text.
     ///
     /// For a question, this lists what GitHub's search finds, with the passages that fit. That uses your
@@ -675,6 +701,147 @@ pub enum DeviceRights {
     ViewOnly,
 }
 
+/// What a command gets to name an automation.
+const AUTOMATION_HELP: &str = "An automation: its name, or a part of it that no other one has. `sepulkit automation` shows all.";
+
+/// The examples come first, because many agents only read the start of it.
+const ADD_AUTOMATION: &str = "\
+Set one up.
+
+Examples:
+  Look at new issues in the morning, each time in a new session:
+    sepulkit automation add \"New issues\" --when \"every weekday at 9:00\" \"Look at the new issues.\"
+  The same as soon as there's a new one. The command costs nothing, and the agent only starts if it
+  prints something new:
+    sepulkit automation add \"New issues\" --when \"every 10 minutes\" --if \"gh issue list --json number --jq '.[].number'\" \"Look at the new issue.\"
+  Go on in this session as soon as a build on a server is through:
+    sepulkit automation add \"Build 12\" --when \"every 2 minutes\" --once --here --if \"gh run view 12 --json conclusion --jq .conclusion\" \"The build is through. Go on.\"
+  Go on in this session tomorrow:
+    sepulkit automation add \"Merge\" --when \"tomorrow at 18:00\" --here \"Merge it if nobody objects.\"
+
+What repeats goes on until somebody ends it. So if an agent sets it up, the user is asked once. Each \
+run gets a new session, because in a long conversation, each one would read all of it again, and that \
+costs more. What runs only once goes on in the session of the agent that sets it up. `--here`, \
+`--session` and `--folder` change that.
+
+An agent with nothing to report disturbs nobody. If a run is due while the last one isn't over, it's \
+left out, and after a break there's only one for all that were missed.";
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum AutomationCommand {
+    /// List all. That's the same as without a command.
+    #[command(visible_alias = "ls")]
+    List,
+    /// Set one up.
+    #[command(long_about = ADD_AUTOMATION)]
+    Add {
+        /// What it's called. Its sessions have the same title.
+        #[arg(value_name = "NAME")]
+        name: String,
+        /// When it runs: `every weekday at 9:00`, `every 20 minutes`, `every Monday and Friday at 8:00 and
+        /// 17:00`, `on the 1st of every month at 7:00`, `in 2 hours`, `tomorrow at 18:00`, or a cron
+        /// expression such as `*/15 9-17 * * 1-5`.
+        #[arg(long)]
+        when: String,
+        #[command(flatten)]
+        how: AutomationHow,
+        /// What the agent should do. In a new session, this is all that it knows. `-` reads it from the
+        /// standard input.
+        #[arg(required = true)]
+        prompt: Vec<String>,
+    },
+    /// Show everything about one: when it runs, what it has cost, and what has come of its last runs.
+    Show {
+        #[arg(help = AUTOMATION_HELP)]
+        automation: String,
+    },
+    /// Change something about one. The rest stays as it is.
+    ///
+    /// If it has stopped by itself, it goes on after that. The same goes for a run that has reached the
+    /// limit, if there's a higher one now.
+    Change {
+        #[arg(help = AUTOMATION_HELP)]
+        automation: String,
+        /// Give it another name.
+        #[arg(long)]
+        name: Option<String>,
+        /// When it runs from now on. `sepulkit automation add --help` says what you can write. If it waits
+        /// for something with `--once`, this only says how often it looks.
+        #[arg(long)]
+        when: Option<String>,
+        #[command(flatten)]
+        how: AutomationHow,
+        /// What the agent should do instead. `-` reads it from the standard input.
+        prompt: Vec<String>,
+    },
+    /// Let one run now, and print the answer.
+    ///
+    /// If it goes on in a session that's busy, it comes after that. An agent doesn't wait for this, because
+    /// that session could be its own.
+    Run {
+        #[arg(help = AUTOMATION_HELP)]
+        automation: String,
+        /// Return at once. Prints the ID of the session.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Pause one. A run that has begun goes on.
+    Pause {
+        #[arg(help = AUTOMATION_HELP)]
+        automation: String,
+    },
+    /// Let one go on that was paused or has stopped.
+    ///
+    /// If it's only for once and its run couldn't begin or has reached the limit, that run goes on now. If
+    /// its only time is over, it needs another one.
+    Resume {
+        #[arg(help = AUTOMATION_HELP)]
+        automation: String,
+    },
+    /// Remove one. The sessions of its runs stay.
+    #[command(visible_alias = "rm")]
+    Remove {
+        #[arg(help = AUTOMATION_HELP)]
+        automation: String,
+    },
+}
+
+/// How an automation works. `sepulkit_link::automations::Arguments` reads the same for the check of
+/// commands, so whatever is added here has to be there, too.
+#[derive(Clone, Debug, Default, clap::Args)]
+pub struct AutomationHow {
+    /// Only until it has run once. After that, it's gone.
+    #[arg(long)]
+    pub once: bool,
+    /// A command that looks first. It runs in the same shell as the commands of agents and in the folder
+    /// of the session, for 2 minutes at most. The agent only starts if this prints a line that it didn't
+    /// print the last time, and gets to see it. So leave out what's different each time, such as a size
+    /// or an age. What it prints right now counts as known. With `--once`, the agent starts as soon as
+    /// this prints anything, maybe right now. If that takes more than a week, it starts anyway, to find
+    /// out why. An empty command means that nothing looks first any more.
+    #[arg(long = "if", value_name = "COMMAND")]
+    pub look: Option<String>,
+    /// Each run goes on in the session of the agent that runs this command.
+    #[arg(long, conflicts_with_all = ["session", "folder"])]
+    pub here: bool,
+    #[arg(long, conflicts_with = "folder", help = session_help!("Each run goes on in this session. "))]
+    pub session: Option<String>,
+    /// Each run gets a new session in this folder. Without it, new sessions are in the current one. On
+    /// another device, you have to say it, and it starts in your home folder there.
+    #[arg(short, long)]
+    pub folder: Option<PathBuf>,
+    /// The model for new sessions, for example `name` or `name:high`. Otherwise it's the one that you've
+    /// chosen last.
+    #[arg(short, long)]
+    pub model: Option<String>,
+    /// How many credits it may use in a day: a number, or `none`. 200 if nobody says anything else.
+    #[arg(long, value_name = "CREDITS")]
+    pub limit: Option<String>,
+    /// The time zone of `--when`, such as `Europe/Berlin`. Otherwise it's the one of the user.
+    #[arg(long, requires = "when")]
+    pub zone: Option<String>,
+}
+
 /// What a command gets to name an extension.
 const EXTENSION_HELP: &str = "The name of the extension. `sepulkit extension` shows all.";
 
@@ -879,8 +1046,23 @@ mod tests {
         assert_eq!(
             names,
             [
-                "web", "web", "output", "output", "output", "new", "list", "show", "prompt",
-                "wait", "stop"
+                "web",
+                "web",
+                "output",
+                "output",
+                "output",
+                "automation",
+                "automation",
+                "automation",
+                "automation",
+                "automation",
+                "automation",
+                "new",
+                "list",
+                "show",
+                "prompt",
+                "wait",
+                "stop"
             ]
         );
         let help = help_for_agents(&Arguments::command());

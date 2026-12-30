@@ -97,6 +97,7 @@ fn import_with(
         model: "m".into(),
         effort: None,
         extra: Value::Null,
+        after: Vec::new(),
     };
     let shown = picture.map(|blob| {
         Record::CallEnded(CallEnded {

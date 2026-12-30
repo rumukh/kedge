@@ -118,7 +118,11 @@ impl Open {
                 self.agent.set_title(title)?;
                 self.tell_session(action.clone());
             }
-            StateAction::SessionIsReadChanged(change) => self.set_read(change.is_read),
+            StateAction::SessionIsReadChanged(change) => {
+                // Whoever wants to see it again doesn't want it to go away.
+                self.marks.archive_later &= change.is_read;
+                self.set_read(change.is_read);
+            }
             StateAction::SessionIsArchivedChanged(change) => self.set_archived(change.is_archived),
             StateAction::SessionActiveClientSet(change) => {
                 let new = &change.active_client;
@@ -175,11 +179,13 @@ impl Open {
                     let message = "A prompt with this ID is already waiting, with another text.";
                     return Err(Fault::invalid(message).into());
                 }
+                self.has_heard_from(&new.message.origin.kind);
                 return self.pass_on(Input::Prompt(prompt));
             }
             StateAction::ChatPendingMessageSet(new) => {
                 let delivery = prompts::delivery(new.kind);
                 let prompt = self.read_prompt(&new.id, &new.message, delivery)?;
+                self.has_heard_from(&new.message.origin.kind);
                 return self.pass_on(Input::Prompt(prompt));
             }
             StateAction::ChatPendingMessageRemoved(old) => return self.unqueue(old),

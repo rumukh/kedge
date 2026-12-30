@@ -175,6 +175,17 @@ fn keep_end(text: &mut String, most: usize) {
     }
 }
 
+/// All of a short output, as somebody would see it in a terminal in the end.
+pub fn plain(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    Cleaner::default().push(bytes, &mut text);
+    let lines = text.split('\n').map(|line| {
+        let mut parts = line.rsplit('\r');
+        parts.find(|part| !part.is_empty()).unwrap_or_default()
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 /// Keeps everything in a file from the first byte on, so that something is left if this process
 /// dies while a command runs.
 struct Saved {

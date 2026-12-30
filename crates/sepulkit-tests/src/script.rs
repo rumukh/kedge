@@ -56,6 +56,8 @@ pub struct Step {
     pub repeat_system: bool,
     /// How long the conversation is by the server's count. Zero means a thousand, or see [`COUNTS`].
     pub tokens: u64,
+    /// What it costs. Zero means a fiftieth of one.
+    pub credits: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -361,7 +363,10 @@ fn write(
                 cache_read: step.tokens - 100,
                 output: 10,
                 cost: Some(Cost {
-                    nanos: 20_000_000,
+                    nanos: match step.credits {
+                        0 => 20_000_000,
+                        credits => credits * 1_000_000_000,
+                    },
                     unit: CostUnit::CopilotAiCredit,
                 }),
                 ..Usage::default()
