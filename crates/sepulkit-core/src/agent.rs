@@ -72,9 +72,13 @@
 //! the model can be reached again isn't over, so nobody takes that over.
 //!
 //! Another [agent](Prompt::from_agent) can't do any of this. What it writes waits for the end of the turn,
-//! unless it's about the same work, and brings nothing back that the user has stopped. If it's about a work of
-//! others that they've stopped, it waits until they say something. If it's about their own, it starts, and
-//! whatever they've stopped stays behind as a work of its own.
+//! unless it's about the same work, and brings nothing back that waits for the user after a stop, or after a
+//! failure of their own turn. If it's about a run that has begun here and that they've stopped, it waits until they
+//! say something. In all other cases, it starts, and whatever was there before stays behind as a work of its own,
+//! under the ID of the turn that has ended.
+//!
+//! All of this is about what the user says after that end. What they had written before is no answer to it, so
+//! it waits as well.
 //!
 //! # Trouble with the server
 //!
