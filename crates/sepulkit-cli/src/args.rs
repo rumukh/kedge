@@ -123,6 +123,8 @@ itself, so it's also how to remind or warn the user:
   With `--if`, a command looks first, and you only start once it prints something. So let it print
   something if the build has failed, too. Without `--once`, an agent starts whenever there's a new
   line, such as a new issue. Looking costs nothing.
+  For a command that you start yourself, you don't need this. If it runs with `background`, you go on
+  when it has ended.
   sepulkit automation               lists all that there is, also reminders and warnings
   sepulkit automation change 'Merge' --when 'today at 20:00'
   sepulkit automation remove 'Merge'
