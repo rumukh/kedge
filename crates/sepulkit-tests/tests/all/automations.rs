@@ -462,11 +462,11 @@ async fn nothing_to_report_disturbs_nobody() {
         });
         add(&client, id, definition).await.unwrap();
     }
-    for (channel, kind) in [(&read.session, "session"), (&read.chat, "chat")] {
-        let seen = json!({ "type": format!("{kind}/isReadChanged"), "isRead": true });
-        let seen: StateAction = serde_json::from_value(seen).unwrap();
-        client.client.dispatch(channel, &seen).await.unwrap();
-    }
+    // Like all clients of ours, which say nothing about the chat in there.
+    let seen = json!({ "type": "session/isReadChanged", "isRead": true });
+    let seen: StateAction = serde_json::from_value(seen).unwrap();
+    let marked = client.client.dispatch(&read.session, &seen).await;
+    marked.unwrap();
 
     set_clock(&rig, &at("08:59:59"));
     for (id, is_read, is_archived) in [
