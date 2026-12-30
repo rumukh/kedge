@@ -363,6 +363,25 @@ mod tests {
         }
     }
 
+    /// Whoever gives something may be gone before the other one gets round to listening.
+    #[tokio::test]
+    async fn last_words_are_heard() {
+        let folder = tempfile::tempdir().unwrap();
+        let name = name(folder.path());
+        let mut listener = Listener::bind(&name).await.unwrap();
+        let (giver, taker) = tokio::join!(Giver::connect(&name), listener.accept());
+        let (mut giver, mut taker) = (giver.unwrap(), taker.unwrap());
+        giver.give(b"It's", &[]).await.unwrap();
+        giver.give(b"yours", &[]).await.unwrap();
+        drop(giver);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        for expected in [&b"It's"[..], b"yours"] {
+            let (words, _) = taker.take().await.unwrap().unwrap();
+            assert_eq!(words, expected);
+        }
+        assert!(taker.take().await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn too_much_at_once_is_refused() {
         let folder = tempfile::tempdir().unwrap();

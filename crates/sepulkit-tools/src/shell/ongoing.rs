@@ -47,8 +47,9 @@ const FIRST_LOOK: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 })
 /// themselves in that time.
 const LAST_CHANCE: Duration = Duration::from_secs(1);
 
-/// How long the thread of a command may take to let go of it. Usually it does that at once.
-const LONGEST_HOLD: Duration = Duration::from_millis(500);
+/// How long the thread of a command may take to let go of it. Usually it does that at once, but maybe
+/// it's just writing to a busy disk.
+const LONGEST_HOLD: Duration = Duration::from_secs(2);
 
 /// All commands that are running, for all sessions of a host. Those that go on without their calls stay
 /// in here after their end, until their session knows that.
@@ -183,6 +184,15 @@ impl Ongoing {
         Some(vec![Part::Text(text)])
     }
 
+    /// All that go on without their calls and that nobody wants to end.
+    pub fn on_their_own(&self) -> Vec<ExecutionId> {
+        let all = self.all();
+        let all = all
+            .values()
+            .filter(|command| *command.phase() == Phase::LetGo && command.end.borrow().is_none());
+        all.map(|command| command.call).collect()
+    }
+
     /// Whether another host could take this over, now or as soon as its call has returned.
     pub fn can_move(&self, call: ExecutionId) -> bool {
         self.get(call).is_some_and(|command| {
@@ -220,8 +230,13 @@ impl Ongoing {
         }
         let (holder, paused) = oneshot::channel();
         *command.holder() = Some(holder);
+        let mut wanted = Wanted {
+            command: &command,
+            paused,
+        };
         command.stop.pause();
-        let paused = timeout(LONGEST_HOLD, paused).await.ok()?.ok()?;
+        let paused = timeout(LONGEST_HOLD, &mut wanted.paused).await.ok()?.ok()?;
+        drop(wanted);
         let paused = Some(paused);
         Some(Held { command, paused })
     }
@@ -275,6 +290,22 @@ impl Ongoing {
     }
 }
 
+/// Somebody waits until they can [hold](Ongoing::hold) this. If they give up at the very moment in which
+/// they get it, it goes on in here.
+struct Wanted<'a> {
+    command: &'a Arc<Watched>,
+    paused: oneshot::Receiver<Paused>,
+}
+
+impl Drop for Wanted<'_> {
+    fn drop(&mut self) {
+        self.paused.close();
+        if let Ok(paused) = self.paused.try_recv() {
+            super::go_on(Arc::clone(self.command), paused);
+        }
+    }
+}
+
 /// A command that nobody looks after at the moment, because it's about to move to another host. Dropping
 /// this lets it go on in here.
 pub struct Held {
@@ -283,6 +314,10 @@ pub struct Held {
 }
 
 impl Held {
+    pub fn call(&self) -> ExecutionId {
+        self.command.call
+    }
+
     pub fn session(&self) -> SessionId {
         self.command.session
     }

@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures_util::FutureExt;
 use sepulkit_core::{id::ExecutionId, tool::ToolOutcome};
 use serde_json::json;
 use tempfile::TempDir;
@@ -1285,6 +1286,31 @@ async fn a_pause_after_the_limit_comes_too_late() {
             panic!("it doesn't end");
         };
         assert_eq!(ran.end, End::TimedOut);
+    }
+}
+
+/// There's a limit for how long somebody waits until they hold a command. It can be over at the very
+/// moment in which they get it.
+#[tokio::test]
+async fn giving_up_too_early_does_no_harm() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let command = on("Start-Sleep 3; 'done'", "sleep 3; echo done");
+        let arguments = json!({ "command": command, "background": "task" });
+        let (call, _) = start(&shell, &session, arguments).await;
+        for pause in [0, 500] {
+            let mut hold = Box::pin(shell.ongoing().hold(call));
+            let held = (&mut hold).now_or_never();
+            assert!(held.is_none(), "its thread doesn't know that yet");
+            // After the longer one, it has let go of it, but nobody has looked.
+            thread::sleep(Duration::from_millis(pause));
+        }
+        let end = text(&end_of(&shell, call).await);
+        assert!(
+            end.contains("exit code 0: ") && end.contains("\ndone\n"),
+            "{end}"
+        );
     }
 }
 

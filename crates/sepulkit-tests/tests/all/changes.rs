@@ -29,12 +29,21 @@ impl Follower {
 
     /// Asks like `sepulkit handover` does in a command of an agent. Returns the ID of the change.
     pub async fn want(&self, version: &str, talk: Option<&Talk>) -> Uuid {
+        self.want_it(version, talk, false).await
+    }
+
+    /// Like a user with `--now`.
+    pub async fn want_at_once(&self, version: &str) -> Uuid {
+        self.want_it(version, None, true).await
+    }
+
+    async fn want_it(&self, version: &str, talk: Option<&Talk>, at_once: bool) -> Uuid {
         let params = ChangeVersion {
             channel: HOST.into(),
             id: Uuid::now_v7(),
             version: version.into(),
             session: talk.map(|talk| talk.session.clone()),
-            at_once: false,
+            at_once,
             after: None,
             by: None,
         };

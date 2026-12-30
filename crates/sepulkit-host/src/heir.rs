@@ -18,15 +18,19 @@ use std::os::fd::AsFd;
 #[cfg(windows)]
 use std::os::windows::io::AsHandle;
 use std::{
+    collections::HashSet,
     fs::File,
+    future::ready,
     io,
     path::PathBuf,
+    pin::pin,
     sync::Arc,
     thread::{self, JoinHandle},
     time::Duration,
 };
 
-use sepulkit_core::{agent::Input, id::ExecutionId};
+use futures_util::{StreamExt, stream};
+use sepulkit_core::agent::Input;
 use sepulkit_link::{
     pass::{Giver, Listener, Taker},
     place::Place,
@@ -35,13 +39,13 @@ use sepulkit_supervisor::{
     message::Heir,
     version::{self, Versions},
 };
-use sepulkit_tools::Ongoing;
+use sepulkit_tools::{Held, Ongoing};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     runtime::Builder,
     sync::{mpsc::unbounded_channel, oneshot},
-    task::spawn_blocking,
-    time::{Instant, sleep, timeout, timeout_at},
+    task::{JoinSet, spawn_blocking},
+    time::{sleep, timeout},
 };
 use uuid::Uuid;
 
@@ -60,6 +64,12 @@ const LONGEST_LETTING_GO: Duration = Duration::from_secs(2);
 
 /// How long it may take to find out whether it works at all.
 const LONGEST_TRY: Duration = Duration::from_secs(3);
+
+/// How long the next host may take to hear the last words of the old one.
+const LONGEST_GOODBYE: Duration = Duration::from_secs(1);
+
+/// So many commands let go at the same time.
+const AT_ONCE: usize = 100;
 
 /// Stands for a command in a try. Something that does nothing comes with it.
 const TRY: &[u8] = b"";
@@ -109,29 +119,31 @@ impl Waiting {
         let runtime = Builder::new_current_thread().enable_all().build()?;
         let mut listener = runtime.block_on(Listener::bind(&pipe))?;
         let ongoing = Ongoing::default();
+        let taken = ongoing.clone();
         let (end, ended) = oneshot::channel();
-        let listen = {
-            let ongoing = ongoing.clone();
-            async move {
-                loop {
-                    match listener.accept().await {
-                        Ok(taker) => {
-                            tokio::spawn(take(taker, instance, ongoing.clone()));
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "couldn't listen to the last host");
-                            sleep(Duration::from_millis(50)).await;
-                        }
-                    }
-                }
-            }
-        };
         let run = move || {
             runtime.block_on(async {
+                let mut visitors = JoinSet::new();
+                let listen = async {
+                    loop {
+                        match listener.accept().await {
+                            Ok(taker) => {
+                                visitors.spawn(take(taker, instance, taken.clone()));
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "couldn't listen to the last host");
+                                sleep(Duration::from_millis(50)).await;
+                            }
+                        }
+                    }
+                };
                 tokio::select! {
                     () = listen => {}
                     _ = ended => {}
                 }
+                // By now, the last host is gone. But on a busy computer, its last words may still wait.
+                let gone = async { while visitors.join_next().await.is_some() {} };
+                let _ = timeout(LONGEST_GOODBYE, gone).await;
             });
         };
         let thread = thread::Builder::new().name("heir".into()).spawn(run)?;
@@ -228,14 +240,28 @@ pub async fn give(host: &Arc<Host>, heir: &Heir) {
 }
 
 async fn give_all(host: &Arc<Host>, heir: &Heir) -> io::Result<usize> {
-    let calls = let_go(host).await;
-    if calls.is_empty() {
-        return Ok(0);
-    }
-    let mut giver = greet(heir).await?;
-    let mut count = 0;
-    for call in calls {
-        count += usize::from(give_one(host, &mut giver, call).await?);
+    let (calls, heard) = unbounded_channel();
+    // Some of these have run for hours, so they don't wait for any session. If one couldn't save that
+    // its command goes on, its agent doesn't know it in the next host, and it ends there.
+    let _ = calls.send(host.ongoing.on_their_own());
+    host.sessions.tell_all(|| Job::LetGo(calls.clone()));
+    // When all sessions have answered, nothing more comes.
+    drop(calls);
+    let calls = stream::unfold(heard, async |mut heard| Some((heard.recv().await?, heard)));
+    let calls = calls.take_until(sleep(LONGEST_LETTING_GO));
+    let mut known = HashSet::new();
+    let calls = calls.flat_map(stream::iter);
+    let calls = calls.filter(|call| ready(known.insert(*call)));
+    // One that takes longer doesn't hold up the others.
+    let held = calls.map(|call| host.ongoing.hold(call));
+    let mut held = pin!(held.buffer_unordered(AT_ONCE).filter_map(ready));
+    let (mut giver, mut count) = (None, 0);
+    while let Some(held) = held.next().await {
+        let giver = match &mut giver {
+            Some(giver) => giver,
+            None => giver.insert(greet(heir).await?),
+        };
+        count += usize::from(give_one(host, giver, held).await?);
     }
     Ok(count)
 }
@@ -254,11 +280,8 @@ async fn greet(heir: &Heir) -> io::Result<Giver> {
 }
 
 /// Returns whether the next host has it now.
-async fn give_one(host: &Arc<Host>, giver: &mut Giver, call: ExecutionId) -> io::Result<bool> {
-    // It may just have ended.
-    let Some(held) = host.ongoing.hold(call).await else {
-        return Ok(false);
-    };
+async fn give_one(host: &Arc<Host>, giver: &mut Giver, held: Held) -> io::Result<bool> {
+    let call = held.call();
     let problem = match held.pack() {
         Ok((package, things)) => {
             giver.give(&package, &things).await?;
@@ -301,21 +324,6 @@ pub async fn keep_versions(ongoing: Ongoing, versions: Versions) {
 
 fn read<T: DeserializeOwned>(words: &[u8]) -> io::Result<T> {
     Ok(serde_json::from_slice(words)?)
-}
-
-/// The calls whose commands go on without them. Only those count of which it's saved. Otherwise, their
-/// agents wouldn't know them in the next host, and it would stop them.
-async fn let_go(host: &Arc<Host>) -> Vec<ExecutionId> {
-    let (answers, mut heard) = unbounded_channel();
-    host.sessions.tell_all(|| Job::LetGo(answers.clone()));
-    drop(answers);
-    let until = Instant::now() + LONGEST_LETTING_GO;
-    let mut calls = Vec::new();
-    // It ends when all sessions have answered.
-    while let Ok(Some(more)) = timeout_at(until, heard.recv()).await {
-        calls.extend::<Vec<ExecutionId>>(more);
-    }
-    calls
 }
 
 #[cfg(test)]

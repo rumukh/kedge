@@ -163,8 +163,8 @@ impl Open {
         }
     }
 
-    /// The next host goes on with these, and with looking at what they do.
-    pub fn remember_looks(&self) {
+    /// The next host goes on with looking at what they do.
+    fn remember_looks(&self) {
         for it in self.agent.agent().background() {
             let looks = json!(self.watch.looks_at(it.call));
             self.host.ongoing.remember(it.call, looks);
@@ -224,6 +224,7 @@ impl Open {
     }
 
     pub fn look_at_background(&mut self) {
+        let next_look = self.watch.next_look();
         let agent = self.agent.agent();
         let is_working = agent.turn().is_some();
         let all: Vec<ExecutionId> = agent.background().iter().map(|it| it.call).collect();
@@ -249,6 +250,9 @@ impl Open {
             if let Some(parts) = host.ongoing.silence_of(call) {
                 self.report(Input::BackgroundSilent { call, parts });
             }
+        }
+        if self.watch.next_look() != next_look {
+            self.remember_looks();
         }
     }
 

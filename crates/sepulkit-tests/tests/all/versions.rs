@@ -27,7 +27,10 @@ use uuid::Uuid;
 
 use crate::{
     extensions::notes,
-    rig::{CLI, Follower, LAUNCHER, PROBE, Rig, SUPERVISOR, Talk, eventually, is_complete, text},
+    rig::{
+        CLI, Follower, LAUNCHER, PROBE, Rig, SUPERVISOR, Talk, eventually, is_complete, text,
+        turn_started, wait_until,
+    },
 };
 
 /// Starts Sepulkit the way a user of the command line does. The client that's returned never starts
@@ -366,6 +369,49 @@ async fn commands_go_on_in_the_next_version() {
         [ledger["server"], ledger["film"], ledger["tests"]],
         [(1, 0), (1, 1), (1, 1)]
     );
+}
+
+/// Somebody else has the file of a session for a moment, for example a backup. What has run in there for
+/// hours doesn't wait for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_goes_on_although_its_session_has_something_to_save() {
+    let rig = Rig::supervised();
+    rig.add_version("second", Flavour::Good);
+    let mut client = start(&rig).await;
+    let talk = client.new_session(&rig).await;
+    rig.hold("film");
+    let film = call("run", json!({ "id": "film", "background": "task" }));
+    let steps = [film, say("It takes hours."), say("It's ready.")];
+    client.ask(&talk, &prompt("Render it", &steps)).await;
+    rig.command("film").await;
+
+    let file = rig.lock_file_of(&talk);
+    let later = {
+        let (link, chat) = (client.client.clone(), talk.chat.clone());
+        let prompt = turn_started("later", &prompt("Later", &[say("Here I am.")]));
+        tokio::spawn(async move { link.dispatch(&chat, &prompt).await })
+    };
+    wait_until("the trouble", || rig.log().contains("couldn't save a step"));
+    let id = client.want_at_once("second").await;
+    wait_until("the move", || {
+        rig.log()
+            .contains("these commands go on in the next version")
+    });
+    drop(file);
+    assert_eq!(client.end(id).await.problem, None);
+    later.await.unwrap().unwrap();
+    let turn = client.end_of(&talk, "later").await;
+    assert_eq!(text(&turn), "Here I am.");
+    assert_eq!(client.extra(&talk).background.len(), 1);
+    assert_eq!(rig.ledger()["film"], (1, 0));
+    rig.release("film");
+    let turn = |it: &Follower| it.chat(&talk).turns.get(2).cloned();
+    let turn = client.until("the end of the film", turn).await;
+    assert!(
+        turn.message.text.contains(" with exit code 0: "),
+        "{turn:?}"
+    );
+    assert_eq!(rig.ledger()["film"], (1, 1));
 }
 
 /// The owner of a server that nobody needs may change versions every day. If each host started to count

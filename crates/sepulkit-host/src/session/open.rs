@@ -698,7 +698,6 @@ impl Open {
 
     /// The agent starts nothing new, and calls return whose commands can go on without them.
     pub fn let_go(&mut self) {
-        self.remember_looks();
         self.report(Input::Hold);
         self.report(Input::Detach);
     }
