@@ -46,7 +46,7 @@ fn listed(rig: &Rig, session: &str) -> SessionExtra {
 impl Follower {
     /// Waits until this is all that a session has in the background: what it is, how it has ended, and
     /// whether the agent goes on because of it.
-    async fn background(
+    pub async fn background(
         &mut self,
         talk: &Talk,
         wanted: &[(BackgroundKind, Option<BackgroundEnd>, bool)],
