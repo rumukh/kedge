@@ -130,10 +130,8 @@ fn an_agent_goes_on_when_its_task_has_ended() {
     assert_eq!(message["origin"]["kind"], "systemNotification");
     let said = message["text"].as_str().unwrap();
     assert!(said.starts_with("This has ended after "), "{said}");
-    assert!(
-        said.contains("\nbuild is done\nExit code: 0\nIts output: "),
-        "{said}"
-    );
+    assert!(said.lines().next().unwrap().contains(" with exit code 0: "));
+    assert!(said.contains("\nbuild is done\nIts output: "), "{said}");
     assert_eq!(listed(&rig, &session).background, []);
     let nothing = sepulkit(&rig, &["running"]);
     assert_eq!(
@@ -239,7 +237,6 @@ async fn other_clients_see_what_goes_on() {
     let look = json!({ "channel": talk.chat, "id": it.id });
     let output: BackgroundOutput = client.client.request(READ_BACKGROUND, &look).await.unwrap();
     assert_eq!(output.text, "line 0 of a\nline 1 of a\n");
-    assert_eq!(Some(output.file), it.file);
     rig.release("a");
     client.background(&talk, &[]).await;
     let is_empty = |it: &Follower| {
@@ -460,7 +457,8 @@ async fn a_command_survives_a_crash_of_its_session() {
     let turn = client.turn(&talk, 2).await;
     assert_eq!(text(&turn), "It has ended.");
     assert!(
-        turn.message.text.contains("\ntask is done\nExit code: 0\n"),
+        turn.message.text.contains(" with exit code 0: ")
+            && turn.message.text.contains("\ntask is done\n"),
         "{turn:?}"
     );
     assert_eq!(rig.ledger()["task"], (1, 1));

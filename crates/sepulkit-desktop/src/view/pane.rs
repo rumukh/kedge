@@ -51,6 +51,7 @@ use crate::{
     work::When,
 };
 
+mod background;
 mod composer;
 mod models;
 mod notes;
@@ -111,6 +112,7 @@ pub struct Pane {
     /// Those of them that are in the outbox, because their session has to be there first.
     early: HashMap<PromptId, Order>,
     waiting: waiting::Waiting,
+    background: background::Background,
     models: models::Models,
     /// The model that the user has chosen for a session that doesn't exist yet.
     model: Option<ModelSelection>,
@@ -264,6 +266,7 @@ impl Pane {
             orders: Vec::new(),
             early: HashMap::new(),
             waiting: waiting::Waiting::new(cx),
+            background: background::Background::default(),
             models: models::Models::default(),
             model: None,
             stopping: None,
@@ -1244,6 +1247,7 @@ impl Render for Pane {
                         .flex()
                         .flex_col()
                         .children(self.notes(cx))
+                        .children(self.in_background(cx))
                         .children(self.waiting_prompts(window, cx))
                         .child(prompt)
                         .child(self.status_line(cx)),

@@ -20,13 +20,13 @@ use sepulkit_core::{
     tool::Background,
 };
 use sepulkit_link::{
-    extension::{BackgroundEnd, BackgroundKind, InBackground},
+    extension::{BackgroundEnd, BackgroundKind, BackgroundOutput, InBackground},
     files,
 };
 use sepulkit_tools::Look;
 
 use super::{carry_out::Accepted, open::Open, work};
-use crate::names;
+use crate::{names, rpc::Fault, show::texts};
 
 /// So many looks in a row have to find nothing until a command is forgotten.
 const LOOKS: u32 = 24;
@@ -108,6 +108,29 @@ impl Open {
         match calls.is_empty() {
             true => Accepted::Already,
             false => Accepted::Done,
+        }
+    }
+
+    /// What one of them has printed lately. It may have ended, and its agent doesn't know that yet.
+    pub fn read_background(&self, call: ExecutionId) -> Result<BackgroundOutput, Fault> {
+        let agent = self.agent.agent();
+        let is_running = agent.background().iter().any(|it| it.call == call);
+        let look = self.host.ongoing.look(call).filter(|_| is_running);
+        let ended = || {
+            let is_it = |end: &agent::BackgroundEnd| end.what.call == call;
+            let mut notes = agent.waiting().iter();
+            let note = notes.find(|note| note.ended.as_deref().is_some_and(is_it))?;
+            let text = texts(&note.message.parts);
+            // The first line only says what it was.
+            Some(
+                text.split_once('\n')
+                    .map_or("", |(_, output)| output)
+                    .to_owned(),
+            )
+        };
+        match look.map(|look| look.output).or_else(ended) {
+            Some(text) => Ok(BackgroundOutput { text }),
+            None => Err(Fault::invalid("This isn't running any more.")),
         }
     }
 

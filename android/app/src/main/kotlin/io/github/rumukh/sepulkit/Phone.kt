@@ -293,6 +293,14 @@ class Conversation(
 
     fun hide(note: Note) = send(Order.HideNote(key, note.text))
 
+    /** Stops this in the background, or all of it. */
+    fun stopBackground(command: String?) = send(Order.StopBackground(key, command))
+
+    /** Without a command, nothing's output is shown any more. */
+    fun showOutput(command: String?) = send(Order.ShowOutput(key, command))
+
+    fun hideEnd(command: Command) = send(Order.HideEnd(key, command.id))
+
     fun loadAgain() = send(Order.Again(key))
 
     fun stop() = send(Order.Stop(key))

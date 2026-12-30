@@ -363,7 +363,8 @@ pub struct StopBackground {
     pub by_agent: bool,
 }
 
-/// A request with [`ReadBackground`], answered with [`BackgroundOutput`], as long as it goes on.
+/// A request with [`ReadBackground`], answered with [`BackgroundOutput`], as long as it's in
+/// [`SessionExtra::background`].
 pub const READ_BACKGROUND: &str = "x-sepulkit/readBackground";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,10 +379,8 @@ pub struct ReadBackground {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundOutput {
-    /// The latest lines.
+    /// The latest lines. All of it is in [`InBackground::file`].
     pub text: String,
-    /// Gets all of it.
-    pub file: Uri,
 }
 
 /// How hard a model thinks. It's an ordinary setting of AHP: `configSchema` of the model has the
@@ -915,6 +914,9 @@ pub enum NoteExtra {
     Extension,
     /// The agent got to know what extensions can do for it. Users don't need to read that.
     News,
+    /// Something that went on in the background has ended. The first line says what it was and how it
+    /// has ended, and the rest is the end of its output.
+    Background,
     /// Another program was still at work on this turn when Sepulkit looked there, or it was closed in
     /// the middle of it. AHP can only call the turn cancelled, but nobody has stopped it.
     Unfinished,

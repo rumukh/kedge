@@ -1022,6 +1022,9 @@ impl Frame {
             .on_action(cx.listener(|this, _: &commands::Stop, _, cx| {
                 this.with_pane(cx, Pane::stop);
             }))
+            .on_action(cx.listener(|this, _: &commands::StopBackground, _, cx| {
+                this.with_pane(cx, |pane, cx| pane.stop_background(None, cx));
+            }))
             .on_action(cx.listener(|this, _: &commands::Allow, window, cx| {
                 this.with_pane(cx, |pane, cx| pane.answer(true, window, cx));
             }))

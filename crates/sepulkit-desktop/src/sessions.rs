@@ -67,10 +67,23 @@ pub struct Entry {
     pub damage: Option<String>,
     /// If another program has recorded it.
     pub import: Option<ImportExtra>,
+    pub background: Background,
+    /// Something in the background is going to end, and the agent goes on then.
+    will_go_on: bool,
     /// The bits of AHP that `state` and others come from.
     status: u32,
     /// Everything that can be searched for, in lower case.
     words: String,
+}
+
+/// What goes on in a session next to its agent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Background {
+    #[default]
+    Nothing,
+    Runs,
+    /// Something has ended that should have stayed. Its agent only hears that when it works again.
+    HasEnded,
 }
 
 /// Something that the user may want to know, also while looking at something else. The most urgent
@@ -106,6 +119,8 @@ pub struct Counts {
     pub works: usize,
     pub failed: usize,
     pub new: usize,
+    /// Those with something in the background, whatever else they do.
+    pub background: usize,
 }
 
 impl Counts {
@@ -114,6 +129,7 @@ impl Counts {
         self.works += more.works;
         self.failed += more.failed;
         self.new += more.new;
+        self.background += more.background;
     }
 }
 
@@ -152,6 +168,8 @@ impl Entry {
             chats: summary.chats.unwrap_or_default(),
             damage: None,
             import: None,
+            background: Background::Nothing,
+            will_go_on: false,
             status: summary.status,
             words: String::new(),
         };
@@ -183,8 +201,15 @@ impl Entry {
 
     fn set_extra(&mut self, meta: Option<&JsonObject>) {
         let extra: SessionExtra = extension::from_meta(meta).unwrap_or_default();
+        self.will_go_on = extra.will_go_on();
         self.damage = extra.damaged;
         self.import = extra.import;
+        let has_ended = extra.background.iter().any(|it| it.ended.is_some());
+        self.background = match extra.background.is_empty() {
+            true => Background::Nothing,
+            false if has_ended && !self.will_go_on => Background::HasEnded,
+            false => Background::Runs,
+        };
     }
 
     fn read_status(&mut self) {
@@ -195,7 +220,7 @@ impl Entry {
             State::Damaged
         } else if status.contains(SessionStatus::InputNeeded) {
             State::Asks
-        } else if status.contains(SessionStatus::InProgress) {
+        } else if status.contains(SessionStatus::InProgress) || self.will_go_on {
             State::Works
         } else if status.contains(SessionStatus::Error) {
             State::Failed
@@ -360,6 +385,7 @@ impl Sessions {
     pub fn counts(&self) -> Counts {
         let mut counts = Counts::default();
         for entry in self.all.values() {
+            counts.background += usize::from(entry.background != Background::Nothing);
             let counter = match entry.state {
                 State::Asks => &mut counts.asks,
                 State::Works => &mut counts.works,
@@ -392,14 +418,30 @@ impl Sessions {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Wish {
     pub search: String,
-    /// Only those that are in this state.
-    pub only: Option<State>,
+    pub only: Option<Only>,
     pub by: By,
     pub shows_archived: bool,
     /// The groups that the user has closed, by their keys.
     pub closed: HashSet<String>,
     /// The groups of which the user wants to see everything.
     pub full: HashSet<String>,
+}
+
+/// The user doesn't want to see any others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Only {
+    In(State),
+    WithBackground,
+}
+
+impl Only {
+    fn fits(self, entry: &Entry) -> bool {
+        match self {
+            Self::In(State::Failed) => entry.state == State::Failed && !entry.is_read,
+            Self::In(state) => entry.state == state,
+            Self::WithBackground => entry.background != Background::Nothing,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -447,11 +489,7 @@ pub fn arrange<'a>(entries: impl Iterator<Item = &'a Entry>, wish: &Wish, now: &
     let is_wanted = |entry: &&Entry| {
         // Somebody who searches wants to find it, wherever it is.
         let is_there = is_searching || wish.shows_archived == entry.is_archived || entry.is_busy();
-        let fits = match wish.only {
-            Some(State::Failed) => entry.state == State::Failed && !entry.is_read,
-            Some(only) => entry.state == only,
-            None => true,
-        };
+        let fits = wish.only.is_none_or(|only| only.fits(entry));
         is_there && fits && words.iter().all(|word| entry.words.contains(word))
     };
     let mut entries: Vec<&Entry> = entries.filter(is_wanted).collect();
@@ -746,7 +784,7 @@ mod tests {
         assert_eq!(find(" fix größe "), ["Fix"]);
         assert_eq!(find("of").len(), 3);
         let only = Wish {
-            only: Some(State::Asks),
+            only: Some(Only::In(State::Asks)),
             ..Wish::default()
         };
         assert_eq!(rows(&sessions, &only), ["Third"]);
