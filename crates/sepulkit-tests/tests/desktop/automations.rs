@@ -591,13 +591,17 @@ async fn want_a_new_one(app: &mut Driver) {
     open_page(app).await;
     app.click("new-automation");
     app.until_dialog(false).await;
-    // The folder comes first.
-    choose_folder(app).await;
-    app.click("trust");
     app.until_editor().await;
     assert!(app.look(says_what_to_write));
     app.picture("first");
+    // Without a folder, Enter leads there. After that, the prompt is still there.
     send(app, "Every day", &[say("It's set up.")]).await;
+    app.picture("folder");
+    choose_folder(app).await;
+    app.picture("trust");
+    app.click("trust");
+    app.until_editor().await;
+    app.press("enter");
     app.until_turns(1).await;
     assert!(!app.look(says_what_to_write), "the user has said it");
     assert!(!app.is_there(CLOCK), "it's the user's own");

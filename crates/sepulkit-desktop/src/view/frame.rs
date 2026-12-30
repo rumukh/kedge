@@ -534,8 +534,11 @@ impl Frame {
         if !pane.is_some_and(|pane| pane.can_tell(cx)) {
             self.start_quietly(&HostId::here(), None, window, cx);
         }
-        self.with_pane(cx, Pane::begin_automation);
-        self.focus_pane(window, cx);
+        self.with_pane(cx, |pane, cx| {
+            pane.begin_automation(cx);
+            // That's where it says what to write, also if there's no folder yet.
+            pane.focus_editor(window, cx);
+        });
     }
 
     /// Shows the page for a new session on another device. If it's there already, it goes on to the

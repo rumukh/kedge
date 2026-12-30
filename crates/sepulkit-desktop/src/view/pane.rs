@@ -251,7 +251,12 @@ impl Pane {
             cx.emit(Event::Changed);
             cx.notify();
         });
-        self._subscriptions.push(heard);
+        let refused = cx.subscribe_in(&self.editor, window, |this, _, event, window, cx| {
+            if let (sepulkit_editor::Event::Refused, Some(start)) = (event, &this.start) {
+                start.update(cx, |start, cx| start.show_what_is_missing(window, cx));
+            }
+        });
+        self._subscriptions.extend([heard, refused]);
         self.start = Some(start);
         self.look_for_obstacles(cx);
     }
@@ -831,6 +836,7 @@ impl Pane {
             sepulkit_editor::Event::Query(query) => self.look_for(query, cx),
             // The user may have held up a prompt by changing it.
             sepulkit_editor::Event::Kept(_) => self.outbox_changed(cx),
+            sepulkit_editor::Event::Refused => {}
         }
         cx.notify();
     }

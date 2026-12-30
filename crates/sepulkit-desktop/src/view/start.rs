@@ -216,7 +216,9 @@ impl Start {
         self.is_open(cx).then(|| match self.is_asking(cx) {
             true => {
                 let (name, on) = (folder.name(), host.on());
-                format!("Say first whether you trust the folder \"{name}\"{on}.")
+                format!(
+                    "Say first whether you trust the folder \"{name}\"{on}: Alt+Y for yes, Alt+N for no."
+                )
             }
             false => {
                 let place = host.place().unwrap_or("the host");
@@ -228,6 +230,16 @@ impl Start {
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker
             .update(cx, |picker, cx| picker.focus(window, cx));
+    }
+
+    /// The user has written the prompt first and wants to send it. They go on here, also if they've
+    /// scrolled away.
+    pub fn show_what_is_missing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.folder.is_none() {
+            self.focus(window, cx);
+        }
+        self.step = None;
+        cx.notify();
     }
 
     /// One that the user has found on this computer.
