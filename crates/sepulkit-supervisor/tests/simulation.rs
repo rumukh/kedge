@@ -50,12 +50,14 @@ enum Flavour {
     DiesOnProbation,
     StuckOnProbation,
     DeafOnProbation,
+    /// Works, but then its agent can't talk to the model.
+    FailsOnProbation,
     BadWindow,
 }
 
 use Flavour::*;
 
-const BAD: [Flavour; 13] = [
+const BAD: [Flavour; 14] = [
     Damaged,
     CantStart,
     DiesAtOnce,
@@ -68,6 +70,7 @@ const BAD: [Flavour; 13] = [
     DiesOnProbation,
     StuckOnProbation,
     DeafOnProbation,
+    FailsOnProbation,
     BadWindow,
 ];
 
@@ -809,15 +812,19 @@ impl World {
         let state = supervisor.machine.state();
         let is_broken = host.is_stuck(self.now) || host.is_deaf(self.now);
         let is_urgent = |change: &sepulkit_supervisor::state::Change| change.request.at_once;
+        let has_failed = matches!(host.phase, Phase::Failed(_));
         let is_excused = supervisor.machine.is_ending()
             || state.change.as_ref().is_some_and(is_urgent)
             || self.chaos.connection > 0
             || self.has_forgotten
             || (is_killed && (is_broken || host.is_told_to_end))
+            // It hands over what it can, but nobody waits for the rest.
+            || (!is_killed && has_failed)
             // It didn't have to wait for them. If the next host is gone now, and so was the
             // supervisor, nobody knows whether this one is ending already.
             || host.heir.is_some();
-        let is_working = works(&host.phase) && self.is_busy(index);
+        let can_hand_over = host.flavour == FailsOnProbation && has_failed;
+        let is_working = (works(&host.phase) || can_hand_over) && self.is_busy(index);
         // One that has just begun starts its first command in a moment. If the disk is full, a new
         // supervisor doesn't know it.
         let mut known = state.active.iter().map(|known| known.instance);
@@ -883,8 +890,10 @@ impl World {
         if host.dies.is_some_and(|dies| now >= dies) {
             return self.exit(index, End::Crashed("Oh no!".into()));
         }
-        let is_serving = works(&host.phase);
-        if !is_serving && !host.is_linked {
+        // It may still have something to hand over.
+        let has_failed = matches!(host.phase, Phase::Failed(_));
+        let is_needed = works(&host.phase) || has_failed;
+        if !is_needed && !host.is_linked {
             // Its supervisor is gone, and the next one doesn't know it.
             if now > host.link_at + Duration::from_secs(60) {
                 return self.exit(index, End::Fine);
@@ -914,7 +923,7 @@ impl World {
             self.tell(Duration::ZERO, linked);
         }
         let host = &mut self.hosts[index];
-        if is_serving && !host.is_stuck(now) {
+        if is_needed && !host.is_stuck(now) {
             host.free = now;
         }
         let before = host.phase.clone();
@@ -956,7 +965,14 @@ impl World {
                 }
                 let age = now - host.since;
                 let (instance, name) = (host.instance, host.version.clone());
-                if host.flavour == BadWindow && age == Duration::from_secs(3) {
+                if host.flavour == FailsOnProbation && host.is_new {
+                    if age > some_time {
+                        host.phase = Phase::Failed("Nobody understands it.".into());
+                    }
+                } else if matches!(host.flavour, BadWindow | FailsOnProbation)
+                    && age == Duration::from_secs(3)
+                {
+                    // Or the user notices that it doesn't work.
                     let id = Uuid::from_u128(u128::from(self.random.next()));
                     self.complaints.push((id, name));
                 } else if !matches!(host.flavour, NeverProven | BadWindow)
@@ -1027,11 +1043,12 @@ impl World {
         let names: HashSet<_> = counted.map(|version| &version.name).collect();
         assert_eq!(names.len(), 1 + state.before.len(), "{state:?}");
         for request in &self.requests {
-            let of_it = |outcome: &&Outcome| outcome.id == request.id && !outcome.was_fine;
+            let of_it = |outcome: &&Outcome| outcome.id == request.id;
             let ended = self.heard.iter().filter(of_it).collect::<Vec<_>>();
-            assert_eq!(
-                ended.len(),
-                1,
+            // If it was fine at first, it can end once more.
+            let first = ended.iter().filter(|outcome| !outcome.was_fine).count();
+            assert!(
+                !ended.is_empty() && first <= 1,
                 "{} has ended like this: {ended:?}",
                 request.to.name
             );
@@ -1130,7 +1147,8 @@ fn every_version_ends_as_it_deserves() {
                 let is_second = !BAD.contains(&flavour) && flavour != DiesLater;
                 assert_eq!(last.problem.is_none(), is_second);
                 // Its host has worked, so what it did went back like with any other version.
-                assert_eq!(last.was_fine, matches!(flavour, DiesLater | BadWindow));
+                let has_worked = matches!(flavour, DiesLater | BadWindow | FailsOnProbation);
+                assert_eq!(last.was_fine, has_worked);
                 let name = if is_second { "second" } else { "first" };
                 assert_eq!(world.state().current, Some(version(name)));
                 // The old version has never stopped while the new one was only checked.
@@ -1419,8 +1437,8 @@ fn commands_go_on_in_the_next_version() {
     }
 }
 
-/// At any moment of the change, and also if nothing but its window is broken. Sometimes, the user
-/// wants the version before the last one.
+/// At any moment of the change, and also if nothing but its window is broken, or if it can't talk to
+/// models. Sometimes, the user wants the version before the last one.
 #[test]
 fn commands_come_back_from_a_version_that_nobody_wants() {
     for seed in worlds(600) {
@@ -1438,15 +1456,17 @@ fn commands_come_back_from_a_version_that_nobody_wants() {
                 world.settle();
                 world.chaos = chaos;
             }
-            let has_window = !world.random.once_in(3);
-            let flavour = if has_window { Good } else { BadWindow };
+            let flavour = world
+                .random
+                .pick(&[Good, Good, BadWindow, FailsOnProbation]);
+            let is_good = flavour == Good;
             let is_hasty = world.random.once_in(4);
             let new = world.want("new", flavour, is_hasty);
             while world.disk.change.is_none() {
                 world.tick();
             }
             let back = Uuid::from_u128(1);
-            if has_window {
+            if is_good {
                 let start = world.now + world.random.time(0..25_000);
                 let at_once = world.random.once_in(4);
                 while world.now < start || !world.disk.has_heard_of(back) {
@@ -1460,16 +1480,19 @@ fn commands_come_back_from_a_version_that_nobody_wants() {
             world.settle();
             world.check();
             world.check_film();
-            let last_one = goes_further && !has_window;
+            let last_one = goes_further && !is_good;
             let expected = if last_one { "second" } else { "first" };
             assert_eq!(world.state().current, Some(version(expected)));
-            if has_window {
+            if is_good {
                 assert_eq!(world.state().end_of(back), Some(None));
             }
             // After the probation, nobody has to hear that the user wants something else.
             let last = world.last_heard(new);
             let was_undone = last.problem.is_some();
-            assert_eq!(last.is_wanted, has_window && was_undone);
+            assert_eq!(last.is_wanted, is_good && was_undone);
+            // Nobody hears that all is well with a version which is about to go.
+            let is_fine = |it: &Outcome| it.id == new && it.problem.is_none();
+            assert_eq!(world.heard.iter().any(is_fine), !was_undone);
             // It was never more than an attempt then, and nobody goes back to that.
             let counted = world.state().before.contains(&version("new"));
             assert_eq!(counted, !was_undone);
@@ -1478,6 +1501,26 @@ fn commands_come_back_from_a_version_that_nobody_wants() {
             let was_checked = world.trace.iter().any(|line| line.contains(check));
             let is_known = world.state().current == Some(version("second")) || !goes_further;
             assert_eq!(was_checked, !(is_known && was_undone));
+        });
+    }
+}
+
+/// It can't do its work any more. So nobody waits for what runs in it, although the user would have.
+#[test]
+fn a_version_can_fail_on_its_way_out() {
+    for seed in worlds(100) {
+        play(seed, Chaos::default(), |world| {
+            wait(world, 5);
+            world.want("new", FailsOnProbation, false);
+            let is_it = |host: &Host| host.version == version("new") && works(&host.phase);
+            while !world.hosts.iter().any(is_it) {
+                world.tick();
+            }
+            world.start_film();
+            world.go_back(Uuid::from_u128(1), None, false);
+            world.settle();
+            world.check();
+            assert_eq!(world.state().current, Some(version("first")));
         });
     }
 }

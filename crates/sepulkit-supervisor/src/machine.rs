@@ -22,7 +22,7 @@
 //! As soon as the old host has to end, the new one has its commands. So if the new version works, but
 //! has to go all the same, it isn't just ended. That's so if somebody wants the old one back, or if
 //! its window doesn't work. Then its probation is over, and a [change](Change::undoes) like any other
-//! one leads back.
+//! one leads back. If its host says by itself that it has failed, it's the same, but in a hurry.
 //!
 //! If the old host dies on the way, its commands are gone with it, and there's nothing left to wait
 //! for. If the new one dies while nobody watches, for example because the power failed, that isn't
@@ -217,6 +217,8 @@ struct Host {
     is_fresh: bool,
     is_linked: bool,
     phase: Phase,
+    /// Clients could connect to it once, so it may have something to hand over.
+    has_worked: bool,
     is_proven: bool,
     is_trusted: bool,
     /// What it was told last over this connection.
@@ -246,6 +248,7 @@ impl Host {
             is_fresh: false,
             is_linked: false,
             phase: Phase::Starting,
+            has_worked: false,
             is_proven: false,
             is_trusted: false,
             told: None,
@@ -564,6 +567,7 @@ impl Machine {
                 let hosts = strangers.chain(&mut self.active).chain(&mut self.candidate);
                 for host in hosts.filter(|host| host.is(instance)) {
                     host.phase = phase.clone();
+                    host.has_worked |= host.works();
                     host.active = now;
                 }
             }
@@ -716,6 +720,9 @@ impl Machine {
         host.is_fresh = false;
         host.is_linked = true;
         host.phase = phase;
+        // If it has failed, the last supervisor knew more. A host doesn't wait until somebody notices
+        // that it can't even start.
+        host.has_worked |= host.works() || matches!(host.phase, Phase::Failed(_));
         host.is_proven = is_proven;
         host.is_trusted = false;
         host.told = None;
@@ -997,6 +1004,7 @@ impl Machine {
     /// Kills a host if something is wrong with it.
     fn look_after(&mut self, role: Role) -> bool {
         let (now, limits) = (self.now, self.limits.clone());
+        let (is_undoing, stage) = (self.is_undoing(), self.stage());
         let Some(host) = self.host_mut(role) else {
             return false;
         };
@@ -1011,16 +1019,27 @@ impl Machine {
         if host.leaving.is_some() {
             return self.let_go(role);
         }
+        let failure = match &host.phase {
+            Phase::Failed(problem) => Some(problem.clone()),
+            _ => None,
+        };
+        // The mistake may only be in how it talks to models, for example. So it can still hand over.
+        let can_give_up =
+            role == Role::Candidate && stage != Some(Stage::GoingBack) && host.has_worked;
+        if can_give_up && let Some(problem) = failure {
+            return self.give_up(problem);
+        }
+        let is_giving_up = role == Role::Active && is_undoing && failure.is_some();
         let stuck_after = match host.phase {
             Phase::Starting => limits.start,
             Phase::Ready if host.told.is_some() => limits.step,
             Phase::TakingOver => limits.step,
             // The answers only come from time to time.
-            _ if host.works() => limits.silence + PING_RARELY,
+            _ if host.works() || is_giving_up => limits.silence + PING_RARELY,
             _ => Duration::MAX,
         };
-        let problem = if let Phase::Failed(problem) = &host.phase {
-            problem.clone()
+        let problem = if let Some(problem) = failure.filter(|_| !is_giving_up) {
+            problem
         } else if !host.is_linked {
             if now <= host.quiet_until {
                 return false;
@@ -1129,14 +1148,19 @@ impl Machine {
         }
     }
 
-    /// Tells the host that works how the last changes have ended.
+    /// Tells the host that works how the last changes have ended. But not that all is well with a version
+    /// which is about to go: the agent that has brought it waits in the last one until it hears why.
     fn report(&mut self) {
+        let change = self.state.change.as_ref();
+        let undone = change.filter(|change| change.undoes.is_some());
+        let undone = undone.map(|change| &change.from);
         for host in self.active.iter_mut().chain(&mut self.candidate) {
             if !host.is_linked || !host.works() {
                 continue;
             }
             for outcome in &self.state.ended {
-                if !host.reported.contains(outcome) {
+                let is_undone = outcome.problem.is_none() && undone == Some(&outcome.to);
+                if !is_undone && !host.reported.contains(outcome) {
                     host.reported.push(outcome.clone());
                     let report = Action::Report(host.known.instance, outcome.clone());
                     self.actions.push(report);
@@ -1256,6 +1280,16 @@ impl Machine {
         self.state.count_for_now(&last.to, self.wall);
         self.promote();
         self.begin(request, last.to, Some(reason))
+    }
+
+    /// The new host says that it can't do its work, for this reason.
+    fn give_up(&mut self, problem: String) -> bool {
+        let Some(change) = &self.state.change else {
+            return false;
+        };
+        let (to, at_once) = (change.from.clone(), true);
+        let id = self.new_id();
+        self.change_back(Request { id, to, at_once }, problem)
     }
 
     /// The new host is the one that has the sessions, or gets them next.
@@ -1425,6 +1459,8 @@ impl Machine {
         // it's about to.
         let is_idle = |host: &Host| match host.phase {
             Phase::Ready => host.told.is_none(),
+            // It can't do its work anyway.
+            Phase::Failed(_) => true,
             _ => host.phase == Phase::Paused,
         };
         match &self.active {
