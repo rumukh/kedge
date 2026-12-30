@@ -341,6 +341,9 @@ impl Running {
                 Some(at) if Some(at) == pause_at && is_over => break End::TimedOut,
                 Some(at) if Some(at) == pause_at => {
                     stop.has_paused();
+                    // The next host looks for them, too. But if nobody has the program for a moment,
+                    // only those that were found end.
+                    self.family.look_for_strays(true);
                     self.notes.pause(|bytes| keep(&mut notes, bytes));
                     self.output.pause(|bytes| output(Some(bytes)));
                     output(None);
