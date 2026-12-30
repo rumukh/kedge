@@ -12,6 +12,7 @@ use std::{
 use sepulkit_link::{
     AGENT_MARK, ZONE_MARK,
     client::{IN_USE, START_PROBLEM},
+    memory,
     pipe::{self, Listener},
     place::Place,
 };
@@ -40,7 +41,7 @@ use crate::{
     heir,
     host::{Found, Host},
     log::Log,
-    memory, network,
+    network,
     session::Job,
     settings::{Remembered, Settings},
     websocket,

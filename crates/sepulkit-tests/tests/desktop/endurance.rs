@@ -132,10 +132,11 @@ const SIZE: Limit = Limit::Growth {
     least: 3e6,
     share: 0.08,
 };
-/// What a session needs for each prompt.
+/// What a prompt adds to the longest session. That's the same work in each round, so it only changes by
+/// 3%, once the conversation is as full as it gets.
 const EACH: Limit = Limit::Growth {
     least: 2e3,
-    share: 0.08,
+    share: 0.15,
 };
 /// In milliseconds. The computers of GitHub have others beside them, so their speed changes.
 const SPEED: Limit = Limit::Growth {
@@ -172,8 +173,10 @@ const WORK_THERE: &[(Kind, usize)] = &[
     (Kind::Big, 1),
     (Kind::Background, 2),
 ];
-/// What's added to the longest session on each computer.
-const MARATHON: &[Kind] = &[Kind::Work, Kind::Talk, Kind::Look, Kind::Work, Kind::Talk];
+/// What's added to the longest session on each computer. A fresh stretch saves everything again that
+/// the agent still needs, and that's a lot. So each round has exactly one, or luck would decide how
+/// much a round adds.
+const MARATHON: &[Kind] = &[Kind::Work, Kind::Fill, Kind::Look, Kind::Work, Kind::Talk];
 
 pub fn endurance() {
     let minutes = number(MINUTES).unwrap_or(15);
@@ -225,6 +228,8 @@ struct World {
     round: usize,
     /// The longest sessions, here and there.
     marathons: [Option<Record>; 2],
+    /// How large their files were after the last round.
+    lengths: [Option<f64>; 2],
     /// These sessions stay as they are. They're on the laptop.
     familiar: Vec<Record>,
     /// In which round a session was there for the first time.
@@ -317,6 +322,7 @@ impl World {
             residents: Vec::new(),
             round: 0,
             marathons: [None, None],
+            lengths: [None, None],
             familiar: Vec::new(),
             seen: HashMap::new(),
             old_copilot: VecDeque::new(),
@@ -646,7 +652,7 @@ impl World {
         let name = "Memory of all these on the laptop";
         self.note(TOGETHER, name, Unit::Bytes, ALL_MEMORY, together);
         self.count_processes();
-        self.count_files();
+        self.count_files().await;
     }
 
     /// The program itself and SQLite. `None` if it doesn't count that.
@@ -696,7 +702,7 @@ impl World {
         self.note(TOGETHER, name, Unit::Count, COUNT, count);
     }
 
-    fn count_files(&mut self) {
+    async fn count_files(&mut self) {
         for (at, group) in ["The disk of the laptop", "The disk of the server"]
             .into_iter()
             .enumerate()
@@ -707,9 +713,13 @@ impl World {
             // Somebody goes on with this session in each round, so it's the only one that grows.
             let marathon = self.marathons[at].as_ref().unwrap();
             let id = marathon.talk.name();
+            // Until the host has closed it, what's new is in a file beside it.
+            let journal = folder.join(format!("sessions/{id}.db-wal"));
+            let is_closed = || ready((!journal.exists()).then_some(()));
+            eventually("the host to close the longest session", is_closed).await;
             let long = size(&format!("sessions/{id}.db"));
             let printed = files(&folder.join("scratch").join(id));
-            let (prompts, pictures) = (marathon.prompts() as f64, marathon.pictures);
+            let pictures = marathon.pictures;
             let all = files(&folder);
             let mut rest = all.bytes as f64;
             for (name, at, of_marathon) in [
@@ -732,8 +742,12 @@ impl World {
                 }
             }
             self.note(group, "Everything else", Unit::Bytes, SIZE, rest);
-            let name = "The longest session, for each prompt";
-            self.note(group, name, Unit::Bytes, EACH, long / prompts);
+            // Not for all prompts so far: such a number remembers all rounds, and settles for hours.
+            if let Some(before) = self.lengths[at].replace(long) {
+                let name = "What a prompt adds to the longest session";
+                let each = (long - before) / MARATHON.len() as f64;
+                self.note(group, name, Unit::Bytes, EACH, each);
+            }
             let count = (all.count - pictures.count - printed.count) as f64;
             self.note(group, "Number of files", Unit::Count, COUNT, count);
         }
@@ -919,11 +933,15 @@ async fn work_in_sessions(
     sessions.buffer_unordered(at_once).collect().await
 }
 
+/// Goes on with the longest session. Each round adds as much as the one before.
 async fn go_on(site: &Site<'_>, marathon: Option<Record>, dice: Dice) -> Record {
-    let mut agent = Agent::go_on(site, marathon.unwrap(), dice).await;
+    let mut agent = Agent::go_on(site, marathon.unwrap(), dice, Dice(1)).await;
+    let before = agent.record.fresh_stretches;
     for kind in MARATHON {
         agent.does(*kind).await;
     }
+    let fresh = agent.record.fresh_stretches - before;
+    assert_eq!(fresh, 1, "the rounds of the longest session aren't alike");
     agent.leave()
 }
 
