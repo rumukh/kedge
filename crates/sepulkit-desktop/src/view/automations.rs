@@ -37,7 +37,7 @@ use super::{
     look::Look as _,
 };
 use crate::{
-    automations::{About, Key, Last, Place, WayOut},
+    automations::{About, Key, Last, Place, WayOut, said},
     devices::plain,
     host::News,
     key::SessionKey,
@@ -179,7 +179,7 @@ impl AutomationsPage {
         let work = cx.background_spawn(work);
         cx.spawn(async move |this, cx| {
             let problem = work.await.err();
-            let problem = problem.map(|it| plain(&it.to_string()).into());
+            let problem = problem.map(|it| plain(&said(&it.to_string())).into());
             let _ = this.update(cx, |this, cx| this.has_ended(key, problem, cx));
         })
         .detach();
@@ -382,9 +382,8 @@ impl AutomationsPage {
         let (host, now) = (self.hosts.read(cx).get(&key.host), Instant::now());
         let (is_there, refusal) = (host.is_there(now), host.refusal(now));
         let mark = mark(&about, is_there, cx);
-        let mut lines = vec![self.head(key, &about, refusal.is_none(), cx)];
+        let mut lines = vec![self.head(key, &about, refusal, cx)];
         lines.extend(Self::lines(key, &about, cx));
-        lines.extend(refusal.map(|refusal| quiet(refusal, cx).into_any_element()));
         let doing = self.busy.get(key).copied().flatten();
         lines.extend(doing.map(|doing| quiet(doing, cx).into_any_element()));
         if let Some(problem) = self.problem.as_ref().filter(|it| it.key == *key) {
@@ -403,11 +402,20 @@ impl AutomationsPage {
         Some(row.into_any_element())
     }
 
-    /// Its name, when it starts, and what the user can do with it. In a narrow window, the buttons go
-    /// below the name.
-    fn head(&self, key: &Key, about: &About, is_free: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// Its name, when it starts, and what the user can do with it, or why that's nothing at the moment. In a
+    /// narrow window, that goes below the name.
+    fn head(
+        &self,
+        key: &Key,
+        about: &About,
+        refusal: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let title = self.title(key, about, cx);
-        let buttons = is_free.then(|| self.buttons(key, about, cx));
+        let buttons = match refusal {
+            Some(refusal) => quiet(refusal, cx).into_any_element(),
+            None => self.buttons(key, about, cx),
+        };
         let head = div()
             .w_full()
             .flex()
@@ -415,7 +423,7 @@ impl AutomationsPage {
             .items_center()
             .gap_x(cx.space(0.7))
             .child(title)
-            .children(buttons);
+            .child(buttons);
         head.into_any_element()
     }
 
@@ -514,7 +522,7 @@ impl AutomationsPage {
         lines.extend(about.looked.as_ref().map(line));
         lines.extend(about.last.as_ref().map(|last| Self::last(key, last, cx)));
         lines.extend(about.left_out.as_ref().map(line));
-        lines.push(line(&about.costs));
+        lines.extend(Some(&about.costs).filter(|it| !it.is_empty()).map(line));
         lines
     }
 
@@ -586,8 +594,8 @@ impl AutomationsPage {
         let lines = hosts.filter_map(|host| {
             let text = match (host.is_there(now), host.refusal(now)) {
                 (true, _) if host.lacks_automations => format!(
-                    "Sepulkit{} is a version without automations. “Other devices” in the settings leads \
-                     to the latest one.",
+                    "Sepulkit{} is too old for automations. Update it in the settings, under “Other \
+                     devices”.",
                     host.on()
                 ),
                 (false, Some(refusal)) if host.automations.is_none() => {

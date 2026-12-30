@@ -128,6 +128,7 @@ pub struct About {
     pub looked: Option<String>,
     pub last: Option<Last>,
     pub left_out: Option<String>,
+    /// Also its model, if it has one of its own. It can be empty.
     pub costs: String,
     pub is_on: bool,
     /// Whether the user can let it go on. What's only for once can't if its run is at work, or if its time
@@ -153,6 +154,8 @@ pub enum WayOut {
 
 /// How the host begins if a session is archived in which an automation should go on.
 const ARCHIVED: &str = "Its session is archived.";
+
+const USED_UP: &str = "It has used up what it may use in a day.";
 
 /// Where its runs go, as a sentence.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -199,14 +202,21 @@ fn since(at: Option<Timestamp>, now: &Zoned) -> String {
 /// The state of one that's at work, its note, and what it says about that.
 type Doing = (State, Option<&'static str>, Option<(State, String)>);
 
-fn needs_you(text: &str) -> Doing {
-    let text = Some((State::Asks, text.to_owned()));
-    (State::Asks, Some("needs you"), text)
+fn needs_you(text: String) -> Doing {
+    (State::Asks, Some("needs you"), Some((State::Asks, text)))
 }
 
 /// `state` is only for the text.
 fn works(state: State, text: &str) -> Doing {
     (State::Works, None, Some((state, text.to_owned())))
+}
+
+/// What a host says, with the quotation marks of the window. What a command has printed is at the end, and
+/// stays as it is.
+pub fn said(text: &str) -> String {
+    let end = text.find("exit code").unwrap_or(text.len());
+    let (own, printed) = text.split_at(end);
+    words::curly(own) + printed
 }
 
 /// The first letter of a sentence is a large one.
@@ -250,7 +260,7 @@ impl About {
                     Some(session) => Some(WayOut::Unarchive(host.key(session))),
                     None => can_go_on.then_some(WayOut::GoOn),
                 };
-                let problem = words::sentence(&safe::line(&problem));
+                let problem = words::sentence(&said(&safe::line(&problem)));
                 let problem = Some((State::Failed, problem));
                 (State::Failed, Some("stopped"), problem)
             }
@@ -263,9 +273,10 @@ impl About {
                 let session = session(run).or(place);
                 at_work = session.map(|session| session.key.clone());
                 let what = session.map(|session| session.state);
-                match (waits, what) {
+                let doing = match (waits, what) {
                     (Some(Waits::Turn), Some(State::Asks)) => needs_you(
-                        "It comes next in its session, but there, the agent waits for your answer.",
+                        "It comes next in its session, but there, the agent waits for your answer."
+                            .into(),
                     ),
                     (Some(Waits::Trouble), Some(State::Failed)) => works(
                         State::Asks,
@@ -277,9 +288,12 @@ impl About {
                     }
                     (None, Some(State::Asks)) => {
                         let since = since(session.map(|session| session.changed), now);
-                        needs_you(&format!(
-                            "It has been waiting for your answer since {since}, and doesn't start \
-                             again before that."
+                        let comes_again = definition.enabled && repeats(definition);
+                        let until = comes_again
+                            .then_some(" Until you've answered, it doesn't start again.");
+                        needs_you(format!(
+                            "It has been waiting for your answer since {since}.{}",
+                            until.unwrap_or_default()
                         ))
                     }
                     (None, Some(_)) => {
@@ -287,7 +301,15 @@ impl About {
                         works(State::Works, &format!("It has been at work since {since}."))
                     }
                     (None, None) => works(State::Works, "It's about to start."),
-                }
+                };
+                // Whoever has paused it in the meantime sees that, too.
+                let (state, note, text) = doing;
+                let note = match note {
+                    _ if !can_go_on => note,
+                    Some(_) => Some("needs you, paused"),
+                    None => Some("paused"),
+                };
+                (state, note, text)
             }
             Standing::AtLimit(of) => {
                 way_out = Some(match of {
@@ -300,10 +322,7 @@ impl About {
                          own, it goes on.",
                         safe::title(&name)
                     ),
-                    None => {
-                        "It has used up what it may use in a day. With a higher limit, it goes on."
-                            .into()
-                    }
+                    None => format!("{USED_UP} With a higher limit, it goes on."),
                 };
                 (news, None, Some((State::Asks, text)))
             }
@@ -324,6 +343,7 @@ impl About {
         let model = definition.session.model.as_ref();
         let model = model.map(|model| host::describe(model, host));
         let costs = costs(&extra, about.limit, repeats(definition));
+        let costs = model.into_iter().chain(costs).collect::<Vec<_>>();
         let next = next.filter(|_| state != State::Asks && !is_single(definition));
         Self {
             name: safe::title(&definition.title),
@@ -344,11 +364,7 @@ impl About {
             }),
             now: doing,
             left_out: extra.left_out.as_ref().map(describe_left_out),
-            costs: model
-                .into_iter()
-                .chain([costs])
-                .collect::<Vec<_>>()
-                .join(" · "),
+            costs: costs.join(" · "),
             is_on: definition.enabled,
             can_go_on,
             way_out,
@@ -371,9 +387,10 @@ impl Place {
             let folders = definition.session.working_directories.iter().flatten();
             let folder = folders.filter_map(|uri| host.paths.folder(uri)).next();
             let folder = folder.as_ref().map(|folder| safe::line(folder.name()));
+            let folder = folder.map(|name| format!("the folder {name}"));
             let folder = folder.unwrap_or_else(|| "your home folder".into());
             return Self {
-                start: format!("{start}a new session in {folder}"),
+                start: format!("{start}{folder}"),
                 session: None,
                 end,
             };
@@ -394,7 +411,7 @@ impl Place {
 }
 
 impl Last {
-    /// `known` is what the page says already about why it has stopped.
+    /// `known` is what the page says already about why it doesn't go on.
     fn new(run: &AutomationRunSummary, known: &str, host: &Host, now: &Zoned) -> Option<Self> {
         let extra = RunExtra::of(run);
         let at = created(run)?;
@@ -403,12 +420,17 @@ impl Last {
             AutomationRunLifecycle::Completed(_) if extra.said.is_empty() => "done".into(),
             AutomationRunLifecycle::Completed(_) => format!("“{}”", safe::line(&extra.said)),
             AutomationRunLifecycle::Cancelled(_) => "it was stopped".into(),
+            AutomationRunLifecycle::Failed(it) if it.error.error_type == "limit" => {
+                match known.contains(USED_UP) {
+                    true => String::new(),
+                    false => "it has stopped at its limit".into(),
+                }
+            }
             AutomationRunLifecycle::Failed(it) => {
-                let problem = words::sentence(&safe::line(&it.error.message));
-                match &*it.error.error_type {
-                    "limit" => "it has stopped at its limit".into(),
-                    _ if known.contains(&problem) => "it has failed".into(),
-                    _ => format!("it has failed. {problem}"),
+                let problem = words::sentence(&said(&safe::line(&it.error.message)));
+                match known.contains(&problem) {
+                    true => String::new(),
+                    false => format!("it has failed. {problem}"),
                 }
             }
             _ => return None,
@@ -430,12 +452,12 @@ impl Last {
         });
         let session = run.primary_session.as_ref();
         let session = session.and_then(|session| host.sessions.get(session));
+        let at = when::moment(at, now) + &late.unwrap_or_default();
         Some(Self {
-            text: format!(
-                "{}{}: {what}",
-                at_the_start(&when::moment(at, now)),
-                late.unwrap_or_default()
-            ),
+            text: match what.is_empty() {
+                true => format!("The last run was {at}."),
+                false => format!("{}: {what}", at_the_start(&at)),
+            },
             session: session.map(|session| session.key.clone()),
         })
     }
@@ -456,37 +478,30 @@ fn describe_left_out(left_out: &LeftOut) -> String {
 
 /// What it has cost, and what it may cost. If it only runs once, a day's worth says nothing about that, unless
 /// it has reached its limit.
-fn costs(extra: &EntryExtra, limit: Option<u32>, repeats: bool) -> String {
-    /// Without the unit.
-    fn number(cost: &Cost) -> String {
-        let words = cost.words();
-        words
-            .rsplit_once(' ')
-            .map_or(words.clone(), |(it, _)| it.to_owned())
-    }
+fn costs(extra: &EntryExtra, limit: Option<u32>, repeats: bool) -> Option<String> {
+    let (day, month) = (extra.cost_of_day.as_ref(), extra.cost_of_month.as_ref());
     let payer = extra.paid_by.as_ref();
-    let matters = payer.is_none() && (repeats || extra.has_used_up(limit));
-    let limit = limit.map(|limit| grouped(limit as usize));
-    let of_all = match (payer, &limit) {
+    if payer.is_none() && !repeats && !extra.has_used_up(limit) {
+        return Some(format!("{} so far", month.or(day)?.words()));
+    }
+    let today = day.map_or("0 credits".into(), Cost::words);
+    let own = limit.filter(|_| payer.is_none());
+    let today = match (own, today.rsplit_once(' ')) {
+        (Some(1), Some((number, _))) => format!("{number} of 1 credit"),
+        (Some(limit), Some((number, _))) => {
+            format!("{number} of {} credits", grouped(limit as usize))
+        }
+        _ => today,
+    };
+    let month = month.filter(|month| Some(*month) != day).map(Cost::words);
+    let month = month.as_ref().and_then(|month| month.rsplit_once(' '));
+    let month = month.map(|(number, _)| format!(" · {number} in 30 days"));
+    let end = match (payer, limit) {
         (Some(payer), _) => format!(", shares the limit of “{}”", safe::title(payer)),
-        (None, Some(_)) if !matters => String::new(),
-        (None, Some(limit)) => format!(", at most {limit} a day"),
+        (None, Some(_)) => String::new(),
         (None, None) => ", without a limit".into(),
     };
-    match (&extra.cost_of_day, &extra.cost_of_month) {
-        (None, None) => format!("No credits so far{of_all}"),
-        (None, Some(month)) => format!("{} in 30 days{of_all}", month.words()),
-        (Some(day), month) => {
-            let today = match limit.filter(|_| matters) {
-                Some(limit) => format!("{} of {limit} credits today", number(day)),
-                None => format!("{} today{of_all}", day.words()),
-            };
-            match month.as_ref().filter(|month| *month != day) {
-                Some(month) => format!("{today} · {} in 30 days", number(month)),
-                None => today,
-            }
-        }
-    }
+    Some(format!("{today} today{}{end}", month.unwrap_or_default()))
 }
 
 /// A field of what the user can change about one here.
@@ -588,7 +603,7 @@ impl Texts {
                     // Those for the command line are too long.
                     let problem = problem.replace(when::EXAMPLES, EXAMPLES);
                     // The same goes for the marks around a time.
-                    wrong(Field::When, problem.replace('`', "\""));
+                    wrong(Field::When, said(&problem.replace('`', "\"")));
                 }
             }
             None => {}
@@ -732,7 +747,7 @@ mod tests {
         assert_eq!(about.name, "New issues");
         assert_eq!(about.when, "every weekday at 9:00");
         assert_eq!((about.state, about.note), (State::New, None));
-        let next = "Next: tomorrow at 9:00, in a new session in website";
+        let next = "Next: tomorrow at 9:00, in the folder website";
         assert_eq!((about.place.start.as_str(), about.place.end), (next, None));
         let last = about.last.unwrap();
         let expected = "Today at 9:00: “Three new issues, and one of them is urgent.”";
@@ -751,7 +766,7 @@ mod tests {
         entry.next_run_at = None;
         let about = About::new(&entry, &host(&[]), &now());
         assert_eq!((about.note, about.is_on), (Some("paused"), false));
-        assert_eq!(about.place.start, "In a new session in website");
+        assert_eq!(about.place.start, "In the folder website");
         assert_eq!(about.last.unwrap().session, None, "it was deleted");
     }
 
@@ -783,27 +798,34 @@ mod tests {
     #[test]
     fn whoever_has_to_do_something_sees_what_and_why() {
         let running = [run("running", Some(1), &json!({ "turn": "" }))];
-        let about = |status: u32, own: Value| {
-            let entry = entry("every Monday at 7:00", &running, &own);
+        let about = |status: u32, own: Value, is_on: bool| {
+            let mut entry = entry("every Monday at 7:00", &running, &own);
+            entry.definition.enabled = is_on;
             About::new(&entry, &host(&[status]), &now())
         };
         let left_out = json!({ "leftOut": {
             "count": 2, "last": "2026-12-28T06:00:00Z", "why": "running",
         } });
-        let asks = about(ASKS, left_out);
+        let asks = about(ASKS, left_out, true);
         assert_eq!((asks.state, asks.note), (State::Asks, Some("needs you")));
-        let expected = "It has been waiting for your answer since 9:04, and doesn't start again \
-                        before that.";
+        let expected = "It has been waiting for your answer since 9:04. Until you've answered, it \
+                        doesn't start again.";
         assert_eq!(asks.now.unwrap().1, expected);
-        assert_eq!(asks.place.start, "In a new session in website");
+        assert_eq!(asks.place.start, "In the folder website");
         let expected = "It was due 2 more times while it was still at work. That was left out.";
         assert_eq!(asks.left_out.unwrap(), expected);
         assert_eq!(asks.at_work.unwrap().session, "ahp-session:/1");
 
-        let works = about(WORKS, json!({}));
+        let works = about(WORKS, json!({}), true);
         assert_eq!((works.state, works.note), (State::Works, None));
         assert_eq!(works.now.unwrap().1, "It has been at work since 9:00.");
         assert!(!works.can_go_on, "it's on");
+        // An answer isn't enough for one that somebody has paused.
+        let asks = about(ASKS, json!({}), false);
+        assert_eq!(asks.note, Some("needs you, paused"));
+        let expected = "It has been waiting for your answer since 9:04.";
+        assert_eq!(asks.now.unwrap().1, expected);
+        assert_eq!(about(WORKS, json!({}), false).note, Some("paused"));
 
         let failed = [run("failed", Some(1), &json!({ "turn": "" }))];
         let about = |why: &str| {
@@ -824,15 +846,19 @@ mod tests {
         let last = "Today at 9:00: it has failed. There's no such folder.";
         assert_eq!(stopped.last.unwrap().text, last);
         // It only says the same thing once.
+        let when = "The last run was today at 9:00.";
         let stopped =
             about("It has failed 3 times in a row. The last time: There's no such folder.");
-        assert_eq!(stopped.last.unwrap().text, "Today at 9:00: it has failed");
+        assert_eq!(stopped.last.unwrap().text, when);
+        let (_, why) = about("There's no model called \"gpt\"").now.unwrap();
+        assert_eq!(why, "There's no model called “gpt”.");
 
         let own = json!({ "isAtLimit": true, "costOfDay": credits(200.0),
                           "costOfMonth": credits(200.0) });
         let mut halted = run("failed", Some(1), &json!({ "turn": "" }));
         halted["lifecycle"]["error"]["errorType"] = "limit".into();
-        let full = entry("every hour", &[halted], &own);
+        let halted = [halted];
+        let full = entry("every hour", &halted, &own);
         let full = About::new(&full, &host(&[FAILED]), &now());
         assert!(
             full.now
@@ -840,11 +866,65 @@ mod tests {
                 .1
                 .ends_with("With a higher limit, it goes on.")
         );
+        assert_eq!(full.last.unwrap().text, when);
+        let the_day_after = entry("every hour", &halted, &json!({}));
+        let the_day_after = About::new(&the_day_after, &host(&[FAILED]), &now());
         assert_eq!(
-            full.last.unwrap().text,
+            the_day_after.last.unwrap().text,
             "Today at 9:00: it has stopped at its limit"
         );
-        assert_eq!(full.costs, "200 of 200 credits today");
+    }
+
+    /// `limit` is for one that repeats, and `payer` is the automation whose limit it shares.
+    #[test]
+    fn what_it_costs_always_has_the_same_form() {
+        let costs = |day: Option<f64>, month: Option<f64>, limit: Option<u32>, payer: Value| {
+            let own = json!({
+                "costOfDay": day.map(credits), "costOfMonth": month.map(credits), "paidBy": payer,
+            });
+            let mut entry = entry("every hour", &[], &own);
+            let extra = DefinitionExtra {
+                limit,
+                ..DefinitionExtra::of(&entry.definition)
+            };
+            extra.put_into(&mut entry.definition);
+            About::new(&entry, &host(&[]), &now()).costs
+        };
+        let (none, limit) = (Value::Null, Some(1_200));
+        for (day, month, limit, payer, expected) in [
+            (None, None, limit, &none, "0 of 1,200 credits today"),
+            (
+                Some(6.0),
+                Some(6.0),
+                limit,
+                &none,
+                "6 of 1,200 credits today",
+            ),
+            (
+                None,
+                Some(94.2),
+                limit,
+                &none,
+                "0 of 1,200 credits today · 94 in 30 days",
+            ),
+            (Some(1.02), None, Some(1), &none, "1.02 of 1 credit today"),
+            (
+                Some(6.0),
+                Some(94.2),
+                None,
+                &none,
+                "6 credits today · 94 in 30 days, without a limit",
+            ),
+            (
+                Some(6.0),
+                Some(6.0),
+                limit,
+                &json!("Nightly"),
+                "6 credits today, shares the limit of “Nightly”",
+            ),
+        ] {
+            assert_eq!(costs(day, month, limit, payer.clone()), expected);
+        }
     }
 
     #[test]
@@ -872,7 +952,6 @@ mod tests {
         assert_eq!(session.unwrap().1, "Session 1");
         assert_eq!(end, Some("but only if this prints something new:"));
         assert_eq!(about.looked.unwrap(), "Looked today at 18:52: nothing new.");
-        assert_eq!(about.costs, "No credits so far, without a limit");
         assert_eq!(
             about.state,
             State::Quiet,
@@ -930,24 +1009,23 @@ mod tests {
         let about = |entry: &AutomationEntry| About::new(entry, &host(&[WORKS]), &now());
         let calm = about(&entry);
         assert_eq!(calm.when, "tomorrow at 18:00");
-        assert_eq!(calm.place.start, "In a new session in website");
+        assert_eq!(calm.place.start, "In the folder website");
         // A day's worth says nothing about a single run, until that has used it up.
-        assert_eq!(calm.costs, "No credits so far");
+        assert_eq!(calm.costs, "");
         let used = |cost: f64| {
             let mut own = at("2026-12-30T17:00:00Z");
             own["costOfDay"] = credits(cost);
             about(&self::entry("tomorrow at 18:00", &[], &own)).costs
         };
-        assert_eq!(used(6.0), "6 credits today");
+        assert_eq!(used(6.0), "6 credits so far");
         assert_eq!(used(200.0), "200 of 200 credits today");
         // It's another one that has used up all of it.
         let mut own = at("2026-12-30T17:00:00Z");
         (own["isAtLimit"], own["paidBy"]) = (true.into(), "Nightly".into());
-        own["costOfDay"] = credits(6.0);
         let shared = about(&self::entry("tomorrow at 18:00", &[], &own));
         let (why, costs) = (shared.now.unwrap().1, shared.costs);
         assert!(why.starts_with("It shares the limit of “Nightly”"), "{why}");
-        assert_eq!(costs, "6 credits today, shares the limit of “Nightly”");
+        assert_eq!(costs, "0 credits today, shares the limit of “Nightly”");
 
         // Also while it's paused. AHP doesn't say then when it would come next.
         (entry.definition.enabled, entry.next_run_at) = (false, None);
@@ -1008,7 +1086,7 @@ mod tests {
         let about = About::new(&entry, &host(&[]), &now());
         assert_eq!(about.name, "Issues");
         assert_eq!(about.when, "every Monday at 7:00");
-        assert_eq!(about.costs, "No credits so far, without a limit");
+        assert_eq!(about.costs, "0 credits today, without a limit");
         assert_eq!(entry.definition.message, old.message);
 
         // While somebody writes, there's no reason to complain.
@@ -1045,7 +1123,7 @@ mod tests {
         });
         let fields: Vec<_> = both.iter().map(|it| it.field).collect();
         assert_eq!(fields, [Field::Limit, Field::When]);
-        let expected = format!("\"every Mo\" isn't a time that Sepulkit understands. {EXAMPLES}");
+        let expected = format!("“every Mo” isn't a time that Sepulkit understands. {EXAMPLES}");
         assert_eq!(both[1].text, expected);
     }
 
@@ -1073,6 +1151,13 @@ mod tests {
         assert_eq!(way_out(full), Some(WayOut::RaiseLimit));
         let shared = json!({ "isAtLimit": true, "paidBy": "Nightly" });
         assert_eq!(way_out(shared), Some(WayOut::GiveLimit));
+    }
+
+    #[test]
+    fn what_a_command_has_printed_stays_as_it_is() {
+        let text = r#""Look" isn't saved. It ended with exit code 3. No "x"."#;
+        let expected = r#"“Look” isn't saved. It ended with exit code 3. No "x"."#;
+        assert_eq!(said(text), expected);
     }
 
     fn all(entries: Vec<AutomationEntry>) -> Update {

@@ -229,10 +229,7 @@ impl Host {
     pub fn only_watched(&self) -> Option<String> {
         let device = self.device.as_ref().filter(|_| !self.can_change())?;
         Some(match device.is_paired {
-            true => format!(
-                "From here, you can only watch the sessions on {}.",
-                device.name
-            ),
+            true => format!("From here, you can only watch what's on {}.", device.name),
             false => "This session is on a device that isn't paired with this one any more.".into(),
         })
     }

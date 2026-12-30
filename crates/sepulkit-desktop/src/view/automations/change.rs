@@ -22,7 +22,7 @@ use sepulkit_transcript::safe;
 
 use super::{AutomationsPage, failure, quiet};
 use crate::{
-    automations::{Field, Key, Mistake, Texts},
+    automations::{Field, Key, Mistake, Texts, said},
     devices::plain,
     view::{hosts::Hosts, look::Look as _},
 };
@@ -276,7 +276,7 @@ impl Change {
         let (page, key) = (self.page.clone(), self.key.clone());
         let saving = cx.spawn_in(window, async move |this, cx| {
             let problem = change.await.err();
-            let problem = problem.map(|it| SharedString::from(plain(&it.to_string())));
+            let problem = problem.map(|it| SharedString::from(plain(&said(&it.to_string()))));
             let is_open = this.update_in(cx, |this, window, cx| {
                 this.saving = None;
                 if this.is_closed {

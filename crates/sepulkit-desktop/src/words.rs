@@ -142,6 +142,21 @@ pub fn sentence(text: &str) -> String {
     }
 }
 
+/// With the quotation marks that the window has: `“Nightly”`, and not `"Nightly"`. Code between backticks
+/// stays as it is.
+pub fn curly(text: &str) -> String {
+    let (mut is_code, mut is_open) = (false, false);
+    let letters = text.chars().map(|letter| {
+        is_code ^= letter == '`';
+        if letter != '"' || is_code {
+            return letter;
+        }
+        is_open = !is_open;
+        if is_open { '“' } else { '”' }
+    });
+    letters.collect()
+}
+
 /// What the system says about a problem, as a sentence and without its number.
 pub fn problem(error: &io::Error) -> String {
     let text = error.to_string();
@@ -159,6 +174,13 @@ mod tests {
         let text = problem(&full);
         assert!(text.ends_with('.') && !text.contains('('), "{text}");
         assert_eq!(problem(&io::Error::other("no")), "no.");
+    }
+
+    #[test]
+    fn quotation_marks_are_those_of_the_window() {
+        let text = r#""Look" shares the limit of "Nightly". Change that with `--limit "5"`."#;
+        let expected = r#"“Look” shares the limit of “Nightly”. Change that with `--limit "5"`."#;
+        assert_eq!(curly(text), expected);
     }
 
     fn now() -> Zoned {
