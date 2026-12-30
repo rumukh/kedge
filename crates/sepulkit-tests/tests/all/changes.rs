@@ -6,7 +6,7 @@ use sepulkit_link::{
     extension::{HOST, HostState},
     versions::{
         CHANGE_VERSION, ChangeEnd, ChangeVersion, DECIDE_CHANGE, DecideChange, Decision,
-        RunningVersion, Waiting,
+        RunningVersion, WINDOW_WORKS, Waiting, WindowWorks,
     },
 };
 use serde_json::Value;
@@ -60,6 +60,16 @@ impl Follower {
             let _ = timeout(Duration::from_millis(100), self.next()).await;
         }
         None
+    }
+
+    /// Says what the window of this version says. From then on, any other version has to show one, too.
+    pub async fn has_window(&self, version: &str) {
+        let params = WindowWorks {
+            channel: HOST.into(),
+            version: version.into(),
+        };
+        let done = self.client.request::<Value>(WINDOW_WORKS, params).await;
+        done.unwrap();
     }
 
     pub async fn decide(&self, id: Uuid, decision: Decision) {

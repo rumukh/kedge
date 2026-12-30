@@ -33,8 +33,8 @@ use ahp_types::{
 };
 use sepulkit_core::{
     agent::{
-        Action, Event, FailureKind, Input, ModelChoice, NoteReason, Output, Prompt, Refusal,
-        Status, Taken, TurnEnd,
+        Action, Event, FailureKind, Input, ModelChoice, NoteReason, Output, Prompt, Refusal, Taken,
+        TurnEnd,
     },
     id::{ExecutionId, GrantId, RequestId, SessionId},
     message::{self, UserMessage},
@@ -349,15 +349,21 @@ impl Open {
     }
 
     /// The same for something that nobody waits for.
-    pub fn report(&mut self, input: Input) {
+    pub fn report(&mut self, mut input: Input) {
         let mut ended = None;
+        // If the agent has given it up already, nobody waits for it any more.
+        if let Input::ReplyFailed { request, error } = &mut input
+            && self.asks.remove(request).is_some()
+        {
+            let handover = &self.host.handover;
+            handover.request_failed(&self.host, self.id, error);
+        }
         match &input {
             Input::Refreshed { request, .. } => {
                 self.asks.remove(request);
                 // Clients see what it has cost, and nothing else.
                 self.gauges.is_old = true;
             }
-            Input::ReplyFailed { request, .. } => drop(self.asks.remove(request)),
             Input::Reply {
                 request,
                 event: ReplyEvent::Finished(_),
@@ -669,11 +675,6 @@ impl Open {
             true if !is_held => self.report(Input::Hold),
             false if is_held => self.report(Input::Release),
             _ => {}
-        }
-        if self.agent.agent().status() == Status::Failed
-            && let Some(turn) = handover.turn_to_resume(&host, self.id)
-        {
-            self.report(Input::Resume { turn });
         }
     }
 
@@ -1078,9 +1079,9 @@ impl Open {
                 }
                 _ => None,
             };
-            if let Event::TurnEnded { turn, end, .. } = &event {
+            if let Event::TurnEnded { end, .. } = &event {
                 let host = &self.host;
-                host.handover.turn_ended(host, self.id, *turn, end);
+                host.handover.turn_ended(host, self.id, end);
                 if let TurnEnd::Failed(failure) = end
                     && failure.kind == FailureKind::SignInNeeded
                 {
