@@ -512,7 +512,7 @@ impl Job {
             Self::Act { answer, .. } => answer.send(hub, Err(fault.clone())),
             Self::UseModel(_, reply)
             | Self::MoveTo(_, reply)
-            | Self::AllowAll(_, reply)
+            | Self::AllowAll { reply, .. }
             | Self::StopBackground { reply, .. } => {
                 Answer::Reply(reply).send(hub, Err(fault.clone()));
             }

@@ -386,7 +386,8 @@ impl Preferences {
                     .selected(is_on == allows_all)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let link = link.clone();
-                        this.try_to(async move { link.allow_all(HOST, Some(is_on)).await }, cx);
+                        let work = async move { link.allow_all(HOST, is_on, Some(is_on)).await };
+                        this.try_to(work, cx);
                     }))
             });
             let buttons = ButtonGroup::new(id).outline().small().children(buttons);

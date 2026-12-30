@@ -44,6 +44,7 @@ use sepulkit_desktop::{
 };
 use sepulkit_link::{
     client::{Failure, NOT_WELCOME, Options, Patience, Target, Watched},
+    extension::SessionExtra,
     remote::{
         invitation::Invitation,
         known::{self, Known},
@@ -69,7 +70,7 @@ use self::{
 use crate::{
     desk::Desk,
     list::{self, Wanted},
-    message::{self, Alerts, Connection, Notice, Order, Pairing, Show},
+    message::{self, Alerts, AllowsAll, Connection, Notice, Order, Pairing, Show},
     pace::Pace,
     panel::Panel,
     talk::{Talk, Trouble},
@@ -607,17 +608,18 @@ impl Core {
                 session,
                 question,
                 ticket,
-                allow,
+                answer,
             } => {
                 let Some(talk) = self.looked_at(&session) else {
                     return;
                 };
-                if !talk.answer(question, ticket, allow, Instant::now()) {
+                if !talk.answer(question, ticket, answer, Instant::now()) {
                     let text = "The question has changed, so your answer didn't count. Have a \
                                 look at it again.";
                     self.tell(Show::Problem { text: text.into() });
                 }
             }
+            Order::AskAgain { session } => self.ask_again(&session),
             Order::Stop { session } => {
                 if let Some(talk) = self.looked_at(&session) {
                     talk.stop();
@@ -917,6 +919,7 @@ impl Core {
                 }
                 News::About => {
                     self.hosts_news.note();
+                    self.tell_around(id);
                     self.note_talks(id);
                     self.settle(id);
                     if self.host(id).is_some_and(|host| host.waiting.is_some()) {
@@ -1168,7 +1171,11 @@ impl Core {
             Want::ReadForSearch(_) | Want::Image(_) | Want::Open(_) | Want::Look(_) => {}
             want => {
                 let action = want.action();
-                let is_change = action.is_some();
+                let all = match &want {
+                    Want::ApproveAll { call, .. } => Some(call.clone()),
+                    _ => None,
+                };
+                let is_change = action.is_some() || all.is_some();
                 let refusal = host.refusal(Instant::now());
                 if let Some(refusal) = refusal.filter(|_| is_change) {
                     return talk.failed(&want, refusal);
@@ -1177,11 +1184,13 @@ impl Core {
                     Want::LoadOlder { cursor } => Some(cursor.clone()),
                     _ => None,
                 };
+                let (on, name) = (start::own_choice(host, true), session.session.clone());
                 let work = async move {
-                    match (action, cursor) {
-                        (Some(action), _) => link.dispatch(&chat, &action).await.map(drop),
-                        (None, Some(cursor)) => link.load_older(&chat, &cursor).await,
-                        (None, None) => link.sign_in(None).await,
+                    match (action, cursor, all) {
+                        (Some(action), ..) => link.dispatch(&chat, &action).await.map(drop),
+                        (None, Some(cursor), _) => link.load_older(&chat, &cursor).await,
+                        (None, None, Some(call)) => link.answer_allow_all(&name, call, on).await,
+                        (None, None, None) => link.sign_in(None).await,
                     }
                 };
                 if is_change {
@@ -1394,7 +1403,8 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 fn set_around(talk: &mut Talk, host: &Host) {
     let models = host.models.iter();
     let models = models.map(|model| (model.id.clone(), model.name.clone()));
-    talk.set_around(host.place(), !host.can_change(), models.collect());
+    let (is_view_only, offers_all) = (!host.can_change(), host.can_allow_all());
+    talk.set_around(host.place(), is_view_only, offers_all, models.collect());
 }
 
 fn show_host(host: &Host, ear: Option<&Ear>, is_locked_out: bool, now: Instant) -> message::Host {
@@ -1494,14 +1504,16 @@ fn about(
     let project = entry.map(|entry| entry.project.name.clone());
     let turn = chat.and_then(|chat| Some(chat.active_turn.as_ref()?.id.clone()));
     let can_change = host.can_change();
+    // This one can be different from all others, so before it's there, nobody knows.
+    let allows_all = state.map_or(AllowsAll::No, |_| start::allows_all(host, &extra));
     let notes = Note::all(host, session, &talk.chat).into_iter();
     let notes = notes.filter(|note| can_change || !note.is_a_question());
+    let notes = notes.filter(|note| !talk.hidden.contains(&note.text(host.place())));
     let notes = notes.map(|note| message::Note {
-        text: note.text(host.place()),
+        text: start::text(&note, host.place(), allows_all),
         is_obstacle: note.obstacle().is_some(),
         way: start::way(&note),
     });
-    let notes = notes.filter(|note| !talk.hidden.contains(&note.text));
     let choice = extra.model.as_ref();
     message::Talk {
         title: title.cloned().unwrap_or_default(),
@@ -1509,6 +1521,7 @@ fn about(
         place: host.place().unwrap_or_default().to_owned(),
         folder: folder.map(|folder| host.paths.show(folder)),
         is_trusted: extra.trusted,
+        allows_all,
         is_new: false,
         is_archived: entry.is_some_and(|entry| entry.is_archived),
         model: choice.map(|choice| describe(choice, host)),
@@ -1540,6 +1553,7 @@ fn about_new(host: &Host, desk: &Desk, start: &NewStart, now: Instant) -> messag
         place: host.place().unwrap_or_default().to_owned(),
         folder: folder.map(|folder| host.paths.show(folder)),
         is_trusted: folder.map(|folder| start.has_trusted || host.trusts(folder)),
+        allows_all: start::allows_all(host, &SessionExtra::default()),
         is_new: true,
         model: choice.as_ref().map(|choice| describe(choice, host)),
         choice: choice.map(|choice| start::describe_choice(&choice, host)),
@@ -1587,4 +1601,104 @@ fn waiting(chat: Option<&ChatState>, desk: Option<&Desk>) -> Vec<message::Waitin
         problem: sending.problem.clone(),
     });
     there.chain(here).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use sepulkit_desktop::link::Link;
+    use sepulkit_link::devices::Rights;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::rows::Content;
+
+    /// A computer says this about "Allow all", for all sessions and for the one on the screen, unless
+    /// that hasn't arrived yet. Returns whether a question there offers it, and what the conversation
+    /// says.
+    fn shown(
+        rights: Rights,
+        for_all: Option<bool>,
+        session: Option<Option<bool>>,
+    ) -> (bool, AllowsAll) {
+        let key = SessionKey::new(&HostId::nobody(), "ahp-session:/a");
+        let device = Device {
+            name: "server".into(),
+            rights,
+            seen: None,
+            is_paired: true,
+            address: None,
+        };
+        let mut host = Host::there(key.host.clone(), Link::to_nowhere(), device);
+        let mut state = json!({
+            "instance": "018f0000-0000-7000-8000-000000000000", "version": "1", "process": 1,
+            "signIn": { "state": "unknown" }, "trustedFolders": [],
+        });
+        let mut extra = json!({ "trusted": false });
+        // Whoever doesn't know it doesn't say anything about it.
+        for (about, said) in [(&mut state, for_all), (&mut extra, session.flatten())] {
+            if let Some(is_on) = said {
+                about["allowsAll"] = is_on.into();
+            }
+        }
+        host.take(Update::About(serde_json::from_value(state).unwrap()));
+        let at = "2026-06-10T12:00:00Z";
+        if session.is_some() {
+            let session: Value = json!({
+                "provider": "sepulkit", "title": "A", "status": 1, "lifecycle": "ready",
+                "activeClients": [], "chats": [], "_meta": { "sepulkit": extra },
+            });
+            host.take(Update::Session {
+                session: key.session.clone(),
+                state: serde_json::from_value(session).unwrap(),
+            });
+        }
+        let call = json!({
+            "status": "pending-confirmation", "toolCallId": "1", "toolName": "shell",
+            "displayName": "shell", "invocationMessage": "Run x", "confirmationTitle": "Why",
+            "toolInput": json!({ "command": "x" }).to_string(),
+        });
+        let chat: ChatState = serde_json::from_value(json!({
+            "resource": key.chat(), "title": "Chat", "status": 1, "modifiedAt": at, "turns": [],
+            "activeTurn": {
+                "id": "t", "startedAt": at,
+                "message": { "text": "Go", "origin": { "kind": "user" } },
+                "responseParts": [{ "kind": "toolCall", "toolCall": call }],
+            },
+        }))
+        .unwrap();
+        let mut talk = Talk::new(key.clone(), key.chat(), None);
+        talk.is_open = true;
+        talk.arrived(None, &chat);
+        set_around(&mut talk, &host);
+        let now = Instant::now();
+        let rows = talk.take_rows(Some(&chat), now).unwrap().changes;
+        let mut rows = rows.iter().flat_map(|change| &change.rows);
+        let offers = rows.find_map(|row| match row.content {
+            Content::Choice { offers_all, .. } => Some(offers_all),
+            _ => None,
+        });
+        let about = about(Some(&host), None, &talk, None, now);
+        (offers.unwrap(), about.allows_all)
+    }
+
+    #[test]
+    fn a_question_only_offers_what_its_computer_can_do() {
+        use AllowsAll::{Everywhere, Here, No};
+        use Rights::{Full, ViewOnly};
+        for (rights, for_all, session, expected) in [
+            // It has an older version of Sepulkit.
+            (Full, None, Some(None), (false, No)),
+            (Full, Some(false), Some(None), (true, No)),
+            (Full, Some(false), Some(Some(true)), (true, Here)),
+            (Full, Some(true), Some(None), (true, Everywhere)),
+            (Full, Some(true), Some(Some(true)), (true, Everywhere)),
+            (Full, Some(true), Some(Some(false)), (true, No)),
+            // Maybe it's an exception.
+            (Full, Some(true), None, (true, No)),
+            (ViewOnly, Some(false), Some(Some(true)), (false, Here)),
+        ] {
+            let shown = shown(rights, for_all, session);
+            assert_eq!(shown, expected, "{rights:?} {for_all:?} {session:?}");
+        }
+    }
 }

@@ -221,6 +221,12 @@ class Conversation(
     /** Whether the questions can be answered, by the row with their buttons. */
     val ready = mutableStateMapOf<Int, Ready>()
 
+    /**
+     * How much of such a row, from its end, isn't about the question itself, in pixels. Nobody has to see
+     * that before they answer.
+     */
+    val apart = mutableStateMapOf<Int, Int>()
+
     /** What's on the screen. */
     val list = LazyListState()
 
@@ -259,6 +265,7 @@ class Conversation(
     fun clear() {
         rows.clear()
         ready.clear()
+        apart.clear()
         about = null
         viewed = null
     }
@@ -396,8 +403,11 @@ class Conversation(
     fun watch(seen: Order.Watch) = send(seen)
 
     /** The [ticket] says which version of the question the user has seen. Another one doesn't count. */
-    fun answer(question: Int, ticket: Int, allow: Boolean) =
-        send(Order.Answer(key, question, ticket, allow))
+    fun answer(question: Int, ticket: Int, answer: Answer) =
+        send(Order.Answer(key, question, ticket, answer))
+
+    /** Not everything is allowed here any more. */
+    fun askAgain() = send(Order.AskAgain(key))
 
     /**
      * Shows an image in full size, and those that belong to it beside it: all that the prompt or the

@@ -2,9 +2,14 @@ package io.github.rumukh.sepulkit
 
 import android.app.Application
 import androidx.compose.foundation.layout.Box
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertHasNoClickAction
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.dragAndDrop
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -15,6 +20,8 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.navigation3.runtime.NavKey
 import io.github.rumukh.sepulkit.ui.CommandDialogs
 import io.github.rumukh.sepulkit.ui.ConversationScreen
@@ -27,6 +34,7 @@ import io.github.rumukh.sepulkit.ui.Theme
 import io.github.rumukh.sepulkit.ui.Words
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -215,6 +223,112 @@ class ConversationTest {
         compose.mainClock.advanceTimeBy(1_000)
         compose.onNodeWithText("Yes, do it").performClick()
         assertEquals(listOf(0L, 1L), answers())
+    }
+
+    /** It's about more than one question, so a finger that misses the other two mustn't hit it. */
+    @Test
+    fun `nobody allows everything by mistake`() {
+        val orders = mutableListOf<Order>()
+        val told = scene("question")
+        val session = (told.first() as Show.Talk).session
+        val phone = phone(told, orders)
+        val choice = phone.conversation(session).rows.first { it.content is Content.Choice }.id
+        compose.setContent { Theme { ConversationScreen(phone, session, null, {}, {}, {}, {}) } }
+        val (allow, deny, all) =
+            listOf("Allow on server", "Deny", "Allow all in this session").map(compose::onNodeWithText)
+        val others = maxOf(allow.getBoundsInRoot().bottom, deny.getBoundsInRoot().bottom)
+        assertTrue(all.getBoundsInRoot().top - others >= 24.dp)
+
+        // Nobody has read it yet.
+        all.assertIsNotEnabled()
+        compose.runOnIdle { phone.take(Show.Ready(session, choice, Ready.Now(3))) }
+        compose.mainClock.advanceTimeBy(1_000)
+        all.performClick()
+        val answers = orders.filterIsInstance<Order.Answer>()
+        assertEquals(listOf(Order.Answer(session, choice, 3, Answer.AllowAll)), answers)
+    }
+
+    /**
+     * With large text, not all of it fits on a small phone that lies on its side. Whoever sees yes and no
+     * can still answer, and nobody can hit what they only see a part of.
+     */
+    @Config(qualifiers = "w640dp-h360dp-land-420dpi")
+    @Test
+    fun `there's room for an answer on every screen`() {
+        val orders = mutableListOf<Order>()
+        val told = scene("question")
+        val session = (told.first() as Show.Talk).session
+        val phone = phone(told, orders)
+        val conversation = phone.conversation(session)
+        val (index, choice) = conversation.rows.withIndex().first { it.value.content is Content.Choice }
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                Theme { ConversationScreen(phone, session, null, {}, {}, {}, {}) }
+            }
+        }
+        // A long question goes to its start.
+        compose.mainClock.advanceTimeBy(1_000)
+        val ready = Show.Ready(session, choice.id, Ready.Now(3))
+        compose.runOnIdle { phone.take(ready) }
+        val list = conversation.list
+        val scroll = { offset: Int ->
+            compose.runOnIdle {
+                conversation.follows = false
+                list.requestScrollToItem(index, offset)
+            }
+            compose.waitForIdle()
+        }
+        scroll(0)
+        val size = list.layoutInfo.visibleItemsInfo.first { it.key == choice.id }.size
+        val all = compose.onNodeWithText("Allow all in this session")
+        val look = {
+            for ((hidden, counts) in listOf(conversation.apart[choice.id]!! / 2 to false, 0 to true)) {
+                scroll(size - hidden - list.layoutInfo.viewportEndOffset)
+                // It has just moved to where a finger may be.
+                all.assertIsNotEnabled()
+                compose.mainClock.advanceTimeBy(1_000)
+                assertNotNull("$hidden", orders.filterIsInstance<Order.Watch>().last().buttons)
+                if (counts) all.assertIsEnabled() else all.assertIsNotEnabled()
+            }
+        }
+        look()
+        // Somebody comes back to it, and all rows come once more. On the screen, they're still the same.
+        val rows = told.filterIsInstance<Show.Rows>().first()
+        compose.runOnIdle {
+            phone.take(rows.copy(place = Place(choice.id, 0f)))
+            phone.take(ready)
+        }
+        compose.waitForIdle()
+        look()
+    }
+
+    /** Whoever can't change it has to know it as well. */
+    @Test
+    fun `everybody sees that nothing asks, and not everybody can change it`() {
+        val orders = mutableListOf<Order>()
+        val told = scene("reply")
+        val (session, about) = told.first() as Show.Talk
+        val phone = phone(told, orders)
+        compose.setContent { Theme { ConversationScreen(phone, session, null, {}, {}, {}, {}) } }
+        val say = { allowsAll: AllowsAll, onlyWatched: String? ->
+            val now = about.copy(allowsAll = allowsAll, onlyWatched = onlyWatched)
+            compose.runOnIdle { phone.take(Show.Talk(session, now)) }
+        }
+        val sign = compose.onNodeWithText("Allow all")
+        sign.assertDoesNotExist()
+        say(AllowsAll.Here, null)
+        sign.performClick()
+        compose.onNodeWithText("Ask me again").performClick()
+        assertEquals(1, orders.count { it == Order.AskAgain(session) })
+
+        say(AllowsAll.Here, "You can only watch.")
+        sign.assertExists().assertHasNoClickAction()
+        say(AllowsAll.Everywhere, null)
+        compose.onNodeWithText("in all sessions", substring = true).performClick()
+        compose.onNodeWithText("all sessions on server", substring = true).assertExists()
+        // Somebody has just done that there.
+        say(AllowsAll.No, null)
+        compose.onNodeWithText("Ask me in this session").assertDoesNotExist()
     }
 
     /** Nobody sees that the first tap has counted, because the computer has to answer first. */

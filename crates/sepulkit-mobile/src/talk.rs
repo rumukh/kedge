@@ -24,7 +24,7 @@ use sepulkit_transcript::{
 };
 
 use crate::{
-    message::{self, Change, Place, Ready, Seen},
+    message::{self, Answer, Change, Place, Ready, Seen},
     pace::Pace,
     parts, pictures, rows,
 };
@@ -279,10 +279,18 @@ impl Talk {
     }
 
     /// Everything that every row depends on.
-    pub fn set_around(&mut self, device: Option<&str>, is_view_only: bool, models: Models) {
+    pub fn set_around(
+        &mut self,
+        device: Option<&str>,
+        is_view_only: bool,
+        offers_all: bool,
+        models: Models,
+    ) {
         let changes = self.document.set_device(device);
         self.apply(&changes);
         let changes = self.document.set_view_only(is_view_only);
+        self.apply(&changes);
+        let changes = self.document.set_offers_all(offers_all);
         self.apply(&changes);
         let changes = self.document.set_models(models);
         self.apply(&changes);
@@ -768,7 +776,7 @@ impl Talk {
 
     /// The user has answered a question. Returns whether that counts: they have to have seen all of
     /// what it says now. Call [`Self::look`] before this.
-    pub fn answer(&mut self, question: u32, ticket: u32, allow: bool, now: Instant) -> bool {
+    pub fn answer(&mut self, question: u32, ticket: u32, answer: Answer, now: Instant) -> bool {
         let Some(key) = self.names.key(question) else {
             return false;
         };
@@ -787,9 +795,10 @@ impl Talk {
             return false;
         }
         let (turn, call) = (choice.turn.clone(), choice.call.clone());
-        self.decide(match allow {
-            true => Want::Approve { turn, call },
-            false => Want::Deny { turn, call },
+        self.decide(match answer {
+            Answer::Allow => Want::Approve { turn, call },
+            Answer::AllowAll => Want::ApproveAll { turn, call },
+            Answer::Deny => Want::Deny { turn, call },
         });
         true
     }

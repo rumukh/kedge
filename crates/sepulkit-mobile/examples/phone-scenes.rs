@@ -99,6 +99,7 @@ fn draw(scene: &Scene) -> [Show; 2] {
     (scene.fill)(&mut chat);
     let mut document = Document::new(&chat.state);
     document.set_device(Some("server"));
+    document.set_offers_all(true);
     document.set_shows_stop(false);
     let painter = Painter {
         extension: "costs".into(),

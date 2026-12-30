@@ -1,5 +1,5 @@
-//! New sessions, and what the user can choose for each one: its folder, whether they trust that, and
-//! its model.
+//! New sessions, and what the user can choose for each one: its folder, whether they trust that, its
+//! model, and whether it asks them.
 //!
 //! A new session is a conversation like any other, but its device only hears of it with the first
 //! prompt. Until then, what the user has chosen is a part of the draft, see [`Start`].
@@ -20,7 +20,7 @@ use sepulkit_link::extension::{SessionExtra, select_model, with_context};
 use tokio::time::sleep;
 
 use super::Core;
-use crate::message::{self, Choice, Folders, Model, Show, Way};
+use crate::message::{self, AllowsAll, Choice, Folders, Model, Show, Way};
 
 /// If a device says faster than this what's in a folder, nobody has to read that it's coming.
 const PATIENCE: Duration = Duration::from_millis(400);
@@ -258,6 +258,19 @@ impl Core {
         talk.about.note();
     }
 
+    /// Everything is allowed here, and the user doesn't want that any more.
+    pub(super) fn ask_again(&self, session: &SessionKey) {
+        let Some(host) = self.host(&session.host) else {
+            return;
+        };
+        if let Some(text) = host.refusal(Instant::now()) {
+            return self.tell(Show::Problem { text });
+        }
+        let (link, session) = (host.link.clone(), session.session.clone());
+        let on = own_choice(host, false);
+        self.try_to(async move { link.allow_all(&session, false, on).await });
+    }
+
     pub(super) fn use_model(&mut self, session: &SessionKey, choice: &Choice) {
         let mut model = select_model(&choice.model, choice.level.as_deref());
         if let Some(context) = &choice.context {
@@ -373,6 +386,36 @@ pub(super) fn describe_choice(choice: &ModelSelection, host: &Host) -> Choice {
     }
 }
 
+pub(super) fn allows_all(host: &Host, session: &SessionExtra) -> AllowsAll {
+    match (host.allows_all_in(session), host.allows_all()) {
+        (false, _) => AllowsAll::No,
+        (true, false) => AllowsAll::Here,
+        (true, true) => AllowsAll::Everywhere,
+    }
+}
+
+/// What the user has to say about a session to have everything allowed there, or not. If it's like that in
+/// all of them, that's nothing, so the switch for all goes on counting there.
+pub(super) fn own_choice(host: &Host, allows_all: bool) -> Option<bool> {
+    (allows_all != host.allows_all()).then_some(allows_all)
+}
+
+/// What a note says. If nothing asks the user anyway, trust is only about what the agent follows.
+pub(super) fn text(note: &Note, place: Option<&str>, allows_all: AllowsAll) -> String {
+    let (folder, sessions) = match (note, allows_all) {
+        (Note::Untrusted(folder), AllowsAll::Here) => (folder, "in this session"),
+        (Note::Untrusted(folder), AllowsAll::Everywhere) => (folder, "in all sessions"),
+        _ => return note.text(place),
+    };
+    let on = place.map(|place| format!(" on {place}"));
+    format!(
+        "Do you trust what's in \"{}\"{}? If you do, the agent follows its instructions. If you don't, it \
+         doesn't. It never asks you before it does something, because you allow all {sessions}.",
+        folder.name(),
+        on.unwrap_or_default()
+    )
+}
+
 /// What another level costs, if the model then has to read everything again.
 pub(super) fn price(extra: &SessionExtra) -> Option<String> {
     let price = extra.cost_of_new_level.as_ref()?;
@@ -391,7 +434,8 @@ pub(super) fn before_start(host: &Host, start: &Start) -> Option<message::Note> 
     let (text, way) = match &host.about {
         Some(_) => {
             let question = Note::Untrusted(folder.clone());
-            (question.text(host.place()), Way::Trust)
+            let allows_all = allows_all(host, &SessionExtra::default());
+            (text(&question, host.place(), allows_all), Way::Trust)
         }
         None => {
             let place = host.place().unwrap_or("the device");

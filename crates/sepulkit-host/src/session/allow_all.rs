@@ -9,8 +9,12 @@
 
 use std::mem;
 
-use sepulkit_core::{agent::Input, id::GrantId};
+use sepulkit_core::{
+    agent::{Input, Refusal},
+    id::{ExecutionId, GrantId},
+};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::{
     Job,
@@ -103,11 +107,21 @@ impl Host {
 
 impl Open {
     /// The user says it for this session. `None` means that it goes by what counts for all of them.
+    ///
+    /// With a `call`, that's how they answer the question about it. From another device, it may have
+    /// been on its way for long. If they've said no here in the meantime, that's what counts. Otherwise,
+    /// it's a yes, also if something else counts for all of them than when they've said it.
     pub fn allow_all(
         &mut self,
         on: Option<bool>,
+        call: Option<&str>,
         by: Option<GrantId>,
     ) -> Result<Accepted, Trouble> {
+        let on = match (call, on) {
+            (Some(call), _) if !self.asks_about(call) => return Err(Refusal::NotOpen.into()),
+            (Some(_), None | Some(true)) => (!self.host.allows_all()).then_some(true),
+            (_, on) => on,
+        };
         let said = on.map(|on| AllowAll { on, by });
         let before = mem::replace(&mut self.marks.allow_all, said);
         if before == said {
@@ -120,6 +134,13 @@ impl Open {
         tracing::info!(session = %self.id, ?on, by_device = by.is_some(), "what's allowed in a session");
         self.look_at_allow_all();
         Ok(Accepted::Done)
+    }
+
+    /// Whether the user still has to decide about this call.
+    fn asks_about(&self, call: &str) -> bool {
+        let questions = self.agent.agent().questions();
+        let call = Uuid::try_parse(call).map(ExecutionId);
+        call.is_ok_and(|call| questions.iter().any(|question| question.id == call))
     }
 
     /// Tells the agent if something else counts than before.
