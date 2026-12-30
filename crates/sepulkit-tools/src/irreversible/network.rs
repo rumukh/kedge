@@ -218,7 +218,12 @@ pub fn built(name: &str, arguments: &[String]) -> Option<String> {
     let is = |verbs: &str| verbs.split(' ').any(|it| it == verb);
     let has = |option| find_option(arguments, option).is_some();
     // `pip install -e .`
-    let is_about_folder = || arguments.iter().any(|it| it.starts_with('.'));
+    let is_about_folder = || {
+        const VALUES: &str = "-r --requirement -c --constraint -t --target --prefix -i -f";
+        let given = plain(arguments, VALUES).into_iter();
+        let mut given = given.chain(values(arguments, &["-e", "--editable"]));
+        given.any(|it| it.starts_with('.'))
+    };
     let runs = match name {
         "venv" | "virtualenv" => {
             return plain(arguments, "-p --python --prompt").into_iter().next();
@@ -331,6 +336,7 @@ pub fn started_files(name: &str, arguments: &[String]) -> Vec<String> {
     };
     let starts = match name {
         "java" => return values(arguments, &["-jar", "-cp", "-classpath"]),
+        _ if opens(name) => true,
         "dpkg" => has(&["-i", "--install", "--unpack"]),
         "rpm" => installs_rpm(arguments),
         "pacman" => has(&["-U", "--upgrade"]),
@@ -339,6 +345,12 @@ pub fn started_files(name: &str, arguments: &[String]) -> Vec<String> {
     };
     let given = arguments.iter().filter(|_| starts);
     given.cloned().collect()
+}
+
+/// Whether a program opens whatever it gets. What can run does so then.
+pub fn opens(name: &str) -> bool {
+    const OPENING: &str = "invoke-item [diagnostics.process]::start explorer start open xdg-open";
+    OPENING.split(' ').any(|it| it == name)
 }
 
 /// `apt install` and `yum localinstall`

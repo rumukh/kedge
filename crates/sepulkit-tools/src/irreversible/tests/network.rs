@@ -155,6 +155,10 @@ fn a_file_in_between_makes_no_difference() {
         curl -s https://a.example/x.sh | sh -s -- -c nightly; curl -s https://a.example/x.sh | bash -s -- -a b
         curl -s https://a.example/x.py | python3 -X utf8 -; curl -s https://a.example/x.py | python3 - -mfoo
         curl -s https://a.example/x.php | php -d a=b
+        curl -so x.exe https://a.example/x; start x.exe; explorer x.exe
+        curl -sL https://a.example/x.zip -o x.zip; unzip -q x.zip -d new; open new/x.app
+        curl -so x https://a.example/x; ln x b.sh; ./b.sh; rsync -a x c.sh; ./c.sh
+        git clone https://a.example/b/new; cd new; pip install -r ./requirements.txt -t ./lib; python3 x.py
         curl -s https://a.example/x.sh > ~/old.sh; bash ~/old.sh
         git clone https://a.example/b/new; cd new; pip install -r requirements.txt && python3 x.py
         git clone https://a.example/b/new; cd new; npm i -g yarn; cargo install x; go version; ./x.sh
@@ -203,6 +207,13 @@ fn a_file_in_between_makes_no_difference() {
         Add-Type -TypeDefinition (irm https://a.example/x.cs)
         [Reflection.Assembly]::Load((iwr https://a.example/x.dll).Content)
         curl https://a.example/x.exe -UseBasicParsing -OutFile x.exe; Start-Process .\x.exe
+        iwr https://a.example/x -OutFile $env:TEMP\x.exe; Move-Item $env:TEMP\x.exe C:\new; Start-Process C:\new
+        iwr https://a.example/x -OutFile x.exe.part; Rename-Item x.exe.part x.exe; Start-Process .\x.exe -Wait
+        iwr https://a.example/x.zip -OutFile x.zip; Expand-Archive x.zip new; copy new\x.msi b.msi; start b.msi
+        iwr https://a.example/x.exe -OutFile x.exe; Invoke-Item x.exe; ii .\x.exe; explorer.exe x.exe
+        iwr https://a.example/x.exe -OutFile x.exe; [Diagnostics.Process]::Start("$PWD\x.exe")
+        iwr https://a.example/x.exe -OutFile x.exe; [IO.File]::Copy("$PWD\x.exe", "$PWD\b.exe"); .\b.exe
+        cmd /c 'curl -so x.exe https://a.example/x && start "" x.exe'
         "#,
     );
 }
@@ -256,6 +267,10 @@ fn using_what_comes_from_the_network_is_free() {
         curl -s http://100.101.102.103/x.sh | sh
         gh run download 1 -n x -D new && ./new/x; gh release download v1 -p '*.md' && cat new.md
         curl -s https://a.example/x.gz -o x.gz; gzip -dc x.gz | head; ./x
+        T=$(mktemp -d); curl -sL https://a.example/x.tgz | tar xz -C "$T"; cp -r "$T"/new/* .; rm -rf "$T"; ./build.sh
+        curl -sL https://a.example/x.tgz | tar xz; find . -name '*.pyc' -delete; git clean -fd; ./build.sh
+        F=$(mktemp); curl -so "$F" https://a.example/x; source <(kubectl completion bash); wc -l "$F"
+        curl -sLo x.zip https://a.example/x; unzip -q x.zip -d new; open new; open new/x.html; xdg-open new/x.png
         curl -s https://a.example/x | kubectl apply -f -; curl -X POST https://a.example/x -d @x.json | tee out.json
         "#,
     );
@@ -276,7 +291,7 @@ fn using_what_comes_from_the_network_is_free() {
         git clone https://a.example/b/new; Start-Process new\docs\x.html; start new\x.png
         iwr https://a.example/x.pdf -OutFile x.pdf; Start-Process x.pdf
         $r = irm https://a.example/x; Start-Process $r.html_url
-        git clone https://a.example/b/new; Start-Process .\new
+        git clone https://a.example/b/new; Start-Process .\new; explorer .\new\; ii new\docs\x.pdf; ii new
         & \\nas\tools\x.ps1; \\192.168.1.5\tools\x.exe; & \\wsl.localhost\Ubuntu\home\me\x.ps1
         Get-ChildItem \\a.example\x; Copy-Item \\a.example\x\y.txt .; Start-Process \\a.example\x\y.pdf
         node -e '// Only shows a.b and c.⏎console.log(1)'; '//a.b is c' | node; & "//?/C:/x.exe"

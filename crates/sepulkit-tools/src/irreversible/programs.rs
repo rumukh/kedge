@@ -137,6 +137,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("iex", "invoke-expression"),
     ("icm", "invoke-command"),
     ("saps start", "start-process"),
+    ("ii", "invoke-item"),
     ("irm", "invoke-restmethod"),
     ("iwr", "invoke-webrequest"),
     ("ni", "new-item"),

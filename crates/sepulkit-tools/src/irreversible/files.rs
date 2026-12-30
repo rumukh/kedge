@@ -537,7 +537,15 @@ pub fn moved(name: &str, arguments: &[String], input: &[String]) -> Vec<Moved> {
 pub fn duplicated(name: &str, arguments: &[String]) -> Option<Moved> {
     let mut is_itself = false;
     let (mut from, to) = match name {
-        "cp" | "install" => {
+        "[io.file]::copy" => (
+            arguments.iter().take(1).cloned().collect(),
+            arguments.get(1).cloned(),
+        ),
+        "rsync" => (
+            plain(arguments, "-e -f --rsh --filter --exclude --include"),
+            None,
+        ),
+        "cp" | "install" | "ln" => {
             let values = "-t -S -m -o -g --target-directory --mode --suffix";
             let to = value(arguments, &["-t", "--target-directory"]);
             (plain(arguments, values), to)

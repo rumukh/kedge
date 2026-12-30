@@ -1038,7 +1038,7 @@ impl<'a> Walker<'a> {
                             self.remember(&file, &[text], false);
                             vec![file]
                         }
-                        None => unknown(),
+                        None => vec!["/dev/fd/62".into()],
                     }
                 }
                 Piece::Unknown(parts) => {
@@ -1572,9 +1572,9 @@ impl<'a> Walker<'a> {
             }
             for (harm, path) in harms(&name, &line, input) {
                 self.judge(harm, shown, &path)?;
-                if harm == Harm::Deletes && !self.state.is_contained {
-                    // `x/*`
-                    let path = path.trim_end_matches(['/', '*', UNKNOWN]);
+                let path = path.strip_suffix("/*").unwrap_or(&path);
+                let is_known = !path.is_empty() && !path.contains([UNKNOWN, '*', '?', '[']);
+                if harm == Harm::Deletes && is_known && !self.state.is_contained {
                     self.files.gone.push(self.place(path));
                 }
             }
@@ -1644,7 +1644,9 @@ impl<'a> Walker<'a> {
             // `//a.example@SSL/x`
             let end = path[2..].find('/').map_or(path.len(), |at| at + 2);
             let folder = path[..end].to_owned();
-            if self.unpacked_with(&folder).is_none() && !self.state.is_contained {
+            if self.left.get() == 0 || self.state.is_contained {
+                return;
+            } else if self.unpacked_with(&folder).is_none() {
                 let mark = self.mark_for(computer.into());
                 self.files.unpacked.push((folder, mark));
             }
@@ -1674,8 +1676,11 @@ impl<'a> Walker<'a> {
 
     /// The folder from the network that a path is in, and its mark.
     fn unpacked_with(&self, path: &str) -> Option<&(String, String)> {
-        let mut folders = self.files.unpacked.iter().rev();
-        let found = folders.find(|(folder, _)| is_in(folder, path));
+        let unpacked = &self.files.unpacked;
+        if unpacked.is_empty() || !self.spend(unpacked.len() * ORIGIN) {
+            return None;
+        }
+        let found = unpacked.iter().rfind(|(folder, _)| is_in(folder, path));
         found.filter(|(_, text)| !text.is_empty())
     }
 
@@ -1689,6 +1694,7 @@ impl<'a> Walker<'a> {
 
     /// What's at a place, if the script hasn't deleted that.
     fn is_still(&self, place: &str) -> Kind {
+        self.spend(self.files.gone.len() * ORIGIN);
         match self.files.gone.iter().any(|gone| is_in(gone, place)) {
             true => Kind::Nothing,
             false => self.places.look(Path::new(place)).kind,
@@ -1800,7 +1806,8 @@ impl<'a> Walker<'a> {
         let has_folder = program.contains(['/', '\\']);
         let loaded = self.files.loaded.iter().filter(|_| !has_folder);
         let mut files: Vec<String> = loaded.filter(is_it).cloned().collect();
-        files.extend(network::started_files(name, arguments));
+        let started = network::started_files(name, arguments).into_iter();
+        files.extend(started.filter(|it| !network::opens(name) || !self.is_only_shown(it)));
         let text = self.loaded_text(&files);
         let text = text.or_else(|| Some(self.mark_for(network::started_from(name, arguments)?)));
         // The program itself can be an argument, too.
@@ -1826,15 +1833,14 @@ impl<'a> Walker<'a> {
     /// Whether only something is shown if that's started: a document, a folder, or an address from the
     /// network.
     fn is_only_shown(&self, file: &str) -> bool {
-        let place = self.place(file);
+        let place = self.place(file.trim_end_matches(['/', '\\']));
         let is_address = network::number_of(file).is_some();
+        // What has only got another name is in both lists.
+        let is_file = self.files.texts.contains_key(&place);
+        let is_folder = || self.files.unpacked.iter().any(|(it, _)| *it == place);
         network::is_document(file)
             || is_address && self.text_of(&place).is_none()
-            || self
-                .files
-                .unpacked
-                .iter()
-                .any(|(folder, _)| *folder == place)
+            || !is_file && is_folder()
     }
 
     /// Judges what code does, as far as it says that itself.

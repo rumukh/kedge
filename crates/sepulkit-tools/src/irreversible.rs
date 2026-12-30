@@ -444,7 +444,8 @@ type Open = (usize, fn(Vec<Step>) -> Step);
 /// Everything that has started ends here.
 fn close(open: &mut Vec<Open>, steps: &mut Vec<Step>) {
     while let Some((start, kind)) = open.pop() {
-        let inside = steps.split_off(start);
+        // After a typo such as `a && && b`, there can be less than before.
+        let inside = steps.split_off(start.min(steps.len()));
         steps.push(kind(inside));
     }
 }
