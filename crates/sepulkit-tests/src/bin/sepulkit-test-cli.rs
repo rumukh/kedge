@@ -3,13 +3,19 @@
 use std::{
     env,
     fs::File,
+    panic::resume_unwind,
     path::Path,
     process::{self, ExitCode},
     sync::Arc,
+    thread,
 };
 
 use sepulkit_tests::{CLIENT_LOGS, hosts, needs_a_folder};
 use tracing::Level;
+
+/// On Windows, the first thread only has a small stack. This is even less, and the same everywhere, so
+/// the tests notice if something needs more there.
+const FIRST_STACK: usize = 128 << 10;
 
 fn main() -> ExitCode {
     needs_a_folder();
@@ -24,5 +30,8 @@ fn main() -> ExitCode {
             .with_writer(Arc::new(log))
             .init();
     }
-    sepulkit_cli::main()
+    let first = thread::Builder::new().stack_size(FIRST_STACK);
+    let first = first.spawn(sepulkit_cli::main);
+    let done = first.expect("there's room for a thread").join();
+    done.unwrap_or_else(|crash| resume_unwind(crash))
 }
