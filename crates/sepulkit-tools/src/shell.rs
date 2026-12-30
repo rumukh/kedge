@@ -6,7 +6,6 @@
 //! A call can also return before its command has ended, see [`ongoing`]. Then nothing carries over.
 
 use std::{
-    cell::RefCell,
     collections::BTreeMap,
     env,
     fmt::Write,
@@ -29,8 +28,9 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::{
-    AutomationCall, KnownAutomations, SESSION_MARK, ZONE_MARK, arguments, call_check, failure,
-    irreversible::{Found, Situation, why_ask},
+    AGENT_MARK, AutomationCall, KnownAutomations, SESSION_MARK, ZONE_MARK, arguments, call_check,
+    failure,
+    irreversible::{Found, Situation, Start, in_time, project, read_settings, why_ask},
     paths,
     process::{self, End, Finished, Limit, Stop, Variables, Watch},
     trust::{CurrentSettings, UNTRUSTED},
@@ -74,16 +74,6 @@ pub struct Shell {
     /// Those that go on without their calls.
     ongoing: Ongoing,
     automations: KnownAutomations,
-}
-
-/// Where a command would run, for the check.
-struct At<'a> {
-    session: SessionId,
-    project: &'a Path,
-    scratch: Option<&'a Path>,
-    folder: &'a Path,
-    variables: &'a Variables,
-    look: &'a dyn Fn(&Path) -> Found,
 }
 
 #[derive(Deserialize)]
@@ -238,98 +228,6 @@ impl Shell {
         self.interpreter.description
     }
 
-    fn why_ask(&self, call: &Call, place: &Workplace) -> Option<String> {
-        let mut variables = self.interpreter.variables().clone();
-        variables.change(&call.state.variables);
-        let at = At {
-            session: place.session,
-            project: &place.folder,
-            scratch: None,
-            folder: call.folder(),
-            variables: &variables,
-            look: &|path| Found::nothing(path),
-        };
-        if !place.trusted {
-            // Whoever allows this has to know what goes on after it. For that, nobody has to look at
-            // the folder, and nobody should.
-            let is_about_automations = call.command.contains("automation");
-            let more = is_about_automations.then(|| self.check_at(&call.command, &at));
-            let more = more.flatten().map(|more| format!(" {more}"));
-            return Some(format!("{UNTRUSTED}{}", more.unwrap_or_default()));
-        }
-        let scratch = paths::scratch(&place.scratch);
-        let at = At {
-            project: &paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone()),
-            scratch: scratch.as_deref(),
-            look: &Found::at,
-            ..at
-        };
-        self.check_at(&call.command, &at)
-    }
-
-    fn check_at(&self, command: &str, at: &At) -> Option<String> {
-        let calls = RefCell::new(Vec::new());
-        why_ask(
-            command,
-            &Situation {
-                language: LANGUAGE,
-                project: at.project,
-                scratch: at.scratch,
-                folder: at.folder,
-                variable: &|name| at.variables.get(name)?.to_str().map(Into::into),
-                own_settings: &self.own_settings.get(),
-                look: at.look,
-                automation: &|folder, is_remote, arguments| {
-                    let before: Vec<_> = calls.borrow().clone();
-                    calls.borrow_mut().push(arguments.to_vec());
-                    let call = AutomationCall {
-                        session: Some(at.session),
-                        project: at.project,
-                        folder,
-                        is_remote,
-                        arguments,
-                        before: &before,
-                    };
-                    // The host will run it, so it doesn't have the variables of the agent.
-                    let asks = self.automations.why_ask(&call, |command, folder| {
-                        self.check_at(
-                            command,
-                            &At {
-                                session: at.session,
-                                project: &paths::real(folder).unwrap_or_else(|_| folder.into()),
-                                scratch: None,
-                                folder,
-                                variables: self.interpreter.variables(),
-                                look: &Found::at,
-                            },
-                        )
-                    });
-                    asks.or_else(|| self.why_unclear(command, arguments))
-                },
-            },
-        )
-    }
-
-    /// Why `sepulkit automation` may do something else than what was checked.
-    fn why_unclear(&self, command: &str, arguments: &[String]) -> Option<String> {
-        // For another session, the command that looks first would run in another folder.
-        let named = command.to_uppercase();
-        let mut marks = [SESSION_MARK, ZONE_MARK].into_iter();
-        if let Some(mark) = marks.find(|mark| named.contains(mark)) {
-            return Some(format!(
-                "This is about automations and about `{mark}`, so Sepulkit can't tell in which session \
-                 or when they'd start an agent."
-            ));
-        }
-        let is_changed = |argument: &String| argument.is_empty() || argument.contains('"');
-        if arguments.iter().any(is_changed) && self.interpreter.changes_arguments(command) {
-            let reason = "This is about automations, and this PowerShell leaves out empty arguments and \
-                          splits others at quotation marks. So Sepulkit can't tell what it does.";
-            return Some(reason.into());
-        }
-        None
-    }
-
     pub fn automations(&self) -> &KnownAutomations {
         &self.automations
     }
@@ -398,9 +296,18 @@ impl Tool for Shell {
         if lines.next().is_some() {
             title.push_str(" ...");
         }
-        // If the check itself fails, it's better to ask than to run something nobody has looked at.
-        let why_ask = panic::catch_unwind(AssertUnwindSafe(|| self.why_ask(&call, place)));
-        let why_ask = why_ask.unwrap_or_else(|_| Some("Sepulkit couldn't check this.".into()));
+        let is_about_automations = call.command.contains("automation");
+        let (check, place) = (Check::new(self), place.clone());
+        let why_ask = match place.trusted {
+            true => in_time(move || check.trusted(&call, &place))?,
+            // Whoever allows this has to know what goes on after it.
+            false if is_about_automations => {
+                let more = in_time(move || check.untrusted(&call, &place))?;
+                let more = more.map(|more| format!("\n{more}"));
+                Some(format!("{UNTRUSTED}{}", more.unwrap_or_default()))
+            }
+            false => Some(UNTRUSTED.into()),
+        };
         Ok(call_check(&title, false, why_ask.as_deref()))
     }
 
@@ -526,6 +433,157 @@ impl Shell {
     }
 }
 
+/// Finds out why the user has to approve a command.
+struct Check {
+    interpreter: Arc<Interpreter>,
+    own_settings: Arc<CurrentSettings>,
+    automations: KnownAutomations,
+}
+
+/// Where a command would run.
+struct At<'a> {
+    session: SessionId,
+    /// What the agent may change as it likes.
+    project: &'a Path,
+    session_folder: &'a Path,
+    scratch: Option<&'a Path>,
+    folder: &'a Path,
+    variables: &'a Variables,
+    start: &'a Start,
+    /// Whether it's fine to look at the files there.
+    may_look: bool,
+}
+
+fn start(variables: &Variables) -> Start {
+    Start::of(&|name| variables.get(name)?.to_str().map(Into::into))
+}
+
+impl Check {
+    fn new(shell: &Shell) -> Self {
+        Self {
+            interpreter: Arc::clone(&shell.interpreter),
+            own_settings: Arc::clone(&shell.own_settings),
+            automations: shell.automations.clone(),
+        }
+    }
+
+    /// In a folder that the user trusts.
+    fn trusted(&self, call: &Call, place: &Workplace) -> Option<String> {
+        let mut variables = self.interpreter.variables().clone();
+        let start = start(&variables);
+        variables.change(&call.state.variables);
+        let scratch = paths::scratch(&place.scratch);
+        let session = paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone());
+        let at = At {
+            session: place.session,
+            project: &project(&session, place.trusted_folder.as_deref(), &start),
+            session_folder: &session,
+            scratch: scratch.as_deref(),
+            folder: call.folder(),
+            variables: &variables,
+            start: &start,
+            may_look: true,
+        };
+        self.why_ask(&call.command, &at)
+    }
+
+    /// The user has to approve it in any case, so this is only about what else they should know. Nobody
+    /// looks at the folder for that.
+    fn untrusted(&self, call: &Call, place: &Workplace) -> Option<String> {
+        let mut variables = self.interpreter.variables().clone();
+        let start = start(&variables);
+        variables.change(&call.state.variables);
+        let at = At {
+            session: place.session,
+            project: &place.folder,
+            session_folder: &place.folder,
+            scratch: None,
+            folder: call.folder(),
+            variables: &variables,
+            start: &start,
+            may_look: false,
+        };
+        self.why_ask(&call.command, &at)
+    }
+
+    fn why_ask(&self, command: &str, at: &At) -> Option<String> {
+        let session = at.session_folder;
+        why_ask(
+            command,
+            &Situation {
+                language: LANGUAGE,
+                project: at.project,
+                session,
+                scratch: at.scratch,
+                folder: at.folder,
+                variable: &|name| at.variables.get(name)?.to_str().map(Into::into),
+                start: at.start,
+                own_settings: &self.own_settings.get(),
+                look: &|path| match at.may_look {
+                    true => Found::from(session, path),
+                    false => Found::nothing(path),
+                },
+                read: &|path| at.may_look.then(|| read_settings(session, path))?,
+                automation: &|folder, is_remote, arguments, before| {
+                    let call = AutomationCall {
+                        session: Some(at.session),
+                        session_folder: session,
+                        folder,
+                        is_remote,
+                        arguments,
+                        before,
+                    };
+                    let look =
+                        |command: &str, folder: &Path| self.why_ask_look(command, folder, at);
+                    let asks = self.automations.why_ask(&call, look);
+                    asks.or_else(|| self.why_unclear(command, arguments))
+                },
+            },
+        )
+    }
+
+    /// The same for a command that looks first. The host will run it, so it doesn't have the variables of
+    /// the agent.
+    fn why_ask_look(&self, command: &str, folder: &Path, at: &At) -> Option<String> {
+        let variables = self.interpreter.variables();
+        let real = paths::real(folder).unwrap_or_else(|_| folder.into());
+        let at = At {
+            session: at.session,
+            project: match real == at.session_folder {
+                true => at.project,
+                false => &real,
+            },
+            session_folder: &real,
+            scratch: None,
+            folder,
+            variables,
+            start: &start(variables),
+            may_look: true,
+        };
+        self.why_ask(command, &at)
+    }
+
+    /// Why `sepulkit automation` may do something else than what was checked.
+    fn why_unclear(&self, command: &str, arguments: &[String]) -> Option<String> {
+        // For another session, the command that looks first would run in another folder.
+        let named = command.to_uppercase();
+        let mut marks = [SESSION_MARK, ZONE_MARK].into_iter();
+        if let Some(mark) = marks.find(|mark| named.contains(mark)) {
+            return Some(format!(
+                "This is about automations and about `{mark}`, so Sepulkit can't tell in which session \
+                 or when they'd start an agent."
+            ));
+        }
+        let is_changed = |argument: &String| argument.is_empty() || argument.contains('"');
+        if arguments.iter().any(is_changed) && self.interpreter.changes_arguments(command) {
+            let reason = "This is about automations, and this PowerShell leaves out empty arguments and \
+                          splits others at quotation marks. So Sepulkit can't tell what it does.";
+            return Some(reason.into());
+        }
+        None
+    }
+}
+
 struct StopOnDrop(Arc<Watched>);
 
 impl Drop for StopOnDrop {
@@ -594,6 +652,8 @@ impl Call {
     ) -> (bool, ToolOutcome) {
         let mut variables = self.state.variables.clone();
         own_programs.add_to_changes(&mut variables);
+        // Whatever another command has made of them.
+        variables.insert(AGENT_MARK.into(), Some("1".into()));
         variables.insert(SESSION_MARK.into(), Some(self.session.to_string()));
         variables.insert(ZONE_MARK.into(), self.time_zone.clone());
         let begun = Instant::now();

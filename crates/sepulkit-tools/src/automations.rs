@@ -17,7 +17,7 @@ pub struct AutomationCall<'a> {
     /// The session of the agent. An extension has none.
     pub session: Option<SessionId>,
     /// Where it works.
-    pub project: &'a Path,
+    pub session_folder: &'a Path,
     /// Where this command would run.
     pub folder: &'a str,
     /// Whether that's on another computer.

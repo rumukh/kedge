@@ -43,7 +43,7 @@ impl Automations for Check {
                 .to_zoned(zone_of(&host, call.session)),
             is_trusted: &|folder| {
                 // Nobody looks at another computer before the user has agreed to that.
-                sepulkit_paths::other_computer(folder, &[call.project]).is_none()
+                sepulkit_paths::other_computer(folder, &[call.session_folder]).is_none()
                     && files::real_path(folder).is_ok_and(|it| host.remembered.is_trusted(&it))
             },
         };
@@ -321,11 +321,11 @@ impl World<'_> {
         known: Option<&AutomationDefinition>,
     ) -> Folder {
         let of_session = |session: &str| match is_own(call, session) {
-            true => Folder::Here(call.project.to_owned()),
+            true => Folder::Here(call.session_folder.to_owned()),
             false => Folder::Elsewhere("in the folder of another session".into()),
         };
         if details.here || is_here {
-            return Folder::Here(call.project.to_owned());
+            return Folder::Here(call.session_folder.to_owned());
         }
         if let Some(session) = &details.session {
             return of_session(session);
@@ -374,7 +374,7 @@ mod tests {
         };
         let AutomationEffect { why_ask, look } = world.effect(&AutomationCall {
             session: Some(session),
-            project: Path::new(PROJECT),
+            session_folder: Path::new(PROJECT),
             folder: &format!("{PROJECT}/sub"),
             is_remote: false,
             arguments: &arguments,

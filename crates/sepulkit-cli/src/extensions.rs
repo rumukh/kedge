@@ -1,6 +1,6 @@
 //! What the user can do with extensions. Single commands and the talk both use these.
 
-use std::{fs, path::Path};
+use std::{fs, path::Path, time::Duration};
 
 use sepulkit_link::{
     client::Event as Happened,
@@ -250,7 +250,10 @@ pub async fn diff(link: &mut Link, name: &str, version: Option<u32>) -> Result<S
         None => String::new(),
         Some(before) => source(link, name, Some(before)).await?,
     };
-    let diff = TextDiff::from_lines(&old, &new);
+    // Very different versions can take long, and then a diff that isn't the shortest one will do.
+    let mut config = TextDiff::configure();
+    let config = config.timeout(Duration::from_secs(1));
+    let diff = config.diff_lines(&old, &new);
     let mut diff = diff.unified_diff();
     let before = match before {
         None => "nothing".to_owned(),

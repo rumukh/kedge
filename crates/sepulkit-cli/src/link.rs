@@ -332,10 +332,11 @@ impl Link {
         if self.is_patient {
             return None;
         }
+        let is_locked_out = |(_, problem): &(Instant, String)| problem == NOT_WELCOME;
         let outage = match self.there {
-            Some(_) => LONGEST_OUTAGE,
-            // It couldn't be started.
-            None => Duration::ZERO,
+            Some(_) if !self.no_host.as_ref().is_some_and(is_locked_out) => LONGEST_OUTAGE,
+            // It couldn't be started, or the other device doesn't want this one any more.
+            _ => Duration::ZERO,
         };
         let end = |problem: &Option<(Instant, String)>, patience| {
             let (since, problem) = problem.as_ref()?;
@@ -401,13 +402,15 @@ impl Link {
         }
     }
 
-    /// What the user should know about the connection after this.
+    /// What the user should know about the connection after this. If it makes no sense to go on, whoever
+    /// gives up says why.
     pub fn describe_connection(&mut self, event: &Event) -> Option<String> {
         let text = match event {
             Event::Lost { since } => match self.there() {
                 None => "The connection to the host is lost.".into(),
                 Some(name) => format!("No connection to {name} since {}.", work::clock(*since)),
             },
+            Event::NoHost(_) if self.check().is_err() => return None,
             Event::NoHost(problem) => format!("! {problem}"),
             Event::Connected {
                 restarted: true, ..

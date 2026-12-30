@@ -30,7 +30,7 @@ const TAKEN: &str = "\
     ctrl-shift-backspace ctrl-delete ctrl-up ctrl-shift-up alt-up alt-shift-up ctrl-down \
     ctrl-shift-down alt-down alt-shift-down ctrl-left ctrl-shift-left alt-shift-left ctrl-right \
     ctrl-shift-right alt-shift-right ctrl-home ctrl-shift-home ctrl-end ctrl-shift-end \
-    ctrl-pageup ctrl-pagedown f1 f2 alt-f4 alt-shift-f4 f6 f7 f8 f9 shift-f10 f11";
+    ctrl-pageup ctrl-pagedown f1 f2 f3 shift-f3 alt-f4 alt-shift-f4 f6 f7 f8 f9 shift-f10 f11";
 
 /// The same on a Mac. Text fields need other keys there, and the system does. `alt` with a character
 /// is missing here, because that always types something.
@@ -43,7 +43,7 @@ const TAKEN_ON_MAC: &str = "\
     ctrl-tab ctrl-shift-tab ctrl-backspace ctrl-shift-backspace alt-backspace ctrl-delete \
     alt-delete ctrl-up ctrl-shift-up alt-up alt-shift-up ctrl-down ctrl-shift-down alt-down \
     alt-shift-down ctrl-left ctrl-shift-left alt-left alt-shift-left ctrl-right ctrl-shift-right \
-    alt-right alt-shift-right f1 f2 f6 f7 f8 f9 shift-f10 f11";
+    alt-right alt-shift-right f1 f2 f3 shift-f3 f6 f7 f8 f9 shift-f10 f11";
 
 const IS_MAC: bool = cfg!(target_os = "macos");
 

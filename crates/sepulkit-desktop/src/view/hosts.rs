@@ -270,6 +270,8 @@ impl Hosts {
         }
         for id in changed {
             Self::tell(&id, vec![News::Device, News::List], cx);
+            // Once the two are paired again, it may hear that.
+            self.tell_seen(&id, cx);
         }
     }
 

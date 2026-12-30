@@ -38,7 +38,7 @@ pub struct Context<'a> {
     pub turn: u32,
     pub turn_id: &'a str,
     /// Everything that the user has opened or closed.
-    pub open: &'a HashSet<Key>,
+    pub open: Opened<'a>,
     pub closed: &'a HashSet<Key>,
     pub contents: &'a mut Contents,
     pub drawings: &'a Drawings,
@@ -46,6 +46,22 @@ pub struct Context<'a> {
     pub failure: Option<u32>,
     pub device: Option<&'a str>,
     pub is_view_only: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum Opened<'a> {
+    These(&'a HashSet<Key>),
+    /// Whoever looks for something doesn't care what's closed at the moment.
+    Everything,
+}
+
+impl Opened<'_> {
+    pub fn contains(self, key: &Key) -> bool {
+        match self {
+            Self::These(keys) => keys.contains(key),
+            Self::Everything => true,
+        }
+    }
 }
 
 /// How a part is found again.
@@ -84,7 +100,7 @@ pub struct Item {
 pub enum Kind {
     Text(Markdown),
     Thought(Thought),
-    Call(Box<Call>),
+    Call(Arc<Call>),
     Image {
         image: Image,
         /// The text before it shows it.
@@ -252,10 +268,14 @@ fn images_in_text(parts: &[ResponsePart]) -> Vec<(String, Image)> {
 
 impl Item {
     fn new(part_number: u32, id: Id, part: &ResponsePart, can_grow: bool) -> Self {
+        Self::of(part_number, id, Kind::new(part, can_grow))
+    }
+
+    fn of(part_number: u32, id: Id, kind: Kind) -> Self {
         Self {
             part: part_number,
             id,
-            kind: Kind::new(part, can_grow),
+            kind,
             rows: Vec::new(),
             stale: Some(0),
             has_changed: true,
@@ -266,6 +286,18 @@ impl Item {
             is_grouped: false,
             images: Vec::new(),
         }
+    }
+
+    /// The same part for another thread, without its rows. It takes no time, because it shares what's
+    /// long in there.
+    pub fn copy(&self) -> Self {
+        Self::of(self.part, self.id.clone(), self.kind.copy())
+    }
+
+    /// The rows in which an extension has drawn some text, as they are now.
+    pub fn drawn(&self) -> impl Iterator<Item = &Row> {
+        let rows = self.rows.iter().filter(|_| !self.subjects.is_empty());
+        rows.filter(|row| matches!(&*row.content, Content::View(view) if !view.texts().is_empty()))
     }
 
     /// Its rows have to be made again, because something else that they depend on has changed.
@@ -373,6 +405,11 @@ impl Item {
         )
     }
 
+    /// The names of the large contents that its rows are made of.
+    pub fn used(&self) -> &[Uri] {
+        &self.used
+    }
+
     pub fn uses(&self, content: &str) -> bool {
         self.used.iter().any(|used| used == content)
     }
@@ -397,7 +434,7 @@ impl Item {
             (Kind::Call(call), ResponsePart::ToolCall(part)) => {
                 let is_same = call.is(&part.tool_call);
                 if !is_same {
-                    **call = Call::new(&part.tool_call);
+                    *call = Arc::new(Call::new(&part.tool_call));
                 }
                 (!is_same).then_some(0)
             }
@@ -457,7 +494,7 @@ impl Item {
         }
     }
 
-    pub fn key(&self, turn: u32, place: Place) -> Key {
+    pub(super) fn key(&self, turn: u32, place: Place) -> Key {
         Key {
             turn,
             part: self.part,
@@ -798,7 +835,7 @@ impl Kind {
                 thought.update(part, can_grow);
                 Self::Thought(thought)
             }
-            ResponsePart::ToolCall(part) => Self::Call(Box::new(Call::new(&part.tool_call))),
+            ResponsePart::ToolCall(part) => Self::Call(Arc::new(Call::new(&part.tool_call))),
             ResponsePart::SystemNotification(part) => {
                 let extra = extension::from_meta(part.meta.as_ref()).unwrap_or(NoteExtra::Other);
                 let tone = match extra {
@@ -884,6 +921,41 @@ impl Kind {
             code,
             output: output.to_owned(),
         })
+    }
+
+    /// See [`Item::copy`].
+    fn copy(&self) -> Self {
+        match self {
+            Self::Text(text) => Self::Text(text.as_it_is()),
+            Self::Thought(thought) => Self::Thought(Thought {
+                text: thought.text.as_it_is(),
+                ..*thought
+            }),
+            Self::Call(call) => Self::Call(call.clone()),
+            Self::Image { image, is_in_text } => Self::Image {
+                image: image.clone(),
+                is_in_text: *is_in_text,
+            },
+            Self::Note(note, about) => Self::Note(note.clone(), *about),
+            Self::Ended {
+                title,
+                code,
+                output,
+            } => Self::Ended {
+                title: title.clone(),
+                code: *code,
+                output: output.clone(),
+            },
+            Self::Failure {
+                text,
+                needs_sign_in,
+                can_resume,
+            } => Self::Failure {
+                text: text.clone(),
+                needs_sign_in: *needs_sign_in,
+                can_resume: *can_resume,
+            },
+        }
     }
 
     /// For those that don't change on their own.

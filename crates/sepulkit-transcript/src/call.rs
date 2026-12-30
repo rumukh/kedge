@@ -44,6 +44,9 @@ const LONGEST_PROBLEM: usize = 300;
 /// How much a question says about why it's asked.
 const LONGEST_REASON: usize = 10_000;
 
+/// Stands for something that's still on its way.
+pub(crate) const LOADING: &str = "Loading…";
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Status {
     /// The model is still writing what it should do.
@@ -251,10 +254,16 @@ impl Call {
         }
         match self.tool {
             Tool::Command => "The agent wants to run a command".into(),
-            // The title says whether there's something that would be lost.
-            Tool::Edit if name(&self.state) != "write" => "The agent wants to change a file".into(),
+            // Only the title says whether there's something that would be lost. The name of the file comes
+            // below. In here, it could go on like something that Sepulkit says.
+            Tool::Edit => match self.title.split(' ').next() {
+                Some("Create") => "The agent wants to create a file".into(),
+                Some("Replace") => "The agent wants to replace a file".into(),
+                _ if name(&self.state) == "write" => "The agent wants to write a file".into(),
+                _ => "The agent wants to change a file".into(),
+            },
             Tool::Read => "The agent wants to read a file".into(),
-            Tool::Edit | Tool::Other => format!("The agent wants to do this: {}", self.title),
+            Tool::Other => format!("The agent wants to do this: {}", self.title),
         }
     }
 
@@ -595,7 +604,7 @@ impl Call {
                 let language = details.map(|_| Language::Json);
                 return body.add_code(Role::Values, &safe::code(text), language);
             }
-            Arguments::Coming => return body.add(Section::Input, note("Loading…")),
+            Arguments::Coming => return body.add(Section::Input, note(LOADING)),
             Arguments::Failed(why) => {
                 let text = format!("This couldn't be loaded: {why}");
                 return body.add(Section::Input, problem(&text));
@@ -678,7 +687,7 @@ impl Call {
                         continue;
                     }
                     match contents.get(&part.uri, part.nonce.as_deref(), part.size_hint) {
-                        Content::Coming => others.push(note("Loading…")),
+                        Content::Coming => others.push(note(LOADING)),
                         Content::Text(start, None) => add(&self.without_addresses(start)),
                         Content::Text(start, Some((missing, end))) => {
                             let (start, end) =

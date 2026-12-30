@@ -265,6 +265,11 @@ impl Remembered {
     pub fn is_trusted(&self, folder: &Path) -> bool {
         self.lock().trusted_folder(folder).is_some()
     }
+
+    /// See [`Memory::trusted_folder`].
+    pub fn trusted_folder(&self, folder: &Path) -> Option<PathBuf> {
+        self.lock().trusted_folder(folder).cloned()
+    }
 }
 
 impl Memory {

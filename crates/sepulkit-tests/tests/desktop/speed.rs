@@ -20,14 +20,15 @@ use std::{
     process::Command,
     rc::Rc,
     sync::{Arc, Mutex},
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
+use gpui_kit::App;
 use sepulkit_desktop::{
     host::News,
     sessions::By,
-    view::{app::after_paint, hosts::Changed},
+    view::{app::after_paint, hosts::Changed, pane::Pane},
 };
 use sepulkit_link::devices::Rights;
 use sepulkit_tests::{
@@ -37,7 +38,7 @@ use sepulkit_tests::{
 use serde_json::json;
 use tokio::{
     runtime::{self, Runtime},
-    sync::mpsc::unbounded_channel,
+    sync::mpsc::{UnboundedReceiver, unbounded_channel},
     time::sleep,
 };
 
@@ -285,6 +286,7 @@ pub fn play_measure() {
         opening(app, &format!("Session {COUNT}"), "the session with 800 MB").await;
         switching(app).await;
         typing(app).await;
+        finding(app).await;
         restarting(app).await;
         idle(app).await;
         app.press("ctrl-k");
@@ -436,14 +438,7 @@ pub async fn type_during(app: &mut Driver, what: &str, reply: String) {
             windows::press(window, b'X');
         }
     });
-    // Whoever holds up the UI thread also holds up this.
-    let (asked, mut asks) = unbounded_channel();
-    let clock = thread::spawn(move || {
-        while Instant::now() < stop {
-            thread::sleep(Duration::from_millis(3));
-            let _ = asked.send(Instant::now());
-        }
-    });
+    let (clock, mut asks) = ask_until(stop);
     let mut waits = Vec::new();
     while let Some(asked) = asks.recv().await {
         waits.push(asked.elapsed());
@@ -458,6 +453,75 @@ pub async fn type_during(app: &mut Driver, what: &str, reply: String) {
     app.press("ctrl-shift-backspace");
     app.until_chat("the end", |chat| chat.active_turn.is_none())
         .await;
+}
+
+/// Asks all the time. Whoever holds up the UI thread also holds up the answers.
+fn ask_until(stop: Instant) -> (JoinHandle<()>, UnboundedReceiver<Instant>) {
+    let (asked, asks) = unbounded_channel();
+    let clock = thread::spawn(move || {
+        while Instant::now() < stop {
+            thread::sleep(Duration::from_millis(3));
+            let _ = asked.send(Instant::now());
+        }
+    });
+    (clock, asks)
+}
+
+/// Looks for a text in the whole session on the screen. At the start, only its end is there, and most
+/// of the keys come while the rest is loaded.
+async fn finding(app: &mut Driver) {
+    let is_looking = |pane: &Pane, cx: &App| {
+        let transcript = pane.transcript().map(|it| it.read(cx));
+        let found = transcript.and_then(|transcript| transcript.found());
+        found.is_none_or(|found| found.is_looking)
+    };
+    let memory = || windows::used(std::process::id()).memory as f64 / 1e6;
+    let before = memory();
+    let (clock, mut asks) = ask_until(Instant::now() + Duration::from_secs(30));
+    let (times, waits) = (Times::default(), Times::default());
+    let answers = waits.clone();
+    let answering = app.window(|_, cx| {
+        cx.spawn(async move |_| {
+            while let Some(asked) = asks.recv().await {
+                answers.borrow_mut().push(asked.elapsed());
+            }
+        })
+    });
+    app.press("ctrl-f");
+    app.write("p");
+    let start = Instant::now();
+    let keys = ["o", "s", "i", "t", "i", "o", "n"].iter();
+    let keys = keys.chain(&["backspace"; 7]).cycle();
+    let mut complete = None;
+    for key in keys.take(300) {
+        app.time(key, &times);
+        app.wait(Duration::from_millis(60)).await;
+        if complete.is_none() && !app.look(is_looking) {
+            complete = Some((start.elapsed(), times.borrow().len()));
+        }
+    }
+    let (time, keys) = complete.expect("a complete search");
+    println!("everything is searched after {time:.1?}");
+    let mut times = times.take();
+    sum_up(
+        "a key in the field, once everything is there",
+        times.split_off(keys),
+    );
+    sum_up("a key in the field before that", times);
+    let times = Times::default();
+    for _ in 0..100 {
+        app.time("enter", &times);
+        app.wait(Duration::from_millis(60)).await;
+    }
+    sum_up("going to the next place", times.take());
+    answering.await;
+    clock.join().unwrap();
+    sum_up("until the UI thread has time meanwhile", waits.take());
+    app.picture("found");
+    app.press("escape");
+    app.wait(Duration::from_secs(1)).await;
+    let after = memory();
+    println!("the app needed {before:.0} MB before, and {after:.0} MB after that");
 }
 
 pub fn host() -> u32 {

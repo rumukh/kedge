@@ -3,7 +3,6 @@
 
 use std::{
     io::{self, Read, Write},
-    process::Child,
     sync::{Mutex, mpsc::channel},
     time::Duration,
 };
@@ -118,32 +117,41 @@ fn no_page_leads_into_the_own_network() {
             say(stream, head, b"")
         }
         "http://192.168.0.1/out" => say(stream, "302 Found\r\nLocation: http://news.example/", b""),
+        "http://news.example/old" => {
+            say(stream, "302 Found\r\nLocation: http://other.example/", b"")
+        }
+        "http://other.example/" => say(stream, HTML, b"Somewhere else."),
         "http://news.example/later" => {
             let page = b"<meta http-equiv=refresh content='0; url=http://localhost:1/'>";
             say(stream, HTML, page)
         }
         _ => say(stream, HTML, b"The router starts again."),
     });
-    let open = |address: &str| {
-        let mut command = rig.sepulkit(&["web", address]);
-        for name in ["NO_PROXY", "no_proxy", "HTTP_PROXY"] {
-            command.env_remove(name);
+    // It's in the own network, but that says nothing about the pages. It can also have a name.
+    let with_name = site.address.replace("127.0.0.1", "localhost");
+    for proxy in [&site.address, &with_name] {
+        let open = |address: &str| {
+            let mut command = rig.sepulkit(&["web", address]);
+            for name in ["NO_PROXY", "no_proxy", "HTTP_PROXY"] {
+                command.env_remove(name);
+            }
+            end(start(command.env("http_proxy", proxy)))
+        };
+        let [news, later] = ["http://news.example/", "http://news.example/later"];
+        for (address, last, next) in [
+            (news, news, "http://192.168.0.1/restart"),
+            (later, later, "http://localhost:1/"),
+            // It doesn't matter where the way began.
+            ("http://192.168.0.1/out", news, "http://192.168.0.1/restart"),
+        ] {
+            let done = open(address);
+            let why = format!(
+                "sepulkit: {last} leads into your own network, to {next}. If that's right, open that \
+                 address.\n"
+            );
+            assert_eq!((done.code, done.err), (1, why), "{proxy}");
         }
-        end(start(command.env("http_proxy", &site.address)))
-    };
-    let [news, later] = ["http://news.example/", "http://news.example/later"];
-    for (address, last, next) in [
-        (news, news, "http://192.168.0.1/restart"),
-        (later, later, "http://localhost:1/"),
-        // It doesn't matter where the way began.
-        ("http://192.168.0.1/out", news, "http://192.168.0.1/restart"),
-    ] {
-        let done = open(address);
-        let why = format!(
-            "sepulkit: {last} leads into your own network, to {next}. If that's right, open that \
-             address.\n"
-        );
-        assert_eq!((done.code, done.err), (1, why));
+        assert_eq!(open("http://news.example/old").out, "Somewhere else.\n");
     }
     let asked = site.asked().join("\n");
     assert!(
@@ -151,12 +159,10 @@ fn no_page_leads_into_the_own_network() {
         "{asked}"
     );
     // The user or an agent may want just that.
-    assert_eq!(
-        open("http://192.168.0.1/restart").out,
-        "The router starts again.\n"
-    );
+    let mut command = rig.sepulkit(&["web", "http://192.168.0.1/restart"]);
+    let done = end(start(command.env("http_proxy", &site.address)));
+    assert_eq!(done.out, "The router starts again.\n");
 }
-
 #[tokio::test(flavor = "multi_thread")]
 async fn another_device_looks_something_up_from_here() {
     let (server, line) = pair::supervised_server().await;
@@ -209,19 +215,16 @@ async fn nothing_goes_on_for_somebody_who_has_gone() {
         wait_until("both", || waiting.exists() && site.asked().len() > before);
         [search, page]
     };
-    let give_up = |clients: [Child; 2]| {
-        for mut client in clients {
-            client.kill().unwrap();
-            client.wait().unwrap();
-        }
-    };
     let until_over = || {
         wait_until("the end of the search", || !waiting.exists());
         // By itself, the command here would wait for 45 seconds.
         has_gone.recv_timeout(Duration::from_secs(30)).unwrap();
     };
 
-    give_up(begin());
+    for mut client in begin() {
+        client.kill().unwrap();
+        client.wait().unwrap();
+    }
     until_over();
     let clients = begin();
     let laptop = pair.laptop_id();
@@ -231,6 +234,10 @@ async fn nothing_goes_on_for_somebody_who_has_gone() {
             .sepulkit(&["devices", "revoke", laptop.as_str()]),
     );
     until_over();
-    // They still hope for a while that they can come back.
-    give_up(clients);
+    // Nobody lets them in again, so they don't wait for that.
+    for done in clients.map(end) {
+        assert_eq!(done.code, 1, "{done:?}");
+        let reason = "The other device doesn't let this one in any more.";
+        assert_eq!(done.err.matches(reason).count(), 1, "{done:?}");
+    }
 }

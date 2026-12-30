@@ -30,7 +30,7 @@ use crate::{
     tests::{data, draft, project, real_host, start, tell_the_rig},
 };
 
-const TODO: &str = include_str!("../../../sepulkit-extensions/api/examples/todo.ts");
+pub const TODO: &str = include_str!("../../../sepulkit-extensions/api/examples/todo.ts");
 pub const GALLERY: &str = include_str!("gallery.ts");
 pub const KITCHEN: &str = include_str!("kitchen.ts");
 pub const COLOURS: &str = include_str!("colours.ts");
@@ -881,7 +881,7 @@ async fn until_background(app: &mut Driver, expected: &str) {
     app.wait(Duration::from_millis(100)).await;
 }
 
-fn choose_in_list(app: &mut Driver, text: &str) {
+pub fn choose_in_list(app: &mut Driver, text: &str) {
     app.press("f1");
     app.type_in(text);
     app.press("enter");

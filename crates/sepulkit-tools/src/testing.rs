@@ -42,6 +42,7 @@ impl Session {
                 scratch,
                 trusted: true,
                 time_zone: None,
+                trusted_folder: None,
                 state: None,
                 shell_folder: None,
             },

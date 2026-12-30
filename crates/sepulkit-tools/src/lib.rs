@@ -135,12 +135,18 @@ pub const SESSION_MARK: &str = "SEPULKIT_SESSION";
 /// The time zone of whoever that agent works for. The same as in `sepulkit-link`.
 pub const ZONE_MARK: &str = "SEPULKIT_TIME_ZONE";
 
-/// What a call would do, and why the user has to approve it. Each of them is one line.
+/// Says that an agent runs this command. The same in `sepulkit-link`.
+pub const AGENT_MARK: &str = "SEPULKIT_AGENT";
+
+/// What a call would do, and why the user has to approve it. Each reason is one line.
 fn call_check(title: &str, read_only: bool, needs_approval: Option<&str>) -> CallCheck {
     CallCheck {
         title: in_one_line(title),
         read_only,
-        needs_approval: needs_approval.map(in_one_line),
+        needs_approval: needs_approval.map(|reasons| {
+            let reasons = reasons.lines().map(in_one_line);
+            reasons.collect::<Vec<_>>().join("\n")
+        }),
         details: Value::Null,
     }
 }
@@ -253,6 +259,7 @@ mod tests {
             scratch: folder.join("scratch"),
             trusted: true,
             time_zone: None,
+            trusted_folder: None,
             state: None,
             shell_folder: None,
         };

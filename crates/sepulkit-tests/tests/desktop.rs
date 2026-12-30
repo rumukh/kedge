@@ -40,6 +40,8 @@ mod driver;
 mod endurance;
 #[path = "desktop/extensions.rs"]
 mod extensions;
+#[path = "desktop/finding.rs"]
+mod finding;
 #[cfg(windows)]
 #[path = "desktop/heavy.rs"]
 mod heavy;
@@ -96,7 +98,7 @@ fn main() {
         Ok(part) if part.starts_with("devices/") => devices::play(&part),
         Ok(part) => tests::play(&part),
         Err(_) => driver::run_all(
-            &[tests::ALL, automations::ALL, devices::ALL],
+            &[tests::ALL, finding::ALL, automations::ALL, devices::ALL],
             tests::ON_REQUEST,
         ),
     }

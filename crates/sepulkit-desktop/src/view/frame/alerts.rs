@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use gpui_kit::{Context, SystemNotification, Window};
+use gpui_kit::{Context, SystemNotification, Window, component::WindowExt as _};
 
 use super::Frame;
 use crate::{
@@ -50,6 +50,7 @@ impl Frame {
                     let mut alerts = this.alerts.iter();
                     let alert = alerts.find(|alert| alert.tag() == *response.tag);
                     if let Some(key) = alert.map(|alert| alert.key.clone()) {
+                        window.close_all_dialogs(cx);
                         this.open(key, window, cx);
                     }
                 });

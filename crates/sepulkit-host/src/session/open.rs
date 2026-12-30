@@ -619,6 +619,7 @@ impl Open {
             scratch: self.host.store.scratch_path(self.id),
             trusted: self.is_trusted(),
             time_zone: self.marks.zone.clone(),
+            trusted_folder: self.host.remembered.trusted_folder(&self.folder),
             state,
             shell_folder: shell.and_then(sepulkit_tools::shell_folder),
         }

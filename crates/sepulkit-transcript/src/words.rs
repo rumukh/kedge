@@ -1,7 +1,7 @@
 //! Words for numbers.
 
 use jiff::{Timestamp, tz::TimeZone};
-use sepulkit_link::extension::grouped;
+pub use sepulkit_link::extension::grouped;
 pub use sepulkit_text::size;
 
 /// How long something took, in milliseconds.

@@ -363,7 +363,7 @@ fn a_command_that_looks_first_is_checked_like_all_others() {
         }
         // Whoever allows it there has to know that it isn't only for once.
         place.trusted = false;
-        let expected = "This folder isn't trusted. It goes on for ever.";
+        let expected = "This folder isn't trusted.\nIt goes on for ever.";
         assert_eq!(ask(add, &place), expected);
     }
 }
@@ -868,7 +868,9 @@ async fn a_command_says_what_was_stopped_with_it() {
         format!("Start-Process {program} -NoNewWindow -RedirectStandardOutput a {more}")
     };
     let ping = start("ping", "-ArgumentList '-n 100 127.0.0.1'");
-    let cmd = start("cmd", "-ArgumentList '/c ping -n 100 127.0.0.1'");
+    // It ends once the other one has begun as well.
+    let cmd = start("cmd", "-ArgumentList '/c ping -n 100 127.0.0.1'")
+        + "; while (!(Get-Content a)) { Start-Sleep -Milliseconds 10 }";
     let is_told_to_end = format!("$it = {ping} -PassThru; Stop-Process $it");
     for shell in shells() {
         for (command, expected) in [

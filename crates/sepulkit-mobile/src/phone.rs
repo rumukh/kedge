@@ -1015,7 +1015,8 @@ impl Core {
             }
             Want::Draw(order) => self.draw(&session, order),
             // Kotlin asks for images, and it opens links by itself.
-            Want::Image(_) | Want::Open(_) | Want::Look(_) => {}
+            // It can't look for anything yet.
+            Want::ReadForSearch(_) | Want::Image(_) | Want::Open(_) | Want::Look(_) => {}
             want => {
                 let action = want.action();
                 let is_change = action.is_some();

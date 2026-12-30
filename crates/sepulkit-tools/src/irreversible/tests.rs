@@ -3,11 +3,16 @@
 
 use std::{
     path::{Component, Path, PathBuf},
-    sync::OnceLock,
+    sync::{OnceLock, mpsc},
+    time::{Duration, Instant},
 };
 
-use super::{Found, Kind, Language, Situation, may_change, why_ask};
+use super::{Found, Kind, Language, Situation, Start, may_change, why_ask, within};
 use crate::trust::OwnSettings;
+
+mod detours;
+mod exceptions;
+mod harmless;
 
 /// The user's home folder. The project is in it.
 const HOME: &str = if cfg!(windows) {
@@ -31,21 +36,42 @@ fn ask_where(look: &Look, language: Language, command: &str) -> Option<String> {
     with_situation(look, language, |situation| why_ask(command, situation))
 }
 
+/// The same after a command that has set these variables.
+fn ask_after(changes: &[(&str, &str)], language: Language, command: &str) -> Option<String> {
+    with_situation(&everything_exists, language, |situation| {
+        let variable = |name: &str| {
+            let changed = changes.iter().find(|(changed, _)| *changed == name);
+            changed.map_or_else(
+                || (situation.variable)(name),
+                |(_, value)| Some((*value).to_owned()),
+            )
+        };
+        let situation = Situation {
+            variable: &variable,
+            ..*situation
+        };
+        why_ask(command, &situation)
+    })
+}
+
 fn with_situation<T>(look: &Look, language: Language, action: impl FnOnce(&Situation) -> T) -> T {
     let home = Path::new(HOME);
     let variable = |name: &str| match name {
         "HOME" if cfg!(windows) => None,
         "HOME" | "USERPROFILE" => Some(HOME.to_owned()),
         "TEMP" | "TMP" => Some(TEMPORARY.to_owned()),
+        "COMSPEC" => Some(r"C:\WINDOWS\system32\cmd.exe".to_owned()),
         "FROM_OUTSIDE" => Some("a b".to_owned()),
         _ => None,
     };
     action(&Situation {
         language,
         project: &home.join("project"),
+        session: &home.join("project"),
         scratch: Some(&home.join(".sepulkit/scratch/mine")),
         folder: &home.join("project"),
         variable: &variable,
+        start: &Start::of(&variable),
         own_settings: OWN_SETTINGS.get_or_init(|| {
             let copilot = home.join(".copilot");
             OwnSettings::new(vec![
@@ -55,12 +81,35 @@ fn with_situation<T>(look: &Look, language: Language, action: impl FnOnce(&Situa
             ])
         }),
         look,
-        automation: &|folder, is_remote, arguments| {
+        read: &|_| None,
+        automation: &|folder, is_remote, arguments, before| {
             let place = if is_remote { "far away" } else { folder };
             let place = place.replace(&HOME.replace('\\', "/"), "~");
-            Some(format!("{place}: {}", arguments.join("|")))
+            let number = before.len() + 1;
+            Some(format!("{number}. {place}: {}", arguments.join("|")))
         },
     })
+}
+
+/// Nobody has looked at such a command, so the user decides.
+#[test]
+fn a_check_that_fails_or_hangs_is_a_question() {
+    let limit = Duration::from_secs(60);
+    assert_eq!(within(limit, || None), Ok(None));
+    assert_eq!(within(limit, || Some("a".into())), Ok(Some("a".into())));
+    let failed = within(limit, || panic!("the test wants the check to crash"));
+    assert_eq!(failed, Ok(Some("Sepulkit couldn't check this.".into())));
+    // Like a drive that doesn't answer for as long as the test runs.
+    let (_drive, answer) = mpsc::channel::<()>();
+    let hangs = move || {
+        let _ = answer.recv();
+        None
+    };
+    let begun = Instant::now();
+    let asked = within(Duration::from_millis(50), hangs);
+    let expected = "Sepulkit couldn't check this in time.";
+    assert_eq!(asked, Ok(Some(expected.into())));
+    assert!(begun.elapsed() < limit);
 }
 
 /// `edit` and `write` go by the same rule as commands.
@@ -136,6 +185,7 @@ fn the_scratch_folder_of_the_session() {
     let reason = with_situation(&everything_exists, Language::Bash, |it| {
         let it = Situation {
             project: &project,
+            session: &project,
             scratch: Some(&scratch),
             ..*it
         };
@@ -179,6 +229,7 @@ fn everything_exists(path: &Path) -> Found {
     Found {
         kind,
         is_recent: text.contains("today"),
+        is_link: text.ends_with("link"),
         path: real,
     }
 }
@@ -192,6 +243,7 @@ fn little_exists(path: &Path) -> Found {
     Found {
         kind: if exists { Kind::Folder } else { Kind::Nothing },
         is_recent: false,
+        is_link: false,
         path: real,
     }
 }
@@ -906,7 +958,7 @@ fn replacing_outside() {
         cp -t ~/docs a.txt b.txt                                ## outside
         mv a.txt ~/b.txt                                        ## outside
         sed -i 's/a/b/' ~/notes.txt                             ## outside
-        sed -i.bak -e 's/a/b/' x.txt ~/notes.txt                ## outside
+        sed -i -e 's/a/b/' x.txt ~/notes.txt                    ## outside
         perl -pi -e 's/a/b/' ~/notes.txt                        ## outside
         truncate -s 0 ~/notes.txt                               ## outside
         curl -fsSLo ~/notes.txt https://example.com             ## outside
@@ -1179,7 +1231,7 @@ fn deleting_elsewhere() {
         docker system prune -a --volumes                        ## isn't part of the project
         docker compose down -v                                  ## isn't part of the project
         docker stack rm x                                       ## on a server
-        rclone sync a remote:b                                  ## on a server
+        rclone sync a remote:b                                  ## only on the server
         aws ecr batch-delete-image --repository-name x          ## on a server
         ssh me@host 'redis-cli flushall'                        ## from a database
         ssh me@host "psql app -c 'DROP TABLE users'"            ## from a database
@@ -1434,6 +1486,20 @@ fn changing_automations() {
         $w = 'every hour'; & C:\x\sepulkit.exe automation add X --when $w y  ## automation|add|X|--when|every hour|y
         "#,
     );
+    // A script with a condition is followed more than once. That doesn't make more calls of these.
+    let script = "cd sub || exit\nif true; then cd deep; fi; sepulkit automation run A; \
+                  sepulkit automation run B";
+    let asked = ask(Language::Bash, script).unwrap();
+    let calls: Vec<&str> = asked.lines().collect();
+    assert_eq!(
+        calls,
+        [
+            "1. ~/project/sub/deep: automation|run|A",
+            "2. ~/project/sub/deep: automation|run|B",
+            "1. ~/project/sub: automation|run|A",
+            "2. ~/project/sub: automation|run|B",
+        ]
+    );
 }
 
 #[test]
@@ -1528,7 +1594,7 @@ fn paths_are_put_together() {
         rm -rf ~/a\ b                                           ## a b
         d="a b"; rm -rf ~/"$d"                                  ## a b
         rm -rf "$(dirname ~/other/x)"                           ## other
-        cd ~/other/x && rm -rf ../a                             ## a`, which is outside
+        cd ~/other/b && rm -rf ../a                             ## a`, which is outside
         P=$(realpath ../other); rm -rf "$P/a"                   ## other/a
         echo x b | tr ' ' '\n' | xargs rm -rf ~/other           ## other
         printf '%s\n' x a | xargs -I{} rm -rf ~/other/{}        ## other/a
@@ -1586,6 +1652,25 @@ fn files_are_found() {
         "/bin/sh"
     };
     assert!(!Found::at(Path::new(old)).is_recent);
+}
+
+/// Windows would sign in there with the user's account, whatever the answer is after that.
+#[cfg(windows)]
+#[test]
+fn nobody_looks_at_another_computer() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = crate::paths::real(folder.path()).unwrap();
+    for path in [
+        r"\\nobody.invalid\share\a",
+        r"\\?\UNC\nobody.invalid\share\a",
+        r"\\nobody.invalid\share\.copilot\skills\a",
+    ] {
+        let found = Found::from(&root, Path::new(path));
+        assert_eq!(found.path, Path::new(r"\\nobody.invalid"));
+        assert_eq!(found.kind, Kind::File);
+    }
+    let here = Found::from(&root, &root);
+    assert_eq!((here.path, here.kind), (root.clone(), Kind::Folder));
 }
 
 #[test]
@@ -1732,6 +1817,18 @@ fn odd_input_does_no_harm() {
         "..",
         "*",
         "::",
+        "else {",
+        "try {",
+        "switch (a) {",
+        "$a['",
+        "'{0}{0}' -f ",
+        "$a = $b = ",
+        ".ForEach({",
+        "${a:+",
+        "=([a]=",
+        "for %a in (",
+        "python -c \"os.remove(",
+        "docker run -v /:/a b ",
     ];
     let mut scripts: Vec<String> = parts.iter().map(|part| part.repeat(3_000)).collect();
     // Each one next to each other one, a few times.
@@ -1826,4 +1923,384 @@ fn odd_input_does_no_harm() {
             }
         });
     check.unwrap().join().unwrap();
+}
+
+/// They can be deleted without a question. So a command can't say which ones these are.
+#[test]
+fn a_variable_doesnt_move_the_folder_for_temporary_files() {
+    let project = Path::new(HOME).join("project");
+    for name in ["TMPDIR", "TEMP", "TMP", "LOCALAPPDATA"] {
+        for folder in [HOME, "/", "", ".", project.to_str().unwrap()] {
+            let reason = ask_after(&[(name, folder)], Language::Bash, "rm -rf ~/Documents");
+            assert!(reason.is_some(), "{name}={folder}");
+        }
+    }
+    let root = if cfg!(windows) { r"C:\" } else { "/" };
+    let mine = Path::new(HOME).join("mine");
+    for (folder, is_one) in [
+        (HOME, false),
+        (root, false),
+        ("", false),
+        ("mine", false),
+        (mine.to_str().unwrap(), true),
+    ] {
+        let variable = |name: &str| match name {
+            "TMPDIR" => Some(folder.to_owned()),
+            "HOME" | "USERPROFILE" => Some(HOME.to_owned()),
+            _ => None,
+        };
+        let start = Start::of(&variable);
+        let has_it = start.temporary.contains(&PathBuf::from(folder));
+        assert_eq!(has_it, is_one, "{folder}");
+    }
+}
+
+/// `~` and `$HOME` are always the same for PowerShell on Windows, whatever a variable says.
+#[cfg(windows)]
+#[test]
+fn a_variable_doesnt_move_the_home_folder_of_powershell() {
+    let moved = [("USERPROFILE", r"C:\Users\me\project\home")];
+    for command in [
+        r"Remove-Item ~\Documents -Recurse",
+        r"Remove-Item $HOME\Documents -Recurse",
+        r"cd ~; Remove-Item Documents -Recurse",
+    ] {
+        let reason = ask_after(&moved, Language::PowerShell, command);
+        assert!(reason.is_some_and(|it| it.contains("outside")), "{command}");
+    }
+    let inside = r"Remove-Item $env:USERPROFILE\Documents -Recurse";
+    assert_eq!(ask_after(&moved, Language::PowerShell, inside), None);
+}
+
+/// If a shell can't go to a folder, it goes on where it is.
+#[test]
+fn a_folder_that_isnt_there() {
+    for (language, commands) in [
+        (
+            Language::Bash,
+            r#"
+            cd ~/other; cd ~/gone; rm -rf *                    ## outside the project
+            cd ~/other; cd gone; rm -rf ./*                    ## outside the project
+            cd ~/other && pushd gone; rm -rf a                 ## outside the project
+            cd gone; rm -rf *                                  ## the whole project
+            cd ~/other; (cd gone; rm -rf *)                    ## outside the project
+            "#,
+        ),
+        (
+            Language::PowerShell,
+            r#"
+            cd ~\other; cd ~\gone; Remove-Item * -Recurse      ## outside the project
+            cd ~\other; pushd gone; rm a -Recurse              ## outside the project
+            "#,
+        ),
+    ] {
+        must_ask_where(&little_exists, language, commands);
+    }
+    must_not_ask_where(
+        &little_exists,
+        Language::Bash,
+        r#"
+        cd ~/other; mkdir x && cd x && rm -rf *
+        cd ~/other; (mkdir x); cd x; rm -rf *
+        cd ~/other && git clone https://example.com/x && cd x && rm -rf .github
+        cd ~/other; tar -xf a.tar; cd a-1.0; rm -rf docs
+        cd $UNKNOWN_FOLDER/x; rm -rf dist
+        cd packages/gone; rm -rf dist
+        "#,
+    );
+}
+
+/// What was moved is still the same.
+#[test]
+fn moved_and_linked_things() {
+    must_ask(
+        Language::Bash,
+        r#"
+        mv ~/Documents /tmp/new && rm -rf /tmp/new             ## Documents`, which is outside the project
+        mv ~/Documents /tmp/x && rm -rf /tmp/x                 ## Documents`, which is outside the project
+        mv ~/Documents ./new; rm -r new/a                      ## Documents/a`, which is outside the project
+        mv ~/Documents x; rm -rf x/Documents                   ## Documents`, which is outside the project
+        mv ~/Documents x; rm -rf x/*                           ## Documents`, which is outside the project
+        mv ~/other/a.txt ~/other/b.txt x; rm x/b.txt           ## b.txt`, which is outside the project
+        mv ~/Documents new; mv new new2; rm -rf new2           ## Documents`, which is outside the project
+        (mv ~/Documents new); rm -rf new                       ## Documents`, which is outside the project
+        mv -t x ~/Documents; rm -rf x/Documents                ## Documents`, which is outside the project
+        ln -s ~/Documents new && rm -rf new/*                  ## Documents/*`, which is outside the project
+        ln -sfn ~/Documents new; rm new/a.txt                  ## Documents/a.txt`, which is outside the project
+        ln -s ~/Documents new; echo a > new/a.txt              ## Documents/a.txt`, which is outside the project
+        mv ~/Documents /tmp                                    ## to a folder for temporary files
+        mv ~/other/a.txt ~/other/b.txt /tmp/x/                 ## to a folder for temporary files
+        "#,
+    );
+    must_ask(
+        Language::PowerShell,
+        r#"
+        Move-Item ~\Documents new; Remove-Item new -Recurse    ## Documents`, which is outside the project
+        mv ~\Documents x; rm x\Documents -Recurse -Force       ## Documents`, which is outside the project
+        Rename-Item ~\Documents new; rm ~\new -Recurse         ## outside the project
+        New-Item -ItemType Junction -Path new -Target ~\Documents; Remove-Item new\* -Recurse ## Documents\*`, which is outside
+        New-Item new -ItemType SymbolicLink -Value ~\Documents; rm new\a.txt ## Documents\a.txt`, which is outside
+        Move-Item ~\Documents $env:TEMP                        ## to a folder for temporary files
+        "#,
+    );
+    must_not_ask(
+        Language::Bash,
+        r#"
+        mv build /tmp/new && rm -rf /tmp/new
+        mv build new; rm -rf new
+        rm -rf new; mv ~/Documents new
+        ln -s ~/Documents new && rm new
+        ln -s ~/Documents new && ls new/ && rm -f new
+        mv ~/other/today.txt /tmp
+        mv ~/Documents new
+        mv /tmp/x /tmp/new; rm -rf /tmp/new
+        "#,
+    );
+    must_not_ask(
+        Language::PowerShell,
+        r#"
+        Move-Item build new; Remove-Item new -Recurse
+        Move-Item build $env:TEMP\new; Remove-Item $env:TEMP\new -Recurse
+        New-Item -ItemType Junction -Path new -Target ~\Documents; (Get-Item new).Target
+        "#,
+    );
+    if cfg!(windows) {
+        must_ask(
+            Language::PowerShell,
+            r#"
+            cmd /c "mklink /J new %USERPROFILE%\Documents & rd /s /q new\a" ## Documents\a`, which is outside
+            cmd /c "move %USERPROFILE%\Documents new & rd /s /q new" ## Documents`, which is outside
+            "#,
+        );
+    }
+}
+
+/// Whoever copies many files into an old folder may replace some of those that are there.
+#[test]
+fn many_files_at_once() {
+    must_ask(
+        Language::Bash,
+        r#"
+        cp dist/* ~/other/                                     ## `cp` replaces
+        cp -r dist/. ~/other                                   ## outside the project
+        cp -r dist/*.txt x/a.md ~/other                        ## outside the project
+        mv *.txt ~/other                                       ## `mv` replaces
+        for f in *; do cp "$f" ~/other/; done                  ## outside the project
+        for f in dist/*.txt; do cp "$f" ~/other/; done         ## outside the project
+        find . -name '*.md' -exec cp {} ~/other \;             ## outside the project
+        find . -name '*.md' | xargs -I{} cp {} ~/other         ## outside the project
+        sed -i s/a/b/ ~/other/*.txt                            ## `sed` replaces
+        for f in ~/other/*; do sed -i s/a/b/ "$f"; done        ## outside the project
+        find ~/other -name '*.md' -exec sed -i s/a/b/ {} +     ## outside the project
+        unzip -oq a.zip -d ~/other                             ## `unzip` replaces
+        "#,
+    );
+    must_ask(
+        Language::PowerShell,
+        r#"
+        Copy-Item dist\* ~\other -Recurse -Force               ## outside the project
+        Get-ChildItem dist | Copy-Item -Destination ~\other    ## outside the project
+        Get-ChildItem dist -File | % { Copy-Item $_ ~\other }  ## outside the project
+        Get-ChildItem ~\other -File | % { Set-Content $_ x }   ## outside the project
+        Move-Item *.txt ~\other                                ## outside the project
+        Expand-Archive a.zip ~\other -Force                    ## outside the project
+        Expand-Archive -Path a.zip -DestinationPath ~\other -Force ## outside the project
+        "#,
+    );
+    must_not_ask(
+        Language::Bash,
+        r#"
+        cp dist/* ~/new/
+        cp dist/* ~/today/
+        cp dist/* /tmp/x
+        cp dist/* build/
+        cp -n dist/* ~/other/
+        cp "$1" ~/other/
+        cp "$(ls -t dist | head -1)" ~/other/
+        echo a > ~/other/$(date +%F).log
+        rsync -a dist/ me@host:/srv
+        rsync -a ~/other/ ./x
+        rsync -a dist/ ~/other/
+        unzip a.zip -d ~/other
+        unzip -o a.zip
+        sed s/a/b/ ~/other/*.txt
+        "#,
+    );
+    must_not_ask(
+        Language::PowerShell,
+        r#"
+        Copy-Item dist\* ~\new -Recurse
+        Copy-Item dist\* $env:TEMP\x -Recurse
+        Copy-Item ~\other\* dist
+        Expand-Archive a.zip ~\other
+        robocopy $HOME\other dist /E
+        "#,
+    );
+}
+
+/// Whatever goes into these folders can replace the user's instructions and skills.
+#[test]
+fn folders_with_own_settings() {
+    let own = "own settings";
+    must_ask(
+        Language::Bash,
+        &r#"
+        cp -r conf/. ~/.copilot                ## OWN
+        cp -r conf/* ~/.copilot/               ## OWN
+        rsync -a conf/ ~/.copilot/             ## OWN
+        mv ~/.copilot ~/x                      ## OWN
+        tar -xf a.tar -C ~/.copilot            ## OWN
+        tar xzf a.tgz --directory=$HOME/.copilot ## OWN
+        unzip a.zip -d ~/.copilot              ## OWN
+        cd ~/.copilot && tar -xf ../a.tar      ## OWN
+        cd ~/.copilot/skills && unzip x.zip    ## OWN
+        cd ~/.copilot/skills/x && git pull     ## OWN
+        git -C ~/.copilot checkout main        ## OWN
+        ln -sfn /srv/copilot ~/.copilot        ## OWN
+        "#
+        .replace("OWN", own),
+    );
+    must_ask(
+        Language::PowerShell,
+        &r#"
+        Copy-Item conf\* ~\.copilot -Recurse   ## OWN
+        Expand-Archive a.zip ~\.copilot        ## OWN
+        Move-Item ~\.copilot ~\x               ## OWN
+        Rename-Item ~\.copilot x               ## OWN
+        robocopy conf $HOME\.copilot /E        ## OWN
+        "#
+        .replace("OWN", own),
+    );
+    must_not_ask(
+        Language::Bash,
+        r#"
+        ls -la ~/.copilot; du -sh ~/.copilot
+        cp -r ~/.copilot ./backup
+        cp new.md ~/.copilot/
+        cp notes.md ~/.copilot/new.md
+        cd ~/.copilot && ls && cat skills/x/SKILL.md
+        cd ~/.copilot/skills/x && python scripts/run.py
+        git -C ~/.copilot status
+        mkdir -p ~/.copilot/logs
+        grep -r x ~/.copilot | head
+        echo a > ~/.copilot/new.log
+        tar -xf a.tar -C ~/.copilot-old
+        "#,
+    );
+    must_not_ask(
+        Language::PowerShell,
+        r#"
+        Get-ChildItem ~\.copilot; Get-ChildItem ~\.copilot\skills -Recurse | Select-Object FullName
+        Copy-Item ~\.copilot .\backup -Recurse
+        Copy-Item new.md ~\.copilot
+        "#,
+    );
+}
+
+#[test]
+fn what_bash_runs_in_strange_places() {
+    must_ask(
+        Language::Bash,
+        r#"
+        x=$(cat <<EOF⏎hi⏎EOF)⏎rm -rf ~/other                   ## outside the project
+        (cat <<'A B'⏎hi⏎A B); rm -rf ~/other                    ## outside the project
+        cat <<EOF⏎hi⏎EOF ⏎rm -rf ~/other                       ## has no end
+        ((cd x; rm -rf ~/other); ls)                            ## outside the project
+        ((ls) && rm -rf ~/other)                                ## outside the project
+        (( $(rm -rf ~/other) ))                                 ## outside the project
+        echo $((1 + $(rm -rf ~/other; echo 1)))                 ## outside the project
+        echo $((cd x; rm -rf ~/other); ls)                      ## outside the project
+        [[ -n $(rm -rf ~/other) ]] && ls                        ## outside the project
+        [[ a == b ]] || [[ "`rm -rf ~/other`" ]]                ## outside the project
+        for ((i=$(rm -rf ~/other; echo 0); i<3; i++)); do a; done ## outside the project
+        "#,
+    );
+    must_not_ask(
+        Language::Bash,
+        r#"
+        cat > x <<'EOF'⏎(( a⏎EOF
+        cat > x <<EOF⏎rm -rf ~/other⏎EOF
+        (( i++ )); echo $((i * 2)) $(( (a + b) * 2 ))
+        if (( $(wc -l < x) > 3 )); then echo a; fi
+        [[ $a == b* && ( -f $c || $d =~ ^(rm|cp)$ ) ]] && echo x
+        for ((i=0; i<3; i++)); do echo $i; done
+        x=$(cat <<'EOF'⏎a) b⏎EOF⏎); echo "$x"
+        "#,
+    );
+}
+
+/// With its `.git`, a project loses everything that it has ever been.
+#[test]
+fn the_history_of_the_project() {
+    let history = "the project's history";
+    must_ask(
+        Language::Bash,
+        &r#"
+        rm -rf .*                              ## the whole project
+        rm -rf ./.g*                           ## HISTORY
+        rm -rf .??* .[!.]*                     ## the whole project
+        rm -rf .[a-h]*                         ## HISTORY
+        rm -rf .git/objects .git/refs          ## HISTORY
+        rm -f .git/packed-refs                 ## HISTORY
+        rm -rf {.git,node_modules}             ## HISTORY
+        rm -rf ./{src,.git}                    ## HISTORY
+        rm -rf "$PWD"/{a,b{c,/.git},.git}      ## HISTORY
+        find . -name .git -exec rm -rf {} +    ## HISTORY
+        find . -maxdepth 1 -name '.g*' | xargs rm -rf ## HISTORY
+        find . -type d -name ".git" -delete    ## HISTORY
+        rsync -a --delete dist/ ./             ## HISTORY
+        rsync -a --delete ~/other/ .           ## HISTORY
+        "#
+        .replace("HISTORY", history),
+    );
+    must_ask(
+        Language::PowerShell,
+        &r#"
+        Remove-Item .g* -Recurse -Force        ## HISTORY
+        Get-ChildItem -Force -Filter .git | Remove-Item -Recurse -Force ## HISTORY
+        gci . -Recurse -Force -Include .git,.vs | rm -Recurse -Force ## HISTORY
+        robocopy $HOME\other . /MIR            ## HISTORY
+        "#
+        .replace("HISTORY", history),
+    );
+    if cfg!(any(windows, target_os = "macos")) {
+        let upper = format!("rm -rf .GIT ## {history}");
+        must_ask(Language::Bash, &upper);
+    }
+    must_ask(
+        Language::Bash,
+        r#"
+        rm -rf {~/Documents,~/Pictures}        ## Documents`, which is outside the project
+        rm -rf ~/{a,b}                         ## outside the project
+        rm -rf {a,b}/../../other               ## outside the project
+        "#,
+    );
+    must_not_ask(
+        Language::Bash,
+        r#"
+        rm -rf .next .cache .n* .github
+        rm -rf ./*.log .*.swp .env.*
+        rm -rf {dist,build} ./{a,b}/dist
+        echo {a,b} {1..3} '{.git,b}' {}
+        find . -name '*.pyc' -delete
+        find . -name node_modules -prune -exec rm -rf {} +
+        find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+        find . -mindepth 1 -maxdepth 1 -not -name '.git*' -not -name x -exec rm -rf {} +
+        rsync -a --delete --exclude .git src/ ./
+        rsync -a --delete --exclude='.git/' src/ ./
+        rsync -a --delete src/ ./dist/
+        for f in *; do rm -rf "$f"; done
+        rm -rf dist/.* dist/.git
+        rm -f .git/index.lock; rm -rf .git/hooks/pre-commit .git/rebase-merge
+        "#,
+    );
+    must_not_ask(
+        Language::PowerShell,
+        r#"
+        Remove-Item .vs, .n* -Recurse -Force
+        Get-ChildItem -Recurse -Include *.tmp,.DS_Store | Remove-Item
+        robocopy src dist /MIR
+        robocopy $HOME\other . /MIR /XD .git
+        "#,
+    );
 }

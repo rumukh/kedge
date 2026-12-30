@@ -205,6 +205,16 @@ impl Markdown {
         &self.blocks
     }
 
+    /// Only its blocks, for whoever adds nothing to it.
+    pub fn as_it_is(&self) -> Self {
+        Self {
+            blocks: self.blocks.clone(),
+            closed: self.blocks.len(),
+            is_complete: true,
+            ..Self::default()
+        }
+    }
+
     /// How many of them are complete, so that nothing in them changes any more.
     pub fn done(&self) -> usize {
         self.closed
