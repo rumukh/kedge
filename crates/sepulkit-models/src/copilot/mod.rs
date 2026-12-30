@@ -5,6 +5,7 @@ mod folders;
 mod install;
 mod rpc;
 mod runtime;
+mod search;
 mod sign_in;
 
 use std::{
@@ -20,10 +21,13 @@ use tokio::{
     time::timeout,
 };
 
-pub use self::sign_in::{DeviceCode, SignIn};
 use self::{
     runtime::{AuthStatus, Home, Runtime},
     sign_in::exists,
+};
+pub use self::{
+    search::{Found, FoundPage, Search},
+    sign_in::{DeviceCode, SignIn},
 };
 use crate::{
     access::{Access, Model},
@@ -247,6 +251,14 @@ impl Access for Copilot {
 }
 
 impl Offer {
+    fn any(&self) -> Result<&Model, ModelError> {
+        let any = self.models.first();
+        any.map(|model| &**model).ok_or_else(|| {
+            let message = "Copilot doesn't offer any model to you.";
+            error(ModelErrorKind::NotAllowed, message)
+        })
+    }
+
     fn model(&self, id: &str) -> Result<Arc<Model>, ModelError> {
         let mut models = self.models.iter();
         let model = models.find(|model| model.info.id == id);
