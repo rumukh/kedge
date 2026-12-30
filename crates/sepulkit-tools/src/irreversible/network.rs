@@ -336,7 +336,16 @@ pub fn started_files(name: &str, arguments: &[String]) -> Vec<String> {
     };
     let starts = match name {
         "java" => return values(arguments, &["-jar", "-cp", "-classpath"]),
-        _ if opens(name) => true,
+        "start-process" => return programs::started(arguments).0.into_iter().take(1).collect(),
+        // Another program opens it.
+        "open" if has(&["-a", "-b", "-e", "-t", "-R"]) => return Vec::new(),
+        _ if opens(name) => {
+            // `start "" /wait x.exe`
+            let is_option =
+                |it: &&String| it.is_empty() || it.starts_with('-') || it.rfind('/') == Some(0);
+            let mut given = arguments.iter().filter(|it| !is_option(it));
+            return given.next().cloned().into_iter().collect();
+        }
         "dpkg" => has(&["-i", "--install", "--unpack"]),
         "rpm" => installs_rpm(arguments),
         "pacman" => has(&["-U", "--upgrade"]),
@@ -347,9 +356,19 @@ pub fn started_files(name: &str, arguments: &[String]) -> Vec<String> {
     given.cloned().collect()
 }
 
+/// Whether a program takes a word without a folder for a file in the current one, as in
+/// `msiexec /i setup.msi`. `apt install python3.13` is something else.
+pub fn is_word_a_file(name: &str, word: &str) -> bool {
+    const OTHERS: &str = "apt apt-get dnf yum zypper pacman import-module add-type";
+    let has_ending = word.contains('.') && !word.starts_with(['.', '-', '/']);
+    let is_word = has_ending && !word.contains(['/', '\\', ':']);
+    is_word && !OTHERS.split(' ').any(|it| it == name)
+}
+
 /// Whether a program opens whatever it gets. What can run does so then.
 pub fn opens(name: &str) -> bool {
-    const OPENING: &str = "invoke-item [diagnostics.process]::start explorer start open xdg-open";
+    const OPENING: &str = "start-process invoke-item [diagnostics.process]::start explorer start open \
+         xdg-open";
     OPENING.split(' ').any(|it| it == name)
 }
 

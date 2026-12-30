@@ -170,6 +170,10 @@ fn a_file_in_between_makes_no_difference() {
         git clone https://a.example/b/new; cp -a new/. tools; bash tools/new.sh
         git clone https://a.example/b/new; rsync -a new/ tools/; bash tools/new.sh
         git clone https://a.example/b/new; mv new/* .; ./new.sh
+        git clone https://a.example/b/new; cd new; cp -r . ../tools; bash ../tools/new.sh
+        curl -sL https://a.example/x.tgz | tar xz -C new; sudo mv new/x-* /usr/local/bin/new1; new1 --version
+        curl -sL https://a.example/x.tgz | tar xz -C new; cd new; sudo dpkg -i x.deb
+        curl -sL https://a.example/x.tgz | tar xz -C new; cd new && java -jar x.jar
         deno run -A https://a.example/x.ts
         "#,
     );
@@ -217,6 +221,10 @@ fn a_file_in_between_makes_no_difference() {
         iwr https://a.example/x.exe -OutFile x.exe; [Diagnostics.Process]::Start("$PWD\x.exe")
         iwr https://a.example/x -OutFile x.ps1; [Diagnostics.Process]::Start('powershell', '-File x.ps1')
         git clone https://a.example/b/new; robocopy new tools /E; .\tools\new.ps1
+        iwr https://a.example/x -OutFile x.zip; Expand-Archive x.zip new; Move-Item new\x-* new.exe; Start-Process .\new.exe
+        iwr https://a.example/x -OutFile x.zip; Expand-Archive x.zip new; cd new; Start-Process setup.exe -Wait
+        iwr https://a.example/x -OutFile x.zip; Expand-Archive x.zip new; cd new; msiexec /i setup.msi /qn
+        git clone https://a.example/b/new; cd new; cmd /c install.bat; cmd /c "cd bin && x.cmd --yes"
         Remove-Item vendor\* -Recurse; iwr https://a.example/x -OutFile x.zip; Expand-Archive x.zip vendor; .\vendor\x.ps1
         iwr https://a.example/x.exe -OutFile x.exe; [IO.File]::Copy("$PWD\x.exe", "$PWD\b.exe"); .\b.exe
         cmd /c 'curl -so x.exe https://a.example/x && start "" x.exe'
@@ -279,6 +287,8 @@ fn using_what_comes_from_the_network_is_free() {
         curl -sLo x.zip https://a.example/x; unzip -q x.zip -d new; open new; open new/x.html; xdg-open new/x.png
         git clone https://a.example/b/new && cd new && docker compose up -d && open http://localhost:3000
         git clone https://a.example/b/new; mv new/* .; . .venv/bin/activate; ./build.sh
+        git clone https://a.example/b/new; cd new; sudo apt install -y python3.13 nginx; open README.md
+        git clone https://a.example/b/new; cd new; open -a "Visual Studio Code" app.py; start code app.py
         git clone https://a.example/b/new; cp -a new/. tools; cd tools/new && make && ./x
         curl -s https://a.example/x | kubectl apply -f -; curl -X POST https://a.example/x -d @x.json | tee out.json
         "#,
@@ -304,6 +314,10 @@ fn using_what_comes_from_the_network_is_free() {
         git clone https://a.example/b/new; cd new; Start-Process http://localhost:3000; ii .\docs; explorer docs
         git clone https://a.example/b/new; Move-Item new C:\new; Start-Process C:\new; explorer \\a.example\pub
         [Diagnostics.Process]::Start('https://a.example'); ii \\a.example\pub\docs
+        git clone https://a.example/b/new; cd new; Start-Process notepad README.md; Import-Module Az.Accounts
+        git clone https://a.example/b/new; cd new; Start-Process code -ArgumentList app.py, x.exe
+        $env:PATH = 'C:\Windows'; git clone https://a.example/b/new; cd new; Start-Process notepad.exe x.ps1
+        $env:PATH = 'C:\Windows'; git clone https://a.example/b/new; cd new; cmd /c "npm.cmd install && dir"
         & \\nas\tools\x.ps1; \\192.168.1.5\tools\x.exe; & \\wsl.localhost\Ubuntu\home\me\x.ps1
         Get-ChildItem \\a.example\x; Copy-Item \\a.example\x\y.txt .; Start-Process \\a.example\x\y.pdf
         node -e '// Only shows a.b and c.⏎console.log(1)'; '//a.b is c' | node; & "//?/C:/x.exe"

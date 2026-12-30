@@ -142,6 +142,8 @@ struct Origin {
 #[derive(Clone)]
 pub struct State {
     pub(super) language: Language,
+    /// Whether it's a script for `cmd`. That looks for programs in the current folder first.
+    is_cmd: bool,
     /// Like all paths here it has slashes, and parts of it may be unknown.
     pub(super) folder: String,
     /// The folder that the last command wanted to go to, if it isn't there.
@@ -226,6 +228,7 @@ impl<'a> Walker<'a> {
             places: Places::new(situation),
             state: State {
                 language: situation.language,
+                is_cmd: false,
                 folder: with_slashes(situation.folder),
                 missing: None,
                 previous_folder: UNKNOWN.into(),
@@ -414,6 +417,7 @@ impl<'a> Walker<'a> {
                 Some(script) => (script, Rc::clone(input)),
                 None => (input.join("\n"), Input::default()),
             };
+            this.state.is_cmd = false;
             this.state.input = input;
             this.state.arguments = None;
             this.state.functions = this.exported_functions();
@@ -1736,7 +1740,7 @@ impl<'a> Walker<'a> {
         let is_folder = self.places.look(Path::new(&to)).kind == Kind::Folder;
         for from in &moved.from {
             // `x/*` and `x/.` are only what's in there. For some programs, so is `x/`.
-            let is_only_content = from.ends_with(['*', '.']) && from != ".";
+            let is_only_content = from.ends_with(['*', '.']);
             let is_content = from.ends_with(['/', '\\']) || is_only_content;
             let from = self.place(from);
             let Some(text) = self.text_of(&from).cloned() else {
@@ -1751,7 +1755,9 @@ impl<'a> Walker<'a> {
                 places.push(to.clone());
             }
             let is_unpacked = self.files.unpacked.iter().any(|(it, _)| *it == from);
-            let is_whole = is_content || is_unpacked && !self.files.texts.contains_key(&from);
+            // `x/tool-*` is only one file if there's no folder for more.
+            let is_whole = is_content && (is_folder || !from.ends_with('*'))
+                || is_unpacked && !self.files.texts.contains_key(&from);
             for place in places {
                 if !is_whole {
                     self.remember(&place, slice::from_ref(&text), false);
@@ -1820,6 +1826,13 @@ impl<'a> Walker<'a> {
         let loaded = self.files.loaded.iter().filter(|_| !has_folder);
         let mut files: Vec<String> = loaded.filter(is_it).cloned().collect();
         let started = network::started_files(name, arguments).into_iter();
+        let is_any = !self.files.unpacked.is_empty();
+        let started = started.map(
+            |file| match is_any && network::is_word_a_file(name, &file) {
+                true if !network::opens(name) || !self.is_installed(&file) => format!("./{file}"),
+                _ => file,
+            },
+        );
         files.extend(started.filter(|it| !network::opens(name) || !self.is_only_shown(name, it)));
         let text = self.loaded_text(&files);
         let text = text.or_else(|| Some(self.mark_for(network::started_from(name, arguments)?)));
@@ -1841,6 +1854,16 @@ impl<'a> Walker<'a> {
             it.trim_end_matches('/').eq_ignore_ascii_case(folder)
         };
         programs::folders_in(&path).any(is_it)
+    }
+
+    /// Whether a shell finds a program without its folder.
+    fn is_installed(&self, program: &str) -> bool {
+        let path = self.environment("PATH").unwrap_or_default();
+        let is_there = |folder: &str| {
+            let file = within(&self.place(folder), program);
+            self.places.look(Path::new(&file)).kind == Kind::File
+        };
+        programs::folders_in(&path).any(is_there)
     }
 
     /// Whether a program only shows something if it gets that to start: a document, a folder, or an
@@ -1954,9 +1977,15 @@ impl<'a> Walker<'a> {
         input: &Input,
     ) -> Asks<Option<Vec<String>>> {
         let end = file.rsplit('.').next().unwrap_or_default().to_lowercase();
-        // `test` isn't `./test` in any shell, and `npm.cmd` has nothing to do with what was unpacked
+        // `test` isn't `./test` in most shells, and `npm.cmd` has nothing to do with what was unpacked
         // here.
-        let is_path = file.contains(['/', '\\']);
+        let is_from_here = || {
+            self.state.is_cmd
+                && !self.files.unpacked.is_empty()
+                && network::is_word_a_file("cmd", file)
+                && !self.is_installed(file)
+        };
+        let is_path = file.contains(['/', '\\']) || is_from_here();
         let path = self.place(file);
         let text = match is_path {
             true => self.text_of(&path),
@@ -2013,7 +2042,10 @@ impl<'a> Walker<'a> {
     fn batch(&mut self, script: &str) -> Asks<Vec<String>> {
         self.spend(script.len());
         let steps = cmd::parse(script);
-        self.apart(|this| this.steps_in(Language::PowerShell, &steps))
+        self.apart(|this| {
+            this.state.is_cmd = true;
+            this.steps_in(Language::PowerShell, &steps)
+        })
     }
 
     /// Something is added to a file. That only matters for those that say what an agent may do and
