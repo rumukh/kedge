@@ -67,14 +67,7 @@ async fn improve(rig: &Rig, client: &mut Follower, talk: &Talk, version: &str) -
     rig.command(&build).await;
     let id = client.want(version, Some(talk)).await;
     rig.release(&build);
-    // If the new version can't talk to models, the turn fails there. Then the last version goes on
-    // with it.
-    let turn = client.until("the end of the work", |it| {
-        let turns = it.mirror.chats.get(&talk.chat)?.turns.iter();
-        let turn = turns.rev().find(|it| it.id == version)?;
-        is_complete(turn).then(|| turn.clone())
-    });
-    (id, turn.await)
+    (id, client.end_of(talk, version).await)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -448,8 +441,8 @@ async fn what_everybody_has_forgotten_ends_in_the_next_version_too() {
     assert!(left < Duration::from_secs(18), "{left:?}");
 }
 
-/// If the new version has to go again, what it has taken over goes with it. Nothing starts again by
-/// itself, and the agent hears of it.
+/// If the new version crashes, what it has taken over goes with it. Nothing starts again by itself, and
+/// the agent hears of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_bad_version_has_taken_over_ends_with_it() {
     let flavours = [
@@ -492,6 +485,69 @@ async fn what_a_bad_version_has_taken_over_ends_with_it() {
         assert!(turn.message.text.contains(said), "{turn:?}");
         assert_eq!(rig.ledger()["film"], ran);
         assert_eq!(client.extra(&talk).background, []);
+    }
+}
+
+/// That's a mistake which an agent makes easily, and it has nothing to do with what the others are doing.
+/// So whatever runs goes back, and so does everybody's turn. If no agent has brought that version, the
+/// user has to notice it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_that_cant_talk_to_models_costs_the_others_nothing() {
+    for by_hand in [false, true] {
+        let rig = Rig::supervised();
+        rig.add_version("bad", Flavour::CantTalkToModels);
+        let mut client = start(&rig).await;
+        let other = client.new_session(&rig).await;
+        for id in ["film", "tests"] {
+            rig.hold(id);
+        }
+        let steps = [
+            call("run", json!({ "id": "film", "background": "task" })),
+            call("run", json!({ "id": "tests", "shell": true })),
+            say("They both run."),
+            say("The tests have passed."),
+            say("The film is ready."),
+        ];
+        let both = prompt("Do two things", &steps);
+        client.prompt(&other, "both", &both).await.unwrap();
+        rig.command("tests").await;
+
+        if by_hand {
+            // It has to show a window as well, so it stays on probation.
+            client.has_window("first").await;
+            client.want("bad", None).await;
+            let is_in_trouble = |it: &Follower| {
+                let activity = it.mirror.chats.get(&other.chat)?.activity.as_ref()?;
+                activity.contains("Nobody understands").then_some(())
+            };
+            client.until("the trouble", is_in_trouble).await;
+            let back = rig.sepulkit(&["versions", "back"]).output().unwrap();
+            assert!(words(&back).contains("the version first again"), "{back:?}");
+        } else {
+            let talk = client.new_session(&rig).await;
+            let (_, turn) = improve(&rig, &mut client, &talk, "bad").await;
+            assert_eq!(text(&turn), "Done.");
+            // It only goes on when it knows why the version is gone.
+            let parts = json!(turn.response_parts).to_string();
+            let at = |words: &str| parts.find(words).unwrap();
+            assert!(at("Nobody understands") < at("look-bad"), "{parts}");
+        }
+        client.settles("first").await;
+        let turn = client.end_of(&other, "both").await;
+        assert!(is_complete(&turn), "{turn:?}");
+        assert_eq!(text(&turn), "They both run.");
+        let ends = [
+            ("tests", "The tests have passed."),
+            ("film", "The film is ready."),
+        ];
+        for (number, (id, said)) in (1..).zip(ends) {
+            assert_eq!(rig.ledger()[id], (1, 0), "{id}");
+            rig.release(id);
+            let next = |it: &Follower| it.chat(&other).turns.get(number).cloned();
+            let turn = client.until("what follows from that", next).await;
+            assert_eq!(text(&turn), said);
+            assert_eq!(rig.ledger()[id], (1, 1), "{id}");
+        }
     }
 }
 

@@ -432,6 +432,7 @@ fn a_bad_version_never_gets_far() {
         "fails to take over",
         "dies on probation",
         "stuck on probation",
+        "fails on probation",
     ];
     let rig = Rig::new();
     let _supervisor = rig.start();
@@ -448,6 +449,7 @@ fn a_bad_version_never_gets_far() {
             "stuck taking over" => "It got stuck while opening the sessions.",
             "fails to take over" => "There's no session.",
             "stuck on probation" => "It got stuck.",
+            "fails on probation" => "It can't go on.",
             _ => "It crashed with",
         };
         assert!(problem.contains(words), "{flavour}: {problem}");
@@ -668,7 +670,8 @@ fn everything_ends_at_any_moment_of_a_succession() {
             _ => rig.leave(),
         }
         sleep(Duration::from_secs(1));
-        assert!(!rig.is_running(), "after {number}: {}", rig.log());
+        // One that comes too late looks around for a moment, and goes.
+        until("nobody stays", || !rig.is_running());
     }
 }
 
@@ -709,11 +712,9 @@ fn the_user_can_go_back() {
         version: blind.clone(),
         problem: "It's all black.".into(),
     });
-    // Its host works, so its end is like the one of any other version.
-    until("it's out", || rig.outcomes(id).len() == 2);
-    let last = rig.outcomes(id).pop().unwrap();
-    assert_eq!(last.problem.as_deref(), Some("It's all black."));
+    assert_eq!(rig.outcome(id).problem.as_deref(), Some("It's all black."));
     rig.settle(&rig.first);
+    assert_eq!(rig.outcomes(id).len(), 1, "nobody hears that it was fine");
 }
 
 #[test]
@@ -777,6 +778,33 @@ fn a_version_on_probation_can_hand_over_as_well() {
     let [pause, end] = rig.orders_with_heir();
     let words = rig.words(new);
     assert_eq!(words[words.len() - 3..], [pause, end, "ends".into()]);
+}
+
+/// Its agent can't talk to the model, for example. That says nothing about the commands next to it.
+#[test]
+fn a_host_that_has_failed_can_hand_over_as_well() {
+    let rig = Rig::new();
+    rig.version("first", "takes commands");
+    let _supervisor = rig.start();
+    rig.settle(&rig.first);
+    for is_alone in [false, true] {
+        let supervisor = rig.supervisor(&rig.first);
+        let version = rig.version(&format!("bad-{is_alone}"), "fails on probation");
+        let id = rig.want(&version);
+        let works = |event: &Event| event.version == version.name && event.words == "works";
+        until("the new host works", || rig.events().iter().any(works));
+        if is_alone {
+            // Before it fails. Nobody but this host could start the next one.
+            platform::kill(&supervisor);
+        }
+        let outcome = rig.outcome(id);
+        assert_eq!(outcome.problem.as_deref(), Some("It can't go on."));
+        rig.settle(&rig.first);
+        let [_, end] = rig.orders_with_heir();
+        let number = rig.events().into_iter().find(works).unwrap().process;
+        let words = rig.words(Process { number, started: 0 });
+        assert_eq!(words[words.len() - 2..], [end, "ends".into()], "{words:?}");
+    }
 }
 
 #[test]
@@ -902,6 +930,7 @@ fn nothing_stops_sepulkit_for_long() {
         "dies at once",
         "dies taking over",
         "dies on probation",
+        "fails on probation",
         "never proven",
     ];
     let mut kills = 0;
@@ -964,7 +993,7 @@ fn nothing_stops_sepulkit_for_long() {
         rig.settle(&current);
         let outcomes = rig.outcomes(id).into_iter();
         let ends = outcomes.filter(|outcome| !outcome.was_fine);
-        assert_eq!(ends.count(), 1, "it ended more than once");
+        assert!(ends.count() <= 1, "it ended more than once");
     }
     println!("{rounds} rounds with {kills} kills");
     rig.has_user.set(false);

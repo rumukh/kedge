@@ -405,8 +405,9 @@ impl State {
         self.supervisor = None;
     }
 
-    /// Remembers that a version had to go which had passed its probation. Whoever has brought it hears
-    /// about it. If nobody knows any more who that was, the outcome gets this ID.
+    /// Remembers that a version had to go which counted already. Whoever has brought it hears about it,
+    /// instead of what was true until now. If nobody knows any more who that was, the outcome gets this
+    /// ID.
     pub(crate) fn had_to_go(
         &mut self,
         good: Version,
@@ -415,10 +416,11 @@ impl State {
         at: u64,
         id: Uuid,
     ) {
-        let mut ended = self.ended.iter().rev();
-        let came = ended.find(|outcome| outcome.to == bad && outcome.problem.is_none());
         // Clients show the latest one, and this says the most.
         let last = self.ended.iter().map(|outcome| outcome.at).max();
+        let is_it = |outcome: &Outcome| outcome.to == bad && outcome.problem.is_none();
+        let came = self.ended.iter().rposition(is_it);
+        let came = came.map(|place| self.ended.remove(place));
         self.remember(Outcome {
             id: came.map_or(id, |came| came.id),
             from: good,

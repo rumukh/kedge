@@ -56,7 +56,7 @@ pub enum Phase {
     /// Everything is saved, and nothing runs any more that has to end with this host. What its
     /// [`Heir`] can take may go on.
     Paused,
-    /// It can't do its work, for this reason.
+    /// It can't do its work, for this reason. If it did before, it can still hand over.
     Failed(String),
     /// Also stands for anything that only a newer version knows.
     #[default]

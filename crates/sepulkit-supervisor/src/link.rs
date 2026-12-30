@@ -70,8 +70,8 @@ pub struct Link {
     work: Arc<Mutex<Work>>,
 }
 
-/// How long a host that works waits for the next supervisor, before it starts one. If systemd looks
-/// after it, that's not needed.
+/// How long a host that has worked waits for the next supervisor, before it starts one. If systemd
+/// looks after it, that's not needed.
 const PATIENCE: Duration = Duration::from_millis(300);
 
 /// How long a host waits that never got its turn. It isn't needed without a supervisor.
@@ -278,8 +278,9 @@ impl End {
 
     fn miss(&mut self, since: Duration, listener: &mut impl Listen) {
         let is_needed = match self.link.phase() {
-            Phase::Serving | Phase::Pausing | Phase::Paused => true,
-            Phase::Starting | Phase::Ready | Phase::TakingOver | Phase::Failed(_) => false,
+            // One that has failed still has something to hand over.
+            Phase::Serving | Phase::Pausing | Phase::Paused | Phase::Failed(_) => true,
+            Phase::Starting | Phase::Ready | Phase::TakingOver => false,
         };
         if is_needed && since > PATIENCE && !self.is_service {
             self.caretaker.look();

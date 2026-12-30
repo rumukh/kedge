@@ -237,7 +237,11 @@ impl Host {
             match &*self.flavour {
                 "dies on probation" if is_later => return ExitCode::from(8),
                 "dies later" if age > Duration::from_secs(3) => return ExitCode::from(9),
-                "never proven" => {}
+                "fails on probation" if is_later && is_new => {
+                    let problem = "It can't go on.".into();
+                    self.link.set_phase(Phase::Failed(problem));
+                }
+                "never proven" | "fails on probation" => {}
                 _ if is_later && is_new => self.link.set_proven(),
                 _ => {}
             }
