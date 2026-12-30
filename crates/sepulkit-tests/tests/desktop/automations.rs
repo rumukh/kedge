@@ -2,30 +2,34 @@
 
 use std::time::Duration;
 
-use ahp_types::state::{AutomationEntry, AutomationRunLifecycle, ChatState};
-use gpui_kit::{App, ElementId, SharedString};
+use ahp_types::state::{AutomationEntry, AutomationRunLifecycle, ChatState, PendingMessageKind};
+use gpui_kit::{
+    App, ElementId, SharedString,
+    test::{TestQueryExt as _, TestWindowExt as _},
+};
 use sepulkit_desktop::{
-    automations::Key,
+    automations::{Field, Key},
     host::Host,
     key::HostId,
     sessions::State,
-    view::{frame::Frame, hosts::Hosts},
+    view::{frame::Frame, hosts::Hosts, pane::Pane},
 };
 use sepulkit_link::{
+    AGENT_MARK, SESSION_MARK, WORK_MARK,
     automations::{DefinitionExtra, describe_fully},
     devices::Rights,
 };
-use sepulkit_tests::script::{call, prompt, say};
+use sepulkit_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 
 use crate::{
     devices::with_server,
     driver::{Driver, Part, Test, play as play_with},
     pair::Weather,
-    rig::Rig,
+    rig::{Rig, wait_until},
     tests::{
-        asked, hold, install, is_called, release, send, start, state_of, tell_the_rig,
-        waiting_prompts,
+        asked, choose_folder, hold, install, is_called, release, send, start, state_of,
+        tell_the_rig, waiting_prompts,
     },
 };
 
@@ -39,6 +43,9 @@ pub const ALL: &[Test] = &[
         Part::start(&rig, "automations/page").finish();
         let all = String::from_utf8(sepulkit(&rig, &[])).unwrap();
         assert!(all.starts_with("There are no automations"), "{all}");
+    }),
+    ("whoever_wants_a_new_automation_sees_what_to_say", || {
+        Part::start(&Rig::with_host(), "automations/new").finish();
     }),
     ("an_automation_that_asks_leads_to_its_question", || {
         let rig = Rig::with_host();
@@ -68,6 +75,48 @@ pub const ALL: &[Test] = &[
             part.finish();
             let all = String::from_utf8(sepulkit(&rig, &[])).unwrap();
             assert!(all.contains("Looks first: echo news"), "{all}");
+        },
+    ),
+    ("an_automation_at_its_limit_leads_to_a_higher_one", || {
+        let rig = Rig::with_host();
+        rig.hold("wait");
+        let much = Step {
+            credits: 1,
+            ..call("run", json!({ "id": "much" }))
+        };
+        let wait = call("run", json!({ "id": "wait" }));
+        let much = prompt("Much", &[wait, much, say("Done with it.")]);
+        let when = ["--when", "every weekday at 9:00"];
+        add(&rig, &["Much", when[0], when[1], "--limit", "1", &much]);
+        sepulkit(&rig, &["run", "Much", "--no-wait"]);
+        // Its agent sets up another one, so that one shares its limit.
+        let run = running(&rig, "Much");
+        let session = run["primarySession"].as_str().unwrap();
+        let session = session.rsplit('/').next().unwrap();
+        let work = run["_meta"]["sepulkit"]["turn"].as_str().unwrap();
+        let once = "every weekday at 9:00, until it has run once";
+        let mut later = rig.sepulkit(&["automation", "add", "Later", "--when", once, "Look"]);
+        later.env(AGENT_MARK, "1").env(SESSION_MARK, session);
+        let later = later.env(WORK_MARK, work).output().unwrap();
+        assert!(later.status.success(), "{later:?}");
+        let part = Part::start(&rig, "automations/limit");
+        rig.wait_for_file("looks");
+        rig.release("wait");
+        part.finish();
+    }),
+    (
+        "a_session_comes_back_from_the_archive_for_its_automation",
+        || {
+            let rig = Rig::with_host();
+            let part = Part::start(&rig, "automations/archived");
+            rig.wait_for_file("made");
+            let session = first_session(&rig);
+            let when = "every weekday at 9:00";
+            add(
+                &rig,
+                &["Look", "--when", when, "--session", &session, "Look"],
+            );
+            part.finish();
         },
     ),
     // Elsewhere, nobody can go to another window without a person.
@@ -114,15 +163,16 @@ pub const ALL: &[Test] = &[
     ("what_the_user_has_stopped_waits_next_to_a_run", || {
         let rig = Rig::with_host();
         let part = Part::start(&rig, "automations/stopped");
-        rig.wait_for_file("stopped");
-        let list = rig.sepulkit(&["list", "--json"]).output().unwrap().stdout;
-        let list: serde_json::Value = serde_json::from_slice(&list).unwrap();
-        let session = list[0]["resource"].as_str().unwrap();
+        rig.wait_for_file("waits");
+        let session = first_session(&rig);
         rig.hold("look");
         let look = call("run", json!({ "id": "look" }));
         let look = prompt("Look", &[look, say("Nothing new.")]);
         let when = "every weekday at 9:00";
-        add(&rig, &["Look", "--when", when, "--session", session, &look]);
+        add(
+            &rig,
+            &["Look", "--when", when, "--session", &session, &look],
+        );
         sepulkit(&rig, &["run", "Look", "--no-wait"]);
         part.finish();
     }),
@@ -146,6 +196,27 @@ pub const ALL: &[Test] = &[
     }),
 ];
 
+/// The latest run of the automation with this name, once its agent is at work.
+fn running(rig: &Rig, name: &str) -> serde_json::Value {
+    let mut run = None;
+    wait_until("a run", || {
+        let all = serde_json::from_slice::<serde_json::Value>(&sepulkit(rig, &["--json"])).unwrap();
+        let mut all = all.as_array().unwrap().iter();
+        let found = all.find(|it| it["definition"]["title"] == name).unwrap();
+        run = found["runs"].get(0).cloned();
+        run.as_ref()
+            .is_some_and(|run| run["lifecycle"]["status"] == "running")
+    });
+    run.unwrap()
+}
+
+/// The one that the user has started in the window.
+fn first_session(rig: &Rig) -> String {
+    let list = rig.sepulkit(&["list", "--json"]).output().unwrap().stdout;
+    let list: serde_json::Value = serde_json::from_slice(&list).unwrap();
+    list[0]["resource"].as_str().unwrap().to_owned()
+}
+
 /// Waits until this one isn't in the list any more.
 #[cfg(windows)]
 fn until_none(rig: &Rig, name: &str) {
@@ -167,8 +238,11 @@ const MOVE: Duration = Duration::from_millis(400);
 pub fn play(part: &str) {
     match part {
         "automations/page" => play_with(use_the_page),
+        "automations/new" => play_with(want_a_new_one),
         "automations/asks" => play_with(answer_it),
         "automations/closed" => play_with(close_it),
+        "automations/limit" => play_with(raise_limits),
+        "automations/archived" => play_with(take_it_out),
         #[cfg(windows)]
         "automations/away" => play_with(hear_of_it),
         "automations/stopped" => play_with(go_on_next_to_it),
@@ -211,10 +285,23 @@ fn button(app: &Driver, what: &str, name: &str) -> ElementId {
     SharedString::from(format!("{what}-{}", key.id())).into()
 }
 
-/// Waits until the page is there.
+/// Opens the page, and waits until it's there.
+async fn open_page(app: &mut Driver) {
+    app.press("ctrl-shift-r");
+    until_page(app).await;
+}
+
 async fn until_page(app: &mut Driver) {
-    app.until_there("tell-an-agent").await;
+    app.until_there("new-automation").await;
     app.until_dialog(true).await;
+}
+
+/// Whether the keys go to the field with this label.
+fn has_focus(app: &mut Driver, field: &str) -> bool {
+    app.window(|window, cx| {
+        window.render_frame(cx);
+        window.find_by_label(field).focused() == Some(true)
+    })
 }
 
 async fn until_ran(app: &mut Driver, name: &str) {
@@ -255,8 +342,7 @@ async fn use_the_page(app: &mut Driver) {
     .await;
     app.until_dialog(false).await;
 
-    app.press("ctrl-shift-r");
-    until_page(app).await;
+    open_page(app).await;
     app.click(button(app, "pause", "News"));
     let resume = button(app, "resume", "News");
     app.until_there(resume.clone()).await;
@@ -270,11 +356,20 @@ async fn use_the_page(app: &mut Driver) {
     app.until_field("At most", "200").await;
     app.wait(MOVE).await;
     app.picture("change");
+    // Whatever is wrong is below its field, and goes with the next key there.
     write_into(app, "When", "now and then");
+    write_into(app, "At most", "a lot");
     app.press("enter");
     app.picture("wrong");
-    assert!(app.is_there("save-automation"), "it says what's wrong");
+    let [when, limit] = [Field::When, Field::Limit].map(|field| ("mistake", field as usize));
+    let mistake = app.label(when);
+    assert!(mistake.contains("now and then"), "{mistake}");
+    let mistake = app.label(limit);
+    assert!(mistake.contains("isn't a limit"), "{mistake}");
+    write_into(app, "At most", "200");
+    assert!(!app.is_there(limit) && app.is_there(when));
     write_into(app, "When", "every Monday at 7:00");
+    assert!(!app.is_there(when));
     // Tab leads on, also out of a field with several lines.
     app.click_label("What the agent should do");
     app.press("tab");
@@ -286,7 +381,7 @@ async fn use_the_page(app: &mut Driver) {
     let new = app.frame_now(|frame, cx| find(frame, "News", cx).unwrap());
     assert!(describe_fully(&new.definition).starts_with("every Monday at 7:00"));
     assert_eq!(DefinitionExtra::of(&new.definition).limit, None);
-    assert!(app.is_there("tell-an-agent"), "the page is still there");
+    assert!(app.is_there("new-automation"), "the page is still there");
     app.wait(MOVE).await;
     app.picture("changed");
 
@@ -297,7 +392,7 @@ async fn use_the_page(app: &mut Driver) {
     write_into(app, "Name", "Something else");
     app.press("escape");
     app.until_gone("save-automation").await;
-    assert!(app.is_there("tell-an-agent"));
+    assert!(app.is_there("new-automation"));
 
     #[cfg(windows)]
     {
@@ -316,17 +411,70 @@ async fn use_the_page(app: &mut Driver) {
     app.until_gone("automations").await;
     app.wait(MOVE).await;
     app.picture("none");
-    app.click("tell-an-agent");
-    app.until_pane("a new session", |pane, _| pane.is_new())
+}
+
+/// What an empty editor says to whoever wants a new one.
+fn says_what_to_write(pane: &Pane, _: &App) -> bool {
+    pane.placeholder()
+        .starts_with("Say what should happen, and when.")
+}
+
+async fn want_a_new_one(app: &mut Driver) {
+    app.until_pane("page for the first session", |pane, _| pane.is_new())
         .await;
+    open_page(app).await;
+    app.click("new-automation");
     app.until_dialog(false).await;
+    // The folder comes first.
+    choose_folder(app).await;
+    app.click("trust");
+    app.until_editor().await;
+    assert!(app.look(says_what_to_write));
+    app.picture("first");
+    send(app, "Every day", &[say("It's set up.")]).await;
+    app.until_turns(1).await;
+    assert!(!app.look(says_what_to_write), "the user has said it");
+
+    // Now there's an agent already.
+    app.press("f6");
+    open_page(app).await;
+    app.click("new-automation");
+    app.until_dialog(false).await;
+    app.until_editor().await;
+    assert!(app.look(says_what_to_write));
+    app.picture("empty");
+    app.write("Half a ");
+    assert!(!app.look(says_what_to_write));
+    // What the user has begun to write stays, and then it's above that.
+    let hint = ("hide-hint", 0_usize);
+    assert!(!app.is_there(hint));
+    open_page(app).await;
+    app.click("new-automation");
+    app.until_dialog(false).await;
+    app.until_editor().await;
+    assert!(app.is_there(hint));
+    app.picture("half-written");
+    send(app, "sentence", &[say("Yes?")]).await;
+    app.until_turns(2).await;
+    assert_eq!(app.look(asked), ["Every day", "Half a sentence"]);
+    assert!(!app.is_there(hint));
+
+    // Whoever goes elsewhere doesn't want it any more.
+    open_page(app).await;
+    app.click("new-automation");
+    app.until_dialog(false).await;
+    assert!(app.look(says_what_to_write));
+    app.press("ctrl-n");
+    app.press("ctrl-tab");
+    app.until_pane("the session", |pane, _| !pane.is_new())
+        .await;
+    assert!(!app.look(says_what_to_write));
 }
 
 async fn answer_it(app: &mut Driver) {
     app.until_pane("page for the first session", |pane, _| pane.is_new())
         .await;
-    app.press("ctrl-shift-r");
-    until_page(app).await;
+    open_page(app).await;
     app.click(button(app, "run", "Careful"));
     app.until_it("a question", |frame, cx| {
         state_of(frame, "Careful", cx) == Some(State::Asks)
@@ -336,9 +484,20 @@ async fn answer_it(app: &mut Driver) {
     app.until_there(show.clone()).await;
     app.picture("asks");
     app.click(show);
-    app.until_pane("its session", |pane, cx| is_called(pane, "Careful", cx))
+    app.until_pane("its session", |pane, cx| {
+        is_called(pane, "Careful", cx) && pane.is_asking(cx)
+    })
+    .await;
+    app.until_dialog(false).await;
+    // Whatever the user wrote here would be the answer.
+    open_page(app).await;
+    app.click("new-automation");
+    app.until_pane("a new session", |pane, _| pane.is_new())
         .await;
     app.until_dialog(false).await;
+    app.press("ctrl-tab");
+    app.until_pane("its session", |pane, cx| is_called(pane, "Careful", cx))
+        .await;
     app.answer(true).await;
     until_ran(app, "Careful").await;
 }
@@ -349,13 +508,13 @@ async fn close_it(app: &mut Driver) {
         true => "while (!(Test-Path go)) { Start-Sleep -Milliseconds 50 }; exit 3",
         false => "while ! [ -e go ]; do sleep 0.05; done; exit 3",
     };
+    const LOOK: &str = "Only if this command prints something new";
     app.until_there("automations").await;
-    app.press("ctrl-shift-r");
-    until_page(app).await;
+    open_page(app).await;
     app.click(button(app, "change", "News"));
     app.until_there("save-automation").await;
     app.wait(MOVE).await;
-    write_into(app, "Only if this command prints something new", slow);
+    write_into(app, LOOK, slow);
     app.press("ctrl-enter");
     app.picture("saves");
     app.press("escape");
@@ -366,10 +525,105 @@ async fn close_it(app: &mut Driver) {
     app.picture("closed");
     tell_the_rig("closed");
     app.until_there(problem.clone()).await;
-    let problem = app.label(problem);
-    assert!(problem.contains("exit code 3"), "{problem}");
-    app.until_enabled(button(app, "change", "News")).await;
+    let why = app.label(problem.clone());
+    assert!(why.contains("exit code 3"), "{why}");
+    let change = button(app, "change", "News");
+    app.until_enabled(change.clone()).await;
     app.picture("problem");
+
+    // What the user has written is still there, also after they've closed the page. The next key takes the
+    // reason away.
+    app.press("escape");
+    app.until_dialog(false).await;
+    open_page(app).await;
+    app.click(change);
+    app.until_there("save-automation").await;
+    app.until_field(LOOK, slow).await;
+    assert_eq!(app.label("why-not-saved"), why);
+    app.wait(MOVE).await;
+    app.picture("again");
+    write_into(app, LOOK, "exit 4");
+    assert!(!app.is_there("why-not-saved"));
+    app.press("ctrl-enter");
+    app.press("escape");
+    app.until_gone("save-automation").await;
+    app.wait(MOVE).await;
+    app.until_there(problem.clone()).await;
+    // A change that works is the end of that.
+    app.until_enabled(button(app, "change", "News")).await;
+    app.click(button(app, "change", "News"));
+    app.until_there("save-automation").await;
+    app.until_field(LOOK, "exit 4").await;
+    app.wait(MOVE).await;
+    write_into(app, LOOK, "echo news");
+    write_into(app, "At most", "300");
+    app.press("enter");
+    app.until_gone("save-automation").await;
+    assert!(!app.is_there(problem));
+}
+
+async fn raise_limits(app: &mut Driver) {
+    app.until_there("automations").await;
+    tell_the_rig("looks");
+    open_page(app).await;
+    let raise = button(app, "limit", "Much");
+    app.until_there(raise.clone()).await;
+    let share = button(app, "limit", "Later");
+    app.until_there(share.clone()).await;
+    app.wait(MOVE).await;
+    app.picture("used-up");
+    assert_eq!(app.label(raise.clone()), "Raise the limit…: Much");
+    assert_eq!(app.label(share.clone()), "Give it a limit…: Later");
+    for name in ["Much", "Later"] {
+        assert!(
+            !app.is_there(button(app, "run", name)),
+            "that would only fail"
+        );
+    }
+    // Also with the same number as before, it's one of its own.
+    app.click(share.clone());
+    app.until_field("At most", "200").await;
+    assert!(has_focus(app, "At most"));
+    app.press("enter");
+    app.until_there(button(app, "run", "Later")).await;
+    app.until_gone("save-automation").await;
+    app.wait(MOVE).await;
+
+    app.click(raise.clone());
+    app.until_field("At most", "1").await;
+    app.write("500");
+    app.press("enter");
+    app.until_gone(raise).await;
+    until_ran(app, "Much").await;
+    app.until_there(button(app, "run", "Much")).await;
+}
+
+/// Whoever archives a session is done with what repeats there. If not, this is the way back.
+async fn take_it_out(app: &mut Driver) {
+    start(app).await;
+    send(app, "Work", &[say("Done.")]).await;
+    app.until_turns(1).await;
+    tell_the_rig("made");
+    app.until_there("automations").await;
+    app.press("ctrl-shift-a");
+    open_page(app).await;
+    let take_out = button(app, "unarchive", "Look");
+    app.until_there(take_out.clone()).await;
+    app.picture("archived");
+    for what in ["run", "resume"] {
+        assert!(
+            !app.is_there(button(app, what, "Look")),
+            "that would only fail"
+        );
+    }
+    app.click(take_out.clone());
+    app.until_gone(take_out).await;
+    app.until_there(button(app, "pause", "Look")).await;
+    let is_archived = app.frame_now(|frame, cx| {
+        let mut entries = frame.hosts().read(cx).entries();
+        entries.any(|entry| entry.is_archived)
+    });
+    assert!(!is_archived);
 }
 
 #[cfg(windows)]
@@ -407,31 +661,59 @@ async fn go_on_next_to_it(app: &mut Driver) {
         .await;
     app.write(&prompt("Next", &[say("Here it is.")]));
     app.press("alt-enter");
-    app.until_pane("waiting prompt", |pane, cx| {
-        waiting_prompts(pane, cx).len() == 1
-    })
-    .await;
+    let is_waiting =
+        |count: usize| move |pane: &Pane, cx: &App| waiting_prompts(pane, cx).len() == count;
+    app.until_pane("waiting prompt", is_waiting(1)).await;
+    tell_the_rig("waits");
+    app.until_pane("the prompt of the run", is_waiting(2)).await;
+    // It says whose it is, and never waits for the user.
+    let expected = "An automation, “Look”: comes after this turn";
+    assert_eq!(app.label(("automation", 1_usize)), expected);
+    assert!(!app.is_there(("automation", 0_usize)));
+    app.picture("before-a-run");
     app.click("stop");
-    let is_idle = |chat: &ChatState| chat.active_turn.is_none();
-    app.until_chat("the end of the turn", is_idle).await;
-    tell_the_rig("stopped");
-    app.until_chat("the run", |chat| chat.active_turn.is_some())
-        .await;
-    // It doesn't come by itself after this turn.
+    let is_run = |chat: &ChatState| {
+        let turn = chat.active_turn.as_ref();
+        turn.is_some_and(|turn| turn.message.text.starts_with("Look"))
+    };
+    app.until_chat("the run", is_run).await;
+    // The other one doesn't come by itself after this turn.
     app.until_there(("start", 0_usize)).await;
     assert!(!app.is_there(("when", 0_usize)));
     app.picture("next-to-a-run");
     app.click(("start", 0_usize));
     app.until_there(("when", 0_usize)).await;
+
+    // Enter doesn't stop the run, and the other key does.
+    app.until_pane("a word about the run", |pane, _| {
+        pane.placeholder().starts_with("An automation is at work.")
+    })
+    .await;
+    send(app, "Last", &[say("That was it.")]).await;
+    app.until_pane("a prompt for later", |pane, cx| {
+        waiting_prompts(pane, cx).contains(&("Last".into(), PendingMessageKind::Queued))
+    })
+    .await;
+    app.press("f1");
+    app.write("which stops");
+    app.press("enter");
+    app.wait(MOVE).await;
+    assert!(app.look(is_waiting(2)), "there was nothing to send");
+    app.write(&prompt("At once", &[say("Yes.")]));
+    app.picture("two-ways");
+    app.press("alt-enter");
+    app.until_pane("a prompt for now", |pane, cx| {
+        waiting_prompts(pane, cx).contains(&("At once".into(), PendingMessageKind::Steering))
+    })
+    .await;
     release("look");
-    app.until_turns(3).await;
-    assert_eq!(app.look(asked), ["Work", "Look", "Next"]);
+    app.until_turns(5).await;
+    assert_eq!(app.look(asked), ["Work", "Look", "At once", "Next", "Last"]);
 }
 
 async fn use_it_there(app: &mut Driver) {
     app.until_there("automations").await;
-    app.press("ctrl-shift-r");
-    until_page(app).await;
+    open_page(app).await;
     app.picture("page");
     app.click(button(app, "run", "Backups"));
     until_ran(app, "Backups").await;

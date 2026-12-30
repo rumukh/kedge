@@ -35,6 +35,7 @@ actions!(
         OpenFolder,
         ChooseModel,
         AddFiles,
+        /// The opposite of what Enter does. That's mostly later.
         SendLater,
         /// What goes on in the background of this session.
         StopBackground,
@@ -54,6 +55,8 @@ actions!(
         OpenSettings,
         ShowExtensions,
         ShowAutomations,
+        /// To an agent that sets it up.
+        NewAutomation,
         ShowDevices,
         LargerText,
         SmallerText,
@@ -118,6 +121,9 @@ pub const FIND: &str = "Find";
 pub const READ_ONLY: &str = "ReadOnly";
 /// An image over the whole window.
 pub const VIEWER: &str = keys::COVER;
+
+/// What [`SendLater`] does while the agent works for an automation, because Enter waits for that one then.
+pub const SEND_NOW: &str = "Send now, which stops the automation";
 
 /// A command that the user can find in the list of all commands.
 pub struct Command {

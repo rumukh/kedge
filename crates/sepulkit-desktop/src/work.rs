@@ -79,6 +79,13 @@ impl When {
         }
     }
 
+    pub fn other(self) -> Self {
+        match self {
+            Self::Now => Self::Later,
+            Self::Later => Self::Now,
+        }
+    }
+
     fn kind(self) -> PendingMessageKind {
         match self {
             Self::Now => PendingMessageKind::Steering,

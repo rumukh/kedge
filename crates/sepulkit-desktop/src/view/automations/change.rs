@@ -1,10 +1,11 @@
 //! Where the user changes an automation. It's above the page with all of them.
 
-use std::time::Instant;
+use std::{collections::HashMap, time::Instant};
 
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity, Window,
+    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, Global,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, WeakEntity, Window,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
@@ -16,12 +17,12 @@ use gpui_kit::{
     div,
 };
 use jiff::Zoned;
-use sepulkit_link::automations::{EntryExtra, difference};
+use sepulkit_link::automations::{EntryExtra, Standing, difference, standing};
 use sepulkit_transcript::safe;
 
 use super::{AutomationsPage, failure, quiet};
 use crate::{
-    automations::{Key, Texts},
+    automations::{Field, Key, Mistake, Texts},
     devices::plain,
     view::{hosts::Hosts, look::Look as _},
 };
@@ -29,6 +30,13 @@ use crate::{
 /// How many lines a prompt has room for before it scrolls.
 const LINES_OF_PROMPT: (usize, usize) = (3, 10);
 const LINES_OF_LOOK: (usize, usize) = (1, 5);
+
+/// What users have written in vain, and why it isn't saved. They had closed the dialog by the time that
+/// its host said so. So it's there again when they come back, also after the page was closed.
+#[derive(Default)]
+struct Unsaved(HashMap<Key, (Texts, SharedString)>);
+
+impl Global for Unsaved {}
 
 pub struct Change {
     hosts: Entity<Hosts>,
@@ -45,7 +53,12 @@ pub struct Change {
     limit: Entity<InputState>,
     /// It has stopped by itself, so whoever changes something wants it to go on.
     has_stopped: bool,
-    is_saving: bool,
+    /// It has shared the limit of another one until now, and the user wants to give it one of its own.
+    gives_limit: bool,
+    /// What the user sees as long as its host is busy with the change.
+    saving: Option<&'static str>,
+    mistakes: Vec<Mistake>,
+    /// What only its host can say.
     problem: Option<SharedString>,
     /// The user has closed it.
     is_closed: bool,
@@ -53,10 +66,12 @@ pub struct Change {
 }
 
 impl Change {
+    /// If it's `about_limit`, the user begins there.
     pub fn open(
         hosts: &Entity<Hosts>,
         page: &WeakEntity<AutomationsPage>,
         key: &Key,
+        about_limit: bool,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -67,9 +82,20 @@ impl Change {
         let on = host.on();
         let before = Texts::of(entry, &Zoned::now());
         let has_stopped = EntryExtra::of(entry).problem.is_some();
+        let shares_limit = matches!(standing(entry), Standing::AtLimit(Some(_)));
         let title = format!("Change “{}”{on}", safe::title(&before.name));
+        let unsaved = cx.default_global::<Unsaved>().0.remove(key);
+        let (texts, problem) =
+            unsaved.map_or((None, None), |(texts, why)| (Some(texts), Some(why)));
+        let texts = texts.unwrap_or_else(|| before.clone());
         let below = (hosts.clone(), page.clone());
-        let page = cx.new(|cx| Self::new(below, key.clone(), before, has_stopped, window, cx));
+        let page = cx.new(|cx| Self {
+            has_stopped,
+            gives_limit: about_limit && shares_limit,
+            problem,
+            ..Self::new(below, key.clone(), before, &texts, window, cx)
+        });
+        let limit = page.read(cx).limit.clone();
         window.open_dialog(cx, move |dialog, _, cx| {
             let width = cx.space(40.0);
             let (save, close) = (page.clone(), page.clone());
@@ -86,13 +112,20 @@ impl Change {
                 .on_close(move |_, _, cx| close.update(cx, |page, cx| page.close(cx)))
                 .child(page.clone())
         });
+        if about_limit {
+            limit.update(cx, |limit, cx| {
+                limit.focus(window, cx);
+                limit.select_all(window, cx);
+            });
+        }
     }
 
+    /// `texts` are what's in the fields at first.
     fn new(
         (hosts, page): (Entity<Hosts>, WeakEntity<AutomationsPage>),
         key: Key,
         before: Texts,
-        has_stopped: bool,
+        texts: &Texts,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -104,9 +137,9 @@ impl Change {
                 field
             })
         };
-        let name = line(&before.name, window, cx);
-        let when = line(&before.when, window, cx);
-        let limit = line(&before.limit, window, cx);
+        let name = line(&texts.name, window, cx);
+        let when = line(&texts.when, window, cx);
+        let limit = line(&texts.limit, window, cx);
         let lines = |text: &str, (least, most), window: &mut Window, cx: &mut Context<Self>| {
             let text = text.to_owned();
             cx.new(|cx| {
@@ -115,17 +148,17 @@ impl Change {
                 field
             })
         };
-        let prompt = lines(&before.prompt, LINES_OF_PROMPT, window, cx);
-        let look =
-            (!before.look.is_empty()).then(|| lines(&before.look, LINES_OF_LOOK, window, cx));
+        let prompt = lines(&texts.prompt, LINES_OF_PROMPT, window, cx);
+        let has_look = !before.look.is_empty() || !texts.look.is_empty();
+        let look = has_look.then(|| lines(&texts.look, LINES_OF_LOOK, window, cx));
         let mut subscriptions = vec![
-            cx.subscribe_in(&name, window, Self::hear),
-            cx.subscribe_in(&prompt, window, Self::hear),
-            cx.subscribe_in(&when, window, Self::hear),
-            cx.subscribe_in(&limit, window, Self::hear),
+            Self::listen(&name, Field::Name, window, cx),
+            Self::listen(&prompt, Field::Prompt, window, cx),
+            Self::listen(&when, Field::When, window, cx),
+            Self::listen(&limit, Field::Limit, window, cx),
         ];
         let look_too = look.as_ref();
-        subscriptions.extend(look_too.map(|look| cx.subscribe_in(look, window, Self::hear)));
+        subscriptions.extend(look_too.map(|it| Self::listen(it, Field::Look, window, cx)));
         Self {
             hosts,
             page,
@@ -136,24 +169,41 @@ impl Change {
             when,
             look,
             limit,
-            has_stopped,
-            is_saving: false,
+            has_stopped: false,
+            gives_limit: false,
+            saving: None,
+            mistakes: Vec::new(),
             problem: None,
             is_closed: false,
             _subscriptions: subscriptions,
         }
     }
 
-    fn hear<T>(
+    fn listen<T: EventEmitter<InputEvent>>(
+        input: &Entity<T>,
+        field: Field,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(input, window, move |this, _, event, window, cx| {
+            this.hear(field, event, window, cx);
+        })
+    }
+
+    fn hear(
         &mut self,
-        _: &Entity<T>,
+        field: Field,
         event: &InputEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
-            // What's below the times says what they mean.
-            InputEvent::Change => cx.notify(),
+            // The user has read what was wrong. And what's below the times says what they mean.
+            InputEvent::Change => {
+                self.mistakes.retain(|it| it.field != field);
+                self.problem = None;
+                cx.notify();
+            }
             // In a field with several lines, only Ctrl+Enter can save. Without Ctrl, it's a key of the
             // dialog.
             InputEvent::PressEnter {
@@ -177,17 +227,20 @@ impl Change {
 
     fn close(&mut self, cx: &mut Context<Self>) {
         self.is_closed = true;
-        if self.is_saving {
+        if let Some(saving) = self.saving {
             let key = self.key.clone();
-            let _ = self.page.update(cx, |page, cx| page.is_saving(key, cx));
+            let _ = self
+                .page
+                .update(cx, |page, cx| page.is_saving(key, saving, cx));
         }
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_saving {
+        if self.saving.is_some() {
             return;
         }
         self.problem = None;
+        self.mistakes.clear();
         cx.notify();
         let host = self.hosts.read(cx).get(&self.key.host);
         if let Some(refusal) = host.refusal(Instant::now()) {
@@ -200,25 +253,32 @@ impl Change {
         };
         let mut new = entry.definition.clone();
         let texts = self.texts(cx);
-        if let Err(problem) = texts.apply(&self.before, &mut new, &Zoned::now()) {
-            self.problem = Some(problem.into());
+        if let Err(mistakes) = texts.apply(&self.before, &mut new, &Zoned::now()) {
+            self.mistakes = mistakes;
             return;
         }
         new.enabled |= self.has_stopped;
-        if new == entry.definition {
+        if new == entry.definition && !self.gives_limit {
             return window.close_dialog(cx);
         }
-        let changes = difference(&entry.definition, new);
+        let mut changes = difference(&entry.definition, new);
+        if self.gives_limit {
+            // Whatever the user saves gives it one of its own, also with the same number as before.
+            changes.enabled = Some(true);
+        }
         let (link, automation) = (host.link.clone(), self.key.automation.clone());
         let change = async move { link.change_automation(&automation, changes).await };
         let change = cx.background_spawn(change);
-        self.is_saving = true;
+        self.saving = Some(match texts.has_new_look(&self.before) {
+            true => "Trying the command…",
+            false => "Saving…",
+        });
         let (page, key) = (self.page.clone(), self.key.clone());
         let saving = cx.spawn_in(window, async move |this, cx| {
             let problem = change.await.err();
             let problem = problem.map(|it| SharedString::from(plain(&it.to_string())));
             let is_open = this.update_in(cx, |this, window, cx| {
-                this.is_saving = false;
+                this.saving = None;
                 if this.is_closed {
                     return false;
                 }
@@ -229,10 +289,15 @@ impl Change {
                 cx.notify();
                 true
             });
-            if is_open.unwrap_or(false) {
-                return;
+            // If the user hasn't waited for it, the page below says what has come of it.
+            let problem = problem.filter(|_| !is_open.unwrap_or(false));
+            if let Some(why) = problem.clone() {
+                let key = key.clone();
+                let _ = cx.update(|_, cx| {
+                    let Unsaved(all) = cx.default_global();
+                    all.insert(key, (texts, why));
+                });
             }
-            // The user hasn't waited for it. So the page below says what has come of it.
             let shown = page.update(cx, |page, cx| page.has_saved(key, problem.clone(), cx));
             if let (Err(_), Some(problem)) = (shown, problem) {
                 let _ = cx.update(|window, cx| {
@@ -260,12 +325,8 @@ fn lines(field: Textarea) -> Div {
         .child(field)
 }
 
-fn field(
-    title: &'static str,
-    field: impl IntoElement,
-    hint: Option<SharedString>,
-    cx: &App,
-) -> Div {
+/// `below` is a hint, or what's wrong.
+fn field(title: &'static str, field: impl IntoElement, below: Option<AnyElement>, cx: &App) -> Div {
     let title = div()
         .text_size(cx.small())
         .font_weight(FontWeight::MEDIUM)
@@ -277,7 +338,21 @@ fn field(
         .gap(cx.space(0.3))
         .child(title)
         .child(field)
-        .children(hint.map(|hint| quiet(hint, cx)))
+        .children(below)
+}
+
+impl Change {
+    /// What's below a field.
+    fn below(&self, field: Field, hint: Option<SharedString>, cx: &App) -> Option<AnyElement> {
+        let mistake = self.mistakes.iter().find(|it| it.field == field);
+        match mistake {
+            Some(Mistake { text, .. }) => {
+                let id = ("mistake", field as usize).into();
+                Some(failure(id, &text.clone().into(), cx))
+            }
+            None => hint.map(|hint| quiet(hint, cx).into_any_element()),
+        }
+    }
 }
 
 impl Render for Change {
@@ -300,7 +375,8 @@ impl Render for Change {
         let look = self.look.as_ref().map(|look| {
             let look = Textarea::new(look).small().aria_label(LOOK);
             let hint = "If it's empty, the agent starts every time.";
-            field(LOOK, lines(look.font_family(mono)), Some(hint.into()), cx)
+            let hint = self.below(Field::Look, Some(hint.into()), cx);
+            field(LOOK, lines(look.font_family(mono)), hint, cx)
         });
         let limit = div()
             .flex()
@@ -315,18 +391,20 @@ impl Render for Change {
         let save = Button::new("save-automation")
             .small()
             .primary()
-            .label(match (self.is_saving, self.has_stopped) {
-                (true, _) => "Saving…",
-                (false, true) => "Save and go on",
-                (false, false) => "Save",
-            })
-            .disabled(self.is_saving)
+            .label(self.saving.unwrap_or(match self.has_stopped {
+                true => "Save and go on",
+                false => "Save",
+            }))
+            .disabled(self.saving.is_some())
             .on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
         let cancel = Button::new("cancel-automation")
             .small()
             .ghost()
             // The host is at it already.
-            .label(if self.is_saving { "Close" } else { "Cancel" })
+            .label(match self.saving {
+                Some(_) => "Close",
+                None => "Cancel",
+            })
             .on_click(|_, window, cx| window.close_dialog(cx));
         let problem = self.problem.as_ref();
         let problem = problem.map(|it| failure("why-not-saved".into(), it, cx));
@@ -336,11 +414,16 @@ impl Render for Change {
             .flex_col()
             .gap(cx.space(0.9))
             .text_size(cx.theme().font_size)
-            .child(field(NAME, name, None, cx))
-            .child(field(PROMPT, lines(prompt), None, cx))
-            .child(field(WHEN, when, hint, cx))
+            .child(field(NAME, name, self.below(Field::Name, None, cx), cx))
+            .child(field(
+                PROMPT,
+                lines(prompt),
+                self.below(Field::Prompt, None, cx),
+                cx,
+            ))
+            .child(field(WHEN, when, self.below(Field::When, hint, cx), cx))
             .children(look)
-            .child(field(LIMIT, limit, None, cx))
+            .child(field(LIMIT, limit, self.below(Field::Limit, None, cx), cx))
             .children(problem)
             .child(
                 div()

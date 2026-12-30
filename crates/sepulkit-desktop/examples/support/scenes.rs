@@ -158,7 +158,14 @@ fn open(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
 fn open_change(automation: &str, frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
     open(frame, window, cx);
     let key = Key::new(&HostId::here(), automation);
-    Change::open(frame.hosts(), &WeakEntity::new_invalid(), &key, window, cx);
+    Change::open(
+        frame.hosts(),
+        &WeakEntity::new_invalid(),
+        &key,
+        false,
+        window,
+        cx,
+    );
 }
 
 /// Two versions for the page with the settings. The folder goes with the result.

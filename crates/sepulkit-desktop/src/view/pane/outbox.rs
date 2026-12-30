@@ -38,8 +38,11 @@ impl Pane {
         {
             transcript.update(cx, |transcript, cx| transcript.go_to_end(cx));
         }
+        self.end_automation(cx);
+        let is_new = outgoing.replaces.is_none();
+        let usual = is_new.then(|| self.when_of_enter(cx));
         let wish = Wish {
-            when: self.when.take(),
+            when: self.when.take().or(usual),
             model: self.model.clone().filter(|_| self.start.is_some()),
             is_command,
         };

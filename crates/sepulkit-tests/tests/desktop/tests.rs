@@ -2021,7 +2021,7 @@ async fn see_everything(app: &mut Driver, size: &str) {
         (
             "automations",
             "ctrl-shift-r",
-            &["surface", "close", "tell-an-agent"],
+            &["surface", "close", "new-automation"],
         ),
     ];
     for (name, keys, inside) in dialogs {

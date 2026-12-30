@@ -30,14 +30,14 @@ use sepulkit_transcript::safe;
 pub use self::change::Change;
 use super::{
     autostart::StartWithWindows,
-    commands::NewSession,
+    commands::NewAutomation,
     hosts::{Changed, Hosts, Show},
     icon::Icon,
     list::{boxed, color, place, sign},
     look::Look as _,
 };
 use crate::{
-    automations::{About, Key, Last, Place},
+    automations::{About, Key, Last, Place, WayOut},
     devices::plain,
     host::News,
     key::SessionKey,
@@ -63,10 +63,18 @@ pub struct AutomationsPage {
     /// sees.
     busy: HashMap<Key, Option<&'static str>>,
     /// What didn't work the last time.
-    problem: Option<(Key, SharedString)>,
+    problem: Option<Problem>,
     autostart: Entity<StartWithWindows>,
     _clock: Task<()>,
     _subscriptions: [Subscription; 2],
+}
+
+/// It's over once something about its automation is different.
+struct Problem {
+    key: Key,
+    text: SharedString,
+    /// When somebody had changed that one last.
+    modified: Option<String>,
 }
 
 impl AutomationsPage {
@@ -125,6 +133,33 @@ impl AutomationsPage {
         all.retain(|(_, key)| !self.order.contains(key));
         all.sort_by(|(a, _), (b, _)| a.cmp(b));
         self.order.extend(all.into_iter().map(|(_, key)| key));
+        let is_over = |it: &Problem| self.modified(&it.key, cx) != it.modified;
+        if self.problem.as_ref().is_some_and(is_over) {
+            self.problem = None;
+        }
+    }
+
+    fn modified(&self, key: &Key, cx: &App) -> Option<String> {
+        let host = self.hosts.read(cx).get(&key.host);
+        let entry = host.automation(&key.automation)?;
+        Some(entry.modified_at.clone())
+    }
+
+    /// Something has come to its end that the user wanted for this one.
+    fn has_ended(&mut self, key: Key, problem: Option<SharedString>, cx: &mut Context<Self>) {
+        self.busy.remove(&key);
+        match problem {
+            Some(text) => {
+                let modified = self.modified(&key, cx);
+                self.problem = Some(Problem {
+                    key,
+                    text,
+                    modified,
+                });
+            }
+            None => drop(self.problem.take_if(|it| it.key == key)),
+        }
+        cx.notify();
     }
 }
 
@@ -143,30 +178,23 @@ impl AutomationsPage {
         let work = work(self.hosts.read(cx).get(&key.host).link.clone());
         let work = cx.background_spawn(work);
         cx.spawn(async move |this, cx| {
-            let done = work.await;
-            let _ = this.update(cx, |this, cx| {
-                this.busy.remove(&key);
-                if let Err(problem) = done {
-                    let problem = plain(&problem.to_string());
-                    this.problem = Some((key, problem.into()));
-                }
-                cx.notify();
-            });
+            let problem = work.await.err();
+            let problem = problem.map(|it| plain(&it.to_string()).into());
+            let _ = this.update(cx, |this, cx| this.has_ended(key, problem, cx));
         })
         .detach();
         cx.notify();
     }
 
-    /// The user has closed the page where they've changed this one, but its host is still busy with that.
-    pub fn is_saving(&mut self, key: Key, cx: &mut Context<Self>) {
-        self.busy.insert(key, Some("Saving the change…"));
+    /// The user has closed the page where they've changed this one, but its host is still busy with that,
+    /// and `doing` says how.
+    pub fn is_saving(&mut self, key: Key, doing: &'static str, cx: &mut Context<Self>) {
+        self.busy.insert(key, Some(doing));
         cx.notify();
     }
 
     pub fn has_saved(&mut self, key: Key, problem: Option<SharedString>, cx: &mut Context<Self>) {
-        self.busy.remove(&key);
-        self.problem = problem.map(|problem| (key, problem));
-        cx.notify();
+        self.has_ended(key, problem, cx);
     }
 
     fn run(&mut self, key: Key, cx: &mut Context<Self>) {
@@ -192,6 +220,16 @@ impl AutomationsPage {
         let automation = key.automation.clone();
         let remove = |link: Link| async move { link.remove_automation(&automation).await };
         self.ask(key, remove, cx);
+    }
+
+    /// The user has put its session there, so it has stopped. Its host lets it go on after this.
+    fn unarchive(&mut self, key: Key, cx: &mut Context<Self>) {
+        let way_out = self.about(&key, cx).and_then(|about| about.way_out);
+        let Some(WayOut::Unarchive(session)) = way_out else {
+            return;
+        };
+        let unarchive = |link: Link| async move { link.archive(&session.session, false).await };
+        self.ask(key, unarchive, cx);
     }
 
     fn ask_to_remove(&self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
@@ -227,6 +265,10 @@ enum What {
     /// Goes to the session in which its agent is at work.
     Show,
     Run,
+    /// Both lead to the field for that.
+    RaiseLimit,
+    GiveLimit,
+    Unarchive,
     Pause,
     Resume,
     Change,
@@ -239,6 +281,9 @@ impl What {
         match self {
             Self::Show => ("show", "Show"),
             Self::Run => ("run", "Run now"),
+            Self::RaiseLimit => ("limit", "Raise the limit…"),
+            Self::GiveLimit => ("limit", "Give it a limit…"),
+            Self::Unarchive => ("unarchive", "Take it out of the archive"),
             Self::Pause => ("pause", "Pause"),
             Self::Resume => ("resume", "Go on"),
             Self::Change => ("change", "Change…"),
@@ -257,9 +302,13 @@ impl AutomationsPage {
                 }
             }
             What::Run => self.run(key.clone(), cx),
+            What::RaiseLimit | What::GiveLimit | What::Change => {
+                let (page, about_limit) = (cx.weak_entity(), what != What::Change);
+                Change::open(&self.hosts, &page, key, about_limit, window, cx);
+            }
+            What::Unarchive => self.unarchive(key.clone(), cx),
             What::Pause => self.turn(key.clone(), false, cx),
             What::Resume => self.turn(key.clone(), true, cx),
-            What::Change => Change::open(&self.hosts, &cx.weak_entity(), key, window, cx),
             What::Remove => self.ask_to_remove(key, window, cx),
         }
     }
@@ -309,13 +358,13 @@ impl AutomationsPage {
     fn intro(cx: &App) -> AnyElement {
         let text = "Prompts that start by themselves. Tell an agent what should happen, and when. For \
                     example: “Look at the new issues every weekday at 9.”";
-        let tell = Button::new("tell-an-agent")
+        let tell = Button::new("new-automation")
             .outline()
             .small()
-            .label("Tell an agent")
+            .label("New automation…")
             .on_click(|_, window, cx| {
                 window.close_dialog(cx);
-                window.dispatch_action(NewSession.boxed_clone(), cx);
+                window.dispatch_action(NewAutomation.boxed_clone(), cx);
             });
         let intro = div()
             .w_full()
@@ -338,8 +387,8 @@ impl AutomationsPage {
         lines.extend(refusal.map(|refusal| quiet(refusal, cx).into_any_element()));
         let doing = self.busy.get(key).copied().flatten();
         lines.extend(doing.map(|doing| quiet(doing, cx).into_any_element()));
-        if let Some((_, problem)) = self.problem.as_ref().filter(|(it, _)| it == key) {
-            lines.push(failure(name("problem", key), problem, cx));
+        if let Some(problem) = self.problem.as_ref().filter(|it| it.key == *key) {
+            lines.push(failure(name("problem", key), &problem.text, cx));
         }
         let lines = div().flex_1().min_w_0().flex().flex_col().children(lines);
         let row = div()
@@ -396,17 +445,23 @@ impl AutomationsPage {
     }
 
     fn buttons(&self, key: &Key, about: &About, cx: &mut Context<Self>) -> AnyElement {
-        let first = match about.at_work {
-            Some(_) => What::Show,
-            None => What::Run,
+        // At its limit, or without its session, it couldn't run now.
+        let first = match (&about.at_work, &about.way_out) {
+            (Some(_), _) => What::Show,
+            (None, Some(WayOut::RaiseLimit)) => What::RaiseLimit,
+            (None, Some(WayOut::GiveLimit)) => What::GiveLimit,
+            (None, Some(WayOut::Unarchive(_))) => What::Unarchive,
+            (None, Some(WayOut::GoOn) | None) => What::Run,
         };
         let turn = match about.is_on {
             true => Some(What::Pause),
             false => about.can_go_on.then_some(What::Resume),
         };
         // Whoever comes here because it has stopped wants it to go on.
-        let main = turn.filter(|_| about.note == Some("stopped"));
-        let main = main.unwrap_or(first);
+        let main = match about.way_out {
+            Some(WayOut::GoOn) => What::Resume,
+            _ => first,
+        };
         let all = [Some(first), turn, Some(What::Change), Some(What::Remove)];
         let all = all.into_iter().flatten();
         let all = all.map(|what| self.button(key, about, what, what == main, cx));

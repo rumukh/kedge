@@ -4,7 +4,7 @@ use ahp_types::{
     common::Uri,
     state::{
         AutomationDefinition, AutomationEntry, AutomationRunLifecycle, AutomationRunOrigin,
-        AutomationRunSummary,
+        AutomationRunSummary, Message,
     },
 };
 use jiff::{SignedDuration, Timestamp, Zoned};
@@ -14,7 +14,7 @@ use sepulkit_link::{
         Waits, describe_to_change, describe_when, is_over, is_single, message, only_time, repeats,
         standing,
     },
-    extension::{Cost, grouped},
+    extension::{Cost, MessageExtra, from_meta, grouped},
     when::{self, When},
 };
 use sepulkit_transcript::safe;
@@ -81,11 +81,35 @@ pub fn last_run(host: &Host, session: &str) -> Option<RunExtra> {
     })
 }
 
+fn is_running(run: &AutomationRunSummary) -> bool {
+    matches!(run.lifecycle, AutomationRunLifecycle::Running(_))
+}
+
 /// Whether the agent works in this session because of an automation.
 pub fn works_in(host: &Host, session: &str) -> bool {
+    runs_in(host, session).any(is_running)
+}
+
+/// Whether what the agent does there right now is for an automation. It doesn't wait for anything.
+pub fn is_at_work_in(host: &Host, session: &str) -> bool {
     let is_at_work =
-        |run: &AutomationRunSummary| matches!(run.lifecycle, AutomationRunLifecycle::Running(_));
+        |run: &AutomationRunSummary| is_running(run) && RunExtra::of(run).waits.is_none();
     runs_in(host, session).any(is_at_work)
+}
+
+/// The name of the automation that this prompt is for.
+pub fn sender(message: &Message, host: &Host) -> String {
+    let extra: MessageExtra = from_meta(message.meta.as_ref()).unwrap_or_default();
+    // It may be from another agent that works for the automation.
+    let work = extra.work.map(|work| work.to_string());
+    let is_its = |run: &AutomationRunSummary| Some(RunExtra::of(run).turn) == work;
+    let mut all = host.automations.iter().flat_map(|it| &it.entries);
+    let entry = all.find(|entry| entry.runs.iter().any(is_its));
+    let name = entry.map_or(&extra.sender, |entry| &entry.definition.title);
+    match safe::title(name) {
+        name if name.trim().is_empty() => "An automation".into(),
+        name => name,
+    }
 }
 
 /// Everything that the page says about one.
@@ -109,9 +133,26 @@ pub struct About {
     /// Whether the user can let it go on. What's only for once can't if its run is at work, or if its time
     /// is over.
     pub can_go_on: bool,
+    /// What the user has to do before anything comes of it again.
+    pub way_out: Option<WayOut>,
     /// Where its agent is at work, or what it waits for.
     pub at_work: Option<SessionKey>,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WayOut {
+    /// It has stopped by itself.
+    GoOn,
+    /// It has stopped because this session is archived. Once that isn't so any more, its host lets it go on.
+    Unarchive(SessionKey),
+    /// It has used up its limit.
+    RaiseLimit,
+    /// It shares the one of another automation, and that's used up.
+    GiveLimit,
+}
+
+/// How the host begins if a session is archived in which an automation should go on.
+const ARCHIVED: &str = "Its session is archived.";
 
 /// Where its runs go, as a sentence.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -199,8 +240,16 @@ impl About {
         });
 
         let (mut at_work, mut can_go_on) = (None, !definition.enabled);
+        let mut way_out = None;
         let (state, note, doing) = match standing(entry) {
             Standing::Stopped(problem) => {
+                let session = about.session.as_ref();
+                let archived = session.filter(|_| problem.starts_with(ARCHIVED));
+                can_go_on &= archived.is_none();
+                way_out = match archived {
+                    Some(session) => Some(WayOut::Unarchive(host.key(session))),
+                    None => can_go_on.then_some(WayOut::GoOn),
+                };
                 let problem = words::sentence(&safe::line(&problem));
                 let problem = Some((State::Failed, problem));
                 (State::Failed, Some("stopped"), problem)
@@ -241,6 +290,10 @@ impl About {
                 }
             }
             Standing::AtLimit(of) => {
+                way_out = Some(match of {
+                    Some(_) => WayOut::GiveLimit,
+                    None => WayOut::RaiseLimit,
+                });
                 let text = match of {
                     Some(name) => format!(
                         "It shares the limit of “{}”, and that's used up for today. With a limit of its \
@@ -298,6 +351,7 @@ impl About {
                 .join(" · "),
             is_on: definition.enabled,
             can_go_on,
+            way_out,
             at_work,
         }
     }
@@ -435,7 +489,24 @@ fn costs(extra: &EntryExtra, limit: Option<u32>, repeats: bool) -> String {
     }
 }
 
-/// What the user can change about one here, the way it's in the fields.
+/// A field of what the user can change about one here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    Name,
+    Prompt,
+    When,
+    Look,
+    Limit,
+}
+
+/// What's wrong with one of them, for the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mistake {
+    pub field: Field,
+    pub text: String,
+}
+
+/// What's in the fields.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Texts {
     pub name: String,
@@ -462,36 +533,36 @@ impl Texts {
     }
 
     /// Changes everything that isn't as it was `before`. Whatever the user hasn't touched stays as it is
-    /// now, because somebody else may have changed it in the meantime. The error is for the user.
+    /// now, because somebody else may have changed it in the meantime.
     pub fn apply(
         &self,
         before: &Self,
         definition: &mut AutomationDefinition,
         now: &Zoned,
-    ) -> Result<(), String> {
+    ) -> Result<(), Vec<Mistake>> {
         let changed = |text: &String, before: &String| {
             let text = text.trim();
             (text != before.trim()).then(|| text.to_owned())
         };
-        if let Some(name) = changed(&self.name, &before.name) {
-            definition.title = match name.is_empty() {
-                true => return Err("An automation needs a name.".into()),
-                false => name,
-            };
+        let mut mistakes = Vec::new();
+        let mut wrong = |field, text| mistakes.push(Mistake { field, text });
+        match changed(&self.name, &before.name) {
+            Some(name) if name.is_empty() => {
+                wrong(Field::Name, "An automation needs a name.".into());
+            }
+            Some(name) => definition.title = name,
+            None => {}
         }
-        if let Some(prompt) = changed(&self.prompt, &before.prompt) {
-            definition.message = match prompt.is_empty() {
-                true => return Err("What should the agent do? The prompt is empty.".into()),
-                false => message(&prompt),
-            };
-        }
-        let when = changed(&self.when, &before.when);
-        if when.as_ref().is_some_and(String::is_empty) {
-            return Err(format!("When should it start? {EXAMPLES}"));
+        match changed(&self.prompt, &before.prompt) {
+            Some(prompt) if prompt.is_empty() => {
+                let text = "What should the agent do? The prompt is empty.";
+                wrong(Field::Prompt, text.into());
+            }
+            Some(prompt) => definition.message = message(&prompt),
+            None => {}
         }
         let limit = changed(&self.limit, &before.limit);
         let details = Details {
-            when,
             look: changed(&self.look, &before.look),
             limit: limit.map(|limit| match limit.is_empty() {
                 true => "none".into(),
@@ -499,13 +570,39 @@ impl Texts {
             }),
             ..Details::default()
         };
-        let done = details.apply(definition, now);
-        done.map_err(|problem| {
-            // There are some below the field already.
-            let problem = problem.trim_end_matches(when::EXAMPLES).trim_end();
-            // Texts that are also for the command line have marks around commands and the like.
-            problem.replace('`', "\"")
-        })
+        // The text for the command line also says how to do without one.
+        if details.apply(definition, now).is_err() {
+            let text = "That isn't a limit. It has to be a whole number, such as 200.";
+            wrong(Field::Limit, text.into());
+        }
+        match changed(&self.when, &before.when) {
+            Some(when) if when.is_empty() => {
+                wrong(Field::When, format!("When should it start? {EXAMPLES}"));
+            }
+            Some(when) => {
+                let details = Details {
+                    when: Some(when),
+                    ..Details::default()
+                };
+                if let Err(problem) = details.apply(definition, now) {
+                    // Those for the command line are too long.
+                    let problem = problem.replace(when::EXAMPLES, EXAMPLES);
+                    // The same goes for the marks around a time.
+                    wrong(Field::When, problem.replace('`', "\""));
+                }
+            }
+            None => {}
+        }
+        match mistakes.is_empty() {
+            true => Ok(()),
+            false => Err(mistakes),
+        }
+    }
+
+    /// Whether there's another command that looks first. Its host tries that before it saves anything.
+    pub fn has_new_look(&self, before: &Self) -> bool {
+        let look = self.look.trim();
+        !look.is_empty() && look != before.look.trim()
     }
 
     /// What there's to say about the times in there while the user is still writing them. An error would
@@ -542,8 +639,7 @@ impl Texts {
     }
 }
 
-const EXAMPLES: &str =
-    "For example: every weekday at 9:00, every 10 minutes, or tomorrow at 18:00.";
+const EXAMPLES: &str = "For example: every Monday at 9:00, Friday at 17:00, in 20 minutes";
 
 #[cfg(test)]
 mod tests {
@@ -934,15 +1030,49 @@ mod tests {
             let mut definition = old.clone();
             texts.apply(&before, &mut definition, &now()).unwrap_err()
         };
-        assert!(problem(|it| it.name = " ".into()).contains("a name"));
-        assert!(problem(|it| it.prompt.clear()).contains("is empty"));
-        assert!(problem(|it| it.when.clear()).contains("When should it start?"));
-        let error = problem(|it| it.when = "every Mo".into());
-        assert_eq!(
-            error,
-            "\"every Mo\" isn't a time that Sepulkit understands."
+        assert_eq!(problem(|it| it.name = " ".into())[0].field, Field::Name);
+        assert_eq!(problem(|it| it.prompt.clear())[0].field, Field::Prompt);
+        let empty = problem(|it| it.when.clear());
+        assert!(
+            empty[0]
+                .text
+                .starts_with("When should it start? For example:")
         );
-        assert!(problem(|it| it.limit = "a lot".into()).contains("isn't a limit"));
+        // Whoever has got two of them wrong sees both at once.
+        let both = problem(|it| {
+            it.when = "every Mo".into();
+            it.limit = "a lot".into();
+        });
+        let fields: Vec<_> = both.iter().map(|it| it.field).collect();
+        assert_eq!(fields, [Field::Limit, Field::When]);
+        let expected = format!("\"every Mo\" isn't a time that Sepulkit understands. {EXAMPLES}");
+        assert_eq!(both[1].text, expected);
+    }
+
+    /// What could only fail isn't offered.
+    #[test]
+    fn one_that_is_stuck_says_how_it_goes_on() {
+        let way_out = |own: Value| {
+            let mut entry = entry("every hour", &[], &own);
+            entry.definition.enabled = own["problem"].is_null();
+            let extra = DefinitionExtra {
+                session: Some("ahp-session:/1".into()),
+                ..DefinitionExtra::of(&entry.definition)
+            };
+            extra.put_into(&mut entry.definition);
+            About::new(&entry, &host(&[READ]), &now()).way_out
+        };
+        assert_eq!(way_out(json!({})), None);
+        let broken = json!({ "problem": "It has failed 3 times in a row." });
+        assert_eq!(way_out(broken), Some(WayOut::GoOn));
+        let archived = "Its session is archived. Once it's out of the archive, this goes on.";
+        let session = host(&[READ]).key("ahp-session:/1");
+        let expected = Some(WayOut::Unarchive(session));
+        assert_eq!(way_out(json!({ "problem": archived })), expected);
+        let full = json!({ "isAtLimit": true });
+        assert_eq!(way_out(full), Some(WayOut::RaiseLimit));
+        let shared = json!({ "isAtLimit": true, "paidBy": "Nightly" });
+        assert_eq!(way_out(shared), Some(WayOut::GiveLimit));
     }
 
     fn all(entries: Vec<AutomationEntry>) -> Update {
@@ -960,6 +1090,39 @@ mod tests {
             entry("every hour", &[], &stopped),
         ]));
         assert_eq!(count([&here, &here].into_iter()), (4, 2));
+    }
+
+    /// The agent of a run may have asked another one for something.
+    #[test]
+    fn a_prompt_for_a_run_has_the_name_of_its_automation() {
+        let work = "01a2c7f0-cc14-70cd-9528-f53e7b63f6b8";
+        let mut here = host(&[WORKS]);
+        let runs = [run("running", Some(1), &json!({ "turn": work }))];
+        here.take(all(vec![entry("every hour", &runs, &json!({}))]));
+        let name = |own: Value| {
+            let message = json!({
+                "text": "Look", "origin": { "kind": "agent" }, "_meta": { "sepulkit": own },
+            });
+            sender(&serde_json::from_value(message).unwrap(), &here)
+        };
+        assert_eq!(name(json!({ "sender": "Nightly" })), "Nightly");
+        let other = json!({ "sender": "Another session", "work": work });
+        assert_eq!(name(other), "New issues");
+        assert_eq!(name(json!({})), "An automation");
+    }
+
+    /// Until then, its agent can do something for the user.
+    #[test]
+    fn nobody_is_at_work_on_a_run_that_waits_for_a_command() {
+        let is_at_work = |own: &Value| {
+            let mut here = host(&[WORKS]);
+            let runs = [run("running", Some(1), own)];
+            here.take(all(vec![entry("every hour", &runs, &json!({}))]));
+            assert!(works_in(&here, "ahp-session:/1"));
+            is_at_work_in(&here, "ahp-session:/1")
+        };
+        assert!(is_at_work(&json!({ "turn": "" })));
+        assert!(!is_at_work(&json!({ "turn": "", "waits": "command" })));
     }
 
     #[test]
