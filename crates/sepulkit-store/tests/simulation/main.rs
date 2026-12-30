@@ -18,6 +18,7 @@
 mod checks;
 mod disk;
 mod fakes;
+mod works;
 mod world;
 
 use std::{

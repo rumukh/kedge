@@ -23,6 +23,7 @@ use serde_json::Value;
 use crate::{
     disk::text_of,
     fakes::{HALF_A_SUMMARY, flag, is_summary, trust, words_of},
+    works::Works,
     world::Time,
 };
 
@@ -59,20 +60,8 @@ pub struct Checks {
     turn: Option<PromptId>,
     /// With which right somebody has started or resumed it.
     turn_by: Vec<GrantId>,
-    /// Whose work the last turn does or has done.
-    work: Option<PromptId>,
-    /// The same for what a call has left in the background, also after its end.
-    works: HashMap<ExecutionId, Option<PromptId>>,
-    /// The same for prompts that haven't started.
-    waiting: HashMap<PromptId, Option<PromptId>>,
-    /// The last turn of these works was stopped, has failed or was refused. So nothing of them starts by
-    /// itself. `None` stands for the user's own.
-    broken_off: HashSet<Option<PromptId>>,
-    /// The one of the very last turn, if that wasn't the user's own.
-    last_broken_off: Option<PromptId>,
-    /// Somebody has steered the last turn, and this was its work.
-    steered: Option<PromptId>,
-    /// These works have used up what they may cost.
+    pub works: Works,
+    /// These have used up what they may cost.
     halted: HashSet<PromptId>,
     calls: HashMap<ExecutionId, Planned>,
     /// Of the last reply.
@@ -95,8 +84,6 @@ pub struct Checks {
     untold: Option<(ExecutionId, bool)>,
     /// When the notes were saved that may start a turn.
     wakes: HashMap<PromptId, Timestamp>,
-    /// It was only stopped because a device is lost. The user hasn't stopped anything.
-    goes_on: bool,
     tool_states: HashMap<String, Value>,
     stretches: usize,
     /// When the current one has begun.
@@ -263,6 +250,7 @@ impl Checks {
         for entry in entries {
             self.background(entry);
             self.record(&entry.record, now);
+            self.works.saved(&entry.record);
         }
         let is_told = self.untold.take().is_none_or(|(_, may_know)| may_know);
         assert!(is_told, "the agent doesn't hear about its end");
@@ -281,7 +269,6 @@ impl Checks {
                 let Some(kind) = ended.background else { return };
                 assert_eq!(ended.end, CallEnd::Finished);
                 self.background.insert(ended.call, kind);
-                self.works.insert(ended.call, self.work);
                 self.counts.background += 1;
                 let wanted = self.calls[&ended.call].arguments.contains("\"background\"");
                 self.counts.let_go += usize::from(!wanted);
@@ -310,21 +297,10 @@ impl Checks {
                 assert!(known.is_none_or(|known| known.message == prompt.message));
             }
             Record::PromptAccepted(prompt) => {
-                self.waiting.insert(prompt.id, prompt.work);
                 let is_new = !self.accepted.contains_key(&prompt.id);
-                if prompt.silent.is_none() && prompt.delivery != Delivery::Note {
-                    self.broken_off.remove(&prompt.work);
-                    if prompt.delivery == Delivery::Wake {
-                        // The ID of this one doesn't say when that was, so it doesn't wait for others.
-                        self.wakes.insert(prompt.id, Timestamp(0));
-                    }
-                    // The user has something new to say, and doesn't let the last turn go on.
-                    if prompt.work.is_none()
-                        && !prompt.from_agent
-                        && let Some(last) = self.last_broken_off.take()
-                    {
-                        self.hand_over(last);
-                    }
+                if prompt.silent.is_none() && prompt.delivery == Delivery::Wake {
+                    // The ID of this one doesn't say when that was, so it doesn't wait for others.
+                    self.wakes.insert(prompt.id, Timestamp(0));
                 }
                 if let Some(call) = prompt.silent.filter(|_| is_new) {
                     let kind = self.background.get(&call);
@@ -335,15 +311,7 @@ impl Checks {
                 }
             }
             Record::TurnStarted { turn, work, .. } => {
-                let prompt = &self.accepted[turn];
-                let is_woken = prompt.delivery == Delivery::Wake;
-                assert_eq!(*work, self.work_of(prompt), "it's about something else");
-                // Whoever does the same work doesn't take over.
-                if let Some(steered) = self.steered.take().filter(|it| Some(*it) != *work) {
-                    self.hand_over(steered);
-                }
-                self.work = *work;
-                self.last_broken_off = None;
+                let is_woken = self.accepted[turn].delivery == Delivery::Wake;
                 self.counts.apart += usize::from(is_woken && work.is_some());
                 if is_woken {
                     let waited = entry.at.since(self.wakes[turn]);
@@ -352,74 +320,22 @@ impl Checks {
                         is_enough || self.clock_was_set,
                         "nothing else can come along"
                     );
-                    let is_over = self.broken_off.contains(work);
+                    let is_over = self.works.is_broken_off(*work);
                     assert!(!is_over, "it was stopped or has failed");
                     self.counts.woken += 1;
                 }
-                let others = self.broken_off.iter().filter(|it| *it != work);
-                self.counts.beside += usize::from(others.count() > 0);
-                self.broken_off.remove(work);
-                self.waiting.remove(turn);
-            }
-            Record::Noted {
-                prompt: Some(note), ..
-            } => {
-                let note = &self.accepted[note];
-                let is_own = self.work_of(note) == self.work;
-                assert!(is_own || note.delivery == Delivery::Note, "somebody else's");
+                let is_beside = self.works.has_broken_off_others(*work);
+                self.counts.beside += usize::from(is_beside);
             }
             Record::TurnResumed { .. } => {
-                self.broken_off.remove(&self.work);
-                self.last_broken_off = None;
-                self.halted.retain(|halted| Some(*halted) != self.work);
+                let work = self.works.of_turn();
+                self.halted.retain(|halted| Some(*halted) != work);
             }
             Record::StopWanted { goes_on, .. } => {
                 assert!(!goes_on || self.lost.is_some(), "the user has stopped it");
-                self.goes_on = *goes_on;
             }
-            Record::TurnEnded { end, .. } => match end {
-                TurnEnd::Completed => {}
-                TurnEnd::Steered => self.steered = self.work,
-                TurnEnd::Refused | TurnEnd::Failed(_) => {
-                    self.broken_off.insert(self.work);
-                    self.last_broken_off = self.work;
-                }
-                TurnEnd::Stopped | TurnEnd::Unfinished => {
-                    self.work.into_iter().for_each(|work| self.hand_over(work));
-                    if !self.goes_on {
-                        self.broken_off.insert(None);
-                    }
-                }
-            },
             _ => {}
         }
-    }
-
-    /// Whose work a prompt is. That can change until it starts a turn.
-    fn work_of(&self, prompt: &Prompt) -> Option<PromptId> {
-        let ended = prompt.ended.as_ref().map(|it| it.what.call);
-        match ended.or(prompt.silent) {
-            Some(call) => self.works[&call],
-            None => self.waiting.get(&prompt.id).copied().unwrap_or(prompt.work),
-        }
-    }
-
-    /// Whether this prompt waits until somebody goes on with its work.
-    pub fn is_broken_off(&self, prompt: &Prompt) -> bool {
-        self.broken_off.contains(&self.work_of(prompt))
-    }
-
-    /// Something that isn't the user's own, and that nobody has gone on with.
-    pub fn newest_broken_off(&self) -> Option<PromptId> {
-        self.broken_off.iter().copied().flatten().max()
-    }
-
-    /// What this work has left is the user's from now on.
-    fn hand_over(&mut self, work: PromptId) {
-        self.broken_off.remove(&Some(work));
-        let left = self.works.values_mut().chain(self.waiting.values_mut());
-        left.filter(|it| **it == Some(work))
-            .for_each(|it| *it = None);
     }
 
     pub fn halts(&mut self, work: PromptId, halts: bool) {
@@ -579,7 +495,7 @@ impl Checks {
                 self.counts.approvals += 1;
             }
             Record::CallStarted { call, .. } => {
-                assert!(!self.has_steering(), "a new prompt has to come first");
+                assert!(!self.works.is_steered(), "a new prompt has to come first");
                 let call = self.open_call(*call);
                 assert!(!call.started, "started twice");
                 assert!(call.approved || !call.asked, "started without approval");
@@ -589,7 +505,7 @@ impl Checks {
                 assert!(!self.has_lost_turn(), "the agent works for a lost device");
             }
             Record::CallEnded(ended) => {
-                let is_overtaken = ended.end == CallEnd::Skipped && self.has_steering();
+                let is_overtaken = ended.end == CallEnd::Skipped && self.works.is_steered();
                 let call = self.open_call(ended.call);
                 call.end = Some(ended.end);
                 let is_unanswered = is_overtaken && call.asked && !call.approved;
@@ -633,15 +549,6 @@ impl Checks {
             | Record::StopWanted { .. }
             | Record::BackgroundEnded { .. } => {}
         }
-    }
-
-    /// Whether somebody has something to say that comes before everything else.
-    fn has_steering(&self) -> bool {
-        let waits = |id: &PromptId| !self.started.contains(id) && !self.removed.contains(id);
-        // Another agent can only do that if it's about the same work.
-        let may = |prompt: &Prompt| !prompt.from_agent || self.work_of(prompt) == self.work;
-        let mut steering = self.accepted.values();
-        steering.any(|it| it.delivery == Delivery::Steer && waits(&it.id) && may(it))
     }
 
     fn is_lost(&self, by: Option<GrantId>) -> bool {
@@ -724,7 +631,8 @@ impl Checks {
     pub fn request(&mut self, id: RequestId, request: &ModelRequest, now: Time, tokens: u64) {
         assert!(self.turn.is_some(), "a request without a turn");
         assert!(!self.has_lost_turn(), "the agent works for a lost device");
-        let is_halted = self.work.is_some_and(|work| self.halted.contains(&work));
+        let work = self.works.of_turn();
+        let is_halted = work.is_some_and(|work| self.halted.contains(&work));
         assert!(!is_halted, "it costs more than it may");
         self.all_calls_have_ended();
         accepted_by_server(request);
@@ -918,7 +826,7 @@ impl Checks {
     /// If somebody has something new to say, nobody just waits for what's still running.
     pub fn makes_way(&self) {
         let mut running = self.running.keys();
-        assert!(!self.has_steering() || running.all(|call| self.were_told.contains(call)));
+        assert!(!self.works.is_steered() || running.all(|call| self.were_told.contains(call)));
     }
 
     /// The agent waits for every task that does something, for what it hasn't heard yet, and for nothing
@@ -934,37 +842,36 @@ impl Checks {
             let is_over = self.started.contains(id) || self.removed.contains(id);
             note.delivery == Delivery::Wake && !is_over
         });
-        let is_of = |work, call: &ExecutionId| self.works[call] == Some(work);
-        for work in self.works.values().flatten() {
+        let works = &self.works;
+        for work in works.others().map(Some) {
+            let is_of = |call: &ExecutionId| works.of_task(*call) == work;
             let mut notes = news.clone();
-            let is_awaited = notes.any(|(_, note)| self.work_of(note) == Some(*work))
-                || others.iter().any(|call| is_of(*work, call));
-            let left = match silent.iter().any(|call| is_of(*work, call)) {
-                _ if self.broken_off.contains(&Some(*work)) => Left::Nothing,
+            let is_awaited =
+                notes.any(|(_, note)| works.of_prompt(note) == work) || others.iter().any(is_of);
+            let is_broken_off = works.is_broken_off(work);
+            let left = match silent.iter().any(is_of) {
+                _ if is_broken_off => Left::Nothing,
                 _ if is_awaited => Left::Awaited,
                 true => Left::Silent,
                 false => Left::Nothing,
             };
-            assert_eq!(agent.left_by(Some(*work)), left, "it leaves something else");
+            assert_eq!(agent.left_by(work), left, "it leaves something else");
+            assert_eq!(agent.is_broken_off(work), is_broken_off);
         }
-        if agent.turn().is_some() {
+        assert_eq!(agent.is_broken_off(None), works.is_broken_off(None));
+        if let Some(work) = agent.work_of_turn() {
+            assert_eq!(work, works.of_turn(), "somebody else's turn");
             // It takes along what's about its own work.
             let mut silent = silent.iter();
-            assert!(!silent.any(|call| self.works[call] == self.work && found.contains(call)));
+            assert!(!silent.any(|call| works.of_task(*call) == work && found.contains(call)));
             return;
         }
-        let is_paused = self.broken_off.contains(&None);
-        if is_paused && agent.is_on_hold() {
-            // A new prompt may be there that lets it go on.
-            return;
-        }
-        assert_eq!(agent.is_broken_off(None), is_paused);
         let news = news.filter_map(|(_, note)| {
             let ended = note.ended.as_ref().map(|it| it.what.call);
             ended.or(note.silent.filter(|call| silent.contains(call)))
         });
         let all = news.chain(others.iter().copied());
-        let goes_on = |call: &ExecutionId| !self.broken_off.contains(&self.works[call]);
+        let goes_on = |call: &ExecutionId| !works.is_broken_off(works.of_task(*call));
         let expected: BTreeSet<ExecutionId> = all.filter(goes_on).collect();
         assert_eq!(found, expected, "it waits for something else");
         assert!(found.is_empty() || !agent.is_done());
@@ -991,7 +898,7 @@ impl Checks {
         for (id, prompt) in &self.accepted {
             let may_wait = match prompt.delivery {
                 Delivery::Note => true,
-                Delivery::Wake => self.is_broken_off(prompt),
+                Delivery::Wake => self.works.is_broken_off(self.works.of_prompt(prompt)),
                 _ => false,
             };
             assert!(

@@ -790,11 +790,24 @@ impl Agent {
             None if !is_broken_off => Ok(self.order_prompts(fx, &[id])),
             turn => {
                 // Whoever starts it now also answers for it, unless it's somebody else's work.
-                let starter = fx.by.filter(|_| turn.is_none() && prompt.work.is_none());
-                let by = starter.or(prompt.by);
-                // Saved once more, this counts like a new one that arrives after the stop. If somebody else
-                // is at work here in the meantime, it comes after that.
-                self.save(fx, Record::PromptAccepted(Prompt { by, ..prompt }));
+                let is_theirs = prompt.work.is_none_or(|work| carried.was_stopped(work));
+                let starter = fx.by.filter(|_| turn.is_none() && is_theirs);
+                let waits = turn.is_some();
+                // At the end and saved once more, this counts like a new one that arrives after the stop. If
+                // somebody else is at work here in the meantime, it comes after that.
+                let others = carried.waiting.iter().map(|prompt| prompt.id);
+                let order: Vec<_> = others.filter(|other| *other != id).chain([id]).collect();
+                self.order_prompts(fx, &order);
+                let accepted = Prompt {
+                    by: starter.or(prompt.by),
+                    from_agent: false,
+                    delivery: Delivery::Queue,
+                    ..prompt
+                };
+                self.save(fx, Record::PromptAccepted(accepted.clone()));
+                if waits {
+                    fx.events.push(Event::PromptWaiting(accepted));
+                }
                 Ok(Taken::Done)
             }
         }

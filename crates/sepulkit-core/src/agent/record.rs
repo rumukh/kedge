@@ -362,6 +362,16 @@ pub enum FailureKind {
     Other,
 }
 
+impl FailureKind {
+    /// Whether the model couldn't be reached. That has nothing to do with the prompt, and passes.
+    pub fn is_outage(self) -> bool {
+        matches!(
+            self,
+            Self::Connection | Self::Unavailable | Self::RateLimited
+        )
+    }
+}
+
 impl From<ModelErrorKind> for FailureKind {
     fn from(kind: ModelErrorKind) -> Self {
         match kind {

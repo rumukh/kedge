@@ -61,13 +61,17 @@
 //! all of them, but no turn does the work of two: if something ends that isn't of the running turn's
 //! work, it waits and gets a turn of its own.
 //!
-//! Each of them also has its own end. If a turn fails, or the model refuses to go on, then this work is
-//! [broken off](Agent::is_broken_off): nothing of it starts by itself until somebody goes on with it. For
-//! all others, nothing has happened. A work can also have a [limit](Input::Halt), and then its turns fail.
+//! Each of them also has its own end. If a turn fails, or the model refuses to go on, or somebody stops it,
+//! then this work is [broken off](Agent::is_broken_off): nothing of it starts by itself until somebody goes
+//! on with it. For all others, nothing has happened. A work can also have a [limit](Input::Halt), and then
+//! its turns fail.
 //!
-//! If the user stops or steers a turn, or writes something else right after it was broken off, they take
-//! over, and what it has left is theirs. Another agent can't do that. Whatever [it writes](Prompt::from_agent)
-//! waits for the end of the turn, unless it's about the same work.
+//! Only the user can take over what somebody else does here. They do so if they steer its turn, or say
+//! something after they've stopped it, or right after it has failed. From then on, everything is theirs that
+//! it has left, or that still comes for it. What's only waiting until the model can be reached again isn't
+//! over, so nobody takes that over. Another agent can't do any of this. Whatever [it writes](Prompt::from_agent)
+//! waits for the end of the turn, unless it's about the same work, and doesn't bring back what the user has
+//! stopped.
 //!
 //! # Trouble with the server
 //!

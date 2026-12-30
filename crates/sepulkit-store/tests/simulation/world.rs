@@ -694,10 +694,11 @@ impl<D: Disk> World<D> {
                 seen,
                 "clients see something else"
             );
+            let works = &self.checks.works;
             let is_free = agent.turn().is_none() && !agent.is_on_hold();
             let mut waiting = self.client.waiting.iter();
             assert!(
-                !is_free || waiting.all(|prompt| self.checks.is_broken_off(prompt)),
+                !is_free || waiting.all(|prompt| works.is_broken_off(works.of_prompt(prompt))),
                 "a prompt has to wait for nothing"
             );
             self.checks.makes_way();
@@ -1132,12 +1133,16 @@ impl<D: Disk> World<D> {
                 // Something else begins with it, or another agent has something to say about that.
                 let known = self.client.turns.iter().rev();
                 let known = known.filter_map(|turn| turn.head.work).next();
+                let elsewhere = 0xbbbb_0000 + u128::from(self.rng.below(3));
+                let elsewhere = PromptId(Uuid::from_u128(elsewhere));
                 let (work, from_agent) = match self.rng.below(20) {
                     _ if delivery == Delivery::Note => (None, false),
-                    0..9 => (Some(id), false),
-                    9..11 => (known, true),
+                    0..8 => (Some(id), false),
+                    8..11 => (known, true),
                     // An automation goes on with what has failed.
-                    11..14 => (self.checks.newest_broken_off(), false),
+                    11..13 => (self.checks.works.newest_broken_off(), false),
+                    // An agent of another session wants something here for an automation that isn't.
+                    13..15 => (Some(elsewhere), true),
                     _ => (None, self.rng.percent(30)),
                 };
                 let goes_on = work.is_some_and(|work| work != id) && !from_agent;

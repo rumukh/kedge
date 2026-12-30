@@ -691,9 +691,7 @@ pub fn end_of(end: &TurnEnd) -> End {
         TurnEnd::Refused => failed(Why::Other, "The model declined to go on."),
         TurnEnd::Failed(failure) => {
             let why = match failure.kind {
-                FailureKind::Connection | FailureKind::Unavailable | FailureKind::RateLimited => {
-                    Why::Outage
-                }
+                kind if kind.is_outage() => Why::Outage,
                 FailureKind::Limit => Why::Limit,
                 _ => Why::Other,
             };

@@ -240,6 +240,13 @@ pub enum Delivery {
     Queue,
 }
 
+impl Prompt {
+    /// Whether it's a word of the user about their own work.
+    pub(super) fn is_from_user(&self) -> bool {
+        self.work.is_none() && !self.from_agent
+    }
+}
+
 impl Delivery {
     /// Notes wait for the agent, too, but clients only see them when it gets them.
     pub fn is_note(self) -> bool {
