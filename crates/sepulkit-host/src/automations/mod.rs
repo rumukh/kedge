@@ -46,7 +46,7 @@ use tokio::{
         oneshot,
     },
     task::spawn_blocking,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 use uuid::Uuid;
 
@@ -78,8 +78,12 @@ const FILE: &str = "automations.json";
 /// How long to wait after something that can't be saved or read.
 const PAUSE_OF_TROUBLE: Duration = Duration::from_secs(5);
 
-/// The same for the first time that they can't be read at the start.
-const FIRST_PAUSE: Duration = Duration::from_millis(50);
+/// The same as long as sessions wait for this at the start.
+const SHORT_PAUSE: Duration = Duration::from_millis(250);
+
+/// How long the host reads at its start what the sessions know about the costs. If that takes longer, somebody
+/// else blocks one of them, and all others shouldn't wait for that.
+const LONGEST_CATCH_UP: Duration = Duration::from_secs(2);
 
 /// How long a command may look whether there's something to do.
 const LONGEST_LOOK: Duration = Duration::from_secs(120);
@@ -304,7 +308,7 @@ struct Owner {
     /// What has happened, but isn't saved yet.
     waiting: VecDeque<Event>,
     /// When somebody has asked last how the runs are going.
-    asked: std::time::Instant,
+    asked: Instant,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -326,17 +330,28 @@ impl Owner {
     /// it.
     async fn start(host: Arc<Host>) -> Self {
         let path = host.store.folder().join(FILE);
-        // Often, another program only has the file for a moment. Sessions don't wait for this very long.
-        let mut pause = FIRST_PAUSE;
+        // Often, another program only has the file for a moment, and sessions don't wait for this very long.
+        let since = Instant::now();
+        let mut was_there = false;
         let saved = loop {
             let path = path.clone();
             let saved = spawn_blocking(move || read(&path)).await;
             match saved.map_err(io::Error::other).and_then(|it| it) {
-                Ok(saved) => break saved,
-                Err(error) => tracing::error!(%error, "couldn't read the automations"),
+                // Somebody may just be replacing it.
+                Ok(None) if was_there => was_there = false,
+                Ok(saved) => break saved.unwrap_or_default(),
+                Err(error) => {
+                    was_there = true;
+                    tracing::error!(%error, "couldn't read the automations");
+                }
             }
-            sleep(pause).await;
-            pause = (pause * 2).min(PAUSE_OF_TROUBLE);
+            let is_new = since.elapsed() < PAUSE_OF_TROUBLE;
+            sleep(if is_new {
+                SHORT_PAUSE
+            } else {
+                PAUSE_OF_TROUBLE
+            })
+            .await;
         };
         let (mut known, mut others) = (Vec::new(), Vec::new());
         for kept in saved.automations {
@@ -357,44 +372,55 @@ impl Owner {
             machine,
             others,
             waiting: VecDeque::new(),
-            asked: std::time::Instant::now(),
+            asked: Instant::now(),
         }
     }
 
+    /// Sessions wait until clients can see the automations, but not for long. So what's saved counts at once.
     async fn go_on(&mut self) {
+        self.tell_sessions(&self.machine);
         let costs = self.find_costs().await;
-        self.take(Event::Started(costs)).await;
-        // Also if that can't be saved at the moment.
-        self.show();
+        if !self.try_to_take(Event::Started(costs)).await {
+            // It counts all the same.
+            self.halt();
+            self.tell_clients();
+        }
         self.look_into_archive().await;
     }
 
-    /// If the last host has died too early, the sessions know more about the costs than what's saved here. As
-    /// long as nobody can see the automations, none of them goes on.
+    /// If the last host has died too early, the sessions know more about the costs than what's saved here.
     async fn find_costs(&self) -> Vec<(Uuid, Cost)> {
         let runs = self.machine.all.iter().flat_map(Automation::to_catch_up);
-        let sessions = |run: &Run| {
+        let asked = runs.flat_map(|run| {
             let (id, prompt) = (run.id, run.prompt);
-            let sessions = run.sessions().into_iter();
-            sessions.map(move |session| (id, prompt, session))
-        };
-        let (host, all): (_, Vec<_>) = (self.host.clone(), runs.flat_map(sessions).collect());
-        let costs = spawn_blocking(move || {
-            let costs = all.into_iter().flat_map(|(run, prompt, session)| {
-                let costs = match costs_of(&host.store, session, prompt) {
-                    Ok(costs) => costs,
-                    // It has never begun, or was deleted.
-                    Err(StoreError::NotFound) => Vec::new(),
-                    Err(error) => {
-                        tracing::warn!(%session, %error, "couldn't find out what a run has cost");
-                        Vec::new()
-                    }
-                };
-                costs.into_iter().map(move |cost| (run, cost))
-            });
-            costs.collect()
+            run.sessions().into_iter().map(move |session| {
+                let host = self.host.clone();
+                let costs = spawn_blocking(move || costs_of(&host.store, session, prompt));
+                (id, session, costs)
+            })
         });
-        costs.await.unwrap_or_default()
+        let asked: Vec<_> = asked.collect();
+        let until = Instant::now() + LONGEST_CATCH_UP;
+        let mut all = Vec::new();
+        for (run, session, costs) in asked {
+            let costs = timeout_at(until, costs).await;
+            let Ok(costs) = costs.map(|costs| costs.map_err(io::Error::other)) else {
+                tracing::warn!(%session, "it takes too long to find out what a run has cost");
+                continue;
+            };
+            match costs {
+                Ok(Ok(costs)) => all.extend(costs.into_iter().map(|cost| (run, cost))),
+                // It has never begun, or was deleted.
+                Ok(Err(StoreError::NotFound)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%session, %error, "couldn't find out what a run has cost");
+                }
+                Err(error) => {
+                    tracing::warn!(%session, %error, "couldn't find out what a run has cost");
+                }
+            }
+        }
+        all
     }
 
     /// Some have stopped because their sessions are in the archive. If one isn't there any more, its session
@@ -441,7 +467,7 @@ impl Owner {
         // A session that has crashed may have forgotten to say something.
         let is_long_ago = self.asked.elapsed() > self.host.automations.every * LOOKS_PER_QUESTION;
         if is_long_ago {
-            self.asked = std::time::Instant::now();
+            self.asked = Instant::now();
             let mut actions = Vec::new();
             self.machine.all.iter().for_each(|it| it.ask(&mut actions));
             actions
@@ -452,7 +478,7 @@ impl Owner {
     }
 
     /// As long as nothing can be saved, a session may still be able to, and goes on. So nobody would
-    /// look at what that costs.
+    /// look at what that costs, neither here nor in the other sessions of that run.
     fn halt(&self) {
         let (mut machine, now) = (self.machine.clone(), self.host.automations.now());
         for event in &self.waiting {
@@ -465,6 +491,7 @@ impl Owner {
             let halts = actions.iter().filter(|it| matches!(it, Action::Halt(..)));
             halts.for_each(|action| self.act(&machine, action));
         }
+        self.tell_sessions(&machine);
     }
 
     async fn hear(&mut self, message: Message) {
@@ -558,8 +585,20 @@ impl Owner {
     }
 
     fn show(&self) {
-        let (hub, now) = (&self.host.hub, self.host.automations.now());
-        let known = self.machine.all.iter().flat_map(|it| {
+        self.tell_sessions(&self.machine);
+        self.tell_clients();
+    }
+
+    fn tell_clients(&self) {
+        let automations = &self.host.automations;
+        let (hub, now) = (&self.host.hub, automations.now());
+        automations.shown.update(hub, &self.machine.all, now);
+    }
+
+    /// What they ask about each turn of a run.
+    fn tell_sessions(&self, machine: &Machine) {
+        let now = self.host.automations.now();
+        let known = machine.all.iter().flat_map(|it| {
             let left = it.left(now);
             it.runs.iter().map(move |run| {
                 let known = Known {
@@ -573,10 +612,6 @@ impl Owner {
             })
         });
         *self.host.automations.runs() = known.collect();
-        self.host
-            .automations
-            .shown
-            .update(hub, &self.machine.all, now);
     }
 
     /// `machine` is the state from which that follows.
@@ -718,16 +753,18 @@ impl Owner {
 }
 
 /// If the file is damaged, it's set aside. Any other problem may go away.
-fn read(path: &Path) -> io::Result<Saved> {
+/// `None` if there's no such file.
+fn read(path: &Path) -> io::Result<Option<Saved>> {
     let text = match fs::read(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Saved::default()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         text => text?,
     };
-    serde_json::from_slice(&text).or_else(|error| {
+    let saved = serde_json::from_slice(&text).or_else(|error| {
         tracing::error!(%error, "{FILE} is damaged, so the host starts without automations");
         fs::rename(path, path.with_extension("damaged.json"))?;
-        Ok(Saved::default())
-    })
+        Ok::<_, io::Error>(Saved::default())
+    });
+    saved.map(Some)
 }
 
 /// How a turn has ended, for the automation that has started it. `None` if the device that wanted it is
@@ -812,7 +849,10 @@ fn whereabouts(host: &Host, session: &str) -> Option<Whereabouts> {
             })
         }
         Err(StoreError::NotFound) => Some(Whereabouts::Nowhere),
-        Err(_) => None,
+        Err(error) => {
+            tracing::warn!(session, %error, "couldn't find out whether a session is archived");
+            None
+        }
     }
 }
 
@@ -858,7 +898,7 @@ mod tests {
     fn what_a_newer_version_has_saved_stays() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join(FILE);
-        assert!(read(&path).unwrap().automations.is_empty());
+        assert!(read(&path).unwrap().is_none());
 
         let text = r#"{ "automations": [{ "id": "a", "something": "new" }], "gone": ["b"] }"#;
         fs::write(&path, text).unwrap();
@@ -867,7 +907,7 @@ mod tests {
         assert_eq!(again, serde_json::from_str::<Value>(text).unwrap());
 
         fs::write(&path, "{ \"automations\": [{").unwrap();
-        assert!(read(&path).unwrap().automations.is_empty());
+        assert!(read(&path).unwrap().unwrap().automations.is_empty());
         assert!(folder.path().join("automations.damaged.json").exists());
     }
 }

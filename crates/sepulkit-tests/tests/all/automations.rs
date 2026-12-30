@@ -219,6 +219,15 @@ fn saved(rig: &Rig, id: &str) -> Option<serde_json::Value> {
     all.find(|it| it["id"] == id).map(|it| it.take())
 }
 
+/// Nothing about automations can be saved from now on, until this folder is gone.
+async fn block_saving(rig: &Rig) -> PathBuf {
+    let in_the_way = rig.place.folder.join("automations.new");
+    // Maybe it's just being written.
+    let blocked = || async { fs::create_dir(&in_the_way).ok() };
+    eventually("a moment without a change", blocked).await;
+    in_the_way
+}
+
 /// As if another program had the file with the automations, until somebody calls what this returns.
 fn without_automations(rig: &Rig) -> impl FnOnce() {
     let file = rig.place.folder.join("automations.json");
@@ -1759,11 +1768,7 @@ async fn a_run_that_goes_on_still_belongs_to_its_device() {
     let theirs = define(server, "Theirs", "every hour", &build);
     add(&laptop, "theirs", theirs).await.unwrap();
     set_clock(server, &at("08:59:59"));
-    eventually("the failure of the run", || async {
-        let list = owner.list().await;
-        is(list.first()?, SessionStatus::Error).then_some(())
-    })
-    .await;
+    waits_for(&mut owner, "theirs", Some(Waits::Trouble)).await;
     set_clock(server, &at("09:15:00"));
     server.command("build").await;
     let id = pair.laptop_id();
@@ -1867,12 +1872,7 @@ async fn what_a_lost_device_has_set_up_never_starts_again() {
         .client
         .request::<serde_json::Value>("runAutomation", run);
     run.await.unwrap();
-    // It waits for the network now.
-    eventually("the failure of the run", || async {
-        let list = owner.list().await;
-        is(list.first()?, SessionStatus::Error).then_some(())
-    })
-    .await;
+    waits_for(&mut owner, "own", Some(Waits::Trouble)).await;
     let theirs = define(server, "Theirs", "every hour", "Work");
     add(&laptop, "theirs", theirs).await.unwrap();
 
@@ -2208,9 +2208,7 @@ async fn a_full_disk_only_holds_things_up() {
     let mut client = follow(&rig).await;
     let definition = || define(&rig, "Hourly", "every hour", "Work");
     add(&client, "a", definition()).await.unwrap();
-    // Nobody can write the new file any more.
-    let in_the_way = rig.place.folder.join("automations.new");
-    fs::create_dir(&in_the_way).unwrap();
+    let in_the_way = block_saving(&rig).await;
     let error = add(&client, "b", definition()).await.unwrap_err();
     assert!(error.to_string().contains("couldn't be saved"), "{error}");
     set_clock(&rig, &at("08:59:59"));

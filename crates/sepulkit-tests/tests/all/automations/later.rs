@@ -791,8 +791,7 @@ async fn uncounted_work(rig: &Rig) -> (Follower, PathBuf) {
         saved(rig, "work")?["runs"][0]["cost"].as_u64()
     })
     .await;
-    let in_the_way = rig.place.folder.join("automations.new");
-    fs::create_dir(&in_the_way).unwrap();
+    let in_the_way = block_saving(rig).await;
     rig.release("first");
     rig.command("much").await;
     (client, in_the_way)
@@ -826,6 +825,52 @@ async fn the_next_host_knows_what_the_last_reply_has_cost() {
         // Nobody has even tried, because it depends on the disk whether the model is asked then.
         assert!(!rig.log().contains("Resume("), "{is_session_first}");
     }
+}
+
+/// When the host starts, something blocks the session of a run. Nobody waits for that very long, and until then, the
+/// limits of all others count as they were saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_is_blocked_lifts_no_limit() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host_with(&[(SILENCE, "500")]);
+    let mut client = follow(&rig).await;
+    rig.hold("tests");
+    rig.hold("build");
+    let hangs = Step {
+        credits: 1,
+        ..say("They hang.")
+    };
+    let steps = [say("I'm testing."), hangs, say("They're green.")];
+    let mut tests = define(&rig, "Tests", "every day at 9:00", &leaves("tests", steps));
+    extra(&mut tests, |it| it.limit = Some(1));
+    add(&client, "tests", tests).await.unwrap();
+    let build = prompt(
+        "Build",
+        &[call("run", json!({ "id": "build" })), say("Lost.")],
+    );
+    let build = define(&rig, "Build", "every day at 9:00", &build);
+    add(&client, "build", build).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    let run = ran(&mut client, "tests", 1).await;
+    assert_eq!(about(&run).said, "They hang.");
+    rig.command("build").await;
+    let count = rig.requests().len();
+    let session = |it: &Follower| Some(talk_of(find(it, "build")?.runs.first()?));
+    let talk = client.until("the session of the build", session).await;
+    rig.kill_host();
+
+    let blocked = rig.block_file_of(&talk);
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let is_at_limit = |it: &Follower| {
+        let run = &find(it, "tests")?.runs[0];
+        matches!(run.lifecycle, AutomationRunLifecycle::Failed(_)).then_some(())
+    };
+    client.until("the failure at the limit", is_at_limit).await;
+    assert_eq!(rig.requests().len(), count);
+    drop(blocked);
+    assert_eq!(about(&ran(&mut client, "build", 1).await).said, "Lost.");
 }
 
 /// The automation still can't save what the last reply has cost. So the session has to know that the limit is

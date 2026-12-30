@@ -404,8 +404,10 @@ impl Open {
         }
     }
 
-    /// What repeats here only goes on as long as the user wants this session.
-    pub fn tell_automations(&self, to: Whereabouts) {
+    /// What repeats here only goes on as long as the user wants this session. This comes last, because if the
+    /// host dies right after it, the next one goes by what's saved here.
+    pub fn tell_automations(&mut self, to: Whereabouts) {
+        self.save_marks();
         if let Some(names::Channel::Session(name)) = names::Channel::parse(&self.session_uri) {
             self.host.automations.has_moved(name, to);
         }
@@ -465,12 +467,13 @@ impl Open {
         let has_to_wait = !agent.is_done() || !agent.background().is_empty();
         self.marks.archive_later = has_to_wait;
         self.marks.archived_before_run &= has_to_wait;
-        if mem::take(&mut self.marks.brought_back) {
-            self.tell_automations(Whereabouts::InArchive);
-        }
+        let was_brought_back = mem::take(&mut self.marks.brought_back);
         match has_to_wait {
             true => self.marks_have_changed(),
             false => self.set_archived(true),
+        }
+        if was_brought_back {
+            self.tell_automations(Whereabouts::InArchive);
         }
     }
 
@@ -478,7 +481,12 @@ impl Open {
     /// says that as well, but if the host has just started, the model would have been asked by then. Blocks
     /// for a moment.
     pub fn look_at_limits(&mut self) {
-        for work in self.agent.agent().works() {
+        let works = self.agent.agent().works();
+        if works.is_empty() {
+            return;
+        }
+        self.host.automations.shown.wait();
+        for work in works {
             let (costs, limit) = self.look_at_limit(work);
             // The automation hears this before anything else. Otherwise, it would think that somebody has
             // raised a limit that it doesn't know to be reached.
@@ -491,15 +499,15 @@ impl Open {
         }
     }
 
-    /// Why nobody may go on with this work today, if that's so.
+    /// Why nobody may go on with this work today, if that's so. Blocks for a moment.
     pub fn limit_of(&self, work: PromptId) -> Option<Reached> {
+        self.host.automations.shown.wait();
         self.look_at_limit(work).1
     }
 
     /// The same, with what the work has cost here. Its automation may not know all of that yet, because it
-    /// can't save it, or the last host has died before it could. Blocks for a moment.
+    /// can't save it, or the last host has died before it could.
     fn look_at_limit(&self, work: PromptId) -> (Vec<Cost>, Option<Reached>) {
-        self.host.automations.shown.wait();
         let costs = self.costs_of(work).unwrap_or_default();
         let limit = self.host.automations.limit_with(work, &costs);
         (costs, limit)

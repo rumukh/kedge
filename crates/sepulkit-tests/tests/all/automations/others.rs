@@ -618,43 +618,52 @@ async fn whoever_goes_on_with_a_run_answers_for_it() {
 }
 
 /// The other agent has used up the limit, and the host has died before the automation could save that. So the
-/// next one looks into all sessions of the run before the agent goes on that waits for the other one.
+/// next one looks into all sessions of the run before the agent goes on that waits for the other one. It doesn't
+/// matter whether that can be saved now.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_next_host_knows_what_another_agent_has_cost() {
-    let rig = Rig::new();
-    set_clock(&rig, &at("08:00:00"));
-    rig.start_host();
-    let client = follow(&rig).await;
-    for id in ["ask", "look", "much"] {
-        rig.hold(id);
-    }
-    let check = prompt("Check", &[runs("ask"), say("Never.")]);
-    let mut check = define(&rig, "Check", "every day at 9:00", &check);
-    extra(&mut check, |it| it.limit = Some(1));
-    add(&client, "check", check).await.unwrap();
-    set_clock(&rig, &at("08:59:59"));
-    rig.command("ask").await;
-    let steps = [runs("look"), much(), say("Never.")];
-    let asked = start(&mut asks(&rig, "check", &steps));
-    rig.command("look").await;
-    eventually("the other agent", || async {
-        let run = saved(&rig, "check")?["runs"][0].take();
-        run["helpers"].as_array().map(drop)
-    })
-    .await;
-    let in_the_way = rig.place.folder.join("automations.new");
-    fs::create_dir(&in_the_way).unwrap();
-    rig.release("look");
-    rig.command("much").await;
-    rig.kill_host();
-    fs::remove_dir(&in_the_way).unwrap();
-    let count = rig.requests().len();
+    for can_save in [true, false] {
+        let rig = Rig::new();
+        set_clock(&rig, &at("08:00:00"));
+        rig.start_host();
+        let client = follow(&rig).await;
+        for id in ["ask", "look", "much"] {
+            rig.hold(id);
+        }
+        let check = prompt("Check", &[runs("ask"), say("Never.")]);
+        let mut check = define(&rig, "Check", "every day at 9:00", &check);
+        extra(&mut check, |it| it.limit = Some(1));
+        add(&client, "check", check).await.unwrap();
+        set_clock(&rig, &at("08:59:59"));
+        rig.command("ask").await;
+        let steps = [runs("look"), much(), say("Never.")];
+        let asked = start(&mut asks(&rig, "check", &steps));
+        rig.command("look").await;
+        eventually("the first reply of the other agent", || async {
+            let run = saved(&rig, "check")?["runs"][0].take();
+            (run["costs"].as_array()?.len() == 2).then_some(())
+        })
+        .await;
+        let in_the_way = block_saving(&rig).await;
+        rig.release("look");
+        rig.command("much").await;
+        rig.kill_host();
+        if can_save {
+            fs::remove_dir(&in_the_way).unwrap();
+        }
+        let count = rig.requests().len();
 
-    rig.start_host();
-    stops_at_limit(&end(asked), "Check");
-    let mut client = follow(&rig).await;
-    is_at_limit(&ran(&mut client, "check", 1).await);
-    assert_eq!(rig.requests().len(), count);
+        rig.start_host();
+        stops_at_limit(&end(asked), "Check");
+        let mut client = follow(&rig).await;
+        if !can_save {
+            settle(&mut client).await;
+            assert_eq!(rig.requests().len(), count);
+            fs::remove_dir(&in_the_way).unwrap();
+        }
+        is_at_limit(&ran(&mut client, "check", 1).await);
+        assert_eq!(rig.requests().len(), count);
+    }
 }
 
 /// A program that an agent has started asks as soon as there's a host again, and that one hasn't even read its
@@ -690,8 +699,7 @@ async fn a_limit_holds_while_nobody_can_save_the_costs() {
     let (mut client, _) = waiting_run(&rig, 1).await;
     let mut asks = asks(&rig, "check", &[much(), much(), much(), say("Never.")]);
     let count = rig.requests().len();
-    let in_the_way = rig.place.folder.join("automations.new");
-    fs::create_dir(&in_the_way).unwrap();
+    let in_the_way = block_saving(&rig).await;
     stops_at_limit(&end(start(&mut asks)), "Check");
     // It may get to the next one while the host hears of that.
     let more = rig.requests().len() - count;
