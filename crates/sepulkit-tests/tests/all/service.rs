@@ -21,11 +21,14 @@ use sepulkit_link::client::Event;
 #[cfg(target_os = "linux")]
 use sepulkit_link::{
     client::{Options, Target},
+    extension::{BackgroundEnd, BackgroundKind},
     place::Place,
 };
 #[cfg(target_os = "linux")]
 use sepulkit_supervisor::{state::Version, version::program};
 use sepulkit_tests::Flavour;
+#[cfg(target_os = "linux")]
+use sepulkit_tests::script;
 
 use crate::{
     cli,
@@ -414,8 +417,8 @@ async fn a_service_with_a_real_systemd() {
 
     // Without the supervisor, the host and its commands go on, and the next one finds them.
     rig.hold("long");
-    let long = sepulkit_tests::script::call("run", serde_json::json!({ "id": "long" }));
-    let long = sepulkit_tests::script::prompt("A long one", &[long]);
+    let long = script::call("run", serde_json::json!({ "id": "long" }));
+    let long = script::prompt("A long one", &[long]);
     client.prompt(&talk, "long", &long).await.unwrap();
     rig.command("long").await;
     let (host, supervisor) = (process(&client), main_process());
@@ -434,13 +437,41 @@ async fn a_service_with_a_real_systemd() {
     assert!(is_complete(&turn));
     assert_eq!(rig.ledger()["long"], (1, 1));
     assert_eq!(process(&client), host);
-    check(&client, "first");
+    let mut first = check(&client, "first");
 
-    // Another version, with its own supervisor.
-    rig.add_version("second", Flavour::Good);
-    client.want("second", None).await;
-    client.settles("second").await;
-    check(&client, "second");
+    // Another version, with its own supervisor. The next host looks after what goes on in the
+    // background, but that stays in the group of the one that has started it. So it has to be gone,
+    // too, when nobody looks after it any more.
+    let is_there = |group: &str| Path::new(&format!("/sys/fs/cgroup{group}")).exists();
+    for (version, dies) in [("second", true), ("third", false)] {
+        rig.hold(version);
+        let server = serde_json::json!({ "id": version, "background": "server" });
+        let server = [script::call("run", server), script::say("It runs.")];
+        let server = script::prompt("A server", &server);
+        assert!(is_complete(&client.ask(&talk, &server).await));
+        rig.command(version).await;
+        rig.add_version(version, Flavour::Good);
+        client.want(version, None).await;
+        client.settles(version).await;
+        let next = check(&client, version);
+        assert_ne!(first, next);
+        assert!(is_there(&first));
+        let server = |ended| [(BackgroundKind::Server, ended, false)];
+        client.background(&talk, &server(None)).await;
+        if dies {
+            let host = Pid::from_raw(process(&client) as i32).unwrap();
+            kill_process(host, Signal::KILL).unwrap();
+        } else {
+            systemctl(&["restart", "sepulkit-host.service"]);
+        }
+        wait_until("the end of the server", || !is_there(&first));
+        let ended = Some(BackgroundEnd::WithHost);
+        client.background(&talk, &server(ended)).await;
+        client.settles(version).await;
+        rig.release(version);
+        assert_eq!(rig.ledger()[version], (1, 0));
+        first = check(&client, version);
+    }
 
     // It also starts again, with the version that counts. Here, everything of this user looks for
     // systemd in the wrong place. Then the host has no group of its own, but it works.
@@ -448,19 +479,18 @@ async fn a_service_with_a_real_systemd() {
     systemctl(&["restart", "sepulkit-host.service"]);
     let turn = client.ask(&talk, "Are you there?").await;
     assert!(is_complete(&turn));
-    client.settles("second").await;
+    client.settles("third").await;
     assert!(group_of(process(&client)).starts_with(&whole));
     systemctl(&["unset-environment", "XDG_RUNTIME_DIR"]);
     systemctl(&["restart", "sepulkit-host.service"]);
     let turn = client.ask(&talk, "And now?").await;
     assert!(is_complete(&turn));
-    client.settles("second").await;
-    let scope = check(&client, "second");
+    client.settles("third").await;
+    let scope = check(&client, "third");
 
     sepulkit(&["service", "remove"]);
     assert!(!rig.is_running());
     for group in [&whole, &scope] {
-        let path = format!("/sys/fs/cgroup{group}");
-        wait_until(&format!("{group} is gone"), || !Path::new(&path).exists());
+        wait_until(&format!("{group} is gone"), || !is_there(group));
     }
 }

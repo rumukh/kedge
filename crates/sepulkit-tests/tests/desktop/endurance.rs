@@ -146,7 +146,7 @@ const SPEED: Limit = Limit::Growth {
 
 /// What agents do on the laptop in each round, and how often.
 const WORK_HERE: &[(Kind, usize)] = &[
-    (Kind::Talk, 8),
+    (Kind::Talk, 6),
     (Kind::Work, 14),
     (Kind::Ask, 4),
     (Kind::StopTalk, 3),
@@ -158,10 +158,11 @@ const WORK_HERE: &[(Kind, usize)] = &[
     (Kind::Change, 4),
     (Kind::Long, 2),
     (Kind::Big, 2),
+    (Kind::Background, 4),
 ];
 /// The same on the server.
 const WORK_THERE: &[(Kind, usize)] = &[
-    (Kind::Talk, 3),
+    (Kind::Talk, 1),
     (Kind::Work, 6),
     (Kind::Ask, 2),
     (Kind::StopTalk, 1),
@@ -170,6 +171,7 @@ const WORK_THERE: &[(Kind, usize)] = &[
     (Kind::Queue, 1),
     (Kind::Long, 1),
     (Kind::Big, 1),
+    (Kind::Background, 2),
 ];
 /// What's added to the longest session on each computer. A fresh stretch saves everything again that
 /// the agent still needs, and that's a lot. So each round has exactly one, or luck would decide how

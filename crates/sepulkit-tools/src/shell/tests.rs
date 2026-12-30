@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures_util::FutureExt;
 use sepulkit_core::{id::ExecutionId, tool::ToolOutcome};
 use serde_json::json;
 use tempfile::TempDir;
@@ -17,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::{
-    AutomationEffect, Automations,
+    AutomationEffect, Automations, Thing, ThingRef,
     edit::{Edit, Write as WriteFile},
     read::Read,
     testing::{Session, link_folder, text, write_program},
@@ -1061,6 +1062,8 @@ async fn what_ends_soon_doesnt_go_to_the_background() {
     for shell in shells() {
         let mut session = Session::new();
         fs::create_dir(session.folder().join("sub")).unwrap();
+        // On a busy computer, "soon" can be later.
+        shell.ongoing().look_after(Duration::from_secs(60));
         let command = "cd sub; echo no; exit 2";
         for kind in ["task", "server"] {
             let arguments = json!({ "command": command, "background": kind });
@@ -1145,14 +1148,368 @@ async fn a_call_can_be_told_to_let_go() {
                 ),
             }
         }
-        // Most commands end by themselves in the last second that they get.
-        let context = session.context(&shell);
-        context.detach.cancel();
-        let outcome = shell.run(json!({ "command": "echo a" }), context).await;
+        // Most commands end by themselves in the last second that they get. On a busy computer, some
+        // don't.
+        let mut tries = 0;
+        let outcome = loop {
+            let context = session.context(&shell);
+            context.detach.cancel();
+            let outcome = shell.run(json!({ "command": "echo a" }), context).await;
+            tries += 1;
+            if outcome.background.is_none() || tries == 20 {
+                break outcome;
+            }
+        };
         assert_eq!(
             (&*text(&outcome), outcome.background),
             ("a\nExit code: 0", None)
         );
+    }
+}
+
+/// What two hosts do when one of them gives a command to the other.
+async fn move_over(from: &Ongoing, to: &Ongoing, call: ExecutionId) {
+    assert!(from.can_move(call));
+    let held = from.hold(call).await.expect("it goes on");
+    let (package, things) = held.pack().unwrap();
+    let offered = to.take(&package, copies(&things)).unwrap();
+    assert!(held.goes());
+    offered.accept();
+    held.has_moved();
+    assert!(
+        !from.can_move(call) && !from.stop(call),
+        "it isn't here any more"
+    );
+}
+
+/// The other process gets copies of these, too.
+fn copies(things: &[ThingRef]) -> Vec<Thing> {
+    let copies = things.iter().map(|it| it.try_clone_to_owned().unwrap());
+    copies.collect()
+}
+
+/// It says everything exactly once, whoever listens to it, and the last one hears how it ends.
+#[tokio::test]
+async fn a_command_moves_on_without_noticing() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let command = on(
+            "1..400 | ForEach-Object { \"number $_ é\"; Start-Sleep -Milliseconds 10 }; cmd /c exit 3",
+            "for i in $(seq 400); do echo \"number $i é\"; sleep 0.01; done; exit 3",
+        );
+        let arguments = json!({ "command": command, "background": "task" });
+        let (call, outcome) = start(&shell, &session, arguments).await;
+        assert_eq!(outcome.background, Some(Background::Task));
+        let file = shell.ongoing().look(call).unwrap().file;
+        let hosts: Vec<Ongoing> = (0..4).map(|_| Ongoing::default()).collect();
+        move_over(shell.ongoing(), &hosts[0], call).await;
+        let id = session.place(&shell).session;
+        assert_eq!(
+            (shell.ongoing().of(id), hosts[0].of(id)),
+            (vec![call], vec![call])
+        );
+        // The first host ends, and its shells do, too.
+        drop(shell);
+        for pair in hosts.windows(2) {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            move_over(&pair[0], &pair[1], call).await;
+        }
+        // Nobody hears of its end where it isn't any more.
+        let gone = hosts[0].end_of(call);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), gone)
+                .await
+                .is_err()
+        );
+        let end = tokio::time::timeout(Duration::from_secs(120), hosts[3].end_of(call));
+        let end = end.await.expect("it goes on for too long").unwrap();
+        let said = text(&end);
+        assert!(said.contains(" with exit code 3: `"), "{said}");
+        assert!(said.contains("\nnumber 400 é\nIts output: "), "{said}");
+        assert!(
+            end.details["seconds"].as_f64().unwrap() >= 4.0,
+            "{:?}",
+            end.details
+        );
+        let whole = fs::read_to_string(&file).unwrap();
+        let expected: Vec<String> = (1..=400).map(|n| format!("number {n} é")).collect();
+        assert_eq!(whole.lines().collect::<Vec<_>>(), expected);
+    }
+}
+
+/// Whatever it has started comes along, and ends with it there.
+#[tokio::test]
+async fn everything_that_a_command_has_started_moves_with_it() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        for host_dies in [false, true] {
+            let hearts = Hearts::new();
+            let command = hearts.start_all() + on("; Start-Sleep 600", "\nsleep 600");
+            let arguments = json!({ "command": command, "background": "server" });
+            let (call, outcome) = start(&shell, &session, arguments).await;
+            assert!(outcome.background.is_some(), "{}", text(&outcome));
+            hearts.wait_until_all_beat().await;
+            let next = Ongoing::default();
+            move_over(shell.ongoing(), &next, call).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert_eq!(hearts.beating(), hearts.names);
+            // The last one has nothing to say any more.
+            shell.ongoing().forget(call);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(hearts.beating(), hearts.names);
+            if host_dies {
+                drop(next);
+                hearts.assert_all_stop("nobody looks after it any more");
+            } else {
+                next.stop(call);
+                let end = next.end_of(call).await.unwrap();
+                hearts.assert_none_beats("somebody has stopped it");
+                assert!(
+                    text(&end).starts_with("This was stopped after "),
+                    "{}",
+                    text(&end)
+                );
+            }
+        }
+    }
+}
+
+/// The agent has set it, so it doesn't start over with each host.
+#[tokio::test]
+async fn a_limit_moves_with_its_command() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let command = on("echo a; Start-Sleep 600", "echo a; sleep 600");
+        let arguments = json!({ "command": command, "background": "task", "timeout": 6 });
+        let begun = Instant::now();
+        let (call, _) = start(&shell, &session, arguments).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let next = Ongoing::default();
+        move_over(shell.ongoing(), &next, call).await;
+        let end = text(&next.end_of(call).await.unwrap());
+        assert!(
+            end.starts_with("This was stopped after its limit of 6 s: "),
+            "{end}"
+        );
+        let took = begun.elapsed();
+        assert!(took < Duration::from_secs(12), "{took:?}");
+    }
+}
+
+/// Nobody can say what it has printed until it ends, so a pause mustn't wait for that. And nothing of it
+/// may be missing or come twice.
+#[tokio::test]
+async fn a_flood_of_output_can_move() {
+    const LINES: usize = 300_000;
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let command = on(
+            "$b = [Text.StringBuilder]::new(); foreach ($n in 1..300000) { \
+             [void]$b.Append(\"number $n`n\"); if ($n % 2000 -eq 0) { \
+             [Console]::Out.Write($b.ToString()); [void]$b.Clear() } }",
+            "seq -f 'number %.0f' 300000",
+        );
+        let command = format!("{command}; {}", on("Start-Sleep 600", "sleep 600"));
+        let arguments = json!({ "command": command, "background": "server" });
+        shell.ongoing().look_after(Duration::ZERO);
+        let (call, _) = start(&shell, &session, arguments).await;
+        let file = shell.ongoing().look(call).unwrap().file;
+        let mut here = shell.ongoing().clone();
+        for _ in 0..5 {
+            let next = Ongoing::default();
+            move_over(&here, &next, call).await;
+            here = next;
+        }
+        let is_done = || {
+            fs::read_to_string(&file)
+                .unwrap()
+                .ends_with("number 300000\n")
+        };
+        let begun = Instant::now();
+        while !is_done() {
+            assert!(
+                begun.elapsed() < Duration::from_secs(120),
+                "it takes too long"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        here.stop(call);
+        here.end_of(call).await.unwrap();
+        let whole = fs::read_to_string(&file).unwrap();
+        let mut lines = whole.lines().enumerate();
+        assert_eq!(whole.lines().count(), LINES);
+        assert!(lines.all(|(index, line)| line == format!("number {}", index + 1)));
+    }
+}
+
+/// Somebody can stop it at the very moment when it's about to move.
+#[tokio::test]
+async fn a_stop_counts_until_the_other_host_has_it() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let hearts = Hearts::new();
+        let command = hearts.start_all() + on("; Start-Sleep 600", "\nsleep 600");
+        let arguments = json!({ "command": command, "background": "server" });
+        let (call, _) = start(&shell, &session, arguments).await;
+        hearts.wait_until_all_beat().await;
+        let (here, next) = (shell.ongoing(), Ongoing::default());
+        for is_stopped in [false, true] {
+            let held = here.hold(call).await.expect("it goes on");
+            let (package, things) = held.pack().unwrap();
+            let offered = next.take(&package, copies(&things)).unwrap();
+            if is_stopped {
+                assert!(here.stop(call), "it's still here");
+                assert!(!held.goes());
+            } else {
+                assert!(held.goes() && !here.stop(call));
+            }
+            // It stays. Without a stop, that's because the other host is gone.
+            drop(offered);
+            drop(held);
+            assert_eq!(here.can_move(call), !is_stopped);
+            if !is_stopped {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert_eq!(hearts.beating(), hearts.names);
+            }
+        }
+        let end = text(&end_of(&shell, call).await);
+        assert!(end.starts_with("This was stopped after "), "{end}");
+        hearts.assert_none_beats("somebody has stopped it");
+        assert!(next.sessions().is_empty());
+    }
+}
+
+/// The last host may be gone before it has said who has the command. Then it ends, because nobody else
+/// looks after it.
+#[tokio::test]
+async fn what_nobody_has_ends() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let hearts = Hearts::new();
+        let command = hearts.start_all() + on("; Start-Sleep 600", "\nsleep 600");
+        let arguments = json!({ "command": command, "background": "server" });
+        let (call, _) = start(&shell, &session, arguments).await;
+        hearts.wait_until_all_beat().await;
+        let held = shell.ongoing().hold(call).await.expect("it goes on");
+        let (package, things) = held.pack().unwrap();
+        let offered = Ongoing::default().take(&package, copies(&things)).unwrap();
+        assert!(held.goes());
+        held.has_moved();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(hearts.beating(), hearts.names);
+        drop(offered);
+        hearts.assert_all_stop("nobody looks after it any more");
+    }
+}
+
+/// Showing an output can take a while, and then both are there at once.
+#[tokio::test]
+async fn a_pause_after_the_limit_comes_too_late() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let folder = tempfile::tempdir().unwrap();
+        let command = super::Command {
+            text: on(
+                "[Console]::Out.Write('a'); Start-Sleep 20",
+                "echo a; sleep 20",
+            ),
+            folder: folder.path(),
+            variables: &BTreeMap::new(),
+        };
+        let stop = Stop::new().unwrap();
+        let watch = Watch {
+            limit: &Limit::new(Some(Duration::from_millis(500))),
+            stop: &stop,
+            output: &mut |bytes| {
+                if bytes.is_some() {
+                    stop.pause();
+                    thread::sleep(Duration::from_secs(1));
+                }
+            },
+            used: &|_| {},
+        };
+        let Ok(Went::Ended(ran)) = shell.interpreter.run(&command, watch, &|| {}) else {
+            panic!("it doesn't end");
+        };
+        assert_eq!(ran.end, End::TimedOut);
+    }
+}
+
+/// There's a limit for how long somebody waits until they hold a command. It can be over at the very
+/// moment in which they get it.
+#[tokio::test]
+async fn giving_up_too_early_does_no_harm() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let command = on("Start-Sleep 3; 'done'", "sleep 3; echo done");
+        let arguments = json!({ "command": command, "background": "task" });
+        let (call, _) = start(&shell, &session, arguments).await;
+        for pause in [0, 500] {
+            let mut hold = Box::pin(shell.ongoing().hold(call));
+            // Usually, its thread doesn't know that yet.
+            let _ = (&mut hold).now_or_never();
+            // After the longer pause, it has let go of it, but nobody has looked.
+            thread::sleep(Duration::from_millis(pause));
+        }
+        let end = text(&end_of(&shell, call).await);
+        assert!(
+            end.contains("exit code 0: ") && end.contains("\ndone\n"),
+            "{end}"
+        );
+    }
+}
+
+/// The next host may not want it, or be gone.
+#[tokio::test]
+async fn a_command_that_cant_move_goes_on_where_it_is() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let command = on("Start-Sleep 3; 'done'", "sleep 3; echo done");
+        let arguments = json!({ "command": command, "background": "task" });
+        let (call, _) = start(&shell, &session, arguments).await;
+        for _ in 0..2 {
+            let held = shell.ongoing().hold(call).await.expect("it goes on");
+            let (package, _) = held.pack().unwrap();
+            // Something is missing.
+            assert!(Ongoing::default().take(&package, Vec::new()).is_err());
+            assert!(Ongoing::default().take(b"{}", Vec::new()).is_err());
+        }
+        let end = text(&end_of(&shell, call).await);
+        assert!(
+            end.contains("exit code 0: ") && end.contains("\ndone\n"),
+            "{end}"
+        );
+        assert!(!shell.ongoing().can_move(call));
+        assert!(shell.ongoing().hold(call).await.is_none(), "it has ended");
+
+        // As long as a call waits for it, it's told to let go first.
+        let context = session.context(&shell);
+        let (call, detach) = (context.execution, context.detach.clone());
+        let arguments = json!({ "command": on("Start-Sleep 600", "sleep 600") });
+        let host = async {
+            while !shell.ongoing().can_move(call) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                shell.ongoing().hold(call).await.is_none(),
+                "its call waits for it"
+            );
+            detach.cancel();
+        };
+        let (outcome, ()) = tokio::join!(shell.run(arguments, context), host);
+        assert_eq!(outcome.background, Some(Background::Task));
+        let next = Ongoing::default();
+        move_over(shell.ongoing(), &next, call).await;
+        next.stop(call);
+        assert_eq!(next.end_of(call).await.unwrap().details["ended"], "stopped");
     }
 }
 

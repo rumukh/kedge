@@ -276,7 +276,10 @@ impl App {
         let project = json!(project).to_string();
         self.end();
         let folder = self.folder.path();
-        fs::remove_dir_all(folder.join("app")).unwrap();
+        // The old one may still be writing something for a moment.
+        wait_until("the end of the files", || {
+            fs::remove_dir_all(folder.join("app")).is_ok()
+        });
         copy_with(&before.join("app"), &folder.join("app"), &|text| {
             text.replace(HOST, &host)
                 .replace(r"C:\\Users\\ada\\website", project.trim_matches('"'))
@@ -1953,6 +1956,9 @@ async fn the_phone_shows_and_stops_what_goes_on_in_the_background() {
     let endless = prompt("Work", &[call("run", json!({ "id": "long" }))]);
     app.send(&talk, &endless, When::Now);
     server.command("long").await;
+    app.until("the button for that", |screen| {
+        screen.talks[&talk.session].about.turn.clone()
+    });
     app.order(Order::Stop {
         session: session.clone(),
     });

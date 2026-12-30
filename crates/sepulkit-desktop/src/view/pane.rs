@@ -1287,7 +1287,7 @@ impl Render for Pane {
                         .flex()
                         .flex_col()
                         .children(self.notes(cx))
-                        .children(self.in_background(cx))
+                        .children(self.in_background(window, cx))
                         .children(self.waiting_prompts(window, cx))
                         .child(prompt)
                         .child(self.status_line(cx)),

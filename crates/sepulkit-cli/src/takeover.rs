@@ -62,7 +62,7 @@ pub async fn add(
 
 /// How a version should come in.
 pub struct How {
-    /// Stops commands that are running.
+    /// Doesn't wait for anything that's running.
     pub at_once: bool,
     /// Returns when it's known how it has gone.
     pub waits: bool,
@@ -136,7 +136,7 @@ async fn take_over(
     keep(&place, &versions, &running).await;
 
     let session = own_session();
-    // Whatever an agent has started ends before the change, so it can't wait for that.
+    // The change waits for the end of this step, so an agent can't wait for the change.
     let is_agent = session.is_some() || env::var_os(AGENT_MARK).is_some();
     let mut link = connect().await?;
     let now = link.host().running.as_ref();
@@ -201,8 +201,8 @@ async fn follow(place: &Place, id: Uuid, version: &Version, json: bool) -> Resul
             Progress::Waiting => return,
             Progress::Checking => "Looking whether it works here...",
             Progress::Pausing => {
-                "The agents finish what they're doing. If that takes long, `sepulkit versions \
-                 interrupt` stops their commands."
+                "The agents finish what they're doing. If that takes too long, `sepulkit versions \
+                 interrupt` ends it."
             }
             Progress::Changing => "Changing...",
         });

@@ -529,7 +529,8 @@ pub struct Handover {
     /// What's new, in a few words. The user sees it. Without it, it's the title of the last commit.
     #[arg(short, long, value_name = "TEXT")]
     pub note: Option<String>,
-    /// Stop commands that are running, instead of waiting for them.
+    /// Don't wait for anything that's running. Commands go on in the new version if it can do that, and
+    /// everything else is stopped.
     #[arg(long)]
     pub now: bool,
     /// Also if the code doesn't have everything that's in the version that runs.
@@ -551,7 +552,8 @@ pub struct Update {
     /// Also if it's not later than the one that you have, or if that one was built from code.
     #[arg(long)]
     pub anyway: bool,
-    /// Stop commands that are running, instead of waiting for them.
+    /// Don't wait for anything that's running. Commands go on in the new version if it can do that, and
+    /// everything else is stopped.
     #[arg(long)]
     pub now: bool,
     /// Return as soon as the change is on its way.
@@ -564,7 +566,8 @@ pub struct Install {
     /// Also if you have a later version, or one that was built from code.
     #[arg(long)]
     pub anyway: bool,
-    /// Stop commands that are running, instead of waiting for them.
+    /// Don't wait for anything that's running. Commands go on in the new version if it can do that, and
+    /// everything else is stopped.
     #[arg(long)]
     pub now: bool,
     /// Return as soon as the change is on its way.
@@ -590,13 +593,14 @@ pub enum VersionsChange {
         /// The name of the version. The last one if you leave it out.
         #[arg(value_name = "VERSION")]
         name: Option<String>,
-        /// Stop commands that are running, instead of waiting for them.
+        /// Don't wait for anything that's running. Commands go on in the other version if it can do
+        /// that, and everything else is stopped.
         #[arg(long)]
         now: bool,
     },
-    /// A new version waits for commands that are running. Give them the time they need.
+    /// A new version waits for something that's still running. Give that the time it needs.
     Wait,
-    /// Stop these commands. Their agents hear that, and go on in the new version.
+    /// Stop that. The agents hear it, and go on in the new version.
     Interrupt,
     /// Keep the version that runs now.
     Cancel,

@@ -4,7 +4,12 @@
 //! is possible now. That part only looks at the state, never at the input. So an agent that was
 //! restored in the middle of anything goes on by itself.
 
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use serde_json::Value;
 
@@ -83,6 +88,8 @@ struct Live {
     halted: Option<(Vec<PromptId>, String)>,
     /// What has to end in the background, and why.
     stopping: HashMap<ExecutionId, Stopped>,
+    /// What the next host looks after by now, see [`Input::BackgroundMoved`].
+    moved: HashSet<ExecutionId>,
     /// When the host wakes us.
     wake: Option<Timestamp>,
 }
@@ -439,10 +446,14 @@ impl Agent {
         }
     }
 
-    /// What goes on in the background, as long as nobody wants it to end.
+    /// What goes on in the background, as long as nobody wants it to end, and nobody else looks after
+    /// it.
     fn background_to_keep(&self) -> impl Iterator<Item = &InBackground> {
+        let Live {
+            stopping, moved, ..
+        } = &self.live;
         let all = self.state.carried.background.iter();
-        all.filter(|it| !self.live.stopping.contains_key(&it.call))
+        all.filter(|it| !stopping.contains_key(&it.call) && !moved.contains(&it.call))
     }
 
     /// The calls that were approved with some right and haven't ended or been cancelled since.
@@ -565,6 +576,11 @@ impl Agent {
             }
             Input::BackgroundSilent { call, parts } => Ok(self.take_silence(fx, call, parts)),
             Input::StopBackground { call, why } => Ok(self.end_background(fx, call, why)),
+            Input::BackgroundMoved { call } => {
+                self.live.stopping.remove(&call);
+                self.live.moved.insert(call);
+                Ok(Taken::Done)
+            }
 
             Input::Hold => {
                 self.live.held = true;

@@ -125,7 +125,7 @@ sepulkit update                                   # to the latest release
 cd ~/sepulkit && git pull && sepulkit handover       # or from the code
 ```
 
-Sepulkit tries the new version, and then changes to it. Commands of agents have a minute to come to their end before that. If they need longer, Sepulkit asks you about them. The agents go on in the new version. If something is wrong with it, the last one comes back by itself.
+Sepulkit tries the new version, and then changes to it. The agents go on in it, and so do their commands, such as a server or a long build. If something is wrong with the new version, the last one comes back by itself.
 
 **From your PC,** it's `sepulkit --on server update`, or the button next to the server under "Other devices" in the desktop app. The server gets the release itself, and the rest is the same. A server with Sepulkit 0.3.0 or older can't do that yet, so run `sepulkit update` there once.
 

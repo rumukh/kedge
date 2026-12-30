@@ -624,6 +624,31 @@ fn the_button_shows_the_whole_name_of_the_device(cx: &mut TestAppContext) {
     }
 }
 
+/// The start of a command says more than that it's in the background. But a failure stays.
+#[gpui::test]
+fn a_note_goes_before_the_command_does(cx: &mut TestAppContext) {
+    let long = "npm run dev -- --port 5173 --host 0.0.0.0 --open".repeat(3);
+    for (command, code, expected) in [
+        ("npm start", None, [true, true, false]),
+        (&long, None, [true, false, false]),
+        (&long, Some(1), [true; 3]),
+    ] {
+        let mut user = User::new(cx, |chat| {
+            chat.prompt("Go");
+            match code {
+                Some(code) => chat.command(command, "", code, 1000),
+                None => chat.command_in_background(command, "server"),
+            };
+        });
+        let shown = [800.0, 500.0, 300.0].map(|width| {
+            user.cx.simulate_resize(size(px(width), px(600.0)));
+            user.wait(1000);
+            user.button("note").is_some()
+        });
+        assert_eq!(shown, expected, "{command} {code:?}");
+    }
+}
+
 /// Its title isn't visible any more, and what comes and goes beside the buttons moves nothing.
 #[gpui::test]
 fn the_end_of_a_long_question_says_where_it_is(cx: &mut TestAppContext) {

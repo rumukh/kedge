@@ -503,6 +503,31 @@ fn a_handover_doesnt_wait_for_a_command_either() {
     assert_eq!(last, ["Result: edited", "Sepulkit: It's built."]);
 }
 
+/// Somebody wants to stop it at the very moment when it moves to the next host. That one asks them again
+/// if they still want it, and nobody has to wait for it here.
+#[test]
+fn what_has_moved_is_up_to_the_next_host() {
+    let (mut rig, calls) = Rig::with_background(&[Background::Task, Background::Server]);
+    rig.send(Input::Hold).unwrap();
+    assert_eq!(rig.stop(calls[0], Stopped::ByUser), Some(calls[0]));
+    assert!(!rig.agent.is_at_rest(), "it's about to end");
+    for call in calls.clone() {
+        let moved = rig.send(Input::BackgroundMoved { call });
+        assert_eq!(moved, Ok(Taken::Done));
+    }
+    assert!(rig.agent.is_at_rest());
+    assert_eq!(rig.stop(calls[1], Stopped::HostEnds), None);
+    assert!(rig.agent.is_at_rest());
+
+    rig.hand_over();
+    assert_eq!(rig.agent.background().len(), 2);
+    assert_eq!(rig.stop(calls[0], Stopped::ByUser), Some(calls[0]));
+    rig.end(calls[0], "Half of it.");
+    rig.end(calls[1], "It's gone.");
+    rig.wait(LATER);
+    assert!(rig.asks_nothing(), "nobody waits for these");
+}
+
 /// The command had just let go of its call when the user stopped the turn.
 #[test]
 fn a_stop_that_comes_a_little_late_still_counts() {

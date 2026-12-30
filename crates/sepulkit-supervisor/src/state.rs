@@ -97,7 +97,7 @@ pub struct Version {
 pub struct Request {
     pub id: Uuid,
     pub to: Version,
-    /// Stops commands that are running, instead of waiting for them.
+    /// Doesn't wait for anything that's running. What the next host can't take is stopped.
     #[serde(default)]
     pub at_once: bool,
 }
@@ -116,12 +116,18 @@ pub struct Change {
     /// It goes back because somebody wants that.
     #[serde(default)]
     pub is_wanted: bool,
-    /// How often the new version was gone without anyone seeing why.
+    /// How often the new version was gone without anyone seeing why. If this undoes something, also
+    /// if somebody has.
     #[serde(default)]
     pub tries: u32,
     /// The new version has worked for a moment at least.
     #[serde(default)]
     pub has_worked: bool,
+    /// This one undoes the change before it, for this reason. Whoever wanted that one hears it. The
+    /// version to go back to has counted until then. So it needs no check and no probation: it counts
+    /// again as soon as the other one is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undoes: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +230,11 @@ impl Change {
         use Stage::{Checking, Leaving, Pausing, TakingOver};
         matches!(self.stage, Checking | Pausing | Leaving | TakingOver)
     }
+
+    /// The old host hasn't been told to end, so the new one has nothing from it yet.
+    pub fn is_open(&self) -> bool {
+        matches!(self.stage, Stage::Checking | Stage::Pausing)
+    }
 }
 
 impl State {
@@ -242,6 +253,28 @@ impl State {
             None => self.before.splice(..0, last).for_each(drop),
         }
         self.before.truncate(MOST_BEFORE);
+    }
+
+    /// This version only counts until the last one is back, see [`Change::undoes`]. So that one stays
+    /// the first to go back to.
+    pub(crate) fn count_for_now(&mut self, version: &Version, at: u64) {
+        self.since = at;
+        let last = self.current.replace(version.clone());
+        self.before.splice(..0, last);
+    }
+
+    /// From now on, the version that a change leads to counts. If this undoes the last change, all is
+    /// as if the other version had never counted, except that whoever has brought it hears why it had
+    /// to go. If nobody knows any more who that was, the outcome gets this ID.
+    pub(crate) fn arrive(&mut self, change: &Change, at: u64, id: Uuid) {
+        let to = &change.request.to;
+        let Some(reason) = &change.undoes else {
+            return self.count(to, at);
+        };
+        self.since = at;
+        self.current = Some(to.clone());
+        self.before.retain(|version| version != to);
+        self.had_to_go(to.clone(), change.from.clone(), reason.clone(), at, id);
     }
 
     /// What runs, for whoever looks at it, and what comes before that. A version on probation doesn't
@@ -303,26 +336,31 @@ impl State {
     /// Goes back to an earlier version while nothing is running at all. Returns the version that
     /// counts now. The error is for the user.
     pub fn go_back(&mut self, to: Option<&str>, at: u64) -> Result<Version, String> {
+        let is_it = |version: &Version| to.is_none_or(|to| version.name == to);
         let change = self.change.take();
+        let (from, new) = change.as_ref().map(|it| (&it.from, &it.request.to)).unzip();
+        // It may have been on its way back already.
+        let was_right = new.is_some_and(|new| self.before.contains(new) && is_it(new));
+        let version = match from.filter(|from| was_right || is_it(from)) {
+            Some(_) => None,
+            None => Some(self.find_before(to)?),
+        };
         if let Some(change) = &change {
             self.remember(Outcome {
                 id: change.request.id,
                 from: change.from.clone(),
                 to: change.request.to.clone(),
-                problem: Some(WANTED_BACK.into()),
+                problem: (!was_right).then(|| WANTED_BACK.into()),
                 was_fine: false,
                 has_worked: change.has_worked,
-                is_wanted: true,
+                is_wanted: !was_right,
                 at,
             });
         }
-        let is_undone = |from: &Version| to.is_none_or(|to| from.name == to);
-        match change.filter(|change| is_undone(&change.from)) {
-            Some(_) => {}
-            None => {
-                let version = self.find_before(to)?;
-                self.count(&version, at);
-            }
+        match (version, change) {
+            (Some(version), _) => self.count(&version, at),
+            (None, Some(change)) if was_right => self.arrive(&change, at, Uuid::new_v4()),
+            _ => {}
         }
         let current = self.current.clone().ok_or("There's no version at all.")?;
         for request in std::mem::take(&mut self.waiting) {
@@ -365,6 +403,34 @@ impl State {
         }
         (self.active, self.candidate) = (None, None);
         self.supervisor = None;
+    }
+
+    /// Remembers that a version had to go which counted already. Whoever has brought it hears about it,
+    /// instead of what was true until now. If nobody knows any more who that was, the outcome gets this
+    /// ID.
+    pub(crate) fn had_to_go(
+        &mut self,
+        good: Version,
+        bad: Version,
+        problem: String,
+        at: u64,
+        id: Uuid,
+    ) {
+        // Clients show the latest one, and this says the most.
+        let last = self.ended.iter().map(|outcome| outcome.at).max();
+        let is_it = |outcome: &Outcome| outcome.to == bad && outcome.problem.is_none();
+        let came = self.ended.iter().rposition(is_it);
+        let came = came.map(|place| self.ended.remove(place));
+        self.remember(Outcome {
+            id: came.map_or(id, |came| came.id),
+            from: good,
+            to: bad,
+            is_wanted: problem == WANTED_BACK,
+            problem: Some(problem),
+            was_fine: true,
+            has_worked: true,
+            at: last.map_or(at, |last| at.max(last + 1)),
+        });
     }
 
     pub fn remember(&mut self, outcome: Outcome) {
@@ -558,6 +624,7 @@ mod tests {
             is_wanted: false,
             tries: 0,
             has_worked: false,
+            undoes: None,
         };
         state.change = Some(change.clone());
         assert_eq!(names(&state), ("b".into(), vec!["a".into(), "c".into()]));
@@ -585,6 +652,56 @@ mod tests {
         state.count(&Version::named("e"), 0);
         let before: Vec<_> = state.before.iter().map(|it| &*it.name).collect();
         assert_eq!(before, ["b", "a", "c", "d"]);
+    }
+
+    /// Everything has ended in the middle of a change. Whoever goes back then wants the version before
+    /// the one that didn't work, wherever the change was going.
+    #[test]
+    fn going_back_also_works_in_the_middle_of_a_change() {
+        let change = |from: &str, to: &str, undoes: Option<&str>| Change {
+            request: Request {
+                id: Uuid::max(),
+                to: Version::named(to),
+                at_once: false,
+            },
+            from: Version::named(from),
+            stage: Stage::Leaving,
+            problem: None,
+            is_wanted: false,
+            tries: 0,
+            has_worked: false,
+            undoes: undoes.map(Into::into),
+        };
+        let state = |change| State {
+            before: ["a", "b"].map(Version::named).into(),
+            change: Some(change),
+            ..state("c")
+        };
+        let end = |state: &State| state.end_of(Uuid::max()).unwrap();
+        for to in [None, Some("c")] {
+            let mut state = state(change("c", "d", None));
+            assert_eq!(state.go_back(to, 5).unwrap().name, "c");
+            assert_eq!(end(&state).as_deref(), Some(WANTED_BACK));
+        }
+        // It was on its way back already, and "c" was still on probation.
+        for to in [None, Some("b")] {
+            let mut state = state(change("c", "b", Some("It's all black.")));
+            state.remember(Outcome {
+                to: Version::named("c"),
+                problem: None,
+                ..outcome("")
+            });
+            assert_eq!(state.go_back(to, 5).unwrap().name, "b");
+            assert_eq!(end(&state), None);
+            let last = state.ended.iter().max_by_key(|it| it.at).unwrap();
+            assert_eq!((last.id, &*last.to.name), (Uuid::nil(), "c"));
+            assert_eq!(last.problem.as_deref(), Some("It's all black."));
+            // It isn't one to go back to.
+            assert_eq!(state.before, [Version::named("a")]);
+        }
+        let mut state = state(change("c", "b", None));
+        assert_eq!(state.go_back(Some("a"), 5).unwrap().name, "a");
+        assert_eq!(end(&state).as_deref(), Some(WANTED_BACK));
     }
 
     #[test]

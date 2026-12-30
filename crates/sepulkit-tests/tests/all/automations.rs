@@ -1414,6 +1414,36 @@ async fn what_is_due_while_sepulkit_changes_runs_once() {
     }
 }
 
+/// What a run has left in the background goes on in the next version. So it's still the same run there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_goes_on_in_the_next_version() {
+    let rig = Rig::supervised();
+    set_clock(&rig, &at("08:00:00"));
+    let listed = rig.sepulkit(&["list"]).output().unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let mut client = follow(&rig).await;
+    rig.hold("tests");
+    let tests = leaves("tests", [say("I'm testing."), say("All are green.")]);
+    let definition = define(&rig, "Tests", "every hour", &tests);
+    add(&client, "tests", definition).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    waits_for(&mut client, "tests", Some(Waits::Command)).await;
+    for name in ["second", "third"] {
+        rig.add_version(name, Flavour::Good);
+        let id = client.want(name, None).await;
+        assert_eq!(client.end(id).await.problem, None);
+        client.settles(name).await;
+    }
+    set_clock(&rig, &at("09:59:59"));
+    let left_out = |it: &Follower| EntryExtra::of(find(it, "tests")?).left_out;
+    let left_out = client.until("a time that's left out", left_out).await;
+    assert_eq!((left_out.count, left_out.why), (1, LeaveReason::Running));
+    rig.release("tests");
+    let run = ran(&mut client, "tests", 1).await;
+    assert_eq!(about(&run).said, "All are green.");
+    assert_eq!(rig.ledger()["tests"], (1, 1));
+}
+
 /// A run without news can set up a look later. What that has found isn't deleted with the run.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_was_found_later_is_never_deleted() {

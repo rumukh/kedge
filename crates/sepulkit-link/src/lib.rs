@@ -14,6 +14,7 @@
 //! - [`memory`]: gives memory back to the system.
 //! - [`mirror`]: the client's copy of what the host shows.
 //! - [`often`]: what happens again and again, for logs.
+//! - [`pass`]: gives another process what's open in this one.
 //! - [`remote`]: hosts on other devices.
 //! - [`save`]: small files that several programs change.
 //! - [`text`]: text that comes from somewhere else.
@@ -35,6 +36,7 @@ pub mod frugal;
 pub mod memory;
 pub mod mirror;
 pub mod often;
+pub mod pass;
 pub mod pipe;
 pub mod place;
 pub mod remote;

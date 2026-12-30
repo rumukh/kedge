@@ -79,9 +79,12 @@ impl Task {
                     arguments["killed_after"] = dice.below(120).into();
                 } else if dice.percent(20) {
                     arguments["background"] = "task".into();
+                    arguments["ms"] = dice.below(4_000).into();
                 } else if dice.percent(20) {
-                    // It only goes there if somebody has something new to say in the meantime.
+                    // It only goes there if somebody has something new to say in the meantime, or if
+                    // Sepulkit changes to another version.
                     arguments["shell"] = true.into();
+                    arguments["ms"] = dice.below(1_500).into();
                 }
                 wanted.push(("run", arguments));
                 commands.push(id);
@@ -135,6 +138,9 @@ struct World {
     running: Mutex<HashSet<u32>>,
     /// How many commands of the other device came to an end.
     from_afar: AtomicU64,
+    /// What somebody wanted to stop in the background, by its name in the ledger. Its agent doesn't have
+    /// to hear how that has ended.
+    stopped: Mutex<HashSet<String>>,
 }
 
 /// Ends everything when it's dropped, also because of a panic.
@@ -245,6 +251,26 @@ impl World {
             let task = Task::random(&mut dice, number);
             self.finish(&mut dice, script % 2 == 1, &task);
             self.tasks.lock().unwrap().push(task);
+        }
+    }
+
+    /// One user who stops something in the background now and then. It may just be on its way to
+    /// another host.
+    fn stop_some(&self) {
+        let mut dice = self.dice(3);
+        while !self.is_over.load(Ordering::Relaxed) {
+            self.wait_for_a_moment(&mut dice);
+            let listed = self.sepulkit(&mut dice, false, &["running", "--json"]);
+            let listed: Vec<Value> = serde_json::from_str(&listed.text).unwrap_or_default();
+            let running: Vec<&Value> = listed.iter().filter(|it| it["ended"].is_null()).collect();
+            if !running.is_empty() {
+                let it = running[dice.below(running.len() as u64) as usize];
+                let name = command_in(it["command"].as_str().unwrap()).unwrap();
+                self.stopped.lock().unwrap().insert(name);
+                let id = it["id"].as_str().unwrap();
+                self.sepulkit(&mut dice, false, &["running", "--stop", id]);
+            }
+            thread::sleep(Duration::from_millis(dice.below(3_000)));
         }
     }
 
@@ -543,6 +569,8 @@ async fn nothing_is_lost_while_sepulkit_changes_all_the_time() {
 struct Changes {
     wanted: AtomicU64,
     done: AtomicU64,
+    /// How often the user has wanted to go back.
+    back: AtomicU64,
     killed_supervisors: AtomicU64,
 }
 
@@ -567,7 +595,22 @@ impl Changes {
                 Talk::named(&format!("kills-{number}"))
             });
             let id = client.want(&name, talk.as_ref()).await;
-            let end = client.end_or(id, || world.is_over.load(Ordering::Relaxed));
+            let goes_back = dice.percent(25);
+            if goes_back {
+                // The user doesn't want it after all, maybe while it's still on probation. It doesn't
+                // matter whether there's a version to go back to.
+                tokio::time::sleep(Duration::from_millis(dice.below(3_000))).await;
+                let back = &["versions", "back"];
+                tokio::task::block_in_place(|| world.sepulkit(&mut dice, false, back));
+                self.back.fetch_add(1, Ordering::Relaxed);
+            }
+            // Going back is a change, too. If it's the last one that the host tells of, nobody hears any
+            // more how this one has ended.
+            let start = Instant::now();
+            let end = client.end_or(id, || {
+                let is_enough = goes_back && start.elapsed() > Duration::from_secs(5);
+                is_enough || world.is_over.load(Ordering::Relaxed)
+            });
             if end.await.is_some_and(|end| end.problem.is_none()) {
                 self.done.fetch_add(1, Ordering::Relaxed);
             }
@@ -600,6 +643,7 @@ async fn play(rig: Rig, line: Line, changes: Option<Changes>) {
         killed_clients: AtomicU64::new(0),
         running: Mutex::default(),
         from_afar: AtomicU64::new(0),
+        stopped: Mutex::default(),
     });
     for number in 0..SESSIONS {
         cli::fine(&world.rig, &["new", "--id", &format!("kills-{number}")]);
@@ -636,6 +680,8 @@ async fn play(rig: Rig, line: Line, changes: Option<Changes>) {
         // If one of them fails, all others stop, too.
         work.push(tokio::task::spawn_blocking(move || end.0.work(script)));
     }
+    let end = End(world.clone());
+    work.push(tokio::task::spawn_blocking(move || end.0.stop_some()));
     let (end, connection) = (End(world.clone()), proxy.clone());
     work.push(tokio::task::spawn_blocking(move || {
         let world = &end.0;
@@ -686,6 +732,16 @@ async fn play(rig: Rig, line: Line, changes: Option<Changes>) {
     let mut failed = Vec::new();
     for work in work {
         failed.extend(work.await.err());
+    }
+    if world.changes.is_some() {
+        // Whatever has happened, Sepulkit can still change.
+        cli::fine(&world.rig, &["list"]);
+        world.rig.add_version("last", Flavour::Good);
+        let mut client = world.rig.client().await;
+        client.until("the host", |it| it.mirror.host.clone()).await;
+        let id = client.want("last", None).await;
+        assert_eq!(client.end(id).await.problem, None);
+        assert_eq!(client.version(), "last");
     }
     witnesses_are_done.store(true, Ordering::Relaxed);
     let mut seen = Vec::new();
@@ -748,6 +804,7 @@ fn check(world: World, seen: &[Witness]) {
         witness.check(&turns);
     }
 
+    let stopped = world.stopped.into_inner().unwrap();
     let tasks = world.tasks.into_inner().unwrap();
     let steering: HashSet<&str> = tasks
         .iter()
@@ -778,6 +835,7 @@ fn check(world: World, seen: &[Witness]) {
             match (ends.remove(&id), unheard.remove(&id)) {
                 (Some(end), false) if end.contains("with exit code 0") => assert_eq!(count, (1, 1)),
                 (Some(_), false) | (None, true) => {}
+                (None, false) if stopped.contains(&id) => {}
                 (end, _) => panic!("nobody knows how {id} has ended ({count:?}): {end:?}"),
             }
             *endings.entry("in the background".into()).or_default() += 1;
@@ -816,13 +874,20 @@ fn check(world: World, seen: &[Witness]) {
         // Some versions have a flaw.
         Some(changes) => {
             let count = |count: &AtomicU64| count.load(Ordering::Relaxed);
-            let done = count(&changes.done);
             println!(
-                "{done} of {} versions counted in the end, and {} supervisors were killed",
+                "{} of {} versions counted in the end, the user went back {} times, and {} \
+                 supervisors were killed",
+                count(&changes.done),
                 count(&changes.wanted),
+                count(&changes.back),
                 count(&changes.killed_supervisors)
             );
-            assert!(done > 0, "Sepulkit has never changed");
+            let moved = log.lines().filter_map(|line| {
+                let (_, count) =
+                    line.split_once("these commands go on in the next version count=")?;
+                count.trim().parse::<u32>().ok()
+            });
+            println!("{} commands have moved to another host", moved.sum::<u32>());
         }
         None => assert!(crashes.is_empty(), "{}", crashes.join("\n")),
     }
@@ -830,9 +895,10 @@ fn check(world: World, seen: &[Witness]) {
     assert!(from_afar > 0, "the other device hasn't done anything");
     let laptop = "a device has connected";
     println!(
-        "{} tasks, {} killed clients, {from_afar} commands of the other device over {} \
-         connections, {endings:?}",
+        "{} tasks, {} stopped commands, {} killed clients, {from_afar} commands of the other device \
+         over {} connections, {endings:?}",
         tasks.len(),
+        stopped.len(),
         world.killed_clients.into_inner(),
         log.matches(laptop).count()
     );

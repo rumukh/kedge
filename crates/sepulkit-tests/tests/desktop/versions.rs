@@ -22,7 +22,7 @@ use sepulkit_link::{
 use sepulkit_supervisor::{launch::Launcher, state::Version, version::program};
 use sepulkit_tests::{
     Flavour,
-    script::{prompt, say},
+    script::{call, prompt, say},
 };
 use serde_json::{Value, json};
 use tokio::{runtime::Runtime, time::timeout};
@@ -517,14 +517,19 @@ pub fn windows_can_die_at_any_moment_of_a_change() {
             println!(
                 "after {delay:?}: {} of {} are killed",
                 killed.count(),
-                whose
+                victims.len()
             );
 
+            // If the last app is gone, the next one may be about to go as well. So only a window that
+            // stays counts.
             let quiet = Instant::now();
-            while test.windows().is_empty() && quiet.elapsed() < Duration::from_secs(15) {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut has_window = false;
+            while !has_window && quiet.elapsed() < Duration::from_secs(15) {
+                has_window = !test.windows().is_empty();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                has_window &= !test.windows().is_empty();
             }
-            if test.windows().is_empty() {
+            if !has_window {
                 println!("the user has to start it again");
                 test.app = start_app(&test.rig);
             }
@@ -557,6 +562,8 @@ pub fn a_window_that_doesnt_work_leads_back() {
         (Flavour::WindowNeverComes, "ends before its window"),
         (Flavour::WindowCrashesLater, "crashed"),
         (Flavour::WindowHangs, "hangs"),
+        // This one is out while its window comes. Only the agent that has brought it can tell.
+        (Flavour::CantTalkToModels, "Nobody understands"),
     ];
     run(async {
         let mut test = Test::new().await;
@@ -565,7 +572,13 @@ pub fn a_window_that_doesnt_work_leads_back() {
             windows::press(window.window, b'T');
             let name = format!("bad-{number}");
             test.rig.add_version(&name, flavour);
-            let id = test.client.want(&name, None).await;
+            test.rig.hold(&name);
+            let build = prompt(&name, &[call("run", json!({ "id": name })), say("Done.")]);
+            let sent = test.client.prompt(&test.talk, &name, &build);
+            sent.await.unwrap();
+            test.rig.command(&name).await;
+            let id = test.client.want(&name, Some(&test.talk)).await;
+            test.rig.release(&name);
             // It may be fine at first.
             let back = test.client.until("the way back", |it| {
                 let last = it.mirror.host.as_ref()?.last_change.as_ref()?;
@@ -576,6 +589,8 @@ pub fn a_window_that_doesnt_work_leads_back() {
             test.client.settles("first").await;
             test.window_of("first");
             test.until_draft(&format!("{DRAFT}{}", "t".repeat(number + 1)));
+            let turn = test.client.end_of(&test.talk, &name).await;
+            assert_eq!(text(&turn), "Done.", "{flavour:?}");
             // Otherwise, this one would soon leave out extensions, because it seems to crash.
             wait_until("only its own start", || {
                 let starts = test.rig.place.folder.join("desktop/starts.json");

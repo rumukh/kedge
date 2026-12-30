@@ -176,8 +176,8 @@ pub async fn decide(link: &mut Link, decision: Decision) -> Result<String> {
     link.request::<Value>(DECIDE_CHANGE, params).await?;
     let to = &change.to;
     Ok(match decision {
-        Decision::Wait => format!("The version {to} waits until all commands are done."),
-        Decision::Interrupt => format!("The commands are stopped, and the version {to} starts."),
+        Decision::Wait => format!("The version {to} waits until everything is done."),
+        Decision::Interrupt => format!("The version {to} doesn't wait any longer."),
         Decision::CallOff => "Everything stays as it is.".into(),
     })
 }
@@ -234,7 +234,7 @@ impl Heard {
         Self {
             running: host.running.as_ref().map(|it| it.name.clone()),
             change: None,
-            last: host.last_change.as_ref().map(|it| it.id),
+            last: host.last_change.as_ref().map(ChangeEnd::news_id),
         }
     }
 
@@ -262,9 +262,8 @@ impl Heard {
             }
         }
         if let Some(last) = &host.last_change
-            && self.last != Some(last.id)
+            && self.last.replace(last.news_id()) != Some(last.news_id())
         {
-            self.last = Some(last.id);
             news.extend(describe_end(last));
         }
         news
@@ -383,8 +382,15 @@ mod tests {
             at: 0,
         });
         assert!(heard.news(&host).is_empty());
-        host.last_change.as_mut().unwrap().id = Uuid::from_u128(2);
-        host.last_change.as_mut().unwrap().problem = Some("It crashed.".into());
+        // Then it has trouble after all.
+        let end = host.last_change.as_mut().unwrap();
+        (end.was_fine, end.problem) = (true, Some("It crashed.".into()));
+        let news = heard.news(&host);
+        assert_eq!(news.len(), 1);
+        assert!(news[0].contains("The version two had trouble"), "{news:?}");
+        assert!(heard.news(&host).is_empty());
+        let end = host.last_change.as_mut().unwrap();
+        (end.id, end.was_fine) = (Uuid::from_u128(2), false);
         assert_eq!(heard.news(&host).len(), 1);
     }
 }

@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use crate::{paths, process::Variables};
@@ -27,6 +27,10 @@ impl OwnPrograms {
         let folders = folders.filter_map(|folder| folder.into_os_string().into_string().ok());
         // Such a name can't be in `PATH`.
         Self(folders.filter(|it| !it.contains(SEPARATOR)).collect())
+    }
+
+    pub fn folders(&self) -> Vec<PathBuf> {
+        self.0.iter().map(PathBuf::from).collect()
     }
 
     pub fn add_to(&self, variables: &mut Variables) {

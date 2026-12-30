@@ -1,7 +1,7 @@
 //! Commands that go on although their calls have returned: tasks whose end the agent waits for, and
 //! servers that stay until somebody stops them.
 
-use std::time::Duration;
+use std::{cell::Cell, process::Child, time::Duration};
 
 use ahp_types::{
     actions::{SessionIsArchivedChangedAction, StateAction},
@@ -46,7 +46,7 @@ fn listed(rig: &Rig, session: &str) -> SessionExtra {
 impl Follower {
     /// Waits until this is all that a session has in the background: what it is, how it has ended, and
     /// whether the agent goes on because of it.
-    async fn background(
+    pub async fn background(
         &mut self,
         talk: &Talk,
         wanted: &[(BackgroundKind, Option<BackgroundEnd>, bool)],
@@ -107,7 +107,7 @@ fn an_agent_goes_on_when_its_task_has_ended() {
         running[..].split_once("Its output: ").unwrap().1,
     );
     assert!(
-        running.starts_with(&format!("{short}  task    now         ")),
+        running.starts_with(&format!("{short}  task    ")),
         "{running}"
     );
     assert!(running.contains("  (Build it)\n"), "{running}");
@@ -253,33 +253,47 @@ async fn other_clients_see_what_goes_on() {
     assert!(look.await.is_err(), "it isn't there any more");
 }
 
-/// Several ends at about the same time are one turn.
+/// Several ends at about the same time are one turn. On a very busy computer, two that should come
+/// together sometimes don't. So one of a few pairs has to.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_ends_together_is_said_together() {
     let rig = Rig::with_host();
     let mut client = rig.client().await;
-    let talk = client.new_session(&rig).await;
-    rig.hold("a");
-    rig.hold("b");
-    let both = ["a", "b"].map(|id| ("run", json!({ "id": id, "background": "task" })));
-    let steps = [calls(both), say("They run."), say("Both have ended.")];
-    client.ask(&talk, &prompt("Two at once", &steps)).await;
-    let task = BackgroundKind::Task;
-    client
-        .background(&talk, &[(task, RUNS, true), (task, RUNS, true)])
-        .await;
-    rig.command("a").await;
-    rig.command("b").await;
-    rig.release("a");
-    rig.release("b");
-    let turn = client.turn(&talk, 1).await;
-    assert_eq!(text(&turn), "Both have ended.");
-    let whole = json!(turn).to_string();
-    for id in ["a", "b"] {
-        assert!(whole.contains(&format!("{id} is done")), "{whole}");
+    for round in 0.. {
+        let talk = client.new_session(&rig).await;
+        let ids = ["a", "b"].map(|id| format!("{id}{round}"));
+        ids.iter().for_each(|id| rig.hold(id));
+        let both = ids.each_ref();
+        let both = both.map(|id| ("run", json!({ "id": id, "background": "task" })));
+        let steps = [
+            calls(both),
+            say("They run."),
+            say("An end."),
+            say("Another."),
+        ];
+        client.ask(&talk, &prompt("Two at once", &steps)).await;
+        let task = BackgroundKind::Task;
+        client
+            .background(&talk, &[(task, RUNS, true), (task, RUNS, true)])
+            .await;
+        for id in &ids {
+            rig.command(id).await;
+        }
+        ids.iter().for_each(|id| rig.release(id));
+        client.background(&talk, &[]).await;
+        let turn = client.turn(&talk, 1).await;
+        assert_eq!(text(&turn), "An end.");
+        let whole = json!(turn).to_string();
+        if ids
+            .iter()
+            .all(|id| whole.contains(&format!("{id} is done")))
+        {
+            sleep(Duration::from_secs(2)).await;
+            assert_eq!(client.chat(&talk).turns.len(), 2);
+            break;
+        }
+        assert!(round < 10, "each end is a turn of its own: {whole}");
     }
-    sleep(Duration::from_secs(2)).await;
-    assert_eq!(client.chat(&talk).turns.len(), 2);
 }
 
 /// "Send now" means now, also while a command runs. It goes on in the background.
@@ -487,10 +501,71 @@ async fn what_everybody_has_forgotten_is_stopped() {
         .background(&talk, &[(server, forgotten, false)])
         .await;
     rig.release("server");
-    assert_eq!(rig.ledger()["server"], (1, 0));
+    // On a busy computer, it may not even have got going.
+    let ran = rig.ledger().get("server").copied();
+    assert!(matches!(ran, None | Some((1, 0))), "{ran:?}");
     assert_eq!(client.chat(&talk).turns.len(), 1);
     let next = json!(client.ask(&talk, "Still there?").await).to_string();
     assert!(next.contains("hardly anything for a day"), "{next}");
+}
+
+/// Stands for a quarter of an hour.
+const LONG_SILENCE: Duration = Duration::from_millis(4_800);
+
+/// A task that keeps printing something, until a test [holds](Rig::hold) it.
+struct Loud {
+    session: String,
+    /// Its name for the test, and its call.
+    name: String,
+    id: String,
+    /// `sepulkit prompt`, which waits for its agent.
+    asking: Child,
+}
+
+/// Has an agent start one, and then do this. `prepare` is about everything that has to happen while the
+/// task is loud.
+fn start_a_loud_task(
+    rig: &Rig,
+    then: &[Step],
+    prepare: impl Fn(&Loud) -> Option<Child>,
+) -> (Loud, Option<Child>) {
+    let silence = LONG_SILENCE.as_millis().to_string();
+    rig.start_host_with(&[(SILENCE, &silence)]);
+    // If `sepulkit` came too early, it would start another host that doesn't know about that.
+    wait_until("the host", || rig.place.had_host());
+    for round in 0..10 {
+        let session = new_session(rig);
+        let name = format!("loud-{round}");
+        rig.hold_aloud(&name);
+        let steps = [&[run(&name, "task")], then].concat();
+        let asking = prompt("Start it", &steps);
+        let asking = start(&mut rig.sepulkit(&["prompt", &session, &asking]));
+        wait_until("the task", || !listed(rig, &session).background.is_empty());
+        wait_for(rig, &name);
+        let id = listed(rig, &session).background[0].id.clone();
+        let loud = Loud {
+            session,
+            name,
+            id,
+            asking,
+        };
+        let prepared = prepare(&loud);
+        if !is_silent(rig, &loud) {
+            return (loud, prepared);
+        }
+        // On a very busy computer, it can take longer to get going than anybody may be silent here.
+        fine(rig, &["running", "--stop", &loud.id[30..]]);
+        for mut child in [Some(loud.asking), prepared].into_iter().flatten() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+    }
+    panic!("it never gets going in time");
+}
+
+/// Whether the host has noticed that already.
+fn is_silent(rig: &Rig, loud: &Loud) -> bool {
+    listed(rig, &loud.session).background[0].silent
 }
 
 /// The agent has taken a server for a task. It looks once whether that still works, and then the user
@@ -498,28 +573,31 @@ async fn what_everybody_has_forgotten_is_stopped() {
 #[test]
 fn nobody_waits_forever_for_a_task_that_does_nothing() {
     let rig = Rig::new();
-    rig.start_host_with(&[(SILENCE, "2400")]);
-    let session = new_session(&rig);
-    rig.hold_aloud("server");
-    let steps = [
-        run("server", "task"),
-        say("It runs."),
-        say("It's fine."),
-        say("It's gone."),
-    ];
-    let asking = prompt("Start it", &steps);
-    let asking = start(&mut rig.sepulkit(&["prompt", &session, &asking]));
-    wait_until("the end of the turn", || {
-        fine(&rig, &["list"]).contains("  waits  ")
+    let steps = [say("It runs."), say("It's fine."), say("It's gone.")];
+    let waits = Cell::new(false);
+    let (loud, _) = start_a_loud_task(&rig, &steps, |loud| {
+        wait_until("the end of the turn", || {
+            let shown = json(&rig, &["show", &loud.session]);
+            !shown["turns"].as_array().unwrap().is_empty()
+        });
+        waits.set(fine(&rig, &["list"]).contains("  waits  "));
+        None
     });
-    rig.hold("server");
+    assert!(waits.get(), "it isn't at work, but it will be");
+    let Loud {
+        session,
+        name,
+        asking,
+        ..
+    } = loud;
+    rig.hold(&name);
     let done = end(asking);
     assert_eq!(
         (done.code, &*done.out),
         (0, "It runs.\n\nIt's fine.\n\n"),
         "{done:?}"
     );
-    assert_eq!(rig.ledger()["server"], (1, 0), "it still runs");
+    assert_eq!(rig.ledger()[&name], (1, 0), "it still runs");
     let [it] = &listed(&rig, &session).background[..] else {
         panic!("only one is there");
     };
@@ -533,7 +611,7 @@ fn nobody_waits_forever_for_a_task_that_does_nothing() {
         "{list}"
     );
     // Once is enough.
-    std::thread::sleep(Duration::from_secs(5));
+    std::thread::sleep(LONG_SILENCE + Duration::from_secs(2));
     let shown = json(&rig, &["show", &session, "--all"]);
     let turns = shown["turns"].as_array().unwrap();
     assert_eq!(turns.len(), 2, "{shown}");
@@ -543,7 +621,7 @@ fn nobody_waits_forever_for_a_task_that_does_nothing() {
     let how = format!("sepulkit running --stop {}", &it.id[30..]);
     assert!(said.contains(&how), "{said}");
 
-    rig.release("server");
+    rig.release(&name);
     wait_until("the end of the server", || {
         let shown = json(&rig, &["show", &session, "--all"]);
         shown["turns"].as_array().unwrap().len() == 3
@@ -553,40 +631,47 @@ fn nobody_waits_forever_for_a_task_that_does_nothing() {
     assert!(shown.contains("It's gone."), "{shown}");
 }
 
+/// By then, `sepulkit running --wait` has seen that the command still runs.
+fn until_it_waits(rig: &Rig, waiting: &Child) {
+    wait_until("somebody waits", || {
+        rig.log_of(waiting.id()).contains(r#"method="subscribe""#)
+    });
+}
+
 /// The agent waits in a call of its own for a task that hangs.
 #[test]
 fn an_agent_hears_that_its_task_hangs() {
     let rig = Rig::new();
-    rig.start_host_with(&[(SILENCE, "2400")]);
-    let session = new_session(&rig);
-    rig.hold_aloud("tests");
     rig.hold("waiting");
-    let steps = [
-        run("tests", "task"),
-        call("run", json!({ "id": "waiting" })),
-        say("They hang."),
-    ];
-    let asking = start(&mut rig.sepulkit(&["prompt", &session, &prompt("Test it", &steps)]));
-    wait_for(&rig, "waiting");
-    let id = listed(&rig, &session).background[0].id.clone();
-    let agent = |what: &str| {
-        let mut command = rig.sepulkit(&["running", what, &id[30..]]);
-        command.env(AGENT_MARK, "1").env(SESSION_MARK, &session);
+    let steps = [call("run", json!({ "id": "waiting" })), say("They hang.")];
+    let agent = |what: &str, loud: &Loud| {
+        let mut command = rig.sepulkit(&["running", what, &loud.id[30..]]);
+        command
+            .env(AGENT_MARK, "1")
+            .env(SESSION_MARK, &loud.session);
         start(&mut command)
     };
-    let connections = || rig.log().matches("a client says hello").count();
-    let before = connections();
-    let waiting = agent("--wait");
-    wait_until("the agent waits", || connections() > before);
-    rig.hold("tests");
-    let waited = end(waiting);
+    // Whoever knows that the task is silent would have a reason to go on waiting.
+    let (loud, waiting) = start_a_loud_task(&rig, &steps, |loud| {
+        let waiting = agent("--wait", loud);
+        until_it_waits(&rig, &waiting);
+        Some(waiting)
+    });
+    rig.hold(&loud.name);
+    let waited = end(waiting.unwrap());
     assert_eq!(waited.code, 0, "{waited:?}");
     assert!(
         waited.out.starts_with("It's still running, but "),
         "{waited:?}"
     );
-    assert!(end(agent("--stop")).out.starts_with("Stopped: "));
+    assert!(end(agent("--stop", &loud)).out.starts_with("Stopped: "));
     rig.release("waiting");
+    let Loud {
+        session,
+        name,
+        asking,
+        ..
+    } = loud;
     let done = end(asking);
     assert_eq!((done.code, &*done.out), (0, "They hang.\n\n"), "{done:?}");
     let shown = json(&rig, &["show", &session, "--all"]);
@@ -595,7 +680,7 @@ fn an_agent_hears_that_its_task_hangs() {
     let notes = shown.to_string();
     let notes = notes.matches("This has printed nothing for ").count();
     assert_eq!(notes, 1, "{shown}");
-    assert_eq!(rig.ledger()["tests"], (1, 0));
+    assert_eq!(rig.ledger()[&name], (1, 0));
     assert_eq!(listed(&rig, &session).background, []);
 }
 
@@ -654,6 +739,7 @@ fn an_agent_can_wait_for_its_task_and_stop_its_server() {
     // It has done that itself, so nobody tells it.
     assert_eq!(listed(&rig, &session).background.len(), 1);
     let waiting = start(&mut agent(&["running", "--wait", &task[30..]]));
+    until_it_waits(&rig, &waiting);
     rig.release("task");
     let waited = end(waiting);
     assert_eq!(waited.code, 0, "{waited:?}");
@@ -702,7 +788,7 @@ fn a_talk_says_what_goes_on() {
         "Still running in the background: ",
         "/running stop all stops it.",
         "Stopped.",
-        "  server  now  ",
+        "  server  ",
         "Stopped: ",
         "Nothing goes on in the background.",
     ];

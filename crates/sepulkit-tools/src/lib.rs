@@ -36,8 +36,9 @@ use automations::KnownAutomations;
 pub use automations::{AutomationCall, AutomationEffect, Automations};
 use edit::{Edit, Write};
 use files::Permit;
+pub use process::{Thing, ThingRef};
 use read::Read;
-pub use shell::{Commands, Look, Ongoing, folder as shell_folder};
+pub use shell::{Commands, Held, Look, Offered, Ongoing, folder as shell_folder};
 use shell::{OwnPrograms, Shell};
 use trust::CurrentSettings;
 

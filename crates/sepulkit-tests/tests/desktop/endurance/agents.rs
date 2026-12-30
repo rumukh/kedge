@@ -7,7 +7,7 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use image::{ImageFormat, RgbImage};
 use sepulkit_link::{
     client::Options,
-    extension::{DEFAULT_CONTEXT, select_model, with_context},
+    extension::{DEFAULT_CONTEXT, STOP_BACKGROUND, StopBackground, select_model, with_context},
 };
 use sepulkit_tests::{
     dice::Dice,
@@ -61,6 +61,9 @@ pub enum Kind {
     Fill,
     /// Commands print a lot.
     Big,
+    /// A server goes on when the turn is over, until the user stops it. A job does so, too, and its end
+    /// wakes the agent.
+    Background,
 }
 
 /// How often a command has to be in the ledger.
@@ -158,7 +161,8 @@ struct Task {
 }
 
 /// Somebody who works with an agent in one session.
-pub struct Agent {
+pub struct Agent<'a> {
+    rig: &'a Rig,
     client: Follower,
     pub record: Record,
     dice: Dice,
@@ -166,9 +170,9 @@ pub struct Agent {
     amounts: Dice,
 }
 
-impl Agent {
+impl<'a> Agent<'a> {
     /// Starts a session. The title is the one of its first prompt.
-    pub async fn new(site: &Site<'_>, title: String, mut dice: Dice) -> Self {
+    pub async fn new(site: &Site<'a>, title: String, mut dice: Dice) -> Self {
         let mut client = site.client().await;
         let talk = client.new_session(site.rig).await;
         let record = Record {
@@ -180,6 +184,7 @@ impl Agent {
         };
         let amounts = Dice(dice.number());
         Self {
+            rig: site.rig,
             client,
             record,
             dice,
@@ -188,10 +193,11 @@ impl Agent {
     }
 
     /// Goes on with a session. With the same `amounts`, the same work adds as much as the last time.
-    pub async fn go_on(site: &Site<'_>, record: Record, dice: Dice, amounts: Dice) -> Self {
+    pub async fn go_on(site: &Site<'a>, record: Record, dice: Dice, amounts: Dice) -> Self {
         let mut client = site.client().await;
         client.open(&record.talk, Some(3)).await;
         Self {
+            rig: site.rig,
             client,
             record,
             dice,
@@ -213,6 +219,7 @@ impl Agent {
         let task = self.task(kind);
         match kind {
             Kind::Queue => self.ask_more_meanwhile(task).await,
+            Kind::Background => self.leave_running(task).await,
             Kind::Long => {
                 let before = self.record.fresh_stretches;
                 let turn = self.ask(task).await;
@@ -332,6 +339,15 @@ impl Agent {
                 run(json!({ "ms": 200, "lines": 5_000 }), Fate::Once),
                 last,
             ],
+            Kind::Background => vec![
+                run(
+                    json!({ "background": "server", "lines": 200 }),
+                    Fate::Stopped,
+                ),
+                run(json!({ "background": "task", "lines": 2_000 }), Fate::Once),
+                say("Both run."),
+                last,
+            ],
         };
         Task {
             title,
@@ -442,6 +458,36 @@ impl Agent {
         for id in more.into_iter().rev() {
             self.end(id, TurnState::Complete, Vec::new()).await;
         }
+    }
+
+    /// The job only ends when its agent has nothing to do any more.
+    async fn leave_running(&mut self, task: Task) {
+        let talk = self.record.talk.clone();
+        let commands = task.commands.iter().map(|(id, _)| id.clone());
+        let [server, job] = &commands.collect::<Vec<_>>()[..] else {
+            unreachable!("there are two of them");
+        };
+        self.rig.hold(server);
+        self.rig.hold(job);
+        let first = self.ask(task).await.id;
+        self.rig.release(job);
+        let is_awake = |it: &Follower| {
+            let last = it.chat(&talk).turns.last()?;
+            (last.id != first).then(|| last.id.clone())
+        };
+        let second = self.client.until("the turn after a job", is_awake).await;
+        self.end(second, TurnState::Complete, Vec::new()).await;
+
+        let all = StopBackground {
+            channel: talk.chat.clone(),
+            id: None,
+            by_agent: false,
+        };
+        let stopped = self.client.client.request::<Value>(STOP_BACKGROUND, all);
+        stopped.await.unwrap();
+        let is_over = |it: &Follower| it.extra(&talk).background.is_empty().then_some(());
+        self.client.until("the end of a server", is_over).await;
+        self.rig.release(server);
     }
 
     /// The last look at the session is over.

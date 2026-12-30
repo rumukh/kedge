@@ -200,8 +200,8 @@ async fn ask_for(device: &str, wish: Update, json: bool) -> Result<()> {
                 note(&match is_waiting {
                     false => "Looking whether it works there...".into(),
                     true => format!(
-                        "The agents there finish what they're doing. If that takes long, `{} \
-                         versions interrupt` stops their commands.",
+                        "The agents there finish what they're doing. If that takes too long, `{} \
+                         versions interrupt` ends it.",
                         program()
                     ),
                 });

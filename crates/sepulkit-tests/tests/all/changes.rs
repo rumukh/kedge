@@ -6,7 +6,7 @@ use sepulkit_link::{
     extension::{HOST, HostState},
     versions::{
         CHANGE_VERSION, ChangeEnd, ChangeVersion, DECIDE_CHANGE, DecideChange, Decision,
-        RunningVersion, Waiting,
+        RunningVersion, WINDOW_WORKS, Waiting, WindowWorks,
     },
 };
 use serde_json::Value;
@@ -29,12 +29,21 @@ impl Follower {
 
     /// Asks like `sepulkit handover` does in a command of an agent. Returns the ID of the change.
     pub async fn want(&self, version: &str, talk: Option<&Talk>) -> Uuid {
+        self.want_it(version, talk, false).await
+    }
+
+    /// Like a user with `--now`.
+    pub async fn want_at_once(&self, version: &str) -> Uuid {
+        self.want_it(version, None, true).await
+    }
+
+    async fn want_it(&self, version: &str, talk: Option<&Talk>, at_once: bool) -> Uuid {
         let params = ChangeVersion {
             channel: HOST.into(),
             id: Uuid::now_v7(),
             version: version.into(),
             session: talk.map(|talk| talk.session.clone()),
-            at_once: false,
+            at_once,
             after: None,
             by: None,
         };
@@ -60,6 +69,16 @@ impl Follower {
             let _ = timeout(Duration::from_millis(100), self.next()).await;
         }
         None
+    }
+
+    /// Says what the window of this version says. From then on, any other version has to show one, too.
+    pub async fn has_window(&self, version: &str) {
+        let params = WindowWorks {
+            channel: HOST.into(),
+            version: version.into(),
+        };
+        let done = self.client.request::<Value>(WINDOW_WORKS, params).await;
+        done.unwrap();
     }
 
     pub async fn decide(&self, id: Uuid, decision: Decision) {

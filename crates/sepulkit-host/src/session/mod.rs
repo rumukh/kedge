@@ -179,6 +179,9 @@ pub enum Job {
     LookAtChange,
     /// Nobody can wait any longer for the answer of the model. The next host asks again.
     StopAsking,
+    /// The next host can have the commands of this session. The answer says which ones go on without
+    /// their calls by now.
+    LetGo(UnboundedSender<Vec<ExecutionId>>),
     /// The program that has recorded this session has more of it now.
     Outdated,
     /// This session was imported in the background.
@@ -374,6 +377,8 @@ pub struct Actor {
     by: Option<GrantId>,
     /// What has ended here because its grant is gone, until somebody [asks](Job::TakeBack).
     taken_back: HashMap<GrantId, TakenBackIn>,
+    /// Whoever waits for the answer to [`Job::LetGo`].
+    letting_go: Option<UnboundedSender<Vec<ExecutionId>>>,
 }
 
 impl Actor {
@@ -389,6 +394,7 @@ impl Actor {
             last_job: Instant::now(),
             by: None,
             taken_back: HashMap::new(),
+            letting_go: None,
         }
     }
 
@@ -424,6 +430,7 @@ impl Actor {
                 open.sync();
                 open.answer_late_ones();
             }
+            self.go_on_letting_go();
             self.go_on_ending();
             if let Some(round) = self.host.handover.round() {
                 let business = self.open.as_ref().map(Open::business);
@@ -660,7 +667,8 @@ impl Actor {
                 reply.send(self.open().and_then(|open| open.add_file(&piece)));
             }
             Job::StopBackground { call, why, reply } => {
-                let done = self.open().map(|open| open.stop_background(call, why));
+                let done = self.open();
+                let done = done.and_then(|open| open.stop_background(call, why));
                 self.answer(Answer::Reply(reply), done.map_err(Trouble::from));
             }
             Job::ReadBackground(call, reply) => {
@@ -769,20 +777,33 @@ impl Actor {
             }
             // It goes on by itself when the session is here.
             Job::GoOn { .. } if self.coming.is_some() => {}
-            Job::GoOn { failures } => {
-                if let Err(fault) = self.open()
-                    && fault.code != ahp::SESSION_NOT_FOUND
-                {
+            Job::GoOn { failures } => match self.open().map(drop) {
+                Ok(()) => {}
+                // Nobody will ever look after what's left of it.
+                Err(fault) if fault.code == ahp::SESSION_NOT_FOUND => {
+                    for call in self.host.ongoing.of(self.id) {
+                        self.host.ongoing.stop(call);
+                        self.host.ongoing.forget(call);
+                    }
+                }
+                Err(fault) => {
                     let session = self.id;
                     tracing::error!(%session, "couldn't go on with a session: {}", fault.message);
                     self.go_on_later(failures + 1);
+                }
+            },
+            Job::LetGo(answer) => {
+                if let Some(open) = &mut self.open {
+                    open.let_go();
+                    self.letting_go = Some(answer);
                 }
             }
             Job::Stop => {
                 self.coming = None;
                 if let Some(open) = &mut self.open {
                     open.report(Input::Hold);
-                    open.stop_background(None, Stopped::HostEnds);
+                    // What has moved goes on.
+                    let _ = open.stop_background(None, Stopped::HostEnds);
                     open.interrupt(Input::Interrupt);
                     self.ending = Some((Ending::Stop, Instant::now() + LONGEST_END));
                 }
@@ -968,6 +989,19 @@ impl Actor {
 
     // The end.
 
+    fn go_on_letting_go(&mut self) {
+        if self.letting_go.is_none() {
+            return;
+        }
+        let calls = self.open.as_ref().and_then(Open::on_their_own);
+        if let Some(calls) = calls
+            && let Some(answer) = self.letting_go.take()
+        {
+            // Nobody may wait for it any more.
+            let _ = answer.send(calls);
+        }
+    }
+
     fn delete(&mut self, name: String, reply: Reply) {
         if let Some((Ending::Delete { replies, by, .. }, _)) = &mut self.ending {
             replies.push(reply);
@@ -982,7 +1016,7 @@ impl Actor {
         if let Some(open) = &mut self.open {
             // If deleting fails, the agent mustn't go on as if nothing had happened.
             open.report(Input::Hold);
-            open.stop_background(None, Stopped::ByUser);
+            let _ = open.stop_background(None, Stopped::ByUser);
             if let Some(turn) = open.agent.agent().turn() {
                 open.interrupt(Input::Stop { turn });
             }
