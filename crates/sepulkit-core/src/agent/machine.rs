@@ -4,7 +4,12 @@
 //! is possible now. That part only looks at the state, never at the input. So an agent that was
 //! restored in the middle of anything goes on by itself.
 
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use serde_json::Value;
 
@@ -23,7 +28,7 @@ use super::{
     },
     reply::{Draft, Settled},
     state::{
-        About, EndsEarly, InBackground, KnownPrompt, Phase, PlannedCall, RunningTurn, State,
+        About, EndsEarly, InBackground, KnownPrompt, Left, Phase, PlannedCall, RunningTurn, State,
         ends_early, tool_calls,
     },
     turn::{Call, CallState, Item},
@@ -79,8 +84,8 @@ struct Live {
     refreshing: Option<RequestId>,
     asking: Option<Asking>,
     work: HashMap<ExecutionId, Progress>,
-    /// These turns have to end, and why. See [`Input::Halt`].
-    halted: Option<(Vec<PromptId>, String)>,
+    /// Which works have to end, and why. See [`Input::Halt`].
+    halted: BTreeMap<PromptId, String>,
     /// What has to end in the background, and why.
     stopping: HashMap<ExecutionId, Stopped>,
     /// When the host wakes us.
@@ -336,32 +341,76 @@ impl Agent {
     /// that. There are none after a turn that was stopped or has failed, because then nothing starts by
     /// itself.
     pub fn waits_for(&self) -> impl Iterator<Item = &InBackground> {
-        self.wakes(false)
-    }
-
-    /// The same with all silent ones. The agent doesn't wait for them any more, but goes on all the same
-    /// when they end.
-    pub fn may_wake(&self) -> impl Iterator<Item = &InBackground> {
-        self.wakes(true)
-    }
-
-    fn wakes(&self, with_silent: bool) -> impl Iterator<Item = &InBackground> {
         let carried = &self.state.carried;
         let goes_on = self.state.goes_on();
+        let turn = carried.turn.as_ref().map(|turn| turn.work);
         let notes = carried.waiting.iter();
         let notes = notes.filter(|note| note.delivery == Delivery::Wake);
-        // A turn that's running takes the note along, so nobody waits for that.
+        // A running turn of the same work takes the note along, so nobody waits for that.
         let is_news = |call| {
             let mut notes = notes.clone();
-            carried.turn.is_none() && notes.any(|note| note.silent == Some(call))
+            notes.any(|note| note.silent == Some(call) && turn != Some(note.work))
         };
         let tasks = carried.background.iter();
-        let tasks = tasks.filter(|it| it.kind == Background::Task);
+        let tasks = tasks.filter(|it| it.kind == Background::Task && !carried.has_failed(it.work));
         let tasks: Vec<_> = tasks
-            .filter(|it| with_silent || !it.is_silent || is_news(it.call))
+            .filter(|it| !it.is_silent || is_news(it.call))
             .collect();
-        let ended = notes.filter_map(|note| Some(&note.ended.as_ref()?.what));
+        let ended = notes.filter(|note| !carried.has_failed(note.work));
+        let ended = ended.filter_map(|note| Some(&note.ended.as_ref()?.what));
         ended.chain(tasks).filter(move |_| goes_on)
+    }
+
+    /// What this [work](Prompt::work) has left in the background that starts another turn of it. This
+    /// also counts while nothing starts by itself.
+    pub fn left_by(&self, work: PromptId) -> Left {
+        let carried = &self.state.carried;
+        let mut waiting = carried.waiting.iter();
+        let is_news = |it: &Prompt| it.delivery == Delivery::Wake && it.work == Some(work);
+        if waiting.any(is_news) {
+            return Left::Awaited;
+        }
+        let tasks = carried.background.iter();
+        let tasks = tasks.filter(|it| it.kind == Background::Task && it.work == Some(work));
+        match tasks.map(|it| it.is_silent).min() {
+            None => Left::Nothing,
+            Some(true) => Left::Silent,
+            Some(false) => Left::Awaited,
+        }
+    }
+
+    /// Which [work](Prompt::work) the running turn does. `None` if no turn runs.
+    pub fn work_of_turn(&self) -> Option<Option<PromptId>> {
+        self.state.carried.turn.as_ref().map(|turn| turn.work)
+    }
+
+    /// The last turn, if it has failed and can be resumed, and whose [work](Prompt::work) it was.
+    pub fn failed(&self) -> Option<(PromptId, Option<PromptId>)> {
+        let failed = self.state.carried.failed.as_ref();
+        failed.map(|failed| (failed.id, failed.work))
+    }
+
+    /// Whether nothing starts by itself, because somebody has stopped the last turn or it has failed.
+    pub fn is_paused(&self) -> bool {
+        self.state.carried.paused
+    }
+
+    /// Each [work](Prompt::work) of which something is here: a waiting prompt, the running turn, the last
+    /// one if it has failed, or something in the background.
+    pub fn works(&self) -> Vec<PromptId> {
+        let carried = &self.state.carried;
+        let waiting = carried.waiting.iter().filter_map(|prompt| prompt.work);
+        let turn = carried.turn.iter().filter_map(|turn| turn.work);
+        let failed = carried.failed.iter().filter_map(|failed| failed.work);
+        let background = carried.background.iter().filter_map(|it| it.work);
+        let mut works: Vec<PromptId> = waiting
+            .chain(turn)
+            .chain(failed)
+            .chain(background)
+            .collect();
+        works.sort();
+        works.dedup();
+        works
     }
 
     /// Whether nothing is running: no request, no call. On hold, this means that the session can
@@ -523,22 +572,19 @@ impl Agent {
                 Some(running) if running.id == turn => Ok(Taken::Already),
                 _ => Err(Refusal::NotRunning),
             },
-            Input::Halt { turns, message } => {
-                let goes_on = self.may_wake().filter_map(|it| it.turn);
-                if !self
-                    .turn()
-                    .into_iter()
-                    .chain(goes_on)
-                    .any(|it| turns.contains(&it))
-                {
+            Input::Halt { work, message } => {
+                let is_over = self.work_of_turn() != Some(Some(work));
+                if is_over && self.left_by(work) == Left::Nothing {
                     return Err(Refusal::NotRunning);
                 }
-                self.live.halted = Some((turns, message));
+                self.live.halted.insert(work, message);
                 Ok(Taken::Done)
             }
             Input::Resume { turn } => match &self.state.carried.failed {
                 Some(failed) if failed.id == turn => {
-                    self.live.halted = None;
+                    if let Some(work) = failed.work {
+                        self.live.halted.remove(&work);
+                    }
                     self.save(fx, Record::TurnResumed { turn, by: fx.by });
                     fx.events.push(Event::TurnResumed { turn });
                     Ok(Taken::Done)
@@ -621,10 +667,18 @@ impl Agent {
     }
 
     fn take_prompt(&mut self, fx: &mut Effects, prompt: Prompt) -> Result<Taken, Refusal> {
-        let prompt = Prompt {
-            by: fx.by,
-            ..prompt
+        let waiting = self.find_waiting(prompt.id);
+        // Whoever only wants something else sooner doesn't answer for that.
+        let is_same = |waiting: &&Prompt| {
+            waiting.work.is_some()
+                && waiting.work == prompt.work
+                && waiting.message == prompt.message
         };
+        let by = match waiting.filter(is_same) {
+            Some(waiting) => waiting.by,
+            None => fx.by,
+        };
+        let prompt = Prompt { by, ..prompt };
         let says_something = |part: &Part| match part {
             Part::Text(text) => !text.trim().is_empty(),
             Part::Image { .. } => true,
@@ -679,8 +733,8 @@ impl Agent {
             // On hold. It will start by itself, so it only has to be the first one.
             None if !carried.paused => Ok(self.order_prompts(fx, &[id])),
             turn => {
-                // Whoever starts it now also answers for it.
-                let starter = fx.by.filter(|_| turn.is_none());
+                // Whoever starts it now also answers for it, unless it's somebody else's work.
+                let starter = fx.by.filter(|_| turn.is_none() && prompt.work.is_none());
                 let by = starter.or(prompt.by);
                 // Saved once more, this counts like a new one that arrives after the stop.
                 self.save(fx, Record::PromptAccepted(Prompt { by, ..prompt }));
@@ -1222,7 +1276,7 @@ impl Agent {
         details: Value,
         note: Option<(Delivery, Vec<Part>)>,
     ) {
-        let (call, by) = (ended.call, ended.right_of_turn());
+        let (call, by, work) = (ended.call, ended.right_of_turn(), ended.work);
         let record = Record::BackgroundEnded {
             call,
             end,
@@ -1234,9 +1288,11 @@ impl Agent {
             let note = Prompt {
                 // The turn that it starts is still about the same work.
                 by: by.filter(|_| wakes),
+                work,
                 ended: Some(Box::new(BackgroundEnd {
                     what: InBackground {
                         by: Vec::new(),
+                        work: None,
                         ..ended
                     },
                     how: end,
@@ -1253,13 +1309,14 @@ impl Agent {
     fn take_silence(&mut self, fx: &mut Effects, call: ExecutionId, parts: Vec<Part>) -> Taken {
         let is_it = |it: &&InBackground| it.call == call && it.kind == Background::Task;
         let task = self.background_to_keep().find(is_it);
-        let by = match task {
+        let (by, work) = match task {
             None => return Taken::TooLate,
             Some(task) if task.is_silent => return Taken::Already,
-            Some(task) => task.right_of_turn(),
+            Some(task) => (task.right_of_turn(), task.work),
         };
         let note = Prompt {
             by,
+            work,
             silent: Some(call),
             ..self.own_note(fx, Delivery::Wake, parts)
         };
@@ -1279,6 +1336,7 @@ impl Agent {
             delivery,
             model: None,
             extra: Value::Null,
+            work: None,
             by: None,
             ended: None,
             silent: None,
@@ -1418,8 +1476,8 @@ impl Agent {
             self.end_turn(fx, TurnEnd::Completed);
             return Next::Again;
         }
-        if let Some((halted, message)) = &self.live.halted
-            && halted.contains(&turn.id)
+        if let Some(work) = turn.work
+            && let Some(message) = self.live.halted.get(&work)
         {
             self.fail_turn(fx, FailureKind::Limit, message.clone());
             return Next::Again;
@@ -1461,37 +1519,7 @@ impl Agent {
         (!is_over(now, since, until)).then_some(until)
     }
 
-    /// The turns whose work goes on if this prompt starts one. Everything that wakes the agent at this
-    /// moment comes along, so there can be several.
-    fn goes_on_after(&self, prompt: &Prompt) -> Vec<PromptId> {
-        let carried = &self.state.carried;
-        let turn_of = |note: &Prompt| match (&note.ended, note.silent) {
-            (Some(ended), _) => ended.what.turn,
-            (None, call) => {
-                let mut all = carried.background.iter();
-                all.find(|it| Some(it.call) == call)?.turn
-            }
-        };
-        let wakes = |note: &&Prompt| note.delivery == Delivery::Wake;
-        let notes = carried.waiting.iter().filter(wakes);
-        let mut turns: Vec<PromptId> = notes
-            .filter(|_| wakes(&prompt))
-            .filter_map(turn_of)
-            .collect();
-        turns.sort();
-        turns.dedup();
-        turns
-    }
-
     fn start_turn(&mut self, fx: &mut Effects, prompt: Prompt) -> Next {
-        let after = self.goes_on_after(&prompt);
-        if let Some((halted, _)) = &mut self.live.halted
-            && after.iter().any(|turn| halted.contains(turn))
-        {
-            halted.push(prompt.id);
-        } else if !prompt.delivery.is_note() {
-            self.live.halted = None;
-        }
         if let Some(model) = prompt.model {
             self.use_model(fx, model);
         }
@@ -1504,7 +1532,7 @@ impl Agent {
                 model: model.model.clone(),
                 effort: model.effort.clone(),
                 extra: prompt.extra.clone(),
-                after: after.clone(),
+                work: prompt.work,
             },
         );
         fx.events.push(Event::TurnStarted {
@@ -1513,7 +1541,7 @@ impl Agent {
             message: prompt.message,
             model,
             extra: prompt.extra,
-            after,
+            work: prompt.work,
             waited: fx.arrived != Some(prompt.id) && !prompt.delivery.is_note(),
         });
         Next::Again
@@ -1735,9 +1763,15 @@ impl Agent {
         true
     }
 
+    /// What others are waiting for gets turns of its own.
     fn take_notes(&mut self, fx: &mut Effects, turn: PromptId) {
+        let work = self.work_of_turn();
         let waiting = self.state.carried.waiting.iter();
-        let notes = waiting.filter(|prompt| prompt.delivery.is_note());
+        let notes = waiting.filter(|prompt| match prompt.delivery {
+            Delivery::Note => true,
+            Delivery::Wake => work == Some(prompt.work),
+            Delivery::Steer | Delivery::Queue => false,
+        });
         for note in notes.cloned().collect::<Vec<_>>() {
             let why = match (&note.ended, note.silent) {
                 (None, None) => NoteReason::Prompt,

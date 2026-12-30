@@ -67,12 +67,6 @@ impl Extra {
 
 const AUTOMATION: &str = "automation";
 
-/// Whether an automation has sent the prompt with this [`Prompt::extra`].
-pub fn is_from_automation(extra: &Value) -> bool {
-    let from = Extra::read(extra).from;
-    from.is_some_and(|from| from.kind == AUTOMATION)
-}
-
 /// Whether its session comes back from the archive for this. A reminder has to come in any case. What
 /// repeats stops there, because whoever has archived the session is done with it.
 pub fn brings_back(extra: &Value) -> bool {
@@ -127,6 +121,7 @@ pub fn from_extension(name: &str, text: &str) -> Prompt {
         delivery: Delivery::Queue,
         model: None,
         extra: json!(extra),
+        work: None,
         by: None,
         ended: None,
         silent: None,
@@ -167,6 +162,30 @@ pub fn from_automation(
         delivery: Delivery::Queue,
         model: None,
         extra: json!(extra),
+        work: Some(id),
+        by: None,
+        ended: None,
+        silent: None,
+    }
+}
+
+/// The run of an automation can go on after a failure, but others have done something here since then. So
+/// its last turn can't be resumed, and this starts another one. `work` is the prompt of the run.
+pub fn goes_on(work: PromptId, name: &str, problem: &str) -> Prompt {
+    let text = format!(
+        "The automation \"{name}\" had to stop here before it was done: {problem} It can go on now. So go \
+         on with that from where you were, and with nothing else."
+    );
+    Prompt {
+        id: PromptId::new(),
+        message: UserMessage {
+            author: Author::Sepulkit,
+            parts: vec![Part::Text(without_notes(&text))],
+        },
+        delivery: Delivery::Wake,
+        model: None,
+        extra: Value::Null,
+        work: Some(work),
         by: None,
         ended: None,
         silent: None,
@@ -243,6 +262,7 @@ pub fn read(
         delivery,
         model,
         extra,
+        work: None,
         by: None,
         ended: None,
         silent: None,
@@ -261,6 +281,9 @@ pub fn keep_sender(prompt: &mut Prompt, waiting: &Prompt) {
         ([Part::Text(new)], [Part::Text(old), ..]) => new == old,
         _ => false,
     };
+    if is_same || from.kind == AUTOMATION {
+        prompt.work = waiting.work;
+    }
     if is_same {
         prompt.message = waiting.message.clone();
         prompt.extra = waiting.extra.clone();
@@ -661,7 +684,7 @@ mod tests {
                 change(&mut message);
                 let mut prompt = read_json(&id.to_string(), message).unwrap();
                 keep_sender(&mut prompt, &waiting);
-                assert!(is_from_automation(&prompt.extra) && brings_back(&prompt.extra));
+                assert!(prompt.work == Some(id) && brings_back(&prompt.extra));
                 prompt
             };
             let texts = |prompt: &Prompt| {

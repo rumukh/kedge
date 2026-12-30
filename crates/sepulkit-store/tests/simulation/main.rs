@@ -148,6 +148,7 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             gone,
             silent,
             woken,
+            apart,
         } = counts;
         let least = [
             crashes,
@@ -184,6 +185,7 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             gone,
             silent,
             woken,
+            apart,
         ];
         assert!(least.iter().all(|count| *count > 100), "{least:?}");
     }

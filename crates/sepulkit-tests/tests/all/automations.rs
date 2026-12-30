@@ -205,6 +205,14 @@ async fn summary_of(client: &Follower, talk: &Talk) -> SessionSummary {
     found.unwrap()
 }
 
+/// Everything that's saved about this automation.
+fn saved(rig: &Rig, id: &str) -> Option<serde_json::Value> {
+    let saved = fs::read_to_string(rig.place.folder.join("automations.json")).unwrap();
+    let mut saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    let mut all = saved["automations"].as_array_mut().unwrap().iter_mut();
+    all.find(|it| it["id"] == id).map(|it| it.take())
+}
+
 fn talk_of(run: &AutomationRunSummary) -> Talk {
     let session = run.primary_session.as_ref().unwrap();
     Talk::named(session.strip_prefix("ahp-session:/").unwrap())
@@ -513,6 +521,14 @@ async fn an_outage_disturbs_nobody() {
             let session = client.list().await.into_iter().next()?;
             let is_there = is(&session, SessionStatus::Error | SessionStatus::IsRead);
             (is_there && session.modified_at != last).then_some(session.modified_at)
+        })
+        .await;
+        // The automation hears of it a moment later, and then it has to be the same time still.
+        let time: Zoned = at(time).parse().unwrap();
+        eventually("the time of the next try", || async {
+            let run = saved(&rig, "issues")?["runs"][0].take();
+            let again: Timestamp = run["again"].as_str()?.parse().unwrap();
+            (again > time.timestamp()).then_some(())
         })
         .await;
     }
@@ -1136,8 +1152,8 @@ async fn a_task_that_does_nothing_does_not_hold_up_its_run_for_ever() {
     assert_eq!(cost(&run), 4 * 20_000_000);
 }
 
-/// If the user doesn't want it any more or says something else there, the run is over. What comes after that
-/// is theirs.
+/// If the user doesn't want it any more, the run is over. But if they only ask something in between, it goes
+/// on all the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_user_can_put_an_end_to_a_run_that_waits() {
     let rig = Rig::new();
@@ -1169,12 +1185,12 @@ async fn the_user_can_put_an_end_to_a_run_that_waits() {
     client.open(asked, None).await;
     let how_is_it = prompt("And how is it?", &[say("Fine."), say("It's through.")]);
     client.ask(asked, &how_is_it).await;
-    for (id, how) in all.into_iter().zip(["", "", "It runs."]) {
+    for id in ["stopped", "archived"] {
         let run = ran(&mut client, id, 1).await;
         let is_cancelled = matches!(run.lifecycle, AutomationRunLifecycle::Cancelled(_));
-        assert_eq!(is_cancelled, how.is_empty(), "{run:?}");
-        assert_eq!(about(&run).said, how);
+        assert!(is_cancelled && about(&run).said.is_empty(), "{run:?}");
     }
+    waits_for(&mut client, "asked", Some(Waits::Command)).await;
     rig.release("asked");
     let through = |it: &Follower| {
         let turn = it.chat(asked).turns.get(2)?;
@@ -1184,8 +1200,45 @@ async fn the_user_can_put_an_end_to_a_run_that_waits() {
         client.until("the third turn", through).await,
         "It's through."
     );
-    let run = &find(&client, "asked").unwrap().runs[0];
-    assert_eq!(about(run).cost.unwrap().nanos, 2 * 20_000_000);
+    // What the user has asked is theirs, and all the rest is the run's.
+    let run = ran(&mut client, "asked", 1).await;
+    assert_eq!(about(&run).said, "It's through.");
+    assert_eq!(about(&run).cost.unwrap().nanos, 3 * 20_000_000);
+}
+
+/// A host that has just started may need a moment to read them, for example because another program has the
+/// file. Somebody who asks right then mustn't hear that there are none.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_asks_right_after_the_start_gets_all_of_them() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let client = follow(&rig).await;
+    let look = prompt("Look", &[say("Two new issues.")]);
+    let definition = define(&rig, "Issues", "every hour", &look);
+    add(&client, "issues", definition).await.unwrap();
+    rig.kill_host();
+
+    let file = rig.place.folder.join("automations.json");
+    let away = rig.place.folder.join("automations.json.away");
+    fs::rename(&file, &away).unwrap();
+    fs::create_dir(&file).unwrap();
+    rig.start_host();
+    let mut client = rig.client().await;
+    let come_back = async {
+        eventually("a problem with the file", || async {
+            let problem = "couldn't read the automations";
+            rig.log().contains(problem).then_some(())
+        })
+        .await;
+        fs::remove_dir(&file).unwrap();
+        fs::rename(&away, &file).unwrap();
+    };
+    let asked = client.client.subscribe(AUTOMATIONS, None);
+    let (asked, ()) = tokio::join!(asked, come_back);
+    asked.unwrap();
+    let count = |it: &Follower| Some(it.mirror.automations.as_ref()?.entries.len());
+    assert_eq!(client.until("the list", count).await, 1);
 }
 
 /// An automation wakes the session where the user works with an agent. What that one has left in the

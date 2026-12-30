@@ -36,7 +36,7 @@ use sepulkit_core::{
         Action, Event, FailureKind, Input, ModelChoice, NoteReason, Output, Prompt, Refusal,
         Status, Taken, TurnEnd,
     },
-    id::{ExecutionId, GrantId, RequestId, SessionId},
+    id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
     message::{self, UserMessage},
     model::ReplyEvent,
     time::Timestamp,
@@ -62,7 +62,7 @@ use super::{
     work::{self, Asking, Running},
 };
 use crate::{
-    branches, customizations,
+    automations, branches, customizations,
     handover::Business,
     history,
     host::Host,
@@ -151,8 +151,10 @@ pub struct Open {
     wake: Option<Wake>,
     /// Over what goes on in the background.
     pub watch: Watch,
-    /// If the last thing here is from an automation.
-    pub open_run: Option<OpenRun>,
+    /// The runs of automations that something in here is for.
+    pub open_runs: Vec<OpenRun>,
+    /// Which one of them the last turn is for.
+    pub work: Option<PromptId>,
     pub reports: Inbox,
 }
 
@@ -307,12 +309,13 @@ impl Open {
             scratch: None,
             wake: None,
             watch: Watch::default(),
-            open_run: None,
+            open_runs: Vec::new(),
+            work: None,
             reports,
             host,
             agent,
         };
-        open.open_run = open.find_run()?;
+        open.find_runs();
         open.state.customizations = Some(open.read_instructions());
         open.look_at_gauges();
         open.state.meta = open.meta();
@@ -499,6 +502,16 @@ impl Open {
         } else if self.may_start_stretch(&input) {
             self.update_instructions();
         }
+        // Whoever has something new to say after a failure doesn't let that go on.
+        let is_new = match &input {
+            Input::Prompt(prompt) => prompt.work.is_none() && !prompt.delivery.is_note(),
+            Input::StartPrompt(id) => {
+                let mut waiting = self.agent.agent().waiting().iter();
+                waiting.any(|it| it.id == *id && it.work.is_none())
+            }
+            _ => false,
+        };
+        let failed = self.failed_run().filter(|_| is_new);
         let is_stop = matches!(input, Input::Stop { .. });
         let given = self.give(input);
         if is_stop && given.is_err() {
@@ -506,7 +519,11 @@ impl Open {
         }
         let (answer, events) = given?;
         self.show(events);
-        Ok(answer?.into())
+        let taken = answer?;
+        if let Some(work) = failed {
+            self.tell(work, automations::News::TakenOver);
+        }
+        Ok(taken.into())
     }
 
     fn start(
@@ -1024,21 +1041,19 @@ impl Open {
             self.watch.has_news();
         }
         self.show_waiting_first(&mut events);
-        let mut events = events.into_iter();
-        while let Some(event) = events.next() {
+        for event in events {
             match &event {
                 Event::TurnStarted {
                     turn,
                     model,
-                    message,
                     extra,
-                    after,
+                    work,
                     ..
                 } => {
                     self.model.clone_from(&model.model);
                     // Another stretch may start in the middle of the turn.
                     self.has_old_instructions = true;
-                    self.turn_starts(*turn, message, extra, after);
+                    self.turn_starts(*turn, extra, *work);
                 }
                 Event::Summarising { .. } => self.has_old_instructions = true,
                 Event::ModelChosen(model) => self.prefer(model.clone()),
@@ -1082,7 +1097,7 @@ impl Open {
                 }
             }
             let ended = match &event {
-                Event::TurnEnded { turn, end, .. } => Some((*turn, end.clone())),
+                Event::TurnEnded { end, .. } => Some(end.clone()),
                 _ => None,
             };
             self.tell_automation(&event);
@@ -1095,16 +1110,8 @@ impl Open {
             for action in show.event(event) {
                 self.tell_chat(action);
             }
-            if let Some((turn, end)) = ended {
-                // If something in the background had ended just before that, the next one starts in the
-                // same step.
-                let mut later = events.as_slice().iter();
-                let next = later.find_map(|event| match event {
-                    Event::TurnStarted { after, .. } => Some(after.as_slice()),
-                    _ => None,
-                });
-                self.turn_has_ended(turn, &end, next.unwrap_or_default());
-                self.tell_waiting_runs();
+            if let Some(end) = ended {
+                self.turn_has_ended(&end);
             }
             if let Some(title) = title
                 && let Err(error) = self.agent.set_title(title)
@@ -1112,7 +1119,7 @@ impl Open {
                 tracing::warn!(session = %self.id, %error, "couldn't save a title");
             }
         }
-        self.look_at_run();
+        self.look_at_runs();
     }
 
     /// If nothing is running, a prompt starts at once. But a client that has added it to the
@@ -1142,6 +1149,7 @@ impl Open {
                     delivery: prompts::delivery(asked.kind),
                     model,
                     extra: extra.clone(),
+                    work: None,
                     by: None,
                     ended: None,
                     silent: None,

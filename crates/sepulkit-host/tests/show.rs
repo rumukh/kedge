@@ -320,6 +320,7 @@ impl Conversation {
             delivery,
             model: self.dice.one_in(5).then(|| choice("n")),
             extra: Value::Null,
+            work: None,
             by: None,
             ended: None,
             silent: None,

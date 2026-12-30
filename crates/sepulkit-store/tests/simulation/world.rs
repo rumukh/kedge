@@ -8,9 +8,9 @@ use std::{
 
 use sepulkit_core::{
     agent::{
-        Action, Agent, CallState, Decision, Delivery, Event, Input, Item, Limits, ModelChoice,
-        NoteReason, Output, Prompt, Record, Refusal, Setup, Status, Stopped, Taken, Turn, TurnEnd,
-        Work,
+        Action, Agent, CallState, Decision, Delivery, Event, InBackground, Input, Item, Limits,
+        ModelChoice, NoteReason, Output, Prompt, Record, Refusal, Setup, Status, Stopped, Taken,
+        Turn, TurnEnd, Work,
     },
     id::{ExecutionId, GrantId, PromptId, RequestId},
     message::{Author, Part, StopReason, UserMessage},
@@ -285,7 +285,8 @@ impl<D: Disk> World<D> {
         for _ in 0..if is_long { 4 } else { 0 } {
             self.wish(end, WishKind::Model);
         }
-        if self.rng.percent(50) {
+        // Most of them come too late or too early.
+        for _ in 0..self.rng.below(12) {
             self.wish(end, WishKind::Halt);
         }
         for _ in 0..self.rng.below(4) {
@@ -616,7 +617,14 @@ impl<D: Disk> World<D> {
             }
             _ => false,
         };
+        let halts = match &input {
+            Input::Halt { work, .. } => Some(*work),
+            _ => None,
+        };
         let output = host.session.handle(by, now, input);
+        if let Some(work) = halts.filter(|_| output.answer == Ok(Taken::Done)) {
+            self.checks.halts(work);
+        }
         let agent = host.session.agent();
         let still_is = agent.turn().is_none() || !was_done || is_wish;
         assert!(still_is, "it wasn't done");
@@ -671,8 +679,18 @@ impl<D: Disk> World<D> {
                 waiting.map(shown).eq(self.client.waiting.iter().map(shown)),
                 "clients see another queue"
             );
-            let seen = &self.client.background;
-            assert_eq!(agent.background(), seen, "clients see something else");
+            // They don't see whose work it is, and that can change without anything else.
+            let shown = |all: &[InBackground]| {
+                let all = all.iter().cloned();
+                let all = all.map(|it| InBackground { work: None, ..it });
+                all.collect::<Vec<_>>()
+            };
+            let seen = shown(&self.client.background);
+            assert_eq!(
+                shown(agent.background()),
+                seen,
+                "clients see something else"
+            );
             let is_free = agent.turn().is_none() && !agent.is_on_hold() && !self.checks.is_paused;
             assert!(
                 !is_free || self.client.waiting.is_empty(),
@@ -1096,6 +1114,7 @@ impl<D: Disk> World<D> {
                         false => None,
                     },
                     extra: json!({ "number": number }),
+                    work: (delivery != Delivery::Note && self.rng.percent(35)).then_some(id),
                     by: None,
                     ended: None,
                     silent: None,
@@ -1123,9 +1142,17 @@ impl<D: Disk> World<D> {
                 Input::Stop { turn: turn.head.id }
             }
             WishKind::Halt => {
-                let turns = vec![self.client.turns.last()?.head.id];
+                // Maybe it's one that has only left something.
+                let works = self
+                    .client
+                    .turns
+                    .iter()
+                    .rev()
+                    .filter_map(|turn| turn.head.work);
+                let works: Vec<PromptId> = works.take(2).collect();
+                let work = *works.get(self.rng.below(works.len() as u64) as usize)?;
                 let message = "It has cost enough.".into();
-                Input::Halt { turns, message }
+                Input::Halt { work, message }
             }
             WishKind::Resume => {
                 let turn = self.client.turns.last()?;

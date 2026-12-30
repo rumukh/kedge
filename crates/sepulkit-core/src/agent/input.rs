@@ -44,13 +44,12 @@ pub enum Input {
     Stop {
         turn: PromptId,
     },
-    /// The work of these turns has used up what it may cost. If one of them is running, it fails after
-    /// its current step with [`FailureKind::Limit`](super::FailureKind::Limit) and this message, unless
-    /// it's done anyway. If they have left something in the background, the turn that this starts later
-    /// fails before it asks the model. That ends with the next prompt of somebody else, and a crash
-    /// forgets it.
+    /// This [work](Prompt::work) has used up what it may cost. If a turn of it is running, that one fails
+    /// after its current step with [`FailureKind::Limit`](super::FailureKind::Limit) and this message,
+    /// unless it's done anyway. Each later one fails before it asks the model. That lasts until one of
+    /// them is resumed, and a crash forgets it.
     Halt {
-        turns: Vec<PromptId>,
+        work: PromptId,
         message: String,
     },
     /// Goes on with the last turn after it [failed](super::TurnEnd::Failed).
@@ -167,6 +166,13 @@ pub struct Prompt {
     /// For the host. The agent never looks at it and gives it back when the turn starts.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub extra: Value,
+    /// Whose work this is. `None` stands for what somebody does in this session themselves. Otherwise,
+    /// it's the prompt with which something else has begun, for example the run of an automation.
+    ///
+    /// Two of them never mix. What a turn leaves in the background comes back in a turn of the same work.
+    /// So everybody knows what one of them has cost, and it can end without the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<PromptId>,
     /// With which right it was sent. The agent fills this in, see
     /// [`Agent::handle_for`](super::Agent::handle_for).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,8 +210,9 @@ pub enum Delivery {
     /// Together with the next request, whenever that is. It never starts a turn. Meant for notes
     /// from Sepulkit itself.
     Note,
-    /// The same. But if no turn is running, it starts one, a [moment](super::Limits::gather) later, so
-    /// that others can come along. It doesn't do that after a turn that was stopped or has failed.
+    /// Together with the next request of the same [work](Prompt::work). If no turn is running, it starts
+    /// one, a [moment](super::Limits::gather) later, so that others can come along. It doesn't do that
+    /// after a turn that was stopped or has failed.
     // An earlier version takes it for the one below, and then it starts a turn, too.
     Wake,
     /// When the agent has finished what it's doing.

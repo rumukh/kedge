@@ -1,7 +1,7 @@
 //! What goes on in the background after its call has returned.
 
 use sepulkit_core::{
-    agent::{CallEnd, InBackground, Stopped},
+    agent::{CallEnd, InBackground, Left, Stopped},
     tool::Background,
 };
 
@@ -24,11 +24,36 @@ impl Rig {
     /// The agent has set this going in its turn, and has nothing else to do.
     fn with_background(kinds: &[Background]) -> (Self, Vec<ExecutionId>) {
         let mut rig = Self::new();
-        rig.send(say(1, "build", Delivery::Queue)).unwrap();
-        let calls = kinds.iter().map(|kind| rig.leave(*kind)).collect();
-        rig.reply(vec![text("It's running.")]);
+        let calls = rig.leaves(say(1, "build", Delivery::Queue), kinds);
         assert_eq!(rig.agent.status(), Status::Idle);
         (rig, calls)
+    }
+
+    /// The turn of this prompt sets these going, and that's all.
+    fn leaves(&mut self, prompt: Input, kinds: &[Background]) -> Vec<ExecutionId> {
+        self.send(prompt).unwrap();
+        let calls = kinds.iter().map(|kind| self.leave(*kind)).collect();
+        self.reply(vec![text("It's running.")]);
+        calls
+    }
+
+    /// The last thing that the model gets when it's asked now. It has nothing to do.
+    fn hears(&mut self) -> String {
+        self.wait(A_MOMENT);
+        self.reply(vec![text("ok")]).pop().unwrap()
+    }
+
+    /// The prompts of all turns until now, and whose work they did.
+    fn works(&self) -> Vec<(String, Option<PromptId>)> {
+        let started = self.events.iter().filter_map(|event| match event {
+            Event::TurnStarted { message, work, .. } => Some((message, *work)),
+            _ => None,
+        });
+        let words = started.map(|(message, work)| match &message.parts[..] {
+            [Part::Text(text), ..] => (text.clone(), work),
+            _ => panic!("no words"),
+        });
+        words.collect()
     }
 
     /// The next reply starts something that goes on without its call.
@@ -90,6 +115,7 @@ fn the_end_of_a_task_wakes_the_agent() {
         title,
         since,
         turn: Some(id(1)),
+        work: None,
         details: json!({ "folder": "/" }),
         by: Vec::new(),
         approved_by: None,
@@ -122,77 +148,106 @@ fn the_end_of_a_task_wakes_the_agent() {
     // It's a turn like any other, but clients haven't seen its prompt waiting.
     let started = rig.events.iter().rev().find_map(|event| match event {
         Event::TurnStarted {
-            message,
-            waited,
-            after,
-            ..
-        } => Some((message.author, *waited, after.clone())),
+            message, waited, ..
+        } => Some((message.author, *waited)),
         _ => None,
     });
-    assert_eq!(started, Some((Author::Sepulkit, false, vec![id(1)])));
+    assert_eq!(started, Some((Author::Sepulkit, false)));
     assert_eq!(rig.ends().len(), 2);
 }
 
-/// Several things can go on in a session that have nothing to do with each other.
+/// Something else can go on in a session that has nothing to do with what the user does there.
 #[test]
-fn a_turn_that_was_woken_says_whose_work_it_goes_on_with() {
-    let (mut rig, mut calls) = Rig::with_background(&[Background::Task; 2]);
-    rig.send(say(2, "Test it, too.", Delivery::Queue)).unwrap();
-    calls.push(rig.leave(Background::Task));
-    calls.push(rig.leave(Background::Task));
-    rig.reply(vec![text("It's testing.")]);
-    // The turn of the first one that has ended, of all that come along, and of one that's only silent.
-    // It's still the same work if that one goes on.
-    let mut started = Vec::new();
-    for (ends, silent, expected) in [
-        (vec![calls[2]], None, vec![id(2)]),
-        (vec![calls[0]], Some(calls[3]), vec![id(1), id(2)]),
-        (vec![calls[3]], None, vec![id(2)]),
-        (vec![calls[1]], None, vec![id(1)]),
-    ] {
-        rig.events.clear();
-        for call in ends {
-            rig.end(call, "It's over.");
-        }
-        if let Some(call) = silent {
-            rig.is_silent(call);
-        }
-        rig.wait(A_MOMENT);
-        rig.reply(vec![text("ok")]);
-        let of = rig.events.iter().find_map(|event| match event {
-            Event::TurnStarted { turn, after, .. } => Some((*turn, after.clone())),
-            _ => None,
-        });
-        let (turn, after) = of.unwrap();
-        assert_eq!(after, expected);
-        started.push((turn, after));
-    }
+fn no_turn_does_the_work_of_two() {
+    let (mut rig, users) = Rig::with_background(&[Background::Task; 3]);
+    let own = rig.leaves(run(2, "test"), &[Background::Task; 3]);
+    rig.events.clear();
+    // Both end together, and everything of one work comes along with the first end.
+    rig.end(own[0], "Tested.");
+    rig.end(users[0], "Built.");
+    rig.end(own[1], "Tested, too.");
+    rig.wait(A_MOMENT);
+    let sent = rig.reply(vec![text("ok")]);
+    let last = &sent[sent.len() - 2..];
+    assert_eq!(last, ["Sepulkit: Tested.", "Sepulkit: Tested, too."]);
+    assert_eq!(rig.hears(), "Sepulkit: Built.");
+
+    // While one works, the other one waits.
+    rig.send(say(3, "Go on", Delivery::Queue)).unwrap();
+    rig.reply(vec![call("shell", "{\"test\":1}")]);
+    let test = rig.check(false, None);
+    rig.end(own[2], "Tested at last.");
+    rig.is_silent(users[1]);
+    assert_eq!(rig.waits_for(), [own[2], users[2]]);
+    rig.ran(test, outcome("PASS", false));
+    let sent = rig.reply(vec![text("ok")]);
+    let last = &sent[sent.len() - 2..];
+    assert_eq!(last, ["Result: PASS", "Sepulkit: It's silent."]);
+    assert_eq!(rig.hears(), "Sepulkit: Tested at last.");
+
+    let own = Some(id(2));
+    let expected = [
+        ("Tested.", own),
+        ("Built.", None),
+        ("Go on", None),
+        ("Tested at last.", own),
+    ];
+    assert_eq!(
+        rig.works(),
+        expected.map(|(words, work)| (words.to_owned(), work))
+    );
+    // It's also in what was saved.
+    let turns = rig.events.iter().filter_map(|event| match event {
+        Event::TurnStarted { turn, work, .. } => Some((*turn, *work)),
+        _ => None,
+    });
+    let turns: Vec<_> = turns.collect();
     rig.hand_over();
-    for (turn, after) in started {
-        assert_eq!(rig.turn(turn.0.as_u128()).head.after, after);
+    for (turn, work) in turns {
+        assert_eq!(rig.turn(turn.0.as_u128()).head.work, work);
     }
-    rig.send(say(3, "Thanks", Delivery::Queue)).unwrap();
-    assert_eq!(rig.turn(3).head.after, []);
 }
 
-/// What an agent does after it was woken still costs something, and that belongs to the same work.
+/// The next host still knows whose work it is, and that everything has ended with the last one.
+#[test]
+fn a_crash_doesnt_mix_them_either() {
+    let (mut rig, _) = Rig::with_background(&[Background::Task]);
+    rig.leaves(run(2, "test"), &[Background::Task]);
+    rig.events.clear();
+    rig.crash();
+    for _ in 0..2 {
+        assert!(rig.hears().starts_with("Sepulkit: "));
+    }
+    assert!(rig.agent.is_done());
+    let works = rig.works().into_iter().map(|(_, work)| work);
+    assert_eq!(works.collect::<Vec<_>>(), [None, Some(id(2))]);
+}
+
+/// Until its limit, everything counts that follows from its prompt.
 #[test]
 fn a_limit_also_counts_for_what_would_start_later() {
-    let halt = |turns: &[u128]| Input::Halt {
-        turns: turns.iter().map(|turn| id(*turn)).collect(),
+    let halt = |work| Input::Halt {
+        work: id(work),
         message: "It has cost enough.".into(),
     };
     for silent in [false, true] {
-        let (mut rig, calls) = Rig::with_background(&[Background::Task; 3]);
-        assert_eq!(rig.send(halt(&[7])), Err(Refusal::NotRunning));
+        let mut rig = Rig::new();
+        let calls = rig.leaves(run(1, "build"), &[Background::Task; 3]);
+        assert_eq!(rig.send(halt(7)), Err(Refusal::NotRunning));
         if silent {
             for call in &calls {
                 rig.is_silent(*call);
             }
-            rig.wait(A_MOMENT);
-            rig.reply(vec![text("They're fine.")]);
+            assert_eq!(
+                rig.agent.left_by(id(1)),
+                Left::Awaited,
+                "it has to hear that"
+            );
+            rig.hears();
         }
-        rig.send(halt(&[1])).unwrap();
+        let left = [Left::Awaited, Left::Silent][usize::from(silent)];
+        assert_eq!(rig.agent.left_by(id(1)), left);
+        rig.send(halt(1)).unwrap();
         rig.events.clear();
         rig.end(calls[0], "It's built.");
         rig.wait(A_MOMENT);
@@ -201,8 +256,9 @@ fn a_limit_also_counts_for_what_would_start_later() {
             panic!("{:?}", rig.ends());
         };
         assert_eq!(failure.kind, FailureKind::Limit);
+        assert_eq!(rig.agent.failed().unwrap().1, Some(id(1)));
         let woken = *woken;
-        // Nothing starts by itself any more.
+        // Nothing of it starts by itself any more.
         rig.end(calls[1], "It's tested.");
         rig.wait(LATER);
         assert!(rig.asks_nothing() && rig.agent.is_done());
@@ -213,34 +269,139 @@ fn a_limit_also_counts_for_what_would_start_later() {
         let last = &sent[sent.len() - 2..];
         assert_eq!(last, ["Sepulkit: It's built.", "Sepulkit: It's tested."]);
 
-        // The user writes something, so what comes after that is theirs.
-        rig.send(halt(&[1])).unwrap();
+        // What the user does in between changes nothing about that.
+        rig.send(halt(1)).unwrap();
         rig.send(say(2, "How is it?", Delivery::Queue)).unwrap();
         rig.reply(vec![text("Good.")]);
         rig.end(calls[2], "It's packed.");
         rig.wait(A_MOMENT);
-        let sent = rig.reply(vec![text("ok")]);
-        assert_eq!(sent.last().unwrap(), "Sepulkit: It's packed.");
+        assert!(rig.asks_nothing());
+        assert_eq!(rig.agent.failed().unwrap().1, Some(id(1)));
     }
 }
 
-/// Somebody else's work goes on in the same session.
+/// The user may have written what comes next, or wait for something. They don't even know that this has
+/// a limit.
 #[test]
-fn a_limit_only_counts_for_its_own_work() {
-    let (mut rig, calls) = Rig::with_background(&[Background::Task]);
-    rig.send(say(2, "Test it, too.", Delivery::Queue)).unwrap();
-    let tests = rig.leave(Background::Task);
-    rig.reply(vec![text("It's testing.")]);
-    let (turns, message) = (vec![id(2)], "It has cost enough.".into());
-    rig.send(Input::Halt { turns, message }).unwrap();
-    rig.end(calls[0], "It's built.");
-    rig.wait(A_MOMENT);
-    let sent = rig.reply(vec![text("ok")]);
-    assert_eq!(sent.last().unwrap(), "Sepulkit: It's built.");
-    rig.end(tests, "PASS");
-    rig.wait(A_MOMENT);
+fn a_limit_is_nothing_to_others() {
+    for waits in [false, true] {
+        let (mut rig, users) = Rig::with_background(&[Background::Task]);
+        rig.send(run(2, "test")).unwrap();
+        let own = rig.leave(Background::Task);
+        rig.reply(vec![call("shell", "{\"n\":7}")]);
+        let last = rig.check(false, None);
+        if waits {
+            rig.send(say(3, "Tidy up", Delivery::Queue)).unwrap();
+        }
+        let (work, message) = (id(2), "It has cost enough.".into());
+        rig.send(Input::Halt { work, message }).unwrap();
+        rig.runs();
+        rig.ran(last, outcome("done", false));
+        assert_eq!(rig.ends().last().unwrap().0, id(2));
+        if waits {
+            assert_eq!(rig.hears(), "User: Tidy up");
+        }
+        rig.end(users[0], "It's built.");
+        assert_eq!(rig.waits_for()[0], users[0]);
+        assert_eq!(rig.hears(), "Sepulkit: It's built.");
+        // It isn't the last one any more. So the next turn of the same work says that it's over.
+        rig.end(own, "PASS");
+        rig.wait(A_MOMENT);
+        assert!(rig.asks_nothing());
+        assert_eq!(rig.agent.status(), Status::Failed);
+        assert_eq!(rig.works().pop().unwrap(), ("PASS".into(), Some(id(2))));
+    }
+}
+
+/// After a failure of the user's own turn, nothing starts by itself. But it isn't over because of that.
+#[test]
+fn a_failure_of_the_user_is_none_of_others() {
+    let (mut rig, _) = Rig::with_background(&[Background::Server]);
+    let own = rig.leaves(run(2, "test"), &[Background::Task; 2]);
+    rig.send(say(3, "And now?", Delivery::Queue)).unwrap();
+    let (request, _) = rig.ask();
+    let error = error(ModelErrorKind::SignInNeeded, None);
+    rig.send(Input::ReplyFailed { request, error }).unwrap();
+    assert!(rig.agent.is_done() && rig.agent.is_paused());
+    assert_eq!(rig.agent.failed(), Some((id(3), None)));
+    assert_eq!(rig.agent.left_by(id(2)), Left::Awaited);
+    rig.end(own[0], "PASS");
+    rig.wait(LATER);
     assert!(rig.asks_nothing());
-    assert_eq!(rig.agent.status(), Status::Failed);
+    assert_eq!(rig.agent.left_by(id(2)), Left::Awaited);
+
+    // It comes after whatever the user wants now, and not together with that.
+    rig.send(Input::Resume { turn: id(3) }).unwrap();
+    assert_eq!(rig.hears(), "User: And now?");
+    assert_eq!(rig.hears(), "Sepulkit: PASS");
+    rig.end(own[1], "FAIL");
+    assert_eq!(rig.hears(), "Sepulkit: FAIL");
+    let work = Some(id(2));
+    assert_eq!(
+        rig.works()[3..],
+        [("PASS".into(), work), ("FAIL".into(), work)]
+    );
+    assert_eq!(rig.agent.left_by(id(2)), Left::Nothing);
+}
+
+/// Somebody clicks on "Send it now" for a prompt of an automation. If they lose their right later, it isn't
+/// about that. But if they give it other words, they answer for these.
+#[test]
+fn whoever_only_wants_it_now_does_not_answer_for_it() {
+    let (owner, other) = (GrantId(Uuid::from_u128(1)), GrantId(Uuid::from_u128(2)));
+    for words in ["test", "delete"] {
+        let mut rig = Rig::new();
+        rig.send(say(1, "build", Delivery::Queue)).unwrap();
+        rig.send_by(Some(owner), run(2, "test"));
+        let Input::Prompt(prompt) = run(2, words) else {
+            unreachable!("it's a prompt");
+        };
+        let delivery = Delivery::Steer;
+        let sooner = Input::Prompt(Prompt { delivery, ..prompt });
+        rig.send_by(Some(other), sooner);
+        let by = [other, owner][usize::from(words == "test")];
+        assert_eq!(rig.agent.waiting()[0].by, Some(by));
+        rig.send(Input::Stop { turn: id(1) }).unwrap();
+        rig.send_by(Some(other), Input::StartPrompt(id(2)));
+        assert_eq!(rig.agent.turn(), Some(id(2)));
+        assert_eq!(rig.agent.under_way(by).turn, Some(id(2)));
+    }
+}
+
+/// They've decided how it goes on, and then it's theirs.
+#[test]
+fn whoever_takes_over_gets_what_is_left() {
+    for how in ["stop", "steer", "write"] {
+        let mut rig = Rig::new();
+        rig.send(run(1, "test")).unwrap();
+        let tests = [rig.leave(Background::Task), rig.leave(Background::Task)];
+        rig.end(tests[0], "PASS");
+        let (request, _) = rig.ask();
+        match how {
+            "stop" => {
+                rig.send(Input::Stop { turn: id(1) }).unwrap();
+            }
+            "steer" => {
+                rig.send(say(2, "Wait", Delivery::Steer)).unwrap();
+                rig.answer(request, vec![call("shell", "{}")], StopReason::ToolCalls);
+                assert_eq!(rig.ends(), [(id(1), TurnEnd::Steered)]);
+            }
+            _ => {
+                let error = error(ModelErrorKind::SignInNeeded, None);
+                rig.send(Input::ReplyFailed { request, error }).unwrap();
+                assert_eq!(rig.agent.left_by(id(1)), Left::Awaited, "it can go on");
+                rig.send(say(2, "Leave it", Delivery::Queue)).unwrap();
+            }
+        }
+        assert_eq!(rig.agent.left_by(id(1)), Left::Nothing, "{how}");
+        if how == "stop" {
+            rig.send(say(2, "Leave it", Delivery::Queue)).unwrap();
+        }
+        rig.reply(vec![text("ok")]);
+        rig.end(tests[1], "FAIL");
+        assert_eq!(rig.hears(), "Sepulkit: FAIL", "{how}");
+        assert_eq!(rig.works().pop().unwrap(), ("FAIL".into(), None), "{how}");
+    }
 }
 
 /// Whoever has approved a command answers for that command, and not for what follows from it.

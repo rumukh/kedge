@@ -82,10 +82,20 @@ fn say(number: u128, text: &str, delivery: Delivery) -> Input {
         delivery,
         model: None,
         extra: json!({ "number": number }),
+        work: None,
         by: None,
         ended: None,
         silent: None,
     })
+}
+
+/// The same, but this has nothing to do with what the user does here.
+fn run(number: u128, text: &str) -> Input {
+    let Input::Prompt(prompt) = say(number, text, Delivery::Queue) else {
+        unreachable!("it's a prompt");
+    };
+    let work = Some(prompt.id);
+    Input::Prompt(Prompt { work, ..prompt })
 }
 
 fn call(name: &str, arguments: &str) -> AssistantPart {
@@ -1079,9 +1089,9 @@ fn failed_requests_wait_longer_each_time_until_the_budget_is_used_up() {
 #[test]
 fn a_turn_that_has_reached_its_limit_ends_after_its_step() {
     let mut rig = Rig::new();
-    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    rig.send(run(1, "go")).unwrap();
     let halt = |number| Input::Halt {
-        turns: vec![id(number)],
+        work: id(number),
         message: "It has cost enough.".into(),
     };
     assert_eq!(rig.send(halt(2)), Err(Refusal::NotRunning));

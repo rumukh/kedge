@@ -23,12 +23,17 @@ use sepulkit_link::{
     extension::{self, to_meta},
 };
 use serde_json::Map;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::machine::{Automation, Cause, End, Ended, Run, Why};
 use crate::{
-    hub::{ConnectionId, Hub, Place},
-    names, show,
+    connection::no_channel,
+    host::Host,
+    hub::{ConnectionId, Hub},
+    names,
+    session::Subscriber,
+    show,
 };
 
 /// How many days are a month.
@@ -41,39 +46,64 @@ struct Shown {
     runs: Vec<AutomationRunState>,
 }
 
-/// What clients know. Whoever holds the lock is the owner of these channels.
+/// What clients know.
 #[derive(Default)]
-pub struct Catalogue(Mutex<Vec<Shown>>);
+pub struct Catalogue {
+    /// Whoever holds the lock is the owner of these channels.
+    shown: Mutex<Vec<Shown>>,
+    /// Whether the host has read them. That takes a moment after its start.
+    is_there: watch::Sender<bool>,
+}
+
+/// Gives a client the list of all automations, or the state of this run. Right after the start of the host,
+/// this waits until it has read them, so that nobody thinks there are none.
+pub fn subscribe(host: &Arc<Host>, connection: ConnectionId, run: Option<Uuid>, to: Subscriber) {
+    let shown = &host.automations.shown;
+    if *shown.is_there.borrow() {
+        return shown.attach(&host.hub, connection, run, to);
+    }
+    let (mut is_there, here) = (shown.is_there.subscribe(), host.clone());
+    host.work.spawn(async move {
+        if is_there.wait_for(|is_there| *is_there).await.is_ok() {
+            let shown = &here.automations.shown;
+            shown.attach(&here.hub, connection, run, to);
+        }
+    });
+}
 
 impl Catalogue {
     fn lock(&self) -> MutexGuard<'_, Vec<Shown>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.shown.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn attach(&self, hub: &Arc<Hub>, connection: ConnectionId) -> Option<(Snapshot, Place)> {
+    fn attach(&self, hub: &Arc<Hub>, connection: ConnectionId, run: Option<Uuid>, to: Subscriber) {
         let shown = self.lock();
-        let entries = shown.iter().map(|it| it.entry.clone()).collect();
-        let state = AutomationState {
-            entries,
-            meta: None,
+        let (channel, state) = match run {
+            None => {
+                let entries = shown.iter().map(|it| it.entry.clone()).collect();
+                let meta = None;
+                let state = Box::new(AutomationState { entries, meta });
+                (AUTOMATIONS.into(), SnapshotState::Automations(state))
+            }
+            Some(run) => {
+                let uri = names::run_uri(run);
+                let mut runs = shown.iter().flat_map(|it| &it.runs);
+                let Some(run) = runs.find(|run| run.resource == uri) else {
+                    return to.refuse(no_channel());
+                };
+                (uri, SnapshotState::AutomationRun(Box::new(run.clone())))
+            }
         };
-        let state = SnapshotState::Automations(Box::new(state));
-        attach(hub, connection, AUTOMATIONS, state)
-    }
-
-    /// The error means that there's no such run.
-    pub fn attach_run(
-        &self,
-        hub: &Arc<Hub>,
-        connection: ConnectionId,
-        run: Uuid,
-    ) -> Result<Option<(Snapshot, Place)>, ()> {
-        let shown = self.lock();
-        let uri = names::run_uri(run);
-        let mut runs = shown.iter().flat_map(|it| &it.runs);
-        let run = runs.find(|run| run.resource == uri).ok_or(())?;
-        let state = SnapshotState::AutomationRun(Box::new(run.clone()));
-        Ok(attach(hub, connection, &uri, state))
+        let Some(place) = hub.attach(connection, &channel) else {
+            return;
+        };
+        let snapshot = Snapshot {
+            resource: channel,
+            state,
+            from_seq: i64::try_from(place.number).unwrap_or(i64::MAX),
+        };
+        drop(shown);
+        to.send(snapshot, place);
     }
 
     pub fn all(&self) -> Vec<AutomationEntry> {
@@ -90,7 +120,7 @@ impl Catalogue {
     /// Tells everyone what's different now.
     pub fn update(&self, hub: &Hub, all: &[Automation], now: Timestamp) {
         let mut shown = self.lock();
-        let new = all.iter().filter(|it| !it.is_removed).map(|it| Shown {
+        let new = all.iter().filter(|it| it.is_visible()).map(|it| Shown {
             entry: entry(it, now),
             runs: it.runs.iter().map(|run| state(it, run)).collect(),
         });
@@ -121,22 +151,10 @@ impl Catalogue {
             }
         }
         *shown = new;
+        drop(shown);
+        self.is_there
+            .send_if_modified(|is_there| !std::mem::replace(is_there, true));
     }
-}
-
-fn attach(
-    hub: &Arc<Hub>,
-    connection: ConnectionId,
-    channel: &str,
-    state: SnapshotState,
-) -> Option<(Snapshot, Place)> {
-    let place = hub.attach(connection, channel)?;
-    let snapshot = Snapshot {
-        resource: channel.into(),
-        state,
-        from_seq: i64::try_from(place.number).unwrap_or(i64::MAX),
-    };
-    Some((snapshot, place))
 }
 
 fn tell_run(hub: &Hub, before: &AutomationRunState, now: &AutomationRunState) {

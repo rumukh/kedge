@@ -849,6 +849,7 @@ impl Sepulkit {
             delivery: Delivery::Queue,
             model: None,
             extra: Value::Null,
+            work: None,
             by: None,
             ended: None,
             silent: None,

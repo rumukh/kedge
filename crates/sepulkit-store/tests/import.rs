@@ -82,7 +82,7 @@ fn turn(number: u128) -> Vec<Entry> {
             model: "m".into(),
             effort: None,
             extra: Value::Null,
-            after: Vec::new(),
+            work: None,
         },
         Record::Replied {
             request: RequestId(Uuid::from_u128(number)),
@@ -339,6 +339,7 @@ fn an_import_knows_what_an_agent_has_added() {
         delivery: Delivery::Queue,
         model: None,
         extra: Value::Null,
+        work: None,
         by: None,
         ended: None,
         silent: None,

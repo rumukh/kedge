@@ -98,6 +98,7 @@ impl Player {
             delivery,
             model: None,
             extra: json!({"turn": format!("turn-{number}")}),
+            work: None,
             by: None,
             ended: None,
             silent: None,

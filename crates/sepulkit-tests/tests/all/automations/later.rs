@@ -43,14 +43,6 @@ fn running(client: &Follower, talk: &Talk) -> usize {
     background.iter().filter(|it| it.ended.is_none()).count()
 }
 
-/// Everything that's saved about this automation.
-fn saved(rig: &Rig, id: &str) -> Option<serde_json::Value> {
-    let saved = fs::read_to_string(rig.place.folder.join("automations.json")).unwrap();
-    let mut saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
-    let mut all = saved["automations"].as_array_mut().unwrap().iter_mut();
-    all.find(|it| it["id"] == id).map(|it| it.take())
-}
-
 /// The user has something going on in the same session. Its end wakes the agent, too, but what that does
 /// then has nothing to do with the run. It doesn't matter whether that one works or waits at the moment.
 #[tokio::test(flavor = "multi_thread")]
@@ -137,10 +129,9 @@ async fn the_next_host_also_knows_whose_work_goes_on() {
     is_result(&ran(&mut client, "issues", 1).await, "Two new issues.", 1);
 }
 
-/// Two automations work in the same session. The second one takes over there, so whatever comes later is
-/// about neither of them.
+/// Two automations work in the same session, and the second one comes while the first one waits.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_run_is_over_when_another_one_begins_in_its_session() {
+async fn two_runs_in_one_session_do_not_mix() {
     let rig = Rig::new();
     set_clock(&rig, &at("08:00:00"));
     rig.start_host();
@@ -150,6 +141,7 @@ async fn a_run_is_over_when_another_one_begins_in_its_session() {
     let tests = leaves("tests", [say("I'm testing.")]);
     let first = define_in(&rig, &talk, "First", "every day at 9:00", &tests);
     add(&client, "first", first).await.unwrap();
+    // The scripted model goes by the last prompt, so this has the answer for both.
     let other = prompt("Other", &[say("Nothing new."), say("They're green.")]);
     let second = define_in(&rig, &talk, "Second", "every day at 9:10", &other);
     add(&client, "second", second).await.unwrap();
@@ -160,7 +152,7 @@ async fn a_run_is_over_when_another_one_begins_in_its_session() {
     rig.release("tests");
     assert_eq!(turn(&mut client, &talk, 3).await, "They're green.");
     settle(&mut client).await;
-    is_result(&ran(&mut client, "first", 1).await, "I'm testing.", 2);
+    is_result(&ran(&mut client, "first", 1).await, "They're green.", 3);
     is_result(&ran(&mut client, "second", 1).await, "Nothing new.", 1);
 }
 

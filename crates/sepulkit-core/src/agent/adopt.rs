@@ -302,6 +302,7 @@ impl<'a> Adoption<'a> {
             started,
             stop: None,
             goes_on: false,
+            work: None,
             by: Vec::new(),
         });
         Stretch {

@@ -52,6 +52,18 @@
 //! crash, all of it is gone, and nothing is started again, but the agent hears that, too. Only what one
 //! host has handed over to the next [goes on](Saved::alive).
 //!
+//! # What others do in a session
+//!
+//! A session can also be the place for something that has nothing to do with what its user does there,
+//! such as the run of an automation. So each prompt says whose [work](Prompt::work) it is, and its turn
+//! and everything that this leaves in the background belong to the same one. The conversation is one for
+//! all of them, but no turn does the work of two: if something ends that isn't of the running turn's
+//! work, it waits and gets a turn of its own.
+//!
+//! A work can have a [limit](Input::Halt). If a turn fails because of that, all others go on. If somebody
+//! stops or steers a turn, or writes something new after it has failed, they take over, and what it has
+//! left is theirs.
+//!
 //! # Trouble with the server
 //!
 //! A failed request is sent again after a pause that doubles each time and is never shorter than
@@ -155,7 +167,7 @@ pub use self::{
         CallEnd, CallEnded, Entry, Failure, FailureKind, LARGEST_SHOWN, LeftOut, NoteReason,
         Pictures, Record, Stretch, StretchReason, Thinking, Thought, TurnEnd,
     },
-    state::{Carried, InBackground, KnownPrompt},
+    state::{Carried, InBackground, KnownPrompt, Left},
     turn::{Call, CallResult, CallState, Ended, Item, PartId, Turn, TurnHead, texts_of},
     words::from_automation,
 };

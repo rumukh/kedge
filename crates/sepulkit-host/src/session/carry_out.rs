@@ -313,7 +313,7 @@ impl Open {
         Ok(())
     }
 
-    fn has_prompt(&self, id: PromptId) -> bool {
+    pub fn has_prompt(&self, id: PromptId) -> bool {
         let agent = self.agent.agent();
         let reader = || self.host.store.read(self.id).ok();
         agent.turn() == Some(id)

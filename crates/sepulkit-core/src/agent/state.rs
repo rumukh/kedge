@@ -100,6 +100,9 @@ pub struct InBackground {
     /// In which turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<PromptId>,
+    /// See [`Prompt::work`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<PromptId>,
     /// What the tool has said about it when its call returned, for the user interface.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub details: Value,
@@ -122,6 +125,16 @@ impl InBackground {
         let mut all = self.by.iter().copied();
         all.find(|by| Some(*by) != self.approved_by)
     }
+}
+
+/// What's left of a [work](Prompt::work) in the background, see [`Agent::left_by`](super::Agent::left_by).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Left {
+    Nothing,
+    /// Only tasks that do nothing. Nobody waits for them any more, but their ends still wake the agent.
+    Silent,
+    /// The agent waits for a task, or hasn't heard of its end yet.
+    Awaited,
 }
 
 /// How often the conversation was [kept](super::keep) in the server's cache.
@@ -160,6 +173,9 @@ pub(super) struct RunningTurn {
     /// See [`Record::StopWanted`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub goes_on: bool,
+    /// See [`Prompt::work`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<PromptId>,
     /// With which rights somebody has started or resumed it, or has said in it what to do instead of
     /// a call, see [`Prompt::by`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -181,6 +197,30 @@ pub(super) struct FailedTurn {
     pub model: String,
     #[serde(default)]
     pub usage: Usage,
+    /// See [`Prompt::work`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<PromptId>,
+}
+
+impl Carried {
+    /// Whether the last turn was one of this work and has failed. Then nothing of it starts by itself,
+    /// even if everything else does.
+    pub(super) fn has_failed(&self, work: Option<PromptId>) -> bool {
+        let failed = self.failed.as_ref().and_then(|failed| failed.work);
+        failed.is_some() && failed == work
+    }
+
+    /// Somebody goes on here in its place, so from now on, everything is theirs that it has left.
+    fn hand_over(&mut self, work: PromptId) {
+        let work = Some(work);
+        let tasks = self.background.iter_mut().map(|it| &mut it.work);
+        let notes = self
+            .waiting
+            .iter_mut()
+            .filter(|prompt| prompt.delivery.is_note());
+        let all = tasks.chain(notes.map(|note| &mut note.work));
+        all.filter(|it| **it == work).for_each(|it| *it = None);
+    }
 }
 
 /// What has gone wrong since the last reply.
@@ -442,7 +482,12 @@ impl State {
                 self.carried.waiting.sort_by_key(place);
             }
 
-            Record::TurnStarted { turn, message, .. } => {
+            Record::TurnStarted {
+                turn,
+                message,
+                work,
+                ..
+            } => {
                 let mut waiting = self.carried.waiting.iter();
                 let prompt = waiting.find(|prompt| prompt.id == *turn);
                 let by = prompt.and_then(|prompt| prompt.by);
@@ -453,6 +498,7 @@ impl State {
                     started: at,
                     stop: None,
                     goes_on: false,
+                    work: *work,
                     by: by.into_iter().collect(),
                 });
                 self.carried.failed = None;
@@ -648,7 +694,14 @@ impl State {
         if prompt.delivery.is_note() {
             // It may have been a prompt until now. A note doesn't start anything.
             carried.next.take_if(|next| *next == prompt.id);
-        } else if stopping {
+            return;
+        }
+        // Whoever has something new to say after a failure doesn't let that go on.
+        let failed = carried.failed.as_ref().and_then(|failed| failed.work);
+        if let Some(failed) = failed.filter(|_| prompt.work.is_none()) {
+            carried.hand_over(failed);
+        }
+        if stopping {
             carried.next = Some(prompt.id);
             if carried.turn.is_none() {
                 carried.paused = false;
@@ -688,9 +741,10 @@ impl State {
             .unwrap_or_default();
         self.carried.turn = Some(RunningTurn {
             id: turn,
-            started: failed.map_or(at, |failed| failed.started),
+            started: failed.as_ref().map_or(at, |failed| failed.started),
             stop: None,
             goes_on: false,
+            work: failed.and_then(|failed| failed.work),
             by: by.into_iter().collect(),
         });
     }
@@ -704,8 +758,11 @@ impl State {
             carried.trouble = Trouble::default();
             self.fresh = Fresh::default();
         }
+        // A limit is only for one work, and has nothing to do with the others.
+        let is_limit = matches!(end, TurnEnd::Failed(it) if it.kind == FailureKind::Limit);
         let goes_on = turn.as_ref().is_some_and(|turn| turn.goes_on)
-            || matches!(end, TurnEnd::Completed | TurnEnd::Steered);
+            || matches!(end, TurnEnd::Completed | TurnEnd::Steered)
+            || is_limit;
         carried.paused = !goes_on && carried.next.is_none();
         carried.failed = match (end, turn) {
             (TurnEnd::Failed(failure), Some(turn)) => Some(FailedTurn {
@@ -714,7 +771,14 @@ impl State {
                 failure: failure.clone(),
                 model: carried.model.model.clone(),
                 usage: carried.usage,
+                work: turn.work,
             }),
+            (TurnEnd::Stopped | TurnEnd::Steered, Some(turn)) => {
+                if let Some(work) = turn.work {
+                    carried.hand_over(work);
+                }
+                None
+            }
             _ => None,
         };
     }
@@ -880,6 +944,7 @@ impl State {
                 title: about.title.clone(),
                 since: *since,
                 turn: turn.map(|turn| turn.id),
+                work: turn.and_then(|turn| turn.work),
                 details: ended.details.clone(),
                 by: all,
                 approved_by,
@@ -958,7 +1023,10 @@ impl State {
         if carried.paused {
             return None;
         }
-        let find = |delivery| carried.waiting.iter().find(move |p| p.delivery == delivery);
+        let find = |delivery| {
+            let mut waiting = carried.waiting.iter();
+            waiting.find(move |it| it.delivery == delivery && !carried.has_failed(it.work))
+        };
         carried
             .waiting
             .iter()

@@ -31,7 +31,7 @@ use ahp_types::state::AutomationDefinition;
 use jiff::Timestamp;
 use sepulkit_core::{
     agent::{FailureKind, TurnEnd},
-    id::{GrantId, PromptId},
+    id::{GrantId, PromptId, SessionId},
 };
 use sepulkit_link::{save, when};
 use sepulkit_store::StoreError;
@@ -52,6 +52,7 @@ use uuid::Uuid;
 pub use self::{
     check::Check,
     machine::{End, News, Why},
+    show::subscribe,
     wish::{change, run_now},
 };
 use self::{
@@ -139,14 +140,18 @@ enum Refused {
 #[derive(Clone)]
 pub struct Reporter {
     run: Uuid,
+    /// See [`Event::Heard`].
+    from: Option<SessionId>,
     to: UnboundedSender<Message>,
 }
 
 impl Reporter {
     pub fn send(&self, news: News) {
-        let run = self.run;
+        let (run, from) = (self.run, self.from);
         // If nobody is there, the host is about to end, and the next one asks.
-        let _ = self.to.send(Message::Tell(Event::Heard { run, news }));
+        let _ = self
+            .to
+            .send(Message::Tell(Event::Heard { run, from, news }));
     }
 }
 
@@ -178,12 +183,12 @@ impl Automations {
         self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whoever wants to tell something about this prompt, if it's from a run that isn't over or may go
-    /// on.
-    pub fn reporter(&self, prompt: PromptId) -> Option<Reporter> {
+    /// Whoever wants to know what this session has to tell about this prompt, if it's from a run that isn't
+    /// over or may go on.
+    pub fn reporter(&self, prompt: PromptId, from: SessionId) -> Option<Reporter> {
         let run = self.active().get(&prompt)?.run;
-        let to = self.to_owner.clone();
-        Some(Reporter { run, to })
+        let (from, to) = (Some(from), self.to_owner.clone());
+        Some(Reporter { run, from, to })
     }
 
     /// Whether this prompt is from a run that isn't over.
@@ -394,7 +399,7 @@ impl Owner {
                 let _ = answer.send(done);
             }
             Message::Find(id, answer) => {
-                let found = self.machine.find(&id).filter(|it| !it.is_removed);
+                let found = self.machine.find(&id).filter(|it| it.is_visible());
                 let _ = answer.send(found.cloned().map(Box::new));
             }
             Message::TakeBack(grant, answer) => {
@@ -510,15 +515,21 @@ impl Owner {
             Action::Resume(id, run) => {
                 let found = find(id, *run);
                 let plan = found.and_then(|(it, _)| it.plan.as_ref());
-                let brings_back = plan.is_some_and(|plan| plan.once);
-                self.tell_session(found, What::Resume { brings_back });
+                if let Some(plan) = plan {
+                    let (name, brings_back) = (plan.name.clone(), plan.once);
+                    self.tell_session(found, What::Resume { name, brings_back });
+                }
             }
             Action::GiveUp(id, run) => self.tell_session(find(id, *run), What::GiveUp),
             Action::Halt(id, run) => {
-                let found = find(id, *run);
-                let plan = found.and_then(|(it, _)| it.plan.as_ref());
-                if let Some(plan) = plan {
-                    self.tell_session(found, What::Halt(machine::at_limit(plan)));
+                if let Some((it, run)) = find(id, *run)
+                    && let Some(plan) = &it.plan
+                {
+                    let message = machine::at_limit(plan);
+                    for session in run.sessions() {
+                        let what = What::Halt(message.clone());
+                        self.give_to(session, run, what, self.reporter(run));
+                    }
                 }
             }
             Action::TidyUp { session } => {
@@ -571,7 +582,11 @@ impl Owner {
     }
 
     fn give(&self, run: &Run, what: What, reporter: Reporter) {
-        let (session, prompt) = (names::session_id(&run.session), run.prompt);
+        self.give_to(names::session_id(&run.session), run, what, reporter);
+    }
+
+    fn give_to(&self, session: SessionId, run: &Run, what: What, reporter: Reporter) {
+        let prompt = run.prompt;
         let by = run.by.filter(|_| what.begins_work());
         let job = RunJob {
             prompt,
@@ -584,7 +599,11 @@ impl Owner {
 
     fn reporter(&self, run: &Run) -> Reporter {
         let to = self.host.automations.to_owner.clone();
-        Reporter { run: run.id, to }
+        Reporter {
+            run: run.id,
+            from: None,
+            to,
+        }
     }
 }
 

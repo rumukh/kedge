@@ -278,7 +278,7 @@ fn beginning_missing(turn: &convert::Turn, model: Option<String>) -> Entry {
             model: model.unwrap_or_default(),
             effort: None,
             extra: serde_json::Value::Null,
-            after: Vec::new(),
+            work: None,
         },
     }
 }

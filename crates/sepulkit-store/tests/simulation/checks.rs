@@ -9,8 +9,8 @@ use std::{
 use sepulkit_core::{
     agent::{
         Agent, Call, CallEnd, CallState, Delivery, Ended, Entry, Event, FailureKind, InBackground,
-        Item, Limits, MOST_REMINDERS, Matter, Moment, NoteReason, Prompt, Record, StretchReason,
-        Turn, TurnEnd, TurnHead, Work,
+        Item, Left, Limits, MOST_REMINDERS, Matter, Moment, NoteReason, Prompt, Record,
+        StretchReason, Turn, TurnEnd, TurnHead, Work,
     },
     id::{ExecutionId, GrantId, PromptId, RequestId},
     message::{AssistantMessage, AssistantPart, Message, Part, StopReason, Usage},
@@ -59,6 +59,14 @@ pub struct Checks {
     turn: Option<PromptId>,
     /// With which right somebody has started or resumed it.
     turn_by: Vec<GrantId>,
+    /// Whose work the last turn does or has done.
+    work: Option<PromptId>,
+    /// The same for what a call has left in the background, also after its end.
+    works: HashMap<ExecutionId, Option<PromptId>>,
+    /// The last turn has failed, and this was its work. Nothing of that starts by itself.
+    failed: Option<PromptId>,
+    /// These works have used up what they may cost.
+    halted: HashSet<PromptId>,
     calls: HashMap<ExecutionId, Planned>,
     /// Of the last reply.
     step: Vec<ExecutionId>,
@@ -173,6 +181,8 @@ pub struct Counts {
     pub silent: usize,
     /// Turns that have started because of the background.
     pub woken: usize,
+    /// Some of them for something that has nothing to do with what the user does.
+    pub apart: usize,
 }
 
 #[derive(Clone)]
@@ -235,6 +245,7 @@ impl Counts {
         self.gone += more.gone;
         self.silent += more.silent;
         self.woken += more.woken;
+        self.apart += more.apart;
     }
 }
 
@@ -262,6 +273,7 @@ impl Checks {
                 let Some(kind) = ended.background else { return };
                 assert_eq!(ended.end, CallEnd::Finished);
                 self.background.insert(ended.call, kind);
+                self.works.insert(ended.call, self.work);
                 self.counts.background += 1;
                 let wanted = self.calls[&ended.call].arguments.contains("\"background\"");
                 self.counts.let_go += usize::from(!wanted);
@@ -290,6 +302,11 @@ impl Checks {
                 assert!(known.is_none_or(|known| known.message == prompt.message));
             }
             Record::PromptAccepted(prompt) => {
+                // Somebody has something new to say, and doesn't let the last turn go on.
+                let is_theirs = prompt.work.is_none() && !prompt.delivery.is_note();
+                if let Some(failed) = self.failed.filter(|_| is_theirs) {
+                    self.hand_over(failed);
+                }
                 let is_new = !self.accepted.contains_key(&prompt.id);
                 if let Some(call) = prompt.silent.filter(|_| is_new) {
                     let kind = self.background.get(&call);
@@ -299,12 +316,13 @@ impl Checks {
                     self.counts.silent += 1;
                 }
             }
-            Record::TurnStarted { turn, after, .. } => {
+            Record::TurnStarted { turn, work, .. } => {
                 let prompt = &self.accepted[turn];
-                let of = prompt.ended.as_ref().and_then(|ended| ended.what.turn);
                 let is_woken = prompt.delivery == Delivery::Wake;
-                assert!(is_woken || after.is_empty(), "somebody wanted it");
-                assert!(!is_woken || of.is_none_or(|turn| after.contains(&turn)));
+                assert_eq!(*work, self.work_of(prompt), "it's about something else");
+                self.work = *work;
+                self.failed = None;
+                self.counts.apart += usize::from(is_woken && work.is_some());
                 if is_woken {
                     let waited = entry.at.since(self.wakes[turn]);
                     let is_enough = waited >= Limits::default().gather;
@@ -317,7 +335,18 @@ impl Checks {
                 }
                 self.is_paused = false;
             }
-            Record::TurnResumed { .. } => self.is_paused = false,
+            Record::Noted {
+                prompt: Some(note), ..
+            } => {
+                let note = &self.accepted[note];
+                let is_own = self.work_of(note) == self.work;
+                assert!(is_own || note.delivery == Delivery::Note, "somebody else's");
+            }
+            Record::TurnResumed { .. } => {
+                self.is_paused = false;
+                self.failed = None;
+                self.halted.retain(|halted| Some(*halted) != self.work);
+            }
             Record::StopWanted { goes_on, .. } => {
                 assert!(!goes_on || self.lost.is_some(), "the user has stopped it");
                 self.goes_on = *goes_on;
@@ -326,11 +355,39 @@ impl Checks {
                 self.is_paused = match end {
                     TurnEnd::Completed | TurnEnd::Steered => false,
                     TurnEnd::Stopped => !self.goes_on,
-                    _ => true,
+                    // That's nothing to the others.
+                    TurnEnd::Failed(failure) => failure.kind != FailureKind::Limit,
+                    TurnEnd::Refused | TurnEnd::Unfinished => true,
                 };
+                match end {
+                    TurnEnd::Failed(_) => self.failed = self.work,
+                    TurnEnd::Stopped | TurnEnd::Steered => {
+                        self.work.into_iter().for_each(|work| self.hand_over(work));
+                    }
+                    TurnEnd::Completed | TurnEnd::Refused | TurnEnd::Unfinished => {}
+                }
             }
             _ => {}
         }
+    }
+
+    /// Whose work a prompt is. For a note about the background, that can change until it starts a turn.
+    fn work_of(&self, prompt: &Prompt) -> Option<PromptId> {
+        let ended = prompt.ended.as_ref().map(|it| it.what.call);
+        match ended.or(prompt.silent) {
+            Some(call) => self.works[&call],
+            None => prompt.work,
+        }
+    }
+
+    /// What this work has left is the user's from now on.
+    fn hand_over(&mut self, work: PromptId) {
+        let left = self.works.values_mut().filter(|it| **it == Some(work));
+        left.for_each(|it| *it = None);
+    }
+
+    pub fn halts(&mut self, work: PromptId) {
+        self.halted.insert(work);
     }
 
     fn record(&mut self, record: &Record, now: Time) {
@@ -626,6 +683,8 @@ impl Checks {
     pub fn request(&mut self, id: RequestId, request: &ModelRequest, now: Time, tokens: u64) {
         assert!(self.turn.is_some(), "a request without a turn");
         assert!(!self.has_lost_turn(), "the agent works for a lost device");
+        let is_halted = self.work.is_some_and(|work| self.halted.contains(&work));
+        assert!(!is_halted, "it costs more than it may");
         self.all_calls_have_ended();
         accepted_by_server(request);
         let lines = lines_of(request);
@@ -830,25 +889,41 @@ impl Checks {
         let (silent, others): (Vec<_>, Vec<_>) = tasks
             .map(|(call, _)| *call)
             .partition(|call| self.silent.contains(call));
+        let news = self.accepted.iter().filter(|(id, note)| {
+            let is_over = self.started.contains(id) || self.removed.contains(id);
+            note.delivery == Delivery::Wake && !is_over
+        });
+        let is_of = |work, call: &ExecutionId| self.works[call] == Some(work);
+        for work in self.works.values().flatten() {
+            let mut notes = news.clone();
+            let is_awaited = notes.any(|(_, note)| self.work_of(note) == Some(*work))
+                || others.iter().any(|call| is_of(*work, call));
+            let left = match silent.iter().any(|call| is_of(*work, call)) {
+                _ if is_awaited => Left::Awaited,
+                true => Left::Silent,
+                false => Left::Nothing,
+            };
+            assert_eq!(agent.left_by(*work), left, "it leaves something else");
+        }
         if agent.turn().is_some() {
-            assert!(!silent.iter().any(|call| found.contains(call)));
+            // It takes along what's about its own work.
+            let mut silent = silent.iter();
+            assert!(!silent.any(|call| self.works[call] == self.work && found.contains(call)));
             return;
         }
         if self.is_paused && agent.is_on_hold() {
             // A new prompt may be there that lets it go on.
             return;
         }
-        let news = self.accepted.iter().filter(|(id, note)| {
-            let is_over = self.started.contains(id) || self.removed.contains(id);
-            note.delivery == Delivery::Wake && !is_over
-        });
         let news = news.filter_map(|(_, note)| {
             let ended = note.ended.as_ref().map(|it| it.what.call);
             ended.or(note.silent.filter(|call| silent.contains(call)))
         });
+        let all = news.chain(others.iter().copied());
+        let has_failed = |call: &ExecutionId| self.failed.is_some_and(|work| is_of(work, call));
         let expected: BTreeSet<ExecutionId> = match self.is_paused {
             true => BTreeSet::new(),
-            false => news.chain(others).collect(),
+            false => all.filter(|call| !has_failed(call)).collect(),
         };
         assert_eq!(found, expected, "it waits for something else");
         assert!(found.is_empty() || !agent.is_done());
@@ -862,6 +937,8 @@ impl Checks {
     }
 
     pub fn host_died(&mut self) {
+        // The next one gets to know what everything costs, and says it again.
+        self.halted.clear();
         self.running.clear();
         self.ends_wanted.clear();
     }
@@ -969,7 +1046,7 @@ impl Client {
                 message,
                 model,
                 extra,
-                after,
+                work,
                 waited,
             } => {
                 let before = self.waiting.len();
@@ -982,7 +1059,7 @@ impl Client {
                         model: model.model.clone(),
                         effort: model.effort.clone(),
                         extra: extra.clone(),
-                        after: after.clone(),
+                        work: *work,
                         started: *at,
                         ended: None,
                         usage: Usage::default(),

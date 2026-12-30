@@ -251,6 +251,7 @@ impl Handover {
             },
             delivery: Delivery::Note,
             model: None,
+            work: None,
             by: None,
             ended: None,
             silent: None,

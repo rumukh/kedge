@@ -1530,12 +1530,11 @@ impl Client {
                 Some(Channel::Attention) => host.notices.attach(&host.hub, self.id),
                 Some(Channel::Devices) => host.devices.shown.attach(&host.hub, self.id),
                 Some(Channel::Extensions) => host.extensions.attach(&host.hub, self.id),
-                Some(Channel::Automations) => host.automations.shown.attach(&host.hub, self.id),
+                Some(Channel::Automations) => {
+                    return automations::subscribe(host, self.id, None, to);
+                }
                 Some(Channel::Run(run)) => {
-                    match host.automations.shown.attach_run(&host.hub, self.id, run) {
-                        Ok(state) => state,
-                        Err(()) => return to.refuse(no_channel()),
-                    }
+                    return automations::subscribe(host, self.id, Some(run), to);
                 }
                 Some(Channel::Panel(panel)) => {
                     return extensions::subscribe(host, self.id, panel, to);
@@ -1680,7 +1679,7 @@ fn only_for_watching() -> Fault {
     Fault::new(ahp::PERMISSION_DENIED, message)
 }
 
-fn no_channel() -> Fault {
+pub fn no_channel() -> Fault {
     Fault::new(ahp::NOT_FOUND, "Sepulkit doesn't have this channel.")
 }
 

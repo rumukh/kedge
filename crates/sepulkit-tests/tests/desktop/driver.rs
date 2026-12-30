@@ -610,6 +610,13 @@ impl Driver {
     /// The user goes to another window. Returns when this one knows it.
     #[cfg(windows)]
     pub async fn leave(&mut self) {
+        // It takes a moment until it knows that it has come to the front. If it heard of that only after
+        // this, it would stay there.
+        let start = Instant::now();
+        while !self.window(|window, _| window.is_window_active()) {
+            assert!(start.elapsed() < self.patience, "it isn't in front");
+            self.wait(Duration::from_millis(2)).await;
+        }
         self.window(|window, _| desktop::deactivate(window));
         while self.window(|window, _| window.is_window_active()) {
             self.wait(Duration::from_millis(2)).await;

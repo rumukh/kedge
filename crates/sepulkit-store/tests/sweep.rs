@@ -70,6 +70,7 @@ fn show(session: &mut Session, blob: BlobId) {
         delivery: Delivery::Queue,
         model: None,
         extra: Value::Null,
+        work: None,
         by: None,
         ended: None,
         silent: None,
@@ -97,7 +98,7 @@ fn import_with(
         model: "m".into(),
         effort: None,
         extra: Value::Null,
-        after: Vec::new(),
+        work: None,
     };
     let shown = picture.map(|blob| {
         Record::CallEnded(CallEnded {
