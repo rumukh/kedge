@@ -11,7 +11,7 @@ use std::{
     collections::HashSet,
     error::Error,
     io::{self, Write},
-    net::{IpAddr, Ipv6Addr},
+    sync::Arc,
     time::Duration,
 };
 
@@ -27,13 +27,15 @@ use reqwest::{
 };
 use sepulkit_link::web::Page;
 use tokio::{
-    net::lookup_host,
     task::spawn_blocking,
     time::{Instant, timeout, timeout_at},
 };
 use url::Url;
 
-use super::markdown;
+use super::{
+    markdown,
+    network::{Guard, Network, OwnNetwork, is_near},
+};
 use crate::link::Result;
 
 #[cfg(test)]
@@ -104,16 +106,17 @@ struct Body {
 
 /// `all` also gives what's around the text of a page. The error is a sentence for the user.
 pub async fn read(address: &str, all: bool) -> Result<Page> {
-    read_within(address, all, Limits::default()).await
+    read_in(&Network::default(), address, all, Limits::default()).await
 }
 
-async fn read_within(address: &str, all: bool, limits: Limits) -> Result<Page> {
+async fn read_in(network: &Network, address: &str, all: bool, limits: Limits) -> Result<Page> {
     let mut url = Url::parse(address)
         .map_err(|error| format!("This address can't be right: {address} ({error})."))?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err("`sepulkit web` never signs in, so an address can't have a password.".into());
     }
-    let client = client(&url, limits).map_err(|error| describe(&error))?;
+    let mut guard = network.guard(&url);
+    let mut client = client_for(&url, &guard, limits)?;
     let until = Instant::now() + limits.all;
     let mut seen = HashSet::new();
     loop {
@@ -133,6 +136,7 @@ async fn read_within(address: &str, all: bool, limits: Limits) -> Result<Page> {
             ));
         }
         let response = ask(&client, &url, until, limits).await?;
+        let comes_from_near = is_near(&url) || guard.is_from_near(&response);
         let next = match leads_to(&response) {
             Some(next) => url.join(&next).map_err(|_| {
                 let next: String = next.chars().take(200).collect();
@@ -150,21 +154,25 @@ async fn read_within(address: &str, all: bool, limits: Limits) -> Result<Page> {
         }
         // Strangers could make the user's own devices do something. But within the own network, one page
         // may lead to another.
-        // Only `https` proves that it's still the same server.
-        let is_same = next.scheme() == "https" && next.host() == url.host();
-        if !is_same
-            && Nearness::of(&next).await != Nearness::Far
-            && Nearness::of(&url).await != Nearness::Near
-        {
-            return Err(format!(
+        let refusal = (!comes_from_near).then(|| {
+            format!(
                 "{url} leads into your own network, to {next}. If that's right, open that address."
-            ));
+            )
+        });
+        if let Some(refusal) = refusal.as_ref().filter(|_| is_near(&next)) {
+            return Err(refusal.clone());
         }
+        // A connection that's still open doesn't ask the guard. So no other server gets one from before.
+        if next.origin() != url.origin() {
+            guard = network.guard(&next);
+            client = client_for(&next, &guard, limits)?;
+        }
+        guard.refuse_near(refusal);
         url = next;
     }
 }
 
-fn client(url: &Url, limits: Limits) -> reqwest::Result<Client> {
+fn client_for(url: &Url, guard: &Arc<Guard>, limits: Limits) -> Result<Client> {
     let headers = [
         (ACCEPT, HeaderValue::from_static(FORMS)),
         (ACCEPT_LANGUAGE, HeaderValue::from_static(LANGUAGES)),
@@ -174,15 +182,17 @@ fn client(url: &Url, limits: Limits) -> reqwest::Result<Client> {
         .user_agent(NAME)
         .default_headers(HeaderMap::from_iter(headers))
         .connect_timeout(limits.connect)
+        .dns_resolver(guard.clone())
         // We look at each one ourselves.
         .redirect(Policy::none())
         .referer(false);
     // A proxy would look for the server on itself.
     let is_here = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    match is_here {
+    let client = match is_here {
         true => client.no_proxy().build(),
         false => client.build(),
-    }
+    };
+    client.map_err(|error| format!("Can't use the network: {}.", reason_of(&error)))
 }
 
 async fn ask(client: &Client, url: &Url, until: Instant, limits: Limits) -> Result<Response> {
@@ -190,20 +200,25 @@ async fn ask(client: &Client, url: &Url, until: Instant, limits: Limits) -> Resu
     let until = until.min(Instant::now() + limits.connect + limits.silence);
     let answer = timeout_at(until, client.get(url.clone()).send()).await;
     let answer = answer.map_err(|_| format!("{host} doesn't answer."))?;
-    answer.map_err(|error| match error.is_timeout() {
-        true => format!("{host} doesn't answer."),
-        false => format!("Can't reach {host}: {}", describe(&error)),
+    answer.map_err(|error| match innermost(&error) {
+        _ if error.is_timeout() => format!("{host} doesn't answer."),
+        reason if reason.is::<OwnNetwork>() => reason.to_string(),
+        _ => format!("Can't reach {host}: {}.", reason_of(&error)),
     })
 }
 
-/// The innermost error says what's wrong. The others only say where.
-fn describe(error: &reqwest::Error) -> String {
-    let mut innermost: &dyn Error = error;
+/// This one says what's wrong. The others only say where.
+fn innermost(error: &reqwest::Error) -> &(dyn Error + 'static) {
+    let mut innermost: &(dyn Error + 'static) = error;
     while let Some(source) = innermost.source() {
         innermost = source;
     }
-    let text = innermost.to_string();
-    format!("{}.", text.trim_end_matches('.'))
+    innermost
+}
+
+fn reason_of(error: &reqwest::Error) -> String {
+    let reason = innermost(error).to_string();
+    reason.trim_end_matches('.').to_owned()
 }
 
 fn leads_to(response: &Response) -> Option<String> {
@@ -325,7 +340,7 @@ async fn receive(mut response: Response, until: Instant, limits: Limits) -> Resu
                 break (!is_whole).then(|| "the server has sent only a part of it".into());
             }
             Ok(Err(error)) => {
-                break Some(format!("the connection broke: {}", describe(&error)));
+                break Some(format!("the connection broke: {}", reason_of(&error)));
             }
             Err(_) if Instant::now() >= until => {
                 let seconds = limits.all.as_secs();
@@ -508,69 +523,4 @@ fn named_in_page(bytes: &[u8]) -> Option<String> {
     let is_part = |c: char| c.is_ascii_alphanumeric() || "-_:.".contains(c);
     let end = rest.find(|c| !is_part(c)).unwrap_or(rest.len());
     Some(rest[..end].to_owned())
-}
-
-/// Whether it's this computer or one in the same network.
-fn is_near(url: &Url) -> bool {
-    let host = url.host_str().unwrap_or_default().to_lowercase();
-    match host.trim_matches(['[', ']']).parse() {
-        Ok(address) => is_near_address(address),
-        Err(_) => {
-            let host = host.trim_end_matches('.');
-            let ends = [".localhost", ".local", ".lan", ".home.arpa", ".internal"];
-            !host.contains('.') || ends.iter().any(|end| host.ends_with(end))
-        }
-    }
-}
-
-fn is_near_address(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(ip) => {
-            // Tailscale and others use this one.
-            let is_shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
-            let is_nowhere = ip.is_unspecified() || ip.is_broadcast();
-            ip.is_loopback() || ip.is_private() || ip.is_link_local() || is_shared || is_nowhere
-        }
-        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
-            Some(ip) => is_near_address(ip.into()),
-            None => {
-                let is_nowhere = ip == Ipv6Addr::UNSPECIFIED;
-                ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local() || is_nowhere
-            }
-        },
-    }
-}
-
-/// Where a server is, as far as names say it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Nearness {
-    /// On this computer or in the same network.
-    Near,
-    /// It has several addresses, and only some of them are near. Anybody can have such a name.
-    Partly,
-    Far,
-}
-
-impl Nearness {
-    async fn of(url: &Url) -> Self {
-        if is_near(url) {
-            return Self::Near;
-        }
-        let host = url.host_str().unwrap_or_default();
-        let port = url.port_or_known_default().unwrap_or(443);
-        let found = timeout(Duration::from_secs(5), lookup_host((host, port))).await;
-        // Without an answer, the request won't work either, or it goes through a proxy.
-        let found = found.ok().and_then(io::Result::ok);
-        Self::of_all(found.into_iter().flatten().map(|address| address.ip()))
-    }
-
-    fn of_all(addresses: impl Iterator<Item = IpAddr>) -> Self {
-        let (near, far): (Vec<_>, Vec<_>) =
-            addresses.partition(|address| is_near_address(*address));
-        match (near.is_empty(), far.is_empty()) {
-            (true, _) => Self::Far,
-            (false, true) => Self::Near,
-            (false, false) => Self::Partly,
-        }
-    }
 }
