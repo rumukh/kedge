@@ -1,6 +1,9 @@
 //! Images that an answer names, as in `![A chart](out/chart.png)`.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 
@@ -63,7 +66,15 @@ impl Named {
 pub struct Finder {
     /// What nobody has looked at yet.
     text: String,
+    /// Whether an image starts in there.
+    has_mark: bool,
+    /// How long it has to be before another look is worth the time.
+    next_look: usize,
 }
+
+/// Up to here, the text is looked at after every paragraph. A longer one has to grow by a quarter in
+/// between, or a long list with an image in it would take more time with each line.
+const OFTEN: usize = 8_000;
 
 impl Finder {
     /// Takes the next piece of a text. Returns the places in it where images belong, and which.
@@ -71,15 +82,22 @@ impl Finder {
         let mut found = Vec::new();
         let mut place = 0;
         for line in piece.split_inclusive('\n') {
+            // The first half of a mark can be in the last piece.
+            let start = self.text.len().saturating_sub(1);
             self.text.push_str(line);
+            let mut new = self.text.as_bytes()[start..].windows(MARK.len());
+            self.has_mark = self.has_mark || new.any(|part| part == MARK.as_bytes());
             place += line.len();
-            if !self.ends_with_empty_line() || !self.may_have_images() {
+            let is_worth_it = self.has_mark && self.text.len() >= self.next_look;
+            if !is_worth_it || !self.ends_with_empty_line() {
                 continue;
             }
             let (is_done, images) = look(&self.text);
             if is_done {
-                self.text.clear();
+                *self = Self::default();
                 found.extend((!images.is_empty()).then_some((place, images)));
+            } else if self.text.len() > OFTEN {
+                self.next_look = self.text.len() + self.text.len() / 4;
             }
         }
         found
@@ -87,15 +105,11 @@ impl Finder {
 
     /// The text is complete. Returns the rest of its images.
     pub fn finish(&mut self) -> Vec<Named> {
-        let text = std::mem::take(&mut self.text);
-        match text.contains(MARK) {
-            true => look(&text).1,
+        let rest = std::mem::take(self);
+        match rest.has_mark {
+            true => look(&rest.text).1,
             false => Vec::new(),
         }
-    }
-
-    fn may_have_images(&self) -> bool {
-        self.text.contains(MARK)
     }
 
     fn ends_with_empty_line(&self) -> bool {
@@ -116,6 +130,7 @@ fn look(text: &str) -> (bool, Vec<Named>) {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut images: Vec<Named> = Vec::new();
+    let mut known = HashSet::new();
     let mut open: Option<Named> = None;
     let (mut depth, mut is_simple) = (0_usize, false);
     for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
@@ -142,7 +157,7 @@ fn look(text: &str) -> (bool, Vec<Named>) {
                 depth = depth.saturating_sub(1);
                 if end == TagEnd::Image
                     && let Some(image) = open.take()
-                    && images.iter().all(|it| it.address != image.address)
+                    && known.insert(image.address.clone())
                 {
                     images.push(image);
                 }
@@ -160,15 +175,15 @@ fn look(text: &str) -> (bool, Vec<Named>) {
 
 /// The address in the Markdown of an image.
 fn written(image: &str) -> String {
-    // It's behind the last of these marks, unless the title has another.
-    let addresses = image.rmatch_indices("](").filter_map(|(at, marks)| {
+    // What it shows can hardly have such a mark, but the title behind the address can.
+    let mut addresses = image.match_indices("](").filter_map(|(at, marks)| {
         let rest = image[at + marks.len()..].trim_start().strip_suffix(')')?;
         match rest.strip_prefix('<') {
             Some(rest) => rest.split('>').next(),
             None => rest.split_whitespace().next(),
         }
     });
-    addresses.last().unwrap_or_default().to_owned()
+    addresses.next().unwrap_or_default().to_owned()
 }
 
 /// Such as `https`. The letter of a drive isn't one.
@@ -262,6 +277,29 @@ mod tests {
             let letters: Vec<&str> = text.split_inclusive(|_| true).collect();
             assert_eq!(find(&letters), (shown, found), "{text:?}");
         }
+    }
+
+    /// Somebody waits for each of these answers.
+    #[test]
+    fn long_answers_dont_take_long() {
+        let begun = std::time::Instant::now();
+        let mut finder = Finder::default();
+        let list = format!("- ![A](a.png)\n{}", "\n- b\n".repeat(20_000));
+        let lines = list.split_inclusive('\n');
+        assert_eq!(lines.map(|line| finder.add(line).len()).sum::<usize>(), 0);
+        assert_eq!(show(&finder.finish()), ["A=a.png"]);
+        // Without any image.
+        let empty = "\n".repeat(200_000);
+        assert!(finder.add(&empty).is_empty());
+        let many: String = (0..20_000).map(|it| format!("![]({it}.png) ")).collect();
+        assert_eq!(look(&many).1.len(), 20_000);
+        let title = "](".repeat(50_000);
+        assert_eq!(
+            look(&format!("![](a.png \"{title}\")")).1[0].written,
+            "a.png"
+        );
+        let took = begun.elapsed();
+        assert!(took.as_secs() < 20, "{took:?}");
     }
 
     fn strings(texts: &[&str]) -> Vec<String> {

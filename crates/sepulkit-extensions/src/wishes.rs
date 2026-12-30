@@ -186,10 +186,11 @@ impl Outside {
         }
         if !asking.is_confirmed {
             let (access, folder) = (self.access.clone(), asking.folder.clone());
-            let command = (name.clone(), arguments.clone());
+            let command = (name.clone(), arguments.clone(), input.clone());
             // It looks at files.
             let why = tokio::task::spawn_blocking(move || {
-                access.why_ask(&command.0, &command.1, &folder)
+                let input = command.2.as_deref().unwrap_or_default();
+                access.why_ask(&command.0, &command.1, input, &folder)
             });
             let why = why.await;
             let why = why.unwrap_or_else(|_| Some("Sepulkit couldn't check this.".into()));

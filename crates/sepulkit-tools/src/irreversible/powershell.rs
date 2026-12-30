@@ -1,11 +1,20 @@
 //! Takes PowerShell scripts apart.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    mem,
+};
 
-use super::{Command, DEEPEST, Parameter, Piece, Reader, Step, Word, programs::split, walk::MOST};
+use super::{
+    Command, DEEPEST, Open, Parameter, Piece, Reader, Step, Word, close, programs::split,
+    walk::MOST,
+};
 
 pub fn parse(script: &str, depth: usize) -> Vec<Step> {
-    Parser::new(script, depth).steps(None)
+    let mut parser = Parser::new(script, depth);
+    let mut steps = parser.steps(None);
+    parser.reader.admit(&mut steps);
+    steps
 }
 
 /// What a value in front of a pipe stands for.
@@ -13,6 +22,9 @@ pub const WRITE: &str = "write-output";
 
 /// The program of `& { ... } arguments`, which runs the block like a function.
 pub const CALL: &str = "&";
+
+/// Instead of the name of an entry in a table, this stands for any of them.
+pub const ANY: &str = "*";
 
 /// In front of the name of a variable that also counts outside of the current function.
 pub const SHARED: &str = "script:";
@@ -85,6 +97,12 @@ impl<'a> Parser<'a> {
     /// Up to `end`, or to the end of the script.
     fn steps(&mut self, end: Option<char>) -> Vec<Step> {
         let mut steps = Vec::new();
+        // What only runs if there was a folder, or if something else has failed: `cd a && b || c`
+        let mut open: Vec<Open> = Vec::new();
+        let mut is_next = false;
+        let mut was_fallback = false;
+        // Whether something in front of the last one can fail.
+        let mut is_unsure = false;
         self.reader.depth += 1;
         if self.reader.depth > DEEPEST {
             self.reader.give_up();
@@ -99,13 +117,41 @@ impl<'a> Parser<'a> {
                 break;
             }
             let start = self.reader.at;
-            if !self.reader.eat("&&") && !matches!(next, ';' | '|' | ')' | '}' | ',') {
+            let is_fallback = self.reader.eat("||");
+            if is_fallback || self.reader.eat("&&") {
+                is_next = true;
+                let goes = steps.last().is_some_and(Step::goes);
+                let is_after_going = is_fallback && is_unsure && goes;
+                is_unsure |= !goes;
+                if is_after_going {
+                    // Behind `a && cd b ||`, the shell is where it was before.
+                    steps.insert(steps.len() - 1, Step::Maybe(Vec::new()));
+                }
+                if is_fallback || was_fallback {
+                    close(&mut open, &mut steps);
+                }
+                if is_after_going {
+                    open.push((steps.len(), Step::Else));
+                } else if is_fallback {
+                    open.push((steps.len(), Step::Maybe));
+                } else if steps.last().is_some_and(Step::goes) {
+                    open.push((steps.len(), Step::Went));
+                }
+                was_fallback = is_fallback;
+            } else if !matches!(next, ';' | '|' | ')' | '}' | ',') {
+                if !is_next {
+                    close(&mut open, &mut steps);
+                    was_fallback = false;
+                    is_unsure = false;
+                }
+                is_next = false;
                 self.statement(&mut steps);
             }
             if self.reader.at == start {
                 self.reader.next();
             }
         }
+        close(&mut open, &mut steps);
         self.reader.depth -= 1;
         steps
     }
@@ -116,6 +162,7 @@ impl<'a> Parser<'a> {
             self.reader.eat_while(is_name);
             self.skip_lines();
         }
+        let is_else = self.is_at("elseif") || self.is_at("else");
         if ["if", "elseif", "else"]
             .iter()
             .any(|word| self.eat_word(word))
@@ -130,10 +177,21 @@ impl<'a> Parser<'a> {
                 self.skip_lines();
             }
             if self.reader.eat("{") {
-                steps.push(Step::Maybe(self.steps(Some('}'))));
+                let branch = self.steps(Some('}'));
+                steps.push(match is_else {
+                    true => Step::Else(branch),
+                    false => Step::Maybe(branch),
+                });
             }
             return;
         }
+        if self.eat_word("switch") {
+            return self.switch(steps);
+        }
+        let may_not_run = ["try", "catch", "while"]
+            .iter()
+            .any(|word| self.is_at(word));
+        let is_try = self.is_at("try");
         if AROUND.iter().any(|word| self.eat_word(word)) {
             self.skip_spaces();
             // The type of a `catch`.
@@ -144,6 +202,17 @@ impl<'a> Parser<'a> {
             // The condition. The block after it is a statement of its own.
             if self.reader.eat("(") {
                 steps.extend(self.steps(Some(')')));
+            }
+            self.skip_lines();
+            if may_not_run && self.reader.eat("{") {
+                let mut inside = self.steps(Some('}'));
+                if is_try && !inside.is_empty() {
+                    // Only the rest doesn't run after something has failed.
+                    steps.push(inside.remove(0));
+                }
+                if !inside.is_empty() {
+                    steps.push(Step::Maybe(inside));
+                }
             }
             return;
         }
@@ -186,7 +255,9 @@ impl<'a> Parser<'a> {
                 .eat_while(|char| !ends_statement(char) && char != '{');
             self.skip_lines();
             if self.reader.eat("{") {
-                self.steps(Some('}'));
+                // Nobody knows which methods run. A function that isn't called is looked at in the end.
+                let body = self.steps(Some('}'));
+                steps.push(Step::Function(String::new(), body.into()));
             }
             return;
         }
@@ -203,8 +274,55 @@ impl<'a> Parser<'a> {
             return;
         }
         let commands = self.pipeline();
-        if !commands.is_empty() {
-            steps.push(Step::Pipeline(commands));
+        if commands.is_empty() {
+            return;
+        }
+        let step = Step::Pipeline(commands);
+        let is_job = self.reader.starts_with("&") && !self.reader.starts_with("&&");
+        // `cd a &` runs in a process of its own.
+        steps.push(match is_job && self.reader.eat("&") {
+            true => Step::Scope(vec![step]),
+            false => step,
+        });
+    }
+
+    /// `switch -Regex (value) { a { ... } default { ... } }`, after the first word.
+    fn switch(&mut self, steps: &mut Vec<Step>) {
+        self.skip_spaces();
+        self.reader
+            .eat_while(|char| !matches!(char, '(' | '{') && !ends_line(char));
+        if self.reader.eat("(") {
+            let value = output(self.steps(Some(')')));
+            steps.push(Step::Assign(String::new(), vec![value]));
+        }
+        self.skip_lines();
+        if !self.reader.eat("{") {
+            return;
+        }
+        let mut is_first = true;
+        loop {
+            self.skip_lines();
+            let start = self.reader.at;
+            match self.reader.peek() {
+                None => return,
+                Some('}') => {
+                    self.reader.next();
+                    return;
+                }
+                Some('{') => {
+                    self.reader.next();
+                    let branch = self.steps(Some('}'));
+                    steps.push(match mem::take(&mut is_first) {
+                        true => Step::Maybe(branch),
+                        false => Step::Else(branch),
+                    });
+                }
+                // What it's compared with.
+                Some(_) => drop(self.operand()),
+            }
+            if self.reader.at == start {
+                self.reader.next();
+            }
         }
     }
 
@@ -357,16 +475,32 @@ impl<'a> Parser<'a> {
         let is_text = matches!(&*values, [value] if value.pieces.iter().all(|piece| {
             matches!(piece, Piece::Text(_) | Piece::Variable(_))
         }));
+        // Only one variable gets the value itself, and the others get it from that one. Within each
+        // other, copies would grow without end.
+        let mut left = Vec::from([values]);
         for (names, before) in assigned.into_iter().rev() {
             // `$a, $b = 1, 2`
-            let is_pairwise = names.len() > 1 && names.len() == values.len();
+            if let [all] = &mut *left
+                && all.len() == names.len()
+            {
+                left = all.drain(..).map(|value| vec![value]).collect();
+            }
+            let mut set = Vec::new();
             for (at, name) in names.into_iter().take(MOST).enumerate() {
-                let mut values = if is_pairwise {
-                    vec![values[at].clone()]
-                } else {
-                    values.clone()
-                };
                 let itself = Piece::Variable(name.trim_start_matches(SHARED).into());
+                let get = |piece: &Piece| {
+                    vec![Word {
+                        pieces: vec![piece.clone()],
+                        is_quoted: false,
+                    }]
+                };
+                let mut values = match left.get_mut(at) {
+                    Some(values) => {
+                        set.push(get(&itself));
+                        mem::take(values)
+                    }
+                    None => set.first().cloned().unwrap_or_default(),
+                };
                 match (before, &mut *values) {
                     (Before::Goes, _) if is_text => {
                         self.texts.insert(name.clone());
@@ -385,20 +519,28 @@ impl<'a> Parser<'a> {
                 }
                 steps.push(Step::Assign(name, values));
             }
+            // Together again, for the variables in front of these.
+            left = vec![set.concat()];
         }
     }
 
     /// What's after a `=`: the output of a whole structure, of commands, or an expression.
     fn value(&mut self, steps: &mut Vec<Step>) -> Vec<Word> {
         self.skip_lines();
-        if self.is_at("if") || self.is_at("foreach") {
+        let has_output = ["if", "foreach", "switch", "try"];
+        if has_output.iter().any(|word| self.is_at(word)) {
             // The variable gets what's written in there.
             let mut inner = Vec::new();
             loop {
                 self.statement(&mut inner);
                 let end = self.reader.at;
                 self.skip_lines();
-                if !self.is_at("else") && !self.is_at("elseif") {
+                if self.reader.starts_with("{") {
+                    // The block after `try`.
+                    continue;
+                }
+                let goes_on = ["else", "elseif", "catch", "finally"];
+                if !goes_on.iter().any(|word| self.is_at(word)) {
                     self.reader.at = end;
                     return vec![output(inner)];
                 }
@@ -730,10 +872,14 @@ impl<'a> Parser<'a> {
             } else if rest.starts_with(['*', '/', '%', '=', '<', '?', ':'])
                 || start.0 == Some('-') && start.1 != Some('>')
             {
-                // Other operators, such as `-join`. What comes out is anyone's guess.
                 if self.eat('-') {
-                    self.reader.eat_while(char::is_alphanumeric);
+                    let operator = self.reader.eat_while(char::is_alphanumeric);
+                    if operator.eq_ignore_ascii_case("f") {
+                        current = self.formatted(current);
+                        continue;
+                    }
                 }
+                // Other operators, such as `-join`. What comes out is anyone's guess.
                 let sign = self.reader.eat_while(|char| "*/%=<?:.".contains(char));
                 if sign.ends_with('=') {
                     // `[a]::b = c` runs a command.
@@ -758,6 +904,43 @@ impl<'a> Parser<'a> {
                 return current;
             }
         }
+    }
+
+    /// `'{0}\{1}' -f $a, $b`, after the operator.
+    fn formatted(&mut self, format: Word) -> Word {
+        let mut values = Vec::new();
+        loop {
+            self.skip_lines();
+            values.push(Some(self.term()));
+            self.skip_spaces();
+            if !self.reader.eat(",") {
+                break;
+            }
+        }
+        let mut word = Word {
+            pieces: Vec::new(),
+            is_quoted: true,
+        };
+        for piece in format.pieces {
+            let Piece::Text(text) = &piece else {
+                word.pieces.push(piece);
+                continue;
+            };
+            let mut rest = &**text;
+            while let Some((before, after)) = rest.split_once('{') {
+                word.pieces.push(Piece::Text(before.into()));
+                let (place, after) = after.split_once('}').unwrap_or((after, ""));
+                let number = place.split([',', ':']).next().unwrap_or_default();
+                let number = number.trim().parse::<usize>().ok();
+                // Only once, because copies within each other would grow without end.
+                let value = number.and_then(|number| values.get_mut(number)?.take());
+                let value = value.unwrap_or_else(|| unknown([]));
+                word.pieces.extend(value.pieces);
+                rest = after;
+            }
+            word.pieces.push(Piece::Text(rest.into()));
+        }
+        word
     }
 
     /// One operand of an expression.
@@ -851,7 +1034,9 @@ impl<'a> Parser<'a> {
         if let Some(quote @ ('\'' | '"')) = self.peek() {
             let text = self.lines_until(quote);
             if quote == '"' {
-                Parser::new(text, self.reader.depth).quoted(&mut word, None);
+                let mut inner = Parser::new(text, self.reader.depth);
+                inner.quoted(&mut word, None);
+                self.reader.problem = self.reader.problem.or(inner.reader.problem);
             } else {
                 word.pieces.push(Piece::Text(text.into()));
             }
@@ -982,7 +1167,24 @@ impl<'a> Parser<'a> {
             let rest = self.reader.rest();
             if rest.starts_with('[') {
                 // One of the values.
+                let start = self.reader.at + 1;
                 self.eat_brackets();
+                let key = self.reader.text.get(start..self.reader.at - 1);
+                let key = key.unwrap_or_default().trim();
+                let name = key.trim_matches(['\'', '"']);
+                let is_number = name.starts_with(|char: char| char.is_ascii_digit() || char == '-');
+                if let [Piece::Variable(of)] = &*word.pieces
+                    && !is_number
+                    && !key.is_empty()
+                {
+                    let is_name = name.len() < key.len() && !name.contains('$');
+                    let name = if is_name {
+                        name.to_lowercase()
+                    } else {
+                        ANY.into()
+                    };
+                    word.pieces = vec![Piece::Member(of.clone(), name)];
+                }
                 continue;
             }
             let is_static = rest.starts_with("::");
@@ -1012,6 +1214,7 @@ impl<'a> Parser<'a> {
                     self.reader.give_up();
                 }
                 let mut words = Vec::new();
+                let mut command = Command::default();
                 loop {
                     self.skip_lines();
                     match self.reader.peek() {
@@ -1022,6 +1225,11 @@ impl<'a> Parser<'a> {
                         }
                         Some(',') => {
                             self.reader.next();
+                        }
+                        // `$x.ForEach({ ... })`
+                        Some('{') => {
+                            self.reader.next();
+                            command.blocks.push(self.steps(Some('}')));
                         }
                         Some(_) => {
                             let start = self.reader.at;
@@ -1034,7 +1242,6 @@ impl<'a> Parser<'a> {
                 }
                 self.reader.depth -= 1;
                 // It's like a command, with the object as its first argument.
-                let mut command = Command::default();
                 if is_static {
                     let class = word.as_text().unwrap_or_default();
                     command.words.push(Word::text(format!("{class}::{name}")));
@@ -1260,7 +1467,10 @@ mod tests {
     #[test]
     fn commands_are_told_apart() {
         check("a b -c d", "a b -c d");
-        check("a; b && c || d\ne | f |\n g", "a\nb\nc\nd\ne | f | g");
+        check(
+            "a; b && c || d\ne | f |\n g",
+            "a\nb\nc\nmaybe {d}\ne | f | g",
+        );
         check("a `\n  b # c; d\ne <# f\n g #> h", "a b\ne h");
         // A lone `\r` is as good as any other line end.
         for end in ["\r", "\r\n"] {
@@ -1369,9 +1579,13 @@ mod tests {
         );
         check(
             "$a, $b = 1; $c = $d = 2; $x += 3",
-            "a = 1\nb = 1\nd = 2\nc = 2\nx = $x 3",
+            "a = 1\nb = $a\nd = 2\nc = $d\nx = $x 3",
         );
         check("$a, $b = 1, $c", "a = 1\nb = $c");
+        check(
+            "$a, $b = $c, $d = $env:E, $f = (g), 1; $h = $i += 2",
+            "env:e = $(g)\nf = 1\nc = $env:e\nd = $f\na = $c\nb = $d\ni = $i 2\nh = $i",
+        );
         check(
             "[a]::b = c d; $e.f() += g; $h = i && j k; $l = 'm' > n",
             "write-output ?{$(c d)}\nwrite-output ?{$(.f $e) $(g)}\nj k\nh = $(i)\n\
@@ -1401,6 +1615,32 @@ mod tests {
             "write-output ? | c\nwrite-output ?{$a}",
         );
         check("1 + $a - $b + $c * 2", "write-output ?{1$a $b $c 2}");
+        check(
+            "rm ('{0}\\{1,2}{0}{x' -f $a, 'b'); '{0}' -f 'c' | d",
+            "rm $(write-output $a\\b??)\nwrite-output c | d",
+        );
+        check(
+            "$a['b'].c; $a[\"$b\"], $a[$b], $a[0], $a[",
+            "write-output ?{$a.b}\nwrite-output $a.* $a.* $a $a",
+        );
+    }
+
+    /// Within each other, copies would soon take up all memory.
+    #[test]
+    fn nothing_is_there_more_than_once() {
+        for (start, end) in [
+            ("$a = $b = (", ")"),
+            ("$a, $b = $c, $d = (", "), 1"),
+            ("$a, $b = (", ")"),
+            ("'{0}{0}' -f (", ")"),
+            ("$a = @{ b = $c = $d = (", ") }"),
+        ] {
+            let size = |levels: usize| {
+                let script = format!("{}x{}", start.repeat(levels), end.repeat(levels));
+                format!("{:?}", parse(&script, 0)).len()
+            };
+            assert!(size(12) < 3 * size(6), "{start}");
+        }
     }
 
     #[test]
@@ -1426,7 +1666,7 @@ mod tests {
         check(
             "[x]@{ a = b c; 'd' = 1\n e={ f }; g = if ($h) { i } else { j } } | k",
             "write-output @{a=$(b c); d=1; e=$({f}); \
-             g=$( = $(write-output $h); maybe {i}; maybe {j})} | k",
+             g=$( = $(write-output $h); maybe {i}; else {j})} | k",
         );
         check("$a = @{ b = 1 }; c @a", "a = @{b=1}\nc $a");
         check("a (b", "a $(b)");
@@ -1449,21 +1689,25 @@ mod tests {
             "(a)::b; (c)::d(e)",
             "write-output ?{$(a)}\nwrite-output $(::d $(c) e)",
         );
+        check(
+            "(a).ForEach({ rm $_ }).Where({ b }, 'First') | c",
+            "write-output $(.Where $(.ForEach $(a) {rm $_}) First {b}) | c",
+        );
     }
 
     #[test]
     fn structures_are_transparent() {
         check(
             "if (a) { b } elseif (c)\n{ d } else { e }; f",
-            " = $(a)\nmaybe {b}\n = $(c)\nmaybe {d}\nmaybe {e}\nf",
+            " = $(a)\nmaybe {b}\n = $(c)\nelse {d}\nelse {e}\nf",
         );
         check(
             "$a = if (b) { 'c' }\nelse if (d) { e } else { f }\ng",
-            "a = $( = $(b); maybe {write-output c};  = $(d); maybe {e}; maybe {f})\ng",
+            "a = $( = $(b); maybe {write-output c};  = $(d); else {e}; else {f})\ng",
         );
         check(
             "$a = foreach ($b in c) { d }; $e = try { f } catch { g }; h",
-            "a = $(for b = $(c) {d})\ne = ?\nf\ng\nh",
+            "a = $(for b = $(c) {d})\ne = $(f; maybe {g})\nh",
         );
         check(
             "foreach ($x in 'a', $b) { rm $x }; c",
@@ -1477,7 +1721,15 @@ mod tests {
             "for ($i = 0; $i -lt 3; $i++) { a }",
             "i = 0\nwrite-output ?{$i 3}\nwrite-output $i\na",
         );
-        check("try { a } catch [X] { b } finally { c }", "a\nb\nc");
+        check("try { a } catch [X] { b } finally { c }", "a\nmaybe {b}\nc");
+        check(
+            "try { cd a; b } catch { c }; d",
+            "cd a\nmaybe {b}\nmaybe {c}\nd",
+        );
+        check(
+            "cd a && b && c; d\nsl e && f",
+            "cd a\nwent {b; c}\nd\nsl e\nwent {f}",
+        );
         check(
             "function f([string]$p = $x, $q) { rm $p }; f x",
             "f() {param p=$x q; rm $p}\nf x",
@@ -1491,14 +1743,14 @@ mod tests {
             "f() {param p; a}",
         );
         check(
-            "switch ($a) { 'x' { b } default { c } }",
-            "write-output $a\nwrite-output x default {b} {c}",
+            "switch -Regex ($a) { '^x' { b } $y { c }\n default { d } }; e",
+            " = $(write-output $a)\nmaybe {b}\nelse {c}\nelse {d}\ne",
         );
         check("gci | % { rm $_ } | ? Name", "gci | % {rm $_} | ? Name");
         check("return a; exit 1", "a\nwrite-output 1");
-        check(":a while (b) { c; continue a }", "b\nc\na");
-        check("using module a; b\nclass c { d }; e", "b\ne");
-        check("a & . b; c &. d; e &&. f", "a\nb\nc\nd\ne\nf");
+        check(":a while (b) { c; continue a }", "b\nmaybe {c; a}");
+        check("using module a; b\nclass c { d }; e", "b\n() {d}\ne");
+        check("a & . b; c &. d; e &&. f", "(a)\nb\n(c)\nd\ne\nf");
         check("$i++\na\n$i--; b", "write-output $i\na\nwrite-output $i\nb");
     }
 }
