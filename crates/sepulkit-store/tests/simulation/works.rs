@@ -44,6 +44,10 @@ pub struct Works {
     older: HashSet<PromptId>,
     /// Since the user has stopped it, other agents have asked for these.
     since_stop: HashSet<PromptId>,
+    /// And the user has said these.
+    answers: HashSet<PromptId>,
+    /// What others had written for a turn that the user was just stopping, and then they've sent it themselves.
+    claimed: HashSet<PromptId>,
     /// Somebody has steered the last turn, and this was its work.
     steered: Option<Work>,
 
@@ -54,7 +58,7 @@ pub struct Works {
     taken_over: HashSet<PromptId>,
     /// The last turn here came to an end before it was done, and the user hasn't said anything since then.
     has_just_ended: Work,
-    /// Whoever has said how it goes on here since the last stop.
+    /// Somebody has written this after a stop or a failure, so it comes before all others.
     first: Option<PromptId>,
 }
 
@@ -76,6 +80,7 @@ impl Works {
     pub fn of_prompt(&self, prompt: &Prompt) -> Work {
         let task = prompt.ended.as_ref().map(|it| it.what.call);
         match task.or(prompt.silent) {
+            _ if self.claimed.contains(&prompt.id) => None,
             Some(call) => self.of_task(call),
             None => self.owner(self.set_aside.get(&prompt.id).copied().or(prompt.work)),
         }
@@ -123,8 +128,12 @@ impl Works {
         prompt.is_some_and(|it| !it.from_agent && self.of_prompt(it).is_none())
     }
 
+    /// Whether the user has said how it goes on since they've stopped the turn.
     fn has_answer(&self) -> bool {
-        self.first.is_some_and(|first| self.is_from_user(first))
+        let notes = self.waiting.iter().filter(|it| it.delivery.is_note());
+        let notes: HashSet<PromptId> = notes.map(|it| it.id).collect();
+        let mut answers = self.answers.difference(&notes);
+        answers.any(|it| self.is_from_user(*it))
     }
 
     pub fn saved(&mut self, record: &Record) {
@@ -154,14 +163,11 @@ impl Works {
                 self.goes_on_with(self.of_turn());
                 self.has_just_ended = None;
                 self.since_stop.clear();
+                self.answers.clear();
                 (self.is_running, self.is_stopping) = (true, false);
             }
             Record::StopWanted { goes_on, .. } => {
                 (self.is_stopping, self.goes_on) = (!goes_on, *goes_on);
-                if !goes_on {
-                    // Whatever somebody has said before is about something else.
-                    self.first = None;
-                }
             }
             Record::TurnEnded { end, .. } => self.ended(end),
             Record::CallEnded(ended) if ended.background.is_some() => {
@@ -210,17 +216,23 @@ impl Works {
             Some(place) => self.waiting[place] = prompt.clone(),
             None => self.waiting.push(prompt.clone()),
         }
+        let is_note = prompt.delivery.is_note();
+        let is_stopping = self.is_running && self.is_stopping;
+        if is_stopping && !prompt.from_agent && !is_note && self.of_prompt(prompt) == self.of_turn()
+        {
+            self.claimed.insert(prompt.id);
+        }
         let work = self.of_prompt(prompt);
         let why = work.and_then(|work| self.broken_off.get(&work).copied());
         // If this is where a run has begun, only the user can go on with it after a stop.
         if prompt.from_agent && !self.is_from_here(work) {
-            if self.is_running && self.is_stopping && work == self.of_turn() {
+            if is_stopping && work == self.of_turn() {
                 self.since_stop.insert(prompt.id);
             } else if let Some(turn) = self.paused_by.filter(|_| work.is_none()) {
                 self.lets_in(&HashSet::from([prompt.id]), None, turn);
             }
         }
-        if prompt.delivery.is_note() {
+        if is_note {
             self.first.take_if(|first| *first == prompt.id);
             let is_about_task = prompt.ended.is_some() || prompt.silent.is_some();
             if prompt.delivery == Delivery::Wake && !is_about_task && work.is_some() {
@@ -234,8 +246,10 @@ impl Works {
             return;
         }
         let is_from_user = !prompt.from_agent && (work.is_none() || is_stopped);
-        let mut comes_first =
-            self.is_broken_off(work) || is_from_user && self.is_stopping && self.is_running;
+        if is_stopping && is_from_user {
+            self.answers.insert(prompt.id);
+        }
+        let mut comes_first = self.is_broken_off(work) || is_from_user && is_stopping;
         self.goes_on_with(work);
         if is_from_user {
             self.goes_on_with(None);
@@ -247,7 +261,8 @@ impl Works {
             comes_first |= !theirs.is_empty();
             theirs.into_iter().for_each(|work| self.taken_over(work));
         }
-        if comes_first && (is_from_user || !self.has_answer()) {
+        let is_users = self.first.is_some_and(|first| self.is_from_user(first));
+        if comes_first && (is_from_user || !is_users) {
             self.first = Some(prompt.id);
         }
     }
@@ -277,6 +292,7 @@ impl Works {
         self.waits_no_more(turn);
         self.has_just_ended = None;
         self.since_stop.clear();
+        self.answers.clear();
         (self.turn, self.id) = (work, Some(turn));
         (self.is_running, self.is_stopping, self.goes_on) = (true, false, false);
     }
@@ -294,12 +310,6 @@ impl Works {
             }
 
             (TurnEnd::Refused | TurnEnd::Failed(_), _) => {
-                // Somebody had said that before, and wanted it after this.
-                let mut waiting = self.waiting.iter();
-                let first = waiting.find(|it| Some(it.id) == self.first);
-                if first.is_some_and(|it| self.of_prompt(it) == work) {
-                    self.first = None;
-                }
                 let is_outage = matches!(end, TurnEnd::Failed(it) if it.kind.is_outage());
                 match work {
                     None => self.paused_by = Some(id),
@@ -329,6 +339,12 @@ impl Works {
                     self.lets_in(&new, None, id);
                 }
             }
+        }
+        // It was written before that, so it's no word about it.
+        let mut waiting = self.waiting.iter();
+        let first = waiting.find(|it| Some(it.id) == self.first);
+        if first.is_some_and(|it| self.is_broken_off(self.of_prompt(it))) {
+            self.first = None;
         }
     }
 }

@@ -753,6 +753,78 @@ fn a_word_from_before_a_stop_is_no_answer_to_it() {
     }
 }
 
+/// The user has said what comes first here, and then they stop an automation so that it begins. That's no reason to
+/// ask them once more, and nothing gets in before it.
+#[test]
+fn a_stopped_run_changes_nothing_about_what_the_user_has_said() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "build", Delivery::Queue)).unwrap();
+    rig.ask();
+    rig.send(say(2, "Deploy it", Delivery::Queue)).unwrap();
+    rig.send(Input::Stop { turn: id(1) }).unwrap();
+    rig.send(run(3, "test")).unwrap();
+    rig.send(run(4, "remind")).unwrap();
+    rig.send(say(5, "Fix it first", Delivery::Queue)).unwrap();
+    rig.ask();
+    rig.send(Input::Stop { turn: id(3) }).unwrap();
+    assert_eq!(rig.hears(), "User: Fix it first");
+}
+
+/// A phone hasn't got the answer, so it sends the prompt once more. By then, that waits for the user.
+#[test]
+fn a_prompt_that_only_comes_twice_brings_nothing_back() {
+    let mut rig = Rig::new();
+    let deploy = || say(2, "Deploy it", Delivery::Queue);
+    rig.send(say(1, "build", Delivery::Queue)).unwrap();
+    let (request, _) = rig.ask();
+    rig.send(deploy()).unwrap();
+    let error = error(ModelErrorKind::SignInNeeded, None);
+    rig.send(Input::ReplyFailed { request, error }).unwrap();
+    assert_eq!(rig.send(deploy()), Ok(Taken::Already));
+    let report = agent_says(None, 3, "My part is done", Delivery::Queue);
+    rig.send(report).unwrap();
+    assert_eq!(rig.hears(), "User: My part is done");
+    assert_eq!(rig.send(deploy()), Ok(Taken::Already));
+    assert_eq!(rig.agent.turn(), None);
+}
+
+/// A phone has let a run go on that had failed, and then it's lost. What the user has written for later says nothing
+/// about that.
+#[test]
+fn a_lost_device_hands_nothing_over() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "build", Delivery::Queue)).unwrap();
+    rig.ask();
+    rig.send(Input::Stop { turn: id(1) }).unwrap();
+    rig.send(run(2, "test")).unwrap();
+    rig.leave(Background::Task);
+    let (request, _) = rig.ask();
+    let error = error(ModelErrorKind::SignInNeeded, None);
+    rig.send(Input::ReplyFailed { request, error }).unwrap();
+    rig.send_by(Some(LOST), Input::Resume { turn: id(2) });
+    rig.send(say(3, "Pack it", Delivery::Queue)).unwrap();
+    rig.take_back(LOST);
+    assert_eq!(rig.agent.background()[0].work, Some(id(2)));
+}
+
+/// A run is stopping, and the user sends what another agent had written for it. That's their word, as if it had
+/// stopped already.
+#[test]
+fn whatever_the_user_sends_during_a_stop_comes_after_it() {
+    let mut rig = Rig::new();
+    rig.send(run(1, "test")).unwrap();
+    rig.reply(vec![call("shell", "{\"n\":1}")]);
+    let test = rig.check(false, None);
+    rig.runs();
+    let report = say_for(1, 2, "One is red", Delivery::Queue);
+    rig.send(report).unwrap();
+    rig.send(Input::Stop { turn: id(1) }).unwrap();
+    rig.send(Input::StartPrompt(id(2))).unwrap();
+    rig.ran(test, outcome("Stopped.", true));
+    assert_eq!(rig.agent.turn(), Some(id(2)));
+    assert_eq!(rig.agent.work_of_turn(), Some(None));
+}
+
 /// What the user has written waits for them after a failure, too. Only what other agents want after that starts.
 #[test]
 fn another_agent_brings_nothing_back_after_a_failure() {

@@ -309,6 +309,7 @@ impl<'a> Adoption<'a> {
             by: Vec::new(),
             older: Vec::new(),
             later: Vec::new(),
+            answers: Vec::new(),
         });
         Stretch {
             // Clients don't show this one. The next request starts another one, which has the

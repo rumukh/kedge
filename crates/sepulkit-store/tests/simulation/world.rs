@@ -622,7 +622,22 @@ impl<D: Disk> World<D> {
             Input::Lift { work } => Some((*work, false)),
             _ => None,
         };
+        // Its answer may have got lost. Whose work it is can have changed by then.
+        let comes_twice = match &input {
+            Input::Prompt(prompt) => agent.waiting().iter().any(|it| {
+                let work = it.work;
+                let same = Prompt {
+                    by,
+                    work,
+                    ..prompt.clone()
+                };
+                *it == same
+            }),
+            _ => false,
+        };
         let output = host.session.handle(by, now, input);
+        let is_fine = !comes_twice || output.answer == Ok(Taken::Already);
+        assert!(is_fine, "it has only come twice");
         if let Some((work, halts)) = halts.filter(|_| output.answer == Ok(Taken::Done)) {
             self.checks.halts(work, halts);
         }

@@ -203,6 +203,9 @@ pub(super) struct RunningTurn {
     /// after it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub later: Vec<PromptId>,
+    /// What the user has said since then. As long as one of these is there, it's clear how it goes on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<PromptId>,
 }
 
 impl RunningTurn {
@@ -624,6 +627,7 @@ impl State {
                     by: by.into_iter().collect(),
                     older,
                     later: Vec::new(),
+                    answers: Vec::new(),
                 });
                 self.carried.failed = None;
                 self.carried.streak = Streak::default();
@@ -641,10 +645,6 @@ impl State {
             }
             Record::TurnResumed { turn, by } => self.resume(*turn, *by, at),
             Record::StopWanted { goes_on, .. } => {
-                if !goes_on {
-                    // What the user has said before that is no answer to it.
-                    self.carried.next = None;
-                }
                 if let Some(turn) = &mut self.carried.turn {
                     turn.is_taken_back |= *goes_on && turn.stop.is_none();
                     turn.stop.get_or_insert(at);
@@ -806,7 +806,10 @@ impl State {
         let why = prompt.work.and_then(|work| carried.why(work));
         let is_stopped = why == Some(Why::Stopped);
         let is_note = prompt.delivery.is_note();
-        if why == Some(Why::TakenOver) || is_stopped && !prompt.from_agent && !is_note {
+        let stopping = carried.turn.as_ref().filter(|turn| turn.is_stopped());
+        let is_stopping = stopping.is_some();
+        let ends = stopping.is_some_and(|turn| turn.work == prompt.work);
+        if why == Some(Why::TakenOver) || (is_stopped || ends) && !prompt.from_agent && !is_note {
             prompt.work = None;
         }
         if let Some(turn) = &mut carried.turn {
@@ -827,12 +830,14 @@ impl State {
             && prompt
                 .work
                 .is_none_or(|work| !self.known.contains_key(&work));
-        if let Some(turn) = carried.turn.as_mut().filter(|turn| turn.is_stopped())
-            && is_new
-            && turn.work == prompt.work
-            && !turn.later.contains(&prompt.id)
-        {
-            turn.later.push(prompt.id);
+        if let Some(turn) = carried.turn.as_mut().filter(|turn| turn.is_stopped()) {
+            let since_stop = match prompt.is_from_user() && !is_note {
+                true => Some(&mut turn.answers),
+                false => (is_new && turn.work == prompt.work).then_some(&mut turn.later),
+            };
+            if let Some(all) = since_stop.filter(|all| !all.contains(&prompt.id)) {
+                all.push(prompt.id);
+            }
         }
         if let Some(turn) = carried.paused_by
             && is_new
@@ -857,7 +862,6 @@ impl State {
         }
         // Whoever sends a prompt while the agent has stopped wants to go on with this one, and so does the user
         // while it's about to.
-        let is_stopping = carried.turn.as_ref().is_some_and(RunningTurn::is_stopped);
         let mut comes_first =
             carried.is_broken_off(prompt.work) || is_stopping && prompt.is_from_user();
         carried.go_on_with(prompt.work);
@@ -865,15 +869,21 @@ impl State {
             comes_first |= carried.take_over();
         }
         // But what the user has said about that comes before all others.
-        let is_answered = self.is_answered();
-        if comes_first && (prompt.is_from_user() || !is_answered) {
+        let is_users = self.next().is_some_and(Prompt::is_from_user);
+        if comes_first && (prompt.is_from_user() || !is_users) {
             self.carried.next = Some(prompt.id);
         }
     }
 
-    /// Whether the user has said already what comes next.
-    fn is_answered(&self) -> bool {
-        self.next().is_some_and(Prompt::is_from_user)
+    /// Whether the user has said how it goes on since they've stopped the turn.
+    pub fn is_answered(&self) -> bool {
+        let Some(turn) = &self.carried.turn else {
+            return false;
+        };
+        let is_answer = |it: &Prompt| {
+            it.is_from_user() && !it.delivery.is_note() && turn.answers.contains(&it.id)
+        };
+        self.carried.waiting.iter().any(is_answer)
     }
 
     fn stop_waiting(&mut self, id: PromptId) {
@@ -923,13 +933,13 @@ impl State {
             by: by.into_iter().collect(),
             older: failed.map(|failed| failed.older).unwrap_or_default(),
             later: Vec::new(),
+            answers: Vec::new(),
         });
     }
 
     fn end_turn(&mut self, end: &TurnEnd) {
         let steers = self.next_steering().map(|prompt| prompt.work);
         let is_answered = self.is_answered();
-        let work_of_next = self.next().map(|prompt| prompt.work);
         let carried = &mut self.carried;
         let turn = carried.turn.take();
         // The next one takes over in the middle, so what went wrong still matters, and nobody has
@@ -967,8 +977,6 @@ impl State {
                 }
             },
             TurnEnd::Refused | TurnEnd::Failed(_) => {
-                // The user has written that before, so they don't know of this.
-                carried.next.take_if(|_| work_of_next == Some(work));
                 match work {
                     Some(work) => carried.remember(work, Why::Failed),
                     None => carried.pause_with(turn.as_ref()),
@@ -988,6 +996,11 @@ impl State {
             }),
             _ => None,
         };
+        // Whoever has written it didn't know of this. So it waits like all others of its work.
+        let is_held = |next: &Prompt| self.carried.is_broken_off(next.work);
+        if self.next().is_some_and(is_held) {
+            self.carried.next = None;
+        }
     }
 
     /// When the model's memory began, if others were asked since then and the model hasn't said

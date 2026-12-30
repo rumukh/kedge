@@ -748,7 +748,12 @@ impl Agent {
             return Err(Refusal::Empty);
         }
         if let Some(waiting) = self.find_waiting(prompt.id) {
-            if *waiting == prompt {
+            // Whose work it is may be different by now. If it only comes twice, that says nothing new.
+            let known = Prompt {
+                work: prompt.work,
+                ..waiting.clone()
+            };
+            if known == prompt {
                 return Ok(Taken::Already);
             }
             let (id, before) = (prompt.id, waiting.delivery);
@@ -838,7 +843,7 @@ impl Agent {
     fn take_back(&mut self, fx: &mut Effects, grants: &[GrantId]) -> Taken {
         let is_lost = |by: &mut Option<GrantId>| by.is_some_and(|by| grants.contains(&by));
         self.live.allows_all.take_if(is_lost);
-        let has_next = self.state.carried.next.is_some();
+        let was_answered = self.state.is_answered();
         let mut stops = false;
         let grants = grants.iter().map(|grant| self.under_way(*grant));
         let lost: Vec<UnderWay> = grants.filter(|it| *it != UnderWay::default()).collect();
@@ -886,7 +891,7 @@ impl Agent {
         // only wanted for a prompt that's gone now.
         let carried = &self.state.carried;
         if let Some(turn) = &carried.turn
-            && (stops || has_next && turn.is_stopped() && carried.next.is_none())
+            && (stops || was_answered && turn.is_stopped() && !self.state.is_answered())
         {
             let (turn, goes_on) = (turn.id, true);
             self.save(fx, Record::StopWanted { turn, goes_on });
