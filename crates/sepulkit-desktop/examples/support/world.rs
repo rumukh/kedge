@@ -655,6 +655,78 @@ pub fn automatic() -> Chat {
     chat
 }
 
+fn in_background(id: &str, kind: &str, command: &str, minutes: u64) -> Value {
+    json!({
+        "id": id, "kind": kind, "command": command, "startedAt": ago(minutes),
+        "file": "file:///C:/temp/1.txt",
+    })
+}
+
+pub fn server() -> Value {
+    in_background("1", "server", "npm run dev -- --port 5173", 132)
+}
+
+/// The agent waits for it, unless somebody has stopped it.
+pub fn build(is_awaited: bool) -> Value {
+    let command = "cargo test --workspace --release -- --include-ignored";
+    let mut build = in_background("2", "task", command, 4);
+    build["awaited"] = is_awaited.into();
+    build
+}
+
+/// A server that has ended by itself.
+pub fn broken() -> Value {
+    let mut server = in_background("3", "server", "python -m http.server 8080", 9);
+    server["ended"] = json!({ "how": "exited", "code": 1 });
+    server
+}
+
+/// The list, with this in the background of [`SESSION`] and of another one.
+pub fn sessions_with_background(all: &[Value]) -> Update {
+    let mut update = sessions(IDLE | READ);
+    let Update::Sessions(sessions) = &mut update else {
+        return update;
+    };
+    for (session, background) in [(0, all), (6, &[server()][..]), (12, &[broken()])] {
+        let meta = json!({ "sepulkit": { "background": background } });
+        sessions[session].meta = from(meta);
+    }
+    update
+}
+
+/// The agent has left something running.
+pub fn with_background(is_stopped: bool) -> Chat {
+    let start = Timestamp::now() - Duration::from_secs(150 * 60);
+    let mut chat = Chat::starting(start);
+    chat.prompt("Start the site, and run all tests while I look at it.");
+    chat.command_in_background("npm run dev -- --port 5173", "server");
+    chat.command_in_background("cargo build --release", "task");
+    chat.say("The site is at http://localhost:5173. I'm building it for the tests.");
+    chat.usage(300_000_000);
+    chat.end(9_000);
+    let end = "This has ended after 4 min with exit code 101: `cargo build --release`\nerror[E0308]: \
+               mismatched types\n  --> crates/sepulkit-store/src/lib.rs:41:9\n   |\n41 |         \
+               0\n   |         ^ expected `Option<u64>`, found integer\nIts output: C:\\temp\\2.txt";
+    chat.start(json!({ "text": end, "origin": { "kind": "systemNotification" } }));
+    chat.say("I'll repair that first.");
+    chat.command_in_background(
+        "cargo test --workspace --release -- --include-ignored",
+        "task",
+    );
+    chat.note(
+        &end.replace("build", "doc"),
+        json!({ "kind": "background" }),
+    );
+    chat.say("Now all tests run.");
+    chat.usage(200_000_000);
+    if is_stopped {
+        chat.stop(8_000);
+    } else {
+        chat.end(8_000);
+    }
+    chat
+}
+
 /// A made-up image, right in the chat. So nobody has to load it.
 fn image(content: &[u8]) -> String {
     format!("data:image/png;base64,{}", BASE64_STANDARD.encode(content))

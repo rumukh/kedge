@@ -2,15 +2,15 @@
 //! tools, and at what clients are told, never at the inside of an agent.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::Path,
 };
 
 use sepulkit_core::{
     agent::{
-        Call, CallEnd, CallState, Delivery, Ended, Entry, Event, FailureKind, InBackground, Item,
-        Limits, MOST_REMINDERS, Matter, Moment, NoteReason, Prompt, Record, StretchReason, Turn,
-        TurnEnd, TurnHead, Work,
+        Agent, Call, CallEnd, CallState, Delivery, Ended, Entry, Event, FailureKind, InBackground,
+        Item, Limits, MOST_REMINDERS, Matter, Moment, NoteReason, Prompt, Record, StretchReason,
+        Turn, TurnEnd, TurnHead, Work,
     },
     id::{ExecutionId, GrantId, PromptId, RequestId},
     message::{AssistantMessage, AssistantPart, Message, Part, StopReason, Usage},
@@ -74,6 +74,8 @@ pub struct Checks {
     /// What this host was told to end there.
     ends_wanted: HashSet<ExecutionId>,
     ended_in_background: HashSet<ExecutionId>,
+    /// The agent was told that they do nothing.
+    silent: HashSet<ExecutionId>,
     /// This has just ended, so the agent has to hear it, unless it may know that already.
     untold: Option<(ExecutionId, bool)>,
     /// When the notes were saved that may start a turn.
@@ -167,7 +169,9 @@ pub struct Counts {
     pub moved: usize,
     /// How often something was gone after a start.
     pub gone: usize,
-    /// Turns that have started because something has ended.
+    /// Tasks that have done nothing for a long time.
+    pub silent: usize,
+    /// Turns that have started because of the background.
     pub woken: usize,
 }
 
@@ -229,6 +233,7 @@ impl Counts {
         self.let_go += more.let_go;
         self.moved += more.moved;
         self.gone += more.gone;
+        self.silent += more.silent;
         self.woken += more.woken;
     }
 }
@@ -283,6 +288,16 @@ impl Checks {
                     }
                 }
                 assert!(known.is_none_or(|known| known.message == prompt.message));
+            }
+            Record::PromptAccepted(prompt) => {
+                let is_new = !self.accepted.contains_key(&prompt.id);
+                if let Some(call) = prompt.silent.filter(|_| is_new) {
+                    let kind = self.background.get(&call);
+                    assert_eq!(kind, Some(&Background::Task), "nobody waits for it");
+                    assert!(self.silent.insert(call), "the agent knows that");
+                    self.wakes.insert(prompt.id, entry.at);
+                    self.counts.silent += 1;
+                }
             }
             Record::TurnStarted { turn, .. } => {
                 if self.accepted[turn].delivery == Delivery::Wake {
@@ -799,6 +814,39 @@ impl Checks {
     pub fn makes_way(&self) {
         let mut running = self.running.keys();
         assert!(!self.has_steering() || running.all(|call| self.were_told.contains(call)));
+    }
+
+    /// The agent waits for every task that does something, for what it hasn't heard yet, and for nothing
+    /// else.
+    pub fn waits(&self, agent: &Agent) {
+        let found: BTreeSet<ExecutionId> = agent.waits_for().map(|it| it.call).collect();
+        let tasks = self.background.iter();
+        let tasks = tasks.filter(|(_, kind)| **kind == Background::Task);
+        let (silent, others): (Vec<_>, Vec<_>) = tasks
+            .map(|(call, _)| *call)
+            .partition(|call| self.silent.contains(call));
+        if agent.turn().is_some() {
+            assert!(!silent.iter().any(|call| found.contains(call)));
+            return;
+        }
+        if self.is_paused && agent.is_on_hold() {
+            // A new prompt may be there that lets it go on.
+            return;
+        }
+        let news = self.accepted.iter().filter(|(id, note)| {
+            let is_over = self.started.contains(id) || self.removed.contains(id);
+            note.delivery == Delivery::Wake && !is_over
+        });
+        let news = news.filter_map(|(_, note)| {
+            let ended = note.ended.as_ref().map(|it| it.what.call);
+            ended.or(note.silent.filter(|call| silent.contains(call)))
+        });
+        let expected: BTreeSet<ExecutionId> = match self.is_paused {
+            true => BTreeSet::new(),
+            false => news.chain(others).collect(),
+        };
+        assert_eq!(found, expected, "it waits for something else");
+        assert!(found.is_empty() || !agent.is_done());
     }
 
     pub fn ends_background(&mut self, call: ExecutionId) {

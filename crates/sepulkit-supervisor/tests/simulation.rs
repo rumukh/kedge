@@ -4,11 +4,17 @@
 //! sepulkit-supervisor --test simulation`. `SEPULKIT_WORLDS` says how many to try, for example `50000`, or
 //! `50000..100000` for the next ones.
 
-use std::{collections::HashMap, env, ops::Range, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    env,
+    ops::Range,
+    path::PathBuf,
+    time::Duration,
+};
 
 use sepulkit_supervisor::{
     machine::{Action, End, Found, Input, Limits, Machine},
-    message::{Order, Phase},
+    message::{Heir, Order, Phase},
     state::{Known, Outcome, Process, Request, Stage, State, Version},
 };
 use uuid::Uuid;
@@ -123,10 +129,22 @@ struct Host {
     /// When it was last free, or got on with something.
     free: Duration,
     is_paused: bool,
-    commands: Duration,
+    /// Can take over the commands of another host.
+    takes_commands: bool,
+    /// Whoever can take over the commands of this one.
+    heir: Option<Heir>,
     ends: Option<Duration>,
     dies: Option<Duration>,
     is_told_to_end: bool,
+}
+
+/// An agent has started it.
+struct Command {
+    until: Duration,
+    /// The host that looks after it. It doesn't live any longer than that one.
+    owner: Uuid,
+    /// The host in which it was started. On Linux, both stay in one group, wherever it goes.
+    origin: Uuid,
 }
 
 struct Supervisor {
@@ -138,6 +156,8 @@ struct Supervisor {
     /// What comes of the last check, and when.
     check: Option<(Duration, Version, Result<(), String>)>,
     waits_for_folder: bool,
+    /// If one of these hosts ends, that's in order.
+    may_end: HashSet<Uuid>,
     /// It starts the next one as soon as nothing else is going on.
     needs_successor: bool,
     /// When the next one is ready to take over.
@@ -157,9 +177,12 @@ struct World {
     hosts: Vec<Host>,
     /// The system is just creating these.
     coming: Vec<Host>,
+    commands: Vec<Command>,
     processes: u32,
     folder: Option<u32>,
     flavours: HashMap<String, Flavour>,
+    /// The versions that can take over commands.
+    takers: HashSet<String>,
     /// What somebody wants, and hasn't got an answer to.
     asks: Vec<Request>,
     /// The same for windows that don't work.
@@ -202,9 +225,11 @@ impl World {
             supervisors: 0,
             hosts: Vec::new(),
             coming: Vec::new(),
+            commands: Vec::new(),
             processes: 0,
             folder: None,
             flavours: HashMap::from([("first".to_owned(), Good)]),
+            takers: HashSet::new(),
             asks: Vec::new(),
             complaints: Vec::new(),
             requests: Vec::new(),
@@ -236,6 +261,22 @@ impl World {
         id
     }
 
+    /// An agent in this host starts something.
+    fn run_command(&mut self, index: usize, until: Duration) {
+        let host = self.hosts[index].instance;
+        self.commands.push(Command {
+            until,
+            owner: host,
+            origin: host,
+        });
+    }
+
+    fn is_busy(&self, index: usize) -> bool {
+        let host = self.hosts[index].instance;
+        let mut commands = self.commands.iter();
+        commands.any(|command| command.owner == host && self.now < command.until)
+    }
+
     fn state(&self) -> &State {
         match &self.supervisor {
             Some(supervisor) => supervisor.machine.state(),
@@ -245,12 +286,13 @@ impl World {
 
     fn tick(&mut self) {
         self.now += TICK;
+        let now = self.now;
+        self.commands.retain(|command| now < command.until);
         self.harm();
         if self.supervisor.is_none() && !self.is_over && self.now >= self.next_supervisor {
             self.start_supervisor();
         }
         self.ask();
-        let now = self.now;
         let created = self.coming.extract_if(.., |host| now >= host.since);
         for host in created.collect::<Vec<_>>() {
             let number = host.number;
@@ -306,6 +348,7 @@ impl World {
             self.supervisor = None;
             self.hosts.clear();
             self.coming.clear();
+            self.commands.clear();
             self.folder = None;
             self.next_supervisor = self.now + self.random.time(100..5000);
         }
@@ -378,6 +421,10 @@ impl World {
         let seed = u128::from(self.random.next()) << 64;
         let found = Found::OnDisk(self.disk.clone());
         let machine = Machine::new(self.limits.clone(), found, seed, lives);
+        let state = machine.state();
+        let known = state.active.iter().chain(&state.candidate);
+        let known = known.map(|known| known.instance);
+        let may_end = known.filter(|host| machine.may_end(*host)).collect();
         self.supervisor = Some(Supervisor {
             machine,
             number: self.supervisors,
@@ -385,6 +432,7 @@ impl World {
             inbox: Vec::new(),
             check: None,
             waits_for_folder: false,
+            may_end,
             needs_successor: false,
             successor: None,
         });
@@ -504,6 +552,9 @@ impl World {
                 is_new,
             } => self.start(instance, version, is_new),
             Action::Kill(instance) => {
+                if let Some(supervisor) = &mut self.supervisor {
+                    supervisor.may_end.remove(&instance);
+                }
                 if let Some(index) = index(self, instance) {
                     self.should_end(index, true);
                     self.exit(index, End::Crashed("It was killed.".into()));
@@ -515,9 +566,19 @@ impl World {
                     self.tell(Duration::ZERO, Input::Exited(instance, end));
                 }
             }
-            Action::Tell(instance, order) => {
+            Action::Tell {
+                instance,
+                order,
+                heir,
+            } => {
+                self.check_heir(instance, &order, heir.as_ref());
+                if let Some(supervisor) = &mut self.supervisor
+                    && order == Order::End
+                {
+                    supervisor.may_end.insert(instance);
+                }
                 if let Some(index) = index(self, instance) {
-                    self.order(index, order);
+                    self.order(index, order, heir);
                 }
             }
             Action::Ping(instance, number) => {
@@ -585,6 +646,7 @@ impl World {
         self.processes += 1;
         let number = self.processes;
         let parent = self.supervisors;
+        let takes_commands = self.takers.contains(&version.name);
         // A virus scanner can take its time.
         let now = self.now
             + match self.random.once_in(5) {
@@ -607,7 +669,8 @@ impl World {
             since: now,
             free: now,
             is_paused: false,
-            commands: Duration::ZERO,
+            takes_commands,
+            heir: None,
             ends: None,
             dies: None,
             is_told_to_end: false,
@@ -631,15 +694,70 @@ impl World {
         if self.folder == Some(host.number) {
             self.folder = None;
         }
-        let supervisor = self.supervisor.as_ref();
-        let is_child = supervisor.is_some_and(|it| it.number == host.parent);
-        let end = match is_child {
+        let instance = host.instance;
+        self.commands.retain(|command| command.owner != instance);
+        let Some(supervisor) = &self.supervisor else {
+            return self.say(format!("{} is gone, and nobody sees it", host.version.name));
+        };
+        let end = match supervisor.number == host.parent {
             true => end,
             // Linux only tells the one that has started it.
+            false if supervisor.may_end.contains(&instance) => End::Fine,
             false => End::Crashed("Nobody saw why.".into()),
         };
+        if end != End::Fine {
+            // Whatever it has left behind has to go, too.
+            self.commands.retain(|command| command.origin != instance);
+        }
         self.say(format!("{} is gone: {end:?}", host.version.name));
-        self.tell(Duration::ZERO, Input::Exited(host.instance, end));
+        self.tell(Duration::ZERO, Input::Exited(instance, end));
+    }
+
+    /// Before an old host ends, it gives its commands to the next one, if there's one that can take
+    /// them. The next one still waits for its turn then.
+    fn hand_over(&mut self, index: usize) {
+        let host = &self.hosts[index];
+        let Some(heir) = &host.heir else {
+            return;
+        };
+        let mut hosts = self.hosts.iter();
+        let Some(next) = hosts.find(|next| next.instance == heir.instance) else {
+            return;
+        };
+        assert_eq!(next.phase, Phase::Ready);
+        assert_eq!(Some(heir), next.as_heir().as_ref());
+        let commands = self.commands.iter_mut();
+        for command in commands.filter(|command| command.owner == host.instance) {
+            command.owner = next.instance;
+        }
+    }
+
+    /// An heir is the host that comes next. If there's one, the old host has to know it when it
+    /// pauses or ends.
+    fn check_heir(&self, instance: Uuid, order: &Order, heir: Option<&Heir>) {
+        let Some(supervisor) = &self.supervisor else {
+            return;
+        };
+        let state = supervisor.machine.state();
+        let is_old = state
+            .active
+            .as_ref()
+            .is_some_and(|it| it.instance == instance);
+        let stage = state.change.as_ref().map(|change| change.stage);
+        let is_time = is_old
+            && matches!(stage, Some(Stage::Pausing | Stage::Leaving))
+            && matches!(order, Order::Pause | Order::End)
+            && !supervisor.machine.is_ending();
+        let next = state.candidate.as_ref().filter(|_| is_time);
+        let next = next.map(|known| known.instance);
+        let mut hosts = self.hosts.iter();
+        match heir {
+            Some(heir) => assert_eq!(Some(heir.instance), next),
+            None => {
+                let next = hosts.find(|host| Some(host.instance) == next);
+                assert_eq!(next.and_then(Host::as_heir), None, "nobody has named it");
+            }
+        }
     }
 
     /// Checks that nobody ends a host which works, without a reason.
@@ -656,8 +774,11 @@ impl World {
             || state.change.as_ref().is_some_and(is_urgent)
             || self.has_gone_back
             || self.chaos.connection > 0
-            || (is_killed && host.is_told_to_end);
-        let is_working = works(&host.phase) && self.now < host.commands;
+            || (is_killed && host.is_told_to_end)
+            // It didn't have to wait for them. If the next host is gone now, and so was the
+            // supervisor, nobody knows whether this one is ending already.
+            || host.heir.is_some();
+        let is_working = works(&host.phase) && self.is_busy(index);
         // One that has just begun starts its first command in a moment. If the disk is full, a new
         // supervisor doesn't know it.
         let mut known = state.active.iter().map(|known| known.instance);
@@ -668,8 +789,8 @@ impl World {
         );
     }
 
-    fn order(&mut self, index: usize, order: Order) {
-        if order == Order::End {
+    fn order(&mut self, index: usize, order: Order, heir: Option<Heir>) {
+        if order == Order::End && heir.is_none() {
             self.should_end(index, false);
         }
         let (now, time) = (self.now, self.random.time(100..3000));
@@ -684,15 +805,20 @@ impl World {
                 host.free = now;
             }
             Order::TakeOver => {}
-            Order::Pause => host.is_paused = true,
+            Order::Pause => {
+                host.is_paused = true;
+                host.heir = heir;
+            }
             Order::GoOn => {
                 host.is_paused = false;
+                host.heir = None;
                 host.phase = Phase::Serving;
             }
             Order::End => {
                 host.is_told_to_end = true;
-                if host.flavour != HatesToEnd {
-                    host.ends.get_or_insert(now + time);
+                if host.flavour != HatesToEnd && host.ends.is_none() {
+                    host.ends = Some(now + time);
+                    host.heir = heir;
                 }
             }
         }
@@ -705,9 +831,14 @@ impl World {
         let now = self.now;
         let (some_time, lifetime) = (self.random.time(100..3000), self.random.time(500..9000));
         let command = self.random.time(0..20_000);
-        let starts_command = self.random.once_in(200);
+        let starts_command = self.random.once_in(200) && !self.hosts[index].is_paused;
+        if starts_command && works(&self.hosts[index].phase) {
+            self.run_command(index, now + command);
+        }
+        let is_busy = self.is_busy(index);
         let host = &mut self.hosts[index];
         if host.ends.is_some_and(|ends| now >= ends) {
+            self.hand_over(index);
             return self.exit(index, End::Fine);
         }
         if host.dies.is_some_and(|dies| now >= dies) {
@@ -734,6 +865,7 @@ impl World {
                     number: host.number,
                     started: 0,
                 }),
+                takes_commands: host.as_heir().map(|heir| heir.pipe),
             };
             let linked = Input::Linked {
                 known,
@@ -767,11 +899,8 @@ impl World {
                 _ => host.serve(&mut self.folder, now),
             },
             Phase::Serving | Phase::Pausing | Phase::Paused => {
-                if !host.is_paused && starts_command {
-                    host.commands = host.commands.max(now + command);
-                }
                 if host.is_paused {
-                    host.phase = match now < host.commands {
+                    host.phase = match is_busy && host.heir.is_none() {
                         true => Phase::Pausing,
                         false => Phase::Paused,
                     };
@@ -866,6 +995,18 @@ impl World {
 }
 
 impl Host {
+    /// How others get to know that it can take over commands.
+    fn as_heir(&self) -> Option<Heir> {
+        self.takes_commands.then(|| Heir {
+            instance: self.instance,
+            process: Process {
+                number: self.number,
+                started: 0,
+            },
+            pipe: PathBuf::from(format!("pipe of {}", self.number)),
+        })
+    }
+
     fn serve(&mut self, folder: &mut Option<u32>, now: Duration) {
         *folder = Some(self.number);
         self.phase = Phase::Serving;
@@ -968,7 +1109,11 @@ fn a_good_version_wins_whatever_happens_to_the_others() {
                     true => world.random.pick(&BAD),
                     false => Good,
                 };
-                let id = world.want(&format!("number {number}"), flavour, false);
+                let name = format!("number {number}");
+                if world.random.once_in(2) {
+                    world.takers.insert(name.clone());
+                }
+                let id = world.want(&name, flavour, false);
                 if flavour == Good {
                     good.push(id);
                 }
@@ -1011,7 +1156,11 @@ fn sepulkit_always_comes_back() {
                 let all = [&BAD[..], &FINE[..], &[Good; 9][..]].concat();
                 let flavour = world.random.pick(&all);
                 let at_once = world.random.once_in(4);
-                world.want(&format!("number {number}"), flavour, at_once);
+                let name = format!("number {number}");
+                if world.random.once_in(2) {
+                    world.takers.insert(name.clone());
+                }
+                world.want(&name, flavour, at_once);
             }
             wait(world, 60);
             world.settle();
@@ -1091,7 +1240,7 @@ fn going_back_can_be_hurried() {
             world.want("second", Good, false);
             world.settle();
             let start = world.now;
-            world.hosts[0].commands = start + Duration::from_secs(300);
+            world.run_command(0, start + Duration::from_secs(300));
             let [slow, fast, again] = [1, 2, 3].map(Uuid::from_u128);
             world.go_back(slow, name, false);
             wait(world, 30);
@@ -1173,7 +1322,7 @@ fn a_change_waits_for_commands_and_can_be_hurried() {
     let end = |at_once: bool| {
         let world = play(1, Chaos::default(), |world| {
             wait(world, 5);
-            world.hosts[0].commands = Duration::from_secs(300);
+            world.run_command(0, Duration::from_secs(300));
             let id = world.want("second", Good, false);
             wait(world, 60);
             let stage = world.state().change.as_ref().unwrap().stage;
@@ -1192,6 +1341,44 @@ fn a_change_waits_for_commands_and_can_be_hurried() {
     };
     assert!(end(false) > Duration::from_secs(300));
     assert!(end(true) < Duration::from_secs(120));
+}
+
+/// Also if one supervisor after the other is killed in the middle of it.
+#[test]
+fn commands_go_on_in_the_next_version() {
+    const VERY_LONG: Duration = Duration::from_secs(100_000);
+    for seed in worlds(300) {
+        let chaos = Chaos {
+            supervisor: 5 + seed % 40,
+            ..Chaos::default()
+        };
+        play(seed, chaos, |world| {
+            let first = loop {
+                let mut hosts = world.hosts.iter();
+                if let Some(index) = hosts.position(|host| works(&host.phase)) {
+                    break index;
+                }
+                world.tick();
+            };
+            world.run_command(first, VERY_LONG);
+            for number in 0..3 {
+                let name = format!("number {number}");
+                world.takers.insert(name.clone());
+                let at_once = world.random.once_in(2);
+                world.want(&name, Good, at_once);
+                let pause = world.random.below(30);
+                wait(world, pause);
+            }
+            wait(world, 60);
+            world.settle();
+            world.check();
+            assert_eq!(world.state().current, Some(version("number 2")));
+            let mut commands = world.commands.iter();
+            let command = commands.find(|command| command.until == VERY_LONG);
+            let command = command.expect("the command has ended");
+            assert_eq!(command.owner, world.hosts[0].instance);
+        });
+    }
 }
 
 #[test]

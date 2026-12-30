@@ -159,6 +159,20 @@ pub struct Talk {
     pub is_followed: bool,
     /// What the user doesn't want to read again.
     pub hidden: Vec<String>,
+    /// What goes on in the background that the user has just stopped.
+    pub stopped: Vec<String>,
+    /// What the user looks at there.
+    pub output: Option<Output>,
+}
+
+/// What a command in the background prints.
+pub struct Output {
+    /// The ID of the command.
+    pub of: String,
+    /// When the user has opened it. It's another time for each time that they do.
+    pub opened: Instant,
+    /// In words for the user. `None` until it's here.
+    pub text: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,6 +214,8 @@ impl Talk {
             trouble: None,
             is_followed: false,
             hidden: Vec::new(),
+            stopped: Vec::new(),
+            output: None,
         }
     }
 

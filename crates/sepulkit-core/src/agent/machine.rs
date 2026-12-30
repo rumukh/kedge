@@ -331,16 +331,25 @@ impl Agent {
         &self.state.carried.background
     }
 
-    /// The tasks in the background whose end lets the agent go on by itself. One that has just ended is
-    /// still in here, until the agent has heard of it. There are none after a turn that was stopped or
-    /// has failed, because then nothing starts by itself.
+    /// The tasks in the background for which the agent waits, and then it goes on by itself. One that has
+    /// just ended or is [silent](InBackground::is_silent) is still in here, until the agent has heard of
+    /// that. There are none after a turn that was stopped or has failed, because then nothing starts by
+    /// itself.
     pub fn waits_for(&self) -> impl Iterator<Item = &InBackground> {
         let carried = &self.state.carried;
         let goes_on = self.state.goes_on();
-        let tasks = carried.background.iter();
-        let tasks = tasks.filter(|it| it.kind == Background::Task);
         let notes = carried.waiting.iter();
         let notes = notes.filter(|note| note.delivery == Delivery::Wake);
+        // A turn that's running takes the note along, so nobody waits for that.
+        let is_news = |call| {
+            let mut notes = notes.clone();
+            carried.turn.is_none() && notes.any(|note| note.silent == Some(call))
+        };
+        let tasks = carried.background.iter();
+        let tasks = tasks.filter(|it| it.kind == Background::Task);
+        let tasks: Vec<_> = tasks
+            .filter(|it| !it.is_silent || is_news(it.call))
+            .collect();
         let ended = notes.filter_map(|note| Some(&note.ended.as_ref()?.what));
         ended.chain(tasks).filter(move |_| goes_on)
     }
@@ -404,7 +413,7 @@ impl Agent {
         let waiting = carried.waiting.iter();
         let waiting = waiting.filter(|prompt| prompt.by == Some(grant));
         let (notes, prompts): (Vec<&Prompt>, Vec<&Prompt>) =
-            waiting.partition(|prompt| prompt.ended.is_some());
+            waiting.partition(|prompt| prompt.ended.is_some() || prompt.silent.is_some());
         let turn = carried.turn.as_ref().filter(|turn| turn.stop.is_none());
         let calls = self.calls_by_others().filter(|(_, by)| *by == grant);
         let background = self.background_to_keep();
@@ -538,6 +547,7 @@ impl Agent {
             Input::BackgroundEnded { call, outcome } => {
                 Ok(self.take_background_end(fx, call, outcome))
             }
+            Input::BackgroundSilent { call, parts } => Ok(self.take_silence(fx, call, parts)),
             Input::StopBackground { call, why } => Ok(self.end_background(fx, call, why)),
 
             Input::Hold => {
@@ -582,15 +592,8 @@ impl Agent {
         if self.state.stretch.is_some() {
             let stretch = context::renewed(&self.state, &self.setup);
             self.save(fx, Record::StretchStarted(Box::new(stretch)));
-            let note = Prompt {
-                id: self.ids.prompt(fx.now),
-                message: words::note(words::moved(from, to)),
-                delivery: Delivery::Note,
-                model: None,
-                extra: Value::Null,
-                by: None,
-                ended: None,
-            };
+            let parts = vec![Part::Text(words::moved(from, to))];
+            let note = self.own_note(fx, Delivery::Note, parts);
             self.save(fx, Record::PromptAccepted(note));
         }
         Ok(Taken::Done)
@@ -1211,14 +1214,8 @@ impl Agent {
         };
         self.save(fx, record);
         if let Some((delivery, parts)) = note {
-            let author = Author::Sepulkit;
             let wakes = delivery == Delivery::Wake;
             let note = Prompt {
-                id: self.ids.prompt(fx.now),
-                message: UserMessage { author, parts },
-                delivery,
-                model: None,
-                extra: Value::Null,
                 // The turn that it starts is still about the same work.
                 by: by.filter(|_| wakes),
                 ended: Some(Box::new(BackgroundEnd {
@@ -1230,10 +1227,46 @@ impl Agent {
                     why,
                     details,
                 })),
+                ..self.own_note(fx, delivery, parts)
             };
             self.save(fx, Record::PromptAccepted(note));
         }
         fx.events.push(Event::BackgroundChanged);
+    }
+
+    fn take_silence(&mut self, fx: &mut Effects, call: ExecutionId, parts: Vec<Part>) -> Taken {
+        let is_it = |it: &&InBackground| it.call == call && it.kind == Background::Task;
+        let task = self.background_to_keep().find(is_it);
+        let by = match task {
+            None => return Taken::TooLate,
+            Some(task) if task.is_silent => return Taken::Already,
+            Some(task) => task.by.first().copied(),
+        };
+        let note = Prompt {
+            by,
+            silent: Some(call),
+            ..self.own_note(fx, Delivery::Wake, parts)
+        };
+        self.save(fx, Record::PromptAccepted(note));
+        fx.events.push(Event::BackgroundChanged);
+        Taken::Done
+    }
+
+    /// Something that Sepulkit itself has to say.
+    fn own_note(&mut self, fx: &Effects, delivery: Delivery, parts: Vec<Part>) -> Prompt {
+        Prompt {
+            id: self.ids.prompt(fx.now),
+            message: UserMessage {
+                author: Author::Sepulkit,
+                parts,
+            },
+            delivery,
+            model: None,
+            extra: Value::Null,
+            by: None,
+            ended: None,
+            silent: None,
+        }
     }
 
     fn end_background(&mut self, fx: &mut Effects, call: ExecutionId, why: Stopped) -> Taken {
@@ -1289,11 +1322,14 @@ impl Agent {
     }
 
     fn cancel_call(&mut self, fx: &mut Effects, call: ExecutionId, why: Cancelled) {
-        if let Some(Progress::Running { cancelled, .. }) = self.live.work.get_mut(&call)
-            && cancelled.is_none()
-        {
+        if let Some(Progress::Running { cancelled, .. }) = self.live.work.get_mut(&call) {
+            match cancelled {
+                None => fx.actions.push(Action::Cancel { call }),
+                // It already ends for a restart, but that wouldn't end what it leaves in the background.
+                Some(Cancelled::ForRestart) => {}
+                Some(Cancelled::ByUser) => return,
+            }
             *cancelled = Some(why);
-            fx.actions.push(Action::Cancel { call });
         }
     }
 
@@ -1655,9 +1691,9 @@ impl Agent {
         let waiting = self.state.carried.waiting.iter();
         let notes = waiting.filter(|prompt| prompt.delivery.is_note());
         for note in notes.cloned().collect::<Vec<_>>() {
-            let why = match &note.ended {
-                Some(_) => NoteReason::Background,
-                None => NoteReason::Prompt,
+            let why = match (&note.ended, note.silent) {
+                (None, None) => NoteReason::Prompt,
+                _ => NoteReason::Background,
             };
             self.tell(fx, turn, Some(note.id), note.message, why);
         }

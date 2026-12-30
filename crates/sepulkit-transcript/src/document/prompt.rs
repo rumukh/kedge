@@ -16,6 +16,11 @@ use crate::{gallery::Image, markdown::prompt, safe, words};
 const LONG_PROMPT: usize = 24;
 const START_OF_PROMPT: usize = 16;
 
+/// The same for what Sepulkit itself says to the agent, such as how something in the background has
+/// ended. The first line says it, and the rest is an output.
+const LONG_NOTE: usize = 2;
+const START_OF_NOTE: usize = 1;
+
 /// How much is shown of the name of who has written a prompt, in characters. The prompt itself
 /// needs the space.
 const LONGEST_NAME: usize = 40;
@@ -31,13 +36,22 @@ pub fn key(turn: u32, number: u32) -> Key {
 
 /// `turn` is the number of the turn, and `is_open` says whether all of a long prompt is shown.
 pub fn rows(turn: u32, message: &Message, at: Option<Timestamp>, is_open: bool) -> Vec<Row> {
-    let text = safe::text(message.text.trim_end());
+    let is_note = message.origin.kind == MessageKind::SystemNotification;
+    let text = message.text.trim_end();
+    let text = match text.split_once('\n').filter(|_| is_note) {
+        Some((first, output)) => format!("{}\n{}", safe::text(first), safe::output(output)).into(),
+        None => safe::text(text),
+    };
     let count = text.split('\n').count();
-    let is_long = count > LONG_PROMPT;
+    let (most, start) = match is_note {
+        true => (LONG_NOTE, START_OF_NOTE),
+        false => (LONG_PROMPT, START_OF_PROMPT),
+    };
+    let is_long = count > most;
     let mut shown = &*text;
     if is_long && !is_open {
         let mut ends = text.match_indices('\n').map(|(end, _)| end);
-        shown = &text[..ends.nth(START_OF_PROMPT - 1).unwrap_or(text.len())];
+        shown = &text[..ends.nth(start - 1).unwrap_or(text.len())];
     }
     let author = author(message);
     let (placed, mut attachments) = attachments(message, &text);
@@ -46,7 +60,10 @@ pub fn rows(turn: u32, message: &Message, at: Option<Timestamp>, is_open: bool) 
         .filter_map(|image| Some(image.label.as_ref()?.end))
         .filter(|end| *end <= shown.len())
         .collect();
-    let mut pieces = prompt::pieces(shown, &stops);
+    let mut pieces = match is_note {
+        true => prompt::with_output(shown),
+        false => prompt::pieces(shown, &stops),
+    };
     let mut images = share_out(placed, &mut pieces);
     let last = pieces.len() - 1;
     let pieces = pieces.into_iter().enumerate().map(|(index, piece)| {

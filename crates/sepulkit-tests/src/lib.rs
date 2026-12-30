@@ -46,6 +46,9 @@ pub const PATIENCE: &str = "SEPULKIT_TEST_PATIENCE";
 /// How many milliseconds something in the background can do nothing until it's stopped.
 pub const FORGET: &str = "SEPULKIT_TEST_FORGET";
 
+/// The same for something that the agent waits for, until the agent has to look at it.
+pub const SILENCE: &str = "SEPULKIT_TEST_SILENCE";
+
 /// How often an agent asks once more if it can't reach the model.
 pub const RETRIES: &str = "SEPULKIT_TEST_RETRIES";
 

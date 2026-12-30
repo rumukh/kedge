@@ -518,7 +518,7 @@ impl Supervisor {
             .chain(&machine.state().candidate);
         for known in known {
             if let Some(process) = known.process {
-                hosts.watch(known.instance, process);
+                hosts.watch(known.instance, process, machine.may_end(known.instance));
             }
         }
         let (status, seen) = watch::channel((Instant::now(), status(&machine, process)));
@@ -773,6 +773,7 @@ impl Supervisor {
             process,
             phase,
             is_proven,
+            takes_commands,
         } = hello
         else {
             return;
@@ -781,11 +782,13 @@ impl Supervisor {
         let is_service = self.reason.is_service;
         let _ = to.send(ToHost::Welcome { is_service });
         self.links.insert(instance, Link { number, to });
-        self.hosts.watch(instance, process);
+        let may_end = self.machine.may_end(instance);
+        self.hosts.watch(instance, process, may_end);
         let known = Known {
             instance,
             version: self.versions.at(&folder),
             process: Some(process),
+            takes_commands,
         };
         self.machine.handle(Input::Linked {
             known,
@@ -905,11 +908,15 @@ impl Supervisor {
                 is_new,
             } => self.hosts.start(instance, &version, is_new),
             Action::Kill(instance) => self.hosts.kill(instance),
-            Action::Tell(instance, order) => {
+            Action::Tell {
+                instance,
+                order,
+                heir,
+            } => {
                 if order == Order::End {
                     self.hosts.may_end(instance);
                 }
-                self.tell(instance, ToHost::Do { order });
+                self.tell(instance, ToHost::Do { order, heir });
             }
             Action::Ping(instance, number) => self.tell(instance, ToHost::Ping { number }),
             Action::Report(instance, outcome) => self.tell(instance, ToHost::Ended { outcome }),

@@ -676,18 +676,21 @@ impl Work {
         }
     }
 
-    /// Looks at what's in the background. Returns whether something of it has just gone from there,
-    /// so that the agent knows how it has ended.
+    /// Looks at what's in the background. Returns whether the agent hears of one of them right now: it
+    /// has ended, or it does nothing any more.
     fn look(&mut self, background: &[InBackground]) -> bool {
-        let is_there = |id: &String| background.iter().any(|it| it.id == *id);
-        let has_gone = !self.jobs.iter().all(is_there);
+        let is_as_before = |id: &String| {
+            let mut all = background.iter();
+            all.any(|it| it.id == *id && !it.silent)
+        };
+        let has_news = !self.jobs.iter().all(is_as_before);
         let is_ours = |it: &&InBackground| {
             let turn = it.turn.as_ref();
-            it.wakes && turn.is_some_and(|turn| self.turns.contains(turn))
+            it.awaited && turn.is_some_and(|turn| self.turns.contains(turn))
         };
         let jobs = background.iter().filter(is_ours);
         self.jobs = jobs.map(|it| it.id.clone()).collect();
-        has_gone
+        has_news
     }
 }
 
@@ -767,7 +770,7 @@ pub async fn wait(
         let active = chat.active_turn.as_ref().map(|turn| turn.id.as_str());
         let is_waiting = turn.is_some_and(|id| waiting(chat).iter().any(|it| it.id == id));
         // It's only over when the agent waits for nothing in the background any more.
-        let will_go_on = has_ended || turn.is_none() && background.iter().any(|it| it.wakes);
+        let will_go_on = has_ended || turn.is_none() && background.iter().any(|it| it.awaited);
         let goes_on =
             will_go_on || active.is_some() && (turn.is_none() || active == turn || is_waiting);
         if will_go_on && active.is_none() {

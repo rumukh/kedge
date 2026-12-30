@@ -98,8 +98,14 @@ pub fn instance() -> Option<Uuid> {
 }
 
 impl Link {
-    /// Connects to the supervisor, again and again if necessary.
-    pub fn start(place: &Place, instance: Uuid, listener: impl Listen) -> io::Result<Self> {
+    /// Connects to the supervisor, again and again if necessary. `takes_commands` as in
+    /// [`ToSupervisor::Hello`].
+    pub fn start(
+        place: &Place,
+        instance: Uuid,
+        takes_commands: Option<PathBuf>,
+        listener: impl Listen,
+    ) -> io::Result<Self> {
         let said = Said {
             phase: Phase::Starting,
             is_proven: false,
@@ -122,6 +128,7 @@ impl Link {
             pipe: message::pipe(&place.pipe),
             instance,
             process: platform::this()?,
+            takes_commands,
             link: link.clone(),
             caretaker: Caretaker::new(place.clone(), folder.clone()),
             folder,
@@ -234,6 +241,7 @@ struct End {
     instance: Uuid,
     folder: PathBuf,
     process: Process,
+    takes_commands: Option<PathBuf>,
     link: Link,
     caretaker: Caretaker,
     is_service: bool,
@@ -276,7 +284,10 @@ impl End {
         if is_needed && since > PATIENCE && !self.is_service {
             self.caretaker.look();
         } else if !is_needed && since > LONGEST_WAIT {
-            listener(ToHost::Do { order: Order::End });
+            listener(ToHost::Do {
+                order: Order::End,
+                heir: None,
+            });
         }
     }
 
@@ -296,6 +307,7 @@ impl End {
             process: self.process,
             phase: told.phase.clone(),
             is_proven: told.is_proven,
+            takes_commands: self.takes_commands.clone(),
         };
         client::write(&mut write, &hello).await?;
         told.is_leaving = false;
@@ -336,13 +348,16 @@ impl End {
                 Some(message) => {
                     let is_order = matches!(message, ToHost::Do { .. });
                     match message {
-                        ToHost::Do { order: Order::End } => {
+                        ToHost::Do {
+                            order: Order::End, ..
+                        } => {
                             self.link.is_dismissed.store(true, Ordering::SeqCst);
                         }
                         // The main thread only does it in a moment. If this supervisor is gone
                         // then, the next one has to know it.
                         ToHost::Do {
                             order: Order::TakeOver,
+                            ..
                         } if self.link.phase() == Phase::Ready => {
                             self.link.set_phase(Phase::TakingOver);
                         }
@@ -397,7 +412,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let place = Place::new(&folder.path().join("k")).unwrap();
         let mut supervisor = Listener::bind(&message::pipe(&place.pipe)).await.unwrap();
-        let link = Link::start(&place, Uuid::new_v4(), |_| {}).unwrap();
+        let link = Link::start(&place, Uuid::new_v4(), None, |_| {}).unwrap();
         let last = supervisor.accept().await.unwrap();
         link.leave();
         let goodbye = spawn_blocking(move || link.say_goodbye());
@@ -410,7 +425,10 @@ mod tests {
         let mut lines = client::lines(read);
         while client::read(&mut lines).await.unwrap() != Some(ToSupervisor::Leaving) {}
         assert!(!goodbye.is_finished());
-        let order = ToHost::Do { order: Order::End };
+        let order = ToHost::Do {
+            order: Order::End,
+            heir: None,
+        };
         client::write(&mut write, &order).await.unwrap();
         timeout(LAST_WORDS, goodbye).await.unwrap().unwrap();
     }

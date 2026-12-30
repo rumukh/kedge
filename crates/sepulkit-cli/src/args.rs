@@ -133,7 +133,8 @@ Have another agent check your work with fresh eyes, once it's done:
     tell me what you have found. Do not change anything.'
   This starts the agent in this folder, waits for it and prints its answer. It knows nothing about
   your work but what you write there. It can take a while, so set the `timeout` of your shell call
-  to 3600. That's worth it if a mistake would be expensive. But don't split your own work among
+  to 3600. Or run it in the `background` as a `task`, if you have something else to do until then.
+  Such a check is worth it if a mistake would be expensive. But don't split your own work among
   several agents. Each has to read everything again, so it costs several times as much and is rarely
   faster.
 

@@ -20,7 +20,7 @@ use gpui_kit::{App, MouseButton, Pixels, Point, Window, point, px, test::TestWin
 use sepulkit_desktop::{
     change::Versioned,
     folder::Folder,
-    sessions::State,
+    sessions::{Background, State},
     settings::{Appearance, Settings, TextSize},
     store::Store,
     view::{frame::Frame, next::Here, pane::Pane},
@@ -33,7 +33,7 @@ use sepulkit_link::{
 };
 #[cfg(windows)]
 use sepulkit_tests::STAYS;
-use sepulkit_tests::script::{Step, call, prompt, say};
+use sepulkit_tests::script::{self, Step, call, prompt, say};
 use serde_json::json;
 use tokio::runtime::Runtime;
 #[cfg(windows)]
@@ -70,6 +70,9 @@ pub const ALL: &[Test] = &[
     ("waiting_prompts_can_be_changed", || one_part("waiting")),
     ("the_user_allows_and_denies", || one_part("questions")),
     ("the_user_stops_the_agent", || one_part("stop")),
+    ("the_user_sees_what_goes_on_in_the_background", || {
+        one_part("background");
+    }),
     ("a_window_that_leaves_sends_nothing", || one_part("leaving")),
     ("a_session_gets_another_model", || one_part("models")),
     ("files_are_dropped", || one_part("drops")),
@@ -420,6 +423,7 @@ pub fn play(part: &str) {
         "waiting" => play_with(waiting),
         "questions" => play_with(questions),
         "stop" => play_with(stop),
+        "background" => play_with(background),
         "leaving" => play_with(leaving),
         "models" => play_with(models),
         "drops" => play_with(drops),
@@ -982,6 +986,101 @@ async fn stop(app: &mut Driver) {
         .await;
     app.click("stop");
     app.until_chat("the end of the turn", is_stopped).await;
+}
+
+/// What's above the prompt about it: the line about all of them, and for each command what it's for
+/// or how it has ended.
+fn strip(pane: &Pane, cx: &App) -> Vec<String> {
+    let Some(strip) = pane.strip(cx) else {
+        return Vec::new();
+    };
+    let head = strip.head.map(|head| head.text);
+    let about = strip.commands.into_iter().map(|command| command.about);
+    head.into_iter().chain(about).collect()
+}
+
+async fn until_strip(app: &mut Driver, expected: &[&str]) {
+    app.until_pane(&format!("{expected:?}"), |pane, cx| {
+        strip(pane, cx) == expected
+    })
+    .await;
+}
+
+/// Commands that go on when their calls have returned. Stopping the agent doesn't stop them.
+async fn background(app: &mut Driver) {
+    start(app).await;
+    for id in ["server", "build", "long"] {
+        hold(id);
+    }
+    let both = script::calls([
+        (
+            "run",
+            json!({ "id": "server", "lines": 2, "background": "server" }),
+        ),
+        ("run", json!({ "id": "build", "background": "task" })),
+    ]);
+    send(app, "Start both", &[both, say("They run.")]).await;
+    app.until_turns(1).await;
+    until_strip(
+        app,
+        &["2 in the background", "server", "the agent waits for it"],
+    )
+    .await;
+    // It's going to work again, so nobody should say that it's done.
+    app.until_it("an agent that waits", |frame, cx| {
+        let mut entries = frame.hosts().read(cx).entries();
+        entries.any(|it| it.state == State::Works && it.background == Background::Runs)
+    })
+    .await;
+    app.picture("folded");
+    app.click("fold-background");
+    app.click(("output", 0_usize));
+    app.until_pane("output", |pane, _| {
+        pane.output() == Some("line 0 of server\nline 1 of server")
+    })
+    .await;
+    app.picture("output");
+
+    let endless = call("run", json!({ "id": "long" }));
+    send(app, "Work", &[endless, say("Never.")]).await;
+    until_running(app).await;
+    app.press("escape");
+    app.press("escape");
+    let stopped = "The agent has stopped, but this goes on:";
+    until_strip(app, &[stopped, "server", ""]).await;
+    app.picture("stopped");
+    app.click(("stop-this", 0_usize));
+    until_strip(app, &[stopped, ""]).await;
+    release("build");
+    until_strip(app, &["has ended with exit code 0"]).await;
+    app.until_it("an end that nobody has heard of", |frame, cx| {
+        let mut entries = frame.hosts().read(cx).entries();
+        entries.any(|it| it.background == Background::HasEnded)
+    })
+    .await;
+    app.picture("ended");
+    // The agent doesn't know it yet, so the output is still there.
+    app.click(("output", 0_usize));
+    app.until_pane("output", |pane, _| {
+        pane.output()
+            .is_some_and(|it| it.starts_with("build is done"))
+    })
+    .await;
+    app.click(("hide-end", 0_usize));
+    until_strip(app, &[]).await;
+
+    send(
+        app,
+        "Again",
+        &[call("run", json!({ "id": "one", "background": "server" }))],
+    )
+    .await;
+    app.until_turns(3).await;
+    assert!(app.look(strip).is_empty(), "it has ended before its call");
+    app.press("f1");
+    app.write("background");
+    app.picture("commands");
+    app.press("escape");
 }
 
 /// The window of the next version has everything that's in this one. If both sent it, the agent

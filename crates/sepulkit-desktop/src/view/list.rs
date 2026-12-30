@@ -37,7 +37,7 @@ use crate::{
     host::{Host, News, PATIENCE},
     key::{HostId, SessionKey},
     link::Connection,
-    sessions::{By, Counts, Entry, Row, State, Wish, arrange},
+    sessions::{Background, By, Counts, Entry, Only, Row, State, Wish, arrange},
     words,
 };
 
@@ -328,10 +328,10 @@ impl List {
         cx.notify();
     }
 
-    fn show_only(&mut self, state: State, cx: &mut Context<Self>) {
-        self.wish.only = match self.wish.only == Some(state) {
+    fn show_only(&mut self, only: Only, cx: &mut Context<Self>) {
+        self.wish.only = match self.wish.only == Some(only) {
             true => None,
-            false => Some(state),
+            false => Some(only),
         };
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.is_old = true;
@@ -643,6 +643,7 @@ impl List {
                     .text_size(cx.smaller())
                     .font_weight(FontWeight::NORMAL)
             }))
+            .children(in_background(entry.background, cx).filter(|_| is_there))
             .child(
                 div()
                     .flex_none()
@@ -700,19 +701,32 @@ impl List {
     fn summary(&self, cx: &mut Context<Self>) -> Option<Div> {
         let counts = &self.counts;
         let all = [
-            (State::Asks, counts.asks, "need you", "needs you"),
-            (State::Failed, counts.failed, "failed", "failed"),
-            (State::New, counts.new, "new", "new"),
-            (State::Works, counts.works, "working", "working"),
+            (Only::In(State::Asks), counts.asks, "need you", "needs you"),
+            (Only::In(State::Failed), counts.failed, "failed", "failed"),
+            (Only::In(State::New), counts.new, "new", "new"),
+            (Only::In(State::Works), counts.works, "working", "working"),
+            (
+                Only::WithBackground,
+                counts.background,
+                "in the background",
+                "in the background",
+            ),
         ];
         let shown = all
             .into_iter()
-            .filter(|(state, count, ..)| *count > 0 || self.wish.only == Some(*state));
+            .filter(|(only, count, ..)| *count > 0 || self.wish.only == Some(*only));
         let chips: Vec<_> = shown
-            .map(|(state, count, many, one)| {
+            .map(|(only, count, many, one)| {
                 let theme = cx.theme();
-                let is_on = self.wish.only == Some(state);
+                let is_on = self.wish.only == Some(only);
                 let text = if count == 1 { one } else { many };
+                let sign = match only {
+                    Only::In(state) => sign(state, cx.space(0.5), color(state, cx)),
+                    Only::WithBackground => {
+                        let icon = Icon::Start.show(cx.space(0.9), cx.quiet());
+                        icon.into_any_element()
+                    }
+                };
                 div()
                     .id(text)
                     .h(cx.space(1.6))
@@ -725,9 +739,9 @@ impl List {
                     .text_color(theme.sidebar_foreground)
                     .when(is_on, |chip| chip.bg(theme.sidebar_accent))
                     .hover(|chip| chip.bg(theme.sidebar_accent))
-                    .child(sign(state, cx.space(0.5), color(state, cx)))
+                    .child(sign)
                     .child(format!("{count} {text}"))
-                    .on_click(cx.listener(move |this, _, _, cx| this.show_only(state, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_only(only, cx)))
             })
             .collect();
         (!chips.is_empty()).then(|| {
@@ -890,6 +904,15 @@ pub fn sign(state: State, size: Pixels, color: Hsla) -> AnyElement {
         State::Failed => Icon::Warning.show(size * 2.0, color).into_any_element(),
         State::Damaged => Icon::Close.show(size * 1.8, color).into_any_element(),
         State::Quiet => dot.into_any_element(),
+    }
+}
+
+/// Something is running next to the agent of a session, or has ended without a reason.
+fn in_background(background: Background, cx: &App) -> Option<impl IntoElement> {
+    match background {
+        Background::Nothing => None,
+        Background::Runs => Some(Icon::Start.show(cx.space(0.85), cx.quiet())),
+        Background::HasEnded => Some(Icon::Warning.show(cx.space(0.95), color(State::Asks, cx))),
     }
 }
 

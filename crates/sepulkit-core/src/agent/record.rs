@@ -402,7 +402,8 @@ pub enum NoteReason {
     News,
     /// Why there's no more of a turn that's [unfinished](TurnEnd::Unfinished).
     Unfinished,
-    /// Something that went on [in the background](crate::tool::Background) has ended.
+    /// Something that went on [in the background](crate::tool::Background) has ended, or is
+    /// [silent](super::InBackground::is_silent).
     Background,
     /// It came as a [note](super::Delivery::Note).
     // Also stands for anything a newer version may add, so it has to come last.

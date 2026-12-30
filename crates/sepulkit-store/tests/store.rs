@@ -84,6 +84,7 @@ fn prompt(number: u128, text: &str) -> Input {
         extra: json!({"client": "a"}),
         by: None,
         ended: None,
+        silent: None,
     })
 }
 

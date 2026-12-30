@@ -114,6 +114,20 @@ fn finished_with(details: Value) -> Vec<Update> {
     )
 }
 
+/// Something goes on next to the agent, or has ended.
+fn in_background(all: &[Value], is_stopped: bool) -> Vec<Update> {
+    let mut details = world::details(true, 82_400);
+    details["background"] = all.into();
+    with(
+        host(),
+        [
+            world::sessions_with_background(all),
+            world::session("Drafts survive a crash", details),
+            world::chat(&world::with_background(is_stopped)),
+        ],
+    )
+}
+
 fn images() -> Vec<Update> {
     let title = "A picture for the start page";
     with(
@@ -212,6 +226,47 @@ const SCENES: &[Scene] = &[
         there: nothing,
         then: open,
         typed: "Use the same thread as for drafts",
+        keys: &[],
+    },
+    Scene {
+        name: "server",
+        updates: || in_background(&[world::server()], false),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "background",
+        updates: || {
+            let all = [world::server(), world::build(true), world::broken()];
+            in_background(&all, false)
+        },
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "background-narrow",
+        updates: || {
+            let all = [world::server(), world::build(true)];
+            in_background(&all, true)
+        },
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "stopped-with-background",
+        updates: || {
+            let all = [world::server(), world::build(false)];
+            in_background(&all, true)
+        },
+        there: nothing,
+        then: open,
+        typed: "",
         keys: &[],
     },
     Scene {

@@ -32,7 +32,7 @@ use sepulkit_link::{
     when::When,
 };
 use sepulkit_tests::{
-    CLOCK, Flavour, RETRIES,
+    CLOCK, Flavour, RETRIES, SILENCE,
     script::{self, Step, call, prompt, say},
 };
 use serde_json::json;
@@ -1096,6 +1096,34 @@ async fn the_limit_also_counts_for_what_a_run_does_later() {
     let run = ran(&mut client, "much", 1).await;
     assert_eq!(about(&run).said, "Done with it.");
     assert_eq!(about(&run).cost.unwrap().nanos, 63 * 20_000_000);
+}
+
+/// It hangs, for example. Nobody waits for that for ever, so the run is over. But if it ends one day, its agent
+/// goes on, and that costs something, too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_that_does_nothing_does_not_hold_up_its_run_for_ever() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host_with(&[(SILENCE, "500")]);
+    let mut client = follow(&rig).await;
+    rig.hold("tests");
+    let steps = ["I'm testing.", "They hang.", "All are green."].map(say);
+    let definition = define(&rig, "Tests", "every hour", &leaves("tests", steps));
+    add(&client, "tests", definition).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    let run = ran(&mut client, "tests", 1).await;
+    let cost = |run: &AutomationRunSummary| about(run).cost.unwrap().nanos;
+    assert_eq!(
+        (&*about(&run).said, cost(&run)),
+        ("They hang.", 3 * 20_000_000)
+    );
+    rig.release("tests");
+    let goes_on = |it: &Follower| {
+        let run = &find(it, "tests")?.runs[0];
+        (is_over(run) && about(run).said == "All are green.").then(|| run.clone())
+    };
+    let run = client.until("the second end of the run", goes_on).await;
+    assert_eq!(cost(&run), 4 * 20_000_000);
 }
 
 /// If the user doesn't want it any more or says something else there, the run is over. What comes after that

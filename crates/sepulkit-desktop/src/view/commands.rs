@@ -32,6 +32,8 @@ actions!(
         ChooseModel,
         AddFiles,
         SendLater,
+        /// What goes on in the background of this session.
+        StopBackground,
         Stop,
         /// Stops the agent, too, but only if it comes twice.
         Interrupt,
@@ -148,6 +150,7 @@ pub const COMMANDS: &[Command] = commands! {
         "Allow it, or trust the folder" Allow ["alt-y"],
         "Deny it, or don't trust the folder" Deny ["alt-n"],
         "Stop the agent" Stop ["ctrl-shift-backspace"],
+        "Stop what goes on in the background" StopBackground [],
         "Choose the model" ChooseModel ["ctrl-m"],
         "Add files and images" AddFiles ["ctrl-o"],
         "Switch between prompt and conversation" SwitchPane ["f6"],

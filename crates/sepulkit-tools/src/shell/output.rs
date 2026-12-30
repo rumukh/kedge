@@ -17,7 +17,7 @@ const HALF: usize = 12_000;
 
 /// How much it gets of what comes after its call has returned. Nothing ever clears this from the
 /// conversation, and in most cases the end says how it went.
-const LAST: usize = 4_000;
+pub const LAST: usize = 4_000;
 
 /// A message for a terminal, such as a title or a link, is hardly ever longer than this. If more is
 /// taken for one, it may just as well be a file with odd bytes in it.
@@ -28,7 +28,7 @@ const LONGEST_MESSAGE: usize = 2_000;
 const LARGEST_FILE: u64 = 50 << 20;
 
 /// How much of the latest output is there for somebody who takes a look.
-const RECENT: usize = 8_000;
+pub const RECENT: usize = 8_000;
 
 /// How often the user gets new output. More often only costs time.
 const LIVE_INTERVAL: Duration = Duration::from_millis(50);
@@ -105,12 +105,12 @@ impl Output {
         self.last.elapsed()
     }
 
-    /// The latest of it, for the user. A progress bar that starts its line again gets a new line
-    /// instead.
-    pub fn recent(&self) -> String {
-        let mut recent = self.recent.clone();
-        keep_end(&mut recent, RECENT);
-        recent.replace('\r', "\n")
+    /// The latest of it, up to [`RECENT`] bytes. A progress bar that starts its line again gets a new
+    /// line instead.
+    pub fn latest(&self, most: usize) -> String {
+        let mut latest = self.recent.clone();
+        keep_end(&mut latest, most);
+        latest.replace('\r', "\n")
     }
 
     /// Where all of it is, in words, if it's [kept](Self::so_far).
@@ -123,7 +123,7 @@ impl Output {
     }
 
     /// What there is until now. The command goes on, and [`Self::finish`] returns the end of what comes
-    /// later. From now on, everything stays in the file, and only whoever [looks](Self::recent) sees
+    /// later. From now on, everything stays in the file, and only whoever [looks](Self::latest) sees
     /// what's new.
     pub fn so_far(&mut self) -> Collected {
         self.file.keep();
@@ -702,7 +702,7 @@ mod tests {
         let later = output.finish();
         assert_eq!(later.text, "later\n");
         assert_eq!(later.file.as_deref(), Some(path.as_path()));
-        assert_eq!(output.recent(), "later\n");
+        assert_eq!(output.latest(RECENT), "later\n");
 
         // Of the rest, the end is enough.
         let mut output = new();
@@ -713,7 +713,7 @@ mod tests {
         let later = output.finish().text;
         assert!(later.starts_with("[... ") && later.len() < LAST + 100);
         assert!(later.ends_with("later\nthe end\n") && !later.contains("early"));
-        let recent = output.recent();
+        let recent = output.latest(RECENT);
         assert!(recent.len() <= RECENT && recent.starts_with("later\n"));
         assert!(recent.ends_with("later\nthe end\n"));
         let everything = fs::read_to_string(&path).unwrap();

@@ -120,6 +120,7 @@ pub fn from_extension(name: &str, text: &str) -> Prompt {
         extra: json!(extra),
         by: None,
         ended: None,
+        silent: None,
     }
 }
 
@@ -157,6 +158,7 @@ pub fn from_automation(
         extra: json!(extra),
         by: None,
         ended: None,
+        silent: None,
     }
 }
 
@@ -216,6 +218,7 @@ pub fn read(
         extra,
         by: None,
         ended: None,
+        silent: None,
     })
 }
 

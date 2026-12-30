@@ -120,6 +120,8 @@ pub enum Job {
         why: Stopped,
         reply: Reply,
     },
+    /// What this has printed in the background.
+    ReadBackground(ExecutionId, Reply),
     /// Something that needs all of the session on the disk. It mustn't block.
     Then(Box<dyn FnOnce() + Send>),
     /// The same for something that has to know where the session works.
@@ -207,6 +209,7 @@ impl Job {
             | Self::MoveTo(..)
             | Self::AddFile(..)
             | Self::StopBackground { .. }
+            | Self::ReadBackground(..)
             | Self::Then(_)
             | Self::Where(_)
             | Self::Prompt { .. }
@@ -643,6 +646,9 @@ impl Actor {
             Job::StopBackground { call, why, reply } => {
                 let done = self.open().map(|open| open.stop_background(call, why));
                 self.answer(Answer::Reply(reply), done.map_err(Trouble::from));
+            }
+            Job::ReadBackground(call, reply) => {
+                reply.send(self.open().and_then(|open| open.read_background(call)));
             }
             Job::Then(work) => work(),
             Job::Where(work) => {

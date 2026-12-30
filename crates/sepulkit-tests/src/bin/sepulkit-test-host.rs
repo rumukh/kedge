@@ -15,7 +15,7 @@ use sepulkit_link::place::Place;
 use sepulkit_supervisor::run::own_folder;
 use sepulkit_tests::{
     COPILOT, FORGET, FakeAccount, FakeSearch, Flavour, KEEP_CONTENT, LINGER, PATIENCE, REAL_TOOLS,
-    RETRIES, allocated, hosts, leaks::Leak, needs_a_folder, script::ScriptedModel, tools,
+    RETRIES, SILENCE, allocated, hosts, leaks::Leak, needs_a_folder, script::ScriptedModel, tools,
 };
 use sepulkit_tools::Tools;
 
@@ -139,6 +139,7 @@ fn main() -> ExitCode {
             linger: duration(LINGER).unwrap_or(sepulkit_host::LINGER),
             patience: duration(PATIENCE).unwrap_or(sepulkit_host::PATIENCE),
             forget: duration(FORGET).unwrap_or(sepulkit_host::FORGET),
+            silence: duration(SILENCE).unwrap_or(sepulkit_host::SILENCE),
             keep_content: duration(KEEP_CONTENT).unwrap_or(sepulkit_host::KEEP_CONTENT),
         })
     })
