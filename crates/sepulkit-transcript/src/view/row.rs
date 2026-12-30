@@ -7,6 +7,7 @@ use gpui_kit::{
     component::{
         Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
+        tooltip::Tooltip,
     },
     prelude::*,
     *,
@@ -117,8 +118,8 @@ impl Shared {
 const REMARK: f32 = 0.5;
 
 /// What the button does that allows everything.
-const ABOUT_ALL: &str = "Allows this, and nothing in this session asks any more. You can switch it off \
-                         below the prompt  Alt+A";
+const ABOUT_ALL: &str = "Allows this, and nothing in this session asks any more. You can switch that \
+                         off below the prompt.  Alt+A";
 
 /// How far a row is to the right of what it belongs to.
 const INDENT: f32 = 1.5;
@@ -1098,9 +1099,14 @@ impl RowView {
         // It's a bit apart, because it's about more than this question.
         let all = choice.offers_all.then(|| {
             let all = Button::new("allow-all").label("Allow all").outline();
-            let all = all.tooltip(ABOUT_ALL);
-            self.button(all, Spot::ApproveAll, is_ready)
-                .ml(palette.space(1.0))
+            let all = self.button(all, Spot::ApproveAll, is_ready);
+            let widest = palette.space(22.0);
+            let about = move |window: &mut Window, cx: &mut App| {
+                let words = move |_: &mut Window, _: &mut App| div().max_w(widest).child(ABOUT_ALL);
+                Tooltip::element(words).build(window, cx)
+            };
+            let all = all.ml(palette.space(1.0)).id("about-all");
+            all.tooltip(about)
         });
         // Beside a long name, there may not be enough space for the longest hint that this question
         // can have. Then hints go below it.

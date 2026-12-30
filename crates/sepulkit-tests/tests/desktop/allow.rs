@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::App;
+use gpui_kit::{App, MouseButton, test::TestWindowExt as _};
 use sepulkit_desktop::{
     settings::Appearance,
     view::{change_settings, frame::Frame},
@@ -93,7 +93,7 @@ fn asks(id: &str) -> Step {
     call("run", json!({ "id": id, "ask": true }))
 }
 
-/// Light and dark.
+/// Light and dark. After that, the buttons of a question have to wait again.
 async fn picture(app: &mut Driver, name: &str) {
     if pictures().is_none() {
         return;
@@ -162,6 +162,10 @@ async fn in_a_session(app: &mut Driver) {
     assert!(app.look(|pane, cx| pane.is_asking(cx)));
     app.until_enabled("allow-all").await;
     picture(app, "question").await;
+    app.hover("allow-all");
+    app.wait(MOVE * 3).await;
+    app.picture("tip");
+    app.until_enabled("allow-all").await;
     app.click("allow-all");
     // The second one doesn't ask any more.
     app.until_turns(1).await;
@@ -172,8 +176,15 @@ async fn in_a_session(app: &mut Driver) {
     // Below the prompt, it's also how to get back.
     choose(app, 0, "menu").await;
     until_says(app, ASK).await;
+    // The second click of a double click doesn't choose anything.
+    app.click("trust");
+    app.wait(MOVE).await;
+    let button = app.window(|window, _| window.find("trust").bounds().center());
+    app.click_at(button, MouseButton::Left, 2);
+    app.wait(MOVE).await;
     send(app, "Once more", &[asks("3"), asks("4"), say("Done.")]).await;
     until_asked(app).await;
+    until_says(app, ASK).await;
     app.answer_with("alt-a").await;
     app.until_turns(2).await;
     until_says(app, ALLOW).await;
@@ -264,8 +275,9 @@ async fn on_another_device(app: &mut Driver) {
     app.until_turns(1).await;
     send(app, "Tidy up", &[asks("1"), asks("2"), say("It's tidy.")]).await;
     until_asked(app).await;
-    app.until_enabled("allow-all").await;
+    app.until_there("allow-all").await;
     picture(app, "question").await;
+    app.until_enabled("allow-all").await;
     app.click("allow-all");
     app.until_turns(2).await;
     until_says(app, ALLOW).await;
