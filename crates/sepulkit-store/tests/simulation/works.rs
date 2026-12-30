@@ -268,7 +268,15 @@ impl Works {
             comes_first |= !theirs.is_empty();
             theirs.into_iter().for_each(|work| self.taken_over(work));
         }
-        let is_users = self.first.is_some_and(|first| self.is_from_user(first));
+        let first = self
+            .waiting
+            .iter()
+            .find(|it| Some(it.id) == self.first && self.is_from_user(it.id));
+        // What they had written before the stop is no word about it.
+        let is_users = first.is_some_and(|first| {
+            let is_about_it = is_stopping && self.of_prompt(first) == self.of_turn();
+            !is_about_it || self.answers.contains(&first.id)
+        });
         let was_waiting = place.is_some();
         if comes_first && (!is_users || is_from_user && was_waiting) {
             self.first = Some(prompt.id);

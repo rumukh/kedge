@@ -913,6 +913,28 @@ fn what_the_user_says_during_a_stop_comes_in_its_order() {
     }
 }
 
+/// Another agent has reported after a stop. The user says something for later, then they stop that turn, and before it
+/// has ended, they have something else in mind. What they had written before the stop comes after that.
+#[test]
+fn nothing_from_before_a_stop_comes_before_a_new_word() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "build", Delivery::Queue)).unwrap();
+    rig.ask();
+    rig.send(Input::Stop { turn: id(1) }).unwrap();
+    rig.send(agent_says(None, 2, "My part is done", Delivery::Queue))
+        .unwrap();
+    rig.reply(vec![call("shell", "{\"n\":1}")]);
+    let look = rig.check(false, None);
+    rig.runs();
+    rig.send(say(3, "Deploy it", Delivery::Queue)).unwrap();
+    rig.send(Input::Stop { turn: id(2) }).unwrap();
+    rig.send(say(4, "Only look at it", Delivery::Queue))
+        .unwrap();
+    rig.ran(look, outcome("Stopped.", true));
+    assert_eq!(rig.hears(), "User: Only look at it");
+    assert_eq!(rig.hears(), "User: Deploy it");
+}
+
 /// What the user has written waits for them after a failure, too. Only what other agents want after that starts.
 #[test]
 fn another_agent_brings_nothing_back_after_a_failure() {

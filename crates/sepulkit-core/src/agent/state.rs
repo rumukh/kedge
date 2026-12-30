@@ -868,7 +868,14 @@ impl State {
         }
         // But what the user has said about that comes before all others. If they say more, that comes in its
         // order. Only what had waited already gets before it, if they send or change that now.
-        let is_users = self.next().is_some_and(Prompt::is_from_user);
+        let stopping = self.carried.turn.as_ref().filter(|turn| turn.is_stopped());
+        let counts = |next: &Prompt| {
+            // If it's about what they're just stopping, it only counts if they've said it since then.
+            let is_older = stopping
+                .is_some_and(|turn| turn.work == next.work && !turn.answers.contains(&next.id));
+            next.is_from_user() && !is_older
+        };
+        let is_users = self.next().is_some_and(counts);
         if comes_first && (!is_users || was_waiting && prompt.is_from_user()) {
             self.carried.next = Some(prompt.id);
         }
