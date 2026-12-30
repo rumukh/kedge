@@ -232,6 +232,11 @@ class Updates(
     private fun hear(answer: Intent) {
         val release = release ?: return
         val failed = PackageInstaller.STATUS_FAILURE
+        val unverified = answer.getIntExtra(WHY_UNVERIFIED, -1)
+        if (unverified >= 0) {
+            state = State.Failed(isUnverified(unverified))
+            return
+        }
         when (answer.getIntExtra(PackageInstaller.EXTRA_STATUS, failed)) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                 val question =
@@ -252,6 +257,16 @@ class Updates(
         }
     }
 
+    /** Google wants to know every developer. In 2027, that begins to count for an app like this one. */
+    private fun isUnverified(why: Int) =
+        if (why == PackageInstaller.DEVELOPER_VERIFICATION_FAILED_REASON_NETWORK_UNAVAILABLE) {
+            "Android wants to ask Google about this app, and there's no connection for that."
+        } else {
+            "Android only installs apps whose developer is registered with Google. To allow others, go to " +
+                "Android's settings, System, Developer options, \"Allow apps from unverified developers\". " +
+                "That takes a day."
+        }
+
     private fun hasOtherKey(release: Release) =
         if ("-ci." in current) {
             State.Failed(
@@ -268,6 +283,9 @@ class Updates(
 
     companion object {
         private const val ANSWER = "installed"
+
+        /** Only an Android that asks Google says this. */
+        private const val WHY_UNVERIFIED = "android.content.pm.extra.DEVELOPER_VERIFICATION_FAILURE_REASON"
 
         /** What the app is called among the files of a release. */
         private const val NAME = "sepulkit-android.apk"

@@ -164,15 +164,30 @@ class UpdatesTest {
         for ((version, page) in listOf("0.6.0-ci.6" to "$address/about", "0.5.0" to null)) {
             updates = Updates(context, "$address/latest", version)
             later()
-            // What Android says about it.
-            val answer = Intent("installed").setPackage(context.packageName)
-            context.sendBroadcast(
-                answer.putExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE_CONFLICT)
-            )
-            val state = waitFor<Updates.State.Failed>() as Updates.State.Failed
+            val state = refuse(PackageInstaller.STATUS_FAILURE_CONFLICT)
             assertEquals(page, state.page)
             assertEquals(page != null, "remove this app" in state.problem)
         }
+    }
+
+    /** Once that begins in somebody's country, no later version could tell them any more. */
+    @Test
+    fun `the user hears what to do if Google doesn't know the developer`() {
+        answer("/latest", release("v0.6.0", app(1_000, null)))
+        for ((why, word) in listOf(0 to "Developer options", 1 to "no connection", 2 to "Developer options")) {
+            later()
+            val state = refuse(PackageInstaller.STATUS_FAILURE_ABORTED) {
+                putExtra("android.content.pm.extra.DEVELOPER_VERIFICATION_FAILURE_REASON", why)
+            }
+            assertTrue(state.problem, word in state.problem)
+        }
+    }
+
+    /** Android doesn't install it, and says why. */
+    private fun refuse(status: Int, more: Intent.() -> Unit = {}): Updates.State.Failed {
+        val answer = Intent("installed").setPackage(context.packageName)
+        context.sendBroadcast(answer.putExtra(PackageInstaller.EXTRA_STATUS, status).apply(more))
+        return waitFor<Updates.State.Failed>() as Updates.State.Failed
     }
 
     @Test
