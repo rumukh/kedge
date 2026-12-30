@@ -27,6 +27,9 @@ const ARCHIVED: u32 = 64;
 pub const SESSION: &str = "ahp-session:/1";
 const CHAT: &str = "ahp-chat:/1";
 
+/// When the automation "New issues" runs.
+const ISSUES: &str = "every weekday at 9:00";
+
 fn from<T: serde::de::DeserializeOwned>(value: Value) -> T {
     serde_json::from_value(value).expect("it's what the host would send")
 }
@@ -315,6 +318,21 @@ fn automation(name: &str, prompt: &str, how: Details, runs: Vec<Value>, state: V
     })
 }
 
+/// How many minutes ago it was the last time.
+fn minutes_since(when: &str) -> u64 {
+    let now = Zoned::now();
+    let when = When::read(when, &now).expect("everybody understands that");
+    let mut last = now.timestamp() - Duration::from_secs(8 * 24 * 60 * 60);
+    while let Some(next) = when.next(last).filter(|next| *next <= now.timestamp()) {
+        last = next;
+    }
+    now.timestamp()
+        .duration_since(last)
+        .as_secs()
+        .unsigned_abs()
+        / 60
+}
+
 /// `status` is AHP's, such as `completed`.
 fn run(status: &str, session: &str, minutes: u64, said: &str) -> Value {
     json!({
@@ -347,15 +365,17 @@ pub fn automations() -> Vec<Update> {
         folder: Some(format!("file:///C:/work/{project}")),
         ..Details::default()
     };
+    let every_day = minutes_since(ISSUES);
+    let every_week = minutes_since("every Monday at 7:00");
     let mut issues = automation(
         "New issues",
         "Look at the issues that are new since the last run. Say which ones are urgent, and why. If \
          one is easy to fix, do that on a branch of its own.",
-        how("every weekday at 9:00", "website"),
+        how(ISSUES, "website"),
         vec![run(
             "completed",
             "60",
-            200,
+            every_day,
             "Three new issues, and one of them is urgent.",
         )],
         json!({ "costOfDay": credits(6), "costOfMonth": credits(94) }),
@@ -373,23 +393,29 @@ pub fn automations() -> Vec<Update> {
             ..how("every 2 minutes", "")
         },
         Vec::new(),
-        json!({ "lookedAt": ago(1) }),
+        json!({ "lookedAt": ago(minutes_since("every 2 minutes")) }),
     );
     let dependencies = automation(
         "Update the dependencies",
         "Update all dependencies, run the tests, and commit what works.",
         how("every Monday at 7:00", "recipes"),
-        vec![run("running", "61", 95, "")],
+        vec![run("running", "61", every_week, "")],
         json!({ "costOfMonth": credits(31) }),
     );
     let session = |summary| Update::SessionAdded(from(summary));
     vec![
-        session(summary("60", "New issues", IDLE, 196, "website")),
+        session(summary(
+            "60",
+            "New issues",
+            IDLE,
+            every_day.saturating_sub(4),
+            "website",
+        )),
         session(summary(
             "61",
             "Update the dependencies",
             ASKS,
-            91,
+            every_week.saturating_sub(4),
             "recipes",
         )),
         all_automations(vec![issues, build, dependencies]),
@@ -409,7 +435,7 @@ pub fn automations_there() -> Vec<Update> {
         vec![run(
             "failed",
             "62",
-            60 * 13,
+            minutes_since("every day at 3:00"),
             "There's no folder /srv/backup.",
         )],
         json!({
@@ -626,7 +652,7 @@ pub fn conversation() -> Chat {
 
 /// A run of an automation.
 pub fn automatic() -> Chat {
-    let start = Timestamp::now() - Duration::from_secs(200 * 60);
+    let start = Timestamp::now() - Duration::from_secs(60 * minutes_since(ISSUES));
     let mut chat = Chat::starting(start);
     chat.start(json!({
         "text": "Look at the issues that are new since the last run. Say which ones are urgent, and \
