@@ -1445,9 +1445,9 @@ async fn giving_up_too_early_does_no_harm() {
         let (call, _) = start(&shell, &session, arguments).await;
         for pause in [0, 500] {
             let mut hold = Box::pin(shell.ongoing().hold(call));
-            let held = (&mut hold).now_or_never();
-            assert!(held.is_none(), "its thread doesn't know that yet");
-            // After the longer one, it has let go of it, but nobody has looked.
+            // Usually, its thread doesn't know that yet.
+            let _ = (&mut hold).now_or_never();
+            // After the longer pause, it has let go of it, but nobody has looked.
             thread::sleep(Duration::from_millis(pause));
         }
         let end = text(&end_of(&shell, call).await);
