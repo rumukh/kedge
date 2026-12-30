@@ -1,6 +1,10 @@
 //! The window of a laptop, with the sessions of a server in it.
 
-use std::{fs, path::PathBuf, time::Duration};
+use std::{
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use ahp_types::state::{SessionStatus, SessionSummary};
 use gpui_kit::App;
@@ -367,7 +371,7 @@ fn server<'a>(frame: &Frame, cx: &'a App) -> Option<&'a Host> {
 }
 
 fn is_there(frame: &Frame, cx: &App) -> bool {
-    server(frame, cx).is_some_and(|host| host.is_there(std::time::Instant::now()))
+    server(frame, cx).is_some_and(|host| host.is_there(Instant::now()))
 }
 
 fn place(pane: &Pane, cx: &App) -> Option<String> {
@@ -566,17 +570,28 @@ fn is_on(name: &str) -> impl Fn(&Pane, &App) -> bool {
     move |pane, cx| place(pane, cx).as_deref() == Some(name)
 }
 
+/// Waits until so many folders have come. Before that, the list still has the ones from before, or
+/// nothing if it takes longer.
+async fn until_folders(app: &mut Driver, count: usize) {
+    let start = Instant::now();
+    while !app.is_there(("found", count - 1)) || app.is_there(("found", count)) {
+        let has_time = start.elapsed() < app.patience;
+        assert!(has_time, "there aren't {count} folders");
+        app.wait(Duration::from_millis(5)).await;
+    }
+}
+
 /// Goes there from the home folder.
 async fn choose_website(app: &mut Driver) {
-    app.until_there(("found", 2_usize)).await;
+    until_folders(app, 3).await;
     app.press("down");
     app.press("down");
     app.press("enter");
-    app.until_gone(("found", 2_usize)).await;
+    until_folders(app, 2).await;
     app.picture("work");
     app.press("down");
     app.press("enter");
-    app.until_gone(("found", 1_usize)).await;
+    until_folders(app, 1).await;
     app.press("enter");
     app.until_pane("folder", |pane, cx| {
         let folder = pane.folder(cx);
