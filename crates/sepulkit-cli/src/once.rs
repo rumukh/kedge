@@ -931,9 +931,17 @@ fn how_to_answer(link: &Link, talk: &Talk, question: &Question) -> String {
     if !is_word(session) || !is_word(call) {
         return format!("`{program} approve` allows it, and `{program} deny` refuses it.");
     }
-    format!(
+    let how = format!(
         "To allow it:  {program} approve {session} --call {call}\n\
          To refuse it: {program} deny {session} --call {call} WHY"
+    );
+    if !work::is_agent() {
+        return how;
+    }
+    // Otherwise it could ask again and again whether the user has answered.
+    format!(
+        "Only the user can allow this, so tell them. Once they've answered, `{program} wait {session}` \
+         shows the rest.\n{how}"
     )
 }
 

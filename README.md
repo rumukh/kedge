@@ -100,7 +100,8 @@ sepulkit --help
 - **Trust:** an agent asks before it changes anything, until you say `sepulkit trust` in the folder. Then it only asks before things that can't be undone, and it follows the project's own instructions, such as `AGENTS.md` or `CLAUDE.md`. That also counts for an agent that's already at work.
 - **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments". It's there a moment later, and it stays. While you talk to an agent, `/panel` shows one, `/extensions` all of them, and `/back` returns to an earlier version. `sepulkit extension --help` has everything else.
 - **Images:** `sepulkit show` names each one in a conversation, and `sepulkit image` saves it as a file.
-- **Outputs:** `sepulkit output SESSION` prints everything that the last call has returned to the agent. With `--list`, it shows all calls and their IDs, and with an ID, it prints that one. Agents can use this for what isn't in their conversation any more.
+- **Outputs:** `sepulkit output SESSION` prints everything that the last call has returned to the agent. With `--list`, it shows all calls and their IDs, and with an ID, it prints that one.
+- **Agents can use `sepulkit`, too.** They look up what isn't in their conversation any more, or start another agent that checks their work with fresh eyes. It then has a session of its own in the list. For an agent, `sepulkit --help` has a page about that. What only you may decide, such as approving something, it refuses.
 - **Questions:** in a terminal, `sepulkit` asks you. Everywhere else, it prints what the agent wants to do and the command that allows it. `sepulkit question SESSION` shows all of it, however long it is.
 
 ## Licence

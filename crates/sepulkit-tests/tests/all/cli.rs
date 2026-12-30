@@ -489,10 +489,38 @@ fn agents_cant_widen_what_they_may_do() {
         assert_eq!(done.code, 1, "{arguments:?}: {done:?}");
         assert!(done.err.contains("An agent can't do this"), "{done:?}");
     }
-    let mut command = rig.sepulkit(&["prompt", &session, "--no-wait", "Later"]);
-    let done = end(start(command.env(AGENT_MARK, "1")));
+    let agent = |arguments: &[&str]| {
+        let mut command = rig.sepulkit(arguments);
+        end(start(command.env(AGENT_MARK, "1")))
+    };
+    let waited = agent(&["wait", &session]);
+    let hint =
+        format!("tell them. Once they've answered, `sepulkit wait {session}` shows the rest.\n");
+    assert!(waited.code == 3 && waited.err.contains(&hint), "{waited:?}");
+    let done = agent(&["prompt", &session, "--no-wait", "Later"]);
     assert_eq!(done.code, 0, "everything else is fine: {done:?}");
     assert!(!rig.project().join("a.txt").exists());
+}
+
+/// The list of all commands doesn't tell an agent what it could use them for.
+#[test]
+fn agents_get_help_of_their_own() {
+    let rig = Rig::new();
+    let help = |is_agent: bool, arguments: &[&str]| {
+        let mut command = rig.sepulkit(arguments);
+        if is_agent {
+            command.env(AGENT_MARK, "1");
+        }
+        let done = end(start(&mut command));
+        assert_eq!((done.code, &*done.err), (0, ""), "{arguments:?}");
+        done.out
+    };
+    let (usage, page) = ("Usage: sepulkit", "You're an agent in Sepulkit");
+    let [user, agent] = [false, true].map(|is_agent| help(is_agent, &["--help"]));
+    assert!(user.contains(usage) && !user.contains(page), "{user}");
+    assert!(agent.starts_with(page) && !agent.contains(usage), "{agent}");
+    let [user, agent] = [false, true].map(|is_agent| help(is_agent, &["new", "--help"]));
+    assert_eq!(user, agent);
 }
 
 #[test]

@@ -26,7 +26,7 @@ program that carries out your tool calls and shows the user what you write. Your
 real computer with the user's rights, without a sandbox.
 ";
 
-const WORK: [&str; 14] = [
+const WORK: [&str; 15] = [
     // Without this, models stop early, above all at low effort.
     "Go on until everything the user asked for is done. If something is unclear, look it up, or \
      assume what makes the most sense and say so. Stop to ask only if you can't go on without the \
@@ -65,6 +65,16 @@ const WORK: [&str; 14] = [
     // Saves a request each time. The order is a promise of the agent loop.
     "If you don't need the result of one call to write the next, make them in the same reply, for \
      example a change and then its test. They all run in that order, even if one fails.",
+    // Whatever agents can do with it is in this one sentence, and how it goes in its help. A sentence for
+    // each of these things would be paid for in every session.
+    //
+    // It names the command for old outputs. Without that and the summary, small models looked for them
+    // in the project's files. And it says when to take another agent, because models that hear of agents
+    // like to split their work. In tests by others, that took 2.6 to 5.9 times as many tokens and was
+    // never faster.
+    "With `sepulkit` in your shell, you can see again what your calls have returned, also from before a \
+     summary (`sepulkit output`), and have another agent check your finished work with fresh eyes. \
+     `sepulkit --help` says how.",
     // Some models watch how full their context is, and hurry when it gets full.
     "When the conversation gets too long, Sepulkit shortens its older part, and you can go on. So its \
      length is no reason to stop early.",
