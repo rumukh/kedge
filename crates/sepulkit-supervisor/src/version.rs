@@ -696,6 +696,7 @@ mod tests {
                 problem: None,
                 tries: 0,
                 has_worked: false,
+                undoes: None,
             }),
             ..State::default()
         };

@@ -14,7 +14,7 @@ use ahp_types::state::Turn;
 use sepulkit_link::{AGENT_MARK, SESSION_MARK, extension::NoteExtra, versions::Decision};
 use sepulkit_supervisor::{state::Version, version::program};
 use sepulkit_tests::{
-    FLAVOUR, Flavour, PATIENCE,
+    FLAVOUR, Flavour, PATIENCE, PROOF,
     script::{Step, call, prompt, say},
 };
 use serde_json::json;
@@ -401,6 +401,63 @@ async fn users_go_back_in_a_hurry() {
     let turn = client.end_of(&talk, "longer").await;
     assert!(is_complete(&turn), "{turn:?}");
     assert_eq!(rig.ledger()["longer"], (1, 0));
+}
+
+/// Nobody knows yet whether the new version is any good. But it works, so what runs in it isn't
+/// stopped just because the user wants the last one back.
+#[tokio::test(flavor = "multi_thread")]
+async fn users_can_go_back_early_and_lose_nothing() {
+    let rig = Rig::supervised();
+    rig.add_version("second", Flavour::Good);
+    let variables = [(PATIENCE, "1000"), (PROOF, "300000")];
+    let listed = rig.sepulkit(&["list"]).envs(variables).output().unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let mut client = rig.client().await;
+    client.until("the host", |it| it.mirror.host.clone()).await;
+
+    // The agent that brings it in gets no whole answer there, so it stays on probation.
+    let talk = client.new_session(&rig).await;
+    rig.hold("build");
+    rig.hold("answer");
+    let answer = Step {
+        held: Some("answer".into()),
+        ..say("Done.")
+    };
+    let steps = prompt("Bring it in", &[run("build"), answer]);
+    client.prompt(&talk, "bring", &steps).await.unwrap();
+    rig.command("build").await;
+    client.want("second", Some(&talk)).await;
+    rig.release("build");
+    client.runs("What's new in second").await;
+
+    let other = client.new_session(&rig).await;
+    rig.hold("film");
+    let film = prompt("Render it", &[run("film"), say("It's beautiful.")]);
+    client.prompt(&other, "film", &film).await.unwrap();
+    rig.command("film").await;
+    assert!(client.host().running.as_ref().unwrap().is_on_probation);
+    let mut back = rig.sepulkit(&["versions", "back"]);
+    back.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let back = back.spawn().unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    rig.release("film");
+    rig.release("answer");
+
+    let output = back.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", words(&output));
+    assert!(words(&output).contains("the version first again"));
+    client.settles("first").await;
+    let turn = client.end_of(&other, "film").await;
+    assert_eq!(text(&turn), "It's beautiful.");
+    assert_eq!(rig.ledger()["film"], (1, 1));
+    // The agent hears that its version is out, and why.
+    let turn = client.end_of(&talk, "bring").await;
+    let next = client.ask(&talk, "What now?").await;
+    let heard = [heard(&turn), heard(&next)].concat();
+    let reasons = heard
+        .iter()
+        .filter(|it| it.contains("wanted the old version"));
+    assert_eq!(reasons.count(), 1, "{heard:?}");
 }
 
 /// The user wants to stop everything, and nobody starts it again.

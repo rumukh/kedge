@@ -487,6 +487,7 @@ versions/
 - **Whoever is left starts the others.** The supervisor starts the host, the host starts a supervisor, and clients start both. If the supervisor dies, the host and its commands go on, and the next supervisor finds them.
 - **The supervisor changes, too.** Once a version counts, its own supervisor takes over. If that one doesn't work, the old one stays.
 - **Slow isn't stuck.** The host answers the supervisor from a thread of its own and says what its main loop is doing. Simple pings killed healthy hosts on a busy machine. Time in which the supervisor couldn't run itself doesn't count.
+- **A version that works never just ends.** On probation, it already has what was running in the last one. So if it has to go although it works, because the user wants that or because of its window, the way back is a change like any other one, and nothing that runs is stopped without a question. The last version was in use a moment ago, so it needs no check and no probation, and it gets more than one try.
 - **Some failures say nothing about the version:** no network, an expired sign-in, a rate limit, a window that nobody had open, or a computer without a screen. Then the probation goes on, and after ten minutes the version counts.
 - **A program that can't start at the moment gets ten seconds,** for example if a virus scanner wants to look at it first. Only then does it count against its version.
 - **One damaged session file isn't a broken version.** It's set aside, and everything else opens.
