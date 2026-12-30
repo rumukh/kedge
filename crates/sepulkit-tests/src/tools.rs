@@ -159,6 +159,7 @@ impl Tool for Run {
             is_error: arguments.fail || !is_success,
             details: json!({ "exitCode": status.and_then(|status| status.code()) }),
             state: None,
+            background: None,
         }
     }
 }

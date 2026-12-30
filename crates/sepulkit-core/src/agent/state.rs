@@ -26,12 +26,12 @@ use super::{
 use crate::{
     id::{ExecutionId, GrantId, PromptId, RequestId},
     message::{
-        AssistantMessage, AssistantPart, Message, StopReason, ToolCall, ToolResult, Usage,
+        AssistantMessage, AssistantPart, Author, Message, StopReason, ToolCall, ToolResult, Usage,
         UserMessage,
     },
     model::Asked,
     time::Timestamp,
-    tool::ToolSpec,
+    tool::{Background, ToolSpec},
 };
 
 /// The part of an agent's state that a new stretch carries over.
@@ -82,6 +82,24 @@ pub struct Carried {
     pub(super) asked: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Keeping::is_new")]
     pub(super) keeping: Keeping,
+    /// The one that was started first comes first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) background: Vec<InBackground>,
+}
+
+/// Something that goes on although its call has returned.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InBackground {
+    pub call: ExecutionId,
+    pub kind: Background,
+    /// The title of the call.
+    #[serde(default)]
+    pub title: String,
+    /// When the call has started.
+    pub since: Timestamp,
+    /// The rights with which it was set going, see [`Prompt::by`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by: Vec<GrantId>,
 }
 
 /// How often the conversation was [kept](super::keep) in the server's cache.
@@ -117,10 +135,20 @@ pub(super) struct RunningTurn {
     /// When the user wanted it to stop.
     #[serde(default)]
     pub stop: Option<Timestamp>,
+    /// See [`Record::StopWanted`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goes_on: bool,
     /// With which rights somebody has started or resumed it, or has said in it what to do instead of
     /// a call, see [`Prompt::by`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub by: Vec<GrantId>,
+}
+
+impl RunningTurn {
+    /// Whether the user has stopped the agent, and not only somebody this turn.
+    pub fn is_stopped(&self) -> bool {
+        self.stop.is_some() && !self.goes_on
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -344,6 +372,7 @@ impl Carried {
             counted: BTreeMap::new(),
             asked: None,
             keeping: Keeping::default(),
+            background: Vec::new(),
         }
     }
 }
@@ -401,6 +430,7 @@ impl State {
                     id: *turn,
                     started: at,
                     stop: None,
+                    goes_on: false,
                     by: by.into_iter().collect(),
                 });
                 self.carried.failed = None;
@@ -408,17 +438,20 @@ impl State {
                 self.carried.cut_off = 0;
                 self.carried.usage = Usage::default();
                 self.carried.reminders = 0;
+                // What Sepulkit says itself isn't a prompt for others.
+                let is_prompt = message.author != Author::Sepulkit;
                 self.fresh = Fresh {
-                    prompt: Some(message.clone()),
+                    prompt: is_prompt.then(|| message.clone()),
                     calls: std::mem::take(&mut self.fresh.calls),
                     ..Fresh::default()
                 };
                 self.tell(Message::User(message.clone()));
             }
             Record::TurnResumed { turn, by } => self.resume(*turn, *by, at),
-            Record::StopWanted { .. } => {
+            Record::StopWanted { goes_on, .. } => {
                 if let Some(turn) = &mut self.carried.turn {
-                    turn.stop = Some(at);
+                    turn.stop.get_or_insert(at);
+                    turn.goes_on = *goes_on;
                 }
             }
             Record::TurnEnded { end, .. } => self.end_turn(end),
@@ -550,10 +583,14 @@ impl State {
                 {
                     turn.by.push(by);
                 }
+                self.leave_in_background(ended);
                 self.set_phase(ended.call, |_| Phase::Ended(ended.clone()));
                 self.remember(ended);
                 self.note_done(ended);
                 self.finish_calls();
+            }
+            Record::BackgroundEnded { call, .. } => {
+                self.carried.background.retain(|it| it.call != *call);
             }
         }
     }
@@ -582,7 +619,7 @@ impl State {
             Some(turn) => turn.stop.is_some(),
             None => carried.paused,
         };
-        if prompt.delivery == Delivery::Note {
+        if prompt.delivery.is_note() {
             // It may have been a prompt until now. A note doesn't start anything.
             carried.next.take_if(|next| *next == prompt.id);
         } else if stopping {
@@ -627,6 +664,7 @@ impl State {
             id: turn,
             started: failed.map_or(at, |failed| failed.started),
             stop: None,
+            goes_on: false,
             by: by.into_iter().collect(),
         });
     }
@@ -640,8 +678,9 @@ impl State {
             carried.trouble = Trouble::default();
             self.fresh = Fresh::default();
         }
-        carried.paused =
-            !matches!(end, TurnEnd::Completed | TurnEnd::Steered) && carried.next.is_none();
+        let goes_on = turn.as_ref().is_some_and(|turn| turn.goes_on)
+            || matches!(end, TurnEnd::Completed | TurnEnd::Steered);
+        carried.paused = !goes_on && carried.next.is_none();
         carried.failed = match (end, turn) {
             (TurnEnd::Failed(failure), Some(turn)) => Some(FailedTurn {
                 id: turn.id,
@@ -798,6 +837,27 @@ impl State {
         }
     }
 
+    fn leave_in_background(&mut self, ended: &CallEnded) {
+        let call = self.calls.iter().find(|call| call.id == ended.call);
+        if let Some(kind) = ended.background
+            && let Some(Phase::Started {
+                about, since, by, ..
+            }) = call.map(|call| &call.phase)
+        {
+            let turn = self.carried.turn.iter().flat_map(|turn| &turn.by);
+            let mut all: Vec<GrantId> = turn.chain(by).copied().collect();
+            all.sort();
+            all.dedup();
+            self.carried.background.push(InBackground {
+                call: ended.call,
+                kind,
+                title: about.title.clone(),
+                since: *since,
+                by: all,
+            });
+        }
+    }
+
     fn remember(&mut self, ended: &CallEnded) {
         let Some(state) = &ended.state else { return };
         if let Some(call) = self.calls.iter().find(|call| call.id == ended.call) {
@@ -856,7 +916,7 @@ impl State {
     /// Whether the next prompt starts by itself when nothing is running any more.
     pub fn goes_on(&self) -> bool {
         match &self.carried.turn {
-            Some(turn) if turn.stop.is_some() => self.carried.next.is_some(),
+            Some(turn) if turn.is_stopped() => self.carried.next.is_some(),
             Some(_) => true,
             None => !self.carried.paused,
         }
@@ -875,6 +935,7 @@ impl State {
             .find(|prompt| Some(prompt.id) == carried.next)
             .or_else(|| find(Delivery::Steer))
             .or_else(|| find(Delivery::Queue))
+            .or_else(|| find(Delivery::Wake))
     }
 
     pub fn next_steering(&self) -> Option<&Prompt> {
@@ -915,7 +976,7 @@ impl State {
 /// When a request was sent that was over at `end`. If somebody has set the clock back since then,
 /// that's all we know.
 fn sent_at(request: RequestId, end: Timestamp) -> Timestamp {
-    time_of(request).map_or(end, |sent| sent.min(end))
+    time_of(request.0).map_or(end, |sent| sent.min(end))
 }
 
 impl Streak {

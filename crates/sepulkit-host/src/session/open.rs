@@ -40,7 +40,7 @@ use sepulkit_core::{
     message::{self, UserMessage},
     model::ReplyEvent,
     time::Timestamp,
-    tool::Workplace,
+    tool::{ToolOutcome, Workplace},
 };
 use sepulkit_extensions::{self as extensions, News};
 use sepulkit_import::Source;
@@ -580,6 +580,16 @@ impl Open {
                     run.cancel.cancel();
                 }
             }
+            Action::Detach { call } => {
+                if let Some(run) = self.runs.get(&call) {
+                    run.detach.cancel();
+                }
+            }
+            // No tool leaves anything there yet.
+            Action::EndBackground { call } => {
+                let outcome = ToolOutcome::default();
+                reports.send(Job::Report(Input::BackgroundEnded { call, outcome }));
+            }
             Action::Wake { at } => self.wake = Some(Wake { at, since: now() }),
         }
     }
@@ -1076,6 +1086,7 @@ impl Open {
                     model,
                     extra: extra.clone(),
                     by: None,
+                    ended: None,
                 };
                 events.insert(index, Event::PromptWaiting(waiting));
             }

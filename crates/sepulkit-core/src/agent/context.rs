@@ -320,7 +320,8 @@ pub(super) fn summarised(
     let summary = match (summary, before) {
         (None, Some(before)) => without_the_rest(before),
         _ => {
-            let text = words::summary(summary.unwrap_or(words::NO_SUMMARY), older);
+            let text = summary.unwrap_or(words::NO_SUMMARY);
+            let text = words::summary(text, older, &state.carried.background);
             Arc::new(Message::User(words::note(text)))
         }
     };

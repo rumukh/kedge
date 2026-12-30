@@ -32,7 +32,7 @@ use sepulkit_core::{
     },
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
-    tool::{CallCheck, ToolOutcome, ToolSpec},
+    tool::{Background, CallCheck, ToolOutcome, ToolSpec},
 };
 use sepulkit_store::{NewSession, Session, Store};
 use serde_json::{json, value::RawValue};
@@ -99,6 +99,7 @@ impl Player {
             model: None,
             extra: json!({"turn": format!("turn-{number}")}),
             by: None,
+            ended: None,
         }));
     }
 
@@ -219,6 +220,17 @@ impl Player {
             is_error: false,
             details: json!({"exit_code": 0}),
             state: Some(json!({"folder": "src"})),
+            background: None,
+        };
+        self.send(Input::Ran { call, outcome });
+    }
+
+    /// The call returns, but something of it goes on.
+    fn leave(&mut self, call: ExecutionId, kind: Background) {
+        let outcome = ToolOutcome {
+            parts: vec![text("It goes on.")],
+            background: Some(kind),
+            ..ToolOutcome::default()
         };
         self.send(Input::Ran { call, outcome });
     }
@@ -288,6 +300,13 @@ fn write_everything(folder: &Path) -> Vec<String> {
     };
     player.send(Input::Release);
 
+    // From a device that gets lost right after that.
+    let lost = GrantId(Uuid::from_u128(0xde2));
+    player.by = Some(lost);
+    player.prompt(6, vec![text("Prompt 6")], Delivery::Queue);
+    player.by = None;
+    player.send(Input::TakeBack(vec![lost]));
+
     player.prompt(1, vec![text("Look at this."), image()], Delivery::Queue);
     player.prompt(9, vec![text("An extension was updated.")], Delivery::Note);
     let native = r#"[{"type":"thinking","signature":"Zg=="}, {"input":{"b":1.0,"a":"\u00e9"}}]"#;
@@ -329,7 +348,27 @@ fn write_everything(folder: &Path) -> Vec<String> {
     player.send(Input::RemovePrompt(id(4)));
     player.reply(vec![says("Done.")], None);
 
-    // The next turn fails and goes on.
+    // The next turn leaves something in the background. The server is there until the host dies.
+    let both = vec![
+        calls("shell", r#"{"path":"serve"}"#),
+        calls("shell", r#"{"path":"build"}"#),
+    ];
+    player.reply(both, None);
+    let server = player.check(false, None);
+    player.leave(server, Background::Server);
+    let build = player.check(false, None);
+    player.leave(build, Background::Task);
+    let outcome = ToolOutcome {
+        parts: vec![text("It's built.")],
+        details: json!({"exit_code": 0}),
+        ..ToolOutcome::default()
+    };
+    player.send(Input::BackgroundEnded {
+        call: build,
+        outcome,
+    });
+
+    // It fails and goes on.
     player.fail(ModelErrorKind::SignInNeeded);
     player.send(Input::Resume { turn: id(3) });
     player.by = None;
@@ -465,14 +504,17 @@ fn temporary_folder() -> tempfile::TempDir {
     tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
 }
 
-/// Goes on with an installed session and returns what the model gets next.
-fn go_on(folder: &Path) -> (Player, Vec<String>) {
+/// Goes on with an installed session and returns what the model gets next, and how much was lost of what
+/// went on in the background.
+fn go_on(folder: &Path) -> (Player, Vec<String>, usize) {
     let store = Store::open(folder, Duration::from_secs(5)).unwrap();
     // There's no index yet. This session has something to do.
     assert_eq!(store.unfinished().unwrap(), [SESSION]);
     let now = Timestamp(1_900_000_000_000);
     let (session, output) = store.session(SESSION, setup(), now).unwrap();
-    assert_eq!(output.events.len(), 1, "the lost command");
+    let is_background = |event: &&Event| matches!(event, Event::BackgroundChanged);
+    let gone = output.events.iter().filter(is_background).count();
+    assert_eq!(output.events.len() - gone, 1, "the lost command");
     let mut player = Player {
         session,
         now,
@@ -486,7 +528,7 @@ fn go_on(folder: &Path) -> (Player, Vec<String>) {
         id: request,
         request: sent.clone(),
     });
-    (player, lines(&sent))
+    (player, lines(&sent), gone)
 }
 
 #[test]
@@ -512,13 +554,13 @@ fn files_of_earlier_versions_open() {
         println!("{}", file.display());
         let folder = temporary_folder();
         install(folder.path(), &fs::read_to_string(&file).unwrap());
-        let (mut player, sent) = go_on(folder.path());
+        let (mut player, sent, gone) = go_on(folder.path());
 
         // To the last byte.
         let before = fs::read_to_string(file.with_extension("jsonl")).unwrap();
         let before: Vec<&str> = before.lines().collect();
         assert_eq!(sent[..before.len()], before);
-        assert_eq!(sent.len(), before.len() + 2);
+        assert_eq!(sent.len(), before.len() + 2 + gone);
 
         player.reply(vec![says("Fine.")], None);
         check_everything(folder.path(), &player);
@@ -578,7 +620,8 @@ fn a_file_of_a_newer_version_opens_and_keeps_what_it_has() {
     .unwrap();
     drop(db);
 
-    let (mut player, _) = go_on(folder.path());
+    let (mut player, _, gone) = go_on(folder.path());
+    assert_eq!(gone, 1);
     player.reply(vec![says("Fine.")], None);
     let store = player.session;
     drop(store);
@@ -586,8 +629,9 @@ fn a_file_of_a_newer_version_opens_and_keeps_what_it_has() {
     let store = Store::open(folder.path(), Duration::from_secs(5)).unwrap();
     let reader = store.read(SESSION).unwrap();
     let heads = reader.heads(None, 10).unwrap();
-    assert_eq!(heads.len(), 4);
-    assert_eq!(heads[0].ended.as_ref().unwrap().end, TurnEnd::Completed);
+    assert_eq!(heads.len(), 5);
+    let head = heads.iter().find(|head| head.id == id(1)).unwrap();
+    assert_eq!(head.ended.as_ref().unwrap().end, TurnEnd::Completed);
     let first = reader.turn(id(1)).unwrap().unwrap();
     assert_eq!(
         first.head.ended.unwrap().end,

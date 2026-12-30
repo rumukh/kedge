@@ -7,9 +7,9 @@ use crate::{
     time::Timestamp,
 };
 
-/// When this request was made. `None` if somebody else has chosen its ID.
-pub(super) fn time_of(request: RequestId) -> Option<Timestamp> {
-    let (seconds, nanos) = request.0.get_timestamp()?.to_unix();
+/// When this ID was made. `None` if somebody else has chosen it.
+pub(super) fn time_of(id: Uuid) -> Option<Timestamp> {
+    let (seconds, nanos) = id.get_timestamp()?.to_unix();
     Some(Timestamp(seconds * 1_000 + u64::from(nanos) / 1_000_000))
 }
 

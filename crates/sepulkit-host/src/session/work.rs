@@ -241,6 +241,8 @@ pub fn check(
 /// A running call. Dropping it cancels the call.
 pub struct Running {
     pub cancel: CancellationToken,
+    /// See [`ToolContext::detach`].
+    pub detach: CancellationToken,
     pub output: Arc<LiveOutput>,
     /// When clients last got some of the output.
     pub shown: Option<Instant>,
@@ -268,6 +270,7 @@ pub fn run(
         text: Mutex::default(),
         reports: reports.clone(),
     });
+    let detach = CancellationToken::new();
     let context = ToolContext {
         execution: call,
         place,
@@ -275,6 +278,7 @@ pub fn run(
         approved: work.approved.clone(),
         blobs: host.store.blobs(),
         cancel: cancel.clone(),
+        detach: detach.clone(),
         live_output: {
             let output = output.clone();
             Arc::new(move |text: &str| output.add(text))
@@ -307,6 +311,7 @@ pub fn run(
     });
     Running {
         cancel,
+        detach,
         output,
         shown: None,
         show_at: None,

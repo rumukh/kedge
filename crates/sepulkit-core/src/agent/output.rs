@@ -72,6 +72,13 @@ pub enum Action {
     Run(Work),
     /// Cancel this call. Its end still has to be reported.
     Cancel { call: ExecutionId },
+    /// Nobody can wait for this call any longer, see
+    /// [`ToolContext::detach`](crate::tool::ToolContext::detach). Its end still has to be reported,
+    /// and if it can't go on in the background, that takes as long as it takes.
+    Detach { call: ExecutionId },
+    /// Stop what this call has left in the background. Report its end with
+    /// [`Input::BackgroundEnded`](super::Input::BackgroundEnded).
+    EndBackground { call: ExecutionId },
     /// Send [`Input::Wake`](super::Input::Wake) at this time. This replaces any earlier wish.
     Wake { at: Timestamp },
 }
@@ -214,4 +221,7 @@ pub enum Event {
     /// The new order of all waiting prompts.
     PromptsOrdered(Vec<PromptId>),
     ModelChosen(ModelChoice),
+
+    /// [What goes on in the background](super::Agent::background) is different now.
+    BackgroundChanged,
 }

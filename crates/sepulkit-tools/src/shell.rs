@@ -492,6 +492,7 @@ impl Call {
                 "full_output": collected.file.as_ref().map(|file| file.to_string_lossy()),
             }),
             state: changed.then(|| json!(state)),
+            background: None,
         }
     }
 }

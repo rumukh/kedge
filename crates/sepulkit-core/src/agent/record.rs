@@ -15,7 +15,7 @@ use crate::{
     message::{AssistantMessage, InText, Message, Part, Picture, Usage, UserMessage},
     model::{ModelError, ModelErrorKind},
     time::Timestamp,
-    tool::ToolSpec,
+    tool::{Background, ToolSpec},
 };
 
 /// One line of a session's log.
@@ -69,6 +69,10 @@ pub enum Record {
     /// The user wants the turn to end. Saved at once, so that a restart doesn't bring it back.
     StopWanted {
         turn: PromptId,
+        /// Only this turn is over, because somebody [may not](super::Input::TakeBack) want it any more.
+        /// The user hasn't stopped anything, so whatever comes next still starts by itself.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        goes_on: bool,
     },
     TurnEnded {
         turn: PromptId,
@@ -143,6 +147,15 @@ pub enum Record {
         read_only: bool,
     },
     CallEnded(CallEnded),
+    /// What a call has left [in the background](CallEnded::background) has ended. If the agent has to
+    /// know that, a [note](super::Prompt::ended) follows in the same step.
+    BackgroundEnded {
+        call: ExecutionId,
+        end: CallEnd,
+        /// For the user interface, such as an exit code.
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        details: Value,
+    },
     /// Others were asked whether they have something to say, see
     /// [`Action::Consult`](super::Action::Consult). Saved before that, so that nobody is asked about
     /// the same twice.
@@ -161,7 +174,7 @@ pub enum Record {
 
 impl Record {
     /// The names of all kinds, as they're stored.
-    pub const KINDS: [&str; 20] = [
+    pub const KINDS: [&str; 21] = [
         "model_chosen",
         "prompt_accepted",
         "prompt_removed",
@@ -180,6 +193,7 @@ impl Record {
         "approved",
         "call_started",
         "call_ended",
+        "background_ended",
         "consulted",
         "refreshed",
     ];
@@ -204,6 +218,9 @@ pub struct CallEnded {
     /// that's as good as a prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<GrantId>,
+    /// Something of it goes on without the call. Its end is a record of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<Background>,
     /// Never saved.
     #[serde(skip)]
     pub left_out: LeftOut,
@@ -221,6 +238,7 @@ impl CallEnded {
             pictures: Vec::new(),
             state: None,
             by: None,
+            background: None,
             left_out: LeftOut::default(),
         }
     }
@@ -382,6 +400,8 @@ pub enum NoteReason {
     News,
     /// Why there's no more of a turn that's [unfinished](TurnEnd::Unfinished).
     Unfinished,
+    /// Something that went on [in the background](crate::tool::Background) has ended.
+    Background,
     /// It came as a [note](super::Delivery::Note).
     // Also stands for anything a newer version may add, so it has to come last.
     #[serde(other)]

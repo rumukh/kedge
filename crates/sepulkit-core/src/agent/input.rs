@@ -93,10 +93,22 @@ pub enum Input {
         call: ExecutionId,
         check: Result<CallCheck, String>,
     },
-    /// The call has ended, by itself or because it was cancelled.
+    /// The call has ended, by itself or because it was cancelled. Something of it may go on in the
+    /// [background](ToolOutcome::background).
     Ran {
         call: ExecutionId,
         outcome: ToolOutcome,
+    },
+    /// What this call has left in the background has ended, by itself or because it was
+    /// [stopped](super::Action::EndBackground). The outcome is what the agent gets to know.
+    BackgroundEnded {
+        call: ExecutionId,
+        outcome: ToolOutcome,
+    },
+    /// Somebody doesn't want it any more. Like for a call, it takes a moment until it has ended.
+    StopBackground {
+        call: ExecutionId,
+        why: Stopped,
     },
 
     /// What came of an [`Action::Consult`](super::Action::Consult). Each note goes to the model, and
@@ -117,6 +129,9 @@ pub enum Input {
     /// Cancels what's running, but doesn't end the turn. For a handover that can't wait. Without
     /// [`Input::Hold`], the agent just goes on.
     Interrupt,
+    /// Calls that are running go on [in the background](crate::tool::Background), if they can. For a
+    /// handover, too.
+    Detach,
     /// The time of the last [`Action::Wake`](super::Action::Wake) has come.
     Wake,
 }
@@ -136,6 +151,10 @@ pub struct Prompt {
     /// [`Agent::handle_for`](super::Agent::handle_for).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<GrantId>,
+    /// Only in notes of the agent itself: what this call has left in the background has ended, and the
+    /// note says how.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<ExecutionId>,
 }
 
 /// When a prompt gets to the model.
@@ -150,10 +169,37 @@ pub enum Delivery {
     /// Together with the next request, whenever that is. It never starts a turn. Meant for notes
     /// from Sepulkit itself.
     Note,
+    /// The same. But if no turn is running, it starts one, a [moment](super::Limits::gather) later, so
+    /// that others can come along. It doesn't do that after a turn that was stopped or has failed.
+    // An earlier version takes it for the one below, and then it starts a turn, too.
+    Wake,
     /// When the agent has finished what it's doing.
     // Also stands for anything a newer version may add, so it has to come last.
     #[serde(other)]
     Queue,
+}
+
+impl Delivery {
+    /// Notes wait for the agent, too, but clients only see them when it gets them.
+    pub fn is_note(self) -> bool {
+        matches!(self, Self::Note | Self::Wake)
+    }
+}
+
+/// Why something in the background had to end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stopped {
+    ByUser,
+    /// It knows that already, so it gets no note.
+    ByAgent,
+    /// For a long time, it has done nothing, and nobody has done anything in the session.
+    Forgotten,
+    /// The user has put the session away.
+    Archived,
+    /// It was set going with a right that's gone.
+    NoRight,
+    /// Sepulkit ends, and nobody can take it over.
+    HostEnds,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
