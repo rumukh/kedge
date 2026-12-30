@@ -1,7 +1,8 @@
 //! These run real shells: both PowerShells on Windows, bash everywhere else.
 
 use std::{
-    env, fs,
+    env,
+    fs::{self, TryLockError},
     path::PathBuf,
     process::{Command, Stdio},
     sync::Mutex,
@@ -1671,11 +1672,13 @@ fn a_role_for_another_test() {
     let role = env::var("SEPULKIT_ROLE").unwrap_or_default();
     match role.split_once(' ') {
         Some(("beat", file)) => {
-            // For three minutes, in case that a test fails.
-            for beat in 0..9000 {
-                fs::write(file, beat.to_string()).unwrap();
-                thread::sleep(Duration::from_millis(20));
-            }
+            // It only gets its name when it's locked, so whoever sees it knows that this one lives.
+            let early = format!("{file}.early");
+            let heart = fs::File::create(&early).unwrap();
+            heart.lock().unwrap();
+            fs::rename(early, file).unwrap();
+            // In case that a test fails.
+            thread::sleep(Duration::from_secs(180));
         }
         // Starts another one and leaves it behind.
         Some(("leave", file)) => {
@@ -1718,7 +1721,8 @@ fn a_role_for_another_test() {
     }
 }
 
-/// Processes that write to files of their own for as long as they live.
+/// Processes that keep files of their own locked for as long as they live. The system unlocks them at the
+/// end of a process, whatever the reason, and however busy the computer is.
 struct Hearts {
     folder: TempDir,
     names: Vec<&'static str>,
@@ -1836,7 +1840,7 @@ impl Hearts {
 
     fn missing(&self) -> Vec<&'static str> {
         let mut names = self.names.clone();
-        names.retain(|name| !self.file(name).exists());
+        names.retain(|name| !self.beats(name));
         names
     }
 
@@ -1857,19 +1861,22 @@ impl Hearts {
         true
     }
 
+    fn beats(&self, name: &str) -> bool {
+        let file = fs::File::open(self.file(name));
+        file.is_ok_and(|file| matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)))
+    }
+
     /// Those that still beat.
     fn beating(&self) -> Vec<&'static str> {
-        let read = |name: &str| fs::read_to_string(self.file(name)).unwrap();
-        let before: Vec<String> = self.names.iter().map(|name| read(name)).collect();
-        thread::sleep(Duration::from_millis(300));
-        let names = self.names.iter().copied().zip(before);
+        let mut names = self.names.clone();
+        names.retain(|name| self.beats(name));
         names
-            .filter(|(name, before)| read(name) != *before)
-            .map(|(name, _)| name)
-            .collect()
     }
 
     fn assert_none_beats(&self, when: impl std::fmt::Debug) {
+        // After its end, a process may need a moment to close its files.
+        #[cfg(windows)]
+        process::settle();
         let beating = self.beating();
         assert!(beating.is_empty(), "{beating:?} still beat: {when:?}");
     }
@@ -1877,7 +1884,9 @@ impl Hearts {
     /// For when nobody is left who could tell us that it's over. On a busy PC that takes a while.
     fn assert_all_stop(&self, when: impl std::fmt::Debug) {
         let begun = Instant::now();
-        while !self.beating().is_empty() && begun.elapsed() < Duration::from_secs(20) {}
+        while !self.beating().is_empty() && begun.elapsed() < Duration::from_secs(20) {
+            thread::sleep(Duration::from_millis(20));
+        }
         self.assert_none_beats(when);
     }
 }
