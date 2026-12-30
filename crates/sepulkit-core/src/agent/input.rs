@@ -45,6 +45,10 @@ pub enum Input {
     Resume {
         turn: PromptId,
     },
+    /// Whether the user has said yes to everything. As long as they have, no call waits for them, and
+    /// those that [need approval](super::CallState::NeedsApproval) at the moment go on. The model is told
+    /// with the next request. It's off after a start.
+    AllowAll(bool),
     /// Counts from the next request on.
     UseModel(ModelChoice),
     /// The session works in another folder now. Its [`Setup`](super::Setup) has to be the new one

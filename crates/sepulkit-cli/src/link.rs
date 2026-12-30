@@ -19,7 +19,9 @@ use ahp_types::{
 use sepulkit_link::{
     client::{Client, Event, Failure, HostProgram, NOT_WELCOME, Options, Patience, Target},
     devices::{DEVICES, DevicesState},
-    extension::{self, Dispatched, HOST, HostState, ListExtra, STOP_HOST, StopHost, Welcome},
+    extension::{
+        self, Dispatched, HOST, HostState, ListExtra, NewSession, STOP_HOST, StopHost, Welcome,
+    },
     extensions::{Confirmation, confirmation},
     files,
     mirror::Mirror,
@@ -587,7 +589,12 @@ impl Link {
     /// Returns false if there's a session with this name already. Maybe this has created it before
     /// the connection broke.
     pub async fn create(&mut self, talk: &Talk, folder: &str) -> Result<bool> {
-        let params = json!({ "channel": talk.session, "workingDirectories": [folder] });
+        let mut params = json!({ "channel": talk.session, "workingDirectories": [folder] });
+        // Another device doesn't know the session of this agent.
+        let by_agent_of = work::own_session().filter(|_| self.there.is_none());
+        if by_agent_of.is_some() {
+            params["_meta"] = json!(extension::to_meta(&NewSession { by_agent_of }));
+        }
         let client = self.client.clone();
         match self.hear(client.request("createSession", params)).await? {
             Err(failure) if failure.code() == Some(SESSION_ALREADY_EXISTS) => Ok(false),

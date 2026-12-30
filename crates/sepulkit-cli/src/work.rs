@@ -108,6 +108,17 @@ fn extra(summary: &SessionSummary) -> SessionExtra {
     extension::from_meta(summary.meta.as_ref()).unwrap_or_default()
 }
 
+/// The same for an open session.
+pub fn extra_of(link: &Link, talk: &Talk) -> SessionExtra {
+    let meta = link.session(talk).ok().and_then(|it| it.meta.as_ref());
+    extension::from_meta(meta).unwrap_or_default()
+}
+
+/// Whether nothing asks the user in it.
+pub fn allows_all(link: &Link, summary: &SessionSummary) -> bool {
+    link.host().allows_all_in(&extra(summary))
+}
+
 pub fn is_archived(summary: &SessionSummary) -> bool {
     SessionStatus(summary.status).contains(SessionStatus::IsArchived)
 }
@@ -194,7 +205,12 @@ pub fn describe_session(link: &Link, summary: &SessionSummary) -> String {
     let folder = folder.map(|uri| link.path(uri));
     let origin = extra.import.as_ref().map(|it| describe_origin(it).into());
     let archived = is_archived(summary).then(|| "archived".into());
-    let about: Vec<String> = [folder, origin, archived].into_iter().flatten().collect();
+    let allowed = extra.allows_all.map(|allows_all| match allows_all {
+        true => "allows everything".into(),
+        false => "asks before calls".into(),
+    });
+    let about = [folder, origin, archived, allowed].into_iter().flatten();
+    let about: Vec<String> = about.collect();
     format!(
         "{short}  {:<11}  {doing:<8}  {}  ({})",
         ago(&summary.modified_at),
@@ -948,6 +964,11 @@ pub fn describe_trust(link: &Link, talk: &Talk) -> Option<String> {
         return None;
     }
     let ignored = instruction_folders(session).any(|folder| !folder.enabled);
+    if link.host().allows_all_in(&extra) {
+        let text = "You don't trust this folder yet, so the agent ignores the instructions and skills \
+                    in there.";
+        return ignored.then(|| text.into());
+    }
     let ignored = match ignored {
         true => " It also ignores the instructions and skills in there.",
         false => "",

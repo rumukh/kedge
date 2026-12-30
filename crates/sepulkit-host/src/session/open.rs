@@ -145,6 +145,9 @@ pub struct Open {
     runs: HashMap<ExecutionId, Running>,
     /// Calls that may run without a question, but only because the user trusts the folder.
     trusted_calls: HashSet<ExecutionId>,
+    /// With which right the user has allowed everything here, as the agent knows it. The outer `None`
+    /// means that they're asked.
+    pub allowed: Option<Option<GrantId>>,
     scratch: Option<PathBuf>,
     wake: Option<Wake>,
     reports: Inbox,
@@ -297,6 +300,7 @@ impl Open {
             sign_in: 0,
             runs: HashMap::new(),
             trusted_calls: HashSet::new(),
+            allowed: None,
             scratch: None,
             wake: None,
             reports,
@@ -553,7 +557,7 @@ impl Open {
                 let was_trusted = self.trusted_calls.remove(&call);
                 let scratch = match self.scratch() {
                     // It was about to run when the user took the trust back.
-                    Ok(_) if was_trusted && !place.trusted => Err(
+                    Ok(_) if was_trusted && !place.trusted && self.allowed.is_none() => Err(
                         "It didn't run, because the user doesn't trust this folder any more. If \
                          you still need it, make the same call again, so that they can approve it."
                             .into(),
@@ -971,7 +975,8 @@ impl Open {
         self.marks_due.get_or_insert_with(Instant::now);
     }
 
-    fn save_marks(&mut self) {
+    /// Returns whether it has worked. If not, it's done later.
+    pub fn save_marks(&mut self) -> bool {
         let marks = self.marks.to_json();
         self.marks_due = match self.agent.set_extra(Marks::KEY, Some(marks)) {
             Ok(()) => None,
@@ -980,6 +985,7 @@ impl Open {
                 Some(Instant::now() + LONGEST_SAVE_PAUSE)
             }
         };
+        self.marks_due.is_none()
     }
 
     // What clients see.
@@ -1382,7 +1388,7 @@ impl Open {
             model_missing: self.is_model_missing(),
             folder_missing: self.is_folder_missing,
             import,
-            allows_all: None,
+            allows_all: self.marks.allow_all.map(|said| said.on),
             context: self.gauges.context,
             cost: self.gauges.cost.clone(),
             cost_of_keeping: self.gauges.cost_of_keeping.clone(),
