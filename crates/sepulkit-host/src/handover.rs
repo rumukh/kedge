@@ -46,6 +46,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    heir,
     host::Host,
     hub::ConnectionId,
     names::{self, Channel},
@@ -701,11 +702,15 @@ pub async fn hear(host: &Arc<Host>, message: ToHost) {
             order: Order::Pause,
             heir,
         } => {
+            // It can come again with something else, for example if the next host has died.
+            let takes_commands = match &heir {
+                Some(heir) => heir::can_take(heir).await,
+                None => false,
+            };
             let has_task = {
                 let mut inner = handover.lock();
                 inner.is_pausing = true;
-                // It can come again with something else, for example if the next host has died.
-                inner.takes_commands = heir.is_some();
+                inner.takes_commands = takes_commands;
                 std::mem::replace(&mut inner.has_task, true)
             };
             if !has_task {

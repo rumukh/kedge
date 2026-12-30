@@ -464,12 +464,12 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 
 **Commands go on.** A server, a build, or a film that takes hours to compute doesn't notice the change:
 
-1. **The new host listens in a place of its own,** from its start until it takes over. The supervisor tells the old one where that is, so both can talk directly.
+1. **The new host listens in a place of its own,** from its start until it takes over. The supervisor tells the old one where that is, so both can talk directly. The old one tries that out before anybody relies on it, because a virus scanner could be against it, for example.
 2. **Calls that wait for a command return first,** as if it had been meant for [the background](#in-the-background) from the start. Most commands end by themselves in the second that they get for that. The agent hears later how it has ended.
 3. **Then one command moves after the other.** The old host stops reading its output, and sends the new one all that it takes to look after it: on Windows its job, its process and its pipes, on Linux and macOS the pipes of its guardian, and everywhere what has come out so far. What the command writes in the meantime waits in its pipe.
 4. **Exactly one host has it at any time.** The new one says whether it can look after it, and the old one has the last word, because somebody may have stopped it in the meantime. If a host is gone in the middle of that, the system ends what nobody has. What hasn't moved after three seconds is stopped, and the new host stops what its agent doesn't know. If that happens, the agent hears it.
 
-- **What can't move** is everything that isn't a command, above all calls of extensions. And a version from before this can't take anything. Then the question is about commands, too, and the user decides whether hours of work may be lost.
+- **What can't move** is everything that isn't a command, above all calls of extensions. If the try fails, or if the version that comes is from before this, commands can't, either. Then the question is about them, too, and the user decides whether hours of work may be lost.
 - **If the new version fails on probation,** what it has taken over ends with it. The last version only starts when it's gone, so nobody is there to give it to.
 - **Versions differ.** The new host says first which formats it understands, and in each of them, things may only be added. A test keeps what the first version has written.
 - **A command keeps its programs.** It may look for `rg` or `sepulkit` in the folder of its own version at any time. So that folder stays as long as the command runs, also after many changes.

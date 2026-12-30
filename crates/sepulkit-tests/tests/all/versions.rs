@@ -388,8 +388,9 @@ async fn what_everybody_has_forgotten_ends_in_the_next_version_too() {
     let server = json!({ "id": "server", "background": "server", "ms": 600_000 });
     let start_it = prompt("Start it", &[call("run", server), say("It runs.")]);
     client.ask(&talk, &start_it).await;
+    // The first seconds don't count, because nobody knows yet how much it computes.
     let quiet = Instant::now();
-    while quiet.elapsed() < Duration::from_secs(15) {
+    while quiet.elapsed() < Duration::from_secs(20) {
         let _ = timeout(Duration::from_millis(100), client.next()).await;
     }
     client.want("second", None).await;

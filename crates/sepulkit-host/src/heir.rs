@@ -8,9 +8,17 @@
 //! host has it at any time, and if that one is gone, the command ends. What hasn't moved by the time that
 //! the old host has to end is stopped, and its agent hears that.
 //!
+//! Nobody asks the user about commands that can move. So the old host [tries it out](can_take) before it
+//! relies on that.
+//!
 //! The next host can be of an earlier or a later version. So it says first what it understands.
 
+#[cfg(unix)]
+use std::os::fd::AsFd;
+#[cfg(windows)]
+use std::os::windows::io::AsHandle;
 use std::{
+    fs::File,
     io,
     path::PathBuf,
     sync::Arc,
@@ -49,6 +57,13 @@ const LONGEST: Duration = Duration::from_secs(3);
 /// How long its sessions have to let go of what they still wait for. It includes the last second that a
 /// command gets to end by itself.
 const LONGEST_LETTING_GO: Duration = Duration::from_secs(2);
+
+/// How long it may take to find out whether it works at all.
+const LONGEST_TRY: Duration = Duration::from_secs(3);
+
+/// Stands for a command in a try. Something that does nothing comes with it.
+const TRY: &[u8] = b"";
+const NOTHING: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
 /// How often to say that somebody still needs a version.
 const KEEP_AGAIN: Duration = version::YOUNG.checked_div(3).unwrap();
@@ -142,6 +157,11 @@ async fn take(mut taker: Taker, instance: Uuid, ongoing: Ongoing) {
         let greeting = Greeting { instance, formats };
         taker.say(&serde_json::to_vec(&greeting)?).await?;
         while let Some((package, things)) = taker.take().await? {
+            if package == TRY {
+                let problem = (things.len() != 1).then(|| "something is missing".to_owned());
+                taker.say(&serde_json::to_vec(&Answer { problem })?).await?;
+                continue;
+            }
             let (offered, problem) = match ongoing.take(&package, things) {
                 Ok(offered) => (Some(offered), None),
                 Err(problem) => (None, Some(problem)),
@@ -166,6 +186,30 @@ async fn take(mut taker: Taker, instance: Uuid, ongoing: Ongoing) {
     }
 }
 
+/// Whether commands can really go on in this host. A virus scanner may not like it if one process takes
+/// something out of another one, for example. Then somebody has to decide about them after all.
+pub async fn can_take(heir: &Heir) -> bool {
+    let tried = async {
+        let mut giver = greet(heir).await?;
+        let nothing = File::open(NOTHING)?;
+        #[cfg(windows)]
+        let nothing = nothing.as_handle();
+        #[cfg(unix)]
+        let nothing = nothing.as_fd();
+        giver.give(TRY, &[nothing]).await?;
+        match read::<Answer>(&giver.hear().await?)?.problem {
+            None => Ok(()),
+            Some(problem) => Err(io::Error::other(problem)),
+        }
+    };
+    let tried = timeout(LONGEST_TRY, tried).await;
+    let problem = tried.map_or_else(|_| Some(io::ErrorKind::TimedOut.into()), Result::err);
+    if let Some(error) = &problem {
+        tracing::warn!(%error, "commands can't go on in the next version");
+    }
+    problem.is_none()
+}
+
 /// Gives everything that can go on without this host to the next one. The agents don't start anything any
 /// more, and calls that wait for a command return without it.
 pub async fn give(host: &Arc<Host>, heir: &Heir) {
@@ -188,6 +232,16 @@ async fn give_all(host: &Arc<Host>, heir: &Heir) -> io::Result<usize> {
     if calls.is_empty() {
         return Ok(0);
     }
+    let mut giver = greet(heir).await?;
+    let mut count = 0;
+    for call in calls {
+        count += usize::from(give_one(host, &mut giver, call).await?);
+    }
+    Ok(count)
+}
+
+/// Finds the next host, if it understands this one.
+async fn greet(heir: &Heir) -> io::Result<Giver> {
     let mut giver = Giver::connect(&heir.pipe).await?;
     let greeting: Greeting = read(&giver.hear().await?)?;
     if greeting.instance != heir.instance {
@@ -196,11 +250,7 @@ async fn give_all(host: &Arc<Host>, heir: &Heir) -> io::Result<usize> {
     if !greeting.formats.contains(&FORMAT) {
         return Err(io::Error::other("it needs to know something else"));
     }
-    let mut count = 0;
-    for call in calls {
-        count += usize::from(give_one(host, &mut giver, call).await?);
-    }
-    Ok(count)
+    Ok(giver)
 }
 
 /// Returns whether the next host has it now.
@@ -270,6 +320,7 @@ async fn let_go(host: &Arc<Host>) -> Vec<ExecutionId> {
 
 #[cfg(test)]
 mod tests {
+    use sepulkit_supervisor::state::Process;
     use serde_json::{Value, json};
 
     use super::*;
@@ -288,16 +339,25 @@ mod tests {
         let greeting: Value = read(&hear(&mut giver).unwrap()).unwrap();
         assert_eq!(greeting, json!({ "instance": instance, "formats": [1] }));
         // Whatever it can't take, it says so, and the next one may be better.
-        for odd in [&b"{}"[..], b"no JSON", b""] {
+        for odd in [&b"{}"[..], b"no JSON", TRY] {
             runtime.block_on(giver.give(odd, &[])).unwrap();
             let answer: Answer = read(&hear(&mut giver).unwrap()).unwrap();
             assert!(answer.problem.is_some());
         }
         // Another one can come, too.
-        assert!(hear(&mut connect().unwrap()).is_ok());
-        let pipe = waiting.pipe.clone();
+        let heir = |instance| Heir {
+            instance,
+            process: Process {
+                number: 1,
+                started: 0,
+            },
+            pipe: waiting.pipe.clone(),
+        };
+        let (right, wrong) = (heir(instance), heir(Uuid::from_u128(8)));
+        assert!(runtime.block_on(can_take(&right)));
+        assert!(!runtime.block_on(can_take(&wrong)));
         assert!(waiting.end().sessions().is_empty());
-        assert!(runtime.block_on(Giver::connect(&pipe)).is_err());
+        assert!(!runtime.block_on(can_take(&right)), "nobody is there");
         assert!(hear(&mut giver).is_err());
     }
 
