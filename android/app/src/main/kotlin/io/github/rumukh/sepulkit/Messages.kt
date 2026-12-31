@@ -797,9 +797,8 @@ data class Waiting(
     val id: String,
     val line: String,
     val pictures: Int = 0,
-    val `when`: When,
-    val isThere: Boolean,
-    val problem: String?,
+    /** What it waits for, or why it's still on this phone. */
+    val note: String,
 )
 
 @Serializable data class Change(val at: Int, val remove: Int, val rows: List<Item>)

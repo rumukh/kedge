@@ -21,6 +21,7 @@
 //! - [`versions`]: what a host says about its version, and how it changes to another one.
 //! - [`web`]: a search, and pages as text.
 //! - [`when`]: times at which something happens by itself, in words and as cron expressions.
+//! - [`work`]: which agent would get a prompt from a call of `sepulkit`.
 //!
 //! Host and clients speak AHP 1.1. On the pipe, every message is one line of JSON.
 
@@ -47,6 +48,7 @@ pub mod web;
 pub mod when;
 #[cfg(windows)]
 mod windows;
+pub mod work;
 
 /// Set for all commands of agents. They can do what the user can, but they can't widen what
 /// they're allowed to do. So `sepulkit` doesn't let them approve anything, for example.

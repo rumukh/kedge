@@ -919,11 +919,8 @@ pub struct Waiting {
     /// So many pictures belong to it.
     #[serde(default)]
     pub pictures: usize,
-    pub when: When,
-    /// The host has it. If not, it's still on this phone.
-    pub is_there: bool,
-    /// Why it isn't there yet.
-    pub problem: Option<String>,
+    /// What it waits for, or why it's still on this phone.
+    pub note: String,
 }
 
 /// Rows that were replaced.

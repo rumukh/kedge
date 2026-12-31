@@ -17,6 +17,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.UnknownHostException
@@ -26,16 +27,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 
-/** A later version of this app. [hash] is its SHA-256, if GitHub says it. */
+/** A later version of this app. [hash] is the SHA-256 of the signed APK. */
 data class Release(
     val version: String,
     val address: String,
     val size: Long,
-    val hash: String?,
+    val hash: String,
     val about: String,
 )
 
@@ -89,8 +89,7 @@ class Updates(
     }
 
     fun look() = work(State.Looking) {
-        val latest = withContext(Dispatchers.IO) { ask(releases) }
-        release = latest.takeIf { isLater(it.version, current) }
+        release = withContext(Dispatchers.IO) { later() }
         state = release?.let { State.Later(it) } ?: State.Latest
     }
 
@@ -146,34 +145,52 @@ class Updates(
         }
     }
 
-    /** Blocks. */
-    private fun ask(address: String): Release {
-        val text = open(address).inputStream.use { it.readBytes().decodeToString() }
-        val latest =
+    /**
+     * Like `sepulkit update`, read the files of the release. With GitHub's API, everyone at the same
+     * address shares a limit of 60 requests an hour, so even the first one can get a 403. Blocks.
+     */
+    private fun later(): Release? {
+        val version =
             try {
-                json.decodeFromString<Latest>(text)
+                json.decodeFromString<Latest>(text("$releases/latest/download/latest.json")).number
             } catch (_: SerializationException) {
                 throw IOException("GitHub has said something that this app doesn't understand.")
             }
-        // Maybe there's no app in it.
-        val file = latest.files.find { it.name == NAME }
-        return Release(
-            version = if (file == null) "" else latest.tag.removePrefix("v"),
-            address = file?.address.orEmpty(),
-            size = file?.size ?: 0,
-            hash = file?.digest?.removePrefix("sha256:"),
-            about = latest.page,
-        )
+        if (!isLater(version, current)) return null
+
+        // Everything else belongs to this version, even if another comes out before the user says yes.
+        val tag = Uri.encode("v$version")
+        val files = "$releases/download/$tag"
+        val sums = text("$files/SHA256SUMS")
+        val suffix = "  $NAME"
+        val line = sums.lineSequence().find { it.endsWith(suffix) } ?: return null
+        val hash = line.removeSuffix(suffix)
+        if (!hash.matches(Regex("[0-9a-f]{64}"))) throw IOException("The list of files on GitHub is damaged.")
+
+        val address = "$files/$NAME"
+        val size = request(address, "HEAD") { it.contentLengthLong }
+        if (size <= 0) throw IOException("GitHub hasn't said how large the app is.")
+        return Release(version, address, size, hash, "$releases/tag/$tag")
     }
 
-    private fun open(address: String): HttpURLConnection {
+    private fun text(address: String) = read(address) { it.readBytes().decodeToString() }
+
+    private fun <T> read(address: String, take: (InputStream) -> T) =
+        request(address, "GET") { it.inputStream.use(take) }
+
+    private fun <T> request(address: String, method: String, take: (HttpURLConnection) -> T): T {
         val connection = URL(address).openConnection() as HttpURLConnection
         connection.connectTimeout = PATIENCE
         connection.readTimeout = PATIENCE
+        connection.requestMethod = method
         connection.setRequestProperty("User-Agent", "sepulkit-android")
-        val code = connection.responseCode
-        if (code != HttpURLConnection.HTTP_OK) throw IOException("GitHub's answer is $code.")
-        return connection
+        try {
+            val code = connection.responseCode
+            if (code != HttpURLConnection.HTTP_OK) throw IOException("GitHub's answer is $code.")
+            return take(connection)
+        } finally {
+            connection.disconnect()
+        }
     }
 
     /** Blocks. */
@@ -183,7 +200,7 @@ class Updates(
         val part = ByteArray(1 shl 16)
         var done = 0L
         var told = 0f
-        open(release.address).inputStream.use { from ->
+        read(release.address) { from ->
             file.outputStream().use { to ->
                 while (true) {
                     val length = from.read(part)
@@ -200,7 +217,7 @@ class Updates(
             }
         }
         val found = hash.digest().joinToString("") { "%02x".format(it) }
-        if (done != release.size || release.hash != null && release.hash != found) {
+        if (done != release.size || release.hash != found) {
             file.delete()
             throw IOException("Something got lost on the way.")
         }
@@ -295,21 +312,8 @@ class Updates(
     }
 }
 
-/** What GitHub says about the latest release. */
-@Serializable
-private class Latest(
-    @SerialName("tag_name") val tag: String,
-    @SerialName("html_url") val page: String = "",
-    @SerialName("assets") val files: List<File> = emptyList(),
-) {
-    @Serializable
-    class File(
-        val name: String,
-        val size: Long,
-        @SerialName("browser_download_url") val address: String,
-        val digest: String? = null,
-    )
-}
+/** The part of `latest.json` that the app needs. */
+@Serializable private class Latest(val number: String)
 
 /** Whether this version comes after the other one. `0.5.0-ci.43` comes before `0.5.0`. */
 fun isLater(version: String, than: String): Boolean {

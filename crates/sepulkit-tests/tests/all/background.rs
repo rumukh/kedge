@@ -296,7 +296,7 @@ async fn what_ends_together_is_said_together() {
     }
 }
 
-/// "Send now" means now, also while a command runs. It goes on in the background.
+/// A prompt that comes before the next step doesn't wait for a command. That goes on in the background.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_prompt_doesnt_wait_for_a_command() {
     let rig = Rig::with_host();

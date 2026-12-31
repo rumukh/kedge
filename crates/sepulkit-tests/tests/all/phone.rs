@@ -2231,11 +2231,25 @@ async fn the_phone_shows_and_stops_what_goes_on_in_the_background() {
     app.until("the button for that", |screen| {
         screen.talks[&talk.session].about.turn.clone()
     });
+    let until_waiting = |app: &mut App, note: &str| {
+        app.until(note, |screen| {
+            let waiting = &screen.talks[&talk.session].about.waiting;
+            let found = waiting.iter().find(|prompt| prompt.note == note);
+            found.map(|prompt| prompt.id.clone())
+        })
+    };
+    app.send(&talk, "And then?", When::Later);
+    until_waiting(&mut app, "After this turn");
     app.order(Order::Stop {
         session: session.clone(),
     });
     let stopped = "The agent has stopped, but this goes on:";
     until_strip(&mut app, &[stopped, "server", ""]);
+    let held = until_waiting(&mut app, "Waits for you");
+    app.order(Order::TakeBack {
+        session: session.clone(),
+        prompt: held,
+    });
     app.order(Order::StopBackground {
         session: session.clone(),
         command: None,
@@ -2283,7 +2297,8 @@ async fn a_prompt_without_a_connection_arrives_once() {
         let talk = &screen.talks[&talk.session].about;
         (talk.waiting.len() == 3).then(|| talk.waiting.clone())
     });
-    assert!(all.iter().all(|prompt| !prompt.is_there));
+    let mut notes = all.iter().map(|prompt| &*prompt.note);
+    assert!(notes.all(|note| note == "Waits for the connection"));
     app.order(Order::TakeBack {
         session: app.key(&talk),
         prompt: all[2].id.clone(),

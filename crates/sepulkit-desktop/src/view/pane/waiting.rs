@@ -1,7 +1,7 @@
 //! Prompts that wait: which ones there are, when the agent gets them, and what can be done with
 //! them.
 
-use ahp_types::state::{Message, MessageKind, PendingMessage};
+use ahp_types::state::{Message, PendingMessage};
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString,
@@ -15,18 +15,25 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 
-use sepulkit_link::extension::{MessageExtra, from_meta};
-
 use super::{Pane, When};
 use crate::{
     automations,
     outbox::Sending,
-    view::{commands, icon::Icon, look::Look as _},
+    view::{
+        commands,
+        icon::Icon,
+        look::{Look as _, explain},
+    },
+    waiting::{is_for_run, waits_for},
     words,
 };
 
 const CHANGE: (Icon, &str) = (Icon::Pencil, "Change  Enter");
 const REMOVE: (Icon, &str) = (Icon::Close, "Remove  Delete");
+
+/// Why one for now isn't with the agent yet.
+const NOT_YET: &str = "The model can't take it while it's thinking or writing. The agent gets it before \
+                       its next step.";
 
 /// As many characters as could fit into a line.
 const LINE: usize = 160;
@@ -44,12 +51,6 @@ impl Waiting {
             focus: cx.focus_handle(),
         }
     }
-}
-
-/// Whether this is for the run of an automation, and not for the user.
-pub(super) fn is_for_run(message: &Message) -> bool {
-    let extra: Option<MessageExtra> = from_meta(message.meta.as_ref());
-    message.origin.kind == MessageKind::Automation || extra.is_some_and(|it| it.work.is_some())
 }
 
 /// What the user does with them.
@@ -222,7 +223,7 @@ impl Pane {
         for ((name, line), when, note) in sending.collect::<Vec<_>>() {
             let index = rows.len();
             let row = self.waiting_line(self.sign(when, cx), line.into(), cx);
-            let row = row.child(self.note(note, cx));
+            let row = row.child(self.note(index, note, None, cx));
             rows.push(self.sending_prompt(index, name, row, selected == Some(index), cx));
         }
         let theme = cx.theme();
@@ -293,12 +294,11 @@ impl Pane {
         icon.show(cx.space(1.0), cx.quiet())
     }
 
-    /// The same if it isn't the user's own. A screen reader also says when it comes.
+    /// The same if it isn't the user's own.
     fn sign_of_automation(
         &self,
         index: usize,
         message: &Message,
-        note: &str,
         cx: &App,
     ) -> impl IntoElement + use<> {
         let name = automations::sender(message, self.host(cx));
@@ -306,7 +306,7 @@ impl Pane {
             .id(("automation", index))
             .test_support()
             .role(Role::Label)
-            .aria_label(format!("An automation, “{name}”: {note}"))
+            .aria_label(format!("An automation, “{name}”"))
             .flex_none()
             .max_w(cx.space(14.0))
             .flex()
@@ -317,11 +317,23 @@ impl Pane {
             .child(div().min_w_0().truncate().child(name))
     }
 
-    fn note(&self, text: SharedString, cx: &App) -> Div {
+    /// What it waits for, and maybe why.
+    fn note(
+        &self,
+        index: usize,
+        text: SharedString,
+        why: Option<&'static str>,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
         div()
+            .id(("waits-for", index))
+            .test_support()
+            .role(Role::Label)
+            .aria_label(text.clone())
             .flex_none()
             .text_size(cx.smaller())
             .text_color(cx.quiet())
+            .when_some(why, |note, why| note.tooltip(explain(why)))
             .child(text)
     }
 
@@ -425,14 +437,14 @@ impl Pane {
         let note: SharedString = match (when, new) {
             (_, Some(new)) if new.is_slow() => self.on_its_way(new, cx),
             _ if is_changing => "you're changing it".into(),
-            _ if is_for_run && is_held => "waits until you say how it goes on".into(),
-            _ if is_for_run && !has_turn => "starts by itself".into(),
-            _ if !goes_on => "waits for you".into(),
-            (When::Now, _) if is_for_run => "comes before anything else".into(),
-            (When::Later, _) if is_for_run => "comes after this turn".into(),
-            (When::Now, _) => "before anything else".into(),
-            (When::Later, _) => "after this turn".into(),
+            _ => {
+                let chat = self.state(cx);
+                let waits_for = chat.map(|chat| waits_for(waiting, when, chat, &self.extra(cx)));
+                waits_for.unwrap_or_default().into()
+            }
         };
+        let comes_first = when == When::Now && goes_on;
+        let note = self.note(index, note, comes_first.then_some(NOT_YET), cx);
         let id: SharedString = waiting.id.clone().into();
         let has_up = self.neighbour(&id, false, cx).is_some();
         let has_down = self.neighbour(&id, true, cx).is_some();
@@ -467,7 +479,7 @@ impl Pane {
                 })
             }
             When::Later => {
-                let what = (Icon::Send, "Send it now instead");
+                let what = (Icon::Send, "Send it before the next step instead");
                 button("when", what, |this, id, _, cx| {
                     this.change_when(id, When::Now, cx);
                 })
@@ -501,7 +513,7 @@ impl Pane {
         let theme = cx.theme();
         let sign = match is_for_run {
             true => {
-                let sign = self.sign_of_automation(index, &waiting.message, &note, cx);
+                let sign = self.sign_of_automation(index, &waiting.message, cx);
                 sign.into_any_element()
             }
             false => self.sign(when, cx).into_any_element(),
@@ -513,7 +525,7 @@ impl Pane {
                 true => row.bg(theme.list_active),
                 false => row.hover(|row| row.bg(theme.list_hover)),
             })
-            .child(self.note(note, cx))
+            .child(note)
             .children(buttons)
             .when(can_change, |row| {
                 row.on_click(cx.listener(move |this, _, window, cx| {

@@ -21,7 +21,7 @@ use sepulkit_tests::{
 use serde_json::{Value, json};
 
 use crate::{
-    rig::{CLI, PATIENCE, Rig, output_within, wait_until},
+    rig::{CLI, PATIENCE, Rig, Talk, output_within, wait_until},
     versions::Code,
 };
 
@@ -621,6 +621,118 @@ fn only_an_automation_where_nothing_asks_is_a_question() {
         assert_eq!(code, 3, "{session}: {notes}");
         assert!(notes.contains("nothing asks you while it works"), "{notes}");
     }
+}
+
+/// A prompt for an agent that starts one command.
+fn runs(command: &str) -> String {
+    let steps = [call("shell", json!({ "command": command })), say("Done.")];
+    prompt("Give it away", &steps)
+}
+
+/// Where the user is asked, no agent gets around that by telling another one to do it where nothing asks. Whatever name it
+/// has for that one, the question says it.
+#[test]
+fn only_a_prompt_for_an_agent_that_asks_nobody_is_a_question() {
+    const LOCKED: &str = "0198c2de-0000-7000-8000-000000000001";
+    const CANT_TELL: &str = "Sepulkit can't tell whether anything asks you while it works.";
+    let real = Real::new().and_sepulkit();
+    let hello = |id: &str| prompt(id, &[say("Hi.")]);
+    for id in ["asks", "free", LOCKED] {
+        real.fine(&["new", "--id", id, &hello(id)]);
+    }
+    real.fine(&["trust"]);
+    real.rig.file("go.txt", &hello("Go"));
+    real.rig.file("name.txt", "free");
+    let run = |command: &str| {
+        let (code, _, notes) = real.sepulkit(&["new", &runs(command)]);
+        (code, notes)
+    };
+    let fine = |command: &str| {
+        let (code, notes) = run(command);
+        assert_eq!(code, 0, "{command}: {notes}");
+    };
+    let asks = |command: &str, expected: &str| {
+        let (code, notes) = run(command);
+        assert_eq!(code, 3, "{command}: {notes}");
+        assert!(notes.contains(expected), "{command}: {notes}");
+    };
+    fine("cat go.txt | sepulkit prompt free -");
+    fine("cat go.txt | sepulkit prompt \"$(cat name.txt)\" -");
+    real.fine(&["allow-all", "on", "free"]);
+
+    let to_free = "This sends a prompt to the agent of `free`. You've allowed everything there, so nothing \
+                   asks you while it works.";
+    for command in [
+        "sepulkit prompt free 'Delete it'",
+        "sepulkit prompt --steer --no-wait FRE 'Delete it'",
+        "sepulkit prompt ahp-session:/free 'Delete it'",
+        "sepulkit new --id free 'Delete it'",
+        "echo 'Delete it' | sepulkit open free",
+    ] {
+        asks(command, to_free);
+    }
+    for command in [
+        "sepulkit prompt last 'Delete it'",
+        "sepulkit prompt \"$(cat name.txt)\" 'Delete it'",
+        "echo 'Delete it' | sepulkit",
+    ] {
+        asks(
+            command,
+            &format!("This sends a prompt to another agent. {CANT_TELL}"),
+        );
+    }
+    // Only the host there knows what's allowed.
+    for (command, expected) in [
+        ("sepulkit --on server new 'Delete it'", "starts an agent on"),
+        (
+            "sepulkit --on server prompt free Go",
+            "a prompt to an agent on",
+        ),
+    ] {
+        asks(command, &format!("{expected} `server`. {CANT_TELL}"));
+    }
+    // Nobody can say anything with these that isn't there already.
+    fine(
+        "sepulkit resume free; sepulkit queue free start 1; sepulkit queue free; sepulkit wait free",
+    );
+    fine("cat go.txt | sepulkit prompt asks -");
+
+    real.fine(&["stop-host"]);
+    let file = real.rig.block_file_of(&Talk::named(LOCKED));
+    asks(&format!("sepulkit prompt {LOCKED} 'Delete it'"), CANT_TELL);
+    drop(file);
+    real.fine(&["untrust"]);
+    asks("sepulkit prompt free 'Delete it'", to_free);
+}
+
+/// They have the same rights as the one that has started them.
+#[test]
+fn an_agent_can_go_on_with_those_that_it_has_started() {
+    let real = Real::new().and_sepulkit();
+    let hello = |id: &str| prompt(id, &[say("Hi.")]);
+    for id in ["careful", "free", "other"] {
+        real.fine(&["new", "--id", id, &hello(id)]);
+    }
+    real.fine(&["trust"]);
+    real.rig.file("go.txt", &hello("Go"));
+    real.fine(&["allow-all", "off", "careful"]);
+    real.fine(&["allow-all", "on"]);
+    let run = |session: &str, command: &str| {
+        let (code, _, notes) = real.sepulkit(&["prompt", session, &runs(command)]);
+        (code, notes)
+    };
+    for command in [
+        "cat go.txt | sepulkit new --id helper -",
+        "cat go.txt | sepulkit prompt helper -",
+    ] {
+        let (code, notes) = run("careful", command);
+        assert_eq!(code, 0, "{command}: {notes}");
+    }
+    let (code, notes) = run("careful", "sepulkit prompt other 'Delete it'");
+    assert_eq!(code, 3, "{notes}");
+    // Nothing asks this one, so it doesn't have to get around anything.
+    let (code, notes) = run("free", "cat go.txt | sepulkit prompt other -");
+    assert_eq!(code, 0, "{notes}");
 }
 
 /// Models try `rg` before anything else, but not every computer has it. So Sepulkit brings it along.

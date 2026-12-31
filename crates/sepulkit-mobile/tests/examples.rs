@@ -621,9 +621,7 @@ fn shows() -> Vec<Show> {
             pictures: 2,
             id: "prompt-1".into(),
             line: "And then?".into(),
-            when: When::Later,
-            is_there: false,
-            problem: some("Nobody answers."),
+            note: "Nobody answers.".into(),
         }],
     };
     let rows = contents()

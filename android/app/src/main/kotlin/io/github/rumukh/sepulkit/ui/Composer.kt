@@ -149,19 +149,13 @@ private fun WaitingPrompt(prompt: Waiting, takeBack: () -> Unit) {
     ) {
         Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
             Text(prompt.line, style = look.line, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            val state =
-                when {
-                    !prompt.isThere -> prompt.problem ?: "Waits for the connection"
-                    prompt.`when` == When.Now -> "Before anything else"
-                    else -> "After this turn"
-                }
             val pictures =
                 when (prompt.pictures) {
                     0 -> null
                     1 -> "1 picture"
                     else -> "${prompt.pictures} pictures"
                 }
-            Text(listOfNotNull(state, pictures).joinToString(" · "), style = look.small)
+            Text(listOfNotNull(prompt.note, pictures).joinToString(" · "), style = look.small)
         }
         IconButton(takeBack) { Picture(Icon.Cross, "Don't send it", size = 18.dp) }
     }
@@ -242,7 +236,8 @@ private fun Field(
             } else {
                 val send = { gate.pass { conversation.sendDraft(When.Now) } }
                 FilledIconButton(send, Modifier.size(40.dp), canSend, CircleShape) {
-                    val label = if (isWorking) "Send now" else "Send"
+                    // No model can take it at once while it's thinking or writing.
+                    val label = if (isWorking) "Send before the next step" else "Send"
                     Picture(Icon.Up, label, size = 20.dp, color = look.onAccent)
                 }
             }

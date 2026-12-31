@@ -66,6 +66,9 @@ enum Row {
 struct Inside {
     /// As the user has written it.
     path: String,
+    /// What the host was asked for. The same path can mean another folder once a device has said where its
+    /// user is at home.
+    uri: Option<Uri>,
     names: Names,
 }
 
@@ -165,7 +168,7 @@ impl FolderPicker {
                         this.recent = this.host(cx).sessions.folders();
                         this.arrange(cx);
                     }
-                    News::Connection | News::Device => cx.notify(),
+                    News::Connection | News::Device => this.arrange(cx),
                     _ => {}
                 }
             }),
@@ -257,10 +260,12 @@ impl FolderPicker {
 
     /// Shows the folders in this one that start like this.
     fn look_into(&mut self, folder: &str, start: &str, paths: &Paths, cx: &mut Context<Self>) {
-        let inside = self.inside.take_if(|inside| inside.path == folder);
-        let inside = inside.unwrap_or_else(|| Inside {
+        let uri = paths.uri_to_list(folder);
+        let is_same = |inside: &mut Inside| inside.path == folder && inside.uri == uri;
+        let inside = self.inside.take_if(is_same).unwrap_or_else(|| Inside {
             path: folder.to_owned(),
-            names: self.ask_for_names(folder, cx),
+            names: self.ask_for_names(uri.clone(), cx),
+            uri,
         });
         match &inside.names {
             Names::Known(names) => {
@@ -273,12 +278,11 @@ impl FolderPicker {
         self.inside = Some(inside);
     }
 
-    fn ask_for_names(&self, folder: &str, cx: &mut Context<Self>) -> Names {
-        let host = self.host(cx);
-        let Some(uri) = host.paths.uri_to_list(folder) else {
+    fn ask_for_names(&self, folder: Option<Uri>, cx: &mut Context<Self>) -> Names {
+        let Some(uri) = folder else {
             return Names::Unknown("This isn't a path.".into());
         };
-        let link = host.link.clone();
+        let link = self.host(cx).link.clone();
         let ask = cx.background_spawn(async move { link.folders_in(&uri).await });
         let task = cx.spawn(async move |this, cx| {
             let slow = |this: &mut Self| {

@@ -55,9 +55,7 @@ android {
         versionName = appVersion
         // `-PappReleases=` is for trying out an update with a computer that pretends to be GitHub.
         val releases =
-            providers
-                .gradleProperty("appReleases")
-                .getOrElse("https://api.github.com/repos/rumukh/sepulkit/releases/latest")
+            providers.gradleProperty("appReleases").getOrElse("https://github.com/rumukh/sepulkit/releases")
         buildConfigField("String", "RELEASES", "\"$releases\"")
         // With `-Pmeasured`, the programs that measure an app may look into a release build.
         manifestPlaceholders["isMeasured"] = providers.gradleProperty("measured").isPresent.toString()

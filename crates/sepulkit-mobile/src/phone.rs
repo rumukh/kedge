@@ -41,6 +41,8 @@ use sepulkit_desktop::{
     notice::{self, Notice as Hurdle},
     outbox::{self, Destination, Ended, NewSession, Outcome},
     store::{self, Start as NewStart, State, Store},
+    waiting::waits_for,
+    words,
     work::When,
 };
 use sepulkit_link::{
@@ -1596,7 +1598,7 @@ fn about(
         since: talk.since.or(silent_since.map(Timestamp::as_millisecond)),
         notes: notes.collect(),
         background: background::show(&extra, chat, talk),
-        waiting: waiting(chat, desk),
+        waiting: waiting(chat, &extra, desk),
     }
 }
 
@@ -1618,7 +1620,7 @@ fn about_new(host: &Host, desk: &Desk, start: &NewStart, now: Instant) -> messag
         is_there: host.is_there(now),
         only_watched: host.only_watched(),
         notes: note.into_iter().collect(),
-        waiting: waiting(None, Some(desk)),
+        waiting: waiting(None, &SessionExtra::default(), Some(desk)),
         ..message::Talk::default()
     }
 }
@@ -1634,29 +1636,34 @@ fn describe(choice: &ModelSelection, host: &Host) -> String {
 }
 
 /// The prompts that the agent doesn't have yet, in the order in which it gets them.
-fn waiting(chat: Option<&ChatState>, desk: Option<&Desk>) -> Vec<message::Waiting> {
-    let there = chat.and_then(|chat| chat.queued_messages.as_ref());
-    let mut there: Vec<_> = there.into_iter().flatten().collect();
-    there.sort_by_key(|it| it.kind != Some(PendingMessageKind::Steering));
-    let there = there.into_iter().map(|waiting| {
-        let prompt = prompts::prompt(&waiting.message);
-        message::Waiting {
-            id: waiting.id.clone(),
-            line: prompts::line(&prompt),
-            pictures: prompt.images().count(),
-            when: When::of(waiting.kind),
-            is_there: true,
-            problem: None,
-        }
+fn waiting(
+    chat: Option<&ChatState>,
+    extra: &SessionExtra,
+    desk: Option<&Desk>,
+) -> Vec<message::Waiting> {
+    let there = chat.into_iter().flat_map(|chat| {
+        let mut there: Vec<_> = chat.queued_messages.iter().flatten().collect();
+        there.sort_by_key(|it| it.kind != Some(PendingMessageKind::Steering));
+        there.into_iter().map(move |waiting| {
+            let prompt = prompts::prompt(&waiting.message);
+            let note = waits_for(waiting, When::of(waiting.kind), chat, extra);
+            message::Waiting {
+                id: waiting.id.clone(),
+                line: prompts::line(&prompt),
+                pictures: prompt.images().count(),
+                note: words::at_the_start(note),
+            }
+        })
     });
     let here = desk.into_iter().flat_map(|desk| desk.outbox.slow(chat));
     let here = here.map(|sending| message::Waiting {
         id: sending.name.clone(),
         line: sending.line.clone(),
         pictures: sending.prompt.images().count(),
-        when: sending.when,
-        is_there: false,
-        problem: sending.problem.clone(),
+        note: match &sending.problem {
+            Some(problem) => problem.clone(),
+            None => "Waits for the connection".into(),
+        },
     });
     there.chain(here).collect()
 }
