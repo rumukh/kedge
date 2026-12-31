@@ -481,7 +481,6 @@ impl Supervisor {
                 if is_replaced {
                     state.current = Some(own.clone());
                 }
-                versions.repair_order(&mut state);
                 Found::OnDisk(state)
             }
             _ => Found::Guessed(versions.guess(own)),
@@ -494,6 +493,8 @@ impl Supervisor {
         let seed = Uuid::new_v4().as_u128();
         let limits = options.limits.clone();
         let mut machine = Machine::new(limits, found, seed, platform::lives);
+        // The machine has to know what's on the disk. Otherwise nobody saves this, and windows read it there.
+        versions.repair_order(machine.state_mut());
         let process = platform::this().map_err(|error| Problem::Other(error.to_string()))?;
         // From the last supervisor. Whatever it was, this one starts afresh.
         let shown_problem = fs::read_to_string(place.logs().join(START_PROBLEM)).ok();
@@ -980,5 +981,84 @@ async fn wanted_by_system() {
 async fn wanted_by_system() {
     if tokio::signal::ctrl_c().await.is_err() {
         std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sepulkit_link::place::ABOUT_VERSION;
+
+    use super::*;
+    use crate::{
+        state::{Outcome, State},
+        version::Manifest,
+    };
+
+    /// A supervisor up to 0.7.0 always puts the version that ran last at the end. That's only right after a
+    /// way back. When it hands over, everything else is already as the next one wants it.
+    #[tokio::test]
+    async fn an_order_from_an_older_supervisor_is_repaired_and_saved() {
+        for is_way_back in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let place = Place::new(folder.path()).unwrap();
+            let versions = Versions::of(&place.folder);
+            let [first, second, third] = ["first", "second", "third"].map(Version::named);
+            for (version, added) in [(&second, 1), (&third, 2)] {
+                let manifest = Manifest {
+                    number: "0.7.0".into(),
+                    added,
+                    ..Manifest::default()
+                };
+                let folder = versions.folder(version);
+                fs::create_dir_all(&folder).unwrap();
+                let manifest = serde_json::to_vec(&manifest).unwrap();
+                fs::write(folder.join(ABOUT_VERSION), manifest).unwrap();
+            }
+            let (last, current) = match is_way_back {
+                true => (third, second),
+                false => (second, third),
+            };
+            let state = State {
+                current: Some(current.clone()),
+                before: vec![first.clone(), last.clone()],
+                supervisor: Some(current.clone()),
+                ended: vec![Outcome {
+                    id: Uuid::new_v4(),
+                    from: last.clone(),
+                    to: current.clone(),
+                    problem: None,
+                    was_fine: false,
+                    has_worked: true,
+                    is_wanted: false,
+                    at: 0,
+                }],
+                // It connects in a moment.
+                active: Some(Known {
+                    instance: Uuid::new_v4(),
+                    version: current.clone(),
+                    process: None,
+                    takes_commands: None,
+                }),
+                process: Some(platform::this().unwrap()),
+                ..State::default()
+            };
+            let (mut file, _) = StateFile::open(&versions.state()).unwrap();
+            file.save(&state).unwrap();
+            drop(file);
+
+            let reason = Reason {
+                is_service: false,
+                is_successor: true,
+            };
+            let (options, why) = (Options::default(), (reason, Arc::default()));
+            let supervisor = Supervisor::new(&place, &options, &current, Unfit::default(), why);
+            supervisor.await.unwrap().advance();
+            let saved = state::read(&versions.state()).unwrap().unwrap();
+            let expected = match is_way_back {
+                true => [first, last],
+                false => [last, first],
+            };
+            assert_eq!(saved.before, expected);
+        }
     }
 }
