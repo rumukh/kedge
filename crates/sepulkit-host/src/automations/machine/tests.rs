@@ -2442,6 +2442,9 @@ fn what_could_not_begin_begins_when_the_user_wants_it() {
         let it = world.one();
         assert_eq!(it.problem.as_deref(), Some("There's no such folder."));
         let (first, old) = (it.runs[0].prompt, it.runs[0].session.clone());
+        // A higher limit brings no folder back, so nobody has to hear that a second time.
+        world.change("a", set_limit(None));
+        assert!(!world.one().is_under_way());
         world.refuses = None;
         world.tidied.clear();
         world.change("a", |definition| definition.enabled = true);

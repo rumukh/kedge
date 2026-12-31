@@ -2092,7 +2092,8 @@ impl Automation {
                 self.definition.enabled |= is_under_way;
             } else if self.is_under_way() {
                 self.definition.enabled = false;
-            } else if is_wanted || is_higher && self.run(only).is_some_and(|run| !run.is_paused) {
+            } else if is_wanted || is_higher && self.run(only).is_some_and(Run::needs_only_credits)
+            {
                 self.definition.enabled = false;
                 goes_on = Some(only);
             }
@@ -2337,6 +2338,11 @@ impl Run {
     pub fn may_go_on(&self) -> bool {
         let ended = self.ended.as_ref();
         !self.is_taken_over && ended.is_some_and(|ended| ended.how != End::Cancelled)
+    }
+
+    /// Whether a higher limit is all that it could still need.
+    fn needs_only_credits(&self) -> bool {
+        !self.is_paused && self.missing.is_none()
     }
 
     /// Whether the user wants to know what has come of it.
