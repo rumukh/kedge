@@ -418,12 +418,6 @@ fn those(runs: &Runs, host: &Host, are_like: impl Fn(&Entry) -> bool) -> Vec<Ses
     entries.map(|entry| entry.key.clone()).collect()
 }
 
-/// Whether nothing goes on in a session that would end in the archive.
-fn is_at_rest(entry: &Entry, host: &Host) -> bool {
-    let is_quiet = !entry.is_busy() && entry.background != Background::Runs;
-    is_quiet && !automations::works_in(host, &entry.key.session)
-}
-
 /// The menu of a row.
 impl List {
     fn menu_items(&self, subject: &Subject, cx: &App) -> Vec<(&'static str, Choice)> {
@@ -458,7 +452,7 @@ impl List {
             items.push(("Mark all as read", read));
         }
         let archived = those(runs, host, |entry| entry.is_archived);
-        let done = those(runs, host, |entry| is_at_rest(entry, host));
+        let done = those(runs, host, |entry| automations::is_at_rest(host, entry));
         if self.wish.shows_archived && !archived.is_empty() {
             let take_back = Choice::Want(Wanted::Archive(archived, false));
             items.push(("Take all back from the archive", take_back));
@@ -475,8 +469,8 @@ impl List {
             Choice::PutAway(keys) => {
                 let hosts = self.hosts.read(cx);
                 let is_done = |key: &&SessionKey| {
-                    let entry = hosts.entry(key);
-                    entry.is_some_and(|entry| is_at_rest(entry, hosts.get(&key.host)))
+                    let is_at_rest = |entry| automations::is_at_rest(hosts.get(&key.host), entry);
+                    hosts.entry(key).is_some_and(is_at_rest)
                 };
                 let done = keys.iter().filter(is_done).cloned().collect();
                 cx.emit(Wanted::Archive(done, true));
