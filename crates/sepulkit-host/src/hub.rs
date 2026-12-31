@@ -109,6 +109,8 @@ struct Inner {
 struct Logged {
     number: u64,
     channel: Uri,
+    /// What it says everything about, see [`Hub::publish_all_about`].
+    about: Option<Uri>,
     frame: Frame,
     /// What those get who only watch, if that's something else.
     for_viewers: Option<Frame>,
@@ -537,6 +539,22 @@ impl Hub {
         inner.log(channel, frame, Some(for_viewers), None);
     }
 
+    /// The same for an action that says everything about one thing in the channel, for example about an
+    /// automation. Nobody needs it once there's a later one, so only that stays in the log. Otherwise,
+    /// whoever comes back after a night would have to wait for hundreds of them.
+    pub fn publish_all_about(&self, thing: &str, channel: &str, action: &StateAction) {
+        if !self.lock().is_remembered(channel) {
+            return;
+        }
+        let action = rpc::json_of(action);
+        let mut inner = self.lock();
+        inner.forget_about(thing, channel);
+        inner.publish(channel, &action, None);
+        if let Some(last) = inner.log.back_mut() {
+            last.about = Some(thing.to_owned());
+        }
+    }
+
     /// The same for an action with the whole new state. Nobody needs it once there's another one, so
     /// it isn't logged. Whoever comes back has to get the state with [`Hub::catch_up`].
     pub fn publish_state(&self, channel: &str, action: &StateAction) {
@@ -854,6 +872,15 @@ impl Inner {
         true
     }
 
+    /// There's at most one, because each one takes the place of the one before.
+    fn forget_about(&mut self, thing: &str, channel: &str) {
+        let is_it = |it: &Logged| it.about.as_deref() == Some(thing) && it.channel == channel;
+        let place = self.log.iter().rposition(is_it);
+        if let Some(old) = place.and_then(|place| self.log.remove(place)) {
+            self.log_size -= old.frame.len();
+        }
+    }
+
     fn log(
         &mut self,
         channel: &str,
@@ -865,6 +892,7 @@ impl Inner {
         self.log.push_back(Logged {
             number: self.last,
             channel: channel.to_owned(),
+            about: None,
             frame,
             for_viewers,
             only_for,
@@ -1116,6 +1144,30 @@ mod tests {
     }
 
     /// Every client can call itself what it wants.
+    #[test]
+    fn whoever_comes_back_only_gets_the_last_word_about_each_thing() {
+        let hub = new_hub(100);
+        let (id, _outgoing) = connect(&hub, "a");
+        let channels = ["x".to_owned(), "y".to_owned()];
+        for channel in &channels {
+            hub.attach(id, channel).unwrap().fill(state(0));
+        }
+        hub.disconnect(id);
+        hub.publish_all_about("1", "x", &action(1));
+        hub.publish_all_about("2", "x", &action(1));
+        hub.publish_all_about("1", "y", &action(1));
+        hub.publish("x", &action(2), None);
+        hub.publish_all_about("1", "x", &action(2));
+        hub.publish_all_about("1", "x", &action(3));
+
+        let (id, _outgoing) = connect(&hub, "a");
+        let missed = hub.resume(id, &channels, 100).unwrap();
+        assert_eq!(numbers_in(&missed.actions), [102, 103, 104, 106]);
+        let inner = hub.lock();
+        let sizes = inner.log.iter().map(|it| it.frame.len());
+        assert_eq!(inner.log_size, sizes.sum::<usize>());
+    }
+
     #[test]
     fn a_client_gets_nothing_that_was_for_another_device() {
         let hub = new_hub(100);

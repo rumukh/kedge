@@ -27,7 +27,7 @@ use sepulkit_link::{
         self, AUTOMATION, AUTOMATIONS, CHANGE_AUTOMATION, ChangeAutomation, ChangedAutomation,
         DefinitionExtra, EntryExtra, LeaveReason, NOTHING, RunExtra, Waits,
     },
-    client::Failure,
+    client::{Event, Failure},
     devices::Rights,
     extension::{
         FromAgent, GIVE_WORK, GiveWork, HOST, MessageExtra, STOP_BACKGROUND, TRUST_FOLDER,
@@ -54,7 +54,7 @@ mod others;
 use crate::{
     cli::{end, start},
     notices::{phone, said, until as until_needed},
-    pair::{self, Pair},
+    pair::{self, Pair, Weather},
     raw::Raw,
     remote::as_json,
     rig::{Follower, Rig, Talk, eventually, is_complete, text, turn_started},
@@ -1831,6 +1831,48 @@ async fn a_run_that_goes_on_still_belongs_to_its_device() {
     let run = ran(&mut owner, "theirs", 1).await;
     let is_cancelled = matches!(run.lifecycle, AutomationRunLifecycle::Cancelled(_));
     assert!(is_cancelled, "{run:?}");
+}
+
+/// A laptop sleeps while an automation works. When it's awake again, nobody there wants to wait for each step
+/// of that. The last word about it says everything.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_was_away_only_gets_the_last_word_about_an_automation() {
+    let (server, line) = pair::server().await;
+    set_clock(&server, &at("08:00:00"));
+    server.start_host();
+    let pair = Pair::between(server, line, Rights::Full).await;
+    let server = &pair.server;
+    let (mut owner, mut laptop) = (follow(server).await, pair.client().await);
+    laptop.client.subscribe(AUTOMATIONS, None).await.unwrap();
+    let reads = (0..5).map(|n| call("read", json!({ "path": format!("{n}.txt") })));
+    let steps: Vec<_> = reads.chain([say("Nothing new.")]).collect();
+    let look = define(server, "Look", "every day at 9:00", &prompt("Look", &steps));
+    add(&owner, "look", look).await.unwrap();
+    let is_there = |it: &Follower| find(it, "look").map(drop);
+    laptop.until("the automation", is_there).await;
+
+    pair.line.set(Weather::Gone);
+    pair.line.cut();
+    let is_away = |it: &Follower| (!it.is_connected).then_some(());
+    laptop.until("the end of the connection", is_away).await;
+    let words = |it: &Follower| {
+        let events = it.events.iter();
+        let is_one =
+            |event: &&Event| matches!(event, Event::Changed(it) if it.channel == AUTOMATIONS);
+        events.filter(is_one).count()
+    };
+    let (before, known) = (words(&owner), words(&laptop));
+    for _ in 0..3 {
+        let run = server.sepulkit(&["automation", "run", "Look"]).output();
+        assert!(run.as_ref().unwrap().status.success(), "{run:?}");
+    }
+    ran(&mut owner, "look", 3).await;
+    let all = words(&owner) - before;
+    assert!(all > 15, "there were only {all}");
+    pair.line.set(Weather::Fine);
+    ran(&mut laptop, "look", 3).await;
+    let new = words(&laptop) - known;
+    assert!(new < 3, "it got {new} of {all}");
 }
 
 /// A command that looks first can take a while. Until it's through, the device may be locked out.
