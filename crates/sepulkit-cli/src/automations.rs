@@ -20,9 +20,9 @@ use jiff::{Timestamp, Zoned, tz::TimeZone};
 use sepulkit_link::{
     automations::{
         self, AUTOMATION, AUTOMATIONS, CHANGE_AUTOMATION, ChangeAutomation, ChangedAutomation,
-        DefinitionExtra, Details, EntryExtra, IS_OVER, LeaveReason, RunExtra, RunWish, Standing,
-        Waits, describe_when, going_on_in, has_new_sessions, in_order, is_over, only_time, repeats,
-        standing,
+        DELETED, DefinitionExtra, Details, EntryExtra, IS_OVER, LeaveReason, RunExtra, RunWish,
+        Standing, Waits, describe_when, going_on_in, has_new_sessions, in_order, is_over,
+        only_time, repeats, standing,
     },
     extension::to_meta,
     mirror::Mirror,
@@ -41,8 +41,6 @@ use crate::{
     transcript::Progress,
     work::{self, ago, is_agent, own_call, own_session, own_work, short_id},
 };
-
-const NO_SESSION: &str = "Its session was deleted.";
 
 /// How long to wait for the list of all automations if somebody wants something else. If the host can't read them,
 /// this mustn't hold anybody up.
@@ -184,6 +182,11 @@ async fn all_soon(link: &mut Link) -> Vec<AutomationEntry> {
     all.await.ok().and_then(Result::ok).unwrap_or_default()
 }
 
+/// The session of its only run, once that has begun.
+pub fn only_session(entry: &AutomationEntry) -> Option<String> {
+    EntryExtra::of(entry).only_session
+}
+
 /// Whether nothing asks the user in the runs of this one from now on.
 pub fn allows_all(link: &Link, resource: &str) -> Result<bool> {
     let all = link.mirror().automations.iter().flat_map(|it| &it.entries);
@@ -199,8 +202,10 @@ pub fn allows_all(link: &Link, resource: &str) -> Result<bool> {
 pub async fn allowed(link: &mut Link) -> Result<Vec<String>> {
     let entries = follow(link).await?.iter();
     let known = entries.map(|entry| {
+        let about = EntryExtra::of(entry);
         let session = DefinitionExtra::of(&entry.definition).session;
-        let allows_all = EntryExtra::of(entry).allows_all == Some(true);
+        let session = session.or_else(|| only_session(entry));
+        let allows_all = about.allows_all == Some(true) && session.is_none();
         (entry.resource.clone(), allows_all, session)
     });
     let known: Vec<_> = known.collect();
@@ -635,7 +640,7 @@ fn describe_short(
         lines.push(match standing(entry) {
             // It has said why already.
             Standing::Stopped(_) => format!("    {way_out}"),
-            _ => format!("  ! {NO_SESSION} {way_out}"),
+            _ => format!("  ! {DELETED} {way_out}"),
         });
     }
     if allows_all {
@@ -678,7 +683,7 @@ fn way_out(link: &Link, entry: &AutomationEntry) -> Option<String> {
 
 fn has_place(link: &Link, entry: &AutomationEntry) -> Result<()> {
     match way_out(link, entry) {
-        Some(way_out) => Err(format!("{NO_SESSION} {way_out}")),
+        Some(way_out) => Err(format!("{DELETED} {way_out}")),
         None => Ok(()),
     }
 }

@@ -134,17 +134,24 @@ pub struct EntryExtra {
     /// not after that either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only_time: Option<String>,
-    /// Whether nothing asks the user in its runs from now on: what they've said about
-    /// [`ALLOW_ALL`](crate::extension::ALLOW_ALL) in these, or else in the session whose agent has set it up. Missing
-    /// if that's nothing, so what counts for all sessions counts there. Also missing if it goes on in a session of
-    /// theirs, because then it's in that one.
+    /// Whether nothing asks the user in its next run: what they've said about
+    /// [`ALLOW_ALL`](crate::extension::ALLOW_ALL) in all of these, or else what counts in the session whose agent has
+    /// set it up. Missing if that's nothing, so what counts for all sessions counts there. Also missing if it goes on
+    /// in a session of theirs, because then it's in that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allows_all: Option<bool>,
+    /// The session of the run that it was for, if that's only one and if it has begun. What counts there is in that
+    /// one, because there's no next one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_session: Option<Uri>,
     /// The session where it went on was deleted. So it can't run before somebody gives it another place, for
     /// example [new sessions](set_folder) in the folder of that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost_session: Option<LostSession>,
 }
+
+/// Why it has stopped then, if it repeats.
+pub const DELETED: &str = "Its session was deleted.";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -156,7 +163,12 @@ pub struct LostSession {
 
 impl EntryExtra {
     pub fn of(entry: &AutomationEntry) -> Self {
-        from_meta(entry.meta.as_ref()).unwrap_or_default()
+        let mut extra: Self = from_meta(entry.meta.as_ref()).unwrap_or_default();
+        // Before 0.7.1, a host has only said it in words.
+        if extra.lost_session.is_none() && extra.problem.as_deref() == Some(DELETED) {
+            extra.lost_session = Some(LostSession::default());
+        }
+        extra
     }
 
     /// Whether it has used up its own `limit`, and not only one that it shares.

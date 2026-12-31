@@ -99,6 +99,48 @@ async fn what_has_lost_its_session_goes_on_in_new_ones() {
     assert_eq!(session.working_directories, Some(vec![folder]));
 }
 
+/// Its session is gone, and its command doesn't work any more either. So the user repairs one after the other: nobody can
+/// try a command before it has a place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_command_does_not_need_a_place_yet() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    let news = rig.project().join("news.txt");
+    fs::write(&news, "one").unwrap();
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    let mut daily = define_in(&rig, &talk, "Daily", "every day at 9:00", "Look");
+    extra(&mut daily, |it| it.look = Some(LOOK.into()));
+    add(&client, "daily", daily).await.unwrap();
+    delete(&client, &talk).await;
+    let is_lost = |it: &Follower| EntryExtra::of(find(it, "daily")?).lost_session.map(drop);
+    client.until("the loss of its session", is_lost).await;
+    fs::remove_file(&news).unwrap();
+    let folder = files::uri(&rig.project());
+    let place = |client: &Follower| goes_on(client, "daily", |it| set_folder(it, folder.clone()));
+    let refused = update(&client, "daily", place(&client)).await.unwrap_err();
+    let refused = refused.to_string();
+    assert!(refused.contains("looks first doesn't work"), "{refused}");
+
+    let old = find(&client, "daily").unwrap().definition.clone();
+    let mut new = old.clone();
+    extra(&mut new, |it| it.look = Some("echo two".into()));
+    let new = automations::difference(&old, new);
+    let changed = update(&client, "daily", new).await.unwrap();
+    assert_eq!(changed.printed, None);
+    let has_new_one = |it: &Follower| {
+        let look = DefinitionExtra::of(&find(it, "daily")?.definition).look;
+        look.filter(|look| look == "echo two").map(drop)
+    };
+    client.until("the new command", has_new_one).await;
+    is_lost(&client).unwrap();
+    let changed = update(&client, "daily", place(&client)).await.unwrap();
+    assert_eq!(changed.printed.unwrap().trim(), "two");
+    let entry = changed.automation.unwrap();
+    assert!(entry.definition.enabled && EntryExtra::of(&entry).lost_session.is_none());
+}
+
 /// Why it couldn't even begin.
 fn is_missing(run: &AutomationRunSummary, problem: &str) {
     let AutomationRunLifecycle::Failed(failed) = &run.lifecycle else {

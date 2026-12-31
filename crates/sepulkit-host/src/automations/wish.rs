@@ -295,10 +295,12 @@ impl Who {
             let looks_anew = is_elsewhere || before.is_none_or(|it| it.look != plan.look);
             let has_new_model = before.is_none_or(|it| it.model != plan.model);
             let starts = definition.enabled && !base.enabled;
-            if (starts || looks_anew) && !is_elsewhere && known.lost.is_some() {
+            // As long as it has no place, nobody can try a new command. That comes with its next one.
+            let has_place = is_elsewhere || known.lost.is_none();
+            if starts && !has_place {
                 return Err(Fault::invalid(NEEDS_PLACE));
             }
-            let folder = match looks_anew || has_new_model || starts {
+            let folder = match has_place && (looks_anew || has_new_model || starts) {
                 true => Some(self.check(host, &plan).await?),
                 false => None,
             };
