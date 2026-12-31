@@ -913,7 +913,8 @@ impl Machine {
                 false => Err("There's already another automation with this ID.".into()),
             };
         }
-        if self.all.len() >= MOST {
+        // Nobody sees those that only others still need.
+        if self.all.iter().filter(|it| !it.is_done()).count() >= MOST {
             return Err(format!(
                 "There are {MOST} automations already, and that's the limit. Remove some first."
             ));

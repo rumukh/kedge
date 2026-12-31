@@ -4283,6 +4283,14 @@ fn an_automation_stays_as_long_as_its_agents_have_set_something_up() {
     let agents = world.host.agents_to_ask(&before);
     assert_eq!(agents, BTreeSet::from([AGENT.to_owned()]));
 
+    // Nobody sees it any more, so there's room for as many as ever.
+    for index in 1..MOST {
+        world.add_with(&format!("more {index}"), "every day at 3:00", |_| {});
+    }
+    let new = world.new_one("one too many", "every hour", |_| {});
+    let refused = world.tell(Event::Add(Box::new(new))).unwrap_err();
+    assert!(refused.contains("Remove some first"), "{refused}");
+
     world.tell(Event::Remove("b".into())).unwrap();
     world.go_on(SignedDuration::from_hours(1));
     assert_eq!(is_visible(&world), None);
