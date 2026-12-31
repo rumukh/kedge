@@ -1349,6 +1349,39 @@ fn while_a_turn_runs_a_silence_comes_with_the_next_request() {
     assert!(rig.asks_nothing() && rig.agent.is_done());
 }
 
+/// It has waited with a command, and that says the same.
+#[test]
+fn what_a_result_says_isnt_said_again() {
+    let (mut rig, calls) = Rig::with_background(&[Background::Task; 4]);
+    rig.send(say(2, "Wait for them.", Delivery::Queue)).unwrap();
+    let both = [r#"{"wait":1}"#, r#"{"wait":2}"#].map(|wait| call("shell", wait));
+    rig.reply(both.to_vec());
+    let first = rig.check(false, None);
+    rig.end(calls[0], "It's built.\n3 warnings");
+    rig.end(calls[1], "It's tested.\n3 passed");
+    rig.is_silent(calls[2]);
+    rig.ran(
+        first,
+        outcome("It's built.\n3 warnings\nExit code: 0", false),
+    );
+    let second = rig.check(false, None);
+    // The end of this one is missing.
+    rig.ran(second, outcome("It's silent.\nIt's tested.", false));
+    let sent = rig.reply(vec![text("I see.")]);
+    assert_eq!(
+        sent[sent.len() - 3..],
+        [
+            "Result: It's built.\n3 warnings\nExit code: 0",
+            "Result: It's silent.\nIt's tested.",
+            "Sepulkit: It's tested.\n3 passed",
+        ]
+    );
+    assert_eq!(rig.agent.waiting(), []);
+    // That was before this one had ended.
+    rig.end(calls[3], "It's silent.");
+    assert_eq!(rig.hears(), "Sepulkit: It's silent.");
+}
+
 #[test]
 fn nothing_wakes_an_agent_that_was_stopped_or_has_failed() {
     for fails in [false, true] {

@@ -404,6 +404,11 @@ pub struct ReadBackground {
 pub struct BackgroundOutput {
     /// The latest lines. All of it is in [`InBackground::file`].
     pub text: String,
+    /// What its agent is about to hear of it, word for word: how it has ended, or that it does nothing. If
+    /// the agent reads this in the result of a call before that, it doesn't hear it once more. Missing if
+    /// there's no such news. Hosts before 0.8 never say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// A request with [`GiveWork`], answered with [`FromAgent`]. An agent asks this about its own session

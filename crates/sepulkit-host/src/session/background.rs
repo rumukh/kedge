@@ -205,20 +205,18 @@ impl Open {
         let agent = self.agent.agent();
         let is_running = agent.background().iter().any(|it| it.call == call);
         let look = self.host.ongoing.look(call).filter(|_| is_running);
-        let ended = || {
-            let is_it = |end: &agent::BackgroundEnd| end.what.call == call;
-            let mut notes = agent.waiting().iter();
-            let note = notes.find(|note| note.ended.as_deref().is_some_and(is_it))?;
-            let text = texts(&note.message.parts);
-            // The first line only says what it was.
-            Some(
-                text.split_once('\n')
-                    .map_or("", |(_, output)| output)
-                    .to_owned(),
-            )
-        };
-        match look.map(|look| look.output).or_else(ended) {
-            Some(text) => Ok(BackgroundOutput { text }),
+        let mut notes = agent.waiting().iter();
+        // If there are two about it, its end is the latest.
+        let note = notes.rfind(|note| {
+            let ended = note.ended.as_ref().map(|end| end.what.call);
+            ended.or(note.silent) == Some(call)
+        });
+        let words = note.map(|note| texts(&note.message.parts));
+        let ended = note.filter(|note| note.ended.is_some()).and(words.as_ref());
+        // The first line only says what it was.
+        let output = ended.map(|text| text.split_once('\n').map_or("", |(_, output)| output));
+        match look.map(|look| look.output).or(output.map(Into::into)) {
+            Some(text) => Ok(BackgroundOutput { text, note: words }),
             None => Err(Fault::invalid("This isn't running any more.")),
         }
     }

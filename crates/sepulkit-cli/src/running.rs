@@ -5,8 +5,8 @@
 use std::time::Duration;
 
 use sepulkit_link::extension::{
-    self, BackgroundEnd, BackgroundKind, Dispatched, InBackground, STOP_BACKGROUND, SessionExtra,
-    StopBackground,
+    self, BackgroundEnd, BackgroundKind, BackgroundOutput, Dispatched, InBackground,
+    READ_BACKGROUND, ReadBackground, STOP_BACKGROUND, SessionExtra, StopBackground,
 };
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
@@ -119,7 +119,8 @@ pub async fn stop(
     Ok(lines)
 }
 
-/// Returns when this one has ended, or when nobody should wait for it any longer.
+/// Returns when this one has ended, or when nobody should wait for it any longer. It says what its agent is
+/// about to hear of that. If it's the agent itself that waits here, it then doesn't hear it once more.
 pub async fn wait(link: &mut Link, all: &[Running], name: &str) -> Result<String> {
     let program = link.program();
     let found = named(all, name, &program)?;
@@ -129,6 +130,15 @@ pub async fn wait(link: &mut Link, all: &[Running], name: &str) -> Result<String
     // Whoever knows that it's silent and waits all the same has a reason.
     let was_silent = it.silent;
     let found = follow(link, talk, &it.id, |it| it.silent && !was_silent).await?;
+    let params = ReadBackground {
+        channel: talk.chat.clone(),
+        id: it.id.clone(),
+    };
+    let output = link.request::<BackgroundOutput>(READ_BACKGROUND, params);
+    if let Some(note) = output.await.ok().and_then(|output| output.note) {
+        return Ok(note);
+    }
+    // The agent has heard it by now, or the host is an older one.
     Ok(match found.map(|it| it.ended) {
         Some(Some(how)) => format!("{}.", in_words(how)),
         Some(None) => {

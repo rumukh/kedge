@@ -333,7 +333,7 @@ pub enum Command {
         /// Stop the one with this ID, or whose ID ends like this. `all` stops everything in the list.
         #[arg(long, value_name = "ID", conflicts_with = "wait")]
         stop: Option<String>,
-        /// Wait until the one with this ID has ended.
+        /// Wait until the one with this ID has ended, and print how, with the end of its output.
         #[arg(long, value_name = "ID")]
         wait: Option<String>,
     },

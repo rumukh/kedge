@@ -26,8 +26,8 @@ use super::{
 use crate::{
     id::{ExecutionId, GrantId, PromptId, RequestId},
     message::{
-        AssistantMessage, AssistantPart, Author, Message, StopReason, ToolCall, ToolResult, Usage,
-        UserMessage,
+        AssistantMessage, AssistantPart, Author, Message, Part, StopReason, ToolCall, ToolResult,
+        Usage, UserMessage,
     },
     model::Asked,
     time::Timestamp,
@@ -1297,6 +1297,24 @@ impl State {
 
     fn tell(&mut self, message: Message) {
         self.history.push(Arc::new(message));
+    }
+
+    /// Whether the results of the last calls have all of this in them, word for word.
+    pub fn is_in_results(&self, message: &UserMessage) -> bool {
+        let latest = self.history.iter().rev().map(|message| &**message);
+        let latest = latest.take_while(|message| !matches!(message, Message::Assistant(_)));
+        let parts = latest.filter_map(|message| match message {
+            Message::ToolResult(result) => Some(&result.parts),
+            _ => None,
+        });
+        let texts = parts.flatten().filter_map(|part| match part {
+            Part::Text(text) => Some(text),
+            Part::Image { .. } => None,
+        });
+        message.parts.iter().all(|part| match part {
+            Part::Text(text) => texts.clone().any(|result| result.contains(text.trim())),
+            Part::Image { .. } => false,
+        })
     }
 
     /// Whether something of this work can start by itself when nothing is running any more.
