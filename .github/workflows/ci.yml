@@ -69,6 +69,8 @@ jobs:
           cargo test --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Whatever fails, all that follows runs as well. Otherwise, each run would only show one problem.
+      # Later steps say `--workspace`, too, although they only want a few tests: with `-p`, Cargo picks other
+      # features and builds half of everything once more.
       # With SEPULKIT_WINDOWS, the desktop app may open its window, see crates/sepulkit-tests/tests/desktop.rs.
       - run: cargo test --workspace --locked --no-fail-fast
         if: ${{ !cancelled() && runner.os != 'Linux' }}
@@ -94,8 +96,8 @@ jobs:
         run: |
           PATH="$(cygpath "$LOCALAPPDATA")/Microsoft/WindowsApps:$PATH"
           where.exe pwsh | head -n 1 | grep WindowsApps
-          cargo test -p sepulkit-tools --lib --locked -- shell:: access:: || failed=yes
-          cargo test -p sepulkit-tests --test all --locked -- --exact \
+          cargo test --workspace --lib --locked -- shell:: access:: || failed=yes
+          cargo test --workspace --test all --locked -- --exact \
             sessions::a_command_knows_the_clock_of_the_user \
             sessions::results_say_what_the_agent_could_get_wrong \
             versions::what_a_command_has_started_goes_on_with_it || failed=yes
@@ -104,7 +106,7 @@ jobs:
       - name: Nothing sleeps that nobody can wake up
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: >-
-          cargo test -p sepulkit-tests --lib --locked -- --ignored --exact
+          cargo test --workspace --lib --locked -- --ignored --exact
           hosts::tests::nothing_sleeps_that_nobody_can_wake_up
       # The runner has no screen, and without a window manager, no window would ever get the focus.
       - name: cargo test --workspace --locked --no-fail-fast, with a screen
@@ -127,7 +129,7 @@ jobs:
         run: |
           sudo loginctl enable-linger "$USER"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          cargo test -p sepulkit-tests --test all --locked -- --ignored --exact service::a_service_with_a_real_systemd
+          cargo test --workspace --test all --locked -- --ignored --exact service::a_service_with_a_real_systemd
 
   checks:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
