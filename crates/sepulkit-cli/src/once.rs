@@ -1250,9 +1250,14 @@ async fn allow_all(
     }
     let command = format!("{} allow-all", link.program());
     // All sessions of its runs have the same name, and they share this.
-    if let Some(name) = session
-        && let Some(entry) = automations::find_by_runs(link, name).await?
-    {
+    let entry = match session {
+        Some(name) => automations::find_by_runs(link, name).await?,
+        None => None,
+    };
+    // What counts in the only one is in its session. But what they say about it also reaches whoever works for it.
+    let only = entry.as_ref().filter(|_| wish.is_none());
+    let only = only.and_then(automations::only_session);
+    if let Some(entry) = entry.filter(|_| only.is_none()) {
         if let Some(wish) = wish {
             allow_all::change(link, &entry.resource, wish).await?;
         }
@@ -1264,7 +1269,7 @@ async fn allow_all(
         }
         return Ok(());
     }
-    let talk = match session {
+    let talk = match only.as_deref().or(session) {
         Some(session) => Some(open(link, session).await?),
         None => None,
     };

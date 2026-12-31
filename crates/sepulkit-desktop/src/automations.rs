@@ -10,9 +10,9 @@ use ahp_types::{
 use jiff::{SignedDuration, Timestamp, Zoned};
 use sepulkit_link::{
     automations::{
-        DefinitionExtra, Details, EntryExtra, IS_OVER, LeaveReason, LeftOut, RunExtra, Standing,
-        Waits, describe_to_change, describe_when, difference, going_on_in, is_over, is_single,
-        message, only_time, repeats, set_folder, set_when, standing,
+        DELETED, DefinitionExtra, Details, EntryExtra, IS_OVER, LeaveReason, LeftOut, RunExtra,
+        Standing, Waits, describe_to_change, describe_when, difference, going_on_in, is_over,
+        is_single, message, only_time, repeats, set_folder, set_when, standing,
     },
     extension::{Cost, MessageExtra, from_meta, grouped},
     when::{self, When},
@@ -257,9 +257,6 @@ pub struct Allowed {
 /// How the host begins if a session is archived in which an automation should go on.
 const ARCHIVED: &str = "Its session is archived.";
 
-/// The same if it was deleted.
-const DELETED: &str = "Its session was deleted.";
-
 /// The same if somebody wants something in a folder that isn't there.
 pub const NO_FOLDER: &str = "There's no folder ";
 
@@ -308,6 +305,13 @@ fn since(at: Option<Timestamp>, now: &Zoned) -> String {
         true => there.strftime("%-H:%M").to_string(),
         false => when::moment(at, now),
     }
+}
+
+/// The session where it goes on, if that's in the archive. What only comes once brings it back from there.
+fn archived(about: &DefinitionExtra, host: &Host) -> Option<SessionKey> {
+    let session = about.session.as_ref().filter(|_| !about.once)?;
+    let session = host.sessions.get(session)?;
+    session.is_archived.then(|| session.key.clone())
 }
 
 /// The state of one that's at work, its note, and what it says about that.
@@ -483,6 +487,12 @@ impl About {
                 can_go_on = false;
                 (news, Some("paused"), Some((State::Quiet, IS_OVER.into())))
             }
+            Standing::Paused if let Some(session) = archived(&about, host) => {
+                can_go_on = false;
+                way_out = Some(WayOut::Unarchive(session));
+                let text = format!("{ARCHIVED} It can only go on once that's out of the archive.");
+                (news, Some("paused"), Some((State::Quiet, text)))
+            }
             Standing::Paused => (news, Some("paused"), None),
         };
 
@@ -568,16 +578,10 @@ impl About {
 impl Allowed {
     /// What's only so because the user has said it about all sessions is something for the settings.
     fn of(entry: &AutomationEntry, extra: &EntryExtra, host: &Host) -> Option<Self> {
-        let definition = &entry.definition;
-        let Some(session) = DefinitionExtra::of(definition).session else {
-            let place = match repeats(definition) {
-                true => "in its runs",
-                false => "in its run",
-            };
-            return (extra.allows_all == Some(true)).then(|| Self::in_runs(entry, place));
+        let Some(session) = DefinitionExtra::of(&entry.definition).session else {
+            return Self::in_new_sessions(entry, extra, host);
         };
-        // An agent that works for another one may have set it up there. While nobody has that session open, the
-        // list doesn't hear what's different, but its automation always knows it.
+        // An agent that works for another one may have set it up there.
         if let Some(other) = chooser(host, &session) {
             let name = safe::title(&other.definition.title);
             let name = safe::short(&name, LONGEST_NAME);
@@ -586,11 +590,42 @@ impl Allowed {
             return is_on.then(|| Self::in_runs(other, &place));
         }
         let is_on = host.said_in(&session).allows_all == Some(true);
-        is_on.then(|| Self {
-            text: Self::describe("in the session where it goes on"),
+        is_on.then(|| Self::in_session(session, "in the session where it goes on", host))
+    }
+
+    fn in_new_sessions(entry: &AutomationEntry, extra: &EntryExtra, host: &Host) -> Option<Self> {
+        if let Some(session) = &extra.only_session {
+            let is_on = host.said_in(session).allows_all == Some(true);
+            return is_on.then(|| Self::in_runs(entry, "in its run"));
+        }
+        // Whatever counts in the next one, the one that's at work may have begun before that.
+        let run = entry.runs.first().filter(|run| is_running(run));
+        let session = run.and_then(|run| host.sessions.get(run.primary_session.as_ref()?));
+        let session = session.map(|session| session.key.session.clone());
+        let here = session.map(|session| (host.said_in(&session), session));
+        let here = here.filter(|(here, _)| !here.for_all_runs);
+        let is_on = extra.allows_all == Some(true);
+        match here {
+            Some((here, session)) if here.allows_all == Some(true) && !is_on => {
+                let place = "in the run that's at work";
+                Some(Self::in_session(session, place, host))
+            }
+            Some((here, _)) if here.allows_all != Some(true) && is_on => {
+                Some(Self::in_runs(entry, "from the next run on"))
+            }
+            _ if !is_on => None,
+            _ if repeats(&entry.definition) => Some(Self::in_runs(entry, "in its runs")),
+            _ => Some(Self::in_runs(entry, "in its run")),
+        }
+    }
+
+    /// Only about this one.
+    fn in_session(session: Uri, place: &str, host: &Host) -> Self {
+        Self {
+            text: Self::describe(place),
             off: own_choice(host, &session, false, false),
             channel: session,
-        })
+        }
     }
 
     fn describe(place: &str) -> String {
@@ -1522,6 +1557,73 @@ mod tests {
         }
     }
 
+    /// What counts for the next one doesn't have to count for the one that's at work. The user has to see both, and how
+    /// they take it back.
+    #[test]
+    fn the_run_at_work_may_go_by_something_else_than_the_next_one() {
+        let (all, this) = ("ahp-automation:/a", "ahp-session:/1");
+        for (next, here, for_all_runs, expected) in [
+            (Some(true), Some(true), true, Some(("its runs", all))),
+            (Some(true), Some(true), false, Some(("its runs", all))),
+            (Some(true), None, false, Some(("from the next run on", all))),
+            (
+                None,
+                Some(true),
+                false,
+                Some(("the run that's at work", this)),
+            ),
+            (Some(false), Some(false), true, None),
+            (None, None, true, None),
+        ] {
+            let mut host = host(&[WORKS]);
+            say(&mut host, 1, here, for_all_runs);
+            let at_work = run("running", Some(1), &json!({ "turn": "" }));
+            let own = json!({ "allowsAll": next });
+            let mut entry = entry("every hour", &[at_work], &own);
+            let allowed = |entry: &AutomationEntry| {
+                let allowed = About::new(entry, &host, &now()).allowed;
+                allowed.map(|it| (it.text, it.channel))
+            };
+            let case = format!("{next:?} {here:?} {for_all_runs}");
+            let found = allowed(&entry);
+            let found = found.as_ref().map(|(text, channel)| (&**text, &**channel));
+            let expected = expected.map(|(place, channel)| {
+                let place = match place.starts_with("from") {
+                    true => place.to_owned(),
+                    false => format!("in {place}"),
+                };
+                (format!("Allow all: nothing asks you {place}."), channel)
+            });
+            let expected = expected.as_ref().map(|(text, channel)| (&**text, *channel));
+            assert_eq!(found, expected, "{case}");
+            // Once that one is over, only the next one matters.
+            entry.runs[0].lifecycle = AutomationRunLifecycle::Completed(
+                serde_json::from_value(run("completed", None, &json!({}))["lifecycle"].take())
+                    .unwrap(),
+            );
+            let later = "Allow all: nothing asks you in its runs.".to_owned();
+            let later = (next == Some(true)).then(|| (later, all.to_owned()));
+            assert_eq!(allowed(&entry), later, "{case}");
+        }
+    }
+
+    /// It has begun with what it was for, so that's in the session of this one.
+    #[test]
+    fn what_counts_in_the_only_run_is_in_its_session() {
+        for (said, here) in [(Some(true), None), (None, Some(true))] {
+            let mut host = host(&[WORKS]);
+            say(&mut host, 1, here, false);
+            let own = json!({ "allowsAll": said, "onlySession": "ahp-session:/1" });
+            let entry = entry("tomorrow at 18:00", &[], &own);
+            let allowed = About::new(&entry, &host, &now()).allowed;
+            let expected = here.map(|_| "Allow all: nothing asks you in its run.");
+            assert_eq!(allowed.as_ref().map(|it| &*it.text), expected);
+            // Taken back there, it also counts for whoever works for it.
+            let channel = expected.map(|_| "ahp-automation:/a");
+            assert_eq!(allowed.as_ref().map(|it| &*it.channel), channel);
+        }
+    }
+
     /// Then it's about more than its runs, so the user has to see that.
     #[test]
     fn what_is_allowed_in_a_session_is_said_about_that() {
@@ -1551,8 +1653,8 @@ mod tests {
         assert_eq!(allowed(&entry, &here), expected(Some(false)));
         say_for_all(&mut here, false);
 
-        // That's a run of another one, and its agent wants to look at something again later. The user has it closed,
-        // so the list doesn't hear that they've said something about all runs.
+        // That's a run of another one, and its agent wants to look at something again later. If the user takes it back
+        // here, that's about all of them.
         for (listed, now) in [(false, true), (true, false)] {
             let own = json!({ "allowsAll": now });
             let mut other = self::entry("every day at 9:00", &[], &own);
@@ -1617,6 +1719,53 @@ mod tests {
         true => "file:///C:/work/website",
         false => "file:///work/website",
     };
+
+    /// It can neither run nor go on before its session is out of the archive. A reminder brings that back itself.
+    #[test]
+    fn a_paused_one_says_that_its_session_is_archived() {
+        const ARCHIVED: u32 = READ | 64;
+        for (when, status, is_stuck) in [
+            ("every day at 9:00", ARCHIVED, true),
+            ("every day at 9:00", READ, false),
+            ("every 2 minutes, until it has run once", ARCHIVED, false),
+        ] {
+            let mut entry = entry(when, &[], &json!({}));
+            change(&mut entry, |it| it.session = Some("ahp-session:/1".into()));
+            entry.definition.enabled = false;
+            let host = host(&[status]);
+            assert_eq!(
+                host.sessions.get("ahp-session:/1").unwrap().is_archived,
+                status == ARCHIVED
+            );
+            let about = About::new(&entry, &host, &now());
+            let way_out = is_stuck.then(|| WayOut::Unarchive(host.key("ahp-session:/1")));
+            assert_eq!(
+                (about.way_out, about.can_go_on),
+                (way_out, !is_stuck),
+                "{when}"
+            );
+            assert_eq!(
+                (about.note, about.now.is_some()),
+                (Some("paused"), is_stuck)
+            );
+        }
+    }
+
+    /// A host from before 0.7.1 only says it in words, and doesn't know the folder any more.
+    #[test]
+    fn an_older_host_offers_new_sessions_too() {
+        let mut entry = lost("every day at 9:00", None, json!({}));
+        let own = json!({ "sepulkit": { "problem": "Its session was deleted." } });
+        entry.meta = serde_json::from_value(own).unwrap();
+        entry.definition.enabled = false;
+        let about = About::new(&entry, &host(&[]), &now());
+        let expected = WayOut::NewSessions {
+            folder: None,
+            near: None,
+            once: false,
+        };
+        assert_eq!((about.way_out, about.can_go_on), (Some(expected), false));
+    }
 
     /// What could only fail isn't offered, and it says what else helps before anybody has to click on it.
     #[test]

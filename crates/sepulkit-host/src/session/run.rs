@@ -37,6 +37,7 @@ use uuid::Uuid;
 
 use super::{
     Actor, Create,
+    allow_all::SetUpIn,
     carry_out::Trouble,
     open::Open,
     summary::{self, RunOf, Unseen},
@@ -83,6 +84,8 @@ pub enum What {
         name: String,
         /// See [`prompts::brings_back`].
         brings_back: bool,
+        /// It looks there once more what's allowed, as the next run would.
+        set_up_in: SetUpIn,
     },
     /// It has used up what it may cost. Its turn ends after its step, and none that something in the
     /// background would start later gets to the model.
@@ -113,6 +116,7 @@ pub struct NewSession {
     pub model: Option<ModelChoice>,
     pub automation: String,
     pub run: Uuid,
+    pub set_up_in: SetUpIn,
     /// Nobody has written anything there yet, so it goes by the clock of the automation.
     pub zone: String,
     /// See [`Marks::chain`](super::summary::Marks::chain).
@@ -189,9 +193,11 @@ impl Actor {
             what => match self.open_for_run() {
                 Ok(open) => match what {
                     What::Start { .. } | What::HowIsIt => open.how_is(prompt),
-                    What::Resume { name, brings_back } => {
-                        open.resume_run(prompt, &name, by, brings_back)
-                    }
+                    What::Resume {
+                        name,
+                        brings_back,
+                        set_up_in,
+                    } => open.resume_run(prompt, &name, by, brings_back, Some(&set_up_in)),
                     What::Halt(limit) => {
                         open.halt(prompt, limit);
                         Vec::new()
@@ -200,7 +206,7 @@ impl Actor {
                         open.lift(prompt);
                         match name.filter(|_| !open.has_prompt(prompt)) {
                             None => Vec::new(),
-                            Some(name) => open.resume_run(prompt, &name, by, false),
+                            Some(name) => open.resume_run(prompt, &name, by, false, None),
                         }
                     }
                     What::GiveUp => {
@@ -236,6 +242,9 @@ impl Actor {
         });
         let zone = new.as_ref().map(|new| new.zone.clone());
         let chain = new.as_ref().and_then(|new| new.chain);
+        let like = new.as_ref();
+        let like = like.map(|new| self.host.like_agent(&new.set_up_in, by));
+        let like = like.unwrap_or_default();
         if let Some(new) = new {
             let created = self.create(Create {
                 may_lack_folder: prompt.missing.is_some(),
@@ -244,6 +253,7 @@ impl Actor {
                 run: run.clone(),
                 zone: Some(new.zone),
                 chain,
+                like: like.clone(),
                 ..Create::new(new.name, new.folder)
             });
             match created {
@@ -278,7 +288,7 @@ impl Actor {
                 open.marks.run = Some(run);
                 open.marks.zone = open.marks.zone.take().or(zone);
                 open.marks.chain = open.marks.chain.or(chain);
-                open.look_at_allow_all();
+                open.take_along(like);
             }
             Some(_) => {}
             None => open.note_taken(),
@@ -679,6 +689,7 @@ impl Open {
         name: &str,
         by: Option<GrantId>,
         brings_back: bool,
+        set_up_in: Option<&SetUpIn>,
     ) -> Vec<News> {
         let failed = self.agent.agent().failed();
         let failed = failed.filter(|(_, failed)| *failed == Some(work));
@@ -719,6 +730,10 @@ impl Open {
                 true => return vec![gone()],
                 false => return vec![News::Gone(ARCHIVED.into())],
             }
+        }
+        if let Some(set_up_in) = set_up_in.filter(|_| self.marks.run.is_some()) {
+            let like = self.host.like_agent(set_up_in, by);
+            self.take_along(like);
         }
         self.by = by;
         let taken = self.pass_on(input);

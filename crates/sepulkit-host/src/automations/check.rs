@@ -46,15 +46,12 @@ impl Automations for Check {
                 sepulkit_paths::other_computer(folder, &[call.session_folder]).is_none()
                     && files::real_path(folder).is_ok_and(|it| host.remembered.is_trusted(&it))
             },
-            allows_all: &|extra, definition| {
-                let said = match DefinitionExtra::of(definition).session {
-                    Some(session) => {
-                        let said = host.said_in(&session).and_then(|(said, _)| said);
-                        said.map(|said| said.on)
-                    }
-                    None => extra.allows_all,
-                };
-                host.allows_all_where(said)
+            allows_all: &|place| match place {
+                Place::Session(id) => host.allows_all_in(&names::session_uri(&id.to_string())),
+                Place::Runs(automation) => {
+                    let id = names::automation_id(automation)?;
+                    Some(host.allows_all_in_next(id))
+                }
             },
         };
         world.effect(call)
@@ -76,8 +73,16 @@ struct World<'a> {
     /// In the time zone of the user.
     now: Zoned,
     is_trusted: &'a dyn Fn(&Path) -> bool,
-    /// Whether nothing asks the user in the runs of what's there already.
-    allows_all: &'a dyn Fn(&EntryExtra, &AutomationDefinition) -> bool,
+    /// Whether nothing asks the user there. `None` if nobody can tell.
+    allows_all: &'a dyn Fn(Place) -> Option<bool>,
+}
+
+/// Where an agent works.
+#[derive(Clone, Copy)]
+enum Place<'a> {
+    Session(SessionId),
+    /// In a new session for each run of the automation with this URI.
+    Runs(&'a str),
 }
 
 /// Where the command looks that comes first.
@@ -92,6 +97,10 @@ const UNCLEAR: &str = "This sets up an automation, and a part of it is only know
 
 const NOT_THERE: &str = "There's none with this name yet, so Sepulkit can't tell what that means.";
 
+const ALLOWS_ALL: &str = "You've allowed everything there, so nothing asks you while it works.";
+
+const MAY_ALLOW_ALL: &str = "Sepulkit can't tell whether you've allowed everything there.";
+
 fn ask(reason: String) -> AutomationEffect {
     AutomationEffect {
         why_ask: Some(reason),
@@ -99,13 +108,17 @@ fn ask(reason: String) -> AutomationEffect {
     }
 }
 
-/// Whether that's the session of the agent. It may be the URI, the name or the ID.
-fn is_own(call: &AutomationCall, session: &str) -> bool {
-    let name = match names::Channel::parse(session) {
+/// It may be the URI, the name or the ID.
+fn session_id(session: &str) -> SessionId {
+    names::session_id(match names::Channel::parse(session) {
         Some(names::Channel::Session(name)) => name,
         _ => session,
-    };
-    call.session == Some(names::session_id(name))
+    })
+}
+
+/// Whether that's the session of the agent.
+fn is_own(call: &AutomationCall, session: &str) -> bool {
+    call.session == Some(session_id(session))
 }
 
 /// Only what Sepulkit says itself has no marks.
@@ -189,8 +202,10 @@ impl World<'_> {
                     "This lets the automation {} go on, and it starts an agent by itself",
                     quote(&it.definition.title)
                 );
-                let folder = self.folder(call, &Details::default(), false, Some(&it.definition));
-                self.of_repeating(&start, &it.definition, Some(it))
+                let details = Details::default();
+                let folder = self.folder(call, &details, false, Some(&it.definition));
+                let place = self.place(call, &details, Some(it));
+                self.of_repeating(&start, &it.definition, place)
                     .with(self.of_look(&it.definition, folder))
             }),
             (Wish::Remove(name), None) => self.of_known(&name, |it| {
@@ -255,7 +270,7 @@ impl World<'_> {
         // One that has stopped by itself goes on after this. Maybe that was because the user doesn't
         // trust its folder any more.
         let goes_on = known.is_some_and(|it| EntryExtra::of(it).problem.is_some());
-        let entry = known;
+        let place = self.place(call, details, known);
         let known = known.map(|it| &it.definition);
         let zone = details.zone.as_deref().map(when::zone);
         let zone = zone.unwrap_or_else(|| Ok(self.now.time_zone().clone()));
@@ -267,7 +282,10 @@ impl World<'_> {
             // `sepulkit` says the same, and changes nothing.
             return AutomationEffect::default();
         }
-        let effect = self.of_repeating(start, &new, entry);
+        let effect = match automations::repeats(&new) {
+            true => self.of_repeating(start, &new, place),
+            false => self.of_single(call, start, place),
+        };
         let has_place = details.here || details.session.is_some() || details.folder.is_some();
         if known.is_some() && details.look.is_none() && !has_place && !goes_on {
             // The command that looks first was checked before.
@@ -283,12 +301,54 @@ impl World<'_> {
         effect.with(self.of_look(&new, folder))
     }
 
-    /// Whoever agrees to this has to know what they agree to. `known` is what's there already.
+    /// Where its agent works after that, if that isn't as in the session of the agent that wants this. `known` is
+    /// what's there already.
+    fn place<'b>(
+        &self,
+        call: &AutomationCall,
+        details: &Details,
+        known: Option<&'b AutomationEntry>,
+    ) -> Option<Place<'b>> {
+        let of_known = |it: &AutomationEntry| DefinitionExtra::of(&it.definition).session;
+        let session = match &details.session {
+            _ if details.here => return None,
+            None if details.folder.is_none() => known.and_then(of_known),
+            session => session.clone(),
+        };
+        let of_session = |session: String| match is_own(call, &session) {
+            true => None,
+            false => Some(Place::Session(session_id(&session))),
+        };
+        let runs = || known.map(|it| Place::Runs(&it.resource));
+        session.map_or_else(runs, of_session)
+    }
+
+    /// This ends by itself. But where the user is asked, no agent may get around that by letting another one do it
+    /// where nothing asks them.
+    fn of_single(
+        &self,
+        call: &AutomationCall,
+        start: &str,
+        place: Option<Place>,
+    ) -> AutomationEffect {
+        let own = call.session.map(Place::Session);
+        let allows_all = |place: Option<Place>| (self.allows_all)(place?);
+        if place.is_none() || allows_all(own) == Some(true) {
+            return AutomationEffect::default();
+        }
+        match allows_all(place) {
+            Some(true) => ask(format!("{start}. {ALLOWS_ALL}")),
+            None => ask(format!("{start}. {MAY_ALLOW_ALL}")),
+            Some(false) => AutomationEffect::default(),
+        }
+    }
+
+    /// Whoever agrees to this has to know what they agree to.
     fn of_repeating(
         &self,
         start: &str,
         definition: &AutomationDefinition,
-        known: Option<&AutomationEntry>,
+        place: Option<Place>,
     ) -> AutomationEffect {
         if !automations::repeats(definition) {
             return AutomationEffect::default();
@@ -304,15 +364,13 @@ impl World<'_> {
             None => "There's no limit for what that costs.".into(),
         };
         let when = describe_fully(definition);
-        // Otherwise, they'd agree to another prompt for an agent that doesn't have to ask them any more.
-        let allows_all = known.is_some_and(|it| (self.allows_all)(&EntryExtra::of(it), definition));
-        let asks = match allows_all {
-            true => " You've allowed everything there, so nothing asks you while it works.",
-            false => "",
-        };
-        ask(format!(
-            "{start} {when}, until somebody ends it.{look} {limit}{asks}"
-        ))
+        let text = format!("{start} {when}, until somebody ends it.{look} {limit}");
+        // Otherwise, they'd agree to something for an agent that doesn't have to ask them any more.
+        let allows_all = place.is_some_and(|place| (self.allows_all)(place) == Some(true));
+        ask(match allows_all {
+            true => format!("{text} {ALLOWS_ALL}"),
+            false => text,
+        })
     }
 
     /// If a command looks first, somebody has to check it.
@@ -395,7 +453,14 @@ mod tests {
             known: known.to_vec(),
             now: "2026-12-29T18:53:36+01:00[Europe/Berlin]".parse().unwrap(),
             is_trusted: &|folder| folder.starts_with(PROJECT),
-            allows_all: &|extra, _| extra.allows_all.unwrap_or_default(),
+            allows_all: &|place| match place {
+                Place::Session(id) if id == names::session_id("unknown") => None,
+                Place::Session(id) => Some(id == names::session_id("free")),
+                Place::Runs(automation) => {
+                    let it = known.iter().find(|it| it.resource == automation)?;
+                    Some(EntryExtra::of(it).allows_all == Some(true))
+                }
+            },
         };
         let AutomationEffect { why_ask, look } = world.effect(&AutomationCall {
             session: Some(session),
@@ -592,16 +657,73 @@ mod tests {
         }
     }
 
-    /// The agent gives another prompt to one that doesn't have to ask the user any more. So they have to know that.
+    /// Nothing asks the user where it works, so they have to know that. And where they're asked, no agent gets around it by
+    /// letting another one do that.
     #[test]
-    fn whoever_agrees_to_a_change_knows_that_nothing_asks_there() {
-        let known = [entry("News", "every hour", |entry| {
+    fn what_works_where_nothing_asks_needs_a_yes() {
+        let allowed = |entry: &mut AutomationEntry| {
             let meta = json!({ "sepulkit": { "allowsAll": true } });
             entry.meta = serde_json::from_value(meta).unwrap();
-        })];
-        for line in ["automation|change|News|Delete it", "automation|resume|News"] {
-            let asked = effect(SessionId::new(), &known, line);
-            assert!(asked.contains("You've allowed everything there"), "{asked}");
+        };
+        let there = |entry: &mut AutomationEntry| {
+            let mut extra = DefinitionExtra::of(&entry.definition);
+            extra.session = Some("ahp-session:/free".into());
+            extra.put_into(&mut entry.definition);
+        };
+        let known = [
+            entry("News", "every hour", allowed),
+            entry("Later", "tomorrow at 9:00", allowed),
+            entry("There", "tomorrow at 9:00", there),
+            entry("Asks", "every hour", |_| {}),
+        ];
+        let (own, free) = (SessionId::new(), names::session_id("free"));
+        for (line, expected) in [
+            ("automation|change|News|Delete it", Some(ALLOWS_ALL)),
+            ("automation|resume|News", Some(ALLOWS_ALL)),
+            (
+                "automation|change|News|--when|in 1 minute|x",
+                Some(ALLOWS_ALL),
+            ),
+            ("automation|change|Later|Delete it", Some(ALLOWS_ALL)),
+            ("automation|change|There|Delete it", Some(ALLOWS_ALL)),
+            ("automation|change|There|Delete it|--here", None),
+            ("automation|change|There|Delete it|--folder|x", None),
+            ("automation|change|Asks|--when|in 1 minute|x", None),
+            (
+                "automation|change|Asks|--when|in 1 minute|--session|free|x",
+                Some(ALLOWS_ALL),
+            ),
+            (
+                "automation|add|New|--when|in 1 minute|--session|ahp-session:/free|x",
+                Some(ALLOWS_ALL),
+            ),
+            (
+                "automation|add|New|--when|every hour|--session|free|x",
+                Some(ALLOWS_ALL),
+            ),
+            (
+                "automation|add|New|--when|in 1 minute|--session|unknown|x",
+                Some(MAY_ALLOW_ALL),
+            ),
+            (
+                "automation|add|New|--when|in 1 minute|--session|asks|x",
+                None,
+            ),
+            ("automation|add|New|--when|in 1 minute|--folder|x|x", None),
+            ("automation|add|New|--when|in 1 minute|x", None),
+        ] {
+            let asked = effect(own, &known, line);
+            match expected {
+                Some(expected) => assert!(asked.ends_with(expected), "{line}: {asked}"),
+                None => assert_eq!(asked, "", "{line}"),
+            }
+        }
+        // Nothing asks where this agent works either.
+        for line in [
+            "automation|change|Later|Delete it",
+            "automation|add|New|--when|in 1 minute|--session|unknown|x",
+        ] {
+            assert_eq!(effect(free, &known, line), "", "{line}");
         }
     }
 

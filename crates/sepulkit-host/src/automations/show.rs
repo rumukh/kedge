@@ -264,6 +264,7 @@ fn entry(it: &Automation, all: &[Automation], now: Timestamp) -> AutomationEntry
             paid_by: payer.map(|it| it.definition.title.clone()),
             only_time: it.only_time.map(time),
             allows_all: said.map(|said| said.on),
+            only_session: it.only_session().map(names::session_uri),
             lost_session: it.lost.as_ref().map(|lost| LostSession {
                 folder: lost.folder.as_deref().map(files::uri),
             }),
@@ -293,10 +294,8 @@ fn state(it: &Automation, run: &Run) -> AutomationRunState {
 }
 
 fn summary(it: &Automation, run: &Run) -> AutomationRunSummary {
-    // Before that, there's no such session, or it doesn't know of this run. If somebody else has to begin with
-    // it once more, what was done until then is still there.
-    let is_there = run.started.is_some() || run.has_cost_at_home();
-    let session = is_there.then(|| names::session_uri(&run.session));
+    let has_session = run.has_session();
+    let session = has_session.then(|| names::session_uri(&run.session));
     let origin = match &run.cause {
         Cause::Time {
             trigger,

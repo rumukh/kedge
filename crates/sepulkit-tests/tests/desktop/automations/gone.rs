@@ -68,10 +68,14 @@ pub fn play(part: &str) {
     }
 }
 
-/// It only works as long as there's a file.
+/// It only works as long as there's a file. Otherwise, it waits for another one, and fails then.
 const IF_READY: &str = match cfg!(windows) {
-    true => "if (Test-Path ready) { 'news' } else { exit 3 }",
-    false => "if [ -e ready ]; then echo news; else exit 3; fi",
+    true => {
+        "if (Test-Path ready) { 'news' } else { while (!(Test-Path go)) { Start-Sleep -Milliseconds 50 }; exit 3 }"
+    }
+    false => {
+        "if [ -e ready ]; then echo news; else while ! [ -e go ]; do sleep 0.05; done; exit 3; fi"
+    }
 };
 
 /// One that goes on in the first session.
@@ -222,7 +226,8 @@ async fn lose_its_folder(app: &mut Driver) {
     until_focus(app, button(app, "change", "Daily")).await;
 }
 
-/// The folder is still there, but the command doesn't work in it at the moment.
+/// The folder is still there, but the command doesn't work in it any more. So the user repairs that first. While it's
+/// tried, nothing that they press or close makes them miss what comes of it.
 async fn try_again(app: &mut Driver) {
     start(app).await;
     send(app, "Work", &[say("Done.")]).await;
@@ -234,19 +239,46 @@ async fn try_again(app: &mut Driver) {
     .await;
     delete(app).await;
     until_deleted(app).await;
-    let ready = Path::new(&project()).join("ready");
+    let [ready, go] = ["ready", "go"].map(|name| Path::new(&project()).join(name));
     fs::remove_file(&ready).unwrap();
     open_page(app).await;
     let new = button(app, "new-sessions", "Daily");
     app.until_there(new.clone()).await;
     app.click(new.clone());
+    app.wait(MOVE).await;
+    app.press("enter");
+    app.wait(MOVE).await;
+    app.picture("tries");
+    fs::write(&go, "").unwrap();
     let problem = button(app, "problem", "Daily");
     app.until_there(problem.clone()).await;
     let problem = app.label(problem);
     assert!(problem.contains("exit code 3"), "{problem}");
     assert_eq!(app.label(new.clone()), "Use new sessions: Daily");
     app.picture("failed");
-    fs::write(&ready, "").unwrap();
+
+    fs::remove_file(&go).unwrap();
+    app.click(new.clone());
+    app.wait(MOVE).await;
+    app.press("escape");
+    app.until_dialog(false).await;
+    fs::write(&go, "").unwrap();
+    until_note(app).await;
+    app.picture("closed");
+
+    // Nobody can try the new one before it has a place.
+    open_page(app).await;
+    app.click(button(app, "change", "Daily"));
+    app.until_there("save-automation").await;
+    app.wait(MOVE).await;
+    write_into(
+        app,
+        "Only if this command prints something new",
+        "echo news",
+    );
+    app.press("enter");
+    app.until_gone("save-automation").await;
+    app.wait(MOVE).await;
     app.click(new);
     until_goes_on(app, "Daily").await;
 }

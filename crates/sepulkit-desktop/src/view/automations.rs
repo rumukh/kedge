@@ -19,6 +19,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariant, ButtonVariants as _},
+        notification::Notification,
         scroll::ScrollableElement as _,
     },
     div, px,
@@ -110,6 +111,8 @@ impl AutomationsPage {
     pub fn open(hosts: &Entity<Hosts>, window: &mut Window, cx: &mut App) {
         let page = cx.new(|cx| Self::new(hosts.clone(), window, cx));
         window.open_dialog(cx, move |dialog, _, cx| {
+            // While its host is busy with something, the button for that takes no keys, so they'd go to the dialog.
+            let dialog = dialog.on_ok(|_, _, _| false);
             let dialog = dialog.width(cx.space(52.0)).child(page.clone());
             match page.read(cx).order.is_empty() {
                 true => dialog.title(TITLE),
@@ -228,11 +231,16 @@ impl AutomationsPage {
 /// What the user can do with one.
 impl AutomationsPage {
     /// Asks its host for something. What's different because of that comes by itself.
-    fn ask<F>(&mut self, key: Key, work: impl FnOnce(Link) -> F, cx: &mut Context<Self>)
-    where
+    fn ask<F>(
+        &mut self,
+        key: Key,
+        work: impl FnOnce(Link) -> F,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
         F: Future<Output = Result<(), Failure>> + Send + 'static,
     {
-        self.ask_patiently(key, None, work, cx);
+        self.ask_patiently(key, None, work, window, cx);
     }
 
     /// The same for something that can take a while. `doing` is what the user sees then.
@@ -241,21 +249,30 @@ impl AutomationsPage {
         key: Key,
         doing: Option<&'static str>,
         work: impl FnOnce(Link) -> F,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) where
         F: Future<Output = Result<(), Failure>> + Send + 'static,
     {
+        let host = self.hosts.read(cx).get(&key.host);
+        let Some(entry) = host.automation(&key.automation) else {
+            return;
+        };
         if self.busy.contains_key(&key) {
             return;
         }
+        let name = format!("“{}”{}", safe::title(&entry.definition.title), host.on());
+        let work = cx.background_spawn(work(host.link.clone()));
         self.busy.insert(key.clone(), doing);
         self.problem = None;
-        let work = work(self.hosts.read(cx).get(&key.host).link.clone());
-        let work = cx.background_spawn(work);
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let problem = work.await.err();
-            let problem = problem.map(|it| plain(&said(&it.to_string())).into());
-            let _ = this.update(cx, |this, cx| this.has_ended(key, problem, cx));
+            let problem = problem.map(|it| SharedString::from(plain(&said(&it.to_string()))));
+            let shown = this.update(cx, |this, cx| this.has_ended(key, problem.clone(), cx));
+            if let (Err(_), Some(problem)) = (shown, problem) {
+                let title = format!("The automation {name}");
+                let _ = cx.update(|window, cx| tell(title, problem, window, cx));
+            }
         })
         .detach();
         cx.notify();
@@ -272,13 +289,13 @@ impl AutomationsPage {
         self.has_ended(key, problem, cx);
     }
 
-    fn run(&mut self, key: Key, cx: &mut Context<Self>) {
+    fn run(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
         let automation = key.automation.clone();
         let run = |link: Link| async move { link.run_automation(&automation).await };
-        self.ask(key, run, cx);
+        self.ask(key, run, window, cx);
     }
 
-    fn turn(&mut self, key: Key, is_on: bool, cx: &mut Context<Self>) {
+    fn turn(&mut self, key: Key, is_on: bool, window: &mut Window, cx: &mut Context<Self>) {
         let host = self.hosts.read(cx).get(&key.host);
         let Some(entry) = host.automation(&key.automation) else {
             return;
@@ -288,10 +305,10 @@ impl AutomationsPage {
         let changes = difference(&entry.definition, new);
         let automation = key.automation.clone();
         let turn = |link: Link| async move { link.change_automation(&automation, changes).await };
-        self.ask(key, turn, cx);
+        self.ask(key, turn, window, cx);
     }
 
-    fn remove(&mut self, key: Key, cx: &mut Context<Self>) {
+    fn remove(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
         if self.about(&key, cx).is_none() {
             // It has gone by itself while the user was thinking about it.
             return;
@@ -299,7 +316,7 @@ impl AutomationsPage {
         self.removed = Some(key.clone());
         let automation = key.automation.clone();
         let remove = |link: Link| async move { link.remove_automation(&automation).await };
-        self.ask(key, remove, cx);
+        self.ask(key, remove, window, cx);
     }
 
     /// Once it goes on, it can run where this button was. If the user presses Enter once more, it does no harm at this
@@ -318,7 +335,7 @@ impl AutomationsPage {
         };
         self.go_to_next_button(&key, window, cx);
         let unarchive = |link: Link| async move { link.archive(&session.session, false).await };
-        self.ask(key, unarchive, cx);
+        self.ask(key, unarchive, window, cx);
     }
 
     /// Its own session was deleted. If nobody knows where that has worked, the user chooses a folder first.
@@ -351,17 +368,17 @@ impl AutomationsPage {
         let changes = go_on_in(entry, folder, Timestamp::now());
         let automation = key.automation.clone();
         let change = |link: Link| async move { link.change_automation(&automation, changes).await };
-        self.ask_patiently(key, has_look.then_some(TRYING), change, cx);
+        self.ask_patiently(key, has_look.then_some(TRYING), change, window, cx);
     }
 
     /// Nothing asks in its runs, and the user doesn't want that any more.
-    fn ask_again(&mut self, key: Key, cx: &mut Context<Self>) {
+    fn ask_again(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
         let Some(allowed) = self.about(&key, cx).and_then(|about| about.allowed) else {
             return;
         };
         let ask =
             |link: Link| async move { link.allow_all(&allowed.channel, false, allowed.off).await };
-        self.ask(key, ask, cx);
+        self.ask(key, ask, window, cx);
     }
 
     fn ask_to_remove(&self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
@@ -383,8 +400,8 @@ impl AutomationsPage {
                 .show_cancel(true)
                 .ok_text("Remove it")
                 .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    let _ = this.update(cx, |this, cx| this.remove(key.clone(), cx));
+                .on_ok(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.remove(key.clone(), window, cx));
                     true
                 })
         });
@@ -450,17 +467,17 @@ impl AutomationsPage {
                     self.show(session, cx);
                 }
             }
-            What::Run => self.run(key.clone(), cx),
+            What::Run => self.run(key.clone(), window, cx),
             What::RaiseLimit | What::GiveLimit | What::Change => {
                 let (page, about_limit) = (cx.weak_entity(), what != What::Change);
                 Change::open(&self.hosts, &page, key, about_limit, window, cx);
             }
             What::Unarchive => self.unarchive(key.clone(), window, cx),
             What::NewSessions { .. } => self.use_new_sessions(key.clone(), window, cx),
-            What::Pause => self.turn(key.clone(), false, cx),
-            What::Resume => self.turn(key.clone(), true, cx),
+            What::Pause => self.turn(key.clone(), false, window, cx),
+            What::Resume => self.turn(key.clone(), true, window, cx),
             What::Remove => self.ask_to_remove(key, window, cx),
-            What::AskAgain => self.ask_again(key.clone(), cx),
+            What::AskAgain => self.ask_again(key.clone(), window, cx),
         }
     }
 
@@ -484,6 +501,12 @@ fn quiet(text: impl Into<SharedString>, cx: &App) -> Div {
 /// Something that needs the user, or something that doesn't work.
 fn urgent(text: impl Into<SharedString>, state: State, cx: &App) -> Div {
     quiet(text, cx).text_color(color(state, cx))
+}
+
+/// The same where nothing else says it, because the user has closed the page.
+fn tell(title: String, problem: SharedString, window: &mut Window, cx: &mut App) {
+    let note = Notification::error(problem).title(title).autohide(false);
+    window.push_notification(note, cx);
 }
 
 /// Why something hasn't worked that the user has just wanted. A screen reader says it at once.

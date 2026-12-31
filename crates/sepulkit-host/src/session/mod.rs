@@ -993,7 +993,6 @@ impl Actor {
             chain,
             allow_all: like.said,
             allow_all_in_run: like.in_run,
-            allow_all_like_runs_of: like.runs_of,
             ..Marks::default()
         };
         agent.set_extra(Marks::KEY, Some(marks.to_json()))?;

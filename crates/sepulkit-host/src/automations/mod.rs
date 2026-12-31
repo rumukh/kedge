@@ -53,6 +53,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
+pub use sepulkit_link::automations::DELETED;
+
 pub use self::{
     check::Check,
     machine::{Cost, End, News, Reached, Whereabouts, Why},
@@ -65,13 +67,13 @@ use self::{
     show::Catalogue,
 };
 use crate::{
-    Clock,
+    Clock, catalogue,
     host::Host,
     models, names,
     rpc::Fault,
     session::{
         Job,
-        allow_all::{AllowAll, Kind, Runs},
+        allow_all::{AllowAll, Kind, Runs, SetUpIn},
         run::{NewSession, RunJob, What, costs_of},
         summary::Marks,
     },
@@ -264,10 +266,14 @@ impl Automations {
         done.unwrap_or_else(|_| Err(is_over())).map_err(wish::fault)
     }
 
-    /// They've said something where an agent works. What that one has set up goes by it.
-    pub fn agent_has_said(&self, session: &str, said: Option<AllowAll>) {
-        let session = session.to_owned();
-        let event = Event::SaidByAgent { session, said };
+    /// That's what counts in this session now, and `runs_of` is the automation by whose runs it goes. Whoever looks
+    /// at what its agent has set up wants to know that.
+    pub fn agent_has_said(&self, session: &str, said: Option<AllowAll>, runs_of: Option<&str>) {
+        let event = Event::SaidByAgent {
+            session: session.to_owned(),
+            said,
+            runs_of: runs_of.map(str::to_owned),
+        };
         let _ = self.to_owner.send(Message::Tell(event));
     }
 
@@ -451,7 +457,6 @@ impl Owner {
         }
         let mut machine = Machine::new(known, saved.gone);
         machine.share_limits(host.automations.now());
-        hear_agents(&host, &mut machine).await;
         Self {
             host,
             path,
@@ -466,6 +471,7 @@ impl Owner {
     /// Sessions wait until clients can see the automations, but not for long. So what's saved counts at once.
     async fn go_on(&mut self) {
         self.tell_sessions(&self.machine);
+        self.ask_agents(self.agents());
         let costs = self.find_costs().await;
         if !self.try_to_take(Event::Started(costs)).await {
             // It counts all the same.
@@ -473,6 +479,29 @@ impl Owner {
             self.tell_clients();
         }
         self.look_into_archive().await;
+    }
+
+    /// All sessions where agents work that have set something up.
+    fn agents(&self) -> BTreeSet<String> {
+        let all = self.machine.all.iter();
+        all.filter_map(|it| it.from.clone()).collect()
+    }
+
+    /// What counts in these is only for whoever looks at what these agents have set up. So nobody waits for it.
+    fn ask_agents(&self, sessions: BTreeSet<String>) {
+        if sessions.is_empty() {
+            return;
+        }
+        let host = self.host.clone();
+        self.host.work.spawn_blocking(move || {
+            for session in sessions {
+                // Otherwise, it's still what was known before.
+                if let Some((said, runs_of)) = host.said_in(&session) {
+                    let automations = &host.automations;
+                    automations.agent_has_said(&session, said, runs_of.as_deref());
+                }
+            }
+        });
     }
 
     /// If the last host has died too early, the sessions know more about the costs than what's saved here.
@@ -529,7 +558,7 @@ impl Owner {
 
     /// How long to wait for something to happen. `None` means as long as it takes.
     fn next_look(&self) -> Option<Duration> {
-        if !self.waiting.is_empty() {
+        if !self.waiting.is_empty() || self.is_file_wrong {
             return Some(PAUSE_OF_TROUBLE.min(self.host.automations.every));
         }
         let now = self.host.automations.now();
@@ -632,6 +661,7 @@ impl Owner {
                 // the right.
                 self.waiting.push_back(Event::TakeBack(grant));
                 let _ = answer.send(lost);
+                self.ask_agents(self.agents());
             }
         }
     }
@@ -674,6 +704,7 @@ impl Owner {
         let mut next = self.machine.clone();
         let now = self.host.automations.now();
         let actions = next.step(now, event).map_err(Refused::Because)?;
+        let mut agents = BTreeSet::new();
         if next != self.machine || self.is_file_wrong {
             let (all, gone) = (next.all.iter().cloned(), next.gone.clone());
             let known = all.map(|it| Kept::Known(Box::new(it)));
@@ -694,9 +725,11 @@ impl Owner {
             if self.is_file_wrong {
                 return Ok(());
             }
+            agents = next.agents_to_ask(&self.machine);
             self.machine = next;
         }
         self.show();
+        self.ask_agents(agents);
         actions
             .iter()
             .for_each(|action| self.act(&self.machine, action));
@@ -740,7 +773,31 @@ impl Owner {
         let old = self.host.automations.allowed().replace(new);
         if old != *self.host.automations.allowed() {
             self.host.sessions.tell_all(|| Job::AllowAllChanged);
+            self.tell_about_closed(machine);
         }
+    }
+
+    /// Sessions that are open say themselves what counts there. But an automation may go on in one that's closed, and
+    /// clients say with it whether anything asks there.
+    fn tell_about_closed(&self, machine: &Machine) {
+        let place = |it: &Automation| match &it.plan.as_ref()?.place {
+            Place::Session(name) => Some(names::session_id(name)),
+            Place::New(_) => None,
+        };
+        let sessions: BTreeSet<SessionId> = machine.all.iter().filter_map(place).collect();
+        if sessions.is_empty() {
+            return;
+        }
+        let host = self.host.clone();
+        self.host.work.spawn_blocking(move || {
+            let open = host.sessions.ids();
+            for session in sessions.iter().filter(|it| !open.contains(it)) {
+                let info = host.store.read(*session).and_then(|reader| reader.info());
+                if let Some(info) = info.ok().filter(|it| Marks::of(it).runs_of().is_some()) {
+                    catalogue::tell_allowed(&host, info);
+                }
+            }
+        });
     }
 
     /// `machine` is the state from which that follows.
@@ -787,8 +844,12 @@ impl Owner {
                 if let Some((it, run)) = find(id, *run)
                     && let Some(plan) = &it.plan
                 {
-                    let (name, brings_back) = (plan.name.clone(), plan.once);
-                    self.give(run.home(), run, What::Resume { name, brings_back });
+                    let what = What::Resume {
+                        name: plan.name.clone(),
+                        brings_back: plan.once,
+                        set_up_in: set_up_in(it),
+                    };
+                    self.give(run.home(), run, what);
                 }
             }
             Action::GiveUp(id, run) => {
@@ -859,6 +920,7 @@ impl Owner {
                 model,
                 run: run.id,
                 automation: it.id.clone(),
+                set_up_in: set_up_in(it),
                 zone: when::name_of(&plan.zone).to_owned(),
                 chain: run.chain,
             })
@@ -892,27 +954,10 @@ impl Owner {
     }
 }
 
-/// If the last host has died too early, or was an older one, what the user has said in the sessions of agents isn't
-/// known here yet. Their automations go by that.
-async fn hear_agents(host: &Arc<Host>, machine: &mut Machine) {
-    let agents = machine.all.iter().filter_map(Automation::agent_to_ask);
-    let agents: BTreeSet<String> = agents.map(str::to_owned).collect();
-    let asked = agents.into_iter().map(|session| {
-        let (host, name) = (host.clone(), session.clone());
-        (session, spawn_blocking(move || host.said_in(&name)))
-    });
-    let asked: Vec<_> = asked.collect();
-    let until = Instant::now() + LONGEST_CATCH_UP;
-    for (session, said) in asked {
-        match timeout_at(until, said).await {
-            Ok(Ok(Some((said, _)))) => {
-                let event = Event::SaidByAgent { session, said };
-                let _ = machine.step(host.automations.now(), event);
-            }
-            // Then it's still what was known before.
-            Ok(Ok(None)) => {}
-            _ => tracing::warn!(session, "couldn't find out what's allowed in a session"),
-        }
+fn set_up_in(it: &Automation) -> SetUpIn {
+    SetUpIn {
+        session: it.from.clone(),
+        known: it.allow_all.of_agent,
     }
 }
 
@@ -1028,7 +1073,6 @@ fn is_archived(info: &SessionInfo, marks: &Marks) -> bool {
 pub const ARCHIVED: &str = "Its session is archived. Once it's out of the archive, this goes on.";
 pub const BROUGHT_BACK: &str = "You had archived its session. That's back in the list now, but this only goes on \
                                 if you say so.";
-pub const DELETED: &str = "Its session was deleted.";
 /// The same in the new session of a run that should have gone on there.
 const NOWHERE: &str = "The session where this should have gone on was deleted.";
 /// The same for whoever wants it to go on all the same.

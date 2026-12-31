@@ -986,7 +986,7 @@ impl Pane {
                     _ => None,
                 };
                 let session = self.key.session.clone();
-                let said = self.own_choice(true, cx);
+                let said = self.own_choice(true, self.scope(cx), cx);
                 let done = cx.background_spawn(async move {
                     match (action, cursor, all) {
                         (Some(action), ..) => link.dispatch(&chat, &action).await.map(drop),

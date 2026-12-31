@@ -186,7 +186,7 @@ impl Pane {
                     .accessibility_label(format!("{name}. {about}"))
                     .checked(choice == now)
                     .on_click(move |_, _, cx| {
-                        let _ = this.update(cx, |this, cx| this.choose_asks(choice, cx));
+                        let _ = this.update(cx, |this, cx| this.choose_asks(choice, scope, cx));
                     });
                 menu.item(item)
             })
@@ -194,8 +194,8 @@ impl Pane {
     }
 
     /// Whether the folder is trusted counts for all sessions in it, and the rest only for this one, or for all
-    /// runs of its automation.
-    fn choose_asks(&mut self, asks: Asks, cx: &mut Context<Self>) {
+    /// runs of its automation. The menu has told the user for which, and that may be different by now.
+    fn choose_asks(&mut self, asks: Asks, scope: Scope, cx: &mut Context<Self>) {
         let extra = self.extra(cx);
         let is_trusted = match asks {
             Asks::Often => Some(false),
@@ -206,7 +206,7 @@ impl Pane {
         let trust = self.folder(cx).zip(is_trusted);
         let allows_all = asks == Asks::Never;
         let changes_all = self.host(cx).allows_all_in(&extra) != allows_all;
-        let said = self.own_choice(allows_all, cx);
+        let said = self.own_choice(allows_all, scope, cx);
         let (link, session) = (self.host(cx).link.clone(), self.key.session.clone());
         let (sender, trusted) = oneshot::channel();
         if let Some((folder, is_trusted)) = trust {
@@ -270,16 +270,16 @@ impl Pane {
             return;
         }
         let (link, session) = (host.link.clone(), self.key.session.clone());
-        let said = self.own_choice(is_on, cx);
+        let said = self.own_choice(is_on, self.scope(cx), cx);
         self.try_to(
             async move { link.allow_all(&session, is_on, said).await },
             cx,
         );
     }
 
-    /// What the user has to say here to have it like that. They've read what [`Self::scope`] says.
-    pub(super) fn own_choice(&self, is_on: bool, cx: &App) -> Said {
-        let for_all_runs = self.scope(cx) == Scope::AllRuns;
+    /// What the user has to say here to have it like that. They've read for what it counts.
+    pub(super) fn own_choice(&self, is_on: bool, scope: Scope, cx: &App) -> Said {
+        let for_all_runs = scope == Scope::AllRuns;
         automations::own_choice(self.host(cx), &self.key.session, is_on, for_all_runs)
     }
 }

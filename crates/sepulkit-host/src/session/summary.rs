@@ -92,16 +92,14 @@ pub struct Marks {
     /// 9:00, it's theirs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zone: Option<String>,
-    /// `None` if the session goes by what counts for all of them, or by the runs of an automation. For the last one,
-    /// see [`allow_all`](super::allow_all).
+    /// What the user has said about "Allow all", see [`allow_all`](super::allow_all). `None` if the session goes by
+    /// what counts for all of them. If it goes by the runs of an automation, this is only what has counted here the
+    /// last time that somebody has looked. Versions before 0.7.1 don't know more than that.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_all: Option<AllowAll>,
+    /// Missing if it doesn't go by the runs of one, or if one of these versions has saved it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_all_in_run: Option<InRun>,
-    /// The ID of an automation, if an agent has started this session that worked for one of its runs. What the user
-    /// says about these counts here, too.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allow_all_like_runs_of: Option<String>,
 }
 
 fn is_zero(count: &u32) -> bool {
@@ -154,10 +152,11 @@ impl Marks {
         json!(self)
     }
 
-    /// The ID of the automation by whose runs this session goes, as long as the user doesn't say anything in it.
+    /// The ID of the automation by whose runs this session goes in what's allowed there.
     pub fn runs_of(&self) -> Option<&str> {
         let own = self.run.as_ref().map(|run| run.automation.as_str());
-        own.or(self.allow_all_like_runs_of.as_deref())
+        let in_run = self.allow_all_in_run.as_ref();
+        own.or(in_run.and_then(|it| it.helps.as_deref()))
     }
 
     /// If it's from another program, that one says it until the user goes on with it in Sepulkit.

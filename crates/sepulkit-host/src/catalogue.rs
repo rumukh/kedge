@@ -3,11 +3,13 @@
 use ahp_types::{
     actions::{ChatTurnsLoadedAction, StateAction},
     commands::{FetchTurnsParams, FetchTurnsResult, ListSessionsParams, ListSessionsResult},
-    common::JsonObject,
+    common::{JsonObject, ROOT_RESOURCE_URI},
+    notifications::{PartialSessionSummary, SessionSummaryChangedParams},
     state::SessionSummary,
 };
 use sepulkit_core::id::ExecutionId;
 use sepulkit_link::extension::{self, FindCalls, FoundCall, FoundCalls, ListExtra, SessionExtra};
+use sepulkit_store::{Listed, SessionInfo};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -66,6 +68,28 @@ pub fn list(host: &Host, params: &ListSessionsParams) -> Result<Answer, Fault> {
     let extra = is_looking.then_some(ListExtra { is_looking });
     let meta = extra.as_ref().and_then(extension::to_meta);
     Ok(Answer { list, meta })
+}
+
+/// Tells clients about a session that's closed. Something else may count there, because it goes by the runs of an
+/// automation.
+pub fn tell_allowed(host: &Host, info: SessionInfo) {
+    let listed = Listed {
+        info,
+        damaged: None,
+    };
+    let add = |marks: &Marks, extra: &mut SessionExtra| host.show_allow_all_in(marks, extra);
+    let summary = summary::listed_with(&listed, add);
+    let params = SessionSummaryChangedParams {
+        channel: ROOT_RESOURCE_URI.into(),
+        session: summary.resource,
+        changes: PartialSessionSummary {
+            // Nothing would stand for no change.
+            meta: Some(summary.meta.unwrap_or_default()),
+            ..PartialSessionSummary::default()
+        },
+    };
+    let hub = &host.hub;
+    hub.notify(ROOT_RESOURCE_URI, "root/sessionSummaryChanged", &params);
 }
 
 /// AHP's own, and what Sepulkit has to say about it.

@@ -85,7 +85,9 @@ fn main() -> ExitCode {
     if Flavour::own() == Flavour::TakesNoCommands {
         block_the_way();
     }
+    let stay_in_background = hosts::stay_in_background();
     sepulkit_host::main_with_check(check, |place, _| {
+        stay_in_background();
         hosts::write_down(&place.folder).map_err(|error| error.to_string())?;
         let flavour = Flavour::own();
         misbehave(flavour);
