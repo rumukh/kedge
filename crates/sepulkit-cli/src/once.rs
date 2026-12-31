@@ -112,7 +112,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             let folder = work::folder(link, folder.as_deref()).await?;
             let talk = work::create(link, &folder, how.id.as_deref()).await?;
             if how.allow_all {
-                allow_all::change(link, Some(&talk.session), Some(true)).await?;
+                allow_all::change(link, &talk.session, Some(true)).await?;
             }
             if prompt.is_empty() {
                 if let Some(model) = &how.model {
@@ -151,7 +151,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         } => {
             let talk = work::find_session(link, &session).await?;
             if how.allow_all {
-                allow_all::change(link, Some(&talk.session), Some(true)).await?;
+                allow_all::change_in(link, &talk, Some(true)).await?;
             }
             return prompt_and_wait(link, &talk, &prompt, steer, how, json).await;
         }
@@ -1254,7 +1254,7 @@ async fn allow_all(
         && let Some(entry) = automations::find_by_runs(link, name).await?
     {
         if let Some(wish) = wish {
-            allow_all::change(link, Some(&entry.resource), wish).await?;
+            allow_all::change(link, &entry.resource, wish).await?;
         }
         let now = automations::allows_all(link, &entry.resource).await?;
         let title = &entry.definition.title;
@@ -1269,9 +1269,10 @@ async fn allow_all(
         Some(session) => Some(open(link, session).await?),
         None => None,
     };
-    if let Some(wish) = wish {
-        let session = talk.as_ref().map(|talk| talk.session.as_str());
-        allow_all::change(link, session, wish).await?;
+    match (wish, &talk) {
+        (Some(wish), Some(talk)) => allow_all::change_in(link, talk, wish).await?,
+        (Some(wish), None) => allow_all::change(link, extension::HOST, wish).await?,
+        (None, _) => {}
     }
     let (now, text) = match &talk {
         Some(talk) => {

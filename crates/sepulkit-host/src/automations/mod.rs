@@ -68,7 +68,7 @@ use crate::{
     rpc::Fault,
     session::{
         Job,
-        allow_all::{AllowAll, OfRuns},
+        allow_all::{AllRuns, AllowAll, OfRuns},
         run::{NewSession, RunJob, What, costs_of},
         summary::Marks,
     },
@@ -119,7 +119,7 @@ pub struct Automations {
     runs: Mutex<HashMap<PromptId, Known>>,
     /// What the user has said about "Allow all" in the runs of those where that's one choice for all of them.
     /// The key is the ID. `None` until the host has read them.
-    allowed: Mutex<Option<HashMap<String, Option<AllowAll>>>>,
+    allowed: Mutex<Option<HashMap<String, AllRuns>>>,
     looks: Semaphore,
 }
 
@@ -201,7 +201,7 @@ impl Automations {
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn allowed(&self) -> MutexGuard<'_, Option<HashMap<String, Option<AllowAll>>>> {
+    fn allowed(&self) -> MutexGuard<'_, Option<HashMap<String, AllRuns>>> {
         self.allowed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -670,7 +670,11 @@ impl Owner {
         });
         *self.host.automations.runs() = known.collect();
         let shares = machine.all.iter().filter(|it| it.shares_allow_all());
-        let new = shares.map(|it| (it.id.clone(), it.allow_all)).collect();
+        let said = |it: &Automation| AllRuns {
+            said: it.allow_all,
+            count: it.allow_all_count,
+        };
+        let new = shares.map(|it| (it.id.clone(), said(it))).collect();
         let old = self.host.automations.allowed().replace(new);
         if old != *self.host.automations.allowed() {
             self.host.sessions.tell_all(|| Job::AllowAllChanged);

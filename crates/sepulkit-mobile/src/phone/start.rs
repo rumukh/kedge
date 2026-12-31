@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use ahp_types::state::{ModelSelection, SessionModelInfo};
 use sepulkit_desktop::{
+    automations,
     folder::{Folder, Paths},
-    host::{self, Host},
+    host::{self, Host, Said},
     key::{HostId, SessionKey},
     note::Note,
     store::Start,
@@ -267,8 +268,8 @@ impl Core {
             return self.tell(Show::Problem { text });
         }
         let (link, session) = (host.link.clone(), session.session.clone());
-        let on = own_choice(host, false);
-        self.try_to(async move { link.allow_all(&session, false, on).await });
+        let said = own_choice(host, &session, false);
+        self.try_to(async move { link.allow_all(&session, false, said).await });
     }
 
     pub(super) fn use_model(&mut self, session: &SessionKey, choice: &Choice) {
@@ -394,10 +395,10 @@ pub(super) fn allows_all(host: &Host, session: &SessionExtra) -> AllowsAll {
     }
 }
 
-/// What the user has to say about a session to have everything allowed there, or not. If it's like that in
-/// all of them, that's nothing, so the switch for all goes on counting there.
-pub(super) fn own_choice(host: &Host, allows_all: bool) -> Option<bool> {
-    (allows_all != host.allows_all()).then_some(allows_all)
+/// What the user has to say about a session to have everything allowed there, or not. If an automation has
+/// started it, that could be for all of its runs. But the phone only says that it's for this one.
+pub(super) fn own_choice(host: &Host, session: &str, allows_all: bool) -> Said {
+    automations::own_choice(host, session, allows_all, false)
 }
 
 pub(super) fn text(note: &Note, place: Option<&str>, allows_all: AllowsAll) -> String {

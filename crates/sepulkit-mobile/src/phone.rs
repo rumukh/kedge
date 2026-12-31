@@ -1184,12 +1184,13 @@ impl Core {
                     Want::LoadOlder { cursor } => Some(cursor.clone()),
                     _ => None,
                 };
-                let (on, name) = (start::own_choice(host, true), session.session.clone());
+                let name = session.session.clone();
+                let said = start::own_choice(host, &name, true);
                 let work = async move {
                     match (action, cursor, all) {
                         (Some(action), ..) => link.dispatch(&chat, &action).await.map(drop),
                         (None, Some(cursor), _) => link.load_older(&chat, &cursor).await,
-                        (None, None, Some(call)) => link.answer_allow_all(&name, call, on).await,
+                        (None, None, Some(call)) => link.answer_allow_all(&name, call, said).await,
                         (None, None, None) => link.sign_in(None).await,
                     }
                 };

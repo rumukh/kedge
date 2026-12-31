@@ -3,7 +3,7 @@
 use super::Pane;
 use crate::{
     automations,
-    host::{self, Host},
+    host::{self, Host, Said},
     view::{
         icon::Icon,
         look::{Look as _, explain},
@@ -206,9 +206,9 @@ impl Pane {
         let trust = self.folder(cx).zip(is_trusted);
         let allows_all = asks == Asks::Never;
         let changes_all = self.host(cx).allows_all_in(&extra) != allows_all;
-        let on = self.own_choice(allows_all, cx);
+        let said = self.own_choice(allows_all, cx);
         let (link, session) = (self.host(cx).link.clone(), self.key.session.clone());
-        let (sender, said) = oneshot::channel();
+        let (sender, trusted) = oneshot::channel();
         if let Some((folder, is_trusted)) = trust {
             let link = link.clone();
             let work = async move {
@@ -222,8 +222,8 @@ impl Pane {
             let work = async move {
                 // Before anything can ask again, it has to be clear what for. But if trust doesn't get
                 // there, that's no reason to go on without questions.
-                let _ = said.await;
-                link.allow_all(&session, allows_all, on).await
+                let _ = trusted.await;
+                link.allow_all(&session, allows_all, said).await
             };
             self.try_to(work, cx);
         }
@@ -270,13 +270,17 @@ impl Pane {
             return;
         }
         let (link, session) = (host.link.clone(), self.key.session.clone());
-        let on = self.own_choice(is_on, cx);
-        self.try_to(async move { link.allow_all(&session, is_on, on).await }, cx);
+        let said = self.own_choice(is_on, cx);
+        self.try_to(
+            async move { link.allow_all(&session, is_on, said).await },
+            cx,
+        );
     }
 
-    /// What the user has to say here to have it like that.
-    pub(super) fn own_choice(&self, is_on: bool, cx: &App) -> Option<bool> {
-        automations::own_choice(self.host(cx), &self.key.session, is_on)
+    /// What the user has to say here to have it like that. They've read what [`Self::scope`] says.
+    pub(super) fn own_choice(&self, is_on: bool, cx: &App) -> Said {
+        let for_all_runs = self.scope(cx) == Scope::AllRuns;
+        automations::own_choice(self.host(cx), &self.key.session, is_on, for_all_runs)
     }
 }
 

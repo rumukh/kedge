@@ -33,7 +33,7 @@ use super::{
 };
 use crate::{
     folder::Folder,
-    host::{Host, News},
+    host::{Host, News, Said},
     key::HostId,
     settings::{Appearance, Settings, TextSize},
     words,
@@ -390,7 +390,11 @@ impl Preferences {
                     .selected(is_on == allows_all)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let link = link.clone();
-                        let work = async move { link.allow_all(HOST, is_on, Some(is_on)).await };
+                        let said = Said {
+                            allows_all: Some(is_on),
+                            ..Said::default()
+                        };
+                        let work = async move { link.allow_all(HOST, is_on, said).await };
                         this.try_to(work, cx);
                     }))
             });

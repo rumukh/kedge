@@ -1,6 +1,6 @@
 //! Whether anything asks the user before a call, see [`ALLOW_ALL`].
 
-use sepulkit_link::extension::{ALLOW_ALL, AllowAll, HOST};
+use sepulkit_link::extension::{ALLOW_ALL, AllowAll};
 use serde_json::Value;
 
 use crate::{
@@ -24,14 +24,26 @@ pub fn check(link: &Link) -> Result<()> {
     for_all(link).map(drop)
 }
 
-/// For a session or an automation with this address, or for all sessions. `on` is only `None` for one, and
-/// means that it's as if nobody had said anything about it. Returns when it's saved.
-pub async fn change(link: &mut Link, one: Option<&str>, on: Option<bool>) -> Result<()> {
+/// For this session. If an automation that repeats has started it, that's for all of its runs, as [`describe`]
+/// says. `None` means that it's as if nobody had said anything about it. Returns when it's saved.
+pub async fn change_in(link: &mut Link, talk: &Talk, on: Option<bool>) -> Result<()> {
+    let for_all_runs = work::is_for_all_runs(link, talk).await?;
+    say(link, &talk.session, on, for_all_runs).await
+}
+
+/// The same for a new session or an automation with this address, or with [`HOST`](sepulkit_link::extension::HOST) for
+/// all sessions. There, it's either on or off.
+pub async fn change(link: &mut Link, channel: &str, on: Option<bool>) -> Result<()> {
+    say(link, channel, on, false).await
+}
+
+async fn say(link: &mut Link, channel: &str, on: Option<bool>, for_all_runs: bool) -> Result<()> {
     check(link)?;
     let params = AllowAll {
-        channel: one.unwrap_or(HOST).to_owned(),
+        channel: channel.to_owned(),
         on,
         call: None,
+        for_all_runs,
     };
     let done = match on {
         Some(false) => link.request::<Value>(ALLOW_ALL, params).await,

@@ -29,6 +29,7 @@ pub async fn allow(client: &Follower, channel: &str, on: Option<bool>) -> Result
         channel: channel.into(),
         on,
         call: None,
+        for_all_runs: true,
     };
     client.client.request(ALLOW_ALL, params).await
 }
@@ -44,6 +45,7 @@ pub async fn answer(
         channel: channel.into(),
         on,
         call: Some(call.clone()),
+        for_all_runs: true,
     };
     client.client.request(ALLOW_ALL, params).await
 }

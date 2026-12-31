@@ -197,6 +197,16 @@ pub async fn said_in(link: &mut Link, session: &str) -> Result<Option<bool>> {
     Ok(found.and_then(|it| extra(&it).allows_all))
 }
 
+/// Whether what they say about that in this session is for all runs of its automation.
+pub async fn is_for_all_runs(link: &mut Link, talk: &Talk) -> Result<bool> {
+    if link.session(talk).is_ok() {
+        return Ok(extra_of(link, talk).for_all_runs);
+    }
+    let mut all = link.list().await?.items.into_iter();
+    let found = all.find(|it| it.resource == talk.session);
+    Ok(found.is_some_and(|it| extra(&it).for_all_runs))
+}
+
 /// Whether nothing asks the user in it.
 pub fn allows_all(link: &Link, summary: &SessionSummary) -> bool {
     link.host().allows_all_in(&extra(summary))

@@ -132,10 +132,10 @@ pub struct Host {
     trouble: HashMap<Uri, String>,
 }
 
-/// What the list of sessions has about "Allow all" in one of them.
+/// What the user has said about "Allow all" in one session, as the list has it, or what they want to say.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Said {
-    /// What the user has said. `None` if what they've said about all sessions counts there.
+    /// `None` if what they've said about all sessions counts there.
     pub allows_all: Option<bool>,
     /// See [`SessionExtra::for_all_runs`].
     pub for_all_runs: bool,

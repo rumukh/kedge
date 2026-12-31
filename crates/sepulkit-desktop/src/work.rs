@@ -48,6 +48,7 @@ use uuid::Uuid;
 
 use crate::{
     folder::{self, Folder},
+    host::Said,
     link::Link,
     words,
 };
@@ -500,24 +501,26 @@ impl Link {
         self.request::<Value>(CHOOSE, params).await.map(drop)
     }
 
-    /// Whether nothing asks the user in a session, or with [`HOST`] in all of them. See [`ALLOW_ALL`].
-    /// `allows` is what they want, and `on` is how to say it.
-    pub async fn allow_all(&self, channel: &str, allows: bool, on: Option<bool>) -> Done {
+    /// Whether nothing asks the user in a session or in the runs of an automation, or with [`HOST`] in all sessions.
+    /// See [`ALLOW_ALL`]. `allows` is what they want, and `said` is how to say it.
+    pub async fn allow_all(&self, channel: &str, allows: bool, said: Said) -> Done {
         let params = AllowAll {
             channel: channel.to_owned(),
-            on,
+            on: said.allows_all,
             call: None,
+            for_all_runs: said.for_all_runs,
         };
         self.say_allow_all(allows, params).await
     }
 
     /// The same for a session, as a yes to the question about this call. If somebody has answered that in
     /// the meantime, nothing changes.
-    pub async fn answer_allow_all(&self, session: &str, call: String, on: Option<bool>) -> Done {
+    pub async fn answer_allow_all(&self, session: &str, call: String, said: Said) -> Done {
         let params = AllowAll {
             channel: session.to_owned(),
-            on,
+            on: said.allows_all,
             call: Some(call),
+            for_all_runs: said.for_all_runs,
         };
         self.say_allow_all(true, params).await
     }

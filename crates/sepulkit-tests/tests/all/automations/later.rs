@@ -542,7 +542,11 @@ async fn a_run_that_was_given_up_still_has_its_prompt() {
         enabled: Some(true),
         ..Default::default()
     };
-    update(&client, "milk", goes_on).await.unwrap();
+    // This opens the session, and that goes on by itself. So on a busy computer, the reminder may be over before
+    // anybody hears of this.
+    if let Err(late) = update(&client, "milk", goes_on).await {
+        assert!(late.to_string().contains("isn't there any more"), "{late}");
+    }
     let is_gone = |it: &Follower| find(it, "milk").is_none().then_some(());
     client.until("the end of the reminder", is_gone).await;
     client.open(&talk, None).await;

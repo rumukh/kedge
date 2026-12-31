@@ -123,6 +123,7 @@ pub enum Job {
     AllowAll {
         on: Option<bool>,
         call: Option<String>,
+        for_all_runs: bool,
         reply: Reply,
     },
     /// A file for the agent.
@@ -688,9 +689,14 @@ impl Actor {
                 };
                 self.answer(Answer::Reply(reply), done);
             }
-            Job::AllowAll { on, call, reply } => {
+            Job::AllowAll {
+                on,
+                call,
+                for_all_runs,
+                reply,
+            } => {
                 let done = match self.open() {
-                    Ok(open) => open.allow_all(on, call.as_deref(), by),
+                    Ok(open) => open.allow_all(on, call.as_deref(), for_all_runs, by),
                     Err(fault) => Err(fault.into()),
                 };
                 self.answer(Answer::Reply(reply), done);

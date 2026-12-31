@@ -171,6 +171,9 @@ pub struct Automation {
     /// these go by the session whose agent has set it up, and by what counts for all sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_all: Option<AllowAll>,
+    /// How often they've said something about that.
+    #[serde(default)]
+    pub allow_all_count: u32,
     /// Maybe nobody was asked about its command, because the user trusted the folder.
     #[serde(default)]
     pub needs_trust: bool,
@@ -675,6 +678,7 @@ impl Machine {
                     return Err(problem.into());
                 }
                 it.allow_all = said;
+                it.allow_all_count += 1;
             }
             Event::TakeBack(grant) => {
                 let all = self.all.iter_mut();
@@ -860,6 +864,7 @@ impl Machine {
             costs: BTreeMap::new(),
             chain: new.chain,
             allow_all: None,
+            allow_all_count: 0,
             needs_trust: new.needs_trust,
             is_over: false,
             is_hidden: false,

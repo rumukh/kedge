@@ -1000,7 +1000,13 @@ impl Client {
                 let (call, on) = (params.call, params.on);
                 if let Some(Channel::Session(name)) = Channel::parse(&params.channel) {
                     if let Some(reply) = reply.take() {
-                        self.give(names::session_id(name), Job::AllowAll { on, call, reply });
+                        let job = Job::AllowAll {
+                            on,
+                            call,
+                            for_all_runs: params.for_all_runs,
+                            reply,
+                        };
+                        self.give(names::session_id(name), job);
                     }
                     return Ok(());
                 }

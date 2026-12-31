@@ -819,7 +819,7 @@ impl Chatting {
                     word => Allow::from_str(word, true)
                         .map_err(|_| "It's /allow-all, /allow-all off or /allow-all reset.")?,
                 };
-                allow_all::change(link, Some(&talk.session), wish.is_on()).await?;
+                allow_all::change_in(link, talk, wish.is_on()).await?;
                 let now = allow_all::describe(link, talk, |wish| format!("/allow-all {wish}"));
                 self.console.note(&now);
             }

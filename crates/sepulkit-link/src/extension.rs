@@ -669,6 +669,12 @@ pub struct AllowAll {
     /// the user's last word. Missing if it isn't an answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
+    /// The client has told the user that this is for all runs of an automation, as
+    /// [`SessionExtra::for_all_runs`] says. An older one doesn't know that, and a yes only counts for what the
+    /// user has read. So without this, it's only about the run of this session, and `None` means the same as
+    /// everywhere else: what counts for all sessions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_all_runs: bool,
 }
 
 /// A request to [`HOST`] with [`ImportSessions`]. The host looks at once whether other programs have
@@ -773,7 +779,8 @@ pub struct SessionExtra {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allows_all: Option<bool>,
     /// An automation has made this session for one of its runs, and what the user says here about
-    /// [`ALLOW_ALL`] is for all of its runs, also for those that are still to come. Not if it only runs once.
+    /// [`ALLOW_ALL`] is for all of its runs, also for those that are still to come. Not if it only runs once, and
+    /// not after they've said something in here that's [only about this one](AllowAll::for_all_runs).
     #[serde(default, skip_serializing_if = "is_false")]
     pub for_all_runs: bool,
     /// An automation has made this session for a run, and the user hasn't done anything here themselves. So

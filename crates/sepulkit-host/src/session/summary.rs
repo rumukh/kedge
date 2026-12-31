@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::allow_all::AllowAll;
+use super::allow_all::{AllowAll, InRun};
 use crate::{models::PROVIDER, names};
 
 /// The title of the chat with the agent of a session. It never changes, because AHP can't tell the
@@ -100,6 +100,9 @@ pub struct Marks {
     /// reads a yes, they may have said something else.
     #[serde(skip_serializing_if = "is_no_refusal")]
     pub allow_all_in_runs: Option<AllowAll>,
+    /// What they've said since then, but only about this run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_all_in_run: Option<InRun>,
 }
 
 fn is_zero(count: &u32) -> bool {

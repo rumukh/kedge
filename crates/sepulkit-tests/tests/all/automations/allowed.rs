@@ -1,6 +1,6 @@
 //! "Allow all" in the runs of an automation. Each has a session of its own, but the user only has to say it once.
 
-use sepulkit_link::extension::HOST;
+use sepulkit_link::extension::{ALLOW_ALL, AllowAll, HOST};
 
 use super::*;
 use crate::allow_all::{allow, answer, as_agent, risky};
@@ -24,6 +24,21 @@ async fn asks(client: &mut Follower, number: usize) -> (Talk, (String, String)) 
 async fn is_done(client: &mut Follower, number: usize) {
     let run = ran(client, "build", number).await;
     assert_eq!(about(&run).said, "build is done.");
+}
+
+/// The user says it in 0.7.0. That one doesn't know yet that it's for all runs, so it has told them that it's only for
+/// this one.
+async fn say_in_old_app(client: &Follower, talk: &Talk, on: Option<bool>, call: Option<&String>) {
+    let params = AllowAll {
+        channel: talk.session.clone(),
+        on,
+        call: call.cloned(),
+        for_all_runs: false,
+    };
+    let said = client
+        .client
+        .request::<serde_json::Value>(ALLOW_ALL, params);
+    said.await.unwrap();
 }
 
 /// What the page says about it.
@@ -83,6 +98,69 @@ async fn one_yes_is_for_all_runs() {
     let runs = list.iter().filter(|it| it.origin.is_some());
     let allowed = runs.map(|it| it.meta.as_ref().unwrap()["sepulkit"]["allowsAll"].clone());
     assert_eq!(allowed.collect::<Vec<_>>(), [true; 4]);
+}
+
+/// A yes only counts for what the user has read. In an older app, that's one run. Whatever they say about all of them
+/// comes after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_app_only_speaks_about_one_run() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let build = define(&rig, "Build", "every hour", &risky("build"));
+    add(&client, "build", build).await.unwrap();
+    let here = |it: &Follower, talk: &Talk| {
+        let about = it.extra(talk);
+        (about.allows_all, about.for_all_runs)
+    };
+    set_clock(&rig, &at("08:59:59"));
+    let (first, question) = asks(&mut client, 1).await;
+    say_in_old_app(&client, &first, Some(true), Some(&question.1)).await;
+    is_done(&mut client, 1).await;
+    assert_eq!(on_page(&client), None);
+    assert_eq!(here(&client, &first), (Some(true), false));
+    // It's the same for whoever works for this run.
+    let mut helper = rig.sepulkit(&["new", "--id", "helper", &risky("helper")]);
+    assert_eq!(as_agent(first.name(), &mut helper).code, 0);
+
+    set_clock(&rig, &at("09:59:59"));
+    let (second, question) = asks(&mut client, 2).await;
+    answer(&client, &second.session, Some(true), &question)
+        .await
+        .unwrap();
+    is_done(&mut client, 2).await;
+    let is_for_all = |it: &Follower| (here(it, &first) == (Some(true), true)).then_some(());
+    client.until("a word about all runs", is_for_all).await;
+
+    // This is how an older app says "Ask me again". So this one does, and all others don't.
+    say_in_old_app(&client, &second, None, None).await;
+    let is_only_here = |it: &Follower| (here(it, &second) == (Some(false), false)).then_some(());
+    client.until("a word about this run", is_only_here).await;
+    rig.kill_host();
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    client.open(&second, None).await;
+    client
+        .prompt(&second, "more", &risky("more"))
+        .await
+        .unwrap();
+    client.question(&second).await;
+    set_clock(&rig, &at("10:59:59"));
+    is_done(&mut client, 3).await;
+    allow(&client, BUILD, Some(true)).await.unwrap();
+    let more = client.end_of(&second, "more").await;
+    assert_eq!(text(&more), "more is done.");
+
+    // If nothing asks anywhere else, it says "like there" for a yes.
+    allow(&client, BUILD, Some(false)).await.unwrap();
+    allow(&client, HOST, Some(true)).await.unwrap();
+    set_clock(&rig, &at("11:59:59"));
+    let (last, question) = asks(&mut client, 4).await;
+    say_in_old_app(&client, &last, None, Some(&question.1)).await;
+    is_done(&mut client, 4).await;
+    assert_eq!(on_page(&client), Some(false));
+    assert_eq!(here(&client, &last), (Some(true), false));
 }
 
 /// What runs only once has no other runs for which it could count, and a session of the user goes by their choice
@@ -162,7 +240,8 @@ async fn a_choice_about_the_runs_comes_before_the_one_of_the_agent() {
     );
 }
 
-/// A laptop has said it, and then it's locked out. So the next run asks again.
+/// A laptop has said it, and then it's locked out. So the next run asks again, and so does the session where it has said
+/// that.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_lost_device_keeps_it_on() {
     let (server, line) = pair::server().await;
@@ -190,6 +269,33 @@ async fn no_lost_device_keeps_it_on() {
     owner.until("the choice to be gone", is_off).await;
     set_clock(server, &at("09:59:59"));
     asks(&mut owner, 2).await;
+    owner.prompt(&first, "more", &risky("more")).await.unwrap();
+    owner.question(&first).await;
+}
+
+/// The same with an older app, where it's only about one run.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_lost_device_keeps_it_on_in_one_run() {
+    let (server, line) = pair::server().await;
+    set_clock(&server, &at("08:00:00"));
+    server.start_host();
+    let pair = Pair::between(server, line, Rights::Full).await;
+    let server = &pair.server;
+    let (mut owner, mut laptop) = (follow(server).await, pair.client().await);
+    let build = define(server, "Build", "every hour", &risky("build"));
+    add(&owner, "build", build).await.unwrap();
+    set_clock(server, &at("08:59:59"));
+    let (first, question) = asks(&mut owner, 1).await;
+    laptop.open(&first, None).await;
+    say_in_old_app(&laptop, &first, Some(true), Some(&question.1)).await;
+    is_done(&mut owner, 1).await;
+
+    let id = pair.laptop_id();
+    as_json(&mut server.sepulkit(&["devices", "revoke", id.as_str()]));
+    owner.prompt(&first, "more", &risky("more")).await.unwrap();
+    owner.question(&first).await;
+    let about = owner.extra(&first);
+    assert_eq!((about.allows_all, about.for_all_runs), (None, true));
 }
 
 /// In a terminal, the name of the automation is enough, and the list of them says where nothing asks.
