@@ -156,7 +156,7 @@ impl Pane {
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (hosts, host) = (self.hosts.clone(), self.key.host.clone());
         let missing = self.folder(cx);
-        let chosen = |this: &mut Self, folder, cx: &mut Context<Self>| {
+        let chosen = |this: &mut Self, folder, _: &mut Window, cx: &mut Context<Self>| {
             let (link, session) = (this.host(cx).link.clone(), this.key.session.clone());
             this.try_to(async move { link.move_session(&session, folder).await }, cx);
         };

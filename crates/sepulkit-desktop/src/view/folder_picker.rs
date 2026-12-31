@@ -111,7 +111,7 @@ pub fn ask_for_another<T: 'static>(
     hosts: Entity<Hosts>,
     host: HostId,
     missing: Option<Folder>,
-    chosen: impl Fn(&mut T, Uri, &mut Context<T>) + 'static,
+    chosen: impl Fn(&mut T, Uri, &mut Window, &mut Context<T>) + 'static,
     window: &mut Window,
     cx: &mut Context<T>,
 ) {
@@ -125,7 +125,7 @@ pub fn ask_for_another<T: 'static>(
         move |this, _, Picked(folder), window, cx| {
             window.close_dialog(cx);
             if let Some(folder) = folder.uri() {
-                chosen(this, folder, cx);
+                chosen(this, folder, window, cx);
             }
         },
     )

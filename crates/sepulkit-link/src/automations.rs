@@ -348,7 +348,9 @@ pub fn going_on_in<'a>(
 ) -> impl Iterator<Item = &'a AutomationEntry> {
     let is_there = move |it: &&AutomationEntry| {
         let place = DefinitionExtra::of(&it.definition).session;
-        place.as_deref() == Some(session) && !is_over(it, now)
+        // It may be past its time, but its prompt still waits there for the agent.
+        let is_left = !is_over(it, now) || matches!(standing(it), Standing::Works(_));
+        place.as_deref() == Some(session) && is_left
     };
     entries.iter().filter(is_there)
 }

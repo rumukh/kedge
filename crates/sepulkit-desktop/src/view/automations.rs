@@ -41,7 +41,7 @@ use super::{
     look::Look as _,
 };
 use crate::{
-    automations::{About, Key, Last, Place, WayOut, go_on_in, has_stopped, said},
+    automations::{About, Key, Last, NO_FOLDER, Place, WayOut, go_on_in, has_stopped, said},
     devices::plain,
     folder::Folder,
     host::News,
@@ -302,12 +302,21 @@ impl AutomationsPage {
         self.ask(key, remove, cx);
     }
 
+    /// Once it goes on, it can run where this button was. If the user presses Enter once more, it does no harm at this
+    /// one.
+    fn go_to_next_button(&self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(places) = self.places.get(key) {
+            window.focus(&places[CHANGE], cx);
+        }
+    }
+
     /// The user has put its session there, so it has stopped. Its host lets it go on after this.
-    fn unarchive(&mut self, key: Key, cx: &mut Context<Self>) {
+    fn unarchive(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
         let way_out = self.about(&key, cx).and_then(|about| about.way_out);
         let Some(WayOut::Unarchive(session)) = way_out else {
             return;
         };
+        self.go_to_next_button(&key, window, cx);
         let unarchive = |link: Link| async move { link.archive(&session.session, false).await };
         self.ask(key, unarchive, cx);
     }
@@ -319,16 +328,17 @@ impl AutomationsPage {
             return;
         };
         if let Some(folder) = folder.as_ref().and_then(Folder::uri) {
-            return self.go_on_in(key, folder, cx);
+            return self.go_on_in(key, folder, window, cx);
         }
         let (hosts, host) = (self.hosts.clone(), key.host.clone());
-        let chosen = move |this: &mut Self, folder, cx: &mut Context<Self>| {
-            this.go_on_in(key.clone(), folder, cx);
+        let chosen = move |this: &mut Self, folder, window: &mut Window, cx: &mut Context<Self>| {
+            this.go_on_in(key.clone(), folder, window, cx);
         };
         ask_for_another(hosts, host, near, chosen, window, cx);
     }
 
-    fn go_on_in(&mut self, key: Key, folder: Uri, cx: &mut Context<Self>) {
+    fn go_on_in(&mut self, key: Key, folder: Uri, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_to_next_button(&key, window, cx);
         let host = self.hosts.read(cx).get(&key.host);
         // It may have taken the user a while to choose one.
         if let Some(refusal) = host.refusal(Instant::now()) {
@@ -445,7 +455,7 @@ impl AutomationsPage {
                 let (page, about_limit) = (cx.weak_entity(), what != What::Change);
                 Change::open(&self.hosts, &page, key, about_limit, window, cx);
             }
-            What::Unarchive => self.unarchive(key.clone(), cx),
+            What::Unarchive => self.unarchive(key.clone(), window, cx),
             What::NewSessions { .. } => self.use_new_sessions(key.clone(), window, cx),
             What::Pause => self.turn(key.clone(), false, cx),
             What::Resume => self.turn(key.clone(), true, cx),
@@ -494,8 +504,10 @@ impl AutomationsPage {
         let host = self.hosts.read(cx).get(&key.host);
         let entry = host.automation(&key.automation)?;
         let about = About::new(entry, host, &Zoned::now());
-        let has_failed = self.problem.as_ref().is_some_and(|it| it.key == *key);
-        Some(match has_failed {
+        let problem = self.problem.as_ref().filter(|it| it.key == *key);
+        // Nothing else that goes wrong is a reason to choose another one.
+        let needs_folder = problem.is_some_and(|it| it.text.starts_with(NO_FOLDER));
+        Some(match needs_folder {
             true => about.in_another_folder(),
             false => about,
         })

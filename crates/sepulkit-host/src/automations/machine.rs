@@ -1490,10 +1490,14 @@ impl Automation {
             }
         }
         self.runs.push_front(run);
+        // Its session is still new for the user, however many had nothing to report since then, and clients say what
+        // came of it.
+        let news = self.runs.iter().find(|run| run.has_news());
+        let news = news.map(|run| run.id);
         while self.runs.len() > MOST_RUNS {
             let may_go = |run: &Run| {
                 let is_over = run.ended.is_some() && !run.goes_on_without();
-                is_over && self.only_run != Some(run.id)
+                is_over && ![self.only_run, news].contains(&Some(run.id))
             };
             let oldest = self.runs.iter().rposition(may_go);
             let Some(old) = oldest.and_then(|at| self.runs.remove(at)) else {
@@ -2333,6 +2337,12 @@ impl Run {
     pub fn may_go_on(&self) -> bool {
         let ended = self.ended.as_ref();
         !self.is_taken_over && ended.is_some_and(|ended| ended.how != End::Cancelled)
+    }
+
+    /// Whether the user wants to know what has come of it.
+    fn has_news(&self) -> bool {
+        let ended = self.ended.as_ref();
+        ended.is_some_and(|ended| !ended.is_quiet && ended.how != End::Cancelled)
     }
 
     /// Whether something still goes on that it has started, also if its agent is through.

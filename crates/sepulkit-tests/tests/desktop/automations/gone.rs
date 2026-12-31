@@ -31,6 +31,16 @@ pub const ALL: &[Test] = &[
         fs::write(rig.place.folder.join("removed"), "").unwrap();
         part.finish();
     }),
+    ("a_command_that_fails_needs_no_other_folder", || {
+        let rig = Rig::with_host();
+        rig.file("ready", "");
+        let part = Part::start(&rig, "automations/gone/command");
+        rig.wait_for_file("made");
+        let there = ["--session", &first_session(&rig), "Look"];
+        let daily = ["Daily", "--when", "every weekday at 9:00"];
+        add(&rig, &[&daily, &["--if", IF_READY][..], &there].concat());
+        part.finish();
+    }),
     ("nobody_knows_where_a_session_without_its_file_was", || {
         let rig = Rig::with_host();
         let part = Part::start(&rig, "automations/gone/unknown");
@@ -52,10 +62,17 @@ pub fn play(part: &str) {
     match part {
         "automations/gone/deleted" => play_with(delete_it),
         "automations/gone/folder" => play_with(lose_its_folder),
+        "automations/gone/command" => play_with(try_again),
         "automations/gone/unknown" => play_with(find_a_folder),
         _ => panic!("nobody knows the part {part}"),
     }
 }
+
+/// It only works as long as there's a file.
+const IF_READY: &str = match cfg!(windows) {
+    true => "if (Test-Path ready) { 'news' } else { exit 3 }",
+    false => "if [ -e ready ]; then echo news; else exit 3; fi",
+};
 
 /// One that goes on in the first session.
 fn add_there(rig: &Rig, name: &str, when: &str) {
@@ -134,7 +151,8 @@ async fn delete_it(app: &mut Driver) {
 
     app.click(daily);
     until_goes_on(app, "Daily").await;
-    until_focus(app, button(app, "run", "Daily")).await;
+    // It can run now where that button was. Whoever presses Enter once more doesn't want that.
+    until_focus(app, button(app, "change", "Daily")).await;
     let time = |frame: &Frame, cx: &App| find(frame, "Call Anna", cx).unwrap().next_run_at;
     let before = app.frame_now(time);
     assert!(before.is_some());
@@ -201,7 +219,36 @@ async fn lose_its_folder(app: &mut Driver) {
     app.press("enter");
     until_goes_on(app, "Daily").await;
     until_chooses(app, false).await;
-    until_focus(app, button(app, "run", "Daily")).await;
+    until_focus(app, button(app, "change", "Daily")).await;
+}
+
+/// The folder is still there, but the command doesn't work in it at the moment.
+async fn try_again(app: &mut Driver) {
+    start(app).await;
+    send(app, "Work", &[say("Done.")]).await;
+    app.until_turns(1).await;
+    tell_the_rig("made");
+    app.until_it("the automation", |frame, cx| {
+        find(frame, "Daily", cx).is_some()
+    })
+    .await;
+    delete(app).await;
+    until_deleted(app).await;
+    let ready = Path::new(&project()).join("ready");
+    fs::remove_file(&ready).unwrap();
+    open_page(app).await;
+    let new = button(app, "new-sessions", "Daily");
+    app.until_there(new.clone()).await;
+    app.click(new.clone());
+    let problem = button(app, "problem", "Daily");
+    app.until_there(problem.clone()).await;
+    let problem = app.label(problem);
+    assert!(problem.contains("exit code 3"), "{problem}");
+    assert_eq!(app.label(new.clone()), "Use new sessions: Daily");
+    app.picture("failed");
+    fs::write(&ready, "").unwrap();
+    app.click(new);
+    until_goes_on(app, "Daily").await;
 }
 
 async fn find_a_folder(app: &mut Driver) {

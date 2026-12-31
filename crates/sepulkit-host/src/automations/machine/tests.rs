@@ -4189,6 +4189,25 @@ fn an_outage_that_is_told_again_does_not_last_longer() {
     }
 }
 
+/// The user comes back after a weekend, and the list still says what they haven't read.
+#[test]
+fn the_last_result_stays_however_often_there_was_nothing() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add("every hour");
+    world.go_on(SignedDuration::from_mins(130));
+    let last = world.one().runs[0].id;
+    world.agent.is_quiet = true;
+    world.go_on(SignedDuration::from_hours(48));
+    assert_eq!(world.one().runs.len(), MOST_RUNS);
+    let news: Vec<_> = world
+        .one()
+        .runs
+        .iter()
+        .filter(|run| run.has_news())
+        .collect();
+    assert_eq!((news.len(), news[0].id), (1, last));
+}
+
 /// However many come after it.
 #[test]
 fn a_run_stays_as_long_as_it_can_go_on() {
