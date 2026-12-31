@@ -83,6 +83,7 @@ impl Computer {
             trusted_folders: &trusted,
             shell: "bash",
             date: "2026-12-26",
+            scratch: &self.path("home/sepulkit/scratch/1"),
         })
     }
 

@@ -124,6 +124,9 @@ enum Content<'a> {
     },
 }
 
+/// With a request, the server puts up to four places into its cache. One of them is always the end.
+const MOST_MARKS: usize = 3;
+
 /// Here, the server should look for the conversation in its cache.
 #[derive(Clone, Copy, Serialize)]
 struct Breakpoint {
@@ -174,13 +177,16 @@ impl<'a> From<Vec<Piece<'a>>> for Output<'a> {
 
 pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8>> {
     let request = input.request;
-    let mut items = Vec::new();
+    let (mut items, mut marks) = (Vec::new(), 0);
     let say = |role, content: Vec<_>| {
         (!content.is_empty()).then_some(Item::Built(Built::Message { role, content }))
     };
-    if !request.system.trim().is_empty() {
-        // Not in `instructions`: from GPT-6.2 on, those come after the input and are never cached.
-        items.extend(say("developer", vec![Content::text(&*request.system)]));
+    let (shared, own) = request.system_parts();
+    for part in [shared, own] {
+        if !part.trim().is_empty() {
+            // Not in `instructions`: from GPT-6.2 on, those come after the input and are never cached.
+            items.extend(say("developer", vec![Content::text(part)]));
+        }
     }
     let mut entries = entries(input, &efforts).into_iter().peekable();
     while let Some(entry) = entries.next() {
@@ -189,6 +195,7 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
             Entry::EarlierRequest { is_far } => {
                 if is_far && input.has_cache_options() {
                     mark(items.last_mut());
+                    marks += 1;
                 }
             }
             // Before the results of the reply's calls if they're new. Behind them, GPT-6.1 Terra
@@ -197,6 +204,7 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
                 // The next request may have something else instead of the note.
                 if entries.peek().is_none() && input.has_cache_options() {
                     mark(items.last_mut());
+                    marks += 1;
                 }
                 items.push(Item::Built(Built::ConfigurationUpdate {
                     reasoning: NewEffort {
@@ -234,6 +242,11 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
                 }));
             }
         }
+    }
+    // Another session may have asked before with the same up to there, and this is its first request. All later
+    // ones find more, and don't always have room for this.
+    if !own.is_empty() && marks < MOST_MARKS && input.has_cache_options() {
+        mark(items.first_mut());
     }
     let tools = request.tools.iter().map(|tool| Tool {
         r#type: "function",

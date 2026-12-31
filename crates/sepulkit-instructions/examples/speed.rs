@@ -82,6 +82,7 @@ fn measure(user: &Path, folder: &Path, mut work: impl FnMut(&UserFolders, &Situa
         trusted_folders: &[],
         shell: "bash",
         date: "2026-12-26",
+        scratch: folder,
     };
     let mut times: Vec<Duration> = (0..ROUNDS)
         .map(|_| {

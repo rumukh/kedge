@@ -2,7 +2,10 @@
 
 use std::{env, fs, path::Path, process::Command};
 
-use sepulkit_core::message::{AssistantPart, StopReason, ToolCall, ToolResult};
+use sepulkit_core::{
+    message::{AssistantPart, StopReason, ToolCall, ToolResult},
+    model::THIS_SESSION,
+};
 use serde_json::Value;
 use tokio::task::spawn_blocking;
 
@@ -568,6 +571,45 @@ async fn only_efforts_that_the_model_offers_are_sent() {
 }
 
 const EXAMPLES: [&str; 3] = ["claude-tools", "gpt-tools", "gemini-tools"];
+
+/// The first request of a session finds what others have asked with the same start, up to a mark.
+#[tokio::test]
+async fn what_is_only_about_this_session_comes_after_a_mark() {
+    let [shared, own] = [
+        "You are a test agent.\n".to_owned(),
+        format!("{THIS_SESSION}\n- Scratch folder: /a\n"),
+    ];
+    let request = |api| ModelRequest {
+        system: format!("{shared}{own}").into(),
+        ..request(api, vec![says(Author::User, "Hello.")])
+    };
+    let text = |kind: &str, text: &str| json!({ "type": kind, "text": text });
+    let marked = |mut part: Value, mark: &str, how: Value| {
+        part[mark] = how;
+        part
+    };
+
+    let claude = get(request(Api::Messages), |it| it).await.json();
+    let mark = json!({ "type": "ephemeral", "ttl": "1h" });
+    let first = marked(text("text", &shared), CACHE_MARKS[0], mark);
+    assert_eq!(claude["system"], json!([first, text("text", &own)]));
+
+    let gpt = messages(
+        Api::Responses,
+        &get(request(Api::Responses), |it| it).await.json(),
+    );
+    let mark = json!({ "mode": "explicit" });
+    let first = marked(text("input_text", &shared), CACHE_MARKS[1], mark);
+    for (message, part) in gpt.iter().zip([first, text("input_text", &own)]) {
+        let expected = json!({ "type": "message", "role": "developer", "content": [part] });
+        assert_eq!(*message, expected);
+    }
+
+    // This one's server finds it without any help.
+    let api = Api::ChatCompletions;
+    let gemini = messages(api, &get(request(api), |it| it).await.json());
+    assert_eq!(gemini[0]["content"], format!("{shared}{own}"));
+}
 
 /// The server only finds in its cache what's exactly as it was, including the effort of the whole
 /// request.

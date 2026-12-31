@@ -178,7 +178,7 @@ A command holds up its agent until it ends, and then everything that it has star
 
 ## What an agent knows first
 
-Each stretch begins with a system prompt: how to work, where the agent is, the instructions, and a list of the skills. Sepulkit's own part has about 900 tokens. The model gets it with every request, so each sentence needs a reason. Where that isn't obvious, it's next to the sentence in the code.
+Each stretch begins with a system prompt: how to work, where the agent is, the instructions, a list of the skills, and the scratch folder of the session. Sepulkit's own part has about 900 tokens. The model gets it with every request, so each sentence needs a reason. Where that isn't obvious, it's next to the sentence in the code.
 
 | | From the user | From the project |
 |---|---|---|
@@ -198,6 +198,8 @@ Each stretch begins with a system prompt: how to work, where the agent is, the i
 - **Files in place of links.** Git on Windows usually can't make links, so it writes files that contain the path. Sepulkit follows them if they lead to another file, but not to a folder.
 - **One sentence about `sepulkit`** names everything that agents can do with it: search the web and read its pages, see again what a call has returned, [do something later or regularly](#automations), and have another agent check their finished work. `sepulkit --help` says how. It has a page of its own for agents, which starts from what they want to do, because the list of all commands doesn't tell them what they could use it for. So there can be more and more of it, and a session still only pays for one sentence. Whatever comes next gets a few words in there and an example on that page.
 - **Another agent is for fresh eyes, and not for sharing the work.** Models that hear of other agents like to split their work among them. In tests by others, that took 2.6 to 5.9 times as many tokens and was never faster. But somebody who hasn't seen the work finds what its author no longer sees. So the sentence and the page only lead there.
+- **What only the agent needs has a place of its own.** Helper scripts and screenshots go into the session's scratch folder. Nobody is asked about that, and it's deleted together with the session. While agents were only told to remove such files in the end, GPT-6 Luna put them into the project in 8 of 11 tries. Now it was 1 of 10, and there the user had asked for a script. What the user wants to have still goes into the project.
+- **What's only about this session comes last.** The servers of Claude and GPT share their cache between sessions. So if somebody has begun one in the same folder on the same day, the first request of the next one finds everything in there, up to a mark. The path of the scratch folder is different each time, so it comes behind that mark. If it's in front of it, the first request costs about four times as much.
 - **`CLAUDE.md` is for projects that have nothing else.** Nearly half of those with something for agents have one, and many of them just lead to `AGENTS.md`. So it only counts in a folder without that. If there's nothing in it but `@` and the path of another file, Sepulkit takes it for a link. What other text names with `@` stays outside, and the agent can read it. Whatever leads where, the same text never gets in twice.
 - **Limits.** All instructions together can have 64 KB, and the list of skills 32 KB. If there are too many skills, their descriptions are cut first.
 - **Broken files never stop a session.** What's too large, damaged or unreadable is left out, and the user is told.
