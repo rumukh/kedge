@@ -537,7 +537,8 @@ async fn restarting(app: &mut Driver) {
         |app: &Driver| app.frame_now(|frame, cx| frame.hosts().read(cx).here().is_connected());
     for _ in 0..10 {
         let start = Instant::now();
-        windows::kill(host());
+        let folder = env::var_os("SEPULKIT_FOLDER").unwrap();
+        hosts::kill_newest(Path::new(&folder), Path::new(HOST));
         while is_connected(app) {
             app.wait(Duration::from_millis(1)).await;
         }

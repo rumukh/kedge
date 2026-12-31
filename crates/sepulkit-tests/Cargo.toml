@@ -66,6 +66,7 @@ rustix = { workspace = true, features = ["param", "process"] }
 libc = "0.2.192"
 
 [target.'cfg(windows)'.dependencies]
+sepulkit-contain.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Diagnostics_ToolHelp",

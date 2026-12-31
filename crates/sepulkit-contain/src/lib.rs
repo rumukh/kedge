@@ -24,6 +24,8 @@ use std::{
 };
 
 pub mod inside;
+#[cfg(windows)]
+pub mod sleepers;
 
 #[cfg_attr(windows, path = "windows.rs")]
 #[cfg_attr(target_os = "linux", path = "linux.rs")]

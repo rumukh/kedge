@@ -123,7 +123,7 @@ impl Test {
         windows::of_programs_in(&self.rig.place.folder)
     }
 
-    fn apps_of(&self, version: &str) -> Vec<u32> {
+    fn apps_of(&self, version: &str) -> Vec<windows::Process> {
         apps_of(&self.rig, version)
     }
 
@@ -243,7 +243,7 @@ impl Drop for Test {
 }
 
 /// The processes of the app of this version, with or without a window.
-fn apps_of(rig: &Rig, version: &str) -> Vec<u32> {
+fn apps_of(rig: &Rig, version: &str) -> Vec<windows::Process> {
     let version = Version::named(version);
     windows::processes_of(&rig.versions().program(&version, program::DESKTOP))
 }
@@ -541,7 +541,7 @@ pub fn windows_can_die_at_any_moment_of_a_change() {
                 current = state.current.unwrap().name;
                 let app = test.apps_of(&current);
                 let windows = test.windows();
-                let is_it = |it: &Shown| app.contains(&it.process);
+                let is_it = |it: &Shown| app.iter().any(|(number, _)| *number == it.process);
                 windows.len() == 1 && windows.iter().all(is_it) && state.change.is_none()
             });
             test.client.settles(&current).await;

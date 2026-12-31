@@ -42,7 +42,7 @@ use sepulkit_link::{
 #[cfg(windows)]
 use sepulkit_supervisor::platform::registry::OTHER_LISTS;
 use sepulkit_supervisor::{
-    platform,
+    platform::{self, Leftovers},
     state::{State, Version},
     version::{Manifest, Versions, program},
 };
@@ -375,7 +375,15 @@ impl Rig {
             let state = self.state();
             let hosts = state.active.iter().chain(&state.candidate);
             let processes = hosts.filter_map(|host| host.process).chain(state.process);
-            processes.for_each(|process| platform::kill(&process));
+            let kill = |process| {
+                let left = Leftovers::of(&process);
+                platform::kill(&process);
+                (process, left)
+            };
+            for (process, left) in processes.map(kill).collect::<Vec<_>>() {
+                platform::wait(&process, Duration::from_secs(20));
+                left.end();
+            }
             self.kill_started_hosts();
             if start.elapsed() > Duration::from_secs(40) {
                 println!(
@@ -429,6 +437,7 @@ impl Rig {
         let mut host = self.host().take().expect("a host");
         host.kill().unwrap();
         host.wait().unwrap();
+        hosts::tidy_up_after(&host);
     }
 
     /// Whether its host still runs.
@@ -457,7 +466,9 @@ impl Rig {
     /// Waits until the host has ended by itself. Returns its exit code.
     pub fn wait_for_end(&self) -> Option<i32> {
         let mut host = self.host();
-        let status = end_of(host.as_mut().expect("a host"));
+        let ended = host.as_mut().expect("a host");
+        let status = end_of(ended);
+        hosts::tidy_up_after(ended);
         *host = None;
         status.code()
     }
@@ -577,7 +588,8 @@ pub fn output_within(time: Duration, client: Child) -> Result<Output, &'static s
     thread::spawn(move || ended.send(client.wait_with_output()));
     match end.recv_timeout(time) {
         Ok(output) => Ok(output.unwrap()),
-        Err(_) if hosts::kill(process, Path::new(CLI)) => Err("it was still running"),
+        // The thread has it open.
+        Err(_) if hosts::kill(process, None, Path::new(CLI)) => Err("it was still running"),
         Err(_) => Err("it had ended, but somebody still had its output open"),
     }
 }
@@ -589,6 +601,7 @@ impl Drop for Rig {
         if let Some(mut host) = self.host().take() {
             let _ = host.kill();
             let _ = host.wait();
+            hosts::tidy_up_after(&host);
         }
         if self.is_supervised {
             self.end_supervised();
@@ -623,7 +636,11 @@ impl Drop for Rig {
             }
         } else {
             #[cfg(windows)]
-            check_the_real_ones(self.folder.path());
+            {
+                check_the_real_ones(self.folder.path());
+                let left = hosts::left_behind(&self.place.folder);
+                assert!(left.is_empty(), "nobody can wake these up: {left:?}");
+            }
         }
     }
 }

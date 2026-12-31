@@ -26,7 +26,7 @@ use crate::{
     files::retry,
     machine::{End, Input},
     message::{CANT_RUN_HERE, INSTANCE, NEW, VERSION_FOLDER, start_problem},
-    platform::{self, Groups},
+    platform::{self, Groups, Leftovers},
     state::{Process, Version},
     version::{Versions, program},
 };
@@ -101,6 +101,7 @@ impl Hosts {
                     return;
                 }
             };
+            let left = Leftovers::of(&process);
             let _ = inbox.send(Event::Input(Input::Started(instance, process)));
             let end = tokio::select! {
                 end = child.wait() => end,
@@ -113,7 +114,7 @@ impl Hosts {
                 Ok(status) => meaning(status, &problem),
                 Err(error) => End::Crashed(format!("Nobody knows how it has ended: {error}.")),
             };
-            gone(instance, end, groups, &inbox).await;
+            gone(instance, end, groups, left, &inbox).await;
         });
     }
 
@@ -128,6 +129,7 @@ impl Hosts {
         });
         self.watched.insert(instance, watched.clone());
         let (inbox, groups) = (self.inbox.clone(), self.groups.clone());
+        let left = Leftovers::of(&process);
         // This forgets those that are done.
         while self.watching.try_join_next().is_some() {}
         self.watching.spawn(async move {
@@ -147,7 +149,7 @@ impl Hosts {
                 true => End::Fine,
                 false => End::Crashed("It's gone, and nobody saw why.".into()),
             };
-            gone(instance, end, groups, &inbox).await;
+            gone(instance, end, groups, left, &inbox).await;
         });
     }
 
@@ -170,10 +172,20 @@ impl Hosts {
     }
 }
 
-async fn gone(instance: Uuid, end: End, groups: Groups, inbox: &UnboundedSender<Event>) {
+async fn gone(
+    instance: Uuid,
+    end: End,
+    groups: Groups,
+    left: Leftovers,
+    inbox: &UnboundedSender<Event>,
+) {
     let was_in_order = end == End::Fine;
     // The next host tells the agents that their commands were interrupted. So that has to be true.
-    let _ = spawn_blocking(move || groups.tidy_up(instance, was_in_order)).await;
+    let tidy_up = move || {
+        groups.tidy_up(instance, was_in_order);
+        left.end();
+    };
+    let _ = spawn_blocking(tidy_up).await;
     let _ = inbox.send(Event::Input(Input::Exited(instance, end)));
 }
 

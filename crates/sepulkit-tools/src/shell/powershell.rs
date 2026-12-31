@@ -270,6 +270,22 @@ pub fn go_on(paused: Paused, _command: &str, watch: Watch) -> Result<Went, Troub
 
 #[cfg(test)]
 impl Interpreter {
+    /// Whether nobody is starting another one at the moment.
+    pub fn has_all_spares(&self) -> bool {
+        self.launcher.spares().waiting.len() == SPARES
+    }
+
+    pub fn start_one(&self) -> io::Result<Running> {
+        self.launcher.start()
+    }
+
+    pub fn is_from_store(&self) -> bool {
+        self.launcher
+            .program
+            .to_string_lossy()
+            .contains("WindowsApps")
+    }
+
     pub fn kill_spares(&self) {
         for spare in &mut self.launcher.spares().waiting {
             spare.kill();
