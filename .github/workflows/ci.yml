@@ -69,11 +69,45 @@ jobs:
           cargo test --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Whatever fails, all that follows runs as well. Otherwise, each run would only show one problem.
+      # Later steps say `--workspace`, too, although they only want a few tests: with `-p`, Cargo picks other
+      # features and builds half of everything once more.
       # With SEPULKIT_WINDOWS, the desktop app may open its window, see crates/sepulkit-tests/tests/desktop.rs.
       - run: cargo test --workspace --locked --no-fail-fast
         if: ${{ !cancelled() && runner.os != 'Linux' }}
         env:
           SEPULKIT_WINDOWS: 1
+      # Most people with Windows have PowerShell from the Store. All programs of such a package share a job of their
+      # own, so what runs commands is tested with that one, too. Windows checks who has signed it.
+      - name: Install PowerShell from the Store
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: 7.7.1
+        run: |
+          $package = "PowerShell-$env:VERSION.msixbundle"
+          gh release download "v$env:VERSION" -R PowerShell/PowerShell --pattern $package --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Add-AppxPackage "$env:RUNNER_TEMP\$package" -ErrorAction Stop
+          Remove-Item "$env:RUNNER_TEMP\$package"
+      - name: What runs commands, with PowerShell from the Store
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: bash
+        run: |
+          PATH="$(cygpath "$LOCALAPPDATA")/Microsoft/WindowsApps:$PATH"
+          where.exe pwsh | head -n 1 | grep WindowsApps
+          cargo test --workspace --lib --locked -- shell:: access:: || failed=yes
+          cargo test --workspace --test all --locked -- --exact \
+            sessions::a_command_knows_the_clock_of_the_user \
+            sessions::results_say_what_the_agent_could_get_wrong \
+            versions::what_a_command_has_started_goes_on_with_it || failed=yes
+          [[ -z "${failed:-}" ]]
+      # Our tests kill programs all the time, also while they create others.
+      - name: Nothing sleeps that nobody can wake up
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: >-
+          cargo test --workspace --lib --locked -- --ignored --exact
+          hosts::tests::nothing_sleeps_that_nobody_can_wake_up
       # The runner has no screen, and without a window manager, no window would ever get the focus.
       - name: cargo test --workspace --locked --no-fail-fast, with a screen
         if: ${{ !cancelled() && runner.os == 'Linux' }}
@@ -95,7 +129,7 @@ jobs:
         run: |
           sudo loginctl enable-linger "$USER"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          cargo test -p sepulkit-tests --test all --locked -- --ignored --exact service::a_service_with_a_real_systemd
+          cargo test --workspace --test all --locked -- --ignored --exact service::a_service_with_a_real_systemd
 
   checks:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository

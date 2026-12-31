@@ -26,7 +26,7 @@ use unix as system;
 #[cfg(windows)]
 use windows as system;
 
-pub use system::Groups;
+pub use system::{Groups, Leftovers};
 
 /// How often to look at a process if the system doesn't say when it ends.
 const LOOK_EVERY: Duration = Duration::from_secs(1);

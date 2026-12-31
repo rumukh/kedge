@@ -246,6 +246,10 @@ impl Host {
                 _ => {}
             }
             self.pass_on_wishes();
+            #[cfg(windows)]
+            if fs::remove_file(self.folder.join("create")).is_ok() {
+                self.create_two();
+            }
             while let Ok(message) = self.inbox.try_recv() {
                 match message {
                     ToHost::Do { order, heir } => {
@@ -292,6 +296,26 @@ impl Host {
                     false => Phase::Paused,
                 });
             }
+        }
+    }
+
+    /// Creates a program that it doesn't wake up, and one that runs.
+    #[cfg(windows)]
+    fn create_two(&self) {
+        use std::{os::windows::process::CommandExt, process::Command};
+        const NO_WINDOW: u32 = 0x0800_0000;
+        const ASLEEP: u32 = 4;
+        for (what, flags) in [("asleep", NO_WINDOW | ASLEEP), ("awake", NO_WINDOW)] {
+            let mut ping = Command::new("ping");
+            ping.args(["-n", "120", "127.0.0.1"]).creation_flags(flags);
+            #[expect(
+                clippy::zombie_processes,
+                reason = "it's about what a host leaves behind"
+            )]
+            let ping = ping.spawn().expect("every Windows has it");
+            let process = platform::identify(ping.id()).expect("it has just started");
+            let text = serde_json::to_string(&process).expect("it's plain data");
+            self.write_down(&format!("creates {what} {text}"));
         }
     }
 

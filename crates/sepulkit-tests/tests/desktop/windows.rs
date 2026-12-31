@@ -21,7 +21,7 @@ use std::{
 use windows_sys::{
     Win32::{
         Foundation::{
-            CloseHandle, FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM, POINT, RECT, WPARAM,
+            CloseHandle, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, POINT, RECT, WPARAM,
         },
         Graphics::Gdi::ClientToScreen,
         System::{
@@ -42,9 +42,10 @@ use windows_sys::{
             },
             SystemServices::GUID_CONSOLE_DISPLAY_STATE,
             Threading::{
-                GetCurrentThreadId, GetSystemTimes, OpenProcess, PROCESS_NAME_WIN32,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-                QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+                GetCurrentThreadId, GetProcessTimes, GetSystemTimes, OpenProcess,
+                PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+                WaitForSingleObject,
             },
             WindowsProgramming::QueryProcessCycleTime,
         },
@@ -118,16 +119,45 @@ pub fn of_programs_in(folder: &Path) -> Vec<Shown> {
     all
 }
 
+/// A process: its number, and when it was started. The number alone can belong to another one a moment later.
+pub type Process = (u32, u64);
+
 /// The processes that run this program.
-pub fn processes_of(program: &Path) -> Vec<u32> {
+pub fn processes_of(program: &Path) -> Vec<Process> {
     let mut all = vec![0_u32; 16 * 1024];
     let mut size = 0;
     let room = mem::size_of_val(&all[..]) as u32;
     let is_known = unsafe { K32EnumProcesses(all.as_mut_ptr(), room, &mut size) };
     assert!(is_known != 0 && size < room);
     all.truncate(size as usize / mem::size_of::<u32>());
-    all.retain(|process| program_of(*process).as_deref() == Some(program));
-    all
+    let runs_it = |process: u32| {
+        with_process(process, |process| {
+            let runs_it = program_of_open(process).as_deref() == Some(program);
+            start_of(process).filter(|_| runs_it)
+        })
+    };
+    all.into_iter()
+        .filter_map(|process| Some((process, runs_it(process)?)))
+        .collect()
+}
+
+fn with_process<T>(process: u32, look: impl FnOnce(HANDLE) -> Option<T>) -> Option<T> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
+        if process.is_null() {
+            return None;
+        }
+        let seen = look(process);
+        CloseHandle(process);
+        seen
+    }
+}
+
+fn start_of(process: HANDLE) -> Option<u64> {
+    let mut times = [FILETIME::default(); 4];
+    let [start, end, kernel, user] = &mut times;
+    let is_known = unsafe { GetProcessTimes(process, start, end, kernel, user) } != 0;
+    is_known.then(|| u64::from(start.dwHighDateTime) << 32 | u64::from(start.dwLowDateTime))
 }
 
 /// What the taskbar starts if the user pins this window.
@@ -148,18 +178,15 @@ pub fn starts_with(window: isize) -> String {
 }
 
 fn program_of(process: u32) -> Option<PathBuf> {
+    with_process(process, program_of_open)
+}
+
+fn program_of_open(process: HANDLE) -> Option<PathBuf> {
     let mut name = [0_u16; 1024];
     let mut length = name.len() as u32;
     let is_known = unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
-        if process.is_null() {
-            return None;
-        }
         let name = name.as_mut_ptr();
-        let is_known =
-            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, name, &mut length) != 0;
-        CloseHandle(process);
-        is_known
+        QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, name, &mut length) != 0
     };
     is_known.then(|| String::from_utf16_lossy(&name[..length as usize]).into())
 }
@@ -347,20 +374,20 @@ pub fn cores() -> Cores {
     Cores { idle, all }
 }
 
-/// Ends a process without a warning, like a crash.
-pub fn kill(process: u32) {
-    assert!(try_to_kill(process), "there's no such process");
-}
-
-/// The same for one that may be gone by now. After this, it has no window any more.
-pub fn try_to_kill(process: u32) -> bool {
+/// Ends a process without a warning, like a crash. It may be gone by now, and somebody else can have its number.
+/// After this, it has no window any more.
+pub fn try_to_kill((process, start): Process) -> bool {
     unsafe {
-        let process = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, process);
+        let looking = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+        let process = OpenProcess(looking | PROCESS_TERMINATE, 0, process);
         if process.is_null() {
             return false;
         }
-        let is_killed = TerminateProcess(process, 1) != 0;
-        WaitForSingleObject(process, 60_000);
+        let is_it = start_of(process) == Some(start);
+        let is_killed = is_it && TerminateProcess(process, 1) != 0;
+        if is_it {
+            WaitForSingleObject(process, 60_000);
+        }
         CloseHandle(process);
         is_killed
     }

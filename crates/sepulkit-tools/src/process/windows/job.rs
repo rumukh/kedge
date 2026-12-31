@@ -77,9 +77,9 @@ const MOST_RELATIVES: usize = 10_000;
 /// All processes of one program. They end when this is dropped.
 pub struct Family {
     job: Job,
-    /// The number of the program itself. Its owner keeps a handle to it, so no other process gets
-    /// that number.
-    main: Option<usize>,
+    /// The number of the program itself, and when it was created. Its owner keeps a handle to it, so no
+    /// other process gets that number.
+    main: Option<(usize, u64)>,
     /// The value of [`MARK`], as it's in the memory of the processes.
     mark: Vec<u8>,
     /// Nothing older can belong to it.
@@ -185,8 +185,14 @@ impl Family {
 
     /// Call this with the program itself, before it runs.
     pub fn add(&mut self, process: &OwnedHandle) -> io::Result<()> {
-        self.main = basic_information(process).map(|info| info.UniqueProcessId);
+        self.know(process);
         self.job.add(process)
+    }
+
+    /// This is the program itself. What it starts is recognised by that.
+    pub fn know(&mut self, process: &OwnedHandle) {
+        let id = basic_information(process).map(|info| info.UniqueProcessId);
+        self.main = id.zip(created(process));
     }
 
     /// From now on it may start others.
@@ -267,7 +273,12 @@ impl Family {
     /// Whether a process that was created outside of the job still belongs to the program.
     fn is_ours(&self, created_: u64, info: &PROCESS_BASIC_INFORMATION) -> Option<bool> {
         let parent = info.InheritedFromUniqueProcessId;
-        if self.main == Some(parent) || self.relatives.contains_key(&parent) {
+        // We have all of these open, so their numbers belong to nobody else. But before that, somebody else may
+        // have had one of them and left this process behind.
+        let main = self.main.filter(|(id, _)| *id == parent);
+        let relative = || self.relatives.get(&parent).and_then(created);
+        let since = main.map(|(_, created)| created).or_else(relative);
+        if since.is_some_and(|since| since <= created_) {
             return Some(true);
         }
         if let Some(process) = open(parent, LOOKING)
@@ -358,7 +369,7 @@ impl Family {
             has_job: it.job.is_some(),
         });
         Parts {
-            main: self.main,
+            main: self.main.map(|(id, _)| id),
             mark: self.mark.clone(),
             begun: self.begun,
             past: self.past,
@@ -388,7 +399,8 @@ impl Family {
         // Not before everything is there, because dropping it ends all of them.
         Ok(Family {
             job,
-            main: parts.main,
+            // Whoever unpacks this knows more about it, see `know`.
+            main: parts.main.map(|id| (id, 0)),
             mark: parts.mark,
             begun: parts.begun,
             strays,
@@ -711,4 +723,49 @@ fn read(process: &OwnedHandle, at: usize, size: usize) -> Option<Vec<u8>> {
 
 fn contains(bytes: &[u8], part: &[u8]) -> bool {
     bytes.windows(part.len()).any(|window| window == part)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        os::windows::process::CommandExt,
+        process::{Child, Command, Stdio},
+    };
+
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    use super::*;
+
+    /// It has ended, and has left another one behind.
+    fn gone() -> Child {
+        let mut gone = Command::new("cmd");
+        gone.args(["/d", "/c", "start /b ping -n 60 127.0.0.1"]);
+        gone.stdin(Stdio::null()).stdout(Stdio::null());
+        gone.stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+        let mut gone = gone.spawn().unwrap();
+        gone.wait().unwrap();
+        gone
+    }
+
+    /// Windows soon gives the number of a process to another one. If that's a program of ours, what the last
+    /// owner has left behind still isn't.
+    #[test]
+    fn nobody_inherits_the_children_of_another_process() {
+        let last = gone();
+        let process = last.as_handle().try_clone_to_owned().unwrap();
+        let family = |created: u64| {
+            let mut family = Family::new(&mut Variables::default()).unwrap();
+            // However long all this takes.
+            family.begun -= Duration::from_secs(60);
+            family.main = Some((last.id() as usize, created));
+            family
+        };
+        let mut stranger = family(file_time(SystemTime::now()));
+        assert_eq!(stranger.look_for_strays(false), 0);
+        drop(stranger);
+
+        let mut own = family(created(&process).unwrap());
+        assert_ne!(own.look_for_strays(false), 0, "the last one has ended them");
+        assert!(own.end());
+    }
 }

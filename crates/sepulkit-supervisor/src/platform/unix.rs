@@ -199,6 +199,17 @@ pub fn free_space(folder: &Path) -> io::Result<u64> {
     Ok(disk.f_bavail * disk.f_frsize)
 }
 
+/// Not needed here: no process has to be created asleep.
+pub struct Leftovers;
+
+impl Leftovers {
+    pub fn of(_host: &Process) -> Self {
+        Self
+    }
+
+    pub fn end(&self) {}
+}
+
 /// A scope of systemd for each host, if systemd looks after Sepulkit.
 ///
 /// So hosts have control groups of their own, and nothing of them is in the one of the service.
