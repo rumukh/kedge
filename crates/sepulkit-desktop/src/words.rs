@@ -133,6 +133,13 @@ pub fn first_line(text: &str, most: usize) -> String {
     }
 }
 
+/// The first letter of a sentence is a large one.
+pub fn at_the_start(text: &str) -> String {
+    let mut letters = text.chars();
+    let first = letters.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(letters).collect()
+}
+
 /// Ends it like a sentence, if it doesn't already.
 pub fn sentence(text: &str) -> String {
     let text = text.trim_end();

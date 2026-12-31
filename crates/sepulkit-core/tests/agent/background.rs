@@ -1045,8 +1045,8 @@ fn a_failure_of_an_automation_holds_up_only_its_own() {
     }
 }
 
-/// Somebody clicks on "Send it now" for a prompt of an automation. If they lose their right later, it isn't
-/// about that. But if they give it other words, they answer for these.
+/// Somebody clicks on "Send it before the next step instead" for a prompt of an automation. If they lose their
+/// right later, it isn't about that. But if they give it other words, they answer for these.
 #[test]
 fn whoever_only_wants_it_now_does_not_answer_for_it() {
     let (owner, other) = (GrantId(Uuid::from_u128(1)), GrantId(Uuid::from_u128(2)));

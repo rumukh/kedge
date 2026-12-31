@@ -874,7 +874,7 @@ impl Pane {
         turn.is_some_and(|turn| {
             // The end of a command wakes the agent, and only the automation knows whose that was.
             let is_note = turn.message.origin.kind == MessageKind::SystemNotification;
-            waiting::is_for_run(&turn.message)
+            crate::waiting::is_for_run(&turn.message)
                 || is_note && automations::is_at_work_in(self.host(cx), &self.key.session)
         })
     }

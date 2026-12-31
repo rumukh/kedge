@@ -308,8 +308,8 @@ async fn a_server_outlives_the_run_that_has_started_it() {
     }
 }
 
-/// Its prompt waits behind a turn of the user. They click on "Send it now instead", or change it. It's still
-/// a run after that, with everything that belongs to one.
+/// Its prompt waits behind a turn of the user. They click on "Send it before the next step instead", or
+/// change it. It's still a run after that, with everything that belongs to one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_waiting_run_stays_one_whatever_the_user_changes() {
     let rig = Rig::new();
