@@ -671,7 +671,8 @@ mod tests {
         assert_eq!(shown["_meta"], expected);
     }
 
-    /// The user has clicked on "Send it now instead". So it's their decision that something else stops for it.
+    /// The user has clicked on "Send it before the next step instead". So it's their decision that something
+    /// else stops for it.
     #[test]
     fn the_user_can_want_the_prompt_of_an_agent_now() {
         let read = || {
@@ -744,7 +745,7 @@ mod tests {
                 texts.map(str::to_owned).collect::<Vec<_>>()
             };
 
-            // "Send it now" sends what the client has seen.
+            // Whoever only changes when it comes sends what the client has seen.
             let same = change(&|_| {});
             assert_eq!(same.message, waiting.message);
             assert_eq!(shown(&same), shown_first);

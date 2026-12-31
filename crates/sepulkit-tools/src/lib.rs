@@ -33,7 +33,7 @@ mod trust;
 
 pub use access::{Access, Ended, Program, Reach};
 use automations::KnownAutomations;
-pub use automations::{AutomationCall, AutomationEffect, Automations};
+pub use automations::{AutomationCall, AutomationEffect, Automations, WorkCall};
 use edit::{Edit, Write};
 use files::Permit;
 pub use process::{Thing, ThingRef};

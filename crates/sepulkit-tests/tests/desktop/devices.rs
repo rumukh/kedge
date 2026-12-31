@@ -118,6 +118,19 @@ pub const ALL: &[Test] = &[
             assert!(pair.laptop.ledger().is_empty());
         });
     }),
+    ("a_device_that_comes_late_shows_its_own_folders", || {
+        in_the_background(async || {
+            let pair = pair_with_home().await;
+            pair.line.set(Weather::Gone);
+            let home = pair.laptop.project().with_file_name("home");
+            fs::create_dir_all(home.join("only-here")).unwrap();
+            let variables = ["USERPROFILE", "HOME"].map(|name| (name, home.as_os_str()));
+            let part = Part::start_with(&pair.laptop, "devices/late", &variables);
+            pair.laptop.wait_for_file("waits");
+            pair.line.set(Weather::Fine);
+            part.finish();
+        });
+    }),
     ("trust_only_waits_with_a_prompt", || {
         in_the_background(async || {
             let pair = pair_with_home().await;
@@ -318,6 +331,7 @@ pub fn play(part: &str) {
         "devices/arrive" => play_with(see_them_arrive),
         "devices/begin" => play_with(begin_there),
         "devices/along" => play_with(take_along),
+        "devices/late" => play_with(look_before_it_answers),
         "devices/trust" => play_with(trust_without_it),
         "devices/rights" => play_with(give_rights),
         "devices/begun" => play_with(see_it_begin),
@@ -610,6 +624,21 @@ async fn until_folders(app: &mut Driver, count: usize) {
         assert!(has_time, "there aren't {count} folders");
         app.wait(Duration::from_millis(5)).await;
     }
+}
+
+/// The user is faster than the first connection to the device, so nobody here knows yet where its user is at
+/// home.
+async fn look_before_it_answers(app: &mut Driver) {
+    app.until_pane("page for the first session", |pane, _| pane.is_new())
+        .await;
+    app.press("ctrl-shift-n");
+    app.until_pane("page for the server", is_on("server")).await;
+    app.until_it("a missing device", |frame, cx| !is_there(frame, cx))
+        .await;
+    app.picture("waits");
+    tell_the_rig("waits");
+    until_folders(app, 3).await;
+    app.picture("there");
 }
 
 /// Goes there from the home folder, and trusts it.

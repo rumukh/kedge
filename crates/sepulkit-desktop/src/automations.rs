@@ -134,7 +134,7 @@ pub fn last_result(host: &Host, runs: &Runs) -> Option<String> {
 
 /// The same where only this says which run it is. If there's no result, it's when that was.
 pub fn result_or_time(host: &Host, session: &Entry, now: &Zoned) -> String {
-    let time = || at_the_start(&when::moment(session.started, now));
+    let time = || words::at_the_start(&when::moment(session.started, now));
     result(host, session).unwrap_or_else(time)
 }
 
@@ -355,13 +355,6 @@ pub fn said(text: &str) -> String {
     let end = text.find("exit code").unwrap_or(text.len());
     let (own, printed) = text.split_at(end);
     words::curly(own) + printed
-}
-
-/// The first letter of a sentence is a large one.
-fn at_the_start(text: &str) -> String {
-    let mut letters = text.chars();
-    let first = letters.next().into_iter().flat_map(char::to_uppercase);
-    first.chain(letters).collect()
 }
 
 impl About {
@@ -731,7 +724,7 @@ impl Last {
         Some(Self {
             text: match what.is_empty() {
                 true => format!("The last run was {at}."),
-                false => format!("{}: {what}", at_the_start(&at)),
+                false => format!("{}: {what}", words::at_the_start(&at)),
             },
             session: session.map(|session| session.key.clone()),
         })

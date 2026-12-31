@@ -271,6 +271,7 @@ fn why_ask(target: &Path, place: &Workplace, own_settings: &OwnSettings) -> Opti
         language: Language::Bash,
         folder: &session,
         automation: &|_, _, _, _| None,
+        work: &|_, _, _| None,
     };
     (!may_change(target, &situation)).then(|| {
         let target = quote(&target.display().to_string());

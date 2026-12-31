@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::{
-    AutomationEffect, Automations, Thing, ThingRef,
+    AutomationEffect, Automations, Thing, ThingRef, WorkCall,
     edit::{Edit, Write as WriteFile},
     read::Read,
     testing::{Session, at, link_folder, text, write_program},
@@ -305,6 +305,11 @@ impl Automations for Fake {
             look: look.map(|look| (look, call.folder.into())),
         }
     }
+
+    fn why_ask_for_work(&self, call: &WorkCall) -> Option<String> {
+        let is_free = call.session.is_some() && call.arguments[1] == "free";
+        is_free.then(|| "Nothing asks you there.".into())
+    }
 }
 
 /// The host runs it again and again, and nobody checks it any more.
@@ -373,6 +378,31 @@ fn a_command_that_looks_first_is_checked_like_all_others() {
         place.trusted = false;
         let expected = "This folder isn't trusted.\nIt goes on for ever.";
         assert_eq!(ask(add, &place), expected);
+    }
+}
+
+/// Only the host knows what the user has allowed there.
+#[test]
+fn work_for_an_agent_that_asks_nobody_is_a_question() {
+    for shell in shells() {
+        let session = Session::new();
+        let mut place = session.place(&shell);
+        let ask = |command: &str, place: &Workplace| {
+            let checked = shell.check(&json!({ "command": command }), place).unwrap();
+            checked.needs_approval
+        };
+        let [free, other] = ["free", "other"].map(|it| format!("sepulkit prompt {it} 'Go on'"));
+        let unknown = "This is about other agents, and Sepulkit can't check it.";
+        assert_eq!(ask(&other, &place).unwrap(), unknown);
+        Commands::new(&shell).tell_check(Arc::new(Fake));
+        assert_eq!(ask(&free, &place).unwrap(), "Nothing asks you there.");
+        assert_eq!(ask(&other, &place), None);
+        // They have to agree in any case there, and to this, too.
+        place.trusted = false;
+        let untrusted = "This folder isn't trusted.";
+        let expected = format!("{untrusted}\nNothing asks you there.");
+        assert_eq!(ask(&free, &place).unwrap(), expected);
+        assert_eq!(ask(&other, &place).unwrap(), untrusted);
     }
 }
 

@@ -61,9 +61,13 @@ impl Pane {
             )
         } else {
             match self.when_of_enter(cx) {
-                When::Now => "Enter tells the agent now, Alt+Enter after this turn",
+                // No model can take it at once while it's thinking or writing.
+                When::Now => {
+                    "Enter tells the agent before its next step, Alt+Enter after this turn"
+                }
                 When::Later => {
-                    "An automation is at work. Enter tells the agent after this turn, Alt+Enter now"
+                    "An automation is at work. Enter tells the agent after this turn, Alt+Enter \
+                     before its next step"
                 }
             }
             .into()
@@ -78,11 +82,22 @@ impl Pane {
     pub(super) fn composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         // Before the host is there, nobody knows which ones there are.
         let has_models = !self.host(cx).models.is_empty();
+        // If there's little room, its name gets shorter, and then the buttons get a line of their own.
         let model = div()
             .relative()
+            .flex_1()
+            .min_w(cx.space(4.0))
+            .flex()
             .children(self.model_menu(cx))
             .children(has_models.then(|| self.model_button(cx)));
-        let send = self.send_buttons(cx);
+        let send = div()
+            .ml_auto()
+            .max_w_full()
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            .gap(cx.space(0.35))
+            .children(self.send_buttons(cx));
         let add = Button::new("add")
             .ghost()
             .small()
@@ -111,12 +126,12 @@ impl Pane {
                     .px(cx.space(0.5))
                     .pb(cx.space(0.5))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(cx.space(0.35))
                     .child(add)
                     .child(model)
-                    .child(div().flex_1())
-                    .children(send),
+                    .child(send),
             )
     }
 
@@ -147,6 +162,8 @@ impl Pane {
             .label(label)
             .dropdown_caret(true)
             .disabled(self.is_locked())
+            .flex_shrink(1.0)
+            .min_w_0()
             .tooltip(tip("Choose the model", &commands::ChooseModel))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_models(window, cx)))
     }
@@ -198,13 +215,16 @@ impl Pane {
         if let Some(change) = change {
             return vec![stop, change];
         }
-        let (now, later) = (now.label("Send now"), later.label("After this turn"));
+        let (now, later) = (
+            now.label("Before the next step"),
+            later.label("After this turn"),
+        );
         let when_done = "The agent gets it when it's done";
         // The highlighted one does the same as Enter. Both always stay where they are, because the turn of an
         // automation may begin just before a click.
         let (later, now) = match self.when_of_enter(cx) {
             When::Later => {
-                let stops = "This stops the automation, and the agent gets it at once";
+                let stops = "This stops the automation, and the agent gets it before its next step";
                 let later = later.primary().tooltip(format!("{when_done}  Enter"));
                 (
                     later,
