@@ -53,10 +53,10 @@ pub fn find(
                 // The session is in the user's home folder.
                 continue;
             }
-            if folder.is_trusted {
-                places.push((place, Owner::Project));
-            } else if files::is_there(folder.path, name) {
-                leave_out(place, Reason::NotTrusted);
+            match project.leaves_out(folder) {
+                None => places.push((place, Owner::Project)),
+                Some(reason) if files::is_there(folder.path, name) => leave_out(place, reason),
+                Some(_) => {}
             }
         }
     }

@@ -39,7 +39,10 @@ use super::{
 };
 use crate::{
     names,
-    session::allow_all::{AllowAll, InRuns, Kind, Runs},
+    session::{
+        allow_all::{AllowAll, InRuns, Kind, Runs},
+        sent::SentFrom,
+    },
 };
 
 /// Nobody has so many. If there are more, an agent has gone wild.
@@ -215,6 +218,9 @@ pub struct Automation {
     rest: Option<(u64, Reached)>,
     #[serde(default, skip_serializing_if = "InRuns::is_empty")]
     pub allow_all: InRuns,
+    /// If an agent has chosen the folder for its runs, and it isn't in the user's project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_from: Option<SentFrom>,
     /// Maybe nobody was asked about its command, because the user trusted the folder.
     #[serde(default)]
     pub needs_trust: bool,
@@ -236,6 +242,9 @@ pub struct Lost {
     /// Where its agent has worked. `None` if nobody knows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
+    /// The same as for a session, see [`Marks`](crate::session::summary::Marks::sent_from).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_from: Option<SentFrom>,
 }
 
 /// A run whose agent has set up something for later by itself. Its automation has no payer and never gets one:
@@ -521,8 +530,8 @@ pub enum Whereabouts {
     InArchive,
     /// They had, and a reminder has brought it back.
     BroughtBack,
-    /// They have deleted it. Its agent has worked in this folder, if somebody still knows that.
-    Nowhere(Option<PathBuf>),
+    /// They have deleted it.
+    Nowhere(Lost),
 }
 
 impl Event {
@@ -561,6 +570,8 @@ pub struct New {
     /// Without one, it's as if the user had said it.
     pub work: Option<PromptId>,
     pub chain: Option<Chain>,
+    /// See [`Automation::sent_from`].
+    pub sent_from: Option<SentFrom>,
     pub needs_trust: bool,
     /// What its command has printed just now. `None` if it didn't have to look.
     pub printed: Option<String>,
@@ -949,6 +960,7 @@ impl Machine {
             costs: BTreeMap::new(),
             chain: new.chain,
             allow_all: InRuns::default(),
+            sent_from: new.sent_from,
             needs_trust: new.needs_trust,
             is_over: false,
             is_hidden: false,
@@ -1156,9 +1168,11 @@ impl Automation {
         let repeats = self.definition.enabled && !once;
         let was_away = self.is_in_archive() || self.is_brought_back();
         self.is_away = *to == Whereabouts::InArchive && !once;
-        if let Whereabouts::Nowhere(folder) = to {
+        if let Whereabouts::Nowhere(now) = to {
             let lost = self.lost.get_or_insert_default();
-            lost.folder = folder.clone().or(lost.folder.take());
+            if now.folder.is_some() {
+                lost.clone_from(now);
+            }
         }
         match to {
             Whereabouts::InArchive if repeats || was_away => self.stop(ARCHIVED.into()),
@@ -2013,6 +2027,7 @@ impl Automation {
         self.modified = now;
         self.by = new.by;
         self.chain = new.chain;
+        self.sent_from = new.sent_from;
         self.needs_trust = new.needs_trust;
         let has_changed = |what: fn(&Plan, &Plan) -> bool| {
             let before = before.as_ref();

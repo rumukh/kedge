@@ -5,7 +5,11 @@
 //! same automation. So the owner hears what the change was made from, and if that's outdated, it's
 //! made once more.
 
-use std::{env, path::PathBuf, sync::Arc};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use ahp_types::{
     actions::{AutomationCreateRequestedAction, AutomationUpdateRequestedAction, StateAction},
@@ -32,7 +36,7 @@ use crate::{
     host::Host,
     models, names,
     rpc::Fault,
-    session::{Job, chain::Wish, run::About},
+    session::{Job, chain::Wish, run::About, sent::SentFrom},
 };
 
 const IN_ARCHIVE: &str = "Its session is archived. Take it out of the archive first.";
@@ -224,6 +228,7 @@ impl Who {
         name_session(host, &mut definition).await?;
         let plan = Plan::read(&definition).map_err(Fault::invalid)?;
         let folder = self.check(host, &plan).await?;
+        let sent_from = self.sent_from(host, &plan, &folder).await;
         // Once more after a lost connection, there's no need to look again. That may have been because of a
         // restart, and the host only answers this once it has read all of them.
         let is_known = host.automations.find(id).await.is_some();
@@ -253,6 +258,7 @@ impl Who {
             from,
             from_runs_of,
             allow_all,
+            sent_from,
             needs_trust,
             printed: printed.clone(),
             pauses: false,
@@ -304,6 +310,10 @@ impl Who {
                 true => Some(self.check(host, &plan).await?),
                 false => None,
             };
+            let sent_from = match &folder {
+                Some(folder) if is_elsewhere => self.sent_from(host, &plan, folder).await,
+                _ => known.sent_from.clone(),
+            };
             let mut needs_trust = known.needs_trust;
             let mut printed = None;
             if let (Some(look), Some(folder)) = (&plan.look, folder)
@@ -337,6 +347,7 @@ impl Who {
                 from: known.from.clone(),
                 from_runs_of: None,
                 allow_all: None,
+                sent_from,
                 needs_trust,
                 printed: printed.clone(),
                 pauses: update.changes.enabled == Some(false),
@@ -387,6 +398,17 @@ impl Who {
             extra.zone = Some(of_session.unwrap_or_else(own));
         }
         extra.put_into(definition);
+    }
+
+    /// See [`Automation::sent_from`]. If it goes on in a session, that one knows it.
+    async fn sent_from(&self, host: &Arc<Host>, plan: &Plan, folder: &Path) -> Option<SentFrom> {
+        let agent = self.about.as_ref()?.session.clone();
+        if let Place::Session(_) = plan.place {
+            return None;
+        }
+        let (host, folder) = (host.clone(), folder.to_owned());
+        let found = spawn_blocking(move || host.sent_from(Some(&agent), &folder));
+        found.await.unwrap_or_else(|_| Some(SentFrom::default()))
     }
 
     /// Whether what the automation needs is there now. Returns the folder in which it works.

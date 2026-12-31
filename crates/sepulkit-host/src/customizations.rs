@@ -27,8 +27,8 @@ pub fn show(prompt: &SystemPrompt) -> Vec<Customization> {
     for left_out in &prompt.left_out {
         let (path, is_rule) = (&left_out.path, is_rule(&left_out.path));
         match &left_out.reason {
-            Reason::NotTrusted if is_rule => folders.add_rule(path, false),
-            Reason::NotTrusted => folders.of_skills(path).enabled = false,
+            Reason::NotTrusted | Reason::NotChosen if is_rule => folders.add_rule(path, false),
+            Reason::NotTrusted | Reason::NotChosen => folders.of_skills(path).enabled = false,
             Reason::Problem(problem) => {
                 let folder = match is_rule {
                     true => folders.of_rules(path),
@@ -193,7 +193,7 @@ mod tests {
                 left_out("user/skills/fry/SKILL.md", problem("It's empty.")),
                 left_out("user/skills", problem("There are too many.")),
                 left_out("work/AGENTS.md", Reason::NotTrusted),
-                left_out("work/.agents/skills", Reason::NotTrusted),
+                left_out("work/.agents/skills", Reason::NotChosen),
                 left_out("more/AGENTS.md", Reason::Replaced(path("user/AGENTS.md"))),
             ],
         };

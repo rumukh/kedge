@@ -276,6 +276,7 @@ impl World {
             allow_all: None,
             work: None,
             chain: None,
+            sent_from: None,
             needs_trust: false,
             printed: extra.look.is_some().then(|| self.prints.clone().unwrap()),
             pauses: false,
@@ -353,6 +354,7 @@ impl World {
             allow_all: None,
             work: None,
             chain: None,
+            sent_from: None,
             needs_trust: false,
             printed: is_new.then(|| self.prints.clone().unwrap()),
         }
@@ -1565,7 +1567,7 @@ fn what_a_reminder_has_brought_back_can_go_once_more() {
     assert!(world.one().definition.enabled && world.one().problem.is_none());
 
     let mut world = brought_back();
-    world.move_to(Whereabouts::Nowhere(None));
+    world.move_to(Whereabouts::Nowhere(Lost::default()));
     assert_eq!(world.one().problem.as_deref(), Some(DELETED));
 }
 
@@ -2338,10 +2340,17 @@ fn what_only_comes_once_does_not_get_lost_with_its_session() {
             in_session(extra);
             (extra.once, extra.look) = (true, looks.then(|| "is-it-through".into()));
         });
-        let folder = PathBuf::from("/work");
+        // An agent had chosen that folder, and it's still no choice of the user.
+        let sent_from = SentFrom {
+            folder: Some("/shop".into()),
+        };
+        let lost = Lost {
+            folder: Some("/work".into()),
+            sent_from: Some(sent_from),
+        };
         world.is_deleted = true;
         world.never_looks = Some(DELETED.into());
-        world.move_to(Whereabouts::Nowhere(Some(folder.clone())));
+        world.move_to(Whereabouts::Nowhere(lost.clone()));
         assert!(world.one().definition.enabled);
         world.go_on(SignedDuration::from_hours(3));
         let it = world.one();
@@ -2351,12 +2360,7 @@ fn what_only_comes_once_does_not_get_lost_with_its_session() {
         assert_eq!(run.missing.as_deref(), Some(NOWHERE));
         let problem = if looks { DELETED } else { NOWHERE };
         assert_eq!(it.problem.as_deref(), Some(problem));
-        assert_eq!(
-            it.lost,
-            Some(Lost {
-                folder: Some(folder)
-            })
-        );
+        assert_eq!(it.lost, Some(lost));
         world.take_up(&run);
         world.go_on(SignedDuration::from_mins(10));
         assert_eq!(world.talks.len(), 1);

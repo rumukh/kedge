@@ -663,11 +663,13 @@ impl Open {
     /// Finds what else counts where a call is at work, with what the agent knows by now.
     fn instructions(&self) -> Arc<FindInstructions> {
         let (folder, known) = (self.folder.clone(), self.agent.agent().known_instructions());
+        let sent_from = self.marks.sent_from.clone();
         // A command can go on for longer than its host.
         let host = Arc::downgrade(&self.host);
         Arc::new(move |places| {
-            let host = host.upgrade();
-            host.map_or_else(Vec::new, |host| host.instructions(&folder, places, &known))
+            host.upgrade().map_or_else(Vec::new, |host| {
+                host.instructions(&folder, sent_from.as_ref(), places, &known)
+            })
         })
     }
 
@@ -827,7 +829,8 @@ impl Open {
         self.has_old_instructions = false;
         self.is_folder_missing = !self.is_far && !self.folder.is_dir();
         let folder = (!self.is_far).then_some(&*self.folder);
-        let prompt = self.host.system_prompt(folder);
+        let sent_from = self.marks.sent_from.as_ref();
+        let prompt = self.host.system_prompt(folder, sent_from);
         let shown = customizations::show(&prompt);
         self.agent.set_setup(self.host.setup(Some(prompt)));
         shown
@@ -847,7 +850,8 @@ impl Open {
         }
     }
 
-    /// Moves the agent to this folder. It gets the instructions that are there.
+    /// Moves the agent to this folder. It gets the instructions that are there. Only the user can want that,
+    /// so they vouch for them.
     pub fn enter(&mut self, folder: PathBuf) -> Result<Accepted, Trouble> {
         if !self.save_again() {
             return Err(self.refuse_for_now().into());
@@ -858,12 +862,13 @@ impl Open {
         if self.agent.agent().turn().is_some() {
             return Err(Refusal::Busy.into());
         }
-        let prompt = self.host.system_prompt(Some(&folder));
+        let prompt = self.host.system_prompt(Some(&folder), None);
         let customizations = customizations::show(&prompt);
         let setup = self.host.setup(Some(prompt));
         let output = self.agent.move_to(now(), folder.clone(), setup);
         // Even if it isn't saved yet, the agent is there from now on.
         self.marks.project = Some(summary::project_of(&folder));
+        self.marks.sent_from = None;
         self.marks_have_changed();
         self.folder = folder;
         self.is_folder_missing = false;

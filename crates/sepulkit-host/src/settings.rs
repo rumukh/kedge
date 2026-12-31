@@ -273,10 +273,9 @@ impl Remembered {
         self.lock().trusted_folder(folder).is_some()
     }
 
-    /// Whether they've said that about this very folder, and not only about one above it.
-    pub fn is_trusted_itself(&self, folder: &Path) -> bool {
-        let is_same = |it: &PathBuf| is_within(folder, it) && is_within(it, folder);
-        self.lock().trusted_folders.iter().any(is_same)
+    /// Those about which they've said that.
+    pub fn trusted_folders(&self) -> Vec<PathBuf> {
+        self.lock().trusted_folders.clone()
     }
 
     /// See [`Memory::trusted_folder`].
@@ -464,8 +463,6 @@ mod tests {
         assert_eq!(again.get(), remembered.get());
         assert!(again.is_trusted(&trusted));
         assert!(again.is_trusted(&trusted.join("src")));
-        assert!(again.is_trusted_itself(&trusted));
-        assert!(!again.is_trusted_itself(&trusted.join("src")));
         assert!(!again.is_trusted(trusted.parent().unwrap()));
         let mut sibling = trusted.clone().into_os_string();
         sibling.push("-other");

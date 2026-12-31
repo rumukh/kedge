@@ -58,12 +58,17 @@ pub fn find(
                     // The session is in Sepulkit's own folder.
                     break;
                 }
-                if folder.is_trusted {
-                    if search.look_at(path, Owner::Project) {
-                        break;
+                let is_settled = match project.leaves_out(folder) {
+                    None => search.look_at(path, Owner::Project),
+                    Some(reason) => {
+                        let is_there = files::is_there(folder.path, name);
+                        if is_there {
+                            search.leave_out(path, reason);
+                        }
+                        is_there
                     }
-                } else if files::is_there(folder.path, name) {
-                    search.leave_out(path, Reason::NotTrusted);
+                };
+                if is_settled {
                     break;
                 }
             }
@@ -81,8 +86,11 @@ pub fn on_the_way(
     known: &BTreeSet<String>,
 ) -> Vec<OnTheWay> {
     let is_trusted = situation.is_trusted;
-    // The system prompt has looked everywhere from the session's folder upwards.
-    let is_elsewhere = |folder: &&Path| !situation.folder.starts_with(folder) && is_trusted(folder);
+    let project = Project::new(situation);
+    // The system prompt has looked at these. If the project isn't the user's, it says nothing about them.
+    let is_own = |folder: &Path| project.folders.iter().any(|it| it.path == folder);
+    let is_in_prompt = |folder: &Path| project.is_users && is_own(folder);
+    let is_elsewhere = |folder: &&Path| !is_in_prompt(folder) && is_trusted(folder);
     // Each folder comes before those in it.
     let folders: BTreeSet<&Path> = places
         .iter()
@@ -98,19 +106,27 @@ pub fn on_the_way(
             there.extend(path.filter(|it| !is_known(it)).map(|path| (folder, path)));
         }
     }
+    // What's above a repository isn't about what's in there.
+    let is_about = |folder: &Path, place: &Path| {
+        let is_in_same = |top: &Path| folder.starts_with(top);
+        place.starts_with(folder) && sepulkit_paths::checkout(place).is_none_or(is_in_same)
+    };
+    there.retain(|(folder, _)| places.iter().any(|it| is_about(folder, plain(it))));
     // Nearly always, it ends here.
     if there.is_empty() || !is_trusted(situation.folder) {
         return Vec::new();
     }
 
-    let project = Project::new(situation);
     let files = Files::new(project.trusted(), is_trusted);
     let told = find(user, &project, &files, &mut Vec::new());
     let mut texts: Vec<_> = told.into_iter().map(|it| (it.text, true)).collect();
+    let users_folder = project.users_folder(situation);
     let mut found = Vec::new();
     for (folder, path) in there {
-        let checkout = folder.ancestors().find(|it| files::is_there(it, ".git"));
-        let is_users = is_users(folder, checkout, situation, &project);
+        // If there's a clone in a folder that the user trusts, anybody can have written it.
+        let is_in_project = |users: &Path| sepulkit_paths::is_in_project(folder, users);
+        let is_users =
+            users_folder.is_some_and(is_in_project) || is_trusted_itself(folder, situation);
         let settled = OnTheWay {
             file: path.clone(),
             is_new: false,
@@ -125,7 +141,8 @@ pub fn on_the_way(
             continue;
         };
         // A stranger could send the agent to a file that's none of their business.
-        if !is_users && !file.starts_with(checkout.unwrap_or(folder)) {
+        let top = sepulkit_paths::checkout(folder).unwrap_or(folder);
+        if !is_users && !file.starts_with(top) {
             found.push(settled);
             continue;
         }
@@ -156,24 +173,16 @@ pub fn on_the_way(
     found
 }
 
-/// Whether what's in a folder is as good as the user's own words. `checkout` is the one that the folder is
-/// in. If there's a clone in a folder that the user trusts, anybody can have written it.
-fn is_users(
-    folder: &Path,
-    checkout: Option<&Path>,
-    situation: &Situation,
-    project: &Project,
-) -> bool {
-    let own = project.repository;
-    let is_in_project = match checkout {
-        Some(it) => own.is_some_and(|own| it == own || sepulkit_paths::belongs_to(it, own)),
-        // Without a repository, nobody knows where the project ends, except below the session's folder.
-        None => folder.starts_with(situation.folder),
-    };
-    // Or they've decided about exactly this one.
-    let top = checkout.unwrap_or(folder);
-    let mut inside = folder.ancestors().take_while(|it| it.starts_with(top));
-    is_in_project || inside.any(situation.is_trusted_itself)
+/// Whether the user trusts exactly this folder, or the repository that it's in, and not only a folder above.
+pub fn is_trusted_itself(folder: &Path, situation: &Situation) -> bool {
+    let checkout = sepulkit_paths::checkout;
+    let top = checkout(folder).unwrap_or(folder);
+    situation.trusted_folders.iter().any(|it| {
+        let is_around = folder.starts_with(it) && it.starts_with(top);
+        // This one may be a worktree of the one that they trust.
+        let is_same = || sepulkit_paths::is_in_project(folder, it) && checkout(it) == Some(it);
+        is_around || is_same()
+    })
 }
 
 /// Windows writes very long paths with a prefix, but not the folders that they're compared with.

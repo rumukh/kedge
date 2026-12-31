@@ -40,6 +40,7 @@ use super::{
     allow_all::SetUpIn,
     carry_out::Trouble,
     open::Open,
+    sent::SentFrom,
     summary::{self, RunOf, Unseen},
 };
 use crate::{
@@ -119,8 +120,9 @@ pub struct NewSession {
     pub was_in: Option<String>,
     /// Nobody has written anything there yet, so it goes by the clock of the automation.
     pub zone: String,
-    /// See [`Marks::chain`](super::summary::Marks::chain).
+    /// See [`Marks`](super::summary::Marks) for these two.
     pub chain: Option<Chain>,
+    pub sent_from: Option<SentFrom>,
 }
 
 /// The run of an automation that something in this session is for.
@@ -240,6 +242,7 @@ impl Actor {
         });
         let zone = new.as_ref().map(|new| new.zone.clone());
         let chain = new.as_ref().and_then(|new| new.chain);
+        let sent_from = new.as_ref().and_then(|new| new.sent_from.clone());
         let like = new.as_ref();
         let like = like.map(|new| {
             let host = &self.host;
@@ -255,6 +258,7 @@ impl Actor {
                 run: run.clone(),
                 zone: Some(new.zone),
                 chain,
+                sent_from: new.sent_from,
                 like: like.clone(),
                 ..Create::new(new.name, new.folder)
             });
@@ -290,6 +294,7 @@ impl Actor {
                 open.marks.run = Some(run);
                 open.marks.zone = open.marks.zone.take().or(zone);
                 open.marks.chain = open.marks.chain.or(chain);
+                open.marks.sent_from = open.marks.sent_from.take().or(sent_from);
                 open.take_along(like);
             }
             Some(_) => {}
