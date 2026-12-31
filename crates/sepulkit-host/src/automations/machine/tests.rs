@@ -4306,7 +4306,7 @@ fn a_single_one_never_ends_in_silence() {
         world
             .tell(Event::Add(Box::new(New { by, ..theirs })))
             .unwrap();
-        let mut changes = 0;
+        let (mut changes, mut known) = (0, HashMap::new());
         for _ in 0..60 {
             let what = dice.roll(4);
             world.prints = match what {
@@ -4399,6 +4399,18 @@ fn a_single_one_never_ends_in_silence() {
                         let is_waiting = it.definition.enabled && it.due.is_some();
                         let goes_on = is_waiting || it.is_busy() || it.is_over;
                         assert!(goes_on || it.problem.is_some(), "{about}: {it:?}");
+                        // When it stops, there's a session that says so, and somebody hears of it. Only whoever
+                        // takes a device's rights away knows what they do.
+                        let has_stopped =
+                            known.insert(id, it.problem.clone()).flatten() != it.problem;
+                        let is_theirs = [true, false].map(|own| Some(not_any_more(own)));
+                        let is_told = is_theirs.contains(&it.problem)
+                            || it.runs.iter().any(|run| {
+                                let talk = world.talks.get(&run.prompt);
+                                run.has_failed() && talk.is_some_and(|it| it.ended.is_some())
+                            });
+                        let is_fine = goes_on || !has_stopped || is_told;
+                        assert!(is_fine, "{about}: nobody hears of it: {it:?}");
                     }
                 }
             }
