@@ -219,6 +219,10 @@ impl Imports {
     }
 
     fn hear(&self, host: &Host, news: News) {
+        let is_look = matches!(
+            news,
+            News::Found { .. } | News::Failed { session: None, .. }
+        );
         match news {
             News::Found { list, imports } => {
                 let needed = list.sessions.iter().filter(|found| found.needs_import());
@@ -248,9 +252,7 @@ impl Imports {
                 problem,
             } => {
                 tracing::error!("couldn't look for sessions: {problem}");
-                let mut state = self.lock();
-                state.has_looked = true;
-                state.problems = vec![problem];
+                self.lock().problems = vec![problem];
             }
             News::Finished { round, has_all } => {
                 let mut state = self.lock();
@@ -271,6 +273,8 @@ impl Imports {
             let memory = host.remembered.get();
             state.choices = Some(host.choices.show(&memory, self.not_copied()));
         });
+        // Not before that, because whoever waits for the first look then goes by what clients know.
+        self.lock().has_looked |= is_look;
         self.changed.notify_all();
     }
 
@@ -285,7 +289,6 @@ impl Imports {
         let order = self.order();
         let listed = host.store.list();
         let mut state = self.lock();
-        state.has_looked = true;
         let listed = match listed {
             Ok(listed) => listed,
             Err(error) => {
