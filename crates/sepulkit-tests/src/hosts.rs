@@ -5,6 +5,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     path::Path,
+    process::Child,
 };
 
 /// Every host of a test writes its number into this file, inside the folder for the data, and when
@@ -61,16 +62,52 @@ impl Hosts {
     pub fn kill_all(&mut self, folder: &Path, program: &Path) -> usize {
         let hosts = read(folder);
         let new = hosts[self.dead.min(hosts.len())..].iter();
-        let alive = new.filter(|(number, start)| start_of(*number) == Some(*start));
-        let killed = alive.filter(|(number, _)| kill(*number, program)).count();
+        let killed = new.filter(|(number, start)| kill(*number, Some(*start), program));
+        let killed = killed.count();
         self.dead = hosts.len();
         killed
     }
 }
 
+/// Hosts are killed at any time, also while they create a process, and nobody else would wake that up. This
+/// ends it, but only what comes from this host. It has to have ended.
+pub fn tidy_up_after(host: &Child) {
+    #[cfg(windows)]
+    end_what_sleeps(std::os::windows::io::AsHandle::as_handle(host));
+    #[cfg(unix)]
+    let _ = host;
+}
+
+#[cfg(windows)]
+fn end_what_sleeps(host: std::os::windows::io::BorrowedHandle) {
+    for sleeper in sepulkit_contain::sleepers::left_by(host).unwrap() {
+        sleeper.end().unwrap();
+    }
+}
+
+/// What the hosts in this folder have left behind all the same. This only looks.
+#[cfg(windows)]
+pub fn left_behind(folder: &Path) -> Vec<sepulkit_contain::sleepers::About> {
+    let hosts = read(folder);
+    let is_theirs = |parent: u32, created: u64| {
+        let mut hosts = hosts.iter();
+        hosts.any(|(number, start)| *number == parent && *start <= created)
+    };
+    let orphans = sepulkit_contain::sleepers::orphans().unwrap().into_iter();
+    orphans
+        .filter(|it| is_theirs(it.parent, it.created))
+        .collect()
+}
+
 /// The number of the one that was started last.
 pub fn newest(folder: &Path) -> Option<u32> {
     read(folder).last().map(|(number, _)| *number)
+}
+
+/// Kills that one.
+pub fn kill_newest(folder: &Path, program: &Path) {
+    let (number, start) = *read(folder).last().expect("there's a host");
+    assert!(kill(number, Some(start), program), "it's gone already");
 }
 
 fn read(folder: &Path) -> Vec<(u32, u64)> {
@@ -86,18 +123,22 @@ fn read(folder: &Path) -> Vec<(u32, u64)> {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn start_of(process: u32) -> Option<u64> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::{
-        Foundation::FILETIME,
-        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
-    };
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     // SAFETY: It has no pointers.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process) };
     if handle.is_null() {
         return None;
     }
     // SAFETY: It's a valid handle, and nobody else closes it.
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    start_of_open(&unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn start_of_open(handle: &std::os::windows::io::OwnedHandle) -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
     let mut times = [FILETIME::default(); 4];
     let [start, end, kernel, user] = &mut times;
     // SAFETY: The handle is open, and each pointer is a place of its own for one result.
@@ -114,11 +155,12 @@ fn start_of(process: u32) -> Option<u64> {
     test_kill_process(process).is_ok().then_some(0)
 }
 
-/// Kills a process and waits until it's gone, but only if it runs this program.
+/// Kills a process and waits until it's gone, but only if it runs this program and was started at this time. The
+/// last one can only be missing if somebody has it open, so that nobody else gets its number.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-pub fn kill(process: u32, program: &Path) -> bool {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+pub fn kill(process: u32, start: Option<u64>, program: &Path) -> bool {
+    use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
@@ -131,6 +173,9 @@ pub fn kill(process: u32, program: &Path) -> bool {
     }
     // SAFETY: It's a valid handle, and nobody else closes it.
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    if start.is_some() && start_of_open(&handle) != start {
+        return false;
+    }
     let mut name = [0_u16; 1024];
     let mut length = name.len() as u32;
     // SAFETY: The handle is open, and `length` is the length of `name`.
@@ -146,15 +191,17 @@ pub fn kill(process: u32, program: &Path) -> bool {
         return false;
     }
     // SAFETY: The handle is open and has these rights.
-    unsafe {
+    let killed = unsafe {
         let killed = TerminateProcess(handle.as_raw_handle(), 1) != 0;
         WaitForSingleObject(handle.as_raw_handle(), 60_000);
         killed
-    }
+    };
+    end_what_sleeps(handle.as_handle());
+    killed
 }
 
 #[cfg(unix)]
-pub fn kill(process: u32, program: &Path) -> bool {
+pub fn kill(process: u32, _start: Option<u64>, program: &Path) -> bool {
     use rustix::{
         io::Errno,
         process::{Pid, Signal, kill_process},
@@ -210,5 +257,13 @@ mod tests {
         fs::write(folder.path().join(NUMBERS), line).unwrap();
         let program = std::env::current_exe().unwrap();
         assert_eq!(Hosts::default().kill_all(folder.path(), &program), 0);
+    }
+
+    /// After all other tests. Before we had this, 700 of them came together in three days.
+    #[test]
+    #[ignore = "on a computer where somebody works, they can be from anything"]
+    fn nothing_sleeps_that_nobody_can_wake_up() {
+        let orphans = sepulkit_contain::sleepers::orphans().unwrap();
+        assert!(orphans.is_empty(), "{orphans:#?}");
     }
 }

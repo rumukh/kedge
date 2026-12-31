@@ -578,6 +578,46 @@ fn whoever_is_killed_comes_back() {
     assert_eq!(rig.settle(&rig.first), host, "the host has stayed");
 }
 
+/// Only a process that has never run, and only if it's from this host. Everything else may be needed.
+#[cfg(windows)]
+#[test]
+fn what_a_host_could_not_wake_up_ends_with_it() {
+    use std::{os::windows::process::CommandExt, process::Command};
+    let rig = Rig::new();
+    let _supervisor = rig.start();
+    let host = rig.settle(&rig.first);
+    // This one sleeps, too, but it's from somebody else.
+    let mut other = Command::new("ping");
+    let mut other = other.creation_flags(0x0800_0004).spawn().unwrap();
+
+    fs::write(rig.place.folder.join("create"), "").unwrap();
+    let created = |what: &str| {
+        let words = rig.words(host).into_iter();
+        let start = format!("creates {what} ");
+        let mut found = words.filter_map(|it| Some(it.strip_prefix(&start)?.to_owned()));
+        found
+            .next()
+            .map(|it| serde_json::from_str::<Process>(&it).unwrap())
+    };
+    until("both are there", || created("awake").is_some());
+    let (asleep, awake) = (created("asleep").unwrap(), created("awake").unwrap());
+    // As long as the host is there, it could still wake that up.
+    sleep(Duration::from_millis(200));
+    assert!(platform::lives(&asleep) && platform::lives(&awake));
+
+    platform::kill(&host);
+    until("there's another host", || {
+        !platform::lives(&host) && rig.settle(&rig.first) != host
+    });
+    let lives = [asleep, awake].map(|it| platform::lives(&it));
+    platform::kill(&awake);
+    let is_other_there = other.try_wait().unwrap().is_none();
+    other.kill().unwrap();
+    other.wait().unwrap();
+    platform::kill(&asleep);
+    assert_eq!((lives, is_other_there), ([false, true], true));
+}
+
 #[test]
 fn there_is_only_one_supervisor() {
     let rig = Rig::new();

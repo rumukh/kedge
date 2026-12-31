@@ -35,6 +35,7 @@ rustix = { workspace = true, features = ["event", "fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 same-file.workspace = true
+sepulkit-contain.workspace = true
 windows-registry.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
