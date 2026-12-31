@@ -408,7 +408,8 @@ impl Chatting {
         let warning = work::describe_trust(link, talk).map(|it| format!("{it} {hint}"));
         let problems = work::describe_problems(link, talk);
         let allows_all = link.host().allows_all_in(&work::extra_of(link, talk));
-        let allowed = allows_all.then(|| allow_all::describe(link, talk, "/allow-all"));
+        let allowed = allows_all
+            .then(|| allow_all::describe(link, talk, |wish| format!("/allow-all {wish}")));
         let lines = missing
             .iter()
             .chain(&allowed)
@@ -819,7 +820,7 @@ impl Chatting {
                         .map_err(|_| "It's /allow-all, /allow-all off or /allow-all reset.")?,
                 };
                 allow_all::change(link, Some(&talk.session), wish.is_on()).await?;
-                let now = allow_all::describe(link, talk, "/allow-all");
+                let now = allow_all::describe(link, talk, |wish| format!("/allow-all {wish}"));
                 self.console.note(&now);
             }
             "sign-in" => {

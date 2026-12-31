@@ -10,7 +10,10 @@ use std::{
 };
 
 use ahp_types::{
-    actions::{AutomationCreateRequestedAction, AutomationUpdateRequestedAction, StateAction},
+    actions::{
+        AutomationCreateRequestedAction, AutomationRemovedAction, AutomationUpdateRequestedAction,
+        StateAction,
+    },
     state::{
         AutomationDefinition, AutomationDefinitionPatch, AutomationEntry, AutomationRunLifecycle,
         AutomationRunOrigin, AutomationRunSummary, MessageKind, SessionOrigin, SessionStatus,
@@ -487,6 +490,17 @@ async fn a_command_does_not_look_where_the_user_trusts_nothing_any_more() {
     let session = summary_of(&client, &talk_of(&run)).await;
     assert!(is(&session, SessionStatus::Error) && !is(&session, SessionStatus::IsRead));
     assert_eq!(rig.requests().len(), 0);
+    // If they let it go on right there, the agent has to know that nobody has looked.
+    let talk = talk_of(&run);
+    client.open(&talk, None).await;
+    let resume = json!({ "type": "chat/turnResume", "turnId": about(&run).turn });
+    act(&client, &talk.chat, resume).await;
+    is_good(&mut client, "news", &run).await;
+    let said = later::turn(&mut client, &talk, 1).await;
+    assert!(
+        said.contains("Run it yourself before you do anything else."),
+        "{said}"
+    );
     // The user says that it's fine all the same.
     let goes_on = AutomationDefinitionPatch {
         enabled: Some(true),
@@ -495,7 +509,7 @@ async fn a_command_does_not_look_where_the_user_trusts_nothing_any_more() {
     update(&client, "news", goes_on).await.unwrap();
     set_clock(&rig, &at("09:59:59"));
     ran(&mut client, "news", 2).await;
-    assert_eq!(rig.requests().len(), 1);
+    assert_eq!(rig.requests().len(), 2);
 }
 
 /// 96 notifications a day were too many for somebody.

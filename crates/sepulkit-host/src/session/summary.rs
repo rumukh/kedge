@@ -95,10 +95,19 @@ pub struct Marks {
     /// `None` if the session goes by what counts for all of them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_all: Option<AllowAll>,
+    /// What the user has said last about all runs of its automation. If that one goes away or changes while the
+    /// run is still at work, this counts here all the same. Only a no is saved, because by the time somebody
+    /// reads a yes, they may have said something else.
+    #[serde(skip_serializing_if = "is_no_refusal")]
+    pub allow_all_in_runs: Option<AllowAll>,
 }
 
 fn is_zero(count: &u32) -> bool {
     *count == 0
+}
+
+fn is_no_refusal(said: &Option<AllowAll>) -> bool {
+    said.is_none_or(|said| said.on)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

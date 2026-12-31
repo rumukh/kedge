@@ -277,7 +277,7 @@ async fn a_lost_answer_does_not_switch_it_on_again() {
 }
 
 /// As if the agent of this session did it.
-fn as_agent(session: &str, command: &mut Command) -> Done {
+pub fn as_agent(session: &str, command: &mut Command) -> Done {
     end(start(
         command.env(AGENT_MARK, "1").env(SESSION_MARK, session),
     ))

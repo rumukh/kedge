@@ -920,6 +920,10 @@ impl Actor {
         open.follow(&alive);
         self.taken_back.extend(open.take_back());
         // Before the agent goes on.
+        if open.marks.run.is_some() {
+            // Right after the start, nobody knows yet what the user has said about its automation.
+            open.host.automations.shown.wait();
+        }
         open.look_at_allow_all();
         open.look_at_change();
         self.host.sessions.remember(self.id, open.summary.clone());

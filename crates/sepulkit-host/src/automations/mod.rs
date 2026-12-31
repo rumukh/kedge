@@ -21,7 +21,7 @@ mod wish;
 
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
-    fs, io, mem,
+    fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -68,7 +68,7 @@ use crate::{
     rpc::Fault,
     session::{
         Job,
-        allow_all::AllowAll,
+        allow_all::{AllowAll, OfRuns},
         run::{NewSession, RunJob, What, costs_of},
         summary::Marks,
     },
@@ -118,8 +118,8 @@ pub struct Automations {
     /// All runs by their prompts. Every session asks this about each turn that belongs to one.
     runs: Mutex<HashMap<PromptId, Known>>,
     /// What the user has said about "Allow all" in the runs of those where that's one choice for all of them.
-    /// The key is the ID.
-    allowed: Mutex<HashMap<String, Option<AllowAll>>>,
+    /// The key is the ID. `None` until the host has read them.
+    allowed: Mutex<Option<HashMap<String, Option<AllowAll>>>>,
     looks: Semaphore,
 }
 
@@ -201,14 +201,19 @@ impl Automations {
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn allowed(&self) -> MutexGuard<'_, HashMap<String, Option<AllowAll>>> {
+    fn allowed(&self) -> MutexGuard<'_, Option<HashMap<String, Option<AllowAll>>>> {
         self.allowed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What the user has said about "Allow all" in all runs of this automation. The outer `Option` is `None` if
-    /// each of its sessions goes by its own choice. See [`Catalogue::wait`] for whoever needs to be sure.
-    pub fn allows_all(&self, id: &str) -> Option<Option<AllowAll>> {
-        self.allowed().get(id).copied()
+    /// What the user has said about "Allow all" in all runs of this automation. See [`Catalogue::wait`] for
+    /// whoever needs to be sure.
+    pub fn allows_all(&self, id: &str) -> OfRuns {
+        match &*self.allowed() {
+            None => OfRuns::Unknown,
+            Some(all) => all
+                .get(id)
+                .map_or(OfRuns::Apart, |said| OfRuns::Shared(*said)),
+        }
     }
 
     /// They say it. Blocks until that's saved, and all sessions of its runs hear of it.
@@ -537,6 +542,17 @@ impl Owner {
                 base,
                 answer,
             } => {
+                let before = match &event {
+                    Event::AllowAll { id, .. } => {
+                        let it = self.machine.find(id);
+                        it.map(|it| (id.clone(), it.allow_all))
+                    }
+                    _ => None,
+                };
+                if before.is_some() && answer.is_closed() {
+                    // They've been told that it takes too long, and maybe they've decided something else.
+                    return;
+                }
                 let is_outdated = match (&event, base) {
                     (Event::Change(new), Some(base)) => {
                         let known = self.machine.find(&new.id);
@@ -552,7 +568,13 @@ impl Owner {
                     Ok(()) if is_outdated => Err(Refused::Outdated),
                     Ok(()) => self.step(event).await,
                 };
-                let _ = answer.send(done);
+                if answer.send(done).is_err()
+                    && let Some((id, said)) = before
+                {
+                    // The same, but it was just being saved.
+                    let by = None;
+                    self.waiting.push_back(Event::AllowAll { id, said, by });
+                }
             }
             Message::Find(id, answer) => {
                 let found = self.machine.find(&id).filter(|it| it.is_visible());
@@ -649,7 +671,7 @@ impl Owner {
         *self.host.automations.runs() = known.collect();
         let shares = machine.all.iter().filter(|it| it.shares_allow_all());
         let new = shares.map(|it| (it.id.clone(), it.allow_all)).collect();
-        let old = mem::replace(&mut *self.host.automations.allowed(), new);
+        let old = self.host.automations.allowed().replace(new);
         if old != *self.host.automations.allowed() {
             self.host.sessions.tell_all(|| Job::AllowAllChanged);
         }

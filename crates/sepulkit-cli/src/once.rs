@@ -1185,8 +1185,7 @@ fn show(link: &Link, talk: &Talk, most: usize, json: bool) -> Result<()> {
         page.note(&problem);
     }
     if link.host().allows_all_in(&work::extra_of(link, talk)) {
-        let command = format!("{} allow-all", link.program());
-        page.note(&allow_all::describe(link, talk, &command));
+        page.note(&describe_allowed(link, talk));
     }
     turns.iter().for_each(|turn| show_turn(turn, &mut page));
     if chat.active_turn.is_some() {
@@ -1232,6 +1231,14 @@ async fn trust(link: &mut Link, folder: Option<PathBuf>, trusted: bool, json: bo
     Ok(())
 }
 
+/// Whether nothing asks in this session, and how to change that.
+fn describe_allowed(link: &Link, talk: &Talk) -> String {
+    let (program, session) = (link.program(), work::short_id(talk.id()));
+    allow_all::describe(link, talk, |wish| {
+        format!("{program} allow-all {wish} {session}")
+    })
+}
+
 async fn allow_all(
     link: &mut Link,
     wish: Option<Option<bool>>,
@@ -1249,13 +1256,12 @@ async fn allow_all(
         if let Some(wish) = wish {
             allow_all::change(link, Some(&entry.resource), wish).await?;
         }
-        let of_runs = automations::allowed(link).await?.contains(&entry.resource);
-        let said = automations::said(link, &entry.resource).await?;
-        let now = of_runs || said.is_none() && allow_all::for_all(link)?;
+        let now = automations::allows_all(link, &entry.resource).await?;
         let title = &entry.definition.title;
+        let command = |wish: &str| format!("{command} {wish} \"{title}\"");
         match json {
             true => print_json(&json!({ "automation": entry.resource, "allowsAll": now })),
-            false => line(&allow_all::describe_runs(now, title, &command)),
+            false => line(&allow_all::describe_runs(now, title, command)),
         }
         return Ok(());
     }
@@ -1271,8 +1277,10 @@ async fn allow_all(
         Some(talk) => {
             // What counts there comes with the session, and it's here before the answer.
             let extra = work::extra_of(link, talk);
-            let text = allow_all::describe(link, talk, &command);
-            (link.host().allows_all_in(&extra), text)
+            (
+                link.host().allows_all_in(&extra),
+                describe_allowed(link, talk),
+            )
         }
         None => (
             allow_all::for_all(link)?,

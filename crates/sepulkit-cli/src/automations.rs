@@ -3,6 +3,8 @@
 //! An agent doesn't get around the user here: the check of its commands asks before something goes on
 //! for ever.
 
+use std::time::Duration;
+
 use ahp_types::{
     actions::{
         AutomationCreateRequestedAction, AutomationRemovedAction, AutomationUpdateRequestedAction,
@@ -19,16 +21,19 @@ use sepulkit_link::{
     automations::{
         self, AUTOMATION, AUTOMATIONS, CHANGE_AUTOMATION, ChangeAutomation, ChangedAutomation,
         DefinitionExtra, Details, EntryExtra, IS_OVER, LeaveReason, RunExtra, RunWish, Standing,
-        Waits, describe_when, going_on_in, in_order, is_over, only_time, repeats, standing,
+        Waits, describe_when, going_on_in, in_order, is_over, only_time, repeats, shares_allow_all,
+        standing,
     },
     extension::to_meta,
     mirror::Mirror,
     when,
 };
 use serde_json::json;
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::{
+    allow_all,
     args::{AutomationCommand, AutomationHow},
     link::{Link, Result, Talk},
     once::{DONE, follow as follow_turn, line, print_json, read_prompt},
@@ -38,6 +43,10 @@ use crate::{
 };
 
 const NO_SESSION: &str = "Its session was deleted.";
+
+/// How long to look for what goes on in a session before that's deleted. If the host can't read its automations,
+/// this mustn't hold anybody up.
+const LONGEST_LOOK: Duration = Duration::from_secs(2);
 
 pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -> Result<u8> {
     match what.unwrap_or(AutomationCommand::List) {
@@ -160,23 +169,24 @@ pub async fn find_by_runs(link: &mut Link, name: &str) -> Result<Option<Automati
         Some(origin) => entries.iter().find(|it| it.resource == origin),
         None => automations::find(entries, name).ok(),
     };
-    Ok(found.filter(|it| shares_allow_all(it)).cloned())
+    Ok(found.filter(|it| shares_allow_all(&it.definition)).cloned())
 }
 
-/// Whether one choice about "Allow all" is for all of its runs. What only runs once has no others, and in a
-/// session of the user, theirs counts.
-fn shares_allow_all(entry: &AutomationEntry) -> bool {
-    let definition = &entry.definition;
-    repeats(definition) && DefinitionExtra::of(definition).session.is_none()
-}
-
-/// What the user has said about these runs.
-pub async fn said(link: &mut Link, resource: &str) -> Result<Option<bool>> {
-    let entry = follow(link)
-        .await?
-        .iter()
-        .find(|it| it.resource == resource);
-    Ok(entry.and_then(|entry| EntryExtra::of(entry).allows_all))
+/// Whether nothing asks the user in the runs of this automation, wherever they've said that.
+pub async fn allows_all(link: &mut Link, resource: &str) -> Result<bool> {
+    let mut entries = follow(link).await?.iter();
+    let entry = entries.find(|it| it.resource == resource);
+    let entry = entry.ok_or("This automation isn't there any more.")?;
+    let extra = EntryExtra::of(entry);
+    let session = DefinitionExtra::of(&entry.definition).session;
+    let said = match (extra.allows_all, session.or(extra.set_up_in)) {
+        (None, Some(session)) => work::said_in(link, &session).await?,
+        (said, _) => said,
+    };
+    match said {
+        Some(said) => Ok(said),
+        None => allow_all::for_all(link),
+    }
 }
 
 /// Those in whose runs the user has allowed everything, as far as that isn't so in all sessions. If they haven't said
@@ -626,9 +636,11 @@ fn describe_short(
         });
     }
     if allows_all {
-        let name = match (shares_allow_all(entry), &about.session) {
-            (false, Some(session)) => short_name(session),
-            _ => format!("\"{}\"", entry.definition.title),
+        let whose = about.session.clone();
+        let whose = whose.or_else(|| EntryExtra::of(entry).set_up_in);
+        let name = match whose.filter(|_| !shares_allow_all(&entry.definition)) {
+            Some(session) => short_name(&session),
+            None => format!("\"{}\"", entry.definition.title),
         };
         lines.push(format!(
             "  ! Nothing asks you in its runs. `{program} allow-all off {name}` changes that."
@@ -665,14 +677,16 @@ fn has_place(link: &Link, entry: &AutomationEntry) -> Result<()> {
 /// Deletes a session. What goes on in there loses its place with it, so this returns what the user has to know
 /// about that.
 pub async fn delete_session(link: &mut Link, talk: &Talk) -> Result<Vec<String>> {
-    if link.mirror().automations.is_none() {
-        link.follow_if_there(AUTOMATIONS).await?;
-    }
-    let all = match link.mirror().automations {
-        Some(_) => follow(link).await?,
-        None => &[],
-    };
-    let lost = going_on_in(all, &talk.session, Timestamp::now());
+    let all = timeout(LONGEST_LOOK, async {
+        let is_there =
+            link.mirror().automations.is_some() || link.follow_if_there(AUTOMATIONS).await?;
+        Ok::<_, String>(match is_there {
+            true => follow(link).await?.to_vec(),
+            false => Vec::new(),
+        })
+    });
+    let all = all.await.ok().and_then(Result::ok).unwrap_or_default();
+    let lost = going_on_in(&all, &talk.session, Timestamp::now());
     let lost: Vec<String> = lost.map(|it| it.definition.title.clone()).collect();
     link.delete(talk).await?;
     let program = link.program();

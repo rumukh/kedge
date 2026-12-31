@@ -333,6 +333,9 @@ fn whoever_deletes_a_session_hears_what_went_on_in_there() {
         shown.contains("\n  Next: tomorrow at 9:00.\n") && shown.contains(&expected),
         "{shown}"
     );
+    // Then the user still hears why, whatever else they change about it.
+    let later = automation(&rig, &["change", "Anna", "--when", "tomorrow at 10:00"]);
+    assert!(later.contains("\n  Next: tomorrow at 10:00.\n"), "{later}");
     for what in ["run", "resume"] {
         let refused = refused(&rig, &[what, "Daily"]);
         assert!(refused.contains(&way_out("Daily")), "{refused}");

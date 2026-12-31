@@ -288,7 +288,7 @@ impl Who {
             let looks_anew = is_elsewhere || before.is_none_or(|it| it.look != plan.look);
             let has_new_model = before.is_none_or(|it| it.model != plan.model);
             let starts = definition.enabled && !base.enabled;
-            if definition.enabled && !is_elsewhere && known.lost.is_some() {
+            if starts && !is_elsewhere && known.lost.is_some() {
                 return Err(Fault::invalid(NEEDS_PLACE));
             }
             let folder = match looks_anew || has_new_model || starts {

@@ -1,7 +1,9 @@
 //! "Allow all" in the runs of an automation. Each has a session of its own, but the user only has to say it once.
 
+use sepulkit_link::extension::HOST;
+
 use super::*;
-use crate::allow_all::{allow, answer, risky};
+use crate::allow_all::{allow, answer, as_agent, risky};
 
 const BUILD: &str = "ahp-automation:/build";
 
@@ -210,7 +212,7 @@ async fn it_can_also_be_said_in_a_terminal() {
     assert!(how_it_is.starts_with("The agents ask you"), "{how_it_is}");
     // It's the title of all its sessions, and the start of one is enough, too.
     let on = sepulkit(&["allow-all", "on", "build"]);
-    let expected = "Nothing asks you before a call in the runs of \"Build\". `sepulkit allow-all off` changes that.";
+    let expected = "Nothing asks you before a call in the runs of \"Build\". `sepulkit allow-all off \"Build\"` changes that.";
     assert_eq!(on.trim(), expected);
     is_done(&mut client, 1).await;
     let list = sepulkit(&["automation"]);
@@ -233,4 +235,153 @@ async fn it_can_also_be_said_in_a_terminal() {
 async fn on_page_soon(client: &mut Follower, expected: Option<bool>) -> Option<bool> {
     let is_so = |it: &Follower| (on_page(it) == expected).then_some(expected);
     client.until("what the page says", is_so).await
+}
+
+/// The agent of a run lets another one do a part of it. That one gets what the user has said about the runs: at night,
+/// nobody would answer it, and if they've said no, it would be a way around that.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_works_for_a_run_gets_the_same() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let build = define(&rig, "Build", "every hour", &risky("build"));
+    add(&client, "build", build).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    let (run, question) = asks(&mut client, 1).await;
+    let new = |id: &str| {
+        let mut command = rig.sepulkit(&["new", "--id", id, &risky(id)]);
+        as_agent(run.name(), &mut command).code
+    };
+    let (asks, free) = (3, 0);
+    assert_eq!(new("a"), asks);
+    answer(&client, &run.session, Some(true), &question)
+        .await
+        .unwrap();
+    is_done(&mut client, 1).await;
+    assert_eq!(new("b"), free);
+
+    allow(&client, HOST, Some(true)).await.unwrap();
+    allow(&client, BUILD, Some(false)).await.unwrap();
+    assert_eq!(new("c"), asks);
+    allow(&client, BUILD, None).await.unwrap();
+    assert_eq!(new("d"), free);
+}
+
+/// Nothing asks anywhere, except in the runs of this automation. One of them asks, the user is alarmed, and removes the
+/// automation or makes something else of it. That's no yes. And if the host dies right then, it isn't one either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_no_outlasts_its_automation() {
+    for removes in [true, false] {
+        let rig = Rig::new();
+        set_clock(&rig, &at("08:00:00"));
+        rig.start_host();
+        let mut client = follow(&rig).await;
+        let own = client.new_session(&rig).await;
+        let build = define(&rig, "Build", "every hour", &risky("build"));
+        add(&client, "build", build).await.unwrap();
+        allow(&client, HOST, Some(true)).await.unwrap();
+        allow(&client, BUILD, Some(false)).await.unwrap();
+        set_clock(&rig, &at("08:59:59"));
+        let (run, _) = asks(&mut client, 1).await;
+        if removes {
+            let resource = BUILD.into();
+            let remove = StateAction::AutomationRemoved(AutomationRemovedAction { resource });
+            change(&client, remove).await.unwrap();
+        } else {
+            let there = define_in(&rig, &own, "Build", "every hour", "Go on");
+            let there = AutomationDefinitionPatch {
+                session: Some(there.session),
+                meta: there.meta,
+                ..Default::default()
+            };
+            update(&client, "build", there).await.unwrap();
+        }
+        let is_apart = |it: &Follower| (!it.extra(&run).for_all_runs).then_some(());
+        client.until("a choice of its own", is_apart).await;
+        assert_eq!(client.extra(&run).allows_all, Some(false));
+        for restarts in [true, false] {
+            client.question(&run).await;
+            assert!(rig.ledger().is_empty(), "{removes}: {:?}", rig.ledger());
+            if restarts {
+                rig.kill_host();
+                rig.start_host();
+                client = follow(&rig).await;
+                client.open(&run, None).await;
+            }
+        }
+        // Only what they say now is a yes.
+        allow(&client, &run.session, Some(true)).await.unwrap();
+        assert_eq!(turn_of(&mut client, &run).await, "build is done.");
+    }
+}
+
+/// The same with a yes: the run that's at work goes on as before, and isn't left alone with a question.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_goes_on_without_questions_when_its_automation_is_removed() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let slow = call("run", json!({ "id": "slow" }));
+    let asks = call("run", json!({ "id": "build", "ask": true }));
+    let build = prompt("Build", &[slow, asks, say("build is done.")]);
+    let build = define(&rig, "Build", "every hour", &build);
+    add(&client, "build", build).await.unwrap();
+    allow(&client, BUILD, Some(true)).await.unwrap();
+    rig.hold("slow");
+    set_clock(&rig, &at("08:59:59"));
+    rig.command("slow").await;
+    let session = |it: &Follower| Some(talk_of(find(it, "build")?.runs.first()?));
+    let run = client.until("the session of the run", session).await;
+    client.open(&run, None).await;
+    let resource = BUILD.into();
+    let remove = StateAction::AutomationRemoved(AutomationRemovedAction { resource });
+    change(&client, remove).await.unwrap();
+    rig.release("slow");
+    assert_eq!(turn_of(&mut client, &run).await, "build is done.");
+}
+
+/// Another program has the file with the automations, so nobody knows what the user has said about their runs. Until
+/// somebody does, a session of a run asks. But it doesn't stand still.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_asks_as_long_as_nobody_knows_what_was_said() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let build = define(&rig, "Build", "every hour", &risky("build"));
+    add(&client, "build", build).await.unwrap();
+    allow(&client, HOST, Some(true)).await.unwrap();
+    allow(&client, BUILD, Some(false)).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    let (run, _) = asks(&mut client, 1).await;
+    rig.kill_host();
+
+    let back = without_automations(&rig);
+    rig.start_host();
+    let mut client = rig.client().await;
+    client.open(&run, None).await;
+    let question = client.question(&run).await;
+    assert!(rig.ledger().is_empty(), "{:?}", rig.ledger());
+    let refused = allow(&client, &run.session, Some(true)).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("nothing has changed"),
+        "{refused}"
+    );
+    // Each piece of a reply is something to do for the session.
+    let begin = Instant::now();
+    let long = Step {
+        pieces: 40,
+        ..say(&"All of this comes bit by bit. ".repeat(20))
+    };
+    client.stop(&run, &question.0).await.unwrap();
+    client.ask(&run, &prompt("Go on", &[long])).await;
+    let time = begin.elapsed();
+    assert!(time < Duration::from_secs(10), "it has taken {time:?}");
+    back();
+    client.client.subscribe(AUTOMATIONS, None).await.unwrap();
+    let is_there = |it: &Follower| it.mirror.automations.as_ref().map(drop);
+    client.until("the automations", is_there).await;
+    allow(&client, &run.session, Some(true)).await.unwrap();
 }

@@ -516,6 +516,13 @@ pub fn repeats(definition: &AutomationDefinition) -> bool {
     !definition.triggers.is_empty() && !conditions.any(is_single)
 }
 
+/// Whether one choice about [`ALLOW_ALL`](crate::extension::ALLOW_ALL) is for all of its runs. What only runs once has
+/// no others, and in a session of the user, theirs counts.
+pub fn shares_allow_all(definition: &AutomationDefinition) -> bool {
+    let extra = DefinitionExtra::of(definition);
+    !extra.once && extra.session.is_none()
+}
+
 /// When it's due, if that's a single time. It can be over, for example because it was paused then.
 pub fn only_time(entry: &AutomationEntry) -> Option<Timestamp> {
     let time = EntryExtra::of(entry).only_time;

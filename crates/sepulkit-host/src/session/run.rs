@@ -268,7 +268,9 @@ impl Actor {
         if is_archived && !prompts::brings_back(&prompt.extra) {
             return vec![News::Gone(ARCHIVED.into())];
         }
-        let is_at_limit = open.host.automations.limit_of(prompt.id).is_some();
+        // If something is missing, no model is asked, so the user can hear of that today.
+        let is_at_limit =
+            prompt.missing.is_none() && open.host.automations.limit_of(prompt.id).is_some();
         if is_at_limit || open.waits_for_run() {
             return vec![News::Busy];
         }

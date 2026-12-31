@@ -579,6 +579,10 @@ impl Machine {
                 Err(problem) => it.stop(problem),
             }
             it.settle(it.settled);
+            // An earlier version hasn't noted that.
+            if it.problem.as_deref() == Some(DELETED) && it.has_session() {
+                it.lost.get_or_insert_default();
+            }
         }
         Self {
             all,
@@ -936,6 +940,12 @@ impl Automation {
         self.runs.front_mut().filter(|run| run.ended.is_none())
     }
 
+    /// Whether it goes on in a session of the user, and not in a new one for each run.
+    fn has_session(&self) -> bool {
+        let place = self.plan.as_ref().map(|plan| &plan.place);
+        matches!(place, Some(Place::Session(_)))
+    }
+
     fn goes_on_in(&self, session: &str) -> bool {
         let place = self.plan.as_ref().map(|plan| &plan.place);
         matches!(place, Some(Place::Session(name)) if name == session)
@@ -1134,7 +1144,8 @@ impl Automation {
     /// Nobody has this right any more. If an agent is at work, its session knows whether that's still with
     /// this one, and [says so](News::TakenBack) if it has to stop.
     fn take_back(&mut self, now: Timestamp, grant: GrantId) {
-        self.allow_all.take_if(|said| said.by == Some(grant));
+        self.allow_all
+            .take_if(|said| said.on && said.by == Some(grant));
         let is_lost = self.needs(grant);
         let runs = self.runs.iter_mut();
         let waits = |run: &&mut Run| run.ended.is_none() && run.again.is_some();
@@ -1302,8 +1313,8 @@ impl Automation {
     ) -> Option<Uuid> {
         let plan = self.plan.as_ref()?;
         let (session, is_own) = plan.place.session();
-        // Its command doesn't work, so it only finds out why.
-        let is_repair = matches!(printed, Some(Err(_)));
+        // Its command doesn't work, so it only finds out why. Or the command couldn't even look.
+        let is_repair = plan.look.is_some() && !matches!(printed, Some(Ok(_)));
         // Whether this is what the automation is for, and nothing that somebody wanted in between.
         let is_due = matches!(cause, Cause::Time { .. }) && !is_repair;
         let id = Uuid::now_v7();
@@ -1464,6 +1475,9 @@ impl Automation {
                 (problem, true, is_news)
             }
         };
+        if problem == DELETED {
+            self.lost.get_or_insert_default();
+        }
         let run = match look.cause {
             Cause::Hand(_) => self.newest_mut().map(|run| run.id),
             due if is_news => self.add_run(now, due, self.by, self.chain, None, actions),
@@ -1493,11 +1507,16 @@ impl Automation {
         if has_said_it && run.is_own {
             return false;
         }
+        run.missing = Some(match (is_deleted, has_said_it) {
+            (true, _) => NOWHERE.into(),
+            (false, false) => problem.to_owned(),
+            (false, true) => {
+                format!("The session where this should have gone on can't take it. {problem}")
+            }
+        });
         if has_said_it || is_deleted && !run.is_own {
             (run.session, run.is_own) = Place::New(None).session();
         }
-        let problem = if is_deleted { NOWHERE } else { problem };
-        run.missing.get_or_insert_with(|| problem.to_owned());
         (run.again, run.waits, run.trouble_since) = (None, None, None);
         actions.push(Action::Start(self.id.clone(), id));
         true
@@ -1691,8 +1710,10 @@ impl Automation {
                     // Nothing is wrong with the automation.
                     self.failures = failures;
                 }
-                // Otherwise, the next run gets a new one. And what's paused stays like that.
-                if is_its_place && was_on {
+                // Otherwise, the next run gets a new one. What's paused stays like that. And what comes only once
+                // still does so at its time, wherever that is then.
+                let once = self.plan.as_ref().is_some_and(|plan| plan.once);
+                if is_its_place && was_on && !once {
                     self.stop(problem);
                 }
             }
@@ -1978,6 +1999,12 @@ impl Automation {
         if !enabled {
             self.stop_looking();
         }
+        if starts || is_elsewhere {
+            // Whatever has failed because of that isn't news any more.
+            self.runs
+                .iter()
+                .for_each(|run| run.put_away_reason(actions));
+        }
         if is_elsewhere {
             self.is_away = false;
             for run in &mut self.runs {
@@ -2055,17 +2082,17 @@ impl Automation {
         // Whoever wants this answers for it.
         run.by = self.by;
         // Its session has only said why it can't begin. What it needs may be somewhere else by now.
-        if run.missing.take().is_some()
+        if run.missing.is_some()
             && let Some(plan) = &self.plan
         {
-            if run.is_own {
-                actions.push(Action::TidyUp {
-                    session: run.session.clone(),
-                    is_outdated: true,
-                });
+            run.put_away_reason(actions);
+            let (session, is_own) = plan.place.session();
+            match run.session == session {
+                true => run.begin_anew(),
+                // Others may still work for it, and they know it by this prompt.
+                false => run.started = None,
             }
-            run.begin_anew();
-            (run.session, run.is_own) = plan.place.session();
+            (run.session, run.is_own, run.missing) = (session, is_own, None);
         }
         actions.push(match run.started {
             Some(_) => {
@@ -2139,6 +2166,16 @@ impl Automation {
 }
 
 impl Run {
+    /// Its session has only said why it can't begin, and by now, the user has done something about that.
+    fn put_away_reason(&self, actions: &mut Vec<Action>) {
+        if self.is_own && self.missing.is_some() {
+            actions.push(Action::TidyUp {
+                session: self.session.clone(),
+                is_outdated: true,
+            });
+        }
+    }
+
     /// Its prompt can't come back. So if somebody wants it to go on after this, its agent gets a new one.
     fn begin_anew(&mut self) {
         (self.started, self.prompt) = (None, PromptId::new());

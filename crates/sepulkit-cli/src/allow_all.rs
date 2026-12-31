@@ -41,8 +41,8 @@ pub async fn change(link: &mut Link, one: Option<&str>, on: Option<bool>) -> Res
     done.map(drop)
 }
 
-/// How it is in this session. `command` changes it, for example `/allow-all`.
-pub fn describe(link: &Link, talk: &Talk, command: &str) -> String {
+/// How it is in this session. `command` says how to switch it `on` or `off`, for example `/allow-all on`.
+pub fn describe(link: &Link, talk: &Talk, command: impl Fn(&str) -> String) -> String {
     let extra = work::extra_of(link, talk);
     let place = match (extra.for_all_runs, extra.allows_all) {
         (true, Some(_)) => "in the runs of this automation",
@@ -54,16 +54,17 @@ pub fn describe(link: &Link, talk: &Talk, command: &str) -> String {
 }
 
 /// The same for all runs of the automation with this name.
-pub fn describe_runs(allows_all: bool, name: &str, command: &str) -> String {
+pub fn describe_runs(allows_all: bool, name: &str, command: impl Fn(&str) -> String) -> String {
     describe_in(allows_all, &format!("in the runs of \"{name}\""), command)
 }
 
-fn describe_in(allows_all: bool, place: &str, command: &str) -> String {
+fn describe_in(allows_all: bool, place: &str, command: impl Fn(&str) -> String) -> String {
+    let (off, on) = (command("off"), command("on"));
     match allows_all {
-        true => format!("Nothing asks you before a call {place}. `{command} off` changes that."),
-        false => format!(
-            "The agent asks you before some of its calls {place}. `{command} on` changes that."
-        ),
+        true => format!("Nothing asks you before a call {place}. `{off}` changes that."),
+        false => {
+            format!("The agent asks you before some of its calls {place}. `{on}` changes that.")
+        }
     }
 }
 
