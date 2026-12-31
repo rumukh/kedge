@@ -30,6 +30,7 @@ import io.github.rumukh.sepulkit.ui.Offers
 import io.github.rumukh.sepulkit.ui.PairScreen
 import io.github.rumukh.sepulkit.ui.PanelScreen
 import io.github.rumukh.sepulkit.ui.Scanner
+import io.github.rumukh.sepulkit.ui.RunsActions
 import io.github.rumukh.sepulkit.ui.SessionActions
 import io.github.rumukh.sepulkit.ui.SessionsScreen
 import io.github.rumukh.sepulkit.ui.SettingsScreen
@@ -146,10 +147,14 @@ class PicturesTest(private val name: String, private val screen: Screen) {
         }
 
         /** Nothing asks in this conversation. */
-        private fun phoneWithoutQuestions(allowsAll: AllowsAll, onlyWatched: String? = null): Phone {
+        private fun phoneWithoutQuestions(
+            allowsAll: AllowsAll,
+            onlyWatched: String? = null,
+            scope: Scope = Scope.Session,
+        ): Phone {
             val told = scene("reply")
             val (session, about) = told.first() as Show.Talk
-            val with = about.copy(allowsAll = allowsAll, onlyWatched = onlyWatched)
+            val with = about.copy(allowsAll = allowsAll, scope = scope, onlyWatched = onlyWatched)
             return phone(told + Show.Talk(session, with))
         }
 
@@ -308,6 +313,31 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                             val session = (scene("reply").first() as Show.Talk).session
                             ConversationScreen(it, session, null, {}, {}, {}, {})
                         },
+                    "question-in-runs" to
+                        Screen({
+                            val told = scene("question").inRun(Scope.AllRuns)
+                            val rows = told.filterIsInstance<Show.Rows>().flatMap { it.changes }.flatMap { it.rows }
+                            val choice = rows.first { it.content is Content.Choice }.id
+                            phone(told + Show.Ready((told.first() as Show.Talk).session, choice, Ready.Now(1)))
+                        }) {
+                            val session = (scene("question").first() as Show.Talk).session
+                            ConversationScreen(it, session, null, {}, {}, {}, {})
+                        },
+                    "all-allowed-in-runs" to
+                        Screen({ phoneWithoutQuestions(AllowsAll.Here, scope = Scope.AllRuns) }) {
+                            val session = (scene("reply").first() as Show.Talk).session
+                            ConversationScreen(it, session, null, {}, {}, {}, {})
+                        },
+                    "about-all-allowed-in-runs" to
+                        Screen({ phone() }) {
+                            val run = About(place = "server", allowsAll = AllowsAll.Here, scope = Scope.Run)
+                            val runs = run.copy(scope = Scope.AllRuns, isTrusted = true)
+                            Column(Modifier.background(look.background)) {
+                                AboutAllAllowed(runs) {}
+                                AboutAllAllowed(runs.copy(allowsAll = AllowsAll.Everywhere)) {}
+                                AboutAllAllowed(run) {}
+                            }
+                        },
                     "all-allowed-new" to
                         Screen({ phone(listOf(newSessionWithoutQuestions())) }) {
                             ConversationScreen(it, newSession.session, null, {}, {}, {}, {})
@@ -342,6 +372,21 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                                 SessionActions(chosen, {}, {}) {}
                                 val away = "laptop isn't there, so nothing about this can be changed."
                                 SessionActions(chosen.copy(refusal = away), {}, {}) {}
+                            }
+                        },
+                    "runs" to
+                        Screen({ phone(listOf(Show.List(runs(isOpen = true)))) }) {
+                            SessionsScreen(it, {}, {}, {}, {}, {})
+                        },
+                    "runs-menu" to
+                        Screen({ phone() }) {
+                            val chosen = Chosen(SessionKey("server", "1"), "Nightly build", "server", false, false, false, null)
+                            val runs = Runs("nightly", List(24) { "$it" }, new = 23, goingOn = 1, isOpen = false)
+                            Column(Modifier.background(look.background)) {
+                                RunsActions(chosen, runs, {}) {}
+                                RunsActions(chosen.copy(isArchived = true), runs.copy(new = 0, isOpen = true), {}) {}
+                                val away = "server isn't there, so nothing about this can be changed."
+                                RunsActions(chosen.copy(refusal = away), runs, {}) {}
                             }
                         },
                     "share" to

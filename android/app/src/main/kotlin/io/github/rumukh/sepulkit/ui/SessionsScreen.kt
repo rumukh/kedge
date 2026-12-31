@@ -18,9 +18,11 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldLineLimits
@@ -42,10 +44,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -56,8 +62,10 @@ import androidx.compose.ui.unit.dp
 import io.github.rumukh.sepulkit.Connection
 import io.github.rumukh.sepulkit.Host
 import io.github.rumukh.sepulkit.InBackground
+import io.github.rumukh.sepulkit.InRuns
 import io.github.rumukh.sepulkit.Order
 import io.github.rumukh.sepulkit.Phone
+import io.github.rumukh.sepulkit.Runs
 import io.github.rumukh.sepulkit.Section
 import io.github.rumukh.sepulkit.Session
 import io.github.rumukh.sepulkit.SessionKey
@@ -83,10 +91,14 @@ fun SessionsScreen(
     var most by rememberSaveable { mutableIntStateOf(STEP) }
     var chosen by remember { mutableStateOf<Session?>(null) }
     var isArchive by rememberSaveable { mutableStateOf(false) }
+    var openRuns by rememberSaveable { mutableStateOf(emptyList<String>()) }
     val leaveArchive = { isArchive = false }
     BackHandler(isArchive, leaveArchive)
+    // The list may still be on its way. So a second tap goes by the first one, and not by what's shown.
+    val toggle = { runs: Runs -> openRuns = if (runs.key in openRuns) openRuns - runs.key else openRuns + runs.key }
     LaunchedEffect(phone) {
-        snapshotFlow { Order.List(search.text.toString().trim(), most, isArchive) }.collect(phone::order)
+        snapshotFlow { Order.List(search.text.toString().trim(), most, isArchive, openRuns) }
+            .collect(phone::order)
     }
     // Each of them stays where it was.
     val (usual, archive) = rememberLazyListState() to rememberLazyListState()
@@ -123,8 +135,8 @@ fun SessionsScreen(
                 for ((section, all) in sessions.sessions.groupBy { it.section }) {
                     // If somebody looks for something, how it fits matters more than what it does.
                     if (!isSearching && !isArchive) item("head $section") { Head(section) }
-                    items(all, { "${it.key.host} ${it.key.session}" }) {
-                        SessionRow(it, now, { open(it.key) }) { chosen = it }
+                    items(all, ::rowKey) {
+                        SessionRow(it, now, { open(it.key) }, { chosen = it }, toggle)
                     }
                 }
                 if (sessions.sessions.isEmpty()) {
@@ -168,10 +180,18 @@ fun SessionsScreen(
         }
     }
     chosen?.let { session ->
-        val host = hosts?.find { it.id == session.key.host }
-        SessionMenu(chosen(session, host), phone, leave = {}) { chosen = null }
+        val it = chosen(session, hosts?.find { it.id == session.key.host })
+        val close = { chosen = null }
+        when (val runs = session.runs) {
+            null -> SessionMenu(it, phone, leave = {}, close)
+            else -> RunsMenu(it, runs, phone, { toggle(runs) }, close)
+        }
     }
 }
+
+/** The one that several runs lead to can also have a row of its own. */
+fun rowKey(session: Session): String =
+    session.runs?.let { "runs ${it.key}" } ?: "${session.key.host} ${session.key.session}"
 
 private fun chosen(session: Session, host: Host?): Chosen {
     val refusal =
@@ -293,12 +313,27 @@ private fun Head(section: Section) {
     Text(name, padding.semantics { heading() }, style = style)
 }
 
-/** If somebody holds it, or taps on one that can't be opened, they [choose] what to do with it. */
+/**
+ * If somebody holds it, or taps on one that can't be opened, they [choose] what to do with it. [toggle] shows
+ * each of several runs, or hides them again.
+ */
 @Composable
-fun SessionRow(session: Session, now: Long, open: () -> Unit, choose: (() -> Unit)?) {
+fun SessionRow(
+    session: Session,
+    now: Long,
+    open: () -> Unit,
+    choose: (() -> Unit)?,
+    toggle: ((Runs) -> Unit)? = null,
+) {
     val look = look
-    val isNews = session.isThere && (session.state == State.New || session.section == Section.NeedsYou)
+    val isSingle = session.inRuns != null
+    val isNew = if (isSingle) !session.isRead else session.state == State.New || session.section == Section.NeedsYou
+    val isNews = session.isThere && isNew
     val isQuiet = !session.isThere || session.state == State.Damaged
+    val isOver = session.state != State.Asks && session.state != State.Works
+    // Until somebody knows what has come of a run, its time says which one it is.
+    val result = if (session.isRun && isOver) session.result ?: time(session.started, now) else null
+    val title = if (session.inRuns == InRuns.Result && result != null) result else session.title
     Row(
         Modifier.fillMaxWidth()
             .combinedClickable(
@@ -307,8 +342,9 @@ fun SessionRow(session: Session, now: Long, open: () -> Unit, choose: (() -> Uni
                 // Nobody can read this one, but it can still be deleted.
                 onClick = if (session.damage == null || choose == null) open else choose,
             )
-            .heightIn(min = 60.dp)
-            .padding(horizontal = 16.dp, vertical = 9.dp),
+            .heightIn(min = if (isSingle) 48.dp else 60.dp)
+            .padding(start = if (isSingle) 46.dp else 16.dp, end = 16.dp)
+            .padding(vertical = 9.dp),
         Arrangement.spacedBy(12.dp),
     ) {
         Mark(session)
@@ -318,14 +354,17 @@ fun SessionRow(session: Session, now: Long, open: () -> Unit, choose: (() -> Uni
                 val color = if (isQuiet) look.quiet else look.text
                 val style = look.line.copy(fontWeight = weight, color = color)
                 val fill = Modifier.weight(1f)
-                Text(session.title, fill, style = style, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(title, fill, style = style, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (session.isThere) RunsHere(session.background)
                 if (session.section != Section.Unsent) Text(age(session.changed, now), style = look.small)
             }
             // Only a search finds such a one.
             val archived = if (session.isArchived) "in the archive" else null
-            val place = listOfNotNull(session.project, session.place, archived).joinToString(" · ")
-            Text(place, style = look.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (!isSingle) {
+                val new = session.runs?.new?.takeIf { it > 0 }?.let { "$it new" }
+                val place = listOfNotNull(new, session.project, session.place, archived).joinToString(" · ")
+                Text(place, style = look.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             val more =
                 when {
                     session.state == State.Damaged -> session.damage
@@ -333,11 +372,33 @@ fun SessionRow(session: Session, now: Long, open: () -> Unit, choose: (() -> Uni
                     session.unsent == 1 -> "A prompt waits for the connection"
                     session.unsent > 1 -> "${session.unsent} prompts wait for the connection"
                     session.state == State.Works -> session.activity
-                    else -> null
+                    else -> result.takeIf { it != title }
                 }
             if (more != null) {
                 Text(more, style = look.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
+        }
+        if (session.runs != null && toggle != null) {
+            HowMany(session.runs, Modifier.align(Alignment.CenterVertically)) { toggle(session.runs) }
+        }
+    }
+}
+
+/** So many runs share this row. It looks like several notifications of an app, and does the same. */
+@Composable
+private fun HowMany(runs: Runs, modifier: Modifier, toggle: () -> Unit) {
+    val name = if (runs.isOpen) "Hide the others" else "Show all ${runs.all.size} runs"
+    val button = modifier.clip(CircleShape).clickable(role = Role.Button, onClick = toggle)
+    Box(button.semantics { contentDescription = name }.sizeIn(48.dp, 48.dp), Alignment.Center) {
+        Row(
+            Modifier.clearAndSetSemantics {}
+                .background(look.surface, CircleShape)
+                .padding(start = 10.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
+            Arrangement.spacedBy(2.dp),
+            Alignment.CenterVertically,
+        ) {
+            Text("${runs.all.size}", style = look.small)
+            Picture(Icon.Open, null, Modifier.rotate(if (runs.isOpen) 180f else 0f), 16.dp)
         }
     }
 }

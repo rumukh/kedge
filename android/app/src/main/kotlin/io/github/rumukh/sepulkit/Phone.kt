@@ -6,6 +6,7 @@ import androidx.compose.foundation.text.input.insert
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -80,8 +81,10 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
 
     fun order(order: Order) = send(order)
 
+    /** Once is enough. But if they can do something about it, that's about what they've done last. */
     fun say(word: Word) {
-        if (words.none { it.text == word.text }) words += word
+        val same = words.indexOfFirst { it.text == word.text }
+        if (same < 0) words += word else if (word.label != null) words[same] = word
     }
 
     /** The user has read this question. By now, there can be others. */
@@ -227,6 +230,10 @@ class Conversation(
      */
     val apart = mutableStateMapOf<Int, Int>()
 
+    /** Another one each time that a row of a question says something else. Then somebody has to see it again. */
+    var version by mutableIntStateOf(0)
+        private set
+
     /** What's on the screen. */
     val list = LazyListState()
 
@@ -362,6 +369,7 @@ class Conversation(
         for (change in show.changes) {
             rows.removeRange(change.at, change.at + change.remove)
             rows.addAll(change.at, change.rows)
+            if (change.rows.any { it.isAsked }) version++
         }
         if (isAtEnd && !staysHere) goToEnd()
         staysHere = false

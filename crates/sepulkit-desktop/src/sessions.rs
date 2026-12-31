@@ -72,6 +72,8 @@ pub struct Entry {
     /// If another program has recorded it.
     pub import: Option<ImportExtra>,
     pub background: Background,
+    /// Something in the background hasn't ended yet, also if something else has.
+    pub has_running: bool,
     /// Something in the background is going to end, and the agent goes on then.
     will_go_on: bool,
     /// Another agent waits for the end of this one, and the user doesn't.
@@ -194,6 +196,7 @@ impl Entry {
             damage: None,
             import: None,
             background: Background::Nothing,
+            has_running: false,
             will_go_on: false,
             for_agents: false,
             status: summary.status,
@@ -232,6 +235,7 @@ impl Entry {
         self.only_run = extra.only_run;
         self.damage = extra.damaged;
         self.import = extra.import;
+        self.has_running = extra.background.iter().any(|it| it.ended.is_none());
         let has_ended = extra.background.iter().any(|it| it.ended.is_some());
         self.background = match extra.background.is_empty() {
             true => Background::Nothing,
@@ -1145,7 +1149,7 @@ mod tests {
         sessions.add(run("a2", IDLE | READ, 5, "a"));
         let together = ["# p", "a2 (a2 a1)", "b1", "mine", "# q", "a0"];
         assert_eq!(rows(&sessions, &joined()), together);
-        // On a phone, each has its own row.
+        // Otherwise, each has its own row.
         let each = ["# p", "a2", "b1", "mine", "a1", "# q", "a0"];
         assert_eq!(rows(&sessions, &Wish::default()), each);
 

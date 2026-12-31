@@ -75,6 +75,21 @@
       "isRead": false
     },
     {
+      "do": "archiveAll",
+      "host": "3k9q-example",
+      "sessions": [
+        "ahp-session:/example"
+      ],
+      "isArchived": true
+    },
+    {
+      "do": "readAll",
+      "host": "3k9q-example",
+      "sessions": [
+        "ahp-session:/example"
+      ]
+    },
+    {
       "do": "delete",
       "session": {
         "host": "3k9q-example",
@@ -86,7 +101,10 @@
       "do": "list",
       "search": "two words",
       "most": 50,
-      "isArchive": true
+      "isArchive": true,
+      "openRuns": [
+        "the key of some runs"
+      ]
     },
     {
       "do": "lookInto",
@@ -855,7 +873,11 @@
             "background": "nothing",
             "changed": 1798500000000,
             "started": 1798400000000,
-            "damage": null
+            "damage": null,
+            "isRun": false,
+            "result": null,
+            "runs": null,
+            "inRuns": null
           },
           {
             "key": {
@@ -875,7 +897,11 @@
             "background": "nothing",
             "changed": 1798500000000,
             "started": 1798400000000,
-            "damage": null
+            "damage": null,
+            "isRun": false,
+            "result": null,
+            "runs": null,
+            "inRuns": null
           },
           {
             "key": {
@@ -895,7 +921,11 @@
             "background": "nothing",
             "changed": 1798500000000,
             "started": 1798400000000,
-            "damage": null
+            "damage": null,
+            "isRun": false,
+            "result": null,
+            "runs": null,
+            "inRuns": null
           },
           {
             "key": {
@@ -915,7 +945,11 @@
             "background": "runs",
             "changed": 1798500000000,
             "started": 1798400000000,
-            "damage": null
+            "damage": null,
+            "isRun": false,
+            "result": null,
+            "runs": null,
+            "inRuns": null
           },
           {
             "key": {
@@ -935,7 +969,11 @@
             "background": "nothing",
             "changed": 1798500000000,
             "started": 1798400000000,
-            "damage": null
+            "damage": null,
+            "isRun": true,
+            "result": null,
+            "runs": null,
+            "inRuns": "title"
           },
           {
             "key": {
@@ -955,7 +993,20 @@
             "background": "nothing",
             "changed": 1798500000000,
             "started": 1798400000000,
-            "damage": null
+            "damage": null,
+            "isRun": true,
+            "result": "All tests pass.",
+            "runs": {
+              "key": "the key of some runs",
+              "all": [
+                "ahp-session:/example",
+                "ahp-session:/2"
+              ],
+              "new": 1,
+              "goingOn": 1,
+              "isOpen": true
+            },
+            "inRuns": null
           },
           {
             "key": {
@@ -975,7 +1026,11 @@
             "background": "hasEnded",
             "changed": 1798500000000,
             "started": 1798400000000,
-            "damage": null
+            "damage": null,
+            "isRun": true,
+            "result": null,
+            "runs": null,
+            "inRuns": "result"
           },
           {
             "key": {
@@ -995,7 +1050,11 @@
             "background": "nothing",
             "changed": 1798500000000,
             "started": 1798400000000,
-            "damage": "The file is damaged."
+            "damage": "The file is damaged.",
+            "isRun": false,
+            "result": null,
+            "runs": null,
+            "inRuns": null
           }
         ],
         "more": 12,
@@ -1089,6 +1148,7 @@
         "folder": "/home/example/code",
         "isTrusted": true,
         "allowsAll": "here",
+        "scope": "allRuns",
         "isNew": true,
         "isArchived": true,
         "model": "Example Large, high",
@@ -1189,6 +1249,7 @@
         "folder": null,
         "isTrusted": null,
         "allowsAll": "everywhere",
+        "scope": "run",
         "isNew": false,
         "isArchived": false,
         "model": null,
@@ -1221,6 +1282,7 @@
         "folder": null,
         "isTrusted": null,
         "allowsAll": "no",
+        "scope": "session",
         "isNew": false,
         "isArchived": false,
         "model": null,
@@ -2056,7 +2118,7 @@
                 "is": "choice",
                 "device": "Server",
                 "isViewOnly": false,
-                "offersAll": true,
+                "offersAll": "session",
                 "known": "all",
                 "answer": true,
                 "problem": null
@@ -2069,7 +2131,7 @@
                 "is": "choice",
                 "device": "Server",
                 "isViewOnly": false,
-                "offersAll": false,
+                "offersAll": "run",
                 "known": "coming",
                 "answer": null,
                 "problem": null
@@ -2084,7 +2146,7 @@
                 "is": "choice",
                 "device": "Server",
                 "isViewOnly": false,
-                "offersAll": false,
+                "offersAll": "allRuns",
                 "known": "failed",
                 "answer": null,
                 "problem": "Nobody answers."
@@ -2098,7 +2160,7 @@
                 "is": "choice",
                 "device": "Server",
                 "isViewOnly": true,
-                "offersAll": false,
+                "offersAll": null,
                 "known": "hidden",
                 "answer": null,
                 "problem": null

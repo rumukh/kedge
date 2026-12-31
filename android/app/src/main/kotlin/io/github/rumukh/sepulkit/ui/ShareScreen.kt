@@ -27,6 +27,7 @@ import io.github.rumukh.sepulkit.LONGEST_TEXT
 import io.github.rumukh.sepulkit.MOST_PICTURES
 import io.github.rumukh.sepulkit.Order
 import io.github.rumukh.sepulkit.Phone
+import io.github.rumukh.sepulkit.Session
 import io.github.rumukh.sepulkit.SessionKey
 import io.github.rumukh.sepulkit.Shared
 
@@ -44,7 +45,9 @@ fun ShareScreen(
 ) {
     val search = rememberTextFieldState()
     LaunchedEffect(phone) {
-        snapshotFlow { Order.List(search.text.toString().trim(), MOST, isArchive = false) }
+        snapshotFlow {
+                Order.List(search.text.toString().trim(), MOST, isArchive = false, openRuns = emptyList())
+            }
             .collect(phone::order)
     }
     Column(Modifier.fillMaxSize().background(look.background).navigationBarsPadding().imePadding()) {
@@ -62,8 +65,10 @@ fun ShareScreen(
             val all = phone.sessions?.sessions.orEmpty()
             val possible = all.filter { it.key.host in hosts && it.damage == null }
             val now = System.currentTimeMillis()
-            // Those where an agent works change all the time, and nothing should move under a finger.
-            items(possible.sortedByDescending { it.started }, { "${it.key.host} ${it.key.session}" }) {
+            // Those where an agent works change all the time, and nothing should move under a finger. A run
+            // gets into another row when it's over, so they come last.
+            val order = compareBy<Session> { it.isRun }.thenByDescending { it.started }
+            items(possible.sortedWith(order), ::rowKey) {
                 SessionRow(it, now, { choose(it.key) }, choose = null)
             }
         }

@@ -62,19 +62,40 @@ sealed interface Order {
     @SerialName("archive")
     data class Archive(val session: SessionKey, val isArchived: Boolean) : Order
 
+    /** The same for several sessions of a computer, except for those where something still goes on. */
+    @Serializable
+    @SerialName("archiveAll")
+    data class ArchiveAll(
+        val host: String,
+        val sessions: kotlin.collections.List<String>,
+        val isArchived: Boolean,
+    ) : Order
+
     @Serializable
     @SerialName("markRead")
     data class MarkRead(val session: SessionKey, val isRead: Boolean) : Order
+
+    @Serializable
+    @SerialName("readAll")
+    data class ReadAll(val host: String, val sessions: kotlin.collections.List<String>) : Order
 
     /** If the user has only heard that this [isUnsent], nothing else goes. */
     @Serializable
     @SerialName("delete")
     data class Delete(val session: SessionKey, val isUnsent: Boolean) : Order
 
-    /** With [isArchive], it's what the user has put away, instead of everything else. */
+    /**
+     * With [isArchive], it's what the user has put away, instead of everything else. [openRuns] are the keys
+     * of the [Runs] of which they want to see each one.
+     */
     @Serializable
     @SerialName("list")
-    data class List(val search: String, val most: Int, val isArchive: Boolean) : Order
+    data class List(
+        val search: String,
+        val most: Int,
+        val isArchive: Boolean,
+        val openRuns: kotlin.collections.List<String>,
+    ) : Order
 
     @Serializable
     @SerialName("lookInto")
@@ -226,7 +247,7 @@ sealed interface Order {
 enum class Answer {
     @SerialName("deny") Deny,
     @SerialName("allow") Allow,
-    /** And everything else in this session from now on. */
+    /** And everything else from now on, see [Scope]. */
     @SerialName("allowAll") AllowAll,
 }
 
@@ -589,7 +610,36 @@ data class Session(
     val changed: Long,
     val started: Long,
     val damage: String?,
+    /** An automation has made it for one of its runs, and the user hasn't done anything in it. */
+    val isRun: Boolean = false,
+    /** What has come of that run. */
+    val result: String? = null,
+    /** This row stands for all of these. */
+    val runs: Runs? = null,
+    /** It's one of those that the row above stands for. */
+    val inRuns: InRuns? = null,
 )
+
+/** Several runs of an automation. Their row looks like the one that the user needs most, and leads there. */
+@Serializable
+data class Runs(
+    val key: String,
+    /** Their sessions, the latest first. */
+    val all: List<String>,
+    /** In how many of them something is new. */
+    val new: Int,
+    /** In how many of them something still goes on in the background. Those don't go into the archive. */
+    val goingOn: Int,
+    val isOpen: Boolean,
+)
+
+/** What the row of a single run says, as the one above has the name of the automation. */
+@Serializable
+enum class InRuns {
+    @SerialName("result") Result,
+    /** Somebody has given it another title. */
+    @SerialName("title") Title,
+}
 
 @Serializable
 enum class Section {
@@ -629,6 +679,7 @@ data class About(
     val folder: String? = null,
     val isTrusted: Boolean? = null,
     val allowsAll: AllowsAll = AllowsAll.No,
+    val scope: Scope = Scope.Session,
     val isNew: Boolean = false,
     val isArchived: Boolean = false,
     val model: String? = null,
@@ -653,10 +704,20 @@ data class About(
 @Serializable
 enum class AllowsAll {
     @SerialName("no") No,
-    /** Only in this session. */
+    /** Only in this session, or wherever its [Scope] says. */
     @SerialName("here") Here,
     /** In all sessions of the computer, unless the user has said something else about one of them. */
     @SerialName("everywhere") Everywhere,
+}
+
+/** For what it counts if the user allows everything in a session, or takes that back. */
+@Serializable
+enum class Scope {
+    @SerialName("session") Session,
+    /** An automation has made this session. It has no other runs, or the next one asks again. */
+    @SerialName("run") Run,
+    /** The same, but it's for all runs of that automation, now and later. */
+    @SerialName("allRuns") AllRuns,
 }
 
 @Serializable data class Note(val text: String, val isObstacle: Boolean, val way: Way)
@@ -941,8 +1002,8 @@ sealed interface Content {
     data class Choice(
         val device: String?,
         val isViewOnly: Boolean,
-        /** Besides yes and no, there's a yes to everything from now on. */
-        val offersAll: Boolean,
+        /** Besides yes and no, there's a yes to everything from now on, and this is for what it counts. */
+        val offersAll: Scope?,
         val known: Known,
         val answer: Boolean?,
         val problem: String?,

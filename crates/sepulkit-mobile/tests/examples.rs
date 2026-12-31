@@ -15,9 +15,10 @@ use sepulkit_link::{remote::invitation::Invitation, versions::Decision};
 use sepulkit_mobile::{
     message::{
         Alerts, AllowsAll, Answer, Attached, Change, Choice, Command, CommandName, Connection,
-        Context, Did, Field, Folder, Folders, Host, InBackground, List, Model, Need, Note, Notice,
-        NoticeKind, Order, Page, Pairing, Panel, PanelKey, PanelName, Picture, Piece, Place,
-        Question, Ready, Section, Seen, Session, Show, State, Strip, Talk, Waiting, Way, WayOut,
+        Context, Did, Field, Folder, Folders, Host, InBackground, InRuns, List, Model, Need, Note,
+        Notice, NoticeKind, Order, Page, Pairing, Panel, PanelKey, PanelName, Picture, Piece,
+        Place, Question, Ready, Runs, Scope, Section, Seen, Session, Show, State, Strip, Talk,
+        Waiting, Way, WayOut,
     },
     parts::{Board, Cell, Choice as PartChoice, Form, Lines, Node, Shape, Style, Tone},
     pictures::Image,
@@ -113,6 +114,15 @@ fn orders() -> Vec<Order> {
             session: session.clone(),
             is_read: false,
         },
+        Order::ArchiveAll {
+            host: host(),
+            sessions: vec![session.session.clone()],
+            is_archived: true,
+        },
+        Order::ReadAll {
+            host: host(),
+            sessions: vec![session.session.clone()],
+        },
         Order::Delete {
             is_unsent: true,
             session: session.clone(),
@@ -121,6 +131,7 @@ fn orders() -> Vec<Order> {
             search: "two words".into(),
             most: 50,
             is_archive: true,
+            open_runs: vec!["the key of some runs".into()],
         },
         Order::LookInto {
             host: host(),
@@ -428,6 +439,8 @@ fn kind_of_order(order: &Order) -> usize {
         Order::MoveDraft { .. } => 55,
         Order::Copy { .. } => 56,
         Order::AskAgain { .. } => 57,
+        Order::ArchiveAll { .. } => 58,
+        Order::ReadAll { .. } => 59,
     }
 }
 
@@ -528,6 +541,20 @@ fn shows() -> Vec<Show> {
         changed: 1_798_500_000_000,
         started: 1_798_400_000_000,
         damage: (state == State::Damaged).then(|| "The file is damaged.".into()),
+        is_run: matches!(state, State::New | State::Quiet | State::Failed),
+        result: (state == State::New).then(|| "All tests pass.".into()),
+        runs: (state == State::New).then(|| Runs {
+            key: "the key of some runs".into(),
+            all: vec![session.session.clone(), "ahp-session:/2".into()],
+            new: 1,
+            going_on: 1,
+            is_open: true,
+        }),
+        in_runs: match state {
+            State::Quiet => Some(InRuns::Result),
+            State::Failed => Some(InRuns::Title),
+            _ => None,
+        },
     });
     let ways = [
         Way::None,
@@ -549,6 +576,7 @@ fn shows() -> Vec<Show> {
         folder: some("/home/example/code"),
         is_trusted: Some(true),
         allows_all: AllowsAll::Here,
+        scope: Scope::AllRuns,
         is_new: true,
         is_archived: true,
         model: some("Example Large, high"),
@@ -695,6 +723,7 @@ fn shows() -> Vec<Show> {
             session: session.clone(),
             talk: Talk {
                 allows_all: AllowsAll::Everywhere,
+                scope: Scope::Run,
                 ..Talk::default()
             }
             .into(),
@@ -1360,7 +1389,12 @@ fn contents() -> Vec<Content> {
     contents.extend(all.map(|known| Content::Choice {
         device: some("Server"),
         is_view_only: known == Known::Hidden,
-        offers_all: known == Known::All,
+        offers_all: match known {
+            Known::All => Some(Scope::Session),
+            Known::Coming => Some(Scope::Run),
+            Known::Failed => Some(Scope::AllRuns),
+            Known::Hidden => None,
+        },
         known,
         answer: (known == Known::All).then_some(true),
         problem: (known == Known::Failed).then(|| "Nobody answers.".into()),
@@ -1428,7 +1462,7 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 57));
+    assert!(has_all(orders.iter().map(kind_of_order), 59));
     assert!(has_all(shows.iter().map(kind_of_show), 26));
     assert!(has_all(contents().iter().map(kind_of_content), 20));
     // The spacer is in a row.

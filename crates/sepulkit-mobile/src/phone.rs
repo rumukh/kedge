@@ -31,6 +31,7 @@ use ahp_types::{
 };
 use jiff::Timestamp;
 use sepulkit_desktop::{
+    automations::own_choice,
     host::{self, Device, Host, News},
     key::{HostId, SessionKey},
     link::{Connector, Engine, Update},
@@ -43,6 +44,7 @@ use sepulkit_desktop::{
     work::When,
 };
 use sepulkit_link::{
+    automations::AUTOMATIONS,
     client::{Failure, NOT_WELCOME, Options, Patience, Target, Watched},
     extension::SessionExtra,
     remote::{
@@ -70,7 +72,7 @@ use self::{
 use crate::{
     desk::Desk,
     list::{self, Wanted},
-    message::{self, Alerts, AllowsAll, Connection, Notice, Order, Pairing, Show},
+    message::{self, Alerts, AllowsAll, Connection, Notice, Order, Pairing, Scope, Show},
     pace::Pace,
     panel::Panel,
     talk::{Talk, Trouble},
@@ -497,17 +499,25 @@ impl Core {
                 session,
                 is_archived,
             } => self.archive(&session, is_archived),
+            Order::ArchiveAll {
+                host,
+                sessions,
+                is_archived,
+            } => self.archive_all(&host, sessions, is_archived),
             Order::MarkRead { session, is_read } => self.mark_read(&session, is_read),
+            Order::ReadAll { host, sessions } => self.read_all(&host, sessions),
             Order::Delete { session, is_unsent } => self.delete(&session, is_unsent),
             Order::List {
                 search,
                 most,
                 is_archive,
+                open_runs,
             } => {
                 self.wanted = Wanted {
                     search,
                     most,
                     is_archive,
+                    open_runs,
                 };
                 self.list_news.note();
             }
@@ -618,17 +628,20 @@ impl Core {
                                 look at it again.";
                     self.tell(Show::Problem { text: text.into() });
                 }
+                self.carry_out_all(&session);
             }
             Order::AskAgain { session } => self.ask_again(&session),
             Order::Stop { session } => {
                 if let Some(talk) = self.looked_at(&session) {
                     talk.stop();
                 }
+                self.carry_out_all(&session);
             }
             Order::Resume { session, turn } => {
                 if let Some(talk) = self.looked_at(&session) {
                     talk.resume(turn);
                 }
+                self.carry_out_all(&session);
             }
             Order::LoadImage {
                 session,
@@ -887,6 +900,7 @@ impl Core {
             self.let_in(id);
             self.tell_seen(id);
             self.deliver_all(id);
+            self.follow_automations(id);
         }
     }
 
@@ -932,9 +946,12 @@ impl Core {
                     self.tell_around(id);
                     self.note_talks(id);
                 }
-                News::Guests | News::Automations => {}
+                News::Guests => {}
+                // The list says what has come of their runs.
+                News::Automations => self.list_news.note(),
                 News::List => {
                     self.list_news.note();
+                    self.tell_scopes(id);
                     self.note_talks(id);
                     self.settle(id);
                     self.mark_open_as_read();
@@ -942,6 +959,7 @@ impl Core {
                 // The device says that in another way, see `ears`.
                 News::Moment(..) => {}
                 News::Session(session) => {
+                    self.tell_scopes(id);
                     if let Some(talk) = self.talk(&SessionKey::new(id, &session)) {
                         talk.about.note();
                     }
@@ -969,6 +987,22 @@ impl Core {
         }
     }
 
+    /// After each start, a device can have another version of Sepulkit. An older one doesn't know what an
+    /// automation is, so nobody waits for this.
+    fn follow_automations(&self, id: &HostId) {
+        let Some(host) = self.host(id) else { return };
+        let (link, id) = (host.link.clone(), id.clone());
+        let follow = async move { link.subscribe(AUTOMATIONS, None).await };
+        self.spawn(follow, move |core, done| {
+            let Err(problem) = done else { return };
+            tracing::info!("a device doesn't show its automations: {problem}");
+            let is_unknown = problem.code() == Some(NOT_FOUND);
+            if let Some(host) = core.host_mut(&id).filter(|_| is_unknown) {
+                host.lack_automations();
+            }
+        });
+    }
+
     fn talk_of(&mut self, id: &HostId, chat: &str) -> Option<&mut Talk> {
         let mut talks = self.talks.iter_mut();
         talks.find(|talk| talk.key.host == *id && talk.chat == chat)
@@ -987,6 +1021,16 @@ impl Core {
         };
         for talk in self.talks.iter_mut().filter(|talk| talk.key.host == *id) {
             set_around(talk, host);
+        }
+    }
+
+    /// Whether one of the conversations is a run of an automation can be news, too.
+    fn tell_scopes(&mut self, id: &HostId) {
+        let Some(host) = self.hosts.iter().find(|host| host.id == *id) else {
+            return;
+        };
+        for talk in self.talks.iter_mut().filter(|talk| talk.key.host == *id) {
+            talk.set_scope(start::scope(host, &talk.key.session));
         }
     }
 
@@ -1144,6 +1188,15 @@ impl Core {
         }
     }
 
+    /// What the user has just decided begins at once. So it's in order with everything else that they do, and
+    /// it's about what they've read, not about what came right after that.
+    fn carry_out_all(&mut self, session: &SessionKey) {
+        let wants = self.talk(session).map(Talk::take_wants);
+        for want in wants.unwrap_or_default() {
+            self.carry_out(session, want);
+        }
+    }
+
     /// Does what a conversation needs, or what the user wants in it.
     fn carry_out(&mut self, session: &SessionKey, want: Want) {
         let Some(host) = self.hosts.iter().find(|host| host.id == session.host) else {
@@ -1185,7 +1238,9 @@ impl Core {
                     _ => None,
                 };
                 let name = session.session.clone();
-                let said = start::own_choice(host, &name, true);
+                // A yes only counts for as much as the button has said.
+                let for_all_runs = talk.scope() == Scope::AllRuns;
+                let said = own_choice(host, &name, true, for_all_runs);
                 let work = async move {
                     match (action, cursor, all) {
                         (Some(action), ..) => link.dispatch(&chat, &action).await.map(drop),
@@ -1406,6 +1461,7 @@ fn set_around(talk: &mut Talk, host: &Host) {
     let models = models.map(|model| (model.id.clone(), model.name.clone()));
     let (is_view_only, offers_all) = (!host.can_change(), host.can_allow_all());
     talk.set_around(host.place(), is_view_only, offers_all, models.collect());
+    talk.set_scope(start::scope(host, &talk.key.session));
 }
 
 fn show_host(host: &Host, ear: Option<&Ear>, is_locked_out: bool, now: Instant) -> message::Host {
@@ -1523,6 +1579,7 @@ fn about(
         folder: folder.map(|folder| host.paths.show(folder)),
         is_trusted: extra.trusted,
         allows_all,
+        scope: start::scope(host, session),
         is_new: false,
         is_archived: entry.is_some_and(|entry| entry.is_archived),
         model: choice.map(|choice| describe(choice, host)),
@@ -1679,7 +1736,7 @@ mod tests {
             _ => None,
         });
         let about = about(Some(&host), None, &talk, None, now);
-        (offers.unwrap(), about.allows_all)
+        (offers.unwrap().is_some(), about.allows_all)
     }
 
     #[test]

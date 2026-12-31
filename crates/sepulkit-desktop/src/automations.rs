@@ -154,6 +154,11 @@ pub fn is_at_work_in(host: &Host, session: &str) -> bool {
     runs_in(host, session).any(is_at_work)
 }
 
+/// Whether nothing goes on in a session that would end in the archive.
+pub fn is_at_rest(host: &Host, session: &Entry) -> bool {
+    !session.is_busy() && !session.has_running && !works_in(host, &session.key.session)
+}
+
 /// The one whose runs all go by the same choice as this session.
 fn chooser<'a>(host: &'a Host, session: &str) -> Option<&'a AutomationEntry> {
     let is_for_runs = host.said_in(session).for_all_runs;
@@ -994,7 +999,10 @@ const EXAMPLES: &str = "For example: every Monday at 9:00, Friday at 17:00, in 2
 #[cfg(test)]
 mod tests {
     use ahp_types::{notifications::PartialSessionSummary, state::AutomationState};
-    use sepulkit_link::automations::{AUTOMATIONS, define};
+    use sepulkit_link::{
+        automations::{AUTOMATIONS, define},
+        extension::to_meta,
+    };
     use serde_json::{Value, json};
 
     use super::*;
@@ -2009,6 +2017,35 @@ mod tests {
         assert!(!is_at_work(&json!({ "turn": "", "waits": "command" })));
     }
 
+    /// The archive would end it.
+    #[test]
+    fn a_session_in_which_something_goes_on_is_not_at_rest() {
+        let mut here = host(&[READ, READ, READ, FAILED | READ, WORKS]);
+        let at = "2026-12-29T08:00:00Z";
+        let server = json!({ "id": "1", "kind": "server", "command": "x", "startedAt": at });
+        let mut old_server = server.clone();
+        old_server["ended"] = json!({ "how": "exited" });
+        for (session, servers) in [(1, vec![old_server.clone()]), (2, vec![old_server, server])] {
+            let changes = PartialSessionSummary {
+                meta: to_meta(&json!({ "background": servers })),
+                ..PartialSessionSummary::default()
+            };
+            here.take(Update::SessionChanged {
+                session: format!("ahp-session:/{session}"),
+                changes: changes.into(),
+            });
+        }
+        // Nobody has reached the model, so this run will try that once more.
+        let own = json!({ "turn": "", "waits": "trouble" });
+        let runs = [run("running", Some(4), &own)];
+        here.take(all(vec![entry("every hour", &runs, &json!({}))]));
+        let is_it = |id: &u32| {
+            let session = here.sessions.get(&format!("ahp-session:/{id}"));
+            is_at_rest(&here, session.unwrap())
+        };
+        assert_eq!((1..=5).filter(is_it).collect::<Vec<_>>(), [1, 3]);
+    }
+
     #[test]
     fn a_notification_says_what_has_come_of_a_run() {
         let mut here = host(&[NEW, NEW]);
@@ -2122,6 +2159,30 @@ mod tests {
         assert_eq!(result(&here, &session).as_deref(), Some("Two."));
     }
 
+    /// Somebody has removed it, or it's done.
+    fn removed(automation: &str) -> Update {
+        let gone = json!({ "type": "automation/removed", "resource": automation });
+        let gone = json!({ "channel": AUTOMATIONS, "action": gone, "serverSeq": 1 });
+        Update::Changed(serde_json::from_value(gone).unwrap())
+    }
+
+    /// Its run goes on to the end, but nobody hears of that any more.
+    #[test]
+    fn a_run_without_its_automation_is_not_at_work_for_ever() {
+        let mut here = host(&[WORKS, NEW]);
+        let own = json!({ "turn": "", "said": "Nothing new." });
+        let runs = [
+            run("running", Some(1), &json!({ "turn": "" })),
+            run("completed", Some(2), &own),
+        ];
+        here.take(all(vec![entry("every hour", &runs, &json!({}))]));
+        assert!(works_in(&here, "ahp-session:/1"));
+        here.take(removed("ahp-automation:/a"));
+        assert!(!works_in(&here, "ahp-session:/1"));
+        // This isn't what has come of the last one.
+        assert_eq!(last_run(&here, "ahp-session:/2"), None);
+    }
+
     /// The host takes it out of the list as soon as it's done, and the notification comes a moment later.
     #[test]
     fn a_reminder_that_is_gone_has_still_said_something() {
@@ -2133,9 +2194,7 @@ mod tests {
         let about = About::new(&gone, &here, &now());
         let farewell = |about: &About, host: &Host| about.farewell(&gone.resource, host);
         assert_eq!(farewell(&about, &here), "It isn't there any more.");
-        let gone = json!({ "type": "automation/removed", "resource": gone.resource });
-        let gone = json!({ "channel": AUTOMATIONS, "action": gone, "serverSeq": 1 });
-        here.take(Update::Changed(serde_json::from_value(gone).unwrap()));
+        here.take(removed(&gone.resource));
         assert_eq!(count([&here].into_iter()), (0, 0));
         let run = last_run(&here, "ahp-session:/1").unwrap();
         assert_eq!(run.said, "Call Anna.");

@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 
 use ahp_types::state::{ModelSelection, SessionModelInfo};
 use sepulkit_desktop::{
-    automations,
+    automations::own_choice,
     folder::{Folder, Paths},
-    host::{self, Host, Said},
+    host::{self, Host},
     key::{HostId, SessionKey},
     note::Note,
+    sessions::Entry,
     store::Start,
     words,
     work::NoFolder,
@@ -21,7 +22,7 @@ use sepulkit_link::extension::{SessionExtra, select_model, with_context};
 use tokio::time::sleep;
 
 use super::Core;
-use crate::message::{self, AllowsAll, Choice, Folders, Model, Show, Way};
+use crate::message::{self, AllowsAll, Choice, Folders, Model, Scope, Show, Way};
 
 /// If a device says faster than this what's in a folder, nobody has to read that it's coming.
 const PATIENCE: Duration = Duration::from_millis(400);
@@ -268,7 +269,8 @@ impl Core {
             return self.tell(Show::Problem { text });
         }
         let (link, session) = (host.link.clone(), session.session.clone());
-        let said = own_choice(host, &session, false);
+        let for_all_runs = scope(host, &session) == Scope::AllRuns;
+        let said = own_choice(host, &session, false, for_all_runs);
         self.try_to(async move { link.allow_all(&session, false, said).await });
     }
 
@@ -395,10 +397,13 @@ pub(super) fn allows_all(host: &Host, session: &SessionExtra) -> AllowsAll {
     }
 }
 
-/// What the user has to say about a session to have everything allowed there, or not. If an automation has
-/// started it, that could be for all of its runs. But the phone only says that it's for this one.
-pub(super) fn own_choice(host: &Host, session: &str, allows_all: bool) -> Said {
-    automations::own_choice(host, session, allows_all, false)
+pub(super) fn scope(host: &Host, session: &str) -> Scope {
+    let is_run = |entry: &Entry| entry.automation.is_some();
+    match host.said_in(session).for_all_runs {
+        true => Scope::AllRuns,
+        false if host.sessions.get(session).is_some_and(is_run) => Scope::Run,
+        false => Scope::Session,
+    }
 }
 
 pub(super) fn text(note: &Note, place: Option<&str>, allows_all: AllowsAll) -> String {

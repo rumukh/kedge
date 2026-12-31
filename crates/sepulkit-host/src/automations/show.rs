@@ -173,7 +173,7 @@ impl Catalogue {
                 let automation = it.entry.clone();
                 let set = Box::new(AutomationSetAction { automation });
                 let set = StateAction::AutomationSet(set);
-                hub.publish(AUTOMATIONS, &set, None);
+                hub.publish_all_about(resource, AUTOMATIONS, &set);
             }
         }
         *shown = new;

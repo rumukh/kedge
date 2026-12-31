@@ -14,10 +14,10 @@ use ahp_types::{
     actions::StateAction,
     common::{JsonObject, Uri},
     state::{
-        AutomationEntry, AutomationRunSummary, AutomationState, ChatInteractivity, ChatState,
-        ChatSummary, ChildCustomization, Customization, CustomizationLoadState,
-        DirectoryCustomization, ModelSelection, ResponsePart, SessionModelInfo, SessionState,
-        SessionSummary, ToolCallState,
+        AutomationEntry, AutomationRunLifecycle, AutomationRunSummary, AutomationState,
+        ChatInteractivity, ChatState, ChatSummary, ChildCustomization, Customization,
+        CustomizationLoadState, DirectoryCustomization, ModelSelection, ResponsePart,
+        SessionModelInfo, SessionState, SessionSummary, ToolCallState,
     },
 };
 use jiff::Timestamp;
@@ -481,8 +481,10 @@ impl Host {
             if let StateAction::AutomationRemoved(gone) = action {
                 let mut all = automations.entries.iter_mut();
                 let gone = all.find(|entry| entry.resource == gone.resource);
-                self.last_runs
-                    .extend(gone.and_then(|it| it.runs.drain(..).next()));
+                // Nobody would hear of the end of one that's still at work. The one before that would only look
+                // like the last one.
+                let last = gone.and_then(|it| it.runs.drain(..).next());
+                self.last_runs.extend(last.filter(has_ended));
                 while self.last_runs.len() > MOST_LAST_RUNS {
                     self.last_runs.pop_front();
                 }
@@ -598,9 +600,12 @@ impl Host {
         about.is_some_and(|about| about.allows_all_in(session))
     }
 
-    /// What the user has said about that in this session, also if nobody has it open.
+    /// What the user has said about that in this session, also if nobody has it open. If somebody has, the list
+    /// of all sessions may still be on its way.
     pub fn said_in(&self, session: &str) -> Said {
-        self.said.get(session).copied().unwrap_or_default()
+        let open = self.session(session).map(|it| it.meta.as_ref().into());
+        let said = open.or_else(|| self.said.get(session).copied());
+        said.unwrap_or_default()
     }
 
     /// Whether the user can choose that there. An older host doesn't know it yet.
@@ -622,6 +627,11 @@ impl Host {
             None => self.about.as_ref()?.model.clone(),
         }
     }
+}
+
+fn has_ended(run: &AutomationRunSummary) -> bool {
+    use AutomationRunLifecycle::{Pending, Running};
+    !matches!(run.lifecycle, Pending(_) | Running(_))
 }
 
 /// Taking a long chat apart takes a while, and the window shouldn't wait for that.
@@ -1083,6 +1093,15 @@ mod tests {
             for_all_runs: true,
         };
         assert_eq!(host.said_in(SESSION), expected);
+        // Somebody has come here from a notification, and the list is still on its way.
+        let mut early = there(Rights::Full);
+        early.take(session());
+        let run = json!({
+            "type": "session/metaChanged",
+            "_meta": { "sepulkit": { "allowsAll": false, "forAllRuns": true } },
+        });
+        early.take(changed(SESSION, run));
+        assert_eq!(early.said_in(SESSION), expected);
         // It was deleted while there was no connection.
         host.take(Update::Sessions(vec![summary("2", 1, 1)]));
         assert_eq!(host.said_in(SESSION), Said::default());

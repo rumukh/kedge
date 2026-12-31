@@ -21,6 +21,7 @@ use serde_json::json;
 
 use crate::{
     allow_all::risky,
+    cli::sepulkit,
     pair::{self, Line, Weather},
     phone::server_with_kit,
     rig::{Follower, Rig, Talk, hide_window},
@@ -706,6 +707,54 @@ async fn ask(there: &mut Follower, server: &Rig, name: &str) -> Talk {
 /// What a notification says about it.
 fn question(name: &str) -> String {
     format!("Needs your answer: Write {name}.txt")
+}
+
+/// An automation needs somebody at night. Whoever allows everything then isn't asked by the next run either,
+/// and has to know that. The way back is for all of them, too. In the morning, the runs that were done share
+/// a row in the list.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it needs an emulator with the app"]
+async fn somebody_allows_everything_in_all_runs() {
+    let (server, line, there) = server().await;
+    let automation = |arguments: &[&str]| {
+        let done = sepulkit(&server, &[&["automation"], arguments].concat());
+        println!("{arguments:?}: {done:?}");
+        done.code
+    };
+    let (is_done, asks) = (0, 3);
+    let when = "every day at 9:00";
+    let added = automation(&["add", "Build", "--when", when, &risky("build")]);
+    assert_eq!(added, is_done);
+    let phone = Phone::with_new_app();
+    phone.allow_everything();
+    phone.pair(&there, &line, "At once").await;
+    phone.shell(["input", "keyevent", "KEYCODE_HOME"]);
+    assert_eq!(automation(&["run", "Build"]), asks);
+
+    phone.tap_notice("Build");
+    phone.tap_when_it_counts("Allow all in all runs of this automation");
+    phone.find("build is done.");
+    for _ in 0..2 {
+        assert_eq!(automation(&["run", "Build"]), is_done);
+    }
+    phone.tap("Allow all, in all runs");
+    phone.tap("Ask me again in all runs");
+    phone.until("that they ask again", |nodes| {
+        let is_over = |node: &Node| node.text != "Allow all, in all runs";
+        nodes.iter().all(is_over).then_some(())
+    });
+    assert_eq!(automation(&["run", "Build"]), asks);
+
+    phone.shell(["input", "keyevent", "KEYCODE_BACK"]);
+    phone.tap("Show all");
+    let last = phone.until("each run", |nodes| {
+        let results = nodes.iter().filter(|node| node.text == "build is done.");
+        let results: Vec<_> = results.map(|node| node.middle).collect();
+        // The row that they share says it, too.
+        (results.len() > 2).then(|| results[results.len() - 1])
+    });
+    phone.tap_at(last);
+    phone.find("What should it do?");
 }
 
 /// Not everybody allows the app to use the battery as it likes. Android has to let it listen again

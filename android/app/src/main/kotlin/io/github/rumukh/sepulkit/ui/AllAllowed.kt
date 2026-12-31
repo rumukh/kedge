@@ -30,6 +30,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.github.rumukh.sepulkit.About
 import io.github.rumukh.sepulkit.AllowsAll
+import io.github.rumukh.sepulkit.Scope
 
 /**
  * Says that nothing here asks the user before it happens, if that's so. A tap says what that means, and
@@ -38,7 +39,7 @@ import io.github.rumukh.sepulkit.AllowsAll
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AllAllowed(about: About, askAgain: (() -> Unit)?) {
-    val name = name(about.allowsAll) ?: return
+    val name = name(about) ?: return
     var isOpen by remember(about.allowsAll) { mutableStateOf(false) }
     val open = Modifier.clickable(onClickLabel = "Change that", role = Role.Button) { isOpen = true }
     Row(
@@ -64,16 +65,45 @@ fun AllAllowed(about: About, askAgain: (() -> Unit)?) {
     }
 }
 
-private fun name(allowsAll: AllowsAll): String? =
-    when (allowsAll) {
+private fun name(about: About): String? =
+    when (about.allowsAll) {
         AllowsAll.No -> null
-        AllowsAll.Here -> "Allow all"
+        AllowsAll.Here ->
+            when (about.scope) {
+                Scope.Session -> "Allow all"
+                Scope.Run -> "Allow all, in this run"
+                Scope.AllRuns -> "Allow all, in all runs"
+            }
         AllowsAll.Everywhere -> "Allow all, in all sessions"
     }
 
+/** What nobody is asked for any more. */
+private fun describe(about: About): String {
+    val always = "not even before something that can't be undone."
+    if (about.allowsAll == AllowsAll.Everywhere) {
+        return "That's on for all sessions on ${about.place}, so nothing in this one asks you any more, $always " +
+            "To switch it off for all of them, use the settings in the window of Sepulkit, or run " +
+            "\"sepulkit allow-all off\" on ${about.place}."
+    }
+    return when (about.scope) {
+        Scope.Session -> "Nothing in this session asks you any more, $always"
+        Scope.Run -> "Nothing in this run asks you any more, $always"
+        Scope.AllRuns -> "Nothing asks you any more in any run of this automation, now and later, $always"
+    }
+}
+
+/** What the way back is called. It's for as much as that. */
+private fun wayBack(about: About): String {
+    val isEverywhere = about.allowsAll == AllowsAll.Everywhere
+    return when (about.scope) {
+        Scope.Session -> if (isEverywhere) "Ask me in this session" else "Ask me again"
+        Scope.Run -> if (isEverywhere) "Ask me in this run" else "Ask me again"
+        Scope.AllRuns -> if (isEverywhere) "Ask me in all runs of this automation" else "Ask me again in all runs"
+    }
+}
+
 @Composable
 fun AboutAllAllowed(about: About, askAgain: () -> Unit) {
-    val isEverywhere = about.allowsAll == AllowsAll.Everywhere
     Column(
         Modifier.verticalScroll(rememberScrollState())
             .navigationBarsPadding()
@@ -81,17 +111,8 @@ fun AboutAllAllowed(about: About, askAgain: () -> Unit) {
         Arrangement.spacedBy(12.dp),
     ) {
         val style = look.line.copy(fontWeight = FontWeight.SemiBold)
-        Text(name(about.allowsAll).orEmpty(), Modifier.semantics { heading() }, style = style)
-        val always = "asks you any more, not even before something that can't be undone."
-        val text =
-            if (isEverywhere) {
-                "That's on for all sessions on ${about.place}, so nothing in this one $always To switch it off " +
-                    "for all of them, use the settings in the window of Sepulkit, or run " +
-                    "\"sepulkit allow-all off\" on ${about.place}."
-            } else {
-                "Nothing in this session $always"
-            }
-        Text(text, style = look.line)
+        Text(name(about).orEmpty(), Modifier.semantics { heading() }, style = style)
+        Text(describe(about), style = look.line)
         // The computer doesn't know a new one yet, so nobody can say anything about it.
         if (about.isNew) return@Column
         val then =
@@ -103,8 +124,6 @@ fun AboutAllAllowed(about: About, askAgain: () -> Unit) {
                 null -> null
             }
         if (then != null) Text(then, style = look.small)
-        Outlined(askAgain, Modifier.heightIn(min = 48.dp)) {
-            Text(if (isEverywhere) "Ask me in this session" else "Ask me again")
-        }
+        Outlined(askAgain, Modifier.heightIn(min = 48.dp)) { Text(wayBack(about)) }
     }
 }
