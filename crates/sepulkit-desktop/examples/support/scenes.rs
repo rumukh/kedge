@@ -634,6 +634,14 @@ const SCENES: &[Scene] = &[
         keys: &["ctrl-shift-r"],
     },
     Scene {
+        name: "automations-stuck-narrow",
+        updates: || with(finished(), [world::stuck_automations()]),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["ctrl-shift-r"],
+    },
+    Scene {
         name: "automation-waits",
         updates: || {
             with(
@@ -736,6 +744,14 @@ const SCENES: &[Scene] = &[
         then: open,
         typed: "",
         keys: &[],
+    },
+    Scene {
+        name: "delete-with-automations",
+        updates: || with(finished(), [world::automations_in_session()]),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f1", "d", "e", "l", "e", "t", "e", "enter"],
     },
     Scene {
         name: "version",

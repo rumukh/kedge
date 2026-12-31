@@ -18,7 +18,7 @@ use sepulkit_desktop::{
 };
 use sepulkit_link::{
     AGENT_MARK, SESSION_MARK, WORK_MARK,
-    automations::{DefinitionExtra, describe_fully},
+    automations::{DefinitionExtra, EntryExtra, describe_fully},
     devices::Rights,
 };
 use sepulkit_tests::script::{Step, call, prompt, say};
@@ -38,6 +38,8 @@ use crate::{
 
 #[path = "automations/allowed.rs"]
 pub mod allowed;
+#[path = "automations/gone.rs"]
+pub mod gone;
 
 pub const ALL: &[Test] = &[
     ("automations_are_on_one_page", || {
@@ -72,7 +74,7 @@ pub const ALL: &[Test] = &[
         running(&rig, "First");
         let allowed = rig.sepulkit(&["allow-all", "on", "First"]).output();
         assert!(allowed.unwrap().status.success());
-        let part = Part::start(&rig, "automations/gone");
+        let part = Part::start(&rig, "automations/goes");
         rig.wait_for_file("looks");
         sepulkit(&rig, &["remove", "First"]);
         part.finish();
@@ -303,7 +305,7 @@ pub fn play(part: &str) {
     match part {
         "automations/page" => play_with(use_the_page),
         "automations/many" => play_with(see_many),
-        "automations/gone" => play_with(see_one_go),
+        "automations/goes" => play_with(see_one_go),
         "automations/new" => play_with(want_a_new_one),
         "automations/asks" => play_with(answer_it),
         "automations/closed" => play_with(close_it),
@@ -314,7 +316,8 @@ pub fn play(part: &str) {
         "automations/stopped" => play_with(go_on_next_to_it),
         "automations/late" => play_with(send_it_late),
         "automations/there" => play_with(use_it_there),
-        part => allowed::play(part),
+        part if part.starts_with("automations/allowed/") => allowed::play(part),
+        part => gone::play(part),
     }
 }
 

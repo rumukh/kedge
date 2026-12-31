@@ -20,7 +20,7 @@ use jiff::Zoned;
 use sepulkit_link::automations::{EntryExtra, Standing, difference, standing};
 use sepulkit_transcript::safe;
 
-use super::{AutomationsPage, failure, quiet};
+use super::{AutomationsPage, TRYING, failure, quiet};
 use crate::{
     automations::{Field, Key, Mistake, Texts, said},
     devices::plain,
@@ -77,7 +77,8 @@ pub struct Change {
     /// Only if it has one. Adding one is something for an agent.
     look: Option<Entity<TextareaState>>,
     limit: Entity<InputState>,
-    /// It has stopped by itself, so whoever changes something wants it to go on.
+    /// It has stopped by itself, so whoever changes something wants it to go on. Not if it has lost its session,
+    /// because nothing in here gives it another one.
     has_stopped: bool,
     /// It has shared the limit of another one until now, and the user wants to give it one of its own.
     gives_limit: bool,
@@ -109,7 +110,8 @@ impl Change {
         };
         let on = host.on();
         let before = Texts::of(entry, &Zoned::now());
-        let has_stopped = EntryExtra::of(entry).problem.is_some();
+        let extra = EntryExtra::of(entry);
+        let has_stopped = extra.problem.is_some() && extra.lost_session.is_none();
         let shares_limit = matches!(standing(entry), Standing::AtLimit(Some(_)));
         let title = format!("Change “{}”{on}", safe::title(&before.name));
         let draft = cx.default_global::<Unsaved>().0.remove(key);
@@ -339,7 +341,7 @@ impl Change {
         let change = async move { link.change_automation(&automation, changes).await };
         let change = cx.background_spawn(change);
         self.saving = Some(match texts.has_new_look(&self.before) {
-            true => "Trying the command…",
+            true => TRYING,
             false => "Saving…",
         });
         let (page, key) = (self.page.clone(), self.key.clone());

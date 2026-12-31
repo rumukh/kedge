@@ -112,6 +112,7 @@ fn main() {
                 finding::ALL,
                 automations::ALL,
                 automations::allowed::ALL,
+                automations::gone::ALL,
                 runs::ALL,
                 devices::ALL,
             ],

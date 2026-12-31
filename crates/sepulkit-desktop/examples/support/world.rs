@@ -415,6 +415,26 @@ pub fn automations() -> Vec<Update> {
         vec![run("running", "61", every_week, "")],
         json!({ "costOfMonth": credits(31) }),
     );
+    let summary_of_week = automation(
+        "Summary of the week",
+        "Sum up what has changed this week, for people who don't know the code.",
+        Details {
+            session: Some("ahp-session:/99".into()),
+            folder: None,
+            ..how("every Friday at 17:00", "")
+        },
+        vec![run(
+            "completed",
+            "99",
+            minutes_since("every Friday at 17:00"),
+            "Drafts survive a crash now, and the start takes half as long.",
+        )],
+        json!({
+            "problem": "Its session was deleted.",
+            "lostSession": { "folder": "file:///C:/work/sepulkit" },
+            "costOfMonth": credits(8),
+        }),
+    );
     let of_issues = summary(
         "60",
         "New issues",
@@ -432,7 +452,7 @@ pub fn automations() -> Vec<Update> {
     vec![
         session_of("new-issues", of_issues),
         session_of("update-the-dependencies", of_dependencies),
-        all_automations(vec![issues, build, dependencies]),
+        all_automations(vec![issues, build, dependencies, summary_of_week]),
     ]
 }
 
@@ -520,6 +540,22 @@ pub fn run_without_questions() -> Vec<Update> {
     ]
 }
 
+/// Two of them go on in [`SESSION`].
+pub fn automations_in_session() -> Update {
+    let here = |name: &str, when: &str| {
+        let how = Details {
+            session: Some(SESSION.into()),
+            folder: None,
+            ..how(when, "")
+        };
+        automation(name, "Look at the drafts.", how, Vec::new(), json!({}))
+    };
+    all_automations(vec![
+        here("Look for lost drafts", "every day at 9:00"),
+        here("Clean up", "every Friday at 17:00"),
+    ])
+}
+
 /// These only go on if the user does something about it.
 pub fn stuck_automations() -> Update {
     let mut halted = run("failed", "5", minutes_since("every day at 8:00"), "");
@@ -548,7 +584,7 @@ pub fn stuck_automations() -> Update {
             ..how(when, "")
         },
         Vec::new(),
-        json!({ "isAtLimit": true, "paidBy": "Crash reports", "onlyTime": tomorrow }),
+        json!({ "isAtLimit": true, "paidBy": "Crash reports", "onlyTime": &tomorrow }),
     );
     let archived = automation(
         "Tidy up",
@@ -564,7 +600,19 @@ pub fn stuck_automations() -> Update {
             "costOfMonth": credits(12),
         }),
     );
-    all_automations(vec![reports, again, archived])
+    let lost = automation(
+        "Call the printer",
+        "Remind me to call the printer about the posters.",
+        Details {
+            once: true,
+            session: Some("ahp-session:/99".into()),
+            folder: None,
+            ..how(when, "")
+        },
+        Vec::new(),
+        json!({ "lostSession": {}, "onlyTime": tomorrow }),
+    );
+    all_automations(vec![reports, again, archived, lost])
 }
 
 /// The same on another device.

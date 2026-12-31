@@ -14,7 +14,7 @@ use gpui_kit::{
     Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
     base::TestSupportExt as _,
     component::{
-        ActiveTheme as _, Sizable as _,
+        ActiveTheme as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         scroll::Scrollbar,
@@ -104,6 +104,45 @@ struct Taking {
 }
 
 impl EventEmitter<Picked> for FolderPicker {}
+
+/// Asks where the agent should work from now on. If the folder from before isn't there any more, the user starts
+/// next to it.
+pub fn ask_for_another<T: 'static>(
+    hosts: Entity<Hosts>,
+    host: HostId,
+    missing: Option<Folder>,
+    chosen: impl Fn(&mut T, Uri, &mut Context<T>) + 'static,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) {
+    let on = hosts.read(cx).get(&host).on();
+    let title = format!("Where should the agent work now{on}?");
+    let picker = cx.new(|cx| FolderPicker::new(hosts, host, window, cx));
+    // It ends with the picker.
+    cx.subscribe_in(
+        &picker,
+        window,
+        move |this, _, Picked(folder), window, cx| {
+            window.close_dialog(cx);
+            if let Some(folder) = folder.uri() {
+                chosen(this, folder, cx);
+            }
+        },
+    )
+    .detach();
+    let shown = picker.clone();
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let width = cx.space(44.0);
+        let title = title.clone();
+        // Otherwise, Enter would close it, and not go into a folder.
+        let dialog = dialog.on_ok(|_, _, _| false);
+        dialog.title(title).width(width).child(shown.clone())
+    });
+    // This moves the keys, and the dialog has to know by then where they were before it.
+    if let Some(missing) = missing {
+        picker.update(cx, |picker, cx| picker.look_beside(&missing, window, cx));
+    }
+}
 
 impl FolderPicker {
     pub fn new(

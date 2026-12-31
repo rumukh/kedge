@@ -3,16 +3,16 @@
 use ahp_types::{
     common::Uri,
     state::{
-        AutomationDefinition, AutomationEntry, AutomationRunLifecycle, AutomationRunOrigin,
-        AutomationRunSummary, Message,
+        AutomationDefinition, AutomationDefinitionPatch, AutomationEntry, AutomationRunLifecycle,
+        AutomationRunOrigin, AutomationRunSummary, Message,
     },
 };
 use jiff::{SignedDuration, Timestamp, Zoned};
 use sepulkit_link::{
     automations::{
         DefinitionExtra, Details, EntryExtra, IS_OVER, LeaveReason, LeftOut, RunExtra, Standing,
-        Waits, describe_to_change, describe_when, is_over, is_single, message, only_time, repeats,
-        set_when, standing,
+        Waits, describe_to_change, describe_when, difference, going_on_in, is_over, is_single,
+        message, only_time, repeats, set_folder, set_when, standing,
     },
     extension::{Cost, MessageExtra, from_meta, grouped},
     when::{self, When},
@@ -20,6 +20,7 @@ use sepulkit_link::{
 use sepulkit_transcript::safe;
 
 use crate::{
+    folder::Folder,
     host::{self, Host},
     key::{self, HostId, SessionKey},
     sessions::{Entry, Runs, State},
@@ -51,10 +52,19 @@ impl Key {
 pub fn count<'a>(hosts: impl Iterator<Item = &'a Host>) -> (usize, usize) {
     let all = hosts.flat_map(|host| &host.automations);
     let all = all.flat_map(|automations| &automations.entries);
-    let has_stopped = all.map(|entry| matches!(standing(entry), Standing::Stopped(_)));
-    has_stopped.fold((0, 0), |(all, stopped), it| {
+    all.map(has_stopped).fold((0, 0), |(all, stopped), it| {
         (all + 1, stopped + usize::from(it))
     })
+}
+
+/// Whether nothing comes of it any more, and nobody has paused it. A reminder that has lost its session still
+/// waits for its time, but then it could only fail.
+pub fn has_stopped(entry: &AutomationEntry) -> bool {
+    match standing(entry) {
+        Standing::Stopped(_) => true,
+        Standing::Waits | Standing::AtLimit(_) => EntryExtra::of(entry).lost_session.is_some(),
+        Standing::Works(_) | Standing::Paused => false,
+    }
 }
 
 fn runs_in<'a>(host: &'a Host, session: &str) -> impl Iterator<Item = &'a AutomationRunSummary> {
@@ -222,6 +232,15 @@ pub enum WayOut {
     RaiseLimit,
     /// It shares the one of another automation, and that's used up.
     GiveLimit,
+    /// The session where it went on was deleted. Each run can get a new one instead.
+    NewSessions {
+        /// Where that one has worked. If nobody knows it, the user has to choose a folder.
+        folder: Option<Folder>,
+        /// That's probably close to this one. See [`About::in_another_folder`].
+        near: Option<Folder>,
+        /// There's only one run.
+        once: bool,
+    },
 }
 
 /// The user has allowed everything where it runs.
@@ -238,12 +257,15 @@ pub struct Allowed {
 /// How the host begins if a session is archived in which an automation should go on.
 const ARCHIVED: &str = "Its session is archived.";
 
+/// The same if it was deleted.
+const DELETED: &str = "Its session was deleted.";
+
 /// Of a name in a sentence about something else, in characters.
 const LONGEST_NAME: usize = 48;
 
 const USED_UP: &str = "It has used up what it may use in a day.";
 
-/// Where its runs go, as a sentence.
+/// Where its runs go, as a sentence. It's empty if there's nothing to say about that.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Place {
     pub start: String,
@@ -297,6 +319,23 @@ fn works(state: State, text: &str) -> Doing {
     (State::Works, None, Some((state, text.to_owned())))
 }
 
+fn stopped(text: String) -> Doing {
+    (State::Failed, Some("stopped"), Some((State::Failed, text)))
+}
+
+/// Its session was deleted, and this is how it can go on.
+fn describe_lost(folder: Option<&Folder>, once: bool) -> String {
+    let how = match once {
+        true => "It can still run in a new session",
+        false => "It can go on in new sessions",
+    };
+    let place = match folder {
+        Some(folder) => format!(" in the folder {}", safe::line(folder.name())),
+        None => ", in a folder that you choose".into(),
+    };
+    format!("{DELETED} {how}{place}.")
+}
+
 /// What a host says, with the quotation marks of the window. What a command has printed is at the end, and
 /// stays as it is.
 pub fn said(text: &str) -> String {
@@ -337,7 +376,33 @@ impl About {
 
         let (mut at_work, mut can_go_on) = (None, !definition.enabled);
         let mut way_out = None;
+        let is_lost =
+            |it: &Standing| extra.lost_session.is_some() && !matches!(it, Standing::Works(_));
         let (state, note, doing) = match standing(entry) {
+            // Whatever else there is about it, it can only fail before it has another place.
+            it if is_lost(&it) => {
+                can_go_on = false;
+                let folder = extra
+                    .lost_session
+                    .as_ref()
+                    .and_then(|it| it.folder.as_ref());
+                let folder = folder.and_then(|uri| host.paths.folder(uri));
+                let once = about.once;
+                let text = describe_lost(folder.as_ref(), once);
+                way_out = Some(WayOut::NewSessions {
+                    folder,
+                    near: None,
+                    once,
+                });
+                match it {
+                    Standing::Paused => (news, Some("paused"), Some((State::Quiet, text))),
+                    Standing::Stopped(why) if !why.starts_with(DELETED) => {
+                        let why = words::sentence(&said(&safe::line(&why)));
+                        stopped(format!("{why} {text}"))
+                    }
+                    _ => stopped(text),
+                }
+            }
             Standing::Stopped(problem) => {
                 let session = about.session.as_ref();
                 let archived = session.filter(|_| problem.starts_with(ARCHIVED));
@@ -346,12 +411,10 @@ impl About {
                     Some(session) => Some(WayOut::Unarchive(host.key(session))),
                     None => can_go_on.then_some(WayOut::GoOn),
                 };
-                let problem = words::sentence(&said(&safe::line(&problem)));
-                let problem = Some((State::Failed, problem));
-                (State::Failed, Some("stopped"), problem)
+                stopped(words::sentence(&said(&safe::line(&problem))))
             }
             Standing::Works(run) => {
-                can_go_on &= repeats(definition);
+                can_go_on &= repeats(definition) && extra.lost_session.is_none();
                 let waits = RunExtra::of(run).waits;
                 // Before it begins, only the automation knows where that will be.
                 let place = about.session.as_ref().filter(|_| waits.is_some());
@@ -431,18 +494,18 @@ impl About {
         let costs = costs(&extra, about.limit, repeats(definition));
         let costs = model.into_iter().chain(costs).collect::<Vec<_>>();
         let next = next.filter(|_| state != State::Asks && !is_single(definition));
+        let next = next.map(|it| when::moment(it, now));
+        let is_lost = matches!(way_out, Some(WayOut::NewSessions { .. }));
         Self {
             name: safe::title(&definition.title),
             when: describe_when(definition, only_time(entry), now),
             state,
             note,
             allowed: Allowed::of(entry, &about, &extra, host),
-            place: Place::new(
-                definition,
-                &about,
-                host,
-                next.map(|it| when::moment(it, now)),
-            ),
+            place: match is_lost {
+                true => Place::nowhere(&about),
+                false => Place::new(definition, &about, host, next),
+            },
             looked: looked.map(|at| format!("Looked {}: nothing new.", when::moment(at, now))),
             look: about.look.map(|look| safe::command(&look).into_owned()),
             last: last.and_then(|run| {
@@ -452,7 +515,7 @@ impl About {
             now: doing,
             left_out: extra.left_out.as_ref().map(describe_left_out),
             costs: costs.join(" · "),
-            is_on: definition.enabled,
+            is_on: definition.enabled && !is_lost,
             can_go_on,
             way_out,
             at_work,
@@ -481,6 +544,21 @@ impl About {
             is_on: true,
             ..self
         }
+    }
+}
+
+impl About {
+    /// The same after its host has refused the folder of the session that it has lost, for example because that's gone,
+    /// too.
+    pub fn in_another_folder(mut self) -> Self {
+        if let Some(WayOut::NewSessions { folder, near, once }) = &mut self.way_out {
+            let [before, after] = [folder.as_ref(), None].map(|it| describe_lost(it, *once));
+            self.now = self
+                .now
+                .map(|(state, text)| (state, text.replace(&before, &after)));
+            *near = folder.take();
+        }
+        self
     }
 }
 
@@ -538,6 +616,16 @@ impl Allowed {
 }
 
 impl Place {
+    /// Its session was deleted, and it says that already. So there's only left what it waits for.
+    fn nowhere(about: &DefinitionExtra) -> Self {
+        let look = about.look.as_ref();
+        let start = look.map(|_| "Only if this prints something new:".to_owned());
+        Self {
+            start: start.unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+
     fn new(
         definition: &AutomationDefinition,
         about: &DefinitionExtra,
@@ -625,6 +713,44 @@ impl Last {
             session: session.map(|session| session.key.clone()),
         })
     }
+}
+
+/// What has to change so that each of its runs gets a new session in this folder, and so that it goes on.
+///
+/// If its only time is over, and it hasn't begun with anything then, it just gets that place. What it does next is
+/// something for the user.
+pub fn go_on_in(entry: &AutomationEntry, folder: Uri, now: Timestamp) -> AutomationDefinitionPatch {
+    let mut new = entry.definition.clone();
+    set_folder(&mut new, folder);
+    let is_due = |run: &AutomationRunSummary| matches!(run.origin, AutomationRunOrigin::Trigger(_));
+    new.enabled |= !is_over(entry, now) || entry.runs.iter().any(is_due);
+    difference(&entry.definition, new)
+}
+
+/// What the user should know before they delete this session, if automations go on in there.
+pub fn lost_with(host: &Host, session: &str, now: Timestamp) -> Option<String> {
+    /// If there are more, two of them are enough to know what it's about.
+    const MOST: usize = 3;
+    let entries = &host.automations.as_ref()?.entries;
+    let names = going_on_in(entries, session, now).map(|entry| {
+        let name = safe::title(&entry.definition.title);
+        format!("“{}”", safe::short(&name, LONGEST_NAME))
+    });
+    let names: Vec<String> = names.collect();
+    let all = match &names[..] {
+        [] => return None,
+        [only] => {
+            return Some(format!(
+                "The automation {only} goes on in this session, so it stops until it gets another \
+                 place."
+            ));
+        }
+        [first @ .., last] if names.len() <= MOST => format!("{} and {last}", first.join(", ")),
+        [one, two, others @ ..] => format!("{one}, {two} and {} more", others.len()),
+    };
+    Some(format!(
+        "The automations {all} go on in this session, so they stop until they get another place."
+    ))
 }
 
 fn describe_left_out(left_out: &LeftOut) -> String {
@@ -824,18 +950,18 @@ impl Texts {
         // Whoever changes one that has stopped wants it to go on. And if the only run is at work, another
         // time is for another one.
         let is_for_another = is_new && !repeats(&entry.definition);
-        let goes_on = match standing(entry) {
-            Standing::Stopped(_) => true,
-            Standing::Works(_) if is_for_another => true,
-            _ => entry.definition.enabled,
+        let obstacle = match standing(entry) {
+            Standing::Works(_) if is_for_another => None,
+            _ if EntryExtra::of(entry).lost_session.is_some() => Some("its session was deleted"),
+            Standing::Stopped(_) => None,
+            _ => (!entry.definition.enabled).then_some("it's paused"),
         };
-        match next {
-            Some(next) if goes_on => format!("{start}: {}.", when::moment(next, now)),
-            Some(next) => {
-                let next = when::moment(next, now);
-                format!("That would be {next}, but it's paused.")
-            }
-            None => EXAMPLES.into(),
+        let Some(next) = next.map(|next| when::moment(next, now)) else {
+            return EXAMPLES.into();
+        };
+        match obstacle {
+            None => format!("{start}: {next}."),
+            Some(why) => format!("That would be {next}, but {why}."),
         }
     }
 }
@@ -1470,6 +1596,196 @@ mod tests {
             let case = format!("{for_all_runs} {agent:?} {for_all} {is_on}");
             assert_eq!(found, expected, "{case}");
         }
+    }
+
+    /// What has lost its session, with what else its host says about it.
+    fn lost(when: &str, folder: Option<&str>, more: Value) -> AutomationEntry {
+        let mut own = json!({ "lostSession": { "folder": folder } });
+        let more = more.as_object().unwrap().clone();
+        own.as_object_mut().unwrap().extend(more);
+        let is_on = own["problem"].is_null();
+        let mut entry = entry(when, &[], &own);
+        change(&mut entry, |it| it.session = Some("ahp-session:/9".into()));
+        entry.definition.session = Default::default();
+        entry.definition.enabled = is_on;
+        entry
+    }
+
+    const WEBSITE: &str = match cfg!(windows) {
+        true => "file:///C:/work/website",
+        false => "file:///work/website",
+    };
+
+    /// What could only fail isn't offered, and it says what else helps before anybody has to click on it.
+    #[test]
+    fn one_without_its_session_can_get_new_ones() {
+        let deleted = json!({ "problem": "Its session was deleted." });
+        let waits = json!({ "onlyTime": "2026-12-30T17:00:00Z" });
+        for (when, folder, more, expected) in [
+            (
+                "every day at 9:00",
+                Some(WEBSITE),
+                &deleted,
+                "It can go on in new sessions in the folder website.",
+            ),
+            (
+                "every day at 9:00",
+                None,
+                &deleted,
+                "It can go on in new sessions, in a folder that you choose.",
+            ),
+            // It still waits for its time, and would only fail then.
+            (
+                "tomorrow at 18:00",
+                Some(WEBSITE),
+                &waits,
+                "It can still run in a new session in the folder website.",
+            ),
+            (
+                "tomorrow at 18:00",
+                None,
+                &waits,
+                "It can still run in a new session, in a folder that you choose.",
+            ),
+        ] {
+            let entry = lost(when, folder, more.clone());
+            let about = About::new(&entry, &host(&[]), &now());
+            let text = format!("Its session was deleted. {expected}");
+            assert_eq!(about.now, Some((State::Failed, text)));
+            assert_eq!((about.state, about.note), (State::Failed, Some("stopped")));
+            assert_eq!(about.when, when);
+            let folder = folder.map(|uri| host(&[]).paths.folder(uri).unwrap());
+            let once = when != "every day at 9:00";
+            let way_out = |folder, near| Some(WayOut::NewSessions { folder, near, once });
+            assert_eq!(about.way_out, way_out(folder.clone(), None));
+            assert_eq!((about.is_on, about.can_go_on), (false, false), "{when}");
+            assert_eq!(about.place, Place::default(), "it says that already");
+            // If that folder is gone, too, only another one helps.
+            let elsewhere = about.in_another_folder();
+            assert_eq!(elsewhere.way_out, way_out(None, folder));
+            let text = elsewhere.now.unwrap().1;
+            assert!(text.ends_with(", in a folder that you choose."), "{text}");
+            let mut here = host(&[]);
+            here.take(all(vec![entry]));
+            assert_eq!(count([&here].into_iter()), (1, 1), "{when}");
+        }
+    }
+
+    #[test]
+    fn nothing_that_matters_is_missing_without_a_session() {
+        let about = |entry: &AutomationEntry| About::new(entry, &host(&[WORKS]), &now());
+        let can = "Its session was deleted. It can go on in new sessions in the folder website.";
+        // It has stopped for another reason before that.
+        let failed = json!({ "problem": "It has failed 3 times in a row." });
+        let failed = about(&lost("every hour", Some(WEBSITE), failed)).now;
+        let expected = format!("It has failed 3 times in a row. {can}");
+        assert_eq!(failed.unwrap().1, expected);
+        // Whoever has paused it knows that nothing comes of it.
+        let mut paused = lost("every hour", Some(WEBSITE), json!({}));
+        paused.definition.enabled = false;
+        let found = about(&paused);
+        assert_eq!((found.state, found.note), (State::Quiet, Some("paused")));
+        assert_eq!(found.now, Some((State::Quiet, can.into())));
+        assert!(!found.can_go_on && !has_stopped(&paused));
+        // First, it needs a session.
+        let full = lost("every hour", Some(WEBSITE), json!({ "isAtLimit": true }));
+        assert_eq!(about(&full).now.unwrap().1, can);
+        // What it waits for is still there.
+        let look = "every 2 minutes, until it has run once";
+        let mut look = lost(look, Some(WEBSITE), json!({}));
+        change(&mut look, |it| it.look = Some("gh run view 8142".into()));
+        let found = about(&look);
+        assert_eq!(found.place.start, "Only if this prints something new:");
+        assert_eq!(found.look.as_deref(), Some("gh run view 8142"));
+        // Its last run is still at work in a session of its own.
+        let mut works = lost("every hour", Some(WEBSITE), json!({}));
+        let runs = json!([run("running", Some(1), &json!({ "turn": "" }))]);
+        works.runs = serde_json::from_value(runs).unwrap();
+        works.definition.enabled = false;
+        let found = about(&works);
+        assert_eq!((found.state, found.can_go_on), (State::Works, false));
+        assert_eq!(found.at_work.unwrap().session, "ahp-session:/1");
+
+        let texts = |entry: &AutomationEntry| {
+            let texts = Texts::of(entry, &now());
+            texts.hint(&texts, entry, &now())
+        };
+        let daily = json!({ "problem": "Its session was deleted." });
+        let daily = lost("every day at 9:00", Some(WEBSITE), daily);
+        let expected = "That would be tomorrow at 9:00, but its session was deleted.";
+        assert_eq!(texts(&daily), expected);
+    }
+
+    #[test]
+    fn with_another_place_it_goes_on() {
+        let changes = |entry: &AutomationEntry| {
+            let changes = go_on_in(entry, WEBSITE.into(), now().timestamp());
+            let session = changes.session.clone().unwrap();
+            assert_eq!(session.working_directories.unwrap(), [WEBSITE]);
+            let mut changed = entry.definition.clone();
+            changed.meta.clone_from(&changes.meta);
+            assert_eq!(DefinitionExtra::of(&changed).session, None);
+            assert_eq!((&changes.triggers, &changes.message), (&None, &None));
+            changes.enabled
+        };
+        let deleted = json!({ "problem": "Its session was deleted." });
+        let daily = lost("every day at 9:00", None, deleted.clone());
+        assert_eq!(changes(&daily), Some(true));
+        let waits = json!({ "onlyTime": "2026-12-30T17:00:00Z" });
+        assert_eq!(changes(&lost("tomorrow at 18:00", None, waits)), None);
+        // If its time is over, that's only refused. The user has to give it another one, or run it.
+        let over = json!({ "onlyTime": "2026-12-28T17:00:00Z" });
+        let mut over = lost("tomorrow at 18:00", None, over);
+        over.definition.enabled = false;
+        assert_eq!(changes(&over), None);
+        // But its prompt may have been waiting there.
+        let waited = run("failed", None, &json!({ "turn": "" }));
+        over.runs = serde_json::from_value(json!([waited])).unwrap();
+        assert_eq!(changes(&over), Some(true));
+    }
+
+    #[test]
+    fn whoever_deletes_a_session_knows_what_stops_with_it() {
+        let mut here = host(&[READ, READ]);
+        let words = |host: &Host| lost_with(host, "ahp-session:/1", now().timestamp());
+        assert_eq!(words(&here), None, "nobody knows any automations yet");
+        let mut entries = Vec::new();
+        for (name, session) in [("Other", Some("ahp-session:/2")), ("New ones", None)] {
+            let mut entry = entry("every hour", &[], &json!({}));
+            entry.definition.title = name.into();
+            change(&mut entry, |it| it.session = session.map(str::to_owned));
+            entries.push(entry);
+        }
+        let over = json!({ "onlyTime": "2026-12-28T17:00:00Z" });
+        let mut over = entry("tomorrow at 18:00", &[], &over);
+        change(&mut over, |it| it.session = Some("ahp-session:/1".into()));
+        entries.push(over);
+        let mut found = Vec::new();
+        for name in ["Daily", "Weekly", "Build", "Nightly", "Later"] {
+            here.take(all(entries.clone()));
+            found.push(words(&here));
+            let mut entry = entry("every hour", &[], &json!({}));
+            entry.definition.title = name.into();
+            change(&mut entry, |it| it.session = Some("ahp-session:/1".into()));
+            entries.push(entry);
+        }
+        here.take(all(entries));
+        found.push(words(&here));
+        let one = "The automation “Daily” goes on in this session, so it stops until it gets another \
+                   place.";
+        let more = |names: &str| {
+            let end = "go on in this session, so they stop until they get another place.";
+            Some(format!("The automations {names} {end}"))
+        };
+        let expected = [
+            None,
+            Some(one.to_owned()),
+            more("“Daily” and “Weekly”"),
+            more("“Daily”, “Weekly” and “Build”"),
+            more("“Daily”, “Weekly” and 2 more"),
+            more("“Daily”, “Weekly” and 3 more"),
+        ];
+        assert_eq!(found, expected);
     }
 
     #[test]

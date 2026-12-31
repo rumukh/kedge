@@ -565,6 +565,16 @@ impl Driver {
         })
     }
 
+    /// What the question with this title says below that.
+    pub fn question(&mut self, title: &str) -> String {
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            let question = window.find_by_label(title);
+            let text = question.description().map(str::to_owned);
+            text.expect("it says more than that")
+        })
+    }
+
     pub async fn until_label(&mut self, id: impl Into<ElementId>, label: &str) {
         let (id, start) = (id.into(), Instant::now());
         self.until_there(id.clone()).await;

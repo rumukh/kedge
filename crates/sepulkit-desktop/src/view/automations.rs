@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ahp_types::common::Uri;
 use gpui_kit::{
     Action as _, AnyElement, App, AppContext as _, ClickEvent, Context, Div, ElementId, Entity,
     FocusHandle, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
@@ -22,9 +23,9 @@ use gpui_kit::{
     },
     div, px,
 };
-use jiff::Zoned;
+use jiff::{Timestamp, Zoned};
 use sepulkit_link::{
-    automations::{difference, rank},
+    automations::{DefinitionExtra, difference, rank},
     client::Failure,
 };
 use sepulkit_transcript::safe;
@@ -33,14 +34,16 @@ pub use self::change::Change;
 use super::{
     autostart::StartWithWindows,
     commands::NewAutomation,
+    folder_picker::ask_for_another,
     hosts::{Changed, Hosts, Show},
     icon::Icon,
     list::{boxed, color, place, sign},
     look::Look as _,
 };
 use crate::{
-    automations::{About, Key, Last, Place, WayOut, said},
+    automations::{About, Key, Last, Place, WayOut, go_on_in, has_stopped, said},
     devices::plain,
+    folder::Folder,
     host::News,
     key::SessionKey,
     link::Link,
@@ -67,6 +70,9 @@ const REMOVE: usize = 3;
 /// All buttons of a row that keep the keys. The last one is next to what it takes back.
 const PLACES: usize = BUTTONS + 1;
 const ASK_AGAIN: usize = BUTTONS;
+
+/// While a host looks whether a command works.
+const TRYING: &str = "Trying the command…";
 
 pub struct AutomationsPage {
     hosts: Entity<Hosts>,
@@ -155,7 +161,10 @@ impl AutomationsPage {
         let hosts = self.hosts.read(cx).iter();
         let all = hosts.flat_map(|host| {
             let entries = host.automations.iter().flat_map(|it| &it.entries);
-            entries.map(|entry| (rank(entry), Key::new(&host.id, &entry.resource)))
+            entries.map(|entry| {
+                let rank = (!has_stopped(entry), rank(entry));
+                (rank, Key::new(&host.id, &entry.resource))
+            })
         });
         let mut all: Vec<_> = all.collect();
         let is_gone = |key: &mut Key| all.iter().all(|(_, known)| known != key);
@@ -223,10 +232,23 @@ impl AutomationsPage {
     where
         F: Future<Output = Result<(), Failure>> + Send + 'static,
     {
+        self.ask_patiently(key, None, work, cx);
+    }
+
+    /// The same for something that can take a while. `doing` is what the user sees then.
+    fn ask_patiently<F>(
+        &mut self,
+        key: Key,
+        doing: Option<&'static str>,
+        work: impl FnOnce(Link) -> F,
+        cx: &mut Context<Self>,
+    ) where
+        F: Future<Output = Result<(), Failure>> + Send + 'static,
+    {
         if self.busy.contains_key(&key) {
             return;
         }
-        self.busy.insert(key.clone(), None);
+        self.busy.insert(key.clone(), doing);
         self.problem = None;
         let work = work(self.hosts.read(cx).get(&key.host).link.clone());
         let work = cx.background_spawn(work);
@@ -290,6 +312,38 @@ impl AutomationsPage {
         self.ask(key, unarchive, cx);
     }
 
+    /// Its own session was deleted. If nobody knows where that has worked, the user chooses a folder first.
+    fn use_new_sessions(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
+        let way_out = self.about(&key, cx).and_then(|about| about.way_out);
+        let Some(WayOut::NewSessions { folder, near, .. }) = way_out else {
+            return;
+        };
+        if let Some(folder) = folder.as_ref().and_then(Folder::uri) {
+            return self.go_on_in(key, folder, cx);
+        }
+        let (hosts, host) = (self.hosts.clone(), key.host.clone());
+        let chosen = move |this: &mut Self, folder, cx: &mut Context<Self>| {
+            this.go_on_in(key.clone(), folder, cx);
+        };
+        ask_for_another(hosts, host, near, chosen, window, cx);
+    }
+
+    fn go_on_in(&mut self, key: Key, folder: Uri, cx: &mut Context<Self>) {
+        let host = self.hosts.read(cx).get(&key.host);
+        // It may have taken the user a while to choose one.
+        if let Some(refusal) = host.refusal(Instant::now()) {
+            return self.has_ended(key, Some(refusal.into()), cx);
+        }
+        let Some(entry) = host.automation(&key.automation) else {
+            return;
+        };
+        let has_look = DefinitionExtra::of(&entry.definition).look.is_some();
+        let changes = go_on_in(entry, folder, Timestamp::now());
+        let automation = key.automation.clone();
+        let change = |link: Link| async move { link.change_automation(&automation, changes).await };
+        self.ask_patiently(key, has_look.then_some(TRYING), change, cx);
+    }
+
     /// Nothing asks in its runs, and the user doesn't want that any more.
     fn ask_again(&mut self, key: Key, cx: &mut Context<Self>) {
         let Some(allowed) = self.about(&key, cx).and_then(|about| about.allowed) else {
@@ -337,6 +391,12 @@ enum What {
     RaiseLimit,
     GiveLimit,
     Unarchive,
+    NewSessions {
+        /// It only needs a single one.
+        once: bool,
+        /// The user has to choose a folder for them first.
+        asks: bool,
+    },
     Pause,
     Resume,
     Change,
@@ -353,6 +413,15 @@ impl What {
             Self::RaiseLimit => ("limit", "Raise the limit…"),
             Self::GiveLimit => ("limit", "Give it a limit…"),
             Self::Unarchive => ("unarchive", "Take it out of the archive"),
+            Self::NewSessions { once, asks } => {
+                let label = match (once, asks) {
+                    (false, false) => "Use new sessions",
+                    (false, true) => "Use new sessions…",
+                    (true, false) => "Use a new session",
+                    (true, true) => "Use a new session…",
+                };
+                ("new-sessions", label)
+            }
             Self::Pause => ("pause", "Pause"),
             Self::Resume => ("resume", "Go on"),
             Self::Change => ("change", "Change…"),
@@ -377,6 +446,7 @@ impl AutomationsPage {
                 Change::open(&self.hosts, &page, key, about_limit, window, cx);
             }
             What::Unarchive => self.unarchive(key.clone(), cx),
+            What::NewSessions { .. } => self.use_new_sessions(key.clone(), window, cx),
             What::Pause => self.turn(key.clone(), false, cx),
             What::Resume => self.turn(key.clone(), true, cx),
             What::Remove => self.ask_to_remove(key, window, cx),
@@ -423,7 +493,12 @@ impl AutomationsPage {
     fn about(&self, key: &Key, cx: &App) -> Option<About> {
         let host = self.hosts.read(cx).get(&key.host);
         let entry = host.automation(&key.automation)?;
-        Some(About::new(entry, host, &Zoned::now()))
+        let about = About::new(entry, host, &Zoned::now());
+        let has_failed = self.problem.as_ref().is_some_and(|it| it.key == *key);
+        Some(match has_failed {
+            true => about.in_another_folder(),
+            false => about,
+        })
     }
 
     fn new_one(&self) -> Button {
@@ -578,6 +653,10 @@ impl AutomationsPage {
             (None, Some(WayOut::RaiseLimit)) => What::RaiseLimit,
             (None, Some(WayOut::GiveLimit)) => What::GiveLimit,
             (None, Some(WayOut::Unarchive(_))) => What::Unarchive,
+            (None, Some(WayOut::NewSessions { folder, once, .. })) => What::NewSessions {
+                once: *once,
+                asks: folder.is_none(),
+            },
             (None, Some(WayOut::GoOn) | None) => What::Run,
         };
         let turn = match about.is_on {
@@ -657,7 +736,8 @@ impl AutomationsPage {
             State::Asks | State::Failed => urgent(text.clone(), *state, cx).into_any_element(),
             _ => line(text),
         }));
-        lines.push(Self::place(key, &about.place, cx));
+        let place = Some(&about.place).filter(|place| !place.start.is_empty());
+        lines.extend(place.map(|place| Self::place(key, place, cx)));
         lines.extend(about.look.as_ref().map(|look| Self::look(look, cx)));
         lines.extend(about.looked.as_ref().map(line));
         lines.extend(allowed);
