@@ -331,11 +331,11 @@ impl Automations {
         let _ = self.to_owner.send(Message::Tell(event));
     }
 
-    /// Nobody has this right any more. Returns the names of what stops because of that.
-    pub async fn take_back(&self, grant: GrantId) -> Vec<String> {
+    /// Nobody has this right any more. Returns the names of what stops because of that, once it's saved.
+    pub fn take_back(&self, grant: GrantId) -> impl Future<Output = Vec<String>> + use<> {
         let (answer, stopped) = oneshot::channel();
         let _ = self.to_owner.send(Message::TakeBack(grant, answer));
-        stopped.await.unwrap_or_default()
+        async { stopped.await.unwrap_or_default() }
     }
 
     async fn find(&self, id: &str) -> Option<Automation> {
