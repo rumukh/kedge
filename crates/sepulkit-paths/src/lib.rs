@@ -212,20 +212,15 @@ pub struct Repository {
 /// file that says where the rest is. It may come from anywhere, so if that's on another computer than
 /// the folder, nobody looks there, and there's no repository.
 pub fn repository(folder: &Path) -> Option<Repository> {
-    let git = folder.join(".git");
-    fs::symlink_metadata(&git).ok()?;
-    let is_away = |path: &Path| away_from(folder, path).is_some();
-    if is_away(&git) {
-        return None;
-    }
-    if git.is_dir() {
+    let own = git_folder(folder)?;
+    if own == folder.join(".git") {
         return Some(Repository {
-            common: git,
+            common: own,
             is_worktree: false,
         });
     }
-    let own = folder.join(short_text(&git)?.strip_prefix("gitdir:")?.trim());
-    if is_away(&own) || is_away(&own.join("commondir")) {
+    let is_away = |path: &Path| away_from(folder, path).is_some();
+    if is_away(&own.join("commondir")) {
         return None;
     }
     let Some(common) = short_text(&own.join("commondir")) else {
@@ -239,6 +234,52 @@ pub fn repository(folder: &Path) -> Option<Repository> {
         common,
         is_worktree: true,
     })
+}
+
+/// Where the `.git` of a checkout leads: to itself, or to the folder that it names.
+fn git_folder(checkout: &Path) -> Option<PathBuf> {
+    let git = checkout.join(".git");
+    fs::symlink_metadata(&git).ok()?;
+    let is_away = |path: &Path| away_from(checkout, path).is_some();
+    if is_away(&git) {
+        return None;
+    }
+    if git.is_dir() {
+        return Some(git);
+    }
+    let own = checkout.join(short_text(&git)?.strip_prefix("gitdir:")?.trim());
+    (!is_away(&own)).then_some(own)
+}
+
+/// Whether a checkout belongs to the repository of another one: it's the main one, a worktree, or a
+/// submodule.
+///
+/// Its `.git` alone is no proof. An archive can bring one along that leads into somebody else's repository.
+/// So that one has to say the same about this folder.
+pub fn belongs_to(checkout: &Path, other: &Path) -> bool {
+    let compare = || {
+        let theirs = real(&repository(other)?.common).ok()?;
+        let own = real(&git_folder(checkout)?).ok()?;
+        if fs::symlink_metadata(checkout.join(".git")).ok()?.is_dir() {
+            return Some(own == theirs);
+        }
+        if !own.starts_with(&theirs) {
+            return None;
+        }
+        let place = match short_text(&own.join("gitdir")) {
+            Some(git) => own.join(git.trim()).parent()?.to_owned(),
+            // A submodule has this in its settings.
+            None => {
+                let settings = short_text(&own.join("config"))?;
+                let mut lines = settings.lines().map(str::trim);
+                let place = lines.find_map(|line| line.strip_prefix("worktree"))?;
+                own.join(place.trim_start().strip_prefix('=')?.trim())
+            }
+        };
+        let is_near = away_from(checkout, &place).is_none();
+        Some(is_near && real(&place).ok()? == real(checkout).ok()?)
+    };
+    compare().unwrap_or(false)
 }
 
 /// What's in a file with a path in it. Longer ones are something else.
@@ -257,6 +298,14 @@ fn short_text(path: &Path) -> Option<String> {
 /// Goes through everything in a folder that Git would show, and nothing that's in a `.git`. Whoever uses
 /// it can change everything about it but the filter.
 pub fn walk(folder: &Path) -> WalkBuilder {
+    walk_where(folder, |_| true)
+}
+
+/// The same, but only through what this says.
+fn walk_where(
+    folder: &Path,
+    is_wanted: impl Fn(&Path) -> bool + Send + Sync + 'static,
+) -> WalkBuilder {
     let excluded = excluded(folder);
     let mut walk = WalkBuilder::new(folder);
     // Such as `.github`.
@@ -266,9 +315,25 @@ pub fn walk(folder: &Path) -> WalkBuilder {
         .filter_entry(move |entry| {
             let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
             let hides = |it: &Gitignore| it.matched(entry.path(), is_folder).is_ignore();
-            entry.file_name() != ".git" && !excluded.as_ref().is_some_and(hides)
+            is_wanted(entry.path())
+                && entry.file_name() != ".git"
+                && !excluded.as_ref().is_some_and(hides)
         });
     walk
+}
+
+/// Whether Git ignores a folder or one that it's in. What's there mostly comes from others, such as the
+/// packages in `node_modules`. The folder has to be real.
+pub fn is_ignored(folder: &Path) -> bool {
+    let mut above = folder.ancestors();
+    let Some(top) = above.find(|top| repository(top).is_some()) else {
+        return false;
+    };
+    let wanted = folder.to_owned();
+    let mut way = walk_where(top, move |path| wanted.starts_with(path));
+    // That one is for searches, and Git doesn't know it.
+    let mut found = way.ignore(false).build().flatten();
+    !found.any(|entry| entry.path() == folder)
 }
 
 /// What the user has written into `.git/info/exclude`, if there's something in it.
@@ -482,6 +547,99 @@ mod tests {
         let mut expected = expected.to_vec();
         expected.insert(3, "part");
         assert_eq!(names(&root.join("shop")), expected);
+    }
+
+    #[test]
+    fn only_its_repository_can_say_what_belongs_to_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let own = |path: &str| root.join("shop/.git").join(path);
+        let leads_to = |folder: &str, path: &Path| {
+            let text = format!("gitdir: {}\n", path.display());
+            write(root.join(folder).join(".git"), &text);
+        };
+        // That's what Git writes. The other worktree has relative paths.
+        write(own("HEAD"), "ref: refs/heads/main\n");
+        write(own("config"), "[core]\n\tbare = false\n");
+        let git = root.join("fix/.git");
+        write(own("worktrees/fix/gitdir"), &format!("{}\n", git.display()));
+        write(own("worktrees/near/gitdir"), "../../../../near/.git\n");
+        for name in ["fix", "near"] {
+            write(own(&format!("worktrees/{name}/commondir")), "../..\n");
+        }
+        leads_to("fix", &own("worktrees/fix"));
+        leads_to("near", Path::new("../shop/.git/worktrees/near"));
+        let config = "[core]\n\tbare = false\n\tworktree = ../../../my part\n";
+        write(own("modules/part/config"), config);
+        leads_to("shop/my part", Path::new("../.git/modules/part"));
+        let config = "[core]\n\tworktree = ../../../../../../fix/my part\n";
+        write(own("worktrees/fix/modules/part/config"), config);
+        leads_to("fix/my part", &own("worktrees/fix/modules/part"));
+
+        // These would like to belong to it.
+        write(root.join("shop/clone/.git/HEAD"), "ref: refs/heads/main\n");
+        leads_to("false-1", &own(""));
+        leads_to("false-2", &own("worktrees/fix"));
+        leads_to("false-3", &own("modules/part"));
+        leads_to("false-4", root);
+        let linked = root.join("false-5");
+        fs::create_dir(&linked).unwrap();
+        link_folder(&root.join("shop").join(".git"), &linked.join(".git"));
+
+        for (checkout, expected) in [
+            ("shop", true),
+            ("fix", true),
+            ("near", true),
+            ("shop/my part", true),
+            ("fix/my part", true),
+            ("shop/clone", false),
+            ("false-1", false),
+            ("false-2", false),
+            ("false-3", false),
+            ("false-4", false),
+            ("false-5", false),
+            ("missing", false),
+        ] {
+            for other in ["shop", "fix"] {
+                let found = belongs_to(&root.join(checkout), &root.join(other));
+                assert_eq!(found, expected, "{checkout} to {other}");
+            }
+        }
+        assert!(!belongs_to(&root.join("shop"), &root.join("shop/my part")));
+    }
+
+    #[test]
+    fn git_ignores_what_others_have_made() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        write(root.join("shop/.git/info/exclude"), "/notes\n");
+        write(
+            root.join("shop/.gitignore"),
+            "node_modules/\n/out/*\n!/out/kept\n/trees\n",
+        );
+        // That's how Python does it.
+        write(root.join("shop/.venv/.gitignore"), "*\n");
+        write(root.join("shop/.ignore"), "docs\n");
+        write(root.join("shop/trees/fix/.git/HEAD"), "");
+        for (name, expected) in [
+            ("shop", false),
+            ("shop/src/deep/down", false),
+            ("shop/docs", false),
+            ("shop/notes/old", true),
+            ("shop/node_modules", true),
+            ("shop/web/node_modules/left-pad/lib", true),
+            ("shop/out/new", true),
+            ("shop/out/kept/a", false),
+            ("shop/.venv/lib/a", true),
+            // It's a repository of its own.
+            ("shop/trees/fix/src", false),
+            ("shop/trees/fix/node_modules", false),
+            ("loose/node_modules", false),
+        ] {
+            let folder = root.join(name);
+            fs::create_dir_all(&folder).unwrap();
+            assert_eq!(is_ignored(&folder), expected, "{name}");
+        }
     }
 
     #[test]

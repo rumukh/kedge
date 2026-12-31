@@ -92,6 +92,7 @@ pub struct ToolContext {
     pub detach: CancellationToken,
     /// Shows output to the user while the call runs. It's neither saved nor sent to the model.
     pub live_output: Arc<dyn Fn(&str) + Send + Sync>,
+    pub instructions: Arc<FindInstructions>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -107,7 +108,27 @@ pub struct ToolOutcome {
     /// Something that this call has started goes on without it. Its end comes later, as
     /// [`Input::BackgroundEnded`](crate::agent::Input::BackgroundEnded).
     pub background: Option<Background>,
+    /// What the user wants to be followed where this call was at work, for example in a subfolder. The
+    /// agent hears of it unless it knows it by now, see [`CallEnded::instructions`].
+    ///
+    /// [`CallEnded::instructions`]: crate::agent::CallEnded::instructions
+    pub instructions: Vec<Instructions>,
 }
+
+/// A file with instructions that isn't in the system prompt, such as the `AGENTS.md` of a subfolder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Instructions {
+    pub file: String,
+    /// Whether the agent should hear of it. If not, it knows what's in it, for example because the call was
+    /// about this very file, or it doesn't count. Then this only saves looking at it again.
+    pub is_news: bool,
+    /// Whether it's as good as the user's own words. If not, a stranger can have written it.
+    pub is_users: bool,
+}
+
+/// Finds the [instructions](ToolOutcome::instructions) that count for these files and folders. If one of
+/// them isn't there any more, it's about the folder that it was in. This looks at the disk, so it blocks.
+pub type FindInstructions = dyn Fn(&[PathBuf]) -> Vec<Instructions> + Send + Sync;
 
 /// What goes on in the background after its call has returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

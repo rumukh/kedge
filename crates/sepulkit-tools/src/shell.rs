@@ -21,7 +21,10 @@ use async_trait::async_trait;
 use sepulkit_core::{
     id::{PromptId, SessionId},
     message::Part,
-    tool::{Background, CallCheck, Tool, ToolContext, ToolOutcome, ToolSpec, Workplace},
+    tool::{
+        Background, CallCheck, FindInstructions, Tool, ToolContext, ToolOutcome, ToolSpec,
+        Workplace,
+    },
 };
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
@@ -41,6 +44,7 @@ mod meaning;
 mod ongoing;
 mod output;
 mod own_programs;
+mod places;
 pub use commands::Commands;
 use ongoing::Watched;
 pub use ongoing::{Held, Look, Offered, Ongoing};
@@ -362,10 +366,11 @@ impl Tool for Shell {
             let interpreter = Arc::clone(&self.interpreter);
             let own_programs = self.own_programs.clone();
             let command = Arc::clone(&command);
+            let instructions = Arc::clone(&context.instructions);
             // A thread of its own can wait for the process, its output and its time limit all at
             // once, and it keeps the time limit even if everything else is busy.
             thread::Builder::new().name("shell".into()).spawn(move || {
-                let run = || call.run(&interpreter, &own_programs, &command);
+                let run = || call.run(&interpreter, &own_programs, &command, &*instructions);
                 let ended = panic::catch_unwind(AssertUnwindSafe(run));
                 let ended = ended.unwrap_or_else(|_| Some((command.is_over(), failure(CRASHED))));
                 match ended {
@@ -425,17 +430,16 @@ impl Shell {
         let id = self.ongoing.name_of(call).unwrap_or(call.to_string());
         let about = match kind {
             Background::Task => format!(
-                "It goes on in the background. You're told when it has ended, even if your turn is \
-                 over by then. If there's nothing else to do, wait for it: sepulkit running --wait \
-                 {id}"
+                "You're told when it has ended, even if your turn is over by then. If there's nothing \
+                 else to do, wait for it: sepulkit running --wait {id}"
             ),
-            Background::Server => {
-                "It goes on in the background. It stays until somebody stops it.".into()
-            }
+            Background::Server => "It stays until somebody stops it.".into(),
         };
         let place = command.output().place();
+        // The description of the tool promises that they do, and that's right for all other commands.
         let text = format!(
-            "{}{about}\nTo stop it: sepulkit running --stop {id}\n{place}",
+            "{}It goes on in the background. Its folder and variables don't carry over. {about}\n\
+             To stop it: sepulkit running --stop {id}\n{place}",
             with_line_end(so_far.text)
         );
         ToolOutcome {
@@ -683,6 +687,7 @@ impl Call {
         interpreter: &Interpreter,
         own_programs: &OwnPrograms,
         command: &Watched,
+        instructions: &FindInstructions,
     ) -> Option<(bool, ToolOutcome)> {
         let mut variables = self.state.variables.clone();
         own_programs.add_to_changes(&mut variables);
@@ -715,7 +720,16 @@ impl Call {
                     knows_other: interpreter.has_changed(),
                     ..self.state.clone()
                 };
-                self.outcome(own_programs, command, ran, collected, took, state)
+                let mut outcome = self.outcome(own_programs, command, ran, collected, took, state);
+                let now = match &outcome.state {
+                    Some(state) => folder(state),
+                    None => self.state.folder.clone(),
+                };
+                let now = now.unwrap_or_else(|| self.session_folder.clone());
+                let mut places = places::named(&self.command, &[self.folder(), &now]);
+                places.push(now);
+                outcome.instructions = instructions(&places);
+                outcome
             }
         };
         Some((was_let_go, outcome))
@@ -792,7 +806,7 @@ impl Call {
             is_error: ran.is_error(meaning),
             details,
             state: (state != self.state).then(|| json!(state)),
-            background: None,
+            ..ToolOutcome::default()
         }
     }
 }

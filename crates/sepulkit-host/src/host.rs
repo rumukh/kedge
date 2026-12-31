@@ -1,8 +1,8 @@
 //! Everything that the parts of the host share.
 
 use std::{
-    collections::HashMap,
-    path::Path,
+    collections::{BTreeSet, HashMap},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -16,10 +16,10 @@ use sepulkit_core::{
     agent::{Limits, ModelChoice, Setup, Trust},
     id::GrantId,
     model::{ModelErrorKind, ModelProvider},
-    tool::{Tool, ToolSpec},
+    tool::{Instructions, Tool, ToolSpec},
 };
 use sepulkit_extensions::Ext;
-use sepulkit_instructions::{Situation, SystemPrompt, UserFolders};
+use sepulkit_instructions::{Situation, SystemPrompt, UserFolders, on_the_way_to};
 use sepulkit_link::{
     extension::{AboutDevice, HostState, Identity, SignIn, Welcome},
     files,
@@ -289,10 +289,45 @@ impl Host {
         let situation = Situation {
             folder: folder.unwrap_or(&self.user_folders.sepulkit),
             is_trusted: &|folder| self.remembered.is_trusted(folder),
+            is_trusted_itself: &|folder| self.remembered.is_trusted_itself(folder),
             shell: self.shell,
             date: &date,
         };
         SystemPrompt::new(&self.user_folders, &situation)
+    }
+
+    /// What the agent in this folder has to follow at other places, except for what's in its system prompt
+    /// or `known`. The folder has to be one from [`real_path`](files::real_path). Blocks.
+    pub fn instructions(
+        &self,
+        folder: &Path,
+        places: &[PathBuf],
+        known: &BTreeSet<String>,
+    ) -> Vec<Instructions> {
+        let is_trusted = |folder: &Path| self.remembered.is_trusted(folder);
+        if !is_trusted(folder) {
+            return Vec::new();
+        }
+        let real = |place: &PathBuf| {
+            let found = files::real_path(place);
+            found.or_else(|gone| place.parent().map_or(Err(gone), files::real_path))
+        };
+        let places: Vec<PathBuf> = places.iter().filter_map(|it| real(it).ok()).collect();
+        let situation = Situation {
+            folder,
+            is_trusted: &is_trusted,
+            is_trusted_itself: &|folder| self.remembered.is_trusted_itself(folder),
+            shell: self.shell,
+            date: "",
+        };
+        let found = on_the_way_to(&self.user_folders, &situation, &places, known).into_iter();
+        let found = found.map(|it| Instructions {
+            // Whoever has just read what a stranger wants still has to hear that it's from one.
+            is_news: it.is_new && !(it.is_users && places.contains(&it.file)),
+            is_users: it.is_users,
+            file: it.file.to_string_lossy().into_owned(),
+        });
+        found.collect()
     }
 
     /// From now on, agents need the user's approval to change what the user's instructions and

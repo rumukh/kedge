@@ -620,6 +620,7 @@ fn no_result(call: &Call, at: Timestamp, end: CallEnd, text: &str) -> Entry {
             state: None,
             by: None,
             background: None,
+            instructions: Vec::new(),
             left_out: LeftOut::default(),
         }),
     }
@@ -1212,6 +1213,7 @@ impl<O: Output> Speaker<'_, O> {
                 state: None,
                 by: None,
                 background: None,
+                instructions: Vec::new(),
                 left_out: LeftOut::default(),
             }),
         )

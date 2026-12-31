@@ -4,7 +4,7 @@
 //! come to different conclusions.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
     sync::Arc,
 };
@@ -458,6 +458,8 @@ pub(super) struct Head {
     pub too_long: u32,
     /// The model for which it was made. `None` if nobody has looked whether it takes that much.
     pub made_for: Option<ModelChoice>,
+    /// See [`CallEnded::instructions`].
+    pub instructions: BTreeSet<String>,
 }
 
 /// The size of a request, as the server counted it.
@@ -786,6 +788,10 @@ impl State {
                 {
                     turn.by.push(by);
                 }
+                if let Some(head) = &mut self.stretch {
+                    let known = ended.instructions.iter().cloned();
+                    head.instructions.extend(known);
+                }
                 self.leave_in_background(ended);
                 self.set_phase(ended.call, |_| Phase::Ended(ended.clone()));
                 self.remember(ended);
@@ -1054,6 +1060,7 @@ impl State {
                 StretchReason::First | StretchReason::Repair => None,
                 _ => Some(stretch.carried.model.clone()),
             },
+            instructions: BTreeSet::new(),
         });
         self.history = stretch.history.clone();
         self.against = stretch.against.clone();

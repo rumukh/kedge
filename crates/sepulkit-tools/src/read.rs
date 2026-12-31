@@ -26,7 +26,8 @@ use crate::{
 /// tokens.
 const LARGEST: usize = 50_000;
 
-/// How much of a line it gets. Longer ones are data or generated code.
+/// How much of a line it gets. Longer ones are data or generated code. A line that it reads alone can
+/// have all of [`LARGEST`].
 const LONGEST_LINE: usize = 2000;
 
 /// Files that can't be read piece by piece must fit into memory.
@@ -114,6 +115,7 @@ impl Tool for Read {
             if is_unclear {
                 outcome.parts.push(Part::Text(format!("[From {name}]")));
             }
+            outcome.instructions = (context.instructions)(&[path]);
             Ok(outcome)
         })
         .await
@@ -206,6 +208,8 @@ fn read(path: &Path, arguments: &Arguments, blobs: &Arc<dyn Blobs>) -> Result<To
 struct Excerpt {
     first: usize,
     limit: usize,
+    /// How much of each line there's room for.
+    longest: usize,
     text: Vec<u8>,
     /// How many lines are in `text`.
     lines: usize,
@@ -224,6 +228,7 @@ impl Excerpt {
         Self {
             first,
             limit,
+            longest: if limit == 1 { LARGEST } else { LONGEST_LINE },
             text: Vec::new(),
             lines: 0,
             line: 0,
@@ -267,7 +272,7 @@ impl Excerpt {
     }
 
     fn take(&mut self, part: &[u8]) {
-        let mut room = LONGEST_LINE.saturating_sub(self.line).min(part.len());
+        let mut room = self.longest.saturating_sub(self.line).min(part.len());
         // Don't cut a character in two.
         while room < part.len() && room > 0 && part[room] & 0xc0 == 0x80 {
             room -= 1;
@@ -282,7 +287,15 @@ impl Excerpt {
 
     fn end_line(&mut self) {
         if self.left_out > 0 {
-            let note = format!("[... {} more bytes in this line]", self.left_out);
+            let more = match self.limit {
+                // The middle of longer output is left out there.
+                1 => "Print them with `shell`, at most 20 KB at a time.".into(),
+                _ => format!(
+                    "To see more, read it alone: offset {}, limit 1.",
+                    self.first + self.lines
+                ),
+            };
+            let note = format!("[... {} more bytes in this line. {more}]", self.left_out);
             self.text.extend_from_slice(note.as_bytes());
         } else if self.text.ends_with(b"\r") {
             self.text.pop();
@@ -447,12 +460,30 @@ mod tests {
     #[tokio::test]
     async fn long_lines_are_cut() {
         let mut session = Session::new();
-        let content = format!("short\n{}\nend\n", "ü".repeat(300_000));
+        let long = format!("{}the end", "ü".repeat(20_000));
+        let endless = "ü".repeat(300_000);
+        let content = format!("short\n{long}\n{endless}\nend\n");
         fs::write(session.folder().join("a"), content).unwrap();
+        let start = "ü".repeat(1000);
         let result = read(&mut session, json!({ "path": "a" })).await;
         let expected = format!(
-            "short\n{}[... 598000 more bytes in this line]\nend\n",
-            "ü".repeat(1000)
+            "short\n\
+             {start}[... 38007 more bytes in this line. To see more, read it alone: offset 2, limit 1.]\n\
+             {start}[... 598000 more bytes in this line. To see more, read it alone: offset 3, limit 1.]\n\
+             end\n"
+        );
+        assert_eq!(result, expected);
+
+        // That's how it goes on.
+        let alone = |line: usize| json!({ "path": "a", "offset": line, "limit": 1 });
+        let result = read(&mut session, alone(2)).await;
+        let expected = format!("{long}\n[Lines 2 to 2 of 4. Go on with offset 3.]");
+        assert_eq!(result, expected);
+        let result = read(&mut session, alone(3)).await;
+        let expected = format!(
+            "{}[... 550000 more bytes in this line. Print them with `shell`, at most 20 KB at a time.]\n\
+             [Lines 3 to 3 of 4. Go on with offset 4.]",
+            "ü".repeat(25_000)
         );
         assert_eq!(result, expected);
     }

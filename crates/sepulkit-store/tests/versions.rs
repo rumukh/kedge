@@ -252,7 +252,7 @@ impl Player {
             is_error: false,
             details: json!({"exit_code": 0}),
             state: Some(json!({"folder": "src"})),
-            background: None,
+            ..ToolOutcome::default()
         };
         self.send(Input::Ran { call, outcome });
     }

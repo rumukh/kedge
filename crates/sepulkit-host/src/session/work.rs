@@ -18,7 +18,7 @@ use sepulkit_core::{
     id::{ExecutionId, RequestId},
     message::{Part, Picture},
     model::{MakeWay, ModelError, ModelErrorKind, ModelProvider, ModelRequest, ReplyEvent},
-    tool::{ToolContext, ToolOutcome, Workplace},
+    tool::{FindInstructions, ToolContext, ToolOutcome, Workplace},
 };
 use sepulkit_extensions as extensions;
 use sepulkit_tools::Ongoing;
@@ -284,6 +284,7 @@ pub fn run(
     host: &Host,
     work: Work,
     place: Workplace,
+    instructions: Arc<FindInstructions>,
     scratch: PathBuf,
     cancel: CancellationToken,
     reports: Inbox,
@@ -307,6 +308,7 @@ pub fn run(
             let output = output.clone();
             Arc::new(move |text: &str| output.add(text))
         },
+        instructions,
     };
     let tool = host.tools.get(&work.tool);
     let ongoing = host.ongoing.clone();

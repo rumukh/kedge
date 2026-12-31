@@ -431,12 +431,12 @@ impl Conversation {
                 1 => json!({ "diff": self.words(long) }),
                 _ => Value::Null,
             },
-            state: None,
             background: match self.dice.below(9) {
                 0 => Some(Background::Server),
                 1 => Some(Background::Task),
                 _ => None,
             },
+            ..ToolOutcome::default()
         };
         self.give(Input::Ran { call, outcome });
     }

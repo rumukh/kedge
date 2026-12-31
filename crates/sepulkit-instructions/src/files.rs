@@ -70,25 +70,40 @@ impl<'a> Files<'a> {
         });
         let found = found.into_iter();
         found
-            .map(|(path, owner, found)| (path, self.checked(found, owner)))
+            .map(|(path, owner, found)| {
+                let found = self.checked(found, owner);
+                (path, found.map(|found| found.map(|it| it.content)))
+            })
             .collect()
     }
 
     /// Reads the first `most` bytes of a file.
     pub fn read(&self, path: &Path, owner: Owner, most: usize) -> Start {
-        self.checked(self.reader.read(path, owner, most), owner)
+        let found = self.checked(self.reader.read(path, owner, most), owner);
+        found.map(|found| found.map(|it| it.content))
     }
 
-    fn checked(&self, found: Result<Option<Found>, String>, owner: Owner) -> Start {
-        let Some(found) = found? else {
-            return Ok(None);
-        };
+    /// The same for a file of a project, together with the place where all of that really is.
+    pub fn find(&self, path: &Path, most: usize) -> Result<Option<(PathBuf, Vec<u8>)>, String> {
+        let found = self.checked(self.reader.trace(path, most), Owner::Project)?;
+        Ok(found.and_then(|mut found| {
+            let file = found.files.pop()?;
+            Some((without_prefix(file), found.content))
+        }))
+    }
+
+    fn checked(
+        &self,
+        found: Result<Option<Found>, String>,
+        owner: Owner,
+    ) -> Result<Option<Found>, String> {
+        let found = found?;
         if owner == Owner::Project {
-            for file in &found.files {
+            for file in found.iter().flat_map(|found| &found.files) {
                 self.check(file.parent().unwrap_or(file))?;
             }
         }
-        Ok(Some(found.content))
+        Ok(found)
     }
 
     /// The folders in a folder, as [`folders`] finds them.
@@ -415,7 +430,7 @@ fn without_prefix(path: PathBuf) -> PathBuf {
     }
 }
 
-/// Whether a folder has something with this name, which can lead through other folders. For
+/// Whether a folder has something with this name, which can lead through other folders. Also for
 /// folders that nobody trusts: it doesn't follow links, because they could lead anywhere, even to
 /// another computer.
 pub fn is_there(folder: &Path, name: &str) -> bool {
