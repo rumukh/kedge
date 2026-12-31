@@ -314,14 +314,14 @@ pub fn play(part: &str) {
 }
 
 /// What `sepulkit automation` says.
-fn sepulkit(rig: &Rig, arguments: &[&str]) -> Vec<u8> {
+pub fn sepulkit(rig: &Rig, arguments: &[&str]) -> Vec<u8> {
     let mut command = rig.sepulkit(&[&["automation"], arguments].concat());
     let done = command.output().unwrap();
     assert!(done.status.success(), "{arguments:?}: {done:?}");
     done.stdout
 }
 
-fn add(rig: &Rig, arguments: &[&str]) {
+pub fn add(rig: &Rig, arguments: &[&str]) {
     sepulkit(rig, &[&["add"], arguments].concat());
 }
 

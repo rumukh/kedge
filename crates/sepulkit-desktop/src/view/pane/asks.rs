@@ -87,7 +87,7 @@ impl Pane {
     /// Whether an automation has started this session. Its next run gets another one.
     pub(super) fn is_run(&self, cx: &App) -> bool {
         let session = self.host(cx).sessions.get(&self.key.session);
-        session.is_some_and(|session| session.is_automatic)
+        session.is_some_and(|session| session.automation.is_some())
     }
 
     /// Whether "Allow all" is over with this run. Nobody should think that the next one doesn't ask either.

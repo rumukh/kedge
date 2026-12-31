@@ -22,7 +22,7 @@ use sepulkit_transcript::safe;
 use crate::{
     host::{self, Host},
     key::{self, HostId, SessionKey},
-    sessions::State,
+    sessions::{Entry, Runs, State},
     words,
 };
 
@@ -79,6 +79,49 @@ pub fn last_run(host: &Host, session: &str) -> Option<RunExtra> {
         said: safe::line(&extra.said),
         ..extra
     })
+}
+
+/// So many of its last runs an automation knows.
+const KNOWN_RUNS: usize = 20;
+
+/// What the automation is called that has made this session. Somebody may have given the session another name.
+pub fn name(host: &Host, session: &Entry) -> String {
+    let automation = session.automation.as_ref();
+    let automation = automation.and_then(|automation| host.automation(automation));
+    let name = automation.map(|entry| safe::title(&entry.definition.title));
+    name.unwrap_or_else(|| session.title.clone())
+}
+
+/// What has come of the run that this session was made for, in one line. `None` as long as it isn't over, once
+/// the user has gone on there, and if its automation doesn't know it any more.
+pub fn result(host: &Host, session: &Entry) -> Option<String> {
+    use AutomationRunLifecycle::{Cancelled, Completed, Failed, Pending, Running};
+    let automation = session.automation.as_ref().filter(|_| session.only_run)?;
+    let known = host.automation(automation).map(|entry| &entry.runs);
+    let mut runs = known.into_iter().flatten().chain(&host.last_runs);
+    let run = runs.find(|run| run.primary_session.as_ref() == Some(&session.key.session))?;
+    let said = RunExtra::of(run).said;
+    Some(match &run.lifecycle {
+        Pending(_) | Running(_) => return None,
+        Completed(_) if said.is_empty() => "Done.".into(),
+        Completed(_) => safe::line(&said),
+        Cancelled(_) => "It was stopped.".into(),
+        Failed(it) if it.error.error_type == "limit" => "It has stopped at its limit.".into(),
+        Failed(it) => words::sentence(&self::said(&safe::line(&it.error.message))),
+    })
+}
+
+/// The same for the last one of several runs that's over.
+pub fn last_result(host: &Host, runs: &Runs) -> Option<String> {
+    let last = runs.all.iter().take(KNOWN_RUNS);
+    let mut last = last.filter_map(|key| host.sessions.get(&key.session));
+    last.find_map(|session| result(host, session))
+}
+
+/// The same where only this says which run it is. If there's no result, it's when that was.
+pub fn result_or_time(host: &Host, session: &Entry, now: &Zoned) -> String {
+    let time = || at_the_start(&when::moment(session.started, now));
+    result(host, session).unwrap_or_else(time)
 }
 
 fn is_running(run: &AutomationRunSummary) -> bool {
@@ -711,7 +754,10 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::link::{Link, Update};
+    use crate::{
+        link::{Link, Update},
+        sessions::Background,
+    };
 
     const WORKS: u32 = 8;
     const ASKS: u32 = 24;
@@ -1297,6 +1343,95 @@ mod tests {
         let changes = changes.into();
         here.take(Update::SessionChanged { session, changes });
         assert_eq!(words(&here), None);
+    }
+
+    /// Adds the session of a run. Once the user has gone on there, there's more in it than that.
+    fn add_run(host: &mut Host, session: u32, is_only_run: bool) {
+        let summary = json!({
+            "resource": format!("ahp-session:/{session}"), "title": "Issues",
+            "status": NEW, "provider": "sepulkit",
+            "createdAt": "2026-12-29T08:00:00Z", "modifiedAt": "2026-12-29T08:04:00Z",
+            "origin": {
+                "kind": "automation", "automation": "ahp-automation:/a",
+                "run": "ahp-automation-run:/1",
+            },
+            "_meta": { "sepulkit": { "onlyRun": is_only_run } },
+        });
+        host.take(Update::SessionAdded(
+            serde_json::from_value(summary).unwrap(),
+        ));
+    }
+
+    #[test]
+    fn the_list_says_what_has_come_of_each_run() {
+        let mut here = host(&[]);
+        (1..=6).for_each(|session| add_run(&mut here, session, session != 6));
+        let said = |text: &str| json!({ "turn": "", "said": text });
+        let mut full = run("failed", Some(2), &said("I'm not done."));
+        full["lifecycle"]["error"]["errorType"] = "limit".into();
+        let runs = [
+            run("running", Some(5), &said("")),
+            run("cancelled", Some(4), &said("I'll look.")),
+            run("failed", Some(3), &said("")),
+            full,
+            run("completed", Some(1), &said("Two new issues.")),
+            run("completed", Some(6), &said("One new issue.")),
+        ];
+        let session = |host: &Host, id: u32| {
+            let session = host.sessions.get(&format!("ahp-session:/{id}"));
+            session.unwrap().clone()
+        };
+        let result = |host: &Host, id| result(host, &session(host, id));
+        assert_eq!(result(&here, 1), None, "nobody knows it yet");
+        here.take(all(vec![entry("every hour", &runs, &json!({}))]));
+        assert_eq!(result(&here, 5), None, "it isn't over");
+        assert_eq!(result(&here, 6), None, "the user has gone on there");
+        let expected = [
+            (4, "It was stopped."),
+            (3, "There's no such folder."),
+            (2, "It has stopped at its limit."),
+            (1, "Two new issues."),
+        ];
+        for (id, text) in expected {
+            assert_eq!(result(&here, id).as_deref(), Some(text));
+        }
+        let shown = |id| result_or_time(&here, &session(&here, id), &now());
+        assert_eq!(
+            (shown(5), shown(4)),
+            ("Today at 9:04".into(), "It was stopped.".into())
+        );
+
+        // In a row, it's the last one that's over.
+        let several = |all: &[u32]| {
+            let all: Vec<_> = all.iter().map(|id| session(&here, *id).key).collect();
+            Runs {
+                key: String::new(),
+                first: all[0].clone(),
+                all,
+                new: 0,
+                background: Background::Nothing,
+                is_open: false,
+            }
+        };
+        let last = |all: &[u32]| last_result(&here, &several(all));
+        assert_eq!(last(&[5, 3, 1]).as_deref(), Some("There's no such folder."));
+        assert_eq!(last(&[5]), None);
+    }
+
+    #[test]
+    fn a_row_of_runs_has_the_name_of_their_automation() {
+        let mut here = host(&[]);
+        add_run(&mut here, 1, true);
+        let run = run("completed", Some(1), &json!({ "turn": "", "said": "Two." }));
+        here.take(all(vec![entry("every hour", &[run], &json!({}))]));
+        let session = here.sessions.get("ahp-session:/1").unwrap().clone();
+        assert_eq!(name(&here, &session), "New issues");
+        // Somebody has removed it. What has come of its last run is still known.
+        let gone = json!({ "type": "automation/removed", "resource": "ahp-automation:/a" });
+        let gone = json!({ "channel": AUTOMATIONS, "action": gone, "serverSeq": 1 });
+        here.take(Update::Changed(serde_json::from_value(gone).unwrap()));
+        assert_eq!(name(&here, &session), "Issues");
+        assert_eq!(result(&here, &session).as_deref(), Some("Two."));
     }
 
     /// The host takes it out of the list as soon as it's done, and the notification comes a moment later.

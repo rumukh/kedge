@@ -6,7 +6,7 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, DismissEvent, Div, Entity, EventEmitter,
+    AnyElement, App, AppContext as _, ClickEvent, Context, DismissEvent, Div, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, ParentElement as _, Pixels, Point, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
@@ -37,12 +37,21 @@ use crate::{
     host::{Host, News, PATIENCE},
     key::{HostId, SessionKey},
     link::Connection,
-    sessions::{Background, By, Counts, Entry, Only, Row, State, Wish, arrange},
+    sessions::{Background, By, Counts, Entry, Only, Row, Runs, State, Wish, arrange},
     words,
 };
 
 /// A row, as a multiple of the font's size.
 const ROW: f32 = 2.15;
+
+/// The line of text in it.
+const LINE: f32 = 1.6;
+
+/// Where a run begins that belongs to the row above. Its sign is below the name there.
+const INDENT: f32 = 2.2;
+
+/// With less room than this, nobody would understand what has come of a run.
+const ENOUGH_OF_A_RESULT: f32 = 4.0;
 
 #[derive(Clone)]
 pub enum Wanted {
@@ -52,8 +61,9 @@ pub enum Wanted {
     /// The user is done with the search.
     Leave,
     Rename(SessionKey),
-    Archive(SessionKey, bool),
-    MarkRead(SessionKey, bool),
+    /// All of these are on the same host, and so are those of the next one.
+    Archive(Vec<SessionKey>, bool),
+    MarkRead(Vec<SessionKey>, bool),
     /// After a question, because it's gone for good.
     Delete(SessionKey),
     /// The user wants to see the list in another way, which should survive the end of the app.
@@ -69,10 +79,28 @@ pub struct Unsent {
 }
 
 struct Menu {
-    key: SessionKey,
+    subject: Subject,
     view: Entity<PopupMenu>,
     at: Point<Pixels>,
     _closed: Subscription,
+}
+
+/// What a menu is about.
+#[derive(Clone, Debug, PartialEq)]
+enum Subject {
+    Session(SessionKey),
+    /// All runs in the row with this key.
+    Runs(String),
+}
+
+/// What an entry of a menu does.
+#[derive(Clone)]
+enum Choice {
+    Want(Wanted),
+    /// Opens the runs in the row with this key, or closes them.
+    ToggleRuns(String),
+    /// Archives these, unless something goes on there again by then.
+    PutAway(Vec<SessionKey>),
 }
 
 pub struct List {
@@ -152,7 +180,10 @@ impl List {
         Self {
             automations: automations::count(hosts.read(cx).iter()),
             hosts,
-            wish: Wish::default(),
+            wish: Wish {
+                joins_runs: true,
+                ..Wish::default()
+            },
             rows: Vec::new(),
             unsent: Vec::new(),
             counts: Counts::default(),
@@ -195,10 +226,15 @@ impl List {
         }
     }
 
+    /// Whether it's the row of the session that the window shows.
+    fn is_current(&self, row: &Row) -> bool {
+        let current = self.current.as_ref();
+        current.is_some_and(|current| row.is_of(current))
+    }
+
     fn reveal_current(&mut self) {
-        let is_it =
-            |row: &Row| matches!(row, Row::Session(key) if Some(key) == self.current.as_ref());
-        if let Some(index) = self.rows.iter().position(is_it) {
+        let index = self.rows.iter().position(|row| self.is_current(row));
+        if let Some(index) = index {
             let index = index + self.unsent.len();
             self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
             self.must_reveal = false;
@@ -237,11 +273,9 @@ impl List {
     /// Whoever searches and presses Enter has found it.
     fn open_chosen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.arrange(cx);
-        let mut sessions = self.rows.iter().filter_map(|row| match row {
-            Row::Session(key) => Some(key.clone()),
-            _ => None,
-        });
-        if let Some(key) = sessions.clone().nth(self.chosen).or(sessions.next_back()) {
+        let chosen = self.sessions().nth(self.chosen);
+        let chosen = chosen.or(self.sessions().next_back()).cloned();
+        if let Some(key) = chosen {
             self.end_search(window, cx);
             cx.emit(Wanted::Open(key));
         }
@@ -260,26 +294,22 @@ impl List {
         cx.notify();
     }
 
-    /// The sessions in the list, from top to bottom.
-    fn sessions(&self) -> impl Iterator<Item = &SessionKey> {
-        self.rows.iter().filter_map(|row| match row {
-            Row::Session(key) => Some(key),
-            _ => None,
-        })
+    /// Where the keys lead in the list, from top to bottom.
+    fn sessions(&self) -> impl DoubleEndedIterator<Item = &SessionKey> {
+        self.rows.iter().filter_map(Row::target)
     }
 
     /// The session below or above the current one.
     pub fn neighbour(&mut self, is_next: bool, cx: &App) -> Option<SessionKey> {
         self.arrange(cx);
-        let all: Vec<&SessionKey> = self.sessions().collect();
-        let current = self.current.as_ref();
-        let here = all.iter().position(|key| Some(*key) == current);
+        let rows = self.rows.iter().filter(|row| row.target().is_some());
+        let here = rows.clone().position(|row| self.is_current(row));
         let there = match (here, is_next) {
             (None, _) => 0,
             (Some(here), true) => here + 1,
             (Some(here), false) => here.checked_sub(1)?,
         };
-        all.get(there).map(|key| (*key).clone())
+        self.sessions().nth(there).cloned()
     }
 
     /// The next session that needs the user: first those that wait for an answer.
@@ -292,7 +322,8 @@ impl List {
             _ => None,
         };
         let is_other = |entry: &&Entry| Some(&entry.key) != self.current.as_ref();
-        let urgent = hosts.current_entries().filter(is_other);
+        let listed = hosts.current_entries().filter(|entry| entry.is_listed());
+        let urgent = listed.filter(is_other);
         let urgent = urgent.filter_map(|entry| Some((rank(entry)?, entry)));
         // Whoever has waited longest comes first.
         let first = urgent.min_by_key(|(rank, entry)| (*rank, entry.changed));
@@ -304,13 +335,9 @@ impl List {
             return;
         }
         self.is_old = false;
-        let hosts = self.hosts.read(cx);
-        self.rows = arrange(hosts.entries(), &self.wish, &Zoned::now());
-        self.counts = Counts::default();
-        let now = Instant::now();
-        for host in hosts.iter().filter(|host| host.is_there(now)) {
-            self.counts.add(host.sessions.counts());
-        }
+        let (hosts, now) = (self.hosts.read(cx), Zoned::now());
+        self.rows = arrange(hosts.entries(), &self.wish, &now);
+        self.counts = Counts::of(hosts.current_entries(), &self.wish, &now);
     }
 
     fn toggle(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -324,6 +351,14 @@ impl List {
 
     fn show_all_of(&mut self, key: &str, cx: &mut Context<Self>) {
         self.wish.full.insert(key.to_owned());
+        self.is_old = true;
+        cx.notify();
+    }
+
+    fn toggle_runs(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.wish.open_runs.remove(key) {
+            self.wish.open_runs.insert(key.to_owned());
+        }
         self.is_old = true;
         cx.notify();
     }
@@ -354,23 +389,103 @@ impl List {
 }
 
 fn opens_menu(
-    key: SessionKey,
+    subject: Subject,
     cx: &Context<List>,
 ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
     cx.listener(move |_, event: &MouseDownEvent, window, cx| {
         cx.stop_propagation();
-        let (key, at) = (key.clone(), event.position);
+        let (subject, at) = (subject.clone(), event.position);
         // Then the click is over, and nothing else takes the focus.
         cx.defer_in(window, move |this, window, cx| {
-            this.open_menu(key, at, window, cx);
+            this.open_menu(subject, at, window, cx);
         });
     })
 }
 
+/// What the button in a row of runs does. The first entry of the menu does the same.
+fn toggles_runs(is_open: bool) -> &'static str {
+    match is_open {
+        true => "Hide the others",
+        false => "Show all runs",
+    }
+}
+
+/// Those of several runs that are like this.
+fn those(runs: &Runs, host: &Host, are_like: impl Fn(&Entry) -> bool) -> Vec<SessionKey> {
+    let keys = runs.all.iter();
+    let entries = keys.filter_map(|key| host.sessions.get(&key.session));
+    let entries = entries.filter(|entry| are_like(entry));
+    entries.map(|entry| entry.key.clone()).collect()
+}
+
+/// Whether nothing goes on in a session that would end in the archive.
+fn is_at_rest(entry: &Entry, host: &Host) -> bool {
+    let is_quiet = !entry.is_busy() && entry.background != Background::Runs;
+    is_quiet && !automations::works_in(host, &entry.key.session)
+}
+
 /// The menu of a row.
 impl List {
+    fn menu_items(&self, subject: &Subject, cx: &App) -> Vec<(&'static str, Choice)> {
+        match subject {
+            Subject::Session(key) => {
+                let items = self.session_items(key, cx).into_iter();
+                items.map(|(label, it)| (label, Choice::Want(it))).collect()
+            }
+            Subject::Runs(key) => self.runs_items(key, cx),
+        }
+    }
+
+    /// What can be done with several runs at once.
+    fn runs_items(&self, key: &str, cx: &App) -> Vec<(&'static str, Choice)> {
+        let mut rows = self.rows.iter();
+        let runs = rows.find_map(|row| match row {
+            Row::Runs(runs) if runs.key == key => Some(runs),
+            _ => None,
+        });
+        let Some(runs) = runs else {
+            return Vec::new();
+        };
+        let toggle = Choice::ToggleRuns(key.to_owned());
+        let mut items = vec![(toggles_runs(runs.is_open), toggle)];
+        let host = self.hosts.read(cx).get(&runs.first.host);
+        if host.refusal(Instant::now()).is_some() {
+            return items;
+        }
+        let news = those(runs, host, Entry::is_news);
+        if !news.is_empty() {
+            let read = Choice::Want(Wanted::MarkRead(news, true));
+            items.push(("Mark all as read", read));
+        }
+        let archived = those(runs, host, |entry| entry.is_archived);
+        let done = those(runs, host, |entry| is_at_rest(entry, host));
+        if self.wish.shows_archived && !archived.is_empty() {
+            let take_back = Choice::Want(Wanted::Archive(archived, false));
+            items.push(("Take all back from the archive", take_back));
+        } else if !done.is_empty() {
+            items.push(("Archive all", Choice::PutAway(done)));
+        }
+        items
+    }
+
+    fn choose_item(&mut self, choice: &Choice, cx: &mut Context<Self>) {
+        match choice {
+            Choice::Want(wanted) => cx.emit(wanted.clone()),
+            Choice::ToggleRuns(key) => self.toggle_runs(key, cx),
+            Choice::PutAway(keys) => {
+                let hosts = self.hosts.read(cx);
+                let is_done = |key: &&SessionKey| {
+                    let entry = hosts.entry(key);
+                    entry.is_some_and(|entry| is_at_rest(entry, hosts.get(&key.host)))
+                };
+                let done = keys.iter().filter(is_done).cloned().collect();
+                cx.emit(Wanted::Archive(done, true));
+            }
+        }
+    }
+
     /// What can be done with a session without opening it.
-    fn menu_items(&self, key: &SessionKey, cx: &App) -> Vec<(&'static str, Wanted)> {
+    fn session_items(&self, key: &SessionKey, cx: &App) -> Vec<(&'static str, Wanted)> {
         let open = ("Open", Wanted::Open(key.clone()));
         let delete = ("Delete…", Wanted::Delete(key.clone()));
         let host = self.hosts.read(cx).get(&key.host);
@@ -391,8 +506,11 @@ impl List {
         vec![
             open,
             ("Rename", Wanted::Rename(key.clone())),
-            (mark, Wanted::MarkRead(key.clone(), !entry.is_read)),
-            (archive, Wanted::Archive(key.clone(), !entry.is_archived)),
+            (mark, Wanted::MarkRead(vec![key.clone()], !entry.is_read)),
+            (
+                archive,
+                Wanted::Archive(vec![key.clone()], !entry.is_archived),
+            ),
             delete,
         ]
     }
@@ -401,12 +519,12 @@ impl List {
     /// This one belongs to the list and stays.
     fn open_menu(
         &mut self,
-        key: SessionKey,
+        subject: Subject,
         at: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let items = self.menu_items(&key, cx);
+        let items = self.menu_items(&subject, cx);
         let (this, focus) = (cx.weak_entity(), window.focused(cx));
         let view = PopupMenu::build(window, cx, move |menu, _, _| {
             // When the menu closes, this has the focus again.
@@ -414,14 +532,14 @@ impl List {
                 Some(focus) => menu.action_context(focus),
                 None => menu,
             };
-            items.into_iter().fold(menu, |menu, (label, wanted)| {
+            items.into_iter().fold(menu, |menu, (label, choice)| {
                 let this = this.clone();
-                let menu = match wanted {
-                    Wanted::Delete(_) if !menu.is_empty() => menu.separator(),
+                let menu = match choice {
+                    Choice::Want(Wanted::Delete(_)) if !menu.is_empty() => menu.separator(),
                     _ => menu,
                 };
                 menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                    let _ = this.update(cx, |_, cx| cx.emit(wanted.clone()));
+                    let _ = this.update(cx, |this, cx| this.choose_item(&choice, cx));
                 }))
             })
         });
@@ -431,7 +549,7 @@ impl List {
             cx.notify();
         });
         self.menu = Some(Menu {
-            key,
+            subject,
             view,
             at,
             _closed: closed,
@@ -463,12 +581,15 @@ impl List {
             return self.unsent_row(index, unsent, cx).into_any_element();
         }
         let hosts = self.hosts.read(cx);
-        match &self.rows[index - self.unsent.len()] {
+        let row = &self.rows[index - self.unsent.len()];
+        match row {
             Row::Head { .. } => div().children(self.head(index, cx)).into_any_element(),
-            Row::Session(key) => match hosts.entry(key).cloned() {
-                Some(entry) => self.session(index, &entry, now, cx).into_any_element(),
-                None => div().into_any_element(),
-            },
+            Row::Session(key) | Row::Run(key) | Row::Runs(Runs { first: key, .. }) => {
+                match hosts.entry(key).cloned() {
+                    Some(entry) => self.session(index, row, &entry, now, cx).into_any_element(),
+                    None => div().into_any_element(),
+                }
+            }
             Row::More { key, count } => {
                 let (key, text) = (key.clone(), format!("{count} more"));
                 self.line(cx)
@@ -572,45 +693,46 @@ impl List {
         Some(head)
     }
 
+    /// A session, or several runs of an automation. For those, `entry` is the one that the row stands for.
     fn session(
         &self,
         index: usize,
+        row: &Row,
         entry: &Entry,
         now: &Zoned,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = cx.theme();
-        let is_current = self.current.as_ref() == Some(&entry.key);
+    ) -> impl IntoElement + use<> {
+        let (id, subject, background) = match row {
+            Row::Runs(runs) => ("runs", Subject::Runs(runs.key.clone()), runs.background),
+            _ => {
+                let subject = Subject::Session(entry.key.clone());
+                ("session", subject, entry.background)
+            }
+        };
+        let is_current = self.is_current(row);
         let is_chosen = self.is_searching() && self.sessions().nth(self.chosen) == Some(&entry.key);
-        let has_menu = self.menu.as_ref().is_some_and(|menu| menu.key == entry.key);
+        let has_menu = self.menu.as_ref().is_some_and(|it| it.subject == subject);
         let host = self.hosts.read(cx).get(&entry.key.host);
         // If not, it's only what was so when somebody heard from the device for the last time.
         let is_there = host.is_there(Instant::now());
         let place = host.place().map(|name| place(name, cx));
-        let is_news = entry.state == State::New || entry.state == State::Failed && !entry.is_read;
-        let is_news = is_news && is_there;
         let is_quiet = entry.is_archived || entry.state == State::Damaged || !is_there;
-        let note: Option<(SharedString, _)> = match entry.state {
-            _ if !is_there => None,
-            State::Asks => Some(("needs you".into(), theme.warning)),
-            State::Failed if !entry.is_read => Some(("failed".into(), theme.danger)),
-            State::Damaged => Some(("damaged".into(), theme.danger)),
+        let texts = self.texts(index, row, entry, now, cx);
+        let clock = match row {
+            Row::Runs(runs) => Some(Self::runs_button(index, runs, is_there, cx)),
+            Row::Session(_) => entry.automation.as_ref().map(|_| clock(index, cx)),
+            // The row above has one.
             _ => None,
         };
-        let note = note.unwrap_or_else(|| {
-            let age = words::age(entry.changed, now);
-            (age.into(), cx.quiet())
-        });
-        // Then the rows don't say it any other way.
-        let project = (self.is_searching() || self.wish.only.is_some() || self.wish.by == By::Time)
-            .then(|| entry.project.name.clone());
+        let theme = cx.theme();
         let key = entry.key.clone();
         self.line(cx)
-            .id(("session", index))
+            .id((id, index))
             .test_support()
+            .when(matches!(row, Row::Run(_)), |row| row.pl(cx.space(INDENT)))
             .text_color(theme.sidebar_foreground)
             .when(is_quiet, |row| row.text_color(cx.quiet()))
-            .when(is_news, |row| {
+            .when(entry.is_news() && is_there, |row| {
                 row.font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.sidebar_accent_foreground)
             })
@@ -620,49 +742,144 @@ impl List {
                 false => row.hover(|row| row.bg(theme.list_hover)),
             })
             .child(mark(entry, cx).when(!is_there, |mark| mark.opacity(0.4)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .gap(cx.space(0.5))
-                    .child(div().truncate().child(entry.title.clone()))
-                    .children(project.map(|project| {
-                        div()
-                            .flex_none()
-                            .max_w(cx.space(7.0))
-                            .truncate()
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(cx.quiet())
-                            .child(project)
-                    })),
-            )
+            .child(texts)
             .children(place.map(|place| {
                 place
                     .max_w(cx.space(6.5))
                     .text_size(cx.smaller())
                     .font_weight(FontWeight::NORMAL)
             }))
-            .children(in_background(entry.background, cx).filter(|_| is_there))
-            .children(entry.is_automatic.then(|| {
-                let clock = div()
-                    .id(("automatic", index))
-                    .test_support()
-                    .flex_none()
-                    .role(Role::Image)
-                    .aria_label("From an automation");
-                clock.child(Icon::Clock.show(cx.space(0.85), cx.quiet()))
+            .children(in_background(background, cx).filter(|_| is_there))
+            .children(clock)
+            .child(note(entry, is_there, now, cx))
+            .on_click(cx.listener(move |_, click: &ClickEvent, _, cx| {
+                // After the first click of two, a row of runs already stands for the next one.
+                if click.click_count() == 1 {
+                    cx.emit(Wanted::Open(key.clone()));
+                }
             }))
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(cx.smaller())
-                    .font_weight(FontWeight::NORMAL)
-                    .text_color(note.1)
-                    .child(note.0),
-            )
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(Wanted::Open(key.clone()))))
-            .on_mouse_down(MouseButton::Right, opens_menu(entry.key.clone(), cx))
+            .on_mouse_down(MouseButton::Right, opens_menu(subject, cx))
+    }
+
+    /// The name in a row, and what has come of the run, if it's about one.
+    fn words(
+        &self,
+        row: &Row,
+        entry: &Entry,
+        now: &Zoned,
+        cx: &App,
+    ) -> (Option<String>, Option<String>) {
+        let host = self.hosts.read(cx).get(&entry.key.host);
+        let title = entry.title.clone();
+        match row {
+            Row::Runs(runs) => {
+                let result = automations::last_result(host, runs);
+                (Some(automations::name(host, entry)), result)
+            }
+            Row::Run(_) => {
+                // The row above has the name, unless somebody has given this one another.
+                let name = automations::name(host, entry);
+                let result = automations::result_or_time(host, entry, now);
+                (Some(title).filter(|title| *title != name), Some(result))
+            }
+            _ => (Some(title), automations::result(host, entry)),
+        }
+    }
+
+    fn texts(&self, index: usize, row: &Row, entry: &Entry, now: &Zoned, cx: &App) -> Div {
+        let (name, result) = self.words(row, entry, now, cx);
+        let has_name = name.is_some();
+        let result = result.map(|result| {
+            div()
+                .id(("result", index))
+                .test_support()
+                .role(Role::Label)
+                .aria_label(result.clone())
+                .flex_1()
+                .min_w(cx.space(ENOUGH_OF_A_RESULT))
+                .truncate()
+                .font_weight(FontWeight::NORMAL)
+                .when(has_name, |result| result.text_color(cx.quiet()))
+                .child(result)
+        });
+        let line = cx.space(LINE);
+        // If there isn't enough room for the result, it goes into a second line, which nobody sees.
+        let texts = div()
+            .min_w_0()
+            .h(line)
+            .overflow_hidden()
+            .flex()
+            .flex_wrap()
+            .gap_x(cx.space(0.5))
+            .when(result.is_some(), |texts| texts.flex_1())
+            .children(name.map(|name| div().max_w_full().truncate().child(name)))
+            .children(result);
+        // Then no other row says it.
+        let is_alone = self.is_searching() || self.wish.only.is_some() || self.wish.by == By::Time;
+        let is_alone = is_alone && !matches!(row, Row::Run(_));
+        let project = is_alone.then(|| {
+            div()
+                .flex_none()
+                .max_w(cx.space(7.0))
+                .truncate()
+                .font_weight(FontWeight::NORMAL)
+                .text_color(cx.quiet())
+                .child(entry.project.name.clone())
+        });
+        div()
+            .flex_1()
+            .min_w_0()
+            .line_height(line)
+            .flex()
+            .gap(cx.space(0.5))
+            .child(texts)
+            .children(project)
+    }
+
+    /// The clock of several runs. It shows all of them.
+    fn runs_button(
+        index: usize,
+        runs: &Runs,
+        is_there: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let toggles = toggles_runs(runs.is_open);
+        let tip: SharedString = match runs.new {
+            0 => toggles.into(),
+            new => format!("{toggles}, {new} new").into(),
+        };
+        let number = (runs.new > 0).then(|| {
+            let color = match is_there {
+                true => color(State::New, cx),
+                false => cx.quiet(),
+            };
+            div()
+                .text_size(cx.smaller())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color)
+                .child(runs.new.to_string())
+        });
+        let (key, margin) = (runs.key.clone(), cx.space(0.3));
+        // Without a label, a screen reader says the same as the tooltip.
+        let button = Button::new(("toggle-runs", index))
+            .xsmall()
+            .ghost()
+            .tab_stop(false)
+            .h(cx.space(LINE))
+            .px(margin)
+            .mx(-margin)
+            .tooltip(tip)
+            .aria_expanded(runs.is_open)
+            .child(Icon::Clock.show(cx.space(0.85), cx.quiet()))
+            .children(number)
+            .on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                // After the first click of two, it does the opposite.
+                if click.click_count() == 1 {
+                    this.toggle_runs(&key, cx);
+                }
+            }));
+        button.into_any_element()
     }
 
     fn unsent_row(
@@ -703,7 +920,10 @@ impl List {
                     .child(unsent.project.clone()),
             )
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Wanted::Open(key.clone()))))
-            .on_mouse_down(MouseButton::Right, opens_menu(unsent.key.clone(), cx))
+            .on_mouse_down(
+                MouseButton::Right,
+                opens_menu(Subject::Session(unsent.key.clone()), cx),
+            )
     }
 
     /// Says how many sessions need the user or do something. A click shows only those.
@@ -723,9 +943,10 @@ impl List {
         ];
         let shown = all
             .into_iter()
-            .filter(|(only, count, ..)| *count > 0 || self.wish.only == Some(*only));
+            .enumerate()
+            .filter(|(_, (only, count, ..))| *count > 0 || self.wish.only == Some(*only));
         let chips: Vec<_> = shown
-            .map(|(only, count, many, one)| {
+            .map(|(index, (only, count, many, one))| {
                 let theme = cx.theme();
                 let is_on = self.wish.only == Some(only);
                 let text = if count == 1 { one } else { many };
@@ -737,7 +958,8 @@ impl List {
                     }
                 };
                 div()
-                    .id(text)
+                    .id(("only", index))
+                    .test_support()
                     .h(cx.space(1.6))
                     .px(cx.space(0.3))
                     .flex()
@@ -923,6 +1145,40 @@ fn in_background(background: Background, cx: &App) -> Option<impl IntoElement> {
         Background::Runs => Some(Icon::Start.show(cx.space(0.85), cx.quiet())),
         Background::HasEnded => Some(Icon::Warning.show(cx.space(0.95), color(State::Asks, cx))),
     }
+}
+
+/// Marks what an automation has made.
+fn clock(index: usize, cx: &App) -> AnyElement {
+    div()
+        .id(("automatic", index))
+        .test_support()
+        .flex_none()
+        .role(Role::Image)
+        .aria_label("From an automation")
+        .child(Icon::Clock.show(cx.space(0.85), cx.quiet()))
+        .into_any_element()
+}
+
+/// What's at the end of a row: what the user should know, or how old it is.
+fn note(entry: &Entry, is_there: bool, now: &Zoned, cx: &App) -> Div {
+    let theme = cx.theme();
+    let note: Option<(SharedString, _)> = match entry.state {
+        _ if !is_there => None,
+        State::Asks => Some(("needs you".into(), theme.warning)),
+        State::Failed if !entry.is_read => Some(("failed".into(), theme.danger)),
+        State::Damaged => Some(("damaged".into(), theme.danger)),
+        _ => None,
+    };
+    let (note, color) = note.unwrap_or_else(|| {
+        let age = words::age(entry.changed, now);
+        (age.into(), cx.quiet())
+    });
+    div()
+        .flex_none()
+        .text_size(cx.smaller())
+        .font_weight(FontWeight::NORMAL)
+        .text_color(color)
+        .child(note)
 }
 
 /// The sign in front of a title.
