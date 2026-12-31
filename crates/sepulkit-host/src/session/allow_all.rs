@@ -192,11 +192,7 @@ impl Open {
     }
 
     fn allow_all_here(&mut self, said: Option<AllowAll>) -> Result<(), Fault> {
-        let before = mem::replace(&mut self.marks.allow_all, said);
-        if !self.save_marks() {
-            self.marks.allow_all = before;
-            return Err(Fault::internal("This can't be saved at the moment."));
-        }
+        self.save_decision(|marks| marks.allow_all = said)?;
         let on = said.map(|said| said.on);
         let by_device = said.is_some_and(|said| said.by.is_some());
         tracing::info!(session = %self.id, ?on, by_device, "what's allowed in a session");

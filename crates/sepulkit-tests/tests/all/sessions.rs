@@ -313,6 +313,23 @@ async fn the_end_of_a_turn_is_news_again() {
         .await;
 }
 
+/// The user wants to come back to it, and counts on finding it there. The host dies right after it has said yes.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_marked_as_new_stays_new() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    client.ask(&talk, &prompt("Hi", &[say("Hi.")])).await;
+    for is_read in [true, false] {
+        let mark = StateAction::SessionIsReadChanged(SessionIsReadChangedAction { is_read });
+        client.client.dispatch(&talk.session, &mark).await.unwrap();
+    }
+    rig.kill_host();
+    rig.start_host();
+    let list = rig.client().await.list().await;
+    assert!(!SessionStatus(list[0].status).contains(SessionStatus::IsRead));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sessions_are_listed_opened_and_deleted() {
     let rig = Rig::with_host();

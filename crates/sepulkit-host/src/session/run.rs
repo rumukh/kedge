@@ -423,18 +423,15 @@ impl Open {
 
     /// The user is done with this session, or wants it back, and what repeats here follows that. Its prompt
     /// may just be waiting here for the end of a turn. A reminder comes all the same, and brings the session
-    /// back. Nobody hears of it before it's saved. Otherwise, it would be undone if the host died right then.
+    /// back.
     pub fn user_has_moved_it(&mut self, is_archived: bool) -> Result<(), Fault> {
-        let before = self.marks.clone();
-        // They've decided about it, so it stays where it is now.
-        self.marks.archived_before_run = false;
-        self.marks.brought_back = false;
-        self.marks.archive_later = false;
-        self.marks.archived = Some(is_archived);
-        if !self.save_marks() {
-            self.marks = before;
-            return Err(Fault::internal("This can't be saved at the moment."));
-        }
+        self.save_decision(|marks| {
+            // They've decided about it, so it stays where it is now.
+            marks.archived_before_run = false;
+            marks.brought_back = false;
+            marks.archive_later = false;
+            marks.archived = Some(is_archived);
+        })?;
         self.show_archived(is_archived);
         self.tell_automations(match is_archived {
             true => Whereabouts::InArchive,

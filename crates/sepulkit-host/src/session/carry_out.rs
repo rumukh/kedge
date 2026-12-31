@@ -120,8 +120,9 @@ impl Open {
             }
             StateAction::SessionIsReadChanged(change) => {
                 if !change.is_read {
-                    // Whoever wants to see it again doesn't want it to go away.
+                    // Whoever wants to see it again doesn't want it to go away, and counts on finding it.
                     self.stay_in_list();
+                    self.save_decision(|marks| marks.read = false)?;
                 }
                 self.set_read(change.is_read);
             }

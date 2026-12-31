@@ -1058,6 +1058,18 @@ impl Open {
         self.marks_due.get_or_insert_with(Instant::now);
     }
 
+    /// The user wants this, so nobody hears of it before it's saved. Otherwise, it would be undone if the host
+    /// died right then.
+    pub fn save_decision(&mut self, decide: impl FnOnce(&mut Marks)) -> Result<(), Fault> {
+        let before = self.marks.clone();
+        decide(&mut self.marks);
+        if self.save_marks() {
+            return Ok(());
+        }
+        self.marks = before;
+        Err(Fault::internal("This can't be saved at the moment."))
+    }
+
     /// Returns whether it has worked. If not, it's done later.
     pub fn save_marks(&mut self) -> bool {
         let marks = self.marks.to_json();
