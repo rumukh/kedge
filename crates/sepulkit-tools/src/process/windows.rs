@@ -437,9 +437,11 @@ impl Running {
     ) -> io::Result<Self> {
         let (process, notes, output) = (next()?, next()?, next()?);
         let (notes, output) = (Incoming::new(notes)?, Incoming::new(output)?);
+        // Goes last. From then on, dropping it ends the program.
+        let mut family = Family::unpack(parts.family, next)?;
+        family.know(&process);
         Ok(Self {
-            // Goes last. From then on, dropping it ends the program.
-            family: Family::unpack(parts.family, next)?,
+            family,
             process,
             goes_ahead: parts.goes_ahead,
             is_plain: false,
