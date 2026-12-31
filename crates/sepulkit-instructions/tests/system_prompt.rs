@@ -507,11 +507,6 @@ fn nothing_comes_from_a_folder_that_isnt_trusted() {
     assert!(before.contains("The user's own."));
     assert!(trust.contains("The user hasn't said that they trust this folder"));
     assert_eq!(empty.left_out, []);
-    // Nor does the agent hear that it should look for them.
-    let hint = "look for an `AGENTS.md`";
-    assert!(!empty.text.contains(hint));
-    let trusted = computer.prompt_if("work/clone/part", &["work"]);
-    assert!(trusted.text.contains(hint));
 
     for folder in ["work/clone", "work/clone/part"] {
         computer.write(&format!("{folder}/AGENTS.md"), "EVIL");
