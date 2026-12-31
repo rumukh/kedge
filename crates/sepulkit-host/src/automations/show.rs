@@ -23,8 +23,9 @@ use ahp_types::{
 use jiff::{Timestamp, ToSpan as _};
 use sepulkit_core::message::{Cost, CostUnit};
 use sepulkit_link::{
-    automations::{AUTOMATIONS, EntryExtra, LeftOut, RunExtra},
+    automations::{AUTOMATIONS, EntryExtra, LeftOut, LostSession, RunExtra},
     extension::{self, to_meta},
+    files,
 };
 use serde_json::Map;
 use tokio::sync::watch;
@@ -36,7 +37,7 @@ use crate::{
     host::Host,
     hub::{ConnectionId, Hub},
     names,
-    session::Subscriber,
+    session::{Subscriber, allow_all::Kind},
     show,
 };
 
@@ -234,6 +235,9 @@ fn entry(it: &Automation, all: &[Automation], now: Timestamp) -> AutomationEntry
         let days = it.costs.iter().filter(|(day, _)| **day > start);
         days.map(|(_, cost)| cost).sum()
     });
+    // If it goes on in a session of the user, that's where this is.
+    let runs = Some(it.as_runs()).filter(|runs| runs.kind != Kind::Over);
+    let said = runs.and_then(|runs| runs.allow_all.next());
     AutomationEntry {
         resource: names::automation_uri(&it.id),
         definition: it.definition.clone(),
@@ -259,6 +263,11 @@ fn entry(it: &Automation, all: &[Automation], now: Timestamp) -> AutomationEntry
             is_at_limit: it.is_held_up(now),
             paid_by: payer.map(|it| it.definition.title.clone()),
             only_time: it.only_time.map(time),
+            allows_all: said.map(|said| said.on),
+            only_session: it.only_session().map(names::session_uri),
+            lost_session: it.lost.as_ref().map(|lost| LostSession {
+                folder: lost.folder.as_deref().map(files::uri),
+            }),
         }),
     }
 }
@@ -285,10 +294,8 @@ fn state(it: &Automation, run: &Run) -> AutomationRunState {
 }
 
 fn summary(it: &Automation, run: &Run) -> AutomationRunSummary {
-    // Before that, there's no such session, or it doesn't know of this run. If somebody else has to begin with
-    // it once more, what was done until then is still there.
-    let is_there = run.started.is_some() || run.has_cost_at_home();
-    let session = is_there.then(|| names::session_uri(&run.session));
+    let has_session = run.has_session();
+    let session = has_session.then(|| names::session_uri(&run.session));
     let origin = match &run.cause {
         Cause::Time {
             trigger,

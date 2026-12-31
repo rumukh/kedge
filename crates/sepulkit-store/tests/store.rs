@@ -87,6 +87,7 @@ fn prompt(number: u128, text: &str) -> Input {
         by: None,
         ended: None,
         silent: None,
+        missing: None,
     })
 }
 

@@ -325,6 +325,7 @@ impl Conversation {
             by: None,
             ended: None,
             silent: None,
+            missing: None,
         };
         self.give(Input::Prompt(prompt));
     }

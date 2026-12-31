@@ -370,6 +370,7 @@ fn error(failure: &Failure) -> ErrorResponsePart {
         FailureKind::OutputLimit => "outputLimit",
         FailureKind::Repeating => "repeating",
         FailureKind::Limit => "limit",
+        FailureKind::Missing => "missing",
         FailureKind::Other => "other",
     };
     ErrorResponsePart {

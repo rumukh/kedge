@@ -344,6 +344,7 @@ fn an_import_knows_what_an_agent_has_added() {
         by: None,
         ended: None,
         silent: None,
+        missing: None,
     };
     session.handle(NOW, Input::Prompt(prompt)).unwrap();
     drop(session);

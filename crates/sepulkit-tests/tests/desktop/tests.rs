@@ -1288,7 +1288,7 @@ async fn sessions(app: &mut Driver) {
 }
 
 /// Returns when the question is there.
-async fn ask_to_delete(app: &mut Driver) {
+pub async fn ask_to_delete(app: &mut Driver) {
     app.press("f1");
     app.write("delete");
     app.press("enter");

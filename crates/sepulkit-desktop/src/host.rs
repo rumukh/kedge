@@ -12,12 +12,12 @@ use std::{
 use ahp::reducers::{apply_action_to_automation, apply_action_to_chat, apply_action_to_session};
 use ahp_types::{
     actions::StateAction,
-    common::Uri,
+    common::{JsonObject, Uri},
     state::{
         AutomationEntry, AutomationRunSummary, AutomationState, ChatInteractivity, ChatState,
         ChatSummary, ChildCustomization, Customization, CustomizationLoadState,
         DirectoryCustomization, ModelSelection, ResponsePart, SessionModelInfo, SessionState,
-        ToolCallState,
+        SessionSummary, ToolCallState,
     },
 };
 use jiff::Timestamp;
@@ -119,6 +119,8 @@ pub struct Host {
     /// once when it's done, and only then comes the notification about that.
     pub last_runs: VecDeque<AutomationRunSummary>,
     pub sessions: Sessions,
+    /// See [`Self::said_in`].
+    said: HashMap<Uri, Said>,
     /// Those that the user has seen, as long as the host doesn't know that.
     seen: HashSet<Uri>,
     /// The states of sessions that somebody looks at.
@@ -128,6 +130,25 @@ pub struct Host {
     documents: HashMap<Uri, Document>,
     /// Why the host can't show a session or a chat at the moment.
     trouble: HashMap<Uri, String>,
+}
+
+/// What the user has said about "Allow all" in one session, as the list has it, or what they want to say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Said {
+    /// `None` if what they've said about all sessions counts there.
+    pub allows_all: Option<bool>,
+    /// See [`SessionExtra::for_all_runs`].
+    pub for_all_runs: bool,
+}
+
+impl From<Option<&JsonObject>> for Said {
+    fn from(meta: Option<&JsonObject>) -> Self {
+        let extra: SessionExtra = extension::from_meta(meta).unwrap_or_default();
+        Self {
+            allows_all: extra.allows_all,
+            for_all_runs: extra.for_all_runs,
+        }
+    }
 }
 
 /// What's different after an update.
@@ -175,6 +196,7 @@ impl Host {
             automations: None,
             lacks_automations: false,
             last_runs: VecDeque::new(),
+            said: HashMap::new(),
             seen: HashSet::new(),
             open: HashMap::new(),
             chats: HashMap::new(),
@@ -280,7 +302,26 @@ impl Host {
         self.paths = paths;
     }
 
+    /// The list also says that, see [`Self::said_in`].
+    fn learn_what_was_said(&mut self, update: &Update) {
+        let said = |it: &SessionSummary| (it.resource.clone(), it.meta.as_ref().into());
+        match update {
+            Update::Remembered { sessions, .. } if !self.sessions.is_complete => {
+                self.said.extend(sessions.iter().map(said));
+            }
+            Update::Sessions(all) => self.said = all.iter().map(said).collect(),
+            Update::SessionAdded(summary) => self.said.extend([said(summary)]),
+            Update::SessionChanged { session, changes } if changes.meta.is_some() => {
+                let said = changes.meta.as_ref().into();
+                self.said.insert(session.clone(), said);
+            }
+            Update::SessionRemoved(session) => drop(self.said.remove(session)),
+            _ => {}
+        }
+    }
+
     pub fn take(&mut self, update: Update) -> Vec<News> {
+        self.learn_what_was_said(&update);
         match update {
             Update::Remembered {
                 paths,
@@ -557,6 +598,11 @@ impl Host {
         about.is_some_and(|about| about.allows_all_in(session))
     }
 
+    /// What the user has said about that in this session, also if nobody has it open.
+    pub fn said_in(&self, session: &str) -> Said {
+        self.said.get(session).copied().unwrap_or_default()
+    }
+
     /// Whether the user can choose that there. An older host doesn't know it yet.
     pub fn can_allow_all(&self) -> bool {
         let about = self.about.as_ref();
@@ -743,7 +789,7 @@ pub fn instruction_problems(session: &SessionState) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use ahp_types::{actions::ActionEnvelope, state::SessionSummary};
+    use ahp_types::{actions::ActionEnvelope, notifications::PartialSessionSummary};
     use serde_json::{Value, json};
 
     use super::*;
@@ -997,6 +1043,54 @@ mod tests {
         assert_eq!(host.take_seen(), NOTHING);
         host.take(list(2));
         assert!(!is_read(&host));
+    }
+
+    /// An automation goes by what the user has said in another session, and nobody has to have that open.
+    #[test]
+    fn the_list_says_where_everything_is_allowed() {
+        let meta = |own: Value| {
+            let meta: JsonObject = serde_json::from_value(json!({ "sepulkit": own })).unwrap();
+            Some(meta)
+        };
+        let with = |id: &str, own: Value| SessionSummary {
+            meta: meta(own),
+            ..summary(id, 1, 1)
+        };
+        let change = |meta: Option<JsonObject>| Update::SessionChanged {
+            session: SESSION.into(),
+            changes: Box::new(PartialSessionSummary {
+                title: Some("New".into()),
+                meta,
+                ..PartialSessionSummary::default()
+            }),
+        };
+        let said = |host: &Host| host.said_in(SESSION).allows_all;
+        let mut host = there(Rights::Full);
+        host.take(Update::Remembered {
+            paths: None,
+            sessions: vec![with("1", json!({ "allowsAll": true }))],
+            trusted: Vec::new(),
+        });
+        assert_eq!(said(&host), Some(true));
+        host.take(change(None));
+        assert_eq!(said(&host), Some(true), "that's about something else");
+        host.take(change(meta(json!({}))));
+        assert_eq!(said(&host), None);
+        let run = json!({ "allowsAll": false, "forAllRuns": true });
+        host.take(change(meta(run)));
+        let expected = Said {
+            allows_all: Some(false),
+            for_all_runs: true,
+        };
+        assert_eq!(host.said_in(SESSION), expected);
+        // It was deleted while there was no connection.
+        host.take(Update::Sessions(vec![summary("2", 1, 1)]));
+        assert_eq!(host.said_in(SESSION), Said::default());
+        let added = with("1", json!({ "allowsAll": true }));
+        host.take(Update::SessionAdded(added.into()));
+        assert_eq!(said(&host), Some(true));
+        host.take(Update::SessionRemoved(SESSION.into()));
+        assert_eq!(said(&host), None);
     }
 
     #[test]

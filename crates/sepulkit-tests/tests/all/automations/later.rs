@@ -382,15 +382,18 @@ async fn a_reminder_that_waits_brings_its_session_back_from_the_archive() {
     assert!(!is(&shown, SessionStatus::IsArchived));
 }
 
-/// The user deletes the session, and doesn't know that a reminder was waiting there.
+/// The user deletes the session, and doesn't know that a reminder was waiting there. So a new one tells them, and
+/// the reminder can still come there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reminder_whose_session_is_gone_says_so() {
     let rig = Rig::new();
     set_clock(&rig, &at("08:00:00"));
     rig.start_host();
     let mut client = follow(&rig).await;
+    let mut phone = phone(&rig).await;
     let talk = client.new_session(&rig).await;
-    let remind = define_in(&rig, &talk, "Anna", "at 9:00", "Call Anna");
+    let remind = prompt("Anna", &[say("Call Anna.")]);
+    let remind = define_in(&rig, &talk, "Anna", "at 9:00", &remind);
     add(&client, "anna", remind).await.unwrap();
     rig.hold("build");
     let build = prompt("Build it", &[call("run", json!({ "id": "build" }))]);
@@ -403,24 +406,28 @@ async fn a_reminder_whose_session_is_gone_says_so() {
         .client
         .request::<serde_json::Value>("disposeSession", delete);
     deleted.await.unwrap();
-    let problem = |it: &Follower| EntryExtra::of(find(it, "anna")?).problem;
-    let problem = client.until("the problem", problem).await;
-    assert_eq!(problem, "Its session was deleted.");
+    let problem = "The session where this should have gone on was deleted.";
+    until_needed(&mut phone, &[(NeedKind::Failed, problem)]).await;
+    let run = ran(&mut client, "anna", 1).await;
+    let known = EntryExtra::of(find(&client, "anna").unwrap()).problem;
+    assert_eq!(known.as_deref(), Some(problem));
+    let new = talk_of(&run);
+    let session = summary_of(&client, &new).await;
+    assert_eq!(session.title, "Anna");
+    // That's where the agent has worked before.
+    let folder = Some(vec![files::uri(&rig.project())]);
+    assert_eq!(session.working_directories, folder);
 
-    // It can still come, in a session of its own.
-    let mut elsewhere = define(&rig, "Anna", "at 10:00", "Call Anna");
-    let goes_on = AutomationDefinitionPatch {
-        session: Some(std::mem::take(&mut elsewhere.session)),
-        meta: elsewhere.meta,
-        enabled: Some(true),
-        ..Default::default()
-    };
-    update(&client, "anna", goes_on).await.unwrap();
+    let count = rig.requests().len();
+    let resume = json!({ "type": "chat/turnResume", "turnId": about(&run).turn });
+    act(&client, &new.chat, resume).await;
     let is_gone = |it: &Follower| find(it, "anna").is_none().then_some(());
     client.until("the reminder", is_gone).await;
-    let sessions = client.list().await;
-    assert_eq!(sessions.len(), 1);
-    assert_eq!(sessions[0].title, "Anna");
+    until_needed(&mut phone, &[(NeedKind::Done, "Call Anna.")]).await;
+    assert_eq!(
+        (client.list().await.len(), rig.requests().len()),
+        (1, count + 1)
+    );
 }
 
 /// An automation looks again and again in a session that the user hasn't read yet. The phone has rung for what's
@@ -535,7 +542,11 @@ async fn a_run_that_was_given_up_still_has_its_prompt() {
         enabled: Some(true),
         ..Default::default()
     };
-    update(&client, "milk", goes_on).await.unwrap();
+    // This opens the session, and that goes on by itself. So on a busy computer, the reminder may be over before
+    // anybody hears of this.
+    if let Err(late) = update(&client, "milk", goes_on).await {
+        assert!(late.to_string().contains("isn't there any more"), "{late}");
+    }
     let is_gone = |it: &Follower| find(it, "milk").is_none().then_some(());
     client.until("the end of the reminder", is_gone).await;
     client.open(&talk, None).await;
@@ -791,8 +802,7 @@ async fn uncounted_work(rig: &Rig) -> (Follower, PathBuf) {
         saved(rig, "work")?["runs"][0]["cost"].as_u64()
     })
     .await;
-    let in_the_way = rig.place.folder.join("automations.new");
-    fs::create_dir(&in_the_way).unwrap();
+    let in_the_way = block_saving(rig).await;
     rig.release("first");
     rig.command("much").await;
     (client, in_the_way)
@@ -826,6 +836,52 @@ async fn the_next_host_knows_what_the_last_reply_has_cost() {
         // Nobody has even tried, because it depends on the disk whether the model is asked then.
         assert!(!rig.log().contains("Resume("), "{is_session_first}");
     }
+}
+
+/// When the host starts, something blocks the session of a run. Nobody waits for that very long, and until then, the
+/// limits of all others count as they were saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_is_blocked_lifts_no_limit() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host_with(&[(SILENCE, "500")]);
+    let mut client = follow(&rig).await;
+    rig.hold("tests");
+    rig.hold("build");
+    let hangs = Step {
+        credits: 1,
+        ..say("They hang.")
+    };
+    let steps = [say("I'm testing."), hangs, say("They're green.")];
+    let mut tests = define(&rig, "Tests", "every day at 9:00", &leaves("tests", steps));
+    extra(&mut tests, |it| it.limit = Some(1));
+    add(&client, "tests", tests).await.unwrap();
+    let build = prompt(
+        "Build",
+        &[call("run", json!({ "id": "build" })), say("Lost.")],
+    );
+    let build = define(&rig, "Build", "every day at 9:00", &build);
+    add(&client, "build", build).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    let run = ran(&mut client, "tests", 1).await;
+    assert_eq!(about(&run).said, "They hang.");
+    rig.command("build").await;
+    let count = rig.requests().len();
+    let session = |it: &Follower| Some(talk_of(find(it, "build")?.runs.first()?));
+    let talk = client.until("the session of the build", session).await;
+    rig.kill_host();
+
+    let blocked = rig.block_file_of(&talk);
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let is_at_limit = |it: &Follower| {
+        let run = &find(it, "tests")?.runs[0];
+        matches!(run.lifecycle, AutomationRunLifecycle::Failed(_)).then_some(())
+    };
+    client.until("the failure at the limit", is_at_limit).await;
+    assert_eq!(rig.requests().len(), count);
+    drop(blocked);
+    assert_eq!(about(&ran(&mut client, "build", 1).await).said, "Lost.");
 }
 
 /// The automation still can't save what the last reply has cost. So the session has to know that the limit is
@@ -989,9 +1045,6 @@ async fn a_host_that_has_just_started_knows_who_is_at_the_limit() {
     let resume = json!({ "type": "chat/turnResume", "turnId": failed });
     act(&client, &talk.chat, resume).await;
     assert_eq!(turn(&mut client, &talk, 3).await, "They're green.");
-    is_result(
-        &ran(&mut client, "tests", 1).await,
-        "They're green.",
-        3 + 50,
-    );
+    let run = is_good(&mut client, "tests", &run).await;
+    is_result(&run, "They're green.", 3 + 50);
 }

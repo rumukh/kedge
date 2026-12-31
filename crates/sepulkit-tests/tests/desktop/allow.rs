@@ -98,6 +98,7 @@ pub const ALL: &[Test] = &[
                 channel: owner.list().await[0].resource.clone(),
                 on: Some(true),
                 call: None,
+                for_all_runs: false,
             };
             let allowed = owner.client.request::<Value>(ALLOW_ALL, params);
             allowed.await.unwrap();

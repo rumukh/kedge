@@ -11,9 +11,11 @@ use gpui_kit::{
     },
     div,
 };
+use jiff::Timestamp;
 
 use super::Frame;
 use crate::{
+    automations::lost_with,
     key::SessionKey,
     store::Store,
     view::{commands, look::Look as _, pane::Pane},
@@ -105,26 +107,30 @@ impl Frame {
         let is_new = pane.is_some_and(Pane::is_new);
         let title = entry.map(|entry| entry.title.clone().into());
         let title = title.or_else(|| pane?.title(cx));
-        let on = self.hosts.read(cx).get(&key.host).on();
+        let host = self.hosts.read(cx).get(&key.host);
+        let on = host.on();
         let question: SharedString = match title {
-            Some(title) => format!("Delete \"{title}\"{on}?").into(),
+            Some(title) => format!("Delete “{title}”{on}?").into(),
             // The host hasn't said yet what it's called.
             None => format!("Delete this session{on}?").into(),
         };
-        let this = cx.weak_entity();
+        let mut text = match is_new {
+            true => "The agent hasn't got your prompt yet, and it will be gone.",
+            false => {
+                "The conversation will be gone for good. Files that the agent has changed stay as they \
+                 are."
+            }
+        }
+        .to_owned();
+        if let Some(lost) = lost_with(host, &key.session, Timestamp::now()) {
+            text.push_str(&format!("\n\n{lost}"));
+        }
+        let (this, text) = (cx.weak_entity(), SharedString::from(text));
         window.open_alert_dialog(cx, move |dialog, _, _| {
-            let text: SharedString = match is_new {
-                true => "The agent hasn't got your prompt yet, and it will be gone.".into(),
-                false => {
-                    "The conversation will be gone for good. Files that the agent has changed \
-                          stay as they are."
-                        .into()
-                }
-            };
             let (this, key) = (this.clone(), key.clone());
             dialog
                 .title(question.clone())
-                .description(text)
+                .description(text.clone())
                 .show_cancel(true)
                 .ok_text("Delete")
                 .ok_variant(ButtonVariant::Danger)

@@ -67,6 +67,8 @@ mod published;
 #[allow(dead_code)]
 #[path = "all/rig.rs"]
 mod rig;
+#[path = "desktop/runs.rs"]
+mod runs;
 #[cfg(windows)]
 #[path = "desktop/screen.rs"]
 mod screen;
@@ -101,6 +103,7 @@ fn main() {
         Ok(part) if part.starts_with("allow/") => allow::play(&part),
         Ok(part) if part.starts_with("automations/") => automations::play(&part),
         Ok(part) if part.starts_with("devices/") => devices::play(&part),
+        Ok(part) if part.starts_with("runs/") => runs::play(&part),
         Ok(part) => tests::play(&part),
         Err(_) => driver::run_all(
             &[
@@ -108,6 +111,9 @@ fn main() {
                 allow::ALL,
                 finding::ALL,
                 automations::ALL,
+                automations::allowed::ALL,
+                automations::gone::ALL,
+                runs::ALL,
                 devices::ALL,
             ],
             tests::ON_REQUEST,

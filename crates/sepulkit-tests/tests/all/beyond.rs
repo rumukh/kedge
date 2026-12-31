@@ -1046,12 +1046,7 @@ async fn a_damaged_session_doesnt_hurt_the_others() {
     client.ask(&good, &prompt("Good", &[say("1")])).await;
     client.ask(&bad, &prompt("Bad", &[say("1")])).await;
     rig.kill_host();
-    let name = bad.session.strip_prefix("ahp-session:/").unwrap();
-    let file = rig.place.folder.join(format!("sessions/{name}.db"));
-    for suffix in ["-wal", "-shm"] {
-        let _ = fs::remove_file(format!("{}{suffix}", file.display()));
-    }
-    fs::write(&file, "This isn't a database at all. ".repeat(500)).unwrap();
+    rig.damage(&bad);
     rig.start_host();
 
     let mut late = rig.client().await;

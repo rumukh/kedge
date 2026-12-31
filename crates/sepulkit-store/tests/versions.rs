@@ -103,6 +103,7 @@ impl Player {
             by: None,
             ended: None,
             silent: None,
+            missing: None,
         }));
     }
 

@@ -6,6 +6,7 @@ use std::{
 };
 
 use ahp_types::common::Uri;
+use futures_util::stream::{self, StreamExt as _};
 use gpui_kit::{
     AnyView, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
     InteractiveElement, ScrollHandle, SharedString, Subscription, Task, Window, WindowBounds,
@@ -67,6 +68,9 @@ const SAVE_AFTER: Duration = Duration::from_millis(500);
 
 /// Looking for new sessions of other programs isn't free, so not every click may do it.
 const LOOK_AGAIN: Duration = Duration::from_secs(10);
+
+/// So many sessions change at the same time. Their host has to open each of them for that.
+const AT_ONCE: usize = 8;
 
 /// The notice that says why something can't be done.
 struct Refused;
@@ -380,12 +384,12 @@ impl Frame {
     }
 
     fn carry_out(&mut self, wanted: &Wanted, window: &mut Window, cx: &mut Context<Self>) {
-        if let Wanted::Rename(key)
-        | Wanted::Archive(key, _)
-        | Wanted::MarkRead(key, _)
-        | Wanted::Delete(key) = wanted
-            && self.is_refused(key, window, cx)
-        {
+        let changes = match wanted {
+            Wanted::Rename(key) | Wanted::Delete(key) => Some(key),
+            Wanted::Archive(keys, _) | Wanted::MarkRead(keys, _) => keys.first(),
+            Wanted::Open(_) | Wanted::Start(..) | Wanted::Leave | Wanted::Look => None,
+        };
+        if changes.is_some_and(|key| self.is_refused(key, window, cx)) {
             return;
         }
         match wanted {
@@ -397,18 +401,20 @@ impl Frame {
                 self.open(key.clone(), window, cx);
                 self.rename(window, cx);
             }
-            Wanted::Archive(key, is_archived) => {
-                let (link, session) = self.link_to(key, cx);
+            Wanted::Archive(keys, is_archived) => {
                 let is_archived = *is_archived;
-                let done = async move { link.archive(&session, is_archived).await };
-                Self::try_to(done, window, cx);
+                let archive = move |link: Link, session: Uri| async move {
+                    link.archive(&session, is_archived).await
+                };
+                self.try_with_each(keys, archive, window, cx);
             }
-            Wanted::MarkRead(key, is_read) => {
-                self.stays_new = (!is_read).then_some(key.clone());
-                let (link, session) = self.link_to(key, cx);
+            Wanted::MarkRead(keys, is_read) => {
                 let is_read = *is_read;
-                let done = async move { link.mark_read(&session, is_read).await };
-                Self::try_to(done, window, cx);
+                self.stays_new = keys.first().filter(|_| !is_read).cloned();
+                let mark = move |link: Link, session: Uri| async move {
+                    link.mark_read(&session, is_read).await
+                };
+                self.try_with_each(keys, mark, window, cx);
             }
             Wanted::Delete(key) => self.ask_to_delete(key.clone(), window, cx),
         }
@@ -433,6 +439,32 @@ impl Frame {
     fn link_to(&self, key: &SessionKey, cx: &Context<Self>) -> (Link, Uri) {
         let host = self.hosts.read(cx).get(&key.host);
         (host.link.clone(), key.session.clone())
+    }
+
+    /// Does the same with each of these sessions. If that doesn't work, one reason is enough.
+    fn try_with_each<F>(
+        &self,
+        keys: &[SessionKey],
+        work: impl Fn(Link, Uri) -> F,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        F: Future<Output = Result<(), Failure>> + Send + 'static,
+    {
+        let all = keys.iter().map(|key| {
+            let (link, session) = self.link_to(key, cx);
+            work(link, session)
+        });
+        let all: Vec<F> = all.collect();
+        let done = async move {
+            let mut done = stream::iter(all).buffer_unordered(AT_ONCE);
+            let mut result = Ok(());
+            while let Some(one) = done.next().await {
+                result = result.and(one);
+            }
+            result
+        };
+        Self::try_to(done, window, cx);
     }
 
     /// Does something with a host, and shows the reason if it doesn't work.

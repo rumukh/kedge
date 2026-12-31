@@ -15,6 +15,7 @@ use sepulkit_desktop::{
     key::{HostId, SessionKey},
     link::{Connection, Link, Update},
     settings::{Appearance, Settings},
+    store::Loaded,
     view::{self, automations::Change, frame::Frame, hosts::Hosts, look::Fonts, next::Here},
 };
 use sepulkit_link::{
@@ -166,6 +167,22 @@ fn open_change(automation: &str, frame: &mut Frame, window: &mut Window, cx: &mu
         window,
         cx,
     );
+}
+
+/// The row with all runs of this automation is open, and the user is looking at the second one.
+fn open_run(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
+    let row = "here file:///C:/work/website here ahp-automation:/new-issues";
+    let list = frame.list().clone();
+    list.update(cx, |list, _| list.wish.open_runs.insert(row.into()));
+    let run = SessionKey::new(&HostId::here(), "ahp-session:/new-issues-1");
+    frame.open(run, window, cx);
+}
+
+/// The user has given the list another width.
+fn resize_list(width: f32, frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
+    let mut loaded = Loaded::default();
+    loaded.state.list.width = width;
+    frame.prepare(&loaded, window, cx);
 }
 
 /// Two versions for the page with the settings. The folder goes with the result.
@@ -617,6 +634,14 @@ const SCENES: &[Scene] = &[
         keys: &["ctrl-shift-r"],
     },
     Scene {
+        name: "automations-stuck-narrow",
+        updates: || with(finished(), [world::stuck_automations()]),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["ctrl-shift-r"],
+    },
+    Scene {
         name: "automation-waits",
         updates: || {
             with(
@@ -665,6 +690,68 @@ const SCENES: &[Scene] = &[
         then: open,
         typed: "",
         keys: &[],
+    },
+    Scene {
+        name: "runs",
+        updates: || with(finished(), world::unread_runs()),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "runs-open",
+        updates: || with(finished(), world::unread_runs()),
+        there: nothing,
+        then: open_run,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "runs-in-a-small-list",
+        updates: || with(finished(), world::unread_runs()),
+        there: nothing,
+        then: |frame, window, cx| {
+            resize_list(200.0, frame, window, cx);
+            open_run(frame, window, cx);
+        },
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "runs-in-a-large-list",
+        updates: || with(finished(), world::unread_runs()),
+        there: nothing,
+        then: |frame, window, cx| {
+            resize_list(480.0, frame, window, cx);
+            open_run(frame, window, cx);
+        },
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "automation-allows-all",
+        updates: || with(host(), world::run_without_questions()),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "automation-allows-all-narrow",
+        updates: || with(host(), world::run_without_questions()),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "delete-with-automations",
+        updates: || with(finished(), [world::automations_in_session()]),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f1", "d", "e", "l", "e", "t", "e", "enter"],
     },
     Scene {
         name: "version",

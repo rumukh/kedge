@@ -287,6 +287,69 @@ fn an_automation_can_go_on_in_a_session() {
     assert!(shown.contains(", with scripted-large\n"), "{shown}");
 }
 
+/// The user deletes a session, and maybe doesn't think of what goes on in there. So they hear of it at once, and how it
+/// can go on.
+#[test]
+fn whoever_deletes_a_session_hears_what_went_on_in_there() {
+    let rig = Rig::with_host();
+    let (session, other) = (new_session(&rig), new_session(&rig));
+    for (name, when) in [("Daily", "every day at 9:00"), ("Anna", "tomorrow at 9:00")] {
+        automation(
+            &rig,
+            &["add", name, "--when", when, "--session", &session, "Hi"],
+        );
+    }
+    assert_eq!(sepulkit(&rig, &["delete", &other]).err, "");
+    let deleted = sepulkit(&rig, &["delete", &session]);
+    assert_eq!((deleted.code, &*deleted.out), (0, ""), "{deleted:?}");
+    for name in ["Daily", "Anna"] {
+        let expected = format!(
+            "! The automation \"{name}\" went on in there. `sepulkit automation show \"{name}\"` says how it can \
+             still do so.\n"
+        );
+        assert!(deleted.err.contains(&expected), "{deleted:?}");
+    }
+
+    let folder = sepulkit_link::files::real_path(&rig.project()).unwrap();
+    let way_out = |name: &str| {
+        let folder = folder.display();
+        format!("`sepulkit automation change \"{name}\" --folder \"{folder}\"` lets it go on in ")
+    };
+    crate::rig::wait_until("the end of its place", || {
+        let shown = automation(&rig, &["show", "Daily"]);
+        let expected = format!(
+            "\n  ! It has stopped. Its session was deleted.\n    {}new sessions.\n",
+            way_out("Daily")
+        );
+        shown.contains(&expected) && !shown.contains("Goes on in the session")
+    });
+    // This one is still on, but it can only fail when it's due.
+    let shown = automation(&rig, &["show", "Anna"]);
+    let expected = format!(
+        "\n  ! Its session was deleted. {}a new session.\n",
+        way_out("Anna")
+    );
+    assert!(
+        shown.contains("\n  Next: tomorrow at 9:00.\n") && shown.contains(&expected),
+        "{shown}"
+    );
+    // Then the user still hears why, whatever else they change about it.
+    let later = automation(&rig, &["change", "Anna", "--when", "tomorrow at 10:00"]);
+    assert!(later.contains("\n  Next: tomorrow at 10:00.\n"), "{later}");
+    for what in ["run", "resume"] {
+        let refused = refused(&rig, &[what, "Daily"]);
+        assert!(refused.contains(&way_out("Daily")), "{refused}");
+    }
+    let changed = automation(
+        &rig,
+        &["change", "Daily", "--folder", folder.to_str().unwrap()],
+    );
+    assert!(
+        changed.contains("\n  Next: ") && !changed.contains('!'),
+        "{changed}"
+    );
+}
+
 /// The run isn't over when its agent only waits for something.
 #[test]
 fn whoever_waits_for_a_run_sees_all_of_it() {

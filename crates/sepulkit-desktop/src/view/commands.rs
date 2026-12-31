@@ -125,6 +125,10 @@ pub const VIEWER: &str = keys::COVER;
 /// What [`SendLater`] does while the agent works for an automation, because Enter waits for that one then.
 pub const SEND_NOW: &str = "Send now, which stops the automation";
 
+/// What [`AllowAll`] and [`AskAgain`] are about in the run of an automation, if that's for all of its runs.
+pub const ALLOW_ALL_RUNS: &str = "Allow all in all runs of this automation";
+pub const ASK_IN_ALL_RUNS: &str = "Ask again in all runs of this automation";
+
 /// A command that the user can find in the list of all commands.
 pub struct Command {
     pub name: &'static str,

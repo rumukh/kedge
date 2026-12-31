@@ -18,7 +18,7 @@ use sepulkit_desktop::{
 };
 use sepulkit_link::{
     AGENT_MARK, SESSION_MARK, WORK_MARK,
-    automations::{DefinitionExtra, describe_fully},
+    automations::{DefinitionExtra, EntryExtra, describe_fully},
     devices::Rights,
 };
 use sepulkit_tests::script::{Step, call, prompt, say};
@@ -35,6 +35,11 @@ use crate::{
         tell_the_rig, waiting_prompts,
     },
 };
+
+#[path = "automations/allowed.rs"]
+pub mod allowed;
+#[path = "automations/gone.rs"]
+pub mod gone;
 
 pub const ALL: &[Test] = &[
     ("automations_are_on_one_page", || {
@@ -67,7 +72,9 @@ pub const ALL: &[Test] = &[
         add(&rig, &["Second", "--when", "every day at 9:00", "Second"]);
         sepulkit(&rig, &["run", "First", "--no-wait"]);
         running(&rig, "First");
-        let part = Part::start(&rig, "automations/gone");
+        let allowed = rig.sepulkit(&["allow-all", "on", "First"]).output();
+        assert!(allowed.unwrap().status.success());
+        let part = Part::start(&rig, "automations/goes");
         rig.wait_for_file("looks");
         sepulkit(&rig, &["remove", "First"]);
         part.finish();
@@ -81,7 +88,7 @@ pub const ALL: &[Test] = &[
         let asks = prompt("May I?", &[asks, say("Thanks.")]);
         add(&rig, &["Careful", "--when", "every weekday at 9:00", &asks]);
         Part::start(&rig, "automations/asks").finish();
-        assert_eq!(rig.ledger()["asks"], (3, 3));
+        assert_eq!(rig.ledger()["asks"], (1, 1));
     }),
     (
         "whoever_does_not_wait_for_a_change_still_hears_what_came_of_it",
@@ -298,7 +305,7 @@ pub fn play(part: &str) {
     match part {
         "automations/page" => play_with(use_the_page),
         "automations/many" => play_with(see_many),
-        "automations/gone" => play_with(see_one_go),
+        "automations/goes" => play_with(see_one_go),
         "automations/new" => play_with(want_a_new_one),
         "automations/asks" => play_with(answer_it),
         "automations/closed" => play_with(close_it),
@@ -309,19 +316,20 @@ pub fn play(part: &str) {
         "automations/stopped" => play_with(go_on_next_to_it),
         "automations/late" => play_with(send_it_late),
         "automations/there" => play_with(use_it_there),
-        _ => panic!("nobody knows the part {part}"),
+        part if part.starts_with("automations/allowed/") => allowed::play(part),
+        part => gone::play(part),
     }
 }
 
 /// What `sepulkit automation` says.
-fn sepulkit(rig: &Rig, arguments: &[&str]) -> Vec<u8> {
+pub fn sepulkit(rig: &Rig, arguments: &[&str]) -> Vec<u8> {
     let mut command = rig.sepulkit(&[&["automation"], arguments].concat());
     let done = command.output().unwrap();
     assert!(done.status.success(), "{arguments:?}: {done:?}");
     done.stdout
 }
 
-fn add(rig: &Rig, arguments: &[&str]) {
+pub fn add(rig: &Rig, arguments: &[&str]) {
     sepulkit(rig, &[&["add"], arguments].concat());
 }
 
@@ -574,10 +582,13 @@ async fn see_one_go(app: &mut Driver) {
         })
     };
     let before = place(app);
+    let ask = button(app, "ask-again", "First");
+    assert!(app.is_there(ask.clone()));
     app.picture("before");
     tell_the_rig("looks");
     app.until_gone(show).await;
     assert_eq!(place(app), before);
+    assert!(!app.is_there(ask), "nothing runs any more");
     until_focus(app, "new-automation".into()).await;
     app.picture("gone");
 }
@@ -675,23 +686,6 @@ async fn answer_it(app: &mut Driver) {
         .await;
     app.answer(true).await;
     until_ran(app, "Careful").await;
-    // Whoever allows all sees that it's only for this run, because the next one asks again.
-    for _ in 0..2 {
-        open_page(app).await;
-        app.click(button(app, "run", "Careful"));
-        let show = button(app, "show", "Careful");
-        app.until_there(show.clone()).await;
-        app.click(show);
-        app.until_pane("the question of the next run", |pane, cx| {
-            pane.is_asking(cx)
-        })
-        .await;
-        app.until_dialog(false).await;
-        app.answer_with("alt-a").await;
-        app.until_turns(1).await;
-        app.until_label("trust", "Allow all in this run").await;
-    }
-    app.picture("allowed");
 }
 
 /// The new command looks once before it's saved, and that can take two minutes.

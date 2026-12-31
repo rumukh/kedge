@@ -35,12 +35,9 @@ pub async fn take_back(host: &Arc<Host>, grant: GrantId) -> TakenBack {
         change: host.handover.take_back(host, grant),
         ..TakenBack::default()
     };
-    let automations = timeout_at(until, host.automations.take_back(grant)).await;
-    match automations {
-        Ok(automations) => taken.automations = automations,
-        // It counts all the same, and before each start, they look at the right.
-        Err(_) => tracing::error!("the automations are busy, so nobody knows what a device lost"),
-    }
+    // They hear of it before any session says that a run has ended. But the disk may be slow, and nothing that runs waits
+    // for that.
+    let automations = host.automations.take_back(grant);
     // If the release has just arrived, the change is already in there.
     taken.update = host.updates.take_back(grant) && taken.change.is_none();
     let (answer, mut answers) = unbounded_channel();
@@ -81,6 +78,11 @@ pub async fn take_back(host: &Arc<Host>, grant: GrantId) -> TakenBack {
         }
     }
     taken.busy += u32::try_from(left).unwrap_or(u32::MAX);
+    match timeout_at(until, automations).await {
+        Ok(automations) => taken.automations = automations,
+        // It counts all the same, and before each start, they look at the right.
+        Err(_) => tracing::error!("the automations are busy, so nobody knows what a device lost"),
+    }
     taken.sessions.sort_by(|a, b| a.session.cmp(&b.session));
     taken
 }

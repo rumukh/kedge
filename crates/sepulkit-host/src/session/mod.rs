@@ -48,7 +48,7 @@ use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, mpsc::UnboundedSender, oneshot};
 
 use self::{
-    allow_all::AllowAll,
+    allow_all::Like,
     carry_out::{Accepted, Trouble},
     chain::Wish,
     coming::{Arrival, Coming},
@@ -123,6 +123,7 @@ pub enum Job {
     AllowAll {
         on: Option<bool>,
         call: Option<String>,
+        for_all_runs: bool,
         reply: Reply,
     },
     /// A file for the agent.
@@ -154,8 +155,11 @@ pub enum Job {
     Keep {
         repeats: bool,
     },
-    /// The next run of the automation has begun that had made this session.
-    TidyUp,
+    /// The next run of the automation has begun that had made this session. Or this one had only said why it can't
+    /// begin, and that `is_outdated`.
+    TidyUp {
+        is_outdated: bool,
+    },
     /// The automation doesn't know anything of this session any more, and there was nothing to report.
     /// The text is the name of the session.
     Forget(String),
@@ -342,10 +346,13 @@ struct Create {
     run: Option<RunOf>,
     /// See [`Marks::zone`].
     zone: Option<String>,
-    /// See [`Marks`] for these three.
+    /// See [`Marks`] for these two.
     started_by: Option<Starter>,
     chain: Option<Chain>,
-    allow_all: Option<AllowAll>,
+    /// What the user has said about "Allow all" in the session of the agent that wants this one.
+    like: Like,
+    /// All that it has to do is to say that something is missing, and that may be its folder.
+    may_lack_folder: bool,
 }
 
 impl Create {
@@ -360,7 +367,8 @@ impl Create {
             zone: None,
             started_by: None,
             chain: None,
-            allow_all: None,
+            like: Like::default(),
+            may_lack_folder: false,
         }
     }
 }
@@ -627,7 +635,7 @@ impl Actor {
                 let session = started_by.as_ref().and_then(|it| it.session.as_deref());
                 let created = self.create(Create {
                     client,
-                    allow_all: self.host.allowed_like_in(session, by),
+                    like: self.host.like_in(session, by),
                     started_by,
                     chain,
                     ..Create::new(name, folder)
@@ -682,9 +690,14 @@ impl Actor {
                 };
                 self.answer(Answer::Reply(reply), done);
             }
-            Job::AllowAll { on, call, reply } => {
+            Job::AllowAll {
+                on,
+                call,
+                for_all_runs,
+                reply,
+            } => {
                 let done = match self.open() {
-                    Ok(open) => open.allow_all(on, call.as_deref(), by),
+                    Ok(open) => open.allow_all(on, call.as_deref(), for_all_runs, by),
                     Err(fault) => Err(fault.into()),
                 };
                 self.answer(Answer::Reply(reply), done);
@@ -730,7 +743,7 @@ impl Actor {
                     }
                 }
             }
-            Job::TidyUp => self.tidy_up(),
+            Job::TidyUp { is_outdated } => self.tidy_up(is_outdated),
             Job::Forget(name) => {
                 if self.is_forgettable() {
                     self.delete_for(name, None);
@@ -914,6 +927,10 @@ impl Actor {
         open.follow(&alive);
         self.taken_back.extend(open.take_back());
         // Before the agent goes on.
+        if open.marks.runs_of().is_some() {
+            // Right after the start, nobody knows yet what the user has said about its automation.
+            open.host.automations.shown.wait();
+        }
         open.look_at_allow_all();
         open.look_at_change();
         self.host.sessions.remember(self.id, open.summary.clone());
@@ -932,7 +949,8 @@ impl Actor {
             zone,
             started_by,
             chain,
-            allow_all,
+            like,
+            may_lack_folder,
         } = new;
         let host = self.host.clone();
         if self.open.is_some() || self.coming.is_some() || host.imports.knows(self.id) {
@@ -943,10 +961,15 @@ impl Actor {
         }
         let folder = folder.or_else(std::env::home_dir);
         let folder = folder.ok_or_else(|| Fault::invalid("The session needs a folder."))?;
-        let folder = files::real_path(&folder)
-            .ok()
-            .filter(|folder| folder.is_dir())
-            .ok_or_else(|| Fault::invalid(format!("There's no folder {}.", folder.display())))?;
+        let real = files::real_path(&folder).ok();
+        let folder = match real.filter(|folder| folder.is_dir()) {
+            Some(folder) => folder,
+            None if may_lack_folder => folder,
+            None => {
+                let folder = folder.display();
+                return Err(Fault::invalid(format!("There's no folder {folder}.")));
+            }
+        };
         let new = NewSession {
             id: self.id,
             title,
@@ -968,7 +991,8 @@ impl Actor {
             zone,
             started_by,
             chain,
-            allow_all,
+            allow_all: like.said,
+            allow_all_in_run: like.in_run,
             ..Marks::default()
         };
         agent.set_extra(Marks::KEY, Some(marks.to_json()))?;
@@ -1080,6 +1104,9 @@ impl Actor {
         let Ending::Delete { name, replies, .. } = ending else {
             return;
         };
+        let info = self.host.store.read(self.id).and_then(|it| it.info());
+        let folder = info.map(|info| info.folder).ok();
+        let folder = folder.filter(|folder| !folder.as_os_str().is_empty());
         let deleted = self.delete_now();
         if let Some(coming) = self.coming.take() {
             for job in coming.end(deleted.is_ok()) {
@@ -1087,7 +1114,7 @@ impl Actor {
             }
         }
         if deleted.is_ok() {
-            self.tell_deleted(&name);
+            self.tell_deleted(&name, folder);
             self.host.extensions.forget_session(&self.host.hub, &name);
         }
         for reply in replies {
@@ -1115,11 +1142,13 @@ impl Actor {
         }
     }
 
-    fn tell_deleted(&self, name: &str) {
+    /// `folder` is where it was, for whatever has to go on somewhere else.
+    fn tell_deleted(&self, name: &str, folder: Option<PathBuf>) {
         let host = &self.host;
         host.sessions.forget(self.id);
         host.notices.set(host, self.id, None);
-        host.automations.has_moved(name, Whereabouts::Nowhere);
+        let to = Whereabouts::Nowhere(folder);
+        host.automations.has_moved(name, to);
         let (session, chat) = (names::session_uri(name), names::chat_uri(name));
         let gone = StateAction::SessionChatRemoved(SessionChatRemovedAction { chat: chat.clone() });
         host.hub.publish(&session, &gone, None);

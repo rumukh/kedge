@@ -36,7 +36,7 @@ use uuid::Uuid;
 use crate::{
     allow_all,
     args::{Allow, PanelAction},
-    calls, choices, editor, extensions, images,
+    automations, calls, choices, editor, extensions, images,
     link::{IMPORTING, LOOKING, Link, NOT_ALL, Result, Sessions, Talk},
     once::{
         self, DONE, INTERRUPTED, NEEDS_APPROVAL, NO_KEYRING, TOO_SOON, describe_answer, read_answer,
@@ -408,7 +408,8 @@ impl Chatting {
         let warning = work::describe_trust(link, talk).map(|it| format!("{it} {hint}"));
         let problems = work::describe_problems(link, talk);
         let allows_all = link.host().allows_all_in(&work::extra_of(link, talk));
-        let allowed = allows_all.then(|| allow_all::describe(link, talk, "/allow-all"));
+        let allowed = allows_all
+            .then(|| allow_all::describe(link, talk, |wish| format!("/allow-all {wish}")));
         let lines = missing
             .iter()
             .chain(&allowed)
@@ -802,9 +803,10 @@ impl Chatting {
                 self.describe_folder();
             }
             "delete" => {
-                link.delete(talk).await?;
+                let lost = automations::delete_session(link, talk).await?;
                 let talk = latest(link).await?;
                 self.open(talk).await?;
+                lost.iter().for_each(|it| self.console.note(it));
             }
             "trust" | "untrust" => {
                 let folder = link.path(&session_folder(link, talk)?);
@@ -817,8 +819,8 @@ impl Chatting {
                     word => Allow::from_str(word, true)
                         .map_err(|_| "It's /allow-all, /allow-all off or /allow-all reset.")?,
                 };
-                allow_all::change(link, Some(talk), wish.is_on()).await?;
-                let now = allow_all::describe(link, talk, "/allow-all");
+                allow_all::change_in(link, talk, wish.is_on()).await?;
+                let now = allow_all::describe(link, talk, |wish| format!("/allow-all {wish}"));
                 self.console.note(&now);
             }
             "sign-in" => {

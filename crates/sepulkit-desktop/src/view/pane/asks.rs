@@ -2,7 +2,8 @@
 
 use super::Pane;
 use crate::{
-    host::{self, Host},
+    automations,
+    host::{self, Host, Said},
     view::{
         icon::Icon,
         look::{Look as _, explain},
@@ -19,6 +20,7 @@ use gpui_kit::{
     },
     div,
 };
+use sepulkit_transcript::view::Scope;
 use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,54 +47,77 @@ impl Asks {
         })
     }
 
-    /// For the line below the prompt, where there's little room. See [`Pane::is_only_for_this_run`].
-    fn label(self, is_run: bool) -> (Icon, &'static str) {
+    /// For the line below the prompt, where there's little room.
+    fn label(self, host: &Host, scope: Scope) -> (Icon, &'static str) {
         match self {
             Self::Often => (Icon::ShieldOff, "Asks before changes"),
             Self::Seldom => (Icon::Shield, "Trusted"),
-            Self::Never if is_run => (Icon::Warning, "Allow all in this run"),
-            Self::Never => (Icon::Warning, "Allow all"),
+            Self::Never => (Icon::Warning, name_of_all(host, scope)),
         }
     }
 
     /// For the menu: what it's called there, and what it means.
-    fn describe(self, host: &Host, is_run: bool) -> (&'static str, String) {
+    fn describe(self, host: &Host, scope: Scope) -> (&'static str, String) {
         let on = host.on();
+        // Both also take back that everything is allowed, and that's for all runs, too.
+        let since_when = match scope {
+            Scope::AllRuns => ", now and in all later runs",
+            Scope::Session | Scope::Run => "",
+        };
         match self {
             Self::Often => (
                 "Asks before changes",
-                format!("Every change and every command{on} needs your yes."),
+                format!("Every change and every command{on} needs your yes{since_when}."),
             ),
             Self::Seldom => (
                 "Asks before what can't be undone",
-                format!("You trust this folder{on}, so the agent works in it by itself."),
+                format!(
+                    "You trust this folder{on}, so the agent works in it by itself{since_when}."
+                ),
             ),
-            Self::Never if host.allows_all() => (
-                "Allow all",
-                format!("That's on for all sessions{on}, see the settings."),
-            ),
-            Self::Never if is_run => (
-                "Allow all in this run",
-                "Nothing in it asks any more, also before what can't be undone.".into(),
-            ),
-            Self::Never => (
-                "Allow all",
-                "Nothing asks any more, also before what can't be undone.".into(),
-            ),
+            Self::Never => {
+                let what = match host.allows_all() {
+                    true => format!("That's on for all sessions{on}, see the settings."),
+                    false => describe_all(scope).to_owned(),
+                };
+                (name_of_all(host, scope), what)
+            }
         }
     }
 }
 
-impl Pane {
-    /// Whether an automation has started this session. Its next run gets another one.
-    pub(super) fn is_run(&self, cx: &App) -> bool {
-        let session = self.host(cx).sessions.get(&self.key.session);
-        session.is_some_and(|session| session.is_automatic)
+fn describe_all(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Session => "Nothing asks any more, also before what can't be undone.",
+        Scope::Run => "Nothing in it asks any more, also before what can't be undone.",
+        Scope::AllRuns => {
+            "Nothing asks any more in any run of this automation, now and later, also before what \
+             can't be undone."
+        }
     }
+}
 
-    /// Whether "Allow all" is over with this run. Nobody should think that the next one doesn't ask either.
-    fn is_only_for_this_run(&self, cx: &App) -> bool {
-        self.is_run(cx) && !self.host(cx).allows_all()
+/// If everything is allowed in all sessions, nobody has to know for what else it counts.
+fn name_of_all(host: &Host, scope: Scope) -> &'static str {
+    match scope {
+        Scope::Run if !host.allows_all() => "Allow all in this run",
+        Scope::AllRuns if !host.allows_all() => "Allow all in all runs",
+        _ => "Allow all",
+    }
+}
+
+impl Pane {
+    /// For what it counts if the user allows everything here. Nobody should think that the next run doesn't ask
+    /// either if it does.
+    pub fn scope(&self, cx: &App) -> Scope {
+        if self.extra(cx).for_all_runs {
+            return Scope::AllRuns;
+        }
+        let session = self.host(cx).sessions.get(&self.key.session);
+        match session.is_some_and(|session| session.automation.is_some()) {
+            true => Scope::Run,
+            false => Scope::Session,
+        }
     }
 
     /// How often the agent asks here. Whoever may change that gets a menu.
@@ -102,13 +127,12 @@ impl Pane {
             // The session isn't there yet, so it can't have a choice of its own.
             let text = "Agents do everything at once, in all sessions. You can switch that off in the \
                         settings.";
-            let line = line(Asks::Never, false, cx);
+            let line = line(Asks::Never, host, Scope::Session, cx);
             let line = line.id("allows-all").tooltip(explain(text));
             let line = line.test_support();
             return host.allows_all().then(|| line.into_any_element());
         }
         let asks = Asks::of(host, &self.key.session)?;
-        let is_run = self.is_only_for_this_run(cx);
         Some(match host.can_change() {
             true => self.asks_button(asks, cx).into_any_element(),
             false => {
@@ -116,27 +140,26 @@ impl Pane {
                     Asks::Never => "allows-all",
                     Asks::Often | Asks::Seldom => "asks",
                 };
-                let line = line(asks, is_run, cx).id(id).test_support();
-                line.into_any_element()
+                let line = line(asks, host, self.scope(cx), cx);
+                line.id(id).test_support().into_any_element()
             }
         })
     }
 
     fn asks_button(&self, now: Asks, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let host = self.host(cx);
-        let is_run = self.is_only_for_this_run(cx);
+        let (host, scope) = (self.host(cx), self.scope(cx));
         let mut choices = Asks::ALL.to_vec();
         choices.retain(|choice| *choice != Asks::Never || host.can_allow_all());
         let choices: Vec<_> = choices
             .into_iter()
-            .map(|choice| (choice, choice.describe(host, is_run)))
+            .map(|choice| (choice, choice.describe(host, scope)))
             .collect();
-        let (icon, label) = now.label(is_run);
+        let (icon, label) = now.label(host, scope);
         let button = Button::new("trust").ghost().xsmall();
         let button = match now {
             Asks::Never => button
                 .accessibility_label(label)
-                .child(line(now, is_run, cx).px_0()),
+                .child(line(now, host, scope, cx).px_0()),
             Asks::Often | Asks::Seldom => button.icon(icon.in_button()).label(label),
         };
         let this = cx.entity().downgrade();
@@ -163,15 +186,16 @@ impl Pane {
                     .accessibility_label(format!("{name}. {about}"))
                     .checked(choice == now)
                     .on_click(move |_, _, cx| {
-                        let _ = this.update(cx, |this, cx| this.choose_asks(choice, cx));
+                        let _ = this.update(cx, |this, cx| this.choose_asks(choice, scope, cx));
                     });
                 menu.item(item)
             })
         })
     }
 
-    /// Whether the folder is trusted counts for all sessions in it, the rest only for this one.
-    fn choose_asks(&mut self, asks: Asks, cx: &mut Context<Self>) {
+    /// Whether the folder is trusted counts for all sessions in it, and the rest only for this one, or for all
+    /// runs of its automation. The menu has told the user for which, and that may be different by now.
+    fn choose_asks(&mut self, asks: Asks, scope: Scope, cx: &mut Context<Self>) {
         let extra = self.extra(cx);
         let is_trusted = match asks {
             Asks::Often => Some(false),
@@ -182,9 +206,9 @@ impl Pane {
         let trust = self.folder(cx).zip(is_trusted);
         let allows_all = asks == Asks::Never;
         let changes_all = self.host(cx).allows_all_in(&extra) != allows_all;
-        let on = self.own_choice(allows_all, cx);
+        let said = self.own_choice(allows_all, scope, cx);
         let (link, session) = (self.host(cx).link.clone(), self.key.session.clone());
-        let (sender, said) = oneshot::channel();
+        let (sender, trusted) = oneshot::channel();
         if let Some((folder, is_trusted)) = trust {
             let link = link.clone();
             let work = async move {
@@ -198,8 +222,8 @@ impl Pane {
             let work = async move {
                 // Before anything can ask again, it has to be clear what for. But if trust doesn't get
                 // there, that's no reason to go on without questions.
-                let _ = said.await;
-                link.allow_all(&session, allows_all, on).await
+                let _ = trusted.await;
+                link.allow_all(&session, allows_all, said).await
             };
             self.try_to(work, cx);
         }
@@ -246,20 +270,23 @@ impl Pane {
             return;
         }
         let (link, session) = (host.link.clone(), self.key.session.clone());
-        let on = self.own_choice(is_on, cx);
-        self.try_to(async move { link.allow_all(&session, is_on, on).await }, cx);
+        let said = self.own_choice(is_on, self.scope(cx), cx);
+        self.try_to(
+            async move { link.allow_all(&session, is_on, said).await },
+            cx,
+        );
     }
 
-    /// What the user has to say about this session to have it like that. If it's like that in all of them,
-    /// that's nothing, so the switch for all goes on counting here.
-    pub(super) fn own_choice(&self, is_on: bool, cx: &App) -> Option<bool> {
-        (is_on != self.host(cx).allows_all()).then_some(is_on)
+    /// What the user has to say here to have it like that. They've read for what it counts.
+    pub(super) fn own_choice(&self, is_on: bool, scope: Scope, cx: &App) -> Said {
+        let for_all_runs = scope == Scope::AllRuns;
+        automations::own_choice(self.host(cx), &self.key.session, is_on, for_all_runs)
     }
 }
 
 /// The same for whoever can't change it. If nothing asks any more, everybody has to see that at once.
-fn line(asks: Asks, is_run: bool, cx: &App) -> Div {
-    let (icon, label) = asks.label(is_run);
+fn line(asks: Asks, host: &Host, scope: Scope, cx: &App) -> Div {
+    let (icon, label) = asks.label(host, scope);
     let color = match asks {
         Asks::Never => cx.theme().warning,
         Asks::Often | Asks::Seldom => cx.quiet(),

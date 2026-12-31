@@ -1,9 +1,9 @@
 //! How the [notes](Note) about a session look, and what can be done about them.
 
 use gpui_kit::{
-    App, AppContext as _, Context, Div, ParentElement as _, Styled as _, Svg, Window,
+    App, Context, Div, ParentElement as _, Styled as _, Svg, Window,
     component::{
-        ActiveTheme as _, Sizable as _, WindowExt as _,
+        ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
     },
     div,
@@ -12,11 +12,7 @@ use gpui_kit::{
 use super::{Hint, Pane, composer::NEW_AUTOMATION};
 use crate::{
     note::Note,
-    view::{
-        folder_picker::{FolderPicker, Picked},
-        icon::Icon,
-        look::Look as _,
-    },
+    view::{folder_picker::ask_for_another, icon::Icon, look::Look as _},
 };
 
 fn hide(id: (&'static str, usize)) -> Button {
@@ -160,30 +156,10 @@ impl Pane {
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (hosts, host) = (self.hosts.clone(), self.key.host.clone());
         let missing = self.folder(cx);
-        let picker = cx.new(|cx| {
-            let mut picker = FolderPicker::new(hosts, host, window, cx);
-            if let Some(missing) = missing {
-                picker.look_beside(&missing, window, cx);
-            }
-            picker
-        });
-        // It ends with the picker.
-        cx.subscribe_in(&picker, window, |this, _, Picked(folder), window, cx| {
-            window.close_dialog(cx);
-            let Some(folder) = folder.uri() else {
-                return;
-            };
+        let chosen = |this: &mut Self, folder, _: &mut Window, cx: &mut Context<Self>| {
             let (link, session) = (this.host(cx).link.clone(), this.key.session.clone());
             this.try_to(async move { link.move_session(&session, folder).await }, cx);
-        })
-        .detach();
-        let title = format!("Where should the agent work now{}?", self.host(cx).on());
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let width = cx.space(44.0);
-            let title = title.clone();
-            // Otherwise, Enter would close it, and not go into a folder.
-            let dialog = dialog.on_ok(|_, _, _| false);
-            dialog.title(title).width(width).child(picker.clone())
-        });
+        };
+        ask_for_another(hosts, host, missing, chosen, window, cx);
     }
 }

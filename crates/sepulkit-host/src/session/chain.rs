@@ -93,6 +93,13 @@ impl Actor {
     /// What the agent of this session passes on.
     fn next_in_chain(&mut self, wish: &Wish) -> Result<Giver, Fault> {
         let (id, starts_agent) = (self.id, wish.starts_agent);
+        let limit = wish.work.and_then(|work| match self.open() {
+            Ok(open) => open.limit_of(work),
+            Err(_) => self.host.automations.limit_of(work),
+        });
+        if let Some(limit) = limit {
+            return Err(Fault::invalid(&*limit.message));
+        }
         let open = match self.open() {
             Ok(open) => open,
             // Somebody tries out another Sepulkit, for example, and the agent is from the usual one.
@@ -109,9 +116,6 @@ impl Actor {
             }
             Err(fault) => return Err(fault),
         };
-        if let Some(limit) = wish.work.and_then(|work| open.limit_of(work)) {
-            return Err(Fault::invalid(&*limit.message));
-        }
         let own = open.marks.chain.unwrap_or_default();
         if starts_agent && own.level >= MOST_LEVELS {
             return Err(Fault::invalid(TOO_DEEP));

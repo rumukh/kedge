@@ -10,21 +10,24 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ahp_types::common::Uri;
 use gpui_kit::{
     Action as _, AnyElement, App, AppContext as _, ClickEvent, Context, Div, ElementId, Entity,
-    FocusHandle, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    FocusHandle, FontWeight, Global, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    Window,
     base::TestSupportExt as _,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariant, ButtonVariants as _},
+        notification::Notification,
         scroll::ScrollableElement as _,
     },
     div, px,
 };
-use jiff::Zoned;
+use jiff::{Timestamp, Zoned};
 use sepulkit_link::{
-    automations::{difference, rank},
+    automations::{DefinitionExtra, difference, rank},
     client::Failure,
 };
 use sepulkit_transcript::safe;
@@ -33,14 +36,16 @@ pub use self::change::Change;
 use super::{
     autostart::StartWithWindows,
     commands::NewAutomation,
+    folder_picker::ask_for_another,
     hosts::{Changed, Hosts, Show},
     icon::Icon,
     list::{boxed, color, place, sign},
     look::Look as _,
 };
 use crate::{
-    automations::{About, Key, Last, Place, WayOut, said},
+    automations::{About, Key, Last, NO_FOLDER, Place, WayOut, go_on_in, has_stopped, said},
     devices::plain,
+    folder::Folder,
     host::News,
     key::SessionKey,
     link::Link,
@@ -58,10 +63,18 @@ const LONGEST_TITLE: usize = 48;
 
 const TITLE: &str = "Automations";
 
-/// The buttons of a row, from the first to the last.
+/// The buttons next to its name, from the first to the last.
 const BUTTONS: usize = 4;
 const TURN: usize = 1;
+const CHANGE: usize = 2;
 const REMOVE: usize = 3;
+
+/// All buttons of a row that keep the keys. The last one is next to what it takes back.
+const PLACES: usize = BUTTONS + 1;
+const ASK_AGAIN: usize = BUTTONS;
+
+/// While a host looks whether a command works.
+const TRYING: &str = "Trying the command…";
 
 pub struct AutomationsPage {
     hosts: Entity<Hosts>,
@@ -69,7 +82,7 @@ pub struct AutomationsPage {
     /// another one than the user means.
     order: Vec<Key>,
     /// Where the keys are in a row. They stay there when the button gets another meaning.
-    places: HashMap<Key, [FocusHandle; BUTTONS]>,
+    places: HashMap<Key, [FocusHandle; PLACES]>,
     /// The same for the button for a new one.
     new: FocusHandle,
     /// The user has removed this one, so the keys go on to the next one.
@@ -95,10 +108,44 @@ struct Problem {
     modified: Option<String>,
 }
 
+fn modified(hosts: &Entity<Hosts>, key: &Key, cx: &App) -> Option<String> {
+    let host = hosts.read(cx).get(&key.host);
+    let entry = host.automation(&key.automation)?;
+    Some(entry.modified_at.clone())
+}
+
+/// What a note has said last because the user had closed the page. If they open it again, it's there, and the note goes.
+#[derive(Default)]
+struct Untold(Option<Problem>);
+
+impl Global for Untold {}
+
+/// Says why something hasn't worked where nothing else does.
+fn tell(
+    hosts: &Entity<Hosts>,
+    key: Key,
+    title: String,
+    text: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let note = Notification::error(text.clone()).title(title);
+    let note = note.id1::<Untold>(name("note", &key)).autohide(false);
+    window.push_notification(note, cx);
+    let modified = modified(hosts, &key, cx);
+    cx.set_global(Untold(Some(Problem {
+        key,
+        text,
+        modified,
+    })));
+}
+
 impl AutomationsPage {
     pub fn open(hosts: &Entity<Hosts>, window: &mut Window, cx: &mut App) {
         let page = cx.new(|cx| Self::new(hosts.clone(), window, cx));
         window.open_dialog(cx, move |dialog, _, cx| {
+            // While its host is busy with something, the button for that takes no keys, so they'd go to the dialog.
+            let dialog = dialog.on_ok(|_, _, _| false);
             let dialog = dialog.width(cx.space(52.0)).child(page.clone());
             match page.read(cx).order.is_empty() {
                 true => dialog.title(TITLE),
@@ -137,11 +184,14 @@ impl AutomationsPage {
             removed: None,
             shown: HashMap::new(),
             busy: HashMap::new(),
-            problem: None,
+            problem: cx.default_global::<Untold>().0.take(),
             autostart,
             _clock: clock,
             _subscriptions: subscriptions,
         };
+        if let Some(problem) = &page.problem {
+            window.remove_notification1::<Untold>(name("note", &problem.key), cx);
+        }
         page.arrange(cx);
         page
     }
@@ -150,7 +200,10 @@ impl AutomationsPage {
         let hosts = self.hosts.read(cx).iter();
         let all = hosts.flat_map(|host| {
             let entries = host.automations.iter().flat_map(|it| &it.entries);
-            entries.map(|entry| (rank(entry), Key::new(&host.id, &entry.resource)))
+            entries.map(|entry| {
+                let rank = (!has_stopped(entry), rank(entry));
+                (rank, Key::new(&host.id, &entry.resource))
+            })
         });
         let mut all: Vec<_> = all.collect();
         let is_gone = |key: &mut Key| all.iter().all(|(_, known)| known != key);
@@ -186,9 +239,7 @@ impl AutomationsPage {
     }
 
     fn modified(&self, key: &Key, cx: &App) -> Option<String> {
-        let host = self.hosts.read(cx).get(&key.host);
-        let entry = host.automation(&key.automation)?;
-        Some(entry.modified_at.clone())
+        modified(&self.hosts, key, cx)
     }
 
     /// Something has come to its end that the user wanted for this one.
@@ -214,21 +265,51 @@ impl AutomationsPage {
 /// What the user can do with one.
 impl AutomationsPage {
     /// Asks its host for something. What's different because of that comes by itself.
-    fn ask<F>(&mut self, key: Key, work: impl FnOnce(Link) -> F, cx: &mut Context<Self>)
-    where
+    fn ask<F>(
+        &mut self,
+        key: Key,
+        work: impl FnOnce(Link) -> F,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
         F: Future<Output = Result<(), Failure>> + Send + 'static,
     {
+        self.ask_patiently(key, None, work, window, cx);
+    }
+
+    /// The same for something that can take a while. `doing` is what the user sees then.
+    fn ask_patiently<F>(
+        &mut self,
+        key: Key,
+        doing: Option<&'static str>,
+        work: impl FnOnce(Link) -> F,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        F: Future<Output = Result<(), Failure>> + Send + 'static,
+    {
+        let host = self.hosts.read(cx).get(&key.host);
+        let Some(entry) = host.automation(&key.automation) else {
+            return;
+        };
         if self.busy.contains_key(&key) {
             return;
         }
-        self.busy.insert(key.clone(), None);
+        let name = format!("“{}”{}", safe::title(&entry.definition.title), host.on());
+        let work = cx.background_spawn(work(host.link.clone()));
+        self.busy.insert(key.clone(), doing);
         self.problem = None;
-        let work = work(self.hosts.read(cx).get(&key.host).link.clone());
-        let work = cx.background_spawn(work);
-        cx.spawn(async move |this, cx| {
+        let hosts = self.hosts.clone();
+        cx.spawn_in(window, async move |this, cx| {
             let problem = work.await.err();
-            let problem = problem.map(|it| plain(&said(&it.to_string())).into());
-            let _ = this.update(cx, |this, cx| this.has_ended(key, problem, cx));
+            let problem = problem.map(|it| SharedString::from(plain(&said(&it.to_string()))));
+            let shown = this.update(cx, |this, cx| {
+                this.has_ended(key.clone(), problem.clone(), cx);
+            });
+            if let (Err(_), Some(problem)) = (shown, problem) {
+                let title = format!("The automation {name}");
+                let _ = cx.update(|window, cx| tell(&hosts, key, title, problem, window, cx));
+            }
         })
         .detach();
         cx.notify();
@@ -245,13 +326,13 @@ impl AutomationsPage {
         self.has_ended(key, problem, cx);
     }
 
-    fn run(&mut self, key: Key, cx: &mut Context<Self>) {
+    fn run(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
         let automation = key.automation.clone();
         let run = |link: Link| async move { link.run_automation(&automation).await };
-        self.ask(key, run, cx);
+        self.ask(key, run, window, cx);
     }
 
-    fn turn(&mut self, key: Key, is_on: bool, cx: &mut Context<Self>) {
+    fn turn(&mut self, key: Key, is_on: bool, window: &mut Window, cx: &mut Context<Self>) {
         let host = self.hosts.read(cx).get(&key.host);
         let Some(entry) = host.automation(&key.automation) else {
             return;
@@ -261,10 +342,10 @@ impl AutomationsPage {
         let changes = difference(&entry.definition, new);
         let automation = key.automation.clone();
         let turn = |link: Link| async move { link.change_automation(&automation, changes).await };
-        self.ask(key, turn, cx);
+        self.ask(key, turn, window, cx);
     }
 
-    fn remove(&mut self, key: Key, cx: &mut Context<Self>) {
+    fn remove(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
         if self.about(&key, cx).is_none() {
             // It has gone by itself while the user was thinking about it.
             return;
@@ -272,17 +353,69 @@ impl AutomationsPage {
         self.removed = Some(key.clone());
         let automation = key.automation.clone();
         let remove = |link: Link| async move { link.remove_automation(&automation).await };
-        self.ask(key, remove, cx);
+        self.ask(key, remove, window, cx);
+    }
+
+    /// Once it goes on, it can run where this button was. If the user presses Enter once more, it does no harm at this
+    /// one.
+    fn go_to_next_button(&self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(places) = self.places.get(key) {
+            window.focus(&places[CHANGE], cx);
+        }
     }
 
     /// The user has put its session there, so it has stopped. Its host lets it go on after this.
-    fn unarchive(&mut self, key: Key, cx: &mut Context<Self>) {
+    fn unarchive(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
         let way_out = self.about(&key, cx).and_then(|about| about.way_out);
         let Some(WayOut::Unarchive(session)) = way_out else {
             return;
         };
+        self.go_to_next_button(&key, window, cx);
         let unarchive = |link: Link| async move { link.archive(&session.session, false).await };
-        self.ask(key, unarchive, cx);
+        self.ask(key, unarchive, window, cx);
+    }
+
+    /// Its own session was deleted. If nobody knows where that has worked, the user chooses a folder first.
+    fn use_new_sessions(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
+        let way_out = self.about(&key, cx).and_then(|about| about.way_out);
+        let Some(WayOut::NewSessions { folder, near, .. }) = way_out else {
+            return;
+        };
+        if let Some(folder) = folder.as_ref().and_then(Folder::uri) {
+            return self.go_on_in(key, folder, window, cx);
+        }
+        let (hosts, host) = (self.hosts.clone(), key.host.clone());
+        let chosen = move |this: &mut Self, folder, window: &mut Window, cx: &mut Context<Self>| {
+            this.go_on_in(key.clone(), folder, window, cx);
+        };
+        ask_for_another(hosts, host, near, chosen, window, cx);
+    }
+
+    fn go_on_in(&mut self, key: Key, folder: Uri, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_to_next_button(&key, window, cx);
+        let host = self.hosts.read(cx).get(&key.host);
+        // It may have taken the user a while to choose one.
+        if let Some(refusal) = host.refusal(Instant::now()) {
+            return self.has_ended(key, Some(refusal.into()), cx);
+        }
+        let Some(entry) = host.automation(&key.automation) else {
+            return;
+        };
+        let has_look = DefinitionExtra::of(&entry.definition).look.is_some();
+        let changes = go_on_in(entry, folder, Timestamp::now());
+        let automation = key.automation.clone();
+        let change = |link: Link| async move { link.change_automation(&automation, changes).await };
+        self.ask_patiently(key, has_look.then_some(TRYING), change, window, cx);
+    }
+
+    /// Nothing asks in its runs, and the user doesn't want that any more.
+    fn ask_again(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(allowed) = self.about(&key, cx).and_then(|about| about.allowed) else {
+            return;
+        };
+        let ask =
+            |link: Link| async move { link.allow_all(&allowed.channel, false, allowed.off).await };
+        self.ask(key, ask, window, cx);
     }
 
     fn ask_to_remove(&self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
@@ -304,8 +437,8 @@ impl AutomationsPage {
                 .show_cancel(true)
                 .ok_text("Remove it")
                 .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    let _ = this.update(cx, |this, cx| this.remove(key.clone(), cx));
+                .on_ok(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.remove(key.clone(), window, cx));
                     true
                 })
         });
@@ -322,10 +455,17 @@ enum What {
     RaiseLimit,
     GiveLimit,
     Unarchive,
+    NewSessions {
+        /// It only needs a single one.
+        once: bool,
+        /// The user has to choose a folder for them first.
+        asks: bool,
+    },
     Pause,
     Resume,
     Change,
     Remove,
+    AskAgain,
 }
 
 impl What {
@@ -337,10 +477,20 @@ impl What {
             Self::RaiseLimit => ("limit", "Raise the limit…"),
             Self::GiveLimit => ("limit", "Give it a limit…"),
             Self::Unarchive => ("unarchive", "Take it out of the archive"),
+            Self::NewSessions { once, asks } => {
+                let label = match (once, asks) {
+                    (false, false) => "Use new sessions",
+                    (false, true) => "Use new sessions…",
+                    (true, false) => "Use a new session",
+                    (true, true) => "Use a new session…",
+                };
+                ("new-sessions", label)
+            }
             Self::Pause => ("pause", "Pause"),
             Self::Resume => ("resume", "Go on"),
             Self::Change => ("change", "Change…"),
             Self::Remove => ("remove", "Remove…"),
+            Self::AskAgain => ("ask-again", "Ask again"),
         }
     }
 }
@@ -354,15 +504,17 @@ impl AutomationsPage {
                     self.show(session, cx);
                 }
             }
-            What::Run => self.run(key.clone(), cx),
+            What::Run => self.run(key.clone(), window, cx),
             What::RaiseLimit | What::GiveLimit | What::Change => {
                 let (page, about_limit) = (cx.weak_entity(), what != What::Change);
                 Change::open(&self.hosts, &page, key, about_limit, window, cx);
             }
-            What::Unarchive => self.unarchive(key.clone(), cx),
-            What::Pause => self.turn(key.clone(), false, cx),
-            What::Resume => self.turn(key.clone(), true, cx),
+            What::Unarchive => self.unarchive(key.clone(), window, cx),
+            What::NewSessions { .. } => self.use_new_sessions(key.clone(), window, cx),
+            What::Pause => self.turn(key.clone(), false, window, cx),
+            What::Resume => self.turn(key.clone(), true, window, cx),
             What::Remove => self.ask_to_remove(key, window, cx),
+            What::AskAgain => self.ask_again(key.clone(), window, cx),
         }
     }
 
@@ -405,7 +557,14 @@ impl AutomationsPage {
     fn about(&self, key: &Key, cx: &App) -> Option<About> {
         let host = self.hosts.read(cx).get(&key.host);
         let entry = host.automation(&key.automation)?;
-        Some(About::new(entry, host, &Zoned::now()))
+        let about = About::new(entry, host, &Zoned::now());
+        let problem = self.problem.as_ref().filter(|it| it.key == *key);
+        // Nothing else that goes wrong is a reason to choose another one.
+        let needs_folder = problem.is_some_and(|it| it.text.starts_with(NO_FOLDER));
+        Some(match needs_folder {
+            true => about.in_another_folder(),
+            false => about,
+        })
     }
 
     fn new_one(&self) -> Button {
@@ -463,7 +622,7 @@ impl AutomationsPage {
             None => self.buttons(key, about, window, cx),
         };
         let mut lines = vec![self.head(key, about, Some(buttons), cx)];
-        lines.extend(Self::lines(key, about, cx));
+        lines.extend(self.lines(key, about, cx));
         let doing = self.busy.get(key).copied().flatten();
         lines.extend(doing.map(|doing| quiet(doing, cx).into_any_element()));
         if let Some(problem) = self.problem.as_ref().filter(|it| it.key == *key) {
@@ -487,7 +646,7 @@ impl AutomationsPage {
         let host = self.hosts.read(cx).get(&key.host);
         let farewell = about.farewell(&key.automation, host);
         let about = about.clone().gone();
-        let mut lines = Self::lines(key, &about, cx);
+        let mut lines = self.lines(key, &about, cx);
         // That was what it was doing, or when it comes next.
         lines[0] = quiet(farewell, cx).into_any_element();
         lines.insert(0, self.head(key, &about, None, cx));
@@ -560,6 +719,10 @@ impl AutomationsPage {
             (None, Some(WayOut::RaiseLimit)) => What::RaiseLimit,
             (None, Some(WayOut::GiveLimit)) => What::GiveLimit,
             (None, Some(WayOut::Unarchive(_))) => What::Unarchive,
+            (None, Some(WayOut::NewSessions { folder, once, .. })) => What::NewSessions {
+                once: *once,
+                asks: folder.is_none(),
+            },
             (None, Some(WayOut::GoOn) | None) => What::Run,
         };
         let turn = match about.is_on {
@@ -575,6 +738,10 @@ impl AutomationsPage {
         // What's only for once has nothing to go on with while it's at work.
         if turn.is_none() && places[TURN].is_focused(window) {
             window.focus(&places[0], cx);
+        }
+        // That button goes once it asks again. If the user presses Enter once more, it does no harm here.
+        if about.allowed.is_none() && places[ASK_AGAIN].is_focused(window) {
+            window.focus(&places[CHANGE], cx);
         }
         let all: [_; BUTTONS] = [Some(first), turn, Some(What::Change), Some(What::Remove)];
         let all = all.into_iter().zip(places);
@@ -597,7 +764,7 @@ impl AutomationsPage {
         key: &Key,
         about: &About,
         what: What,
-        is_main: bool,
+        is_framed: bool,
         place: &FocusHandle,
         cx: &mut Context<Self>,
     ) -> Button {
@@ -620,36 +787,81 @@ impl AutomationsPage {
             .disabled(self.busy.contains_key(key))
             .track_focus(place)
             .on_click(pressed);
-        match is_main {
+        match is_framed {
             true => button.outline(),
             false => button.ghost(),
         }
     }
 
     /// Everything below its name.
-    fn lines(key: &Key, about: &About, cx: &Context<Self>) -> Vec<AnyElement> {
+    fn lines(&self, key: &Key, about: &About, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let allowed = self.allowed(key, about, cx);
         let line = |text: &String| quiet(text.clone(), cx).into_any_element();
         let mut lines = Vec::new();
         lines.extend(about.now.as_ref().map(|(state, text)| match state {
             State::Asks | State::Failed => urgent(text.clone(), *state, cx).into_any_element(),
             _ => line(text),
         }));
-        lines.push(Self::place(key, &about.place, cx));
+        let place = Some(&about.place).filter(|place| !place.start.is_empty());
+        lines.extend(place.map(|place| Self::place(key, place, cx)));
         lines.extend(about.look.as_ref().map(|look| Self::look(look, cx)));
         lines.extend(about.looked.as_ref().map(line));
+        lines.extend(allowed);
         lines.extend(about.last.as_ref().map(|last| Self::last(key, last, cx)));
         lines.extend(about.left_out.as_ref().map(line));
         lines.extend(Some(&about.costs).filter(|it| !it.is_empty()).map(line));
         lines
     }
 
+    /// That nothing asks in its runs. Whoever may change that finds the way back next to it.
+    fn allowed(&self, key: &Key, about: &About, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let text = SharedString::from(about.allowed.as_ref()?.text.clone());
+        let host = self.hosts.read(cx).get(&key.host);
+        let is_gone = host.automation(&key.automation).is_none();
+        let can_change = !is_gone && host.refusal(Instant::now()).is_none();
+        let color = match is_gone {
+            true => cx.quiet(),
+            false => cx.theme().warning,
+        };
+        let ask = &self.places[key][ASK_AGAIN];
+        let ask = can_change.then(|| self.button(key, about, What::AskAgain, true, ask, cx));
+        let sign = div().flex_none().h(cx.space(1.4)).flex().items_center();
+        let words = div()
+            .id(name("allows-all", key))
+            .test_support()
+            .role(Role::Label)
+            .aria_label(text.clone())
+            .max_w_full()
+            .flex()
+            .gap(cx.space(0.35))
+            .text_color(color)
+            .child(sign.child(Icon::Warning.show(cx.space(1.0), color)))
+            .child(div().min_w_0().child(text));
+        let line = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(cx.space(0.4))
+            .text_size(cx.small())
+            .child(words)
+            .children(ask);
+        Some(line.into_any_element())
+    }
+
     fn link(id: &str, key: &Key, session: &SessionKey, label: &str, cx: &Context<Self>) -> Button {
         let session = session.clone();
+        let pressed = cx.listener(move |this, click: &ClickEvent, _, cx| {
+            // The first click of two may have been for a button that was here.
+            if click.click_count() == 1 {
+                this.show(session.clone(), cx);
+            }
+        });
         Button::new(name(id, key))
             .link()
             .small()
             .label(label.to_owned())
-            .on_click(cx.listener(move |this, _, _, cx| this.show(session.clone(), cx)))
+            .on_click(pressed)
     }
 
     fn place(key: &Key, place: &Place, cx: &Context<Self>) -> AnyElement {

@@ -37,6 +37,7 @@ use uuid::Uuid;
 
 use super::{
     Actor, Create,
+    allow_all::SetUpIn,
     carry_out::Trouble,
     open::Open,
     summary::{self, RunOf, Unseen},
@@ -113,12 +114,13 @@ pub struct NewSession {
     pub model: Option<ModelChoice>,
     pub automation: String,
     pub run: Uuid,
+    pub set_up_in: SetUpIn,
+    /// See [`Run::was_in`](crate::automations::Run::was_in).
+    pub was_in: Option<String>,
     /// Nobody has written anything there yet, so it goes by the clock of the automation.
     pub zone: String,
     /// See [`Marks::chain`](super::summary::Marks::chain).
     pub chain: Option<Chain>,
-    /// The session of the agent that has set up the automation, if it was one.
-    pub set_up_in: Option<Uri>,
 }
 
 /// The run of an automation that something in this session is for.
@@ -238,16 +240,22 @@ impl Actor {
         });
         let zone = new.as_ref().map(|new| new.zone.clone());
         let chain = new.as_ref().and_then(|new| new.chain);
-        let set_up_in = new.as_ref().and_then(|new| new.set_up_in.as_deref());
-        let allow_all = self.host.allowed_like_in(set_up_in, by);
+        let like = new.as_ref();
+        let like = like.map(|new| {
+            let host = &self.host;
+            let was_in = new.was_in.as_deref();
+            host.like_agent(&new.automation, &new.set_up_in, was_in, by)
+        });
+        let like = like.unwrap_or_default();
         if let Some(new) = new {
             let created = self.create(Create {
+                may_lack_folder: prompt.missing.is_some(),
                 title: new.title,
                 model: new.model,
                 run: run.clone(),
                 zone: Some(new.zone),
                 chain,
-                allow_all,
+                like: like.clone(),
                 ..Create::new(new.name, new.folder)
             });
             match created {
@@ -267,7 +275,9 @@ impl Actor {
         if is_archived && !prompts::brings_back(&prompt.extra) {
             return vec![News::Gone(ARCHIVED.into())];
         }
-        let is_at_limit = open.host.automations.limit_of(prompt.id).is_some();
+        // If something is missing, no model is asked, so the user can hear of that today.
+        let is_at_limit =
+            prompt.missing.is_none() && open.host.automations.limit_of(prompt.id).is_some();
         if is_at_limit || open.waits_for_run() {
             return vec![News::Busy];
         }
@@ -280,11 +290,15 @@ impl Actor {
                 open.marks.run = Some(run);
                 open.marks.zone = open.marks.zone.take().or(zone);
                 open.marks.chain = open.marks.chain.or(chain);
-                open.marks.allow_all = open.marks.allow_all.or(allow_all);
-                open.look_at_allow_all();
+                open.take_along(like);
             }
             Some(_) => {}
             None => open.note_taken(),
+        }
+        if prompt.missing.is_some() {
+            // It fails at once, so there's something to see. If the host dies right after that, the next one has to
+            // know that, too.
+            open.set_read(false);
         }
         // If the host dies after the prompt is saved, nobody comes here again.
         if !open.save_marks() {
@@ -297,12 +311,12 @@ impl Actor {
         }
     }
 
-    /// The next run has begun. If the user has seen what was here, and has done nothing with it, it
-    /// goes out of their way.
-    pub fn tidy_up(&mut self) {
+    /// The next run has begun. If the user has seen what was here, or it's outdated, and they've done nothing
+    /// with it, it goes out of their way.
+    pub fn tidy_up(&mut self, is_outdated: bool) {
         if let Ok(open) = self.open()
             && open.is_only_for_run()
-            && open.marks.read
+            && (open.marks.read || is_outdated)
             && !open.is_archived()
         {
             open.put_away();
@@ -404,8 +418,12 @@ impl Open {
         }
     }
 
-    /// What repeats here only goes on as long as the user wants this session.
-    pub fn tell_automations(&self, to: Whereabouts) {
+    /// What repeats here only goes on as long as the user wants this session. This comes last, because if the
+    /// host dies right after it, the next one goes by what's saved here.
+    pub fn tell_automations(&mut self, to: Whereabouts) {
+        if self.marks_due.is_some() {
+            self.save_marks();
+        }
         if let Some(names::Channel::Session(name)) = names::Channel::parse(&self.session_uri) {
             self.host.automations.has_moved(name, to);
         }
@@ -414,18 +432,21 @@ impl Open {
     /// The user is done with this session, or wants it back, and what repeats here follows that. Its prompt
     /// may just be waiting here for the end of a turn. A reminder comes all the same, and brings the session
     /// back.
-    pub fn user_has_moved_it(&mut self, is_archived: bool) {
-        // They've decided about it, so it stays where it is now.
-        self.marks.archived_before_run = false;
-        self.marks.brought_back = false;
-        self.marks.archive_later = false;
-        self.set_archived(is_archived);
+    pub fn user_has_moved_it(&mut self, is_archived: bool) -> Result<(), Fault> {
+        self.save_decision(|marks| {
+            // They've decided about it, so it stays where it is now.
+            marks.archived_before_run = false;
+            marks.brought_back = false;
+            marks.archive_later = false;
+            marks.archived = Some(is_archived);
+        })?;
+        self.show_archived(is_archived);
         self.tell_automations(match is_archived {
             true => Whereabouts::InArchive,
             false => Whereabouts::InList,
         });
         if !is_archived {
-            return;
+            return Ok(());
         }
         let waiting = self.agent.agent().waiting().iter();
         let runs = waiting.filter(|prompt| {
@@ -435,6 +456,7 @@ impl Open {
             self.tell(run, News::Gone(ARCHIVED.into()));
             self.report(Input::RemovePrompt(run));
         }
+        Ok(())
     }
 
     /// The user has put it into the archive, but this has to come all the same.
@@ -465,12 +487,13 @@ impl Open {
         let has_to_wait = !agent.is_done() || !agent.background().is_empty();
         self.marks.archive_later = has_to_wait;
         self.marks.archived_before_run &= has_to_wait;
-        if mem::take(&mut self.marks.brought_back) {
-            self.tell_automations(Whereabouts::InArchive);
-        }
+        let was_brought_back = mem::take(&mut self.marks.brought_back);
         match has_to_wait {
             true => self.marks_have_changed(),
             false => self.set_archived(true),
+        }
+        if was_brought_back {
+            self.tell_automations(Whereabouts::InArchive);
         }
     }
 
@@ -478,7 +501,12 @@ impl Open {
     /// says that as well, but if the host has just started, the model would have been asked by then. Blocks
     /// for a moment.
     pub fn look_at_limits(&mut self) {
-        for work in self.agent.agent().works() {
+        let works = self.agent.agent().works();
+        if works.is_empty() {
+            return;
+        }
+        self.host.automations.shown.wait();
+        for work in works {
             let (costs, limit) = self.look_at_limit(work);
             // The automation hears this before anything else. Otherwise, it would think that somebody has
             // raised a limit that it doesn't know to be reached.
@@ -491,15 +519,15 @@ impl Open {
         }
     }
 
-    /// Why nobody may go on with this work today, if that's so.
+    /// Why nobody may go on with this work today, if that's so. Blocks for a moment.
     pub fn limit_of(&self, work: PromptId) -> Option<Reached> {
+        self.host.automations.shown.wait();
         self.look_at_limit(work).1
     }
 
     /// The same, with what the work has cost here. Its automation may not know all of that yet, because it
-    /// can't save it, or the last host has died before it could. Blocks for a moment.
+    /// can't save it, or the last host has died before it could.
     fn look_at_limit(&self, work: PromptId) -> (Vec<Cost>, Option<Reached>) {
-        self.host.automations.shown.wait();
         let costs = self.costs_of(work).unwrap_or_default();
         let limit = self.host.automations.limit_with(work, &costs);
         (costs, limit)

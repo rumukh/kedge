@@ -29,12 +29,13 @@ pub async fn allow(client: &Follower, channel: &str, on: Option<bool>) -> Result
         channel: channel.into(),
         on,
         call: None,
+        for_all_runs: true,
     };
     client.client.request(ALLOW_ALL, params).await
 }
 
 /// The same as the answer to this question.
-async fn answer(
+pub async fn answer(
     client: &Follower,
     channel: &str,
     on: Option<bool>,
@@ -44,6 +45,7 @@ async fn answer(
         channel: channel.into(),
         on,
         call: Some(call.clone()),
+        for_all_runs: true,
     };
     client.client.request(ALLOW_ALL, params).await
 }
@@ -277,7 +279,7 @@ async fn a_lost_answer_does_not_switch_it_on_again() {
 }
 
 /// As if the agent of this session did it.
-fn as_agent(session: &str, command: &mut Command) -> Done {
+pub fn as_agent(session: &str, command: &mut Command) -> Done {
     end(start(
         command.env(AGENT_MARK, "1").env(SESSION_MARK, session),
     ))

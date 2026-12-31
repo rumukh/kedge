@@ -75,6 +75,23 @@ pub fn of(automation: &Automation, run: &Run) -> Option<Prompt> {
     let mut parts = vec![plan.prompt.clone(), about];
     let look = plan.look.as_deref().unwrap_or_default();
     let attached = match &run.printed {
+        // Whoever lets it go on where it has said that has to know that nobody has looked.
+        None if run.missing.is_some() && plan.look.is_some() => {
+            let done = match plan.once {
+                false => String::new(),
+                true => format!(
+                    " And if you've done it, remove the automation with `sepulkit automation remove {}`, \
+                     because it still waits for that.",
+                    automation.id
+                ),
+            };
+            parts.push(format!(
+                "Before you were started, this command should have looked whether there's something to do, \
+                 but it couldn't:\n{look}\nSo nobody knows. Run it yourself before you do anything else. If \
+                 it prints nothing, there's nothing to do yet.{done}"
+            ));
+            None
+        }
         None => None,
         Some(Err(problem)) => {
             let problem = quote(&super::machine::lines(problem), &[]);
@@ -115,9 +132,11 @@ pub fn of(automation: &Automation, run: &Run) -> Option<Prompt> {
             Some(("What the command has printed".into(), printed))
         }
     };
-    Some(prompts::from_automation(
-        run.prompt, &plan.name, parts, attached, plan.once,
-    ))
+    let prompt = prompts::from_automation(run.prompt, &plan.name, parts, attached, plan.once);
+    Some(Prompt {
+        missing: run.missing.clone(),
+        ..prompt
+    })
 }
 
 /// Each line has a mark in front of it. So nobody can end the quote from inside.

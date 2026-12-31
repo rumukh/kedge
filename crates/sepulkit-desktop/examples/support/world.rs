@@ -354,6 +354,16 @@ fn run(status: &str, session: &str, minutes: u64, said: &str) -> Value {
     })
 }
 
+/// The session of a run, in which the user hasn't done anything.
+fn session_of(automation: &str, mut summary: Value) -> Update {
+    summary["origin"] = json!({
+        "kind": "automation", "automation": format!("ahp-automation:/{automation}"),
+        "run": "ahp-automation-run:/1",
+    });
+    summary["_meta"] = json!({ "sepulkit": { "onlyRun": true } });
+    Update::SessionAdded(from(summary))
+}
+
 fn all_automations(entries: Vec<Value>) -> Update {
     Update::Automations(from(json!({ "entries": entries })))
 }
@@ -381,7 +391,7 @@ pub fn automations() -> Vec<Update> {
             every_day,
             "Three new issues, and one of them is urgent.",
         )],
-        json!({ "costOfDay": credits(6), "costOfMonth": credits(94) }),
+        json!({ "costOfDay": credits(6), "costOfMonth": credits(94), "allowsAll": true }),
     );
     issues["definition"]["session"]["model"] =
         json!({ "id": "claude-haiku-5.5", "config": { "thinkingLevel": "low" } });
@@ -405,29 +415,145 @@ pub fn automations() -> Vec<Update> {
         vec![run("running", "61", every_week, "")],
         json!({ "costOfMonth": credits(31) }),
     );
-    let session = |mut summary: Value| {
-        summary["origin"] = json!({
-            "kind": "automation", "automation": "ahp-automation:/a", "run": "ahp-automation-run:/1",
-        });
-        Update::SessionAdded(from(summary))
-    };
+    let summary_of_week = automation(
+        "Summary of the week",
+        "Sum up what has changed this week, for people who don't know the code.",
+        Details {
+            session: Some("ahp-session:/99".into()),
+            folder: None,
+            ..how("every Friday at 17:00", "")
+        },
+        vec![run(
+            "completed",
+            "99",
+            minutes_since("every Friday at 17:00"),
+            "Drafts survive a crash now, and the start takes half as long.",
+        )],
+        json!({
+            "problem": "Its session was deleted.",
+            "lostSession": { "folder": "file:///C:/work/sepulkit" },
+            "costOfMonth": credits(8),
+        }),
+    );
+    let of_issues = summary(
+        "60",
+        "New issues",
+        IDLE,
+        every_day.saturating_sub(4),
+        "website",
+    );
+    let of_dependencies = summary(
+        "61",
+        "Update the dependencies",
+        ASKS,
+        every_week.saturating_sub(4),
+        "recipes",
+    );
     vec![
-        session(summary(
-            "60",
-            "New issues",
-            IDLE,
-            every_day.saturating_sub(4),
-            "website",
-        )),
-        session(summary(
-            "61",
-            "Update the dependencies",
-            ASKS,
-            every_week.saturating_sub(4),
-            "recipes",
-        )),
-        all_automations(vec![issues, build, dependencies]),
+        session_of("new-issues", of_issues),
+        session_of("update-the-dependencies", of_dependencies),
+        all_automations(vec![issues, build, dependencies, summary_of_week]),
     ]
+}
+
+/// What automations have done while nobody was there: one has six results, one has a single one, one has
+/// failed, and one needs the user.
+pub fn unread_runs() -> Vec<Update> {
+    let issues = [
+        "Two new issues, and one of them is urgent: nobody can sign in.",
+        "One new issue. It's a question about the menu.",
+        "Nobody has written anything since the last run, but #212 is still open.",
+        "Four new issues. Three of them are about the same mistake in the search.",
+        "One new issue, and it's already repaired.",
+        "Two new issues about small screens.",
+    ];
+    let (mut updates, mut entries) = (Vec::new(), Vec::new());
+    let mut add = |name: &str, project: &str, when: &str, runs: &[(u32, u64, &str)]| {
+        let id = name.replace(' ', "-").to_lowercase();
+        let runs = runs
+            .iter()
+            .enumerate()
+            .map(|(index, (status, minutes, said))| {
+                let session = format!("{id}-{index}");
+                let summary = summary(&session, name, *status, *minutes, project);
+                updates.push(session_of(&id, summary));
+                let lifecycle = match *status & (WORKS | FAILED) {
+                    0 => "completed",
+                    FAILED => "failed",
+                    _ => "running",
+                };
+                run(lifecycle, &session, *minutes, said)
+            });
+        let runs = runs.collect();
+        let state = json!({ "costOfMonth": credits(31) });
+        entries.push(automation(name, "Look", how(when, project), runs, state));
+    };
+    let hours = (0..).map(|hour| 14 + 60 * hour);
+    let issues: Vec<_> = hours
+        .zip(issues)
+        .map(|(at, said)| (IDLE, at, said))
+        .collect();
+    add("New issues", "website", "every hour", &issues);
+    let slow = "The nightly build needs 40 minutes. Most of that is the tests of the store.";
+    let nightly = [(IDLE, 330, slow)];
+    add("Nightly build", "sepulkit", "every day at 3:00", &nightly);
+    let backups = [
+        (FAILED, 200, "There's no folder D:\\backup."),
+        (IDLE | READ, 1_640, "All of them are there."),
+    ];
+    add(
+        "Look at the backups",
+        "notes",
+        "every day at 6:00",
+        &backups,
+    );
+    let dependencies = [
+        (ASKS, 75, ""),
+        (
+            IDLE,
+            1_515,
+            "All 41 are up to date, and the tests are fine.",
+        ),
+    ];
+    add(
+        "Update the dependencies",
+        "recipes",
+        "every day at 8:00",
+        &dependencies,
+    );
+    updates.push(all_automations(entries));
+    updates
+}
+
+/// The user is looking at the run of an automation, and has allowed everything there.
+pub fn run_without_questions() -> Vec<Update> {
+    let minutes = minutes_since(ISSUES).saturating_sub(4);
+    let mut details = details(true, 21_000);
+    (details["allowsAll"], details["forAllRuns"]) = (true.into(), true.into());
+    vec![
+        session_of(
+            "new-issues",
+            summary("1", "New issues", IDLE | READ, minutes, "website"),
+        ),
+        session("New issues", details),
+        chat(&automatic()),
+    ]
+}
+
+/// Two of them go on in [`SESSION`].
+pub fn automations_in_session() -> Update {
+    let here = |name: &str, when: &str| {
+        let how = Details {
+            session: Some(SESSION.into()),
+            folder: None,
+            ..how(when, "")
+        };
+        automation(name, "Look at the drafts.", how, Vec::new(), json!({}))
+    };
+    all_automations(vec![
+        here("Look for lost drafts", "every day at 9:00"),
+        here("Clean up", "every Friday at 17:00"),
+    ])
 }
 
 /// These only go on if the user does something about it.
@@ -458,7 +584,7 @@ pub fn stuck_automations() -> Update {
             ..how(when, "")
         },
         Vec::new(),
-        json!({ "isAtLimit": true, "paidBy": "Crash reports", "onlyTime": tomorrow }),
+        json!({ "isAtLimit": true, "paidBy": "Crash reports", "onlyTime": &tomorrow }),
     );
     let archived = automation(
         "Tidy up",
@@ -474,7 +600,19 @@ pub fn stuck_automations() -> Update {
             "costOfMonth": credits(12),
         }),
     );
-    all_automations(vec![reports, again, archived])
+    let lost = automation(
+        "Call the printer",
+        "Remind me to call the printer about the posters.",
+        Details {
+            once: true,
+            session: Some("ahp-session:/99".into()),
+            folder: None,
+            ..how(when, "")
+        },
+        Vec::new(),
+        json!({ "lostSession": {}, "onlyTime": tomorrow }),
+    );
+    all_automations(vec![reports, again, archived, lost])
 }
 
 /// The same on another device.

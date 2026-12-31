@@ -195,7 +195,7 @@ async fn start(arguments: Arguments) -> Result<Next> {
         }
     };
     if allows_all {
-        allow_all::change(&mut link, Some(&talk), Some(true)).await?;
+        allow_all::change_in(&mut link, &talk, Some(true)).await?;
     }
     Ok(Next::Talk(Box::new(link), talk))
 }

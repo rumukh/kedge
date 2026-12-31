@@ -120,13 +120,14 @@ impl Open {
             }
             StateAction::SessionIsReadChanged(change) => {
                 if !change.is_read {
-                    // Whoever wants to see it again doesn't want it to go away.
+                    // Whoever wants to see it again doesn't want it to go away, and counts on finding it.
                     self.stay_in_list();
+                    self.save_decision(|marks| marks.read = false)?;
                 }
                 self.set_read(change.is_read);
             }
             StateAction::SessionIsArchivedChanged(change) => {
-                self.user_has_moved_it(change.is_archived);
+                self.user_has_moved_it(change.is_archived)?;
             }
             StateAction::SessionActiveClientSet(change) => {
                 let new = &change.active_client;
@@ -268,7 +269,10 @@ impl Open {
         prompt: Prompt,
         by: Option<GrantId>,
     ) -> Result<Accepted, Trouble> {
-        self.need_model()?;
+        // Then it isn't for the model.
+        if prompt.missing.is_none() {
+            self.need_model()?;
+        }
         self.by = by;
         let taken = self.pass_on(Input::Prompt(prompt));
         self.by = None;

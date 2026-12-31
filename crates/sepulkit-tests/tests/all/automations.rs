@@ -10,7 +10,10 @@ use std::{
 };
 
 use ahp_types::{
-    actions::{AutomationCreateRequestedAction, AutomationUpdateRequestedAction, StateAction},
+    actions::{
+        AutomationCreateRequestedAction, AutomationRemovedAction, AutomationUpdateRequestedAction,
+        StateAction,
+    },
     state::{
         AutomationDefinition, AutomationDefinitionPatch, AutomationEntry, AutomationRunLifecycle,
         AutomationRunOrigin, AutomationRunSummary, MessageKind, SessionOrigin, SessionStatus,
@@ -41,8 +44,10 @@ use sepulkit_tests::{
 use serde_json::json;
 use tokio::time::sleep;
 
+mod allowed;
 mod archive;
 mod beside;
+mod gone;
 mod later;
 mod others;
 
@@ -181,6 +186,22 @@ async fn ran(client: &mut Follower, id: &str, count: usize) -> AutomationRunSumm
         .await
 }
 
+/// The same for a run that had failed and goes on. Its session knows that first, so for a moment, the automation still
+/// shows the failure.
+async fn is_good(
+    client: &mut Follower,
+    id: &str,
+    run: &AutomationRunSummary,
+) -> AutomationRunSummary {
+    let is_good = |it: &Follower| {
+        let mut runs = find(it, id)?.runs.iter();
+        let run = runs.find(|it| it.resource == run.resource)?;
+        matches!(run.lifecycle, AutomationRunLifecycle::Completed(_)).then(|| run.clone())
+    };
+    let what = format!("a good end of a run of {id}");
+    client.until(&what, is_good).await
+}
+
 fn about(run: &AutomationRunSummary) -> RunExtra {
     from_meta(run.meta.as_ref()).unwrap()
 }
@@ -217,6 +238,15 @@ fn saved(rig: &Rig, id: &str) -> Option<serde_json::Value> {
     let mut saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
     let mut all = saved["automations"].as_array_mut().unwrap().iter_mut();
     all.find(|it| it["id"] == id).map(|it| it.take())
+}
+
+/// Nothing about automations can be saved from now on, until this folder is gone.
+async fn block_saving(rig: &Rig) -> PathBuf {
+    let in_the_way = rig.place.folder.join("automations.new");
+    // Maybe it's just being written.
+    let blocked = || async { fs::create_dir(&in_the_way).ok() };
+    eventually("a moment without a change", blocked).await;
+    in_the_way
 }
 
 /// As if another program had the file with the automations, until somebody calls what this returns.
@@ -454,7 +484,23 @@ async fn a_command_does_not_look_where_the_user_trusts_nothing_any_more() {
     let problem = |it: &Follower| EntryExtra::of(find(it, "news")?).problem;
     let problem = client.until("the end of the automation", problem).await;
     assert!(problem.contains("You don't trust the folder"), "{problem}");
-    assert_eq!(client.list().await, []);
+    // It says so in a session, because the user may not think of the automation any more.
+    let run = ran(&mut client, "news", 1).await;
+    assert_eq!(about(&run).said, problem);
+    let session = summary_of(&client, &talk_of(&run)).await;
+    assert!(is(&session, SessionStatus::Error) && !is(&session, SessionStatus::IsRead));
+    assert_eq!(rig.requests().len(), 0);
+    // If they let it go on right there, the agent has to know that nobody has looked.
+    let talk = talk_of(&run);
+    client.open(&talk, None).await;
+    let resume = json!({ "type": "chat/turnResume", "turnId": about(&run).turn });
+    act(&client, &talk.chat, resume).await;
+    is_good(&mut client, "news", &run).await;
+    let said = later::turn(&mut client, &talk, 1).await;
+    assert!(
+        said.contains("Run it yourself before you do anything else."),
+        "{said}"
+    );
     // The user says that it's fine all the same.
     let goes_on = AutomationDefinitionPatch {
         enabled: Some(true),
@@ -462,7 +508,8 @@ async fn a_command_does_not_look_where_the_user_trusts_nothing_any_more() {
     };
     update(&client, "news", goes_on).await.unwrap();
     set_clock(&rig, &at("09:59:59"));
-    ran(&mut client, "news", 1).await;
+    ran(&mut client, "news", 2).await;
+    assert_eq!(rig.requests().len(), 2);
 }
 
 /// 96 notifications a day were too many for somebody.
@@ -1656,9 +1703,10 @@ async fn a_run_goes_on_in_the_next_version() {
     assert_eq!(rig.ledger()["tests"], (1, 1));
 }
 
-/// A run without news can set up a look later. What that has found isn't deleted with the run.
+/// A run without news can set up a look later. What that has found isn't deleted with the run, and neither is
+/// what the user has written there, also if the host has died right after that.
 #[tokio::test(flavor = "multi_thread")]
-async fn what_was_found_later_is_never_deleted() {
+async fn what_came_later_is_never_deleted_with_a_run() {
     let rig = Rig::new();
     set_clock(&rig, &at("08:00:00"));
     rig.start_host();
@@ -1681,8 +1729,20 @@ async fn what_was_found_later_is_never_deleted() {
     let seen: StateAction = serde_json::from_value(seen).unwrap();
     client.client.dispatch(&session, &seen).await.unwrap();
 
-    let mut last = first.resource;
-    for run in 2..=24 {
+    set_clock(&rig, &at("08:19:59"));
+    let second = ran(&mut client, "looks", 2).await;
+    let talk = talk_of(&second);
+    client.open(&talk, None).await;
+    let mine = prompt("What have you looked at?", &[say("At all issues.")]);
+    client.prompt(&talk, "mine", &mine).await.unwrap();
+    rig.kill_host();
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    client.open(&talk, None).await;
+    client.end_of(&talk, "mine").await;
+
+    let mut last = second.resource;
+    for run in 3..=24 {
         let minutes = 10 * run - 1;
         let time = format!("{:02}:{:02}:59", 8 + minutes / 60, minutes % 60);
         set_clock(&rig, &at(&time));
@@ -1694,12 +1754,14 @@ async fn what_was_found_later_is_never_deleted() {
     }
     // The other ones that are that old are gone.
     eventually("the old ones to be deleted", || async {
-        (client.list().await.len() == 21).then_some(())
+        (client.list().await.len() <= 22).then_some(())
     })
     .await;
     let list = client.list().await;
     let kept = list.iter().find(|it| it.resource == session);
     assert!(!is(kept.unwrap(), SessionStatus::IsArchived));
+    assert!(list.iter().any(|it| it.resource == talk.session));
+    assert_eq!(list.len(), 22);
 }
 
 /// The disk may fail just when the host starts again. The agent goes on once it works, and until then,
@@ -1759,11 +1821,7 @@ async fn a_run_that_goes_on_still_belongs_to_its_device() {
     let theirs = define(server, "Theirs", "every hour", &build);
     add(&laptop, "theirs", theirs).await.unwrap();
     set_clock(server, &at("08:59:59"));
-    eventually("the failure of the run", || async {
-        let list = owner.list().await;
-        is(list.first()?, SessionStatus::Error).then_some(())
-    })
-    .await;
+    waits_for(&mut owner, "theirs", Some(Waits::Trouble)).await;
     set_clock(server, &at("09:15:00"));
     server.command("build").await;
     let id = pair.laptop_id();
@@ -1867,12 +1925,7 @@ async fn what_a_lost_device_has_set_up_never_starts_again() {
         .client
         .request::<serde_json::Value>("runAutomation", run);
     run.await.unwrap();
-    // It waits for the network now.
-    eventually("the failure of the run", || async {
-        let list = owner.list().await;
-        is(list.first()?, SessionStatus::Error).then_some(())
-    })
-    .await;
+    waits_for(&mut owner, "own", Some(Waits::Trouble)).await;
     let theirs = define(server, "Theirs", "every hour", "Work");
     add(&laptop, "theirs", theirs).await.unwrap();
 
@@ -2208,9 +2261,7 @@ async fn a_full_disk_only_holds_things_up() {
     let mut client = follow(&rig).await;
     let definition = || define(&rig, "Hourly", "every hour", "Work");
     add(&client, "a", definition()).await.unwrap();
-    // Nobody can write the new file any more.
-    let in_the_way = rig.place.folder.join("automations.new");
-    fs::create_dir(&in_the_way).unwrap();
+    let in_the_way = block_saving(&rig).await;
     let error = add(&client, "b", definition()).await.unwrap_err();
     assert!(error.to_string().contains("couldn't be saved"), "{error}");
     set_clock(&rig, &at("08:59:59"));

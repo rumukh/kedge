@@ -24,7 +24,7 @@ use sepulkit_link::{
 use tokio::{sync::oneshot, task::spawn_blocking};
 
 use super::{
-    LONGEST_LOOK, Refused, folder_of,
+    LONGEST_LOOK, NEEDS_PLACE, Refused, folder_of,
     machine::{Automation, Event, New, NotLooked},
     plan::{Place, Plan},
 };
@@ -111,7 +111,10 @@ pub async fn run_now(
     host.devices.check(by)?;
     let wish = params.request_id;
     let known = host.automations.find(id).await.ok_or_else(gone)?;
-    // This would only be a run that fails.
+    // These would only be runs that fail.
+    if known.run_for(&wish).is_none() && known.lost.is_some() {
+        return Err(Fault::invalid(NEEDS_PLACE));
+    }
     if known.run_for(&wish).is_none()
         && let Some(plan) = known.plan.as_ref().filter(|plan| !plan.once)
         && let Place::Session(name) = &plan.place
@@ -235,6 +238,11 @@ impl Who {
         };
         let chain = self.give_work(host, &definition).await?;
         keep_session(host, &plan);
+        let from = self.about.as_ref().map(|it| it.session.clone());
+        // It has just looked, and the user may have said something else in the meantime.
+        let (here, agent) = (host.clone(), from.clone());
+        let said = spawn_blocking(move || here.said_in(&agent?)).await;
+        let (allow_all, from_runs_of) = said.ok().flatten().unwrap_or_default();
         let event = Event::Add(Box::new(New {
             id: id.to_owned(),
             work: self.payer(&definition),
@@ -242,7 +250,9 @@ impl Who {
             definition,
             plan,
             by: self.by,
-            from: self.about.as_ref().map(|it| it.session.clone()),
+            from,
+            from_runs_of,
+            allow_all,
             needs_trust,
             printed: printed.clone(),
             pauses: false,
@@ -285,7 +295,12 @@ impl Who {
             let looks_anew = is_elsewhere || before.is_none_or(|it| it.look != plan.look);
             let has_new_model = before.is_none_or(|it| it.model != plan.model);
             let starts = definition.enabled && !base.enabled;
-            let folder = match looks_anew || has_new_model || starts {
+            // As long as it has no place, nobody can try a new command. That comes with its next one.
+            let has_place = is_elsewhere || known.lost.is_none();
+            if starts && !has_place {
+                return Err(Fault::invalid(NEEDS_PLACE));
+            }
+            let folder = match has_place && (looks_anew || has_new_model || starts) {
                 true => Some(self.check(host, &plan).await?),
                 false => None,
             };
@@ -320,6 +335,8 @@ impl Who {
                 by: self.by,
                 chain,
                 from: known.from.clone(),
+                from_runs_of: None,
+                allow_all: None,
                 needs_trust,
                 printed: printed.clone(),
                 pauses: update.changes.enabled == Some(false),
@@ -518,7 +535,7 @@ fn gone() -> Fault {
     Fault::new(NOT_FOUND, "This automation isn't there any more.")
 }
 
-fn fault(refused: Refused) -> Fault {
+pub fn fault(refused: Refused) -> Fault {
     match refused {
         Refused::Outdated => Fault::too_late("Somebody else has changed it just now."),
         Refused::Because(problem) => Fault::invalid(problem),

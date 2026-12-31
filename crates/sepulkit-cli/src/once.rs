@@ -112,7 +112,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             let folder = work::folder(link, folder.as_deref()).await?;
             let talk = work::create(link, &folder, how.id.as_deref()).await?;
             if how.allow_all {
-                allow_all::change(link, Some(&talk), Some(true)).await?;
+                allow_all::change(link, &talk.session, Some(true)).await?;
             }
             if prompt.is_empty() {
                 if let Some(model) = &how.model {
@@ -151,7 +151,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         } => {
             let talk = work::find_session(link, &session).await?;
             if how.allow_all {
-                allow_all::change(link, Some(&talk), Some(true)).await?;
+                allow_all::change_in(link, &talk, Some(true)).await?;
             }
             return prompt_and_wait(link, &talk, &prompt, steer, how, json).await;
         }
@@ -391,7 +391,8 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         Command::Delete { sessions } => {
             for session in sessions {
                 let talk = work::find_session(link, &session).await?;
-                link.delete(&talk).await?;
+                let lost = automations::delete_session(link, &talk).await?;
+                lost.iter().for_each(|it| Script.note(it));
             }
         }
         Command::SignIn { plain_text } => sign_in(link, plain_text).await?,
@@ -1184,8 +1185,7 @@ fn show(link: &Link, talk: &Talk, most: usize, json: bool) -> Result<()> {
         page.note(&problem);
     }
     if link.host().allows_all_in(&work::extra_of(link, talk)) {
-        let command = format!("{} allow-all", link.program());
-        page.note(&allow_all::describe(link, talk, &command));
+        page.note(&describe_allowed(link, talk));
     }
     turns.iter().for_each(|turn| show_turn(turn, &mut page));
     if chat.active_turn.is_some() {
@@ -1231,6 +1231,14 @@ async fn trust(link: &mut Link, folder: Option<PathBuf>, trusted: bool, json: bo
     Ok(())
 }
 
+/// Whether nothing asks in this session, and how to change that.
+fn describe_allowed(link: &Link, talk: &Talk) -> String {
+    let (program, session) = (link.program(), work::short_id(talk.id()));
+    allow_all::describe(link, talk, |wish| {
+        format!("{program} allow-all {wish} {session}")
+    })
+}
+
 async fn allow_all(
     link: &mut Link,
     wish: Option<Option<bool>>,
@@ -1240,20 +1248,44 @@ async fn allow_all(
     if (wish, session) == (Some(None), None) {
         return Err("`reset` is for a session. For all of them, it's either on or off.".into());
     }
-    let talk = match session {
+    let command = format!("{} allow-all", link.program());
+    // All sessions of its runs have the same name, and they share this.
+    let entry = match session {
+        Some(name) => automations::find_by_runs(link, name).await?,
+        None => None,
+    };
+    // What counts in the only one is in its session. But what they say about it also reaches whoever works for it.
+    let only = entry.as_ref().filter(|_| wish.is_none());
+    let only = only.and_then(automations::only_session);
+    if let Some(entry) = entry.filter(|_| only.is_none()) {
+        if let Some(wish) = wish {
+            allow_all::change(link, &entry.resource, wish).await?;
+        }
+        let now = automations::allows_all(link, &entry.resource)?;
+        let command = |wish: &str| format!("{command} {wish} \"{}\"", entry.definition.title);
+        match json {
+            true => print_json(&json!({ "automation": entry.resource, "allowsAll": now })),
+            false => line(&allow_all::describe_runs(now, &entry.definition, command)),
+        }
+        return Ok(());
+    }
+    let talk = match only.as_deref().or(session) {
         Some(session) => Some(open(link, session).await?),
         None => None,
     };
-    if let Some(wish) = wish {
-        allow_all::change(link, talk.as_ref(), wish).await?;
+    match (wish, &talk) {
+        (Some(wish), Some(talk)) => allow_all::change_in(link, talk, wish).await?,
+        (Some(wish), None) => allow_all::change(link, extension::HOST, wish).await?,
+        (None, _) => {}
     }
-    let command = format!("{} allow-all", link.program());
     let (now, text) = match &talk {
         Some(talk) => {
             // What counts there comes with the session, and it's here before the answer.
             let extra = work::extra_of(link, talk);
-            let text = allow_all::describe(link, talk, &command);
-            (link.host().allows_all_in(&extra), text)
+            (
+                link.host().allows_all_in(&extra),
+                describe_allowed(link, talk),
+            )
         }
         None => (
             allow_all::for_all(link)?,

@@ -27,7 +27,7 @@ use serde_json::Map;
 use uuid::Uuid;
 
 use crate::{
-    extension::{Cost, from_meta, to_meta},
+    extension::{Cost, SessionExtra, from_meta, to_meta},
     when::{self, Cron, When},
 };
 
@@ -134,11 +134,41 @@ pub struct EntryExtra {
     /// not after that either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only_time: Option<String>,
+    /// Whether nothing asks the user in its next run: what they've said about
+    /// [`ALLOW_ALL`](crate::extension::ALLOW_ALL) in all of these, or else what counts in the session whose agent has
+    /// set it up. Missing if that's nothing, so what counts for all sessions counts there. Also missing if it goes on
+    /// in a session of theirs, because then it's in that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allows_all: Option<bool>,
+    /// The session of the run that it was for, if that's only one and if it has begun. What counts there is in that
+    /// one, because there's no next one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_session: Option<Uri>,
+    /// The session where it went on was deleted. So it can't run before somebody gives it another place, for
+    /// example [new sessions](set_folder) in the folder of that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_session: Option<LostSession>,
+}
+
+/// Why it has stopped then, if it repeats.
+pub const DELETED: &str = "Its session was deleted.";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LostSession {
+    /// Where its agent has worked. Missing if nobody knows it any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<Uri>,
 }
 
 impl EntryExtra {
     pub fn of(entry: &AutomationEntry) -> Self {
-        from_meta(entry.meta.as_ref()).unwrap_or_default()
+        let mut extra: Self = from_meta(entry.meta.as_ref()).unwrap_or_default();
+        // Before 0.7.1, a host has only said it in words.
+        if extra.lost_session.is_none() && extra.problem.as_deref() == Some(DELETED) {
+            extra.lost_session = Some(LostSession::default());
+        }
+        extra
     }
 
     /// Whether it has used up its own `limit`, and not only one that it shares.
@@ -312,6 +342,31 @@ pub fn message(prompt: &str) -> Message {
     }
 }
 
+/// From now on, each run gets a new session in this folder.
+pub fn set_folder(definition: &mut AutomationDefinition, folder: Uri) {
+    let extra = DefinitionExtra {
+        session: None,
+        ..DefinitionExtra::of(definition)
+    };
+    extra.put_into(definition);
+    definition.session.working_directories = Some(vec![folder]);
+}
+
+/// Those that go on in this session, so they'd lose their place with it.
+pub fn going_on_in<'a>(
+    entries: &'a [AutomationEntry],
+    session: &str,
+    now: Timestamp,
+) -> impl Iterator<Item = &'a AutomationEntry> {
+    let is_there = move |it: &&AutomationEntry| {
+        let place = DefinitionExtra::of(&it.definition).session;
+        // It may be past its time, but its prompt still waits there for the agent.
+        let is_left = !is_over(it, now) || matches!(standing(it), Standing::Works(_));
+        place.as_deref() == Some(session) && is_left
+    };
+    entries.iter().filter(is_there)
+}
+
 /// From now on, it's due at these times. With `once`, only until it has run.
 pub fn set_when(definition: &mut AutomationDefinition, when: &When, once: bool) {
     let triggers = when.expressions.iter().enumerate();
@@ -377,21 +432,32 @@ pub fn difference(
 /// The shortest part of an ID that counts.
 const SHORTEST_PART: usize = 4;
 
+fn id(entry: &AutomationEntry) -> String {
+    let id = entry.resource.strip_prefix(AUTOMATION);
+    id.unwrap_or(&entry.resource).to_lowercase()
+}
+
+/// All that have exactly this title, or this ID.
+pub fn called<'a>(
+    entries: &'a [AutomationEntry],
+    name: &str,
+) -> impl Iterator<Item = &'a AutomationEntry> {
+    let wanted = name.trim().to_lowercase();
+    let title = |it: &AutomationEntry| it.definition.title.trim().to_lowercase();
+    let is_it = move |it: &&AutomationEntry| id(it) == wanted || title(it) == wanted;
+    entries.iter().filter(is_it)
+}
+
 /// The automation that somebody means: with its title, its ID, or a part of these that no other one has.
 /// The error is for them.
 pub fn find<'a>(entries: &'a [AutomationEntry], name: &str) -> Result<&'a AutomationEntry, String> {
     let wanted = name.trim().to_lowercase();
-    let id = |it: &AutomationEntry| {
-        let id = it.resource.strip_prefix(AUTOMATION);
-        id.unwrap_or(&it.resource).to_lowercase()
-    };
     let title = |it: &AutomationEntry| it.definition.title.trim().to_lowercase();
-    let is_it = |it: &&AutomationEntry| id(it) == wanted || title(it) == wanted;
     let is_part = |it: &&AutomationEntry| {
         let is_id = wanted.len() >= SHORTEST_PART && id(it).contains(&wanted);
         is_id || !wanted.is_empty() && title(it).contains(&wanted)
     };
-    let mut found: Vec<_> = entries.iter().filter(is_it).collect();
+    let mut found: Vec<_> = called(entries, name).collect();
     if found.is_empty() {
         found = entries.iter().filter(is_part).collect();
     }
@@ -475,6 +541,52 @@ pub fn repeats(definition: &AutomationDefinition) -> bool {
     };
     let mut conditions = definition.disable_conditions.iter().flatten();
     !definition.triggers.is_empty() && !conditions.any(is_single)
+}
+
+/// Where nothing asks the user in what an automation does, because they've allowed everything there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Allowed {
+    /// In all runs with a session of their own, or in the only one.
+    InRuns,
+    /// The same, but the one that's at work has begun before that. So it still asks.
+    FromNextRun,
+    /// Only in the one that's at work, which has this session.
+    InThisRun(Uri),
+    /// In this session, where it goes on.
+    InSession(Uri),
+}
+
+/// `said` is what the host says about this session, if it's in the list. What's only so because it counts for all sessions
+/// isn't about this one.
+pub fn allowed(
+    entry: &AutomationEntry,
+    said: impl Fn(&str) -> Option<SessionExtra>,
+) -> Option<Allowed> {
+    let is_on = |session: &Uri| said(session).is_some_and(|it| it.allows_all == Some(true));
+    if let Some(session) = DefinitionExtra::of(&entry.definition).session {
+        return is_on(&session).then_some(Allowed::InSession(session));
+    }
+    let extra = EntryExtra::of(entry);
+    if let Some(session) = &extra.only_session {
+        return is_on(session).then_some(Allowed::InRuns);
+    }
+    let is_on_next = extra.allows_all == Some(true);
+    let is_at_work =
+        |run: &&AutomationRunSummary| matches!(run.lifecycle, AutomationRunLifecycle::Running(_));
+    let at_work = entry.runs.first().filter(is_at_work);
+    let at_work = at_work.and_then(|run| run.primary_session.clone());
+    let apart = at_work.filter(|session| said(session).is_some_and(|it| !it.for_all_runs));
+    match apart {
+        Some(session) if is_on_next && !is_on(&session) => Some(Allowed::FromNextRun),
+        Some(session) if !is_on_next && is_on(&session) => Some(Allowed::InThisRun(session)),
+        _ => is_on_next.then_some(Allowed::InRuns),
+    }
+}
+
+/// Whether each run gets a session of its own. Then what the user says about
+/// [`ALLOW_ALL`](crate::extension::ALLOW_ALL) is about its runs. Otherwise, it's about the session where it goes on.
+pub fn has_new_sessions(definition: &AutomationDefinition) -> bool {
+    DefinitionExtra::of(definition).session.is_none()
 }
 
 /// When it's due, if that's a single time. It can be over, for example because it was paused then.

@@ -17,7 +17,7 @@ use sepulkit_core::{agent::Status, id::SessionId};
 use sepulkit_import::{COPILOT, Client, Found, Project, Source};
 use sepulkit_link::{
     attention::Need,
-    extension::{self, Chain, ImportClient, ImportExtra, InBackground, SessionExtra, Starter},
+    extension::{self, Chain, ImportClient, ImportExtra, SessionExtra, Starter},
     files,
 };
 use sepulkit_store::{Listed, SessionInfo, Store};
@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::allow_all::AllowAll;
+use super::allow_all::{AllowAll, InRun};
 use crate::{models::PROVIDER, names};
 
 /// The title of the chat with the agent of a session. It never changes, because AHP can't tell the
@@ -92,9 +92,14 @@ pub struct Marks {
     /// 9:00, it's theirs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zone: Option<String>,
-    /// `None` if the session goes by what counts for all of them.
+    /// What the user has said about "Allow all", see [`allow_all`](super::allow_all). `None` if the session goes by
+    /// what counts for all of them. If it goes by the runs of an automation, this is only what has counted here the
+    /// last time that somebody has looked. Versions before 0.7.1 don't know more than that.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_all: Option<AllowAll>,
+    /// Missing if it doesn't go by the runs of one, or if one of these versions has saved it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_all_in_run: Option<InRun>,
 }
 
 fn is_zero(count: &u32) -> bool {
@@ -145,6 +150,13 @@ impl Marks {
 
     pub fn to_json(&self) -> serde_json::Value {
         json!(self)
+    }
+
+    /// The ID of the automation by whose runs this session goes in what's allowed there.
+    pub fn runs_of(&self) -> Option<&str> {
+        let own = self.run.as_ref().map(|run| run.automation.as_str());
+        let in_run = self.allow_all_in_run.as_ref();
+        own.or(in_run.and_then(|it| it.helps.as_deref()))
     }
 
     /// If it's from another program, that one says it until the user goes on with it in Sepulkit.
@@ -244,12 +256,13 @@ fn project(info: &SessionInfo, marks: &Marks, source: Option<&Source>) -> Option
     })
 }
 
-/// `source` has to be what [`Source::of`] says about it.
+/// `source` has to be what [`Source::of`] says about it. `add` is for what isn't in there.
 pub fn summary(
     info: &SessionInfo,
     marks: &Marks,
     source: Option<&Source>,
     activity: Option<String>,
+    add: impl FnOnce(&mut SessionExtra),
 ) -> SessionSummary {
     let name = name(info, marks);
     let chat = names::chat_uri(&name);
@@ -266,13 +279,15 @@ pub fn summary(
         }]
     };
     let is_archived = marks.is_archived(info, source);
-    let extra = SessionExtra {
+    let mut extra = SessionExtra {
         import: source.map(|source| import(info, source)),
         started_by: marks.started_by.clone(),
         for_agents: marks.for_agents,
         allows_all: marks.allow_all.map(|said| said.on),
+        only_run: marks.run.is_some() && !marks.taken,
         ..SessionExtra::default()
     };
+    add(&mut extra);
     SessionSummary {
         provider: PROVIDER.into(),
         title: title(info),
@@ -293,17 +308,6 @@ pub fn summary(
         // its state.
         chats: source.is_none().then(chats),
         default_chat: Some(chat),
-    }
-}
-
-/// Only open sessions have something there.
-pub fn add_background(summary: &mut SessionSummary, background: Vec<InBackground>) {
-    if !background.is_empty() {
-        let extra = extension::from_meta::<SessionExtra>(summary.meta.as_ref());
-        summary.meta = extension::to_meta(&SessionExtra {
-            background,
-            ..extra.unwrap_or_default()
-        });
     }
 }
 
@@ -329,13 +333,20 @@ fn client(client: Client) -> ImportClient {
 pub fn of_closed(store: &Store, session: SessionId) -> Option<SessionSummary> {
     let info = store.read(session).and_then(|reader| reader.info()).ok()?;
     let source = Source::of(&info);
-    Some(summary(&info, &Marks::of(&info), source.as_ref(), None))
+    let marks = Marks::of(&info);
+    Some(summary(&info, &marks, source.as_ref(), None, |_| {}))
 }
 
 pub fn listed(listed: &Listed) -> SessionSummary {
+    listed_with(listed, |_, _| {})
+}
+
+/// `add` is for what isn't in the store.
+pub fn listed_with(listed: &Listed, add: impl FnOnce(&Marks, &mut SessionExtra)) -> SessionSummary {
     let info = &listed.info;
-    let source = Source::of(info);
-    let mut summary = summary(info, &Marks::of(info), source.as_ref(), None);
+    let (marks, source) = (Marks::of(info), Source::of(info));
+    let add = |extra: &mut SessionExtra| add(&marks, extra);
+    let mut summary = summary(info, &marks, source.as_ref(), None, add);
     if let Some(problem) = &listed.damaged {
         summary.status = SessionStatus::Error.bits();
         summary.meta = extension::to_meta(&SessionExtra {
@@ -370,7 +381,7 @@ pub fn found(found: &Found, problem: Option<String>) -> SessionSummary {
         project: found.project.clone(),
         ..Marks::default()
     };
-    let listed = summary(&info, &marks, None, None);
+    let listed = summary(&info, &marks, None, None, |_| {});
     SessionSummary {
         meta: extension::to_meta(&SessionExtra {
             import: Some(ImportExtra {

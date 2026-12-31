@@ -252,6 +252,7 @@ fn prompt_input(id: &str) -> Input {
         by: None,
         ended: None,
         silent: None,
+        missing: None,
     })
 }
 

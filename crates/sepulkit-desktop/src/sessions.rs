@@ -53,8 +53,10 @@ pub struct Entry {
     pub state: State,
     pub is_read: bool,
     pub is_archived: bool,
-    /// Whether an automation has made it, and not the user.
-    pub is_automatic: bool,
+    /// The automation that has made it, if it was one.
+    pub automation: Option<Uri>,
+    /// There's nothing in it but what has come of the run that it was made for.
+    pub only_run: bool,
     /// Where the agent works.
     pub folder: Option<Folder>,
     pub project: Project,
@@ -80,8 +82,8 @@ pub struct Entry {
     words: String,
 }
 
-/// What goes on in a session next to its agent.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What goes on in a session next to its agent. What the user has to know most comes last.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Background {
     #[default]
     Nothing,
@@ -128,12 +130,26 @@ pub struct Counts {
 }
 
 impl Counts {
-    pub fn add(&mut self, more: Self) {
-        self.asks += more.asks;
-        self.works += more.works;
-        self.failed += more.failed;
-        self.new += more.new;
-        self.background += more.background;
+    /// As many as the list has rows if the user only wants to see these. So several runs of an automation count
+    /// once, and what's in the archive doesn't.
+    pub fn of<'a>(entries: impl Iterator<Item = &'a Entry>, wish: &Wish, now: &Zoned) -> Self {
+        let mut counts = Self::default();
+        let mut known = HashSet::new();
+        for entry in entries.filter(|entry| entry.is_listed()) {
+            let all = [
+                (Only::In(State::Asks), &mut counts.asks),
+                (Only::In(State::Works), &mut counts.works),
+                (Only::In(State::Failed), &mut counts.failed),
+                (Only::In(State::New), &mut counts.new),
+                (Only::WithBackground, &mut counts.background),
+            ];
+            for (only, count) in all.into_iter().filter(|(only, _)| only.fits(entry)) {
+                let runs = runs_key(entry, wish, now);
+                let is_new_row = runs.is_none_or(|runs| known.insert((only, runs)));
+                *count += usize::from(is_new_row);
+            }
+        }
+        counts
     }
 }
 
@@ -164,7 +180,11 @@ impl Entry {
             state: State::Quiet,
             is_read: true,
             is_archived: false,
-            is_automatic: matches!(summary.origin, Some(SessionOrigin::Automation(_))),
+            automation: match summary.origin {
+                Some(SessionOrigin::Automation(origin)) => Some(origin.automation),
+                _ => None,
+            },
+            only_run: false,
             folder: None,
             project: Project::default(),
             activity: summary.activity,
@@ -209,6 +229,7 @@ impl Entry {
         let extra: SessionExtra = extension::from_meta(meta).unwrap_or_default();
         self.will_go_on = extra.will_go_on();
         self.for_agents = extra.for_agents;
+        self.only_run = extra.only_run;
         self.damage = extra.damaged;
         self.import = extra.import;
         let has_ended = extra.background.iter().any(|it| it.ended.is_some());
@@ -256,12 +277,29 @@ impl Entry {
         matches!(self.state, State::Asks | State::Works)
     }
 
+    /// Whether it has come to an end that the user hasn't seen yet, for better or worse.
+    pub fn is_news(&self) -> bool {
+        self.state == State::New || self.state == State::Failed && !self.is_read
+    }
+
     /// Whether the user should have a look, now or when there's time.
     pub fn needs_attention(&self) -> bool {
+        self.is_busy() || self.is_news()
+    }
+
+    /// An archived one is only in the list if something is going on in it.
+    pub fn is_listed(&self) -> bool {
+        !self.is_archived || self.is_busy()
+    }
+
+    /// Of several, the user needs the one with the lowest number first.
+    fn rank(&self) -> u8 {
         match self.state {
-            State::Asks | State::Works | State::New => true,
-            State::Failed => !self.is_read,
-            State::Quiet | State::Damaged => false,
+            State::Asks => 0,
+            State::Failed if !self.is_read => 1,
+            State::New => 2,
+            State::Works => 3,
+            State::Failed | State::Quiet | State::Damaged => 4,
         }
     }
 }
@@ -394,23 +432,6 @@ impl Sessions {
         self.change(session, changes)
     }
 
-    /// Archived sessions only count if something is going on in them.
-    pub fn counts(&self) -> Counts {
-        let mut counts = Counts::default();
-        for entry in self.all.values() {
-            counts.background += usize::from(entry.background != Background::Nothing);
-            let counter = match entry.state {
-                State::Asks => &mut counts.asks,
-                State::Works => &mut counts.works,
-                State::Failed if !entry.is_archived && !entry.is_read => &mut counts.failed,
-                State::New if !entry.is_archived => &mut counts.new,
-                _ => continue,
-            };
-            *counter += 1;
-        }
-        counts
-    }
-
     /// Folders for a new session, the latest first. Copilot gives each of its sessions a copy of
     /// the project or an empty folder. So for those, it's the project itself.
     pub fn folders(&self) -> Vec<Folder> {
@@ -438,10 +459,14 @@ pub struct Wish {
     pub closed: HashSet<String>,
     /// The groups of which the user wants to see everything.
     pub full: HashSet<String>,
+    /// Whether several runs of an automation are [one row](Runs).
+    pub joins_runs: bool,
+    /// The ones that the user has opened, by their keys.
+    pub open_runs: HashSet<String>,
 }
 
 /// The user doesn't want to see any others.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Only {
     In(State),
     WithBackground,
@@ -481,11 +506,50 @@ pub enum Row {
         host: Option<HostId>,
     },
     Session(SessionKey),
+    Runs(Runs),
+    /// One of the [`Runs`] above it, which the user has opened.
+    Run(SessionKey),
     /// Shows the rest of the group with this key.
     More {
         key: String,
+        /// How many rows that is.
         count: usize,
     },
+}
+
+/// Sessions that an automation has made for its runs, and in which the user hasn't done anything. They'd all look
+/// the same. So as soon as a part of the list has two of them, they're one row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Runs {
+    pub key: String,
+    /// The one that the user needs most. The row looks like it, and leads there.
+    pub first: SessionKey,
+    /// The latest comes first.
+    pub all: Vec<SessionKey>,
+    /// How many of them the user hasn't read yet, also of those that have failed.
+    pub new: usize,
+    pub background: Background,
+    /// Whether each of them also has a row below this one.
+    pub is_open: bool,
+}
+
+impl Row {
+    /// The session that the keys lead to here. Above open runs, that's none, because each of them has a row.
+    pub fn target(&self) -> Option<&SessionKey> {
+        match self {
+            Self::Session(key) | Self::Run(key) => Some(key),
+            Self::Runs(runs) => (!runs.is_open).then_some(&runs.first),
+            Self::Head { .. } | Self::More { .. } => None,
+        }
+    }
+
+    /// Whether this is the row of that session. It's the same for all runs that aren't open.
+    pub fn is_of(&self, session: &SessionKey) -> bool {
+        match self {
+            Self::Runs(runs) => !runs.is_open && runs.all.contains(session),
+            row => row.target() == Some(session),
+        }
+    }
 }
 
 /// The group of sessions that don't belong to a project.
@@ -510,51 +574,50 @@ pub fn arrange<'a>(entries: impl Iterator<Item = &'a Entry>, wish: &Wish, now: &
         let order = b.started.cmp(&a.started);
         order.then_with(|| b.key.cmp(&a.key))
     });
-    let session = |entry: &Entry| Row::Session(entry.key.clone());
-    if is_searching || wish.only.is_some() {
-        return entries.into_iter().map(session).collect();
+    let mut rows = Vec::new();
+    if is_searching {
+        rows.extend(entries.iter().map(|entry| Row::Session(entry.key.clone())));
+        return rows;
+    }
+    let lines = join(entries, wish, now);
+    if wish.only.is_some() {
+        lines
+            .into_iter()
+            .for_each(|line| line.show(wish, &mut rows));
+        return rows;
     }
 
     let mut groups: Vec<Group> = Vec::new();
     let mut known: HashMap<String, usize> = HashMap::new();
-    for entry in entries {
-        let (key, name, host) = match wish.by {
-            By::Project => {
-                let (project, host) = (&entry.project, &entry.key.host);
-                // Two hosts can have a project at the same place.
-                let key = format!("{} {}", host.name(), project.key);
-                let name = match project.key.is_empty() {
-                    true => CHATS.to_owned(),
-                    false => project.name.clone(),
-                };
-                (key, name, Some(host.clone()))
-            }
-            By::Time => {
-                let name = Period::of(entry.started, now).name();
-                (name.to_owned(), name.to_owned(), None)
-            }
-        };
+    for line in lines {
+        let entry = line.entries[0];
+        let key = part(entry, wish.by, now);
         let group = *known.entry(key.clone()).or_insert_with(|| {
+            let host = (wish.by == By::Project).then(|| entry.key.host.clone());
+            let name = match (&host, entry.project.key.is_empty()) {
+                (None, _) => key.clone(),
+                (Some(_), true) => CHATS.to_owned(),
+                (Some(_), false) => entry.project.name.clone(),
+            };
             let folder = host.clone().zip(entry.project.folder.clone());
             groups.push(Group {
                 key,
                 name,
                 folder,
                 host,
-                entries: Vec::new(),
+                lines: Vec::new(),
             });
             groups.len() - 1
         });
-        groups[group].entries.push(entry);
+        groups[group].lines.push(line);
     }
-    let mut rows = Vec::new();
     for group in groups {
         let is_open = !wish.closed.contains(&group.key);
-        let count = group.entries.len();
+        let count = group.lines.len();
         rows.push(Row::Head {
             key: group.key.clone(),
             name: group.name,
-            count,
+            count: group.lines.iter().map(|line| line.entries.len()).sum(),
             is_open,
             folder: group.folder,
             host: group.host,
@@ -563,11 +626,11 @@ pub fn arrange<'a>(entries: impl Iterator<Item = &'a Entry>, wish: &Wish, now: &
         // One more line says that there are more, so it should hide at least two.
         let is_full = is_full || count <= FEW + 1;
         let mut shown = 0;
-        for (index, entry) in group.entries.into_iter().enumerate() {
+        for (index, line) in group.lines.into_iter().enumerate() {
             let is_few = is_full || index < FEW;
             // What needs the user is always there, also in a closed group.
-            if entry.needs_attention() || is_open && is_few {
-                rows.push(session(entry));
+            if line.needs_attention() || is_open && is_few {
+                line.show(wish, &mut rows);
                 shown += 1;
             }
         }
@@ -584,7 +647,80 @@ struct Group<'a> {
     name: String,
     folder: Option<(HostId, Folder)>,
     host: Option<HostId>,
+    lines: Vec<Line<'a>>,
+}
+
+/// The key of the group that a session belongs to.
+fn part(entry: &Entry, by: By, now: &Zoned) -> String {
+    match by {
+        // Two hosts can have a project at the same place.
+        By::Project => format!("{} {}", entry.key.host.name(), entry.project.key),
+        By::Time => Period::of(entry.started, now).name().to_owned(),
+    }
+}
+
+/// The key of the row that a run of an automation shares with others. `None` for all other sessions.
+fn runs_key(entry: &Entry, wish: &Wish, now: &Zoned) -> Option<String> {
+    let is_joined = wish.joins_runs && entry.only_run;
+    let automation = entry.automation.as_ref().filter(|_| is_joined)?;
+    let part = part(entry, wish.by, now);
+    // Two hosts can have automations with the same name.
+    Some(format!("{part} {} {automation}", entry.key.host.name()))
+}
+
+/// What's in one row of the list: a session, or several runs of an automation.
+struct Line<'a> {
+    runs: Option<String>,
+    /// The latest comes first, and decides about the place of the row. There's always one.
     entries: Vec<&'a Entry>,
+}
+
+/// The entries have to be in the order of the list.
+fn join<'a>(entries: Vec<&'a Entry>, wish: &Wish, now: &Zoned) -> Vec<Line<'a>> {
+    let mut lines: Vec<Line> = Vec::new();
+    let mut known: HashMap<String, usize> = HashMap::new();
+    for entry in entries {
+        let (runs, next) = (runs_key(entry, wish, now), lines.len());
+        let line = runs.clone().map(|runs| *known.entry(runs).or_insert(next));
+        match lines.get_mut(line.unwrap_or(next)) {
+            Some(line) => line.entries.push(entry),
+            None => lines.push(Line {
+                runs,
+                entries: vec![entry],
+            }),
+        }
+    }
+    lines
+}
+
+impl Line<'_> {
+    fn needs_attention(&self) -> bool {
+        self.entries.iter().any(|entry| entry.needs_attention())
+    }
+
+    /// Adds its row, and those below it if the user has opened it.
+    fn show(self, wish: &Wish, rows: &mut Vec<Row>) {
+        let entries = || self.entries.iter();
+        let keys = || entries().map(|entry| entry.key.clone());
+        // Of several that the user needs as much, it's the latest.
+        let first = entries().min_by_key(|entry| entry.rank());
+        let (Some(key), Some(first), [_, _, ..]) = (&self.runs, first, &self.entries[..]) else {
+            return rows.extend(keys().map(Row::Session));
+        };
+        let background = entries().map(|entry| entry.background).max();
+        let is_open = wish.open_runs.contains(key);
+        rows.push(Row::Runs(Runs {
+            key: key.clone(),
+            first: first.key.clone(),
+            all: keys().collect(),
+            new: entries().filter(|entry| entry.is_news()).count(),
+            background: background.unwrap_or_default(),
+            is_open,
+        }));
+        if is_open {
+            rows.extend(keys().map(Row::Run));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -655,15 +791,29 @@ mod tests {
         assert_eq!(sessions.folders(), [folder("app"), folder("site")]);
     }
 
-    /// `# name` for a head, the ID of a session, and `+3` for three more.
     fn rows(sessions: &Sessions, wish: &Wish) -> Vec<String> {
-        let rows = arrange(sessions.iter(), wish, &now()).into_iter();
+        show(arrange(sessions.iter(), wish, &now()))
+    }
+
+    /// `# name` for a head, the ID of a session, and `+3` for three more. `b (c b a)` are three runs in one row that
+    /// stands for `b`. If they're open, `- c` and so on come next.
+    fn show(rows: Vec<Row>) -> Vec<String> {
+        let rows = rows.into_iter();
         rows.map(|row| match row {
             Row::Head { name, .. } => format!("# {name}"),
             Row::Session(key) => key.id().to_owned(),
+            Row::Runs(runs) => {
+                let all: Vec<&str> = runs.all.iter().map(SessionKey::id).collect();
+                format!("{} ({})", runs.first.id(), all.join(" "))
+            }
+            Row::Run(key) => format!("- {}", key.id()),
             Row::More { count, .. } => format!("+{count}"),
         })
         .collect()
+    }
+
+    fn counts(sessions: &Sessions, wish: &Wish) -> Counts {
+        Counts::of(sessions.iter(), wish, &now())
     }
 
     fn by_time() -> Wish {
@@ -737,11 +887,11 @@ mod tests {
         let a = "ahp-session:/a";
         assert_eq!(sessions.change(a, change(FAILED, 9)), Some(Moment::Failed));
         assert!(sessions.get(a).unwrap().needs_attention());
-        assert_eq!(sessions.counts().failed, 1);
+        assert_eq!(counts(&sessions, &Wish::default()).failed, 1);
         assert_eq!(sessions.change(a, change(FAILED | READ, 9)), None);
         assert_eq!(sessions.get(a).unwrap().state, State::Failed);
         assert!(!sessions.get(a).unwrap().needs_attention());
-        assert_eq!(sessions.counts(), Counts::default());
+        assert_eq!(counts(&sessions, &Wish::default()), Counts::default());
     }
 
     #[test]
@@ -826,7 +976,7 @@ mod tests {
             ..Wish::default()
         };
         assert_eq!(rows(&sessions, &only), ["Third"]);
-        assert_eq!(sessions.counts().asks, 1);
+        assert_eq!(counts(&sessions, &Wish::default()).asks, 1);
     }
 
     #[test]
@@ -876,7 +1026,7 @@ mod tests {
                     false => format!("# {name}"),
                 },
                 Row::Session(key) => key.id().to_owned(),
-                Row::More { .. } => "more".into(),
+                row => format!("{row:?}"),
             });
             rows.collect::<Vec<_>>()
         };
@@ -943,5 +1093,298 @@ mod tests {
         let entry = sessions.get("ahp-session:/a").unwrap();
         assert_eq!(entry.state, State::Damaged);
         assert_eq!(entry.damage.as_deref(), Some("The file is broken."));
+    }
+
+    /// A session in the project `p` that this automation has made for a run. The user hasn't done anything there.
+    fn run(id: &str, status: u32, day: u32, automation: &str) -> SessionSummary {
+        let mut summary = summary(id, status, day, "p");
+        let origin = json!({
+            "kind": "automation", "run": format!("ahp-automation-run:/{id}"),
+            "automation": format!("ahp-automation:/{automation}"),
+        });
+        summary.origin = serde_json::from_value(origin).unwrap();
+        summary.meta = extension::to_meta(&json!({ "onlyRun": true }));
+        summary
+    }
+
+    /// How the window wants the list.
+    fn joined() -> Wish {
+        Wish {
+            joins_runs: true,
+            ..Wish::default()
+        }
+    }
+
+    /// The only row of runs in there.
+    fn runs(sessions: &Sessions) -> Runs {
+        let rows = arrange(sessions.iter(), &joined(), &now()).into_iter();
+        let mut runs = rows.filter_map(|row| match row {
+            Row::Runs(runs) => Some(runs),
+            _ => None,
+        });
+        let first = runs.next().expect("there are some");
+        assert_eq!(runs.next(), None);
+        first
+    }
+
+    #[test]
+    fn several_runs_of_an_automation_are_one_row() {
+        let mut sessions = Sessions::new(HostId::here());
+        let elsewhere = SessionSummary {
+            project: summary("", IDLE, 1, "q").project,
+            ..run("a0", IDLE, 1, "a")
+        };
+        sessions.replace(vec![
+            elsewhere,
+            run("a1", IDLE | READ, 2, "a"),
+            summary("mine", IDLE | READ, 3, "p"),
+            run("b1", IDLE | READ, 4, "b"),
+        ]);
+        let alone = ["# p", "b1", "mine", "a1", "# q", "a0"];
+        assert_eq!(rows(&sessions, &joined()), alone);
+        sessions.add(run("a2", IDLE | READ, 5, "a"));
+        let together = ["# p", "a2 (a2 a1)", "b1", "mine", "# q", "a0"];
+        assert_eq!(rows(&sessions, &joined()), together);
+        // On a phone, each has its own row.
+        let each = ["# p", "a2", "b1", "mine", "a1", "# q", "a0"];
+        assert_eq!(rows(&sessions, &Wish::default()), each);
+
+        // The user goes on with one of them.
+        let taken = PartialSessionSummary {
+            meta: extension::to_meta(&json!({})),
+            ..PartialSessionSummary::default()
+        };
+        sessions.change("ahp-session:/a2", taken);
+        assert_eq!(rows(&sessions, &joined()), each);
+        // The archive is another list, unless something is going on there.
+        let archived = [(6, IDLE | READ), (7, IDLE), (8, WORKS)];
+        for (day, status) in archived {
+            sessions.add(run(&format!("a{day}"), status | ARCHIVED, day, "a"));
+        }
+        let shown = rows(&sessions, &joined());
+        assert_eq!(shown[1..], ["a8 (a8 a1)", "a2", "b1", "mine", "# q", "a0"]);
+        let archive = Wish {
+            shows_archived: true,
+            ..joined()
+        };
+        assert_eq!(rows(&sessions, &archive), ["# p", "a7 (a8 a7 a6)"]);
+    }
+
+    /// By time, both are in the same part of the list.
+    #[test]
+    fn the_same_automation_on_two_devices_is_two_rows() {
+        let mut here = Sessions::new(HostId::here());
+        here.replace(vec![run("h1", IDLE, 9, "a"), run("h2", IDLE, 9, "a")]);
+        let mut there = Sessions::new(HostId::nobody());
+        there.replace(vec![run("t1", IDLE, 9, "a"), run("t2", IDLE, 9, "a")]);
+        let wish = Wish {
+            by: By::Time,
+            ..joined()
+        };
+        let both = || here.iter().chain(there.iter());
+        let mut rows = show(arrange(both(), &wish, &now()));
+        rows.sort();
+        assert_eq!(rows, ["# Yesterday", "h2 (h2 h1)", "t2 (t2 t1)"]);
+        assert_eq!(Counts::of(both(), &wish, &now()).new, 2);
+    }
+
+    #[test]
+    fn a_row_of_runs_stands_for_the_one_that_the_user_needs_most() {
+        let mut sessions = Sessions::new(HostId::here());
+        sessions.replace(vec![
+            run("asks", ASKS, 1, "a"),
+            run("failed", FAILED, 2, "a"),
+            run("new", IDLE, 3, "a"),
+            run("newer", IDLE, 4, "a"),
+            run("works", WORKS, 5, "a"),
+            run("last", IDLE | READ, 6, "a"),
+        ]);
+        // Each time, the user does what it's about.
+        let expected = [
+            ("asks", 3),
+            ("failed", 3),
+            ("newer", 2),
+            ("new", 1),
+            ("works", 0),
+            ("last", 0),
+        ];
+        for (id, new) in expected {
+            let runs = runs(&sessions);
+            assert_eq!((runs.first.id(), runs.new), (id, new));
+            let done = PartialSessionSummary {
+                status: Some(IDLE | READ),
+                ..PartialSessionSummary::default()
+            };
+            sessions.change(&runs.first.session, done);
+        }
+        assert_eq!(runs(&sessions).all.len(), 6);
+    }
+
+    #[test]
+    fn a_row_of_runs_is_where_its_latest_one_would_be() {
+        let mut sessions = Sessions::new(HostId::here());
+        sessions.replace(vec![
+            run("a1", IDLE, 1, "a"),
+            summary("mine", IDLE | READ, 2, "p"),
+            run("a2", IDLE | READ, 3, "a"),
+            summary("other", IDLE | READ, 4, "p"),
+        ]);
+        let order = |sessions: &Sessions| rows(sessions, &joined())[1..].join(", ");
+        assert_eq!(order(&sessions), "other, a1 (a2 a1), mine");
+        let mut change = |id: &str, status, day| {
+            sessions.change(&format!("ahp-session:/{id}"), change(status, day));
+            order(&sessions)
+        };
+        assert_eq!(change("other", WORKS, 5), "other, a1 (a2 a1), mine");
+        // It's not the last one that begins again.
+        assert_eq!(change("a1", WORKS, 6), "a1 (a1 a2), other, mine");
+        assert_eq!(change("other", ASKS, 7), "a1 (a1 a2), other, mine");
+        assert_eq!(change("a1", IDLE, 8), "a1 (a1 a2), other, mine");
+        assert_eq!(change("mine", WORKS, 9), "mine, a1 (a1 a2), other");
+        assert_eq!(change("a2", IDLE, 10), "mine, a1 (a1 a2), other");
+    }
+
+    #[test]
+    fn a_count_is_the_number_of_rows_that_it_leads_to() {
+        let mut sessions = Sessions::new(HostId::here());
+        let with_background = |mut summary: SessionSummary| {
+            let server = json!({
+                "id": "1", "kind": "server", "command": "serve", "startedAt": "2026-06-01T12:00:00Z",
+            });
+            let meta = json!({ "onlyRun": true, "background": [server] });
+            summary.meta = extension::to_meta(&meta);
+            summary
+        };
+        sessions.replace(vec![
+            run("a1", IDLE, 8, "a"),
+            run("a2", IDLE, 9, "a"),
+            run("a3", IDLE, 10, "a"),
+            run("a4", FAILED, 10, "a"),
+            run("a5", FAILED, 10, "a"),
+            run("a6", FAILED | READ, 10, "a"),
+            run("a7", ASKS, 10, "a"),
+            with_background(run("b1", WORKS, 10, "b")),
+            with_background(run("b2", IDLE | READ, 10, "b")),
+            run("b3", WORKS | ARCHIVED, 10, "b"),
+            run("b4", IDLE | ARCHIVED, 10, "b"),
+            with_background(run("b5", IDLE | READ | ARCHIVED, 10, "b")),
+            summary("mine", IDLE, 10, "p"),
+        ]);
+        // One of the automation, and one of the user.
+        let by_project = Counts {
+            asks: 1,
+            works: 1,
+            failed: 1,
+            new: 2,
+            background: 1,
+        };
+        assert_eq!(counts(&sessions, &joined()), by_project);
+        let by_time = Wish {
+            by: By::Time,
+            ..joined()
+        };
+        // There, each day has a row of its own.
+        let new = 4;
+        let expected = Counts { new, ..by_project };
+        assert_eq!(counts(&sessions, &by_time), expected);
+        let each = counts(&sessions, &Wish::default());
+        assert_eq!((each.new, each.failed, each.background), (4, 2, 2));
+        for wish in [joined(), by_time, Wish::default()] {
+            let counts = counts(&sessions, &wish);
+            for (only, count) in [
+                (Only::In(State::Asks), counts.asks),
+                (Only::In(State::Works), counts.works),
+                (Only::In(State::Failed), counts.failed),
+                (Only::In(State::New), counts.new),
+                (Only::WithBackground, counts.background),
+            ] {
+                let wish = Wish {
+                    only: Some(only),
+                    ..wish.clone()
+                };
+                let rows = rows(&sessions, &wish);
+                assert_eq!(rows.len(), count, "{wish:?}: {rows:?}");
+            }
+        }
+        // It only has what the user wants to see.
+        let only = Only::In(State::New);
+        let new = Wish {
+            only: Some(only),
+            ..joined()
+        };
+        assert_eq!(rows(&sessions, &new), ["mine", "a3 (a3 a2 a1)"]);
+    }
+
+    #[test]
+    fn a_search_finds_each_run() {
+        let mut sessions = Sessions::new(HostId::here());
+        sessions.replace(vec![
+            run("a1", IDLE | READ | ARCHIVED, 1, "a"),
+            run("a2", IDLE | READ, 2, "a"),
+            run("a3", IDLE, 3, "a"),
+        ]);
+        let search = Wish {
+            search: "title of a".into(),
+            ..joined()
+        };
+        assert_eq!(rows(&sessions, &search), ["a3", "a2", "a1"]);
+    }
+
+    #[test]
+    fn whoever_opens_a_row_of_runs_sees_each_of_them() {
+        let mut sessions = Sessions::new(HostId::here());
+        sessions.replace(vec![
+            summary("first", IDLE | READ, 1, "p"),
+            run("a1", IDLE | READ, 2, "a"),
+            run("a2", IDLE, 3, "a"),
+            run("a3", IDLE | READ, 4, "a"),
+            summary("last", IDLE | READ, 5, "p"),
+        ]);
+        let mut wish = joined();
+        // Where the keys lead, and the row with the oldest run.
+        let keys = |wish: &Wish| {
+            let rows = arrange(sessions.iter(), wish, &now());
+            let a1 = SessionKey::new(&HostId::here(), "ahp-session:/a1");
+            let a1: Vec<usize> = (0..rows.len()).filter(|it| rows[*it].is_of(&a1)).collect();
+            let targets = rows.iter().filter_map(Row::target);
+            (targets.map(|it| it.id().to_owned()).collect::<Vec<_>>(), a1)
+        };
+        let closed = ["# p", "last", "a2 (a3 a2 a1)", "first"];
+        assert_eq!(rows(&sessions, &wish), closed);
+        let (targets, a1) = keys(&wish);
+        assert_eq!((targets.join(" ").as_str(), a1), ("last a2 first", vec![2]));
+
+        wish.open_runs.insert(runs(&sessions).key);
+        let row = closed[2];
+        let open = ["# p", "last", row, "- a3", "- a2", "- a1", "first"];
+        assert_eq!(rows(&sessions, &wish), open);
+        let (targets, a1) = keys(&wish);
+        let expected = "last a3 a2 a1 first";
+        assert_eq!((targets.join(" ").as_str(), a1), (expected, vec![5]));
+        // One that's alone has nothing to open.
+        sessions.remove("ahp-session:/a1");
+        sessions.remove("ahp-session:/a2");
+        assert_eq!(rows(&sessions, &wish), ["# p", "last", "a3", "first"]);
+    }
+
+    #[test]
+    fn a_row_of_runs_is_one_of_the_few_that_a_large_project_shows() {
+        let mut sessions = Sessions::new(HostId::here());
+        let quiet = (2..10).map(|day| summary(&day.to_string(), IDLE | READ, day, "p"));
+        let runs = (1..4).map(|id| run(&format!("a{id}"), IDLE | READ, 10, "a"));
+        sessions.replace(quiet.chain(runs).collect());
+        let mut wish = joined();
+        let shown = rows(&sessions, &wish);
+        assert_eq!(
+            shown,
+            ["# p", "a3 (a3 a2 a1)", "9", "8", "7", "6", "5", "+3"]
+        );
+        let head = &arrange(sessions.iter(), &wish, &now())[0];
+        assert!(matches!(head, Row::Head { count: 11, .. }), "{head:?}");
+        // With something new in one of them, it's always there.
+        wish.closed.insert("here file:///p".into());
+        assert_eq!(rows(&sessions, &wish), ["# p"]);
+        sessions.add(run("a1", IDLE, 1, "a"));
+        assert_eq!(rows(&sessions, &wish), ["# p", "a1 (a3 a2 a1)"]);
     }
 }

@@ -12,7 +12,6 @@ use gpui_kit::{
         input::{
             IndentInline, Input, InputEvent, InputState, OutdentInline, Textarea, TextareaState,
         },
-        notification::Notification,
     },
     div,
 };
@@ -20,7 +19,7 @@ use jiff::Zoned;
 use sepulkit_link::automations::{EntryExtra, Standing, difference, standing};
 use sepulkit_transcript::safe;
 
-use super::{AutomationsPage, failure, quiet};
+use super::{AutomationsPage, TRYING, failure, quiet, tell};
 use crate::{
     automations::{Field, Key, Mistake, Texts, said},
     devices::plain,
@@ -77,7 +76,8 @@ pub struct Change {
     /// Only if it has one. Adding one is something for an agent.
     look: Option<Entity<TextareaState>>,
     limit: Entity<InputState>,
-    /// It has stopped by itself, so whoever changes something wants it to go on.
+    /// It has stopped by itself, so whoever changes something wants it to go on. Not if it has lost its session,
+    /// because nothing in here gives it another one.
     has_stopped: bool,
     /// It has shared the limit of another one until now, and the user wants to give it one of its own.
     gives_limit: bool,
@@ -109,7 +109,8 @@ impl Change {
         };
         let on = host.on();
         let before = Texts::of(entry, &Zoned::now());
-        let has_stopped = EntryExtra::of(entry).problem.is_some();
+        let extra = EntryExtra::of(entry);
+        let has_stopped = extra.problem.is_some() && extra.lost_session.is_none();
         let shares_limit = matches!(standing(entry), Standing::AtLimit(Some(_)));
         let title = format!("Change “{}”{on}", safe::title(&before.name));
         let draft = cx.default_global::<Unsaved>().0.remove(key);
@@ -339,10 +340,10 @@ impl Change {
         let change = async move { link.change_automation(&automation, changes).await };
         let change = cx.background_spawn(change);
         self.saving = Some(match texts.has_new_look(&self.before) {
-            true => "Trying the command…",
+            true => TRYING,
             false => "Saving…",
         });
-        let (page, key) = (self.page.clone(), self.key.clone());
+        let (hosts, page, key) = (self.hosts.clone(), self.page.clone(), self.key.clone());
         let saving = cx.spawn_in(window, async move |this, cx| {
             let problem = change.await.err();
             let problem = problem.map(|it| SharedString::from(plain(&said(&it.to_string()))));
@@ -361,13 +362,12 @@ impl Change {
                     unsaved.settle(&key, &texts, problem.clone());
                 });
             }
-            let shown = page.update(cx, |page, cx| page.has_saved(key, problem.clone(), cx));
+            let shown = page.update(cx, |page, cx| {
+                page.has_saved(key.clone(), problem.clone(), cx);
+            });
             if let (Err(_), Some(problem)) = (shown, problem) {
-                // The page isn't there any more either, so nothing else says it.
-                let note = Notification::error(problem)
-                    .title(format!("The automation {name} hasn't changed"))
-                    .autohide(false);
-                let _ = cx.update(|window, cx| window.push_notification(note, cx));
+                let title = format!("The automation {name} hasn't changed");
+                let _ = cx.update(|window, cx| tell(&hosts, key, title, problem, window, cx));
             }
         });
         // A new command may look for two minutes, and somebody has to hear if it doesn't work.

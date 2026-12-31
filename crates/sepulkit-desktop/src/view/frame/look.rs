@@ -18,13 +18,14 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     px, svg,
 };
+use jiff::Zoned;
 use sepulkit_link::extension::SignIn;
 
 use super::{Drag, Frame};
 use crate::{
     key::HostId,
     notice::Notice,
-    sessions::{By, State},
+    sessions::{By, Counts},
     view::{
         commands::{self, Quit, tip},
         icon::Icon,
@@ -185,24 +186,17 @@ impl Frame {
     fn urgent_button(&self, cx: &mut Context<Self>) -> Option<Button> {
         let current = self.pane().map(|pane| &pane.read(cx).key);
         let entries = self.hosts.read(cx).current_entries();
-        let others = entries.filter(|entry| Some(&entry.key) != current && !entry.is_archived);
-        let (mut asking, mut news) = (0, 0);
-        for entry in others {
-            match entry.state {
-                State::Asks => asking += 1,
-                State::Failed if !entry.is_read => news += 1,
-                State::New => news += 1,
-                _ => {}
-            }
-        }
-        let label = match (asking, news) {
+        let others = entries.filter(|entry| Some(&entry.key) != current);
+        // It says the same as the list would.
+        let counts = Counts::of(others, &self.list.read(cx).wish, &Zoned::now());
+        let label = match (counts.asks, counts.failed + counts.new) {
             (0, 0) => return None,
             (0, news) => format!("{news} new"),
             (1, _) => "1 needs you".to_owned(),
             (asking, _) => format!("{asking} need you"),
         };
         let button = Button::new("urgent").small().tab_stop(false).label(label);
-        let button = match asking {
+        let button = match counts.asks {
             0 => button.ghost(),
             _ => button.warning(),
         };

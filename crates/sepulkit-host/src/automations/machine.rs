@@ -17,7 +17,8 @@
 //!   time it is.
 
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    path::PathBuf,
     sync::Arc,
 };
 
@@ -33,10 +34,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    ARCHIVED, BROUGHT_BACK, DELETED,
+    ARCHIVED, BROUGHT_BACK, DELETED, NOWHERE,
     plan::{Place, Plan},
 };
-use crate::names;
+use crate::{
+    names,
+    session::allow_all::{AllowAll, InRuns, Kind, Runs},
+};
 
 /// Nobody has so many. If there are more, an agent has gone wild.
 pub const MOST: usize = 100;
@@ -47,7 +51,7 @@ pub const MOST_RUNS: usize = 20;
 /// So many failures in a row, and it stops.
 const MOST_FAILURES: u32 = 3;
 
-/// So many IDs of those that are gone are kept, see [`Machine::add`].
+/// So many of those that are gone are kept, see [`Gone`].
 const MOST_GONE: usize = 100;
 
 /// So many days of costs. The window shows 30.
@@ -72,6 +76,8 @@ const PAUSES_OF_LOOK: [SignedDuration; 2] =
 /// then the agent starts anyway. Otherwise nobody would ever hear why it hasn't come.
 const LONGEST_WAIT: SignedDuration = SignedDuration::from_hours(7 * 24);
 
+const NOT_THERE: &str = "This automation isn't there any more.";
+
 /// See the [module documentation](self).
 const FAR_BACK: SignedDuration = SignedDuration::from_hours(24);
 const UNTIL_BELIEVED: SignedDuration = SignedDuration::from_mins(10);
@@ -79,10 +85,47 @@ const UNTIL_BELIEVED: SignedDuration = SignedDuration::from_mins(10);
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Machine {
     pub all: Vec<Automation>,
-    /// The IDs of the last ones that aren't there any more.
-    pub gone: VecDeque<String>,
+    pub gone: Gone,
     /// Since when the clock has been far behind.
     back_since: Option<Timestamp>,
+}
+
+/// What matters about the last ones that aren't there any more.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Gone {
+    /// See [`Machine::add`].
+    #[serde(rename = "gone")]
+    pub ids: VecDeque<String>,
+    /// What the user has said about "Allow all" in their runs, with their IDs. The sessions of these are still there.
+    #[serde(rename = "said_of_gone", skip_serializing_if = "VecDeque::is_empty")]
+    pub said: VecDeque<(String, InRuns)>,
+}
+
+impl Gone {
+    fn add(&mut self, id: String) {
+        self.ids.retain(|it| *it != id);
+        self.ids.push_back(id);
+        while self.ids.len() > MOST_GONE {
+            self.ids.pop_front();
+        }
+    }
+
+    fn keep_said(&mut self, it: &Automation) {
+        // Also if they've taken it back: what they've said before that in one of its sessions still doesn't count.
+        if it.allow_all.at.is_none() && it.allow_all.again.is_none() {
+            return;
+        }
+        self.said.push_back((it.id.clone(), it.allow_all));
+        if self.said.len() > MOST_GONE {
+            // Without a yes, a session only asks once more. But nothing may ever make a yes of a no.
+            let is_no = |(_, all): &(String, InRuns)| {
+                all.said.is_some_and(|said| !said.on) || all.again.is_some()
+            };
+            let oldest = self.said.iter().position(|it| !is_no(it));
+            self.said.remove(oldest.unwrap_or_default());
+        }
+    }
 }
 
 /// These are saved, so they may only grow.
@@ -102,6 +145,10 @@ pub struct Automation {
     /// The session whose agent has set it up. `None` if it was the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// If that session goes by the runs of another automation in what's allowed there, the ID of that one. It's only
+    /// to know when to look there once more, see [`InRuns::of_agent`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_runs_of: Option<String>,
     pub created: Timestamp,
     pub modified: Timestamp,
     /// Every time up to this one is over.
@@ -136,6 +183,9 @@ pub struct Automation {
     /// The session where it goes on is in the archive. It may have stopped before that, for another reason.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     is_away: bool,
+    /// The same if it was deleted. Until somebody gives it another place, it can only fail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<Lost>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_out: Option<LeftOut>,
     /// What its command had printed the last time, unless nobody has cared for that yet.
@@ -163,6 +213,8 @@ pub struct Automation {
     /// What that one may still use today. It follows from the rest, see [`Machine::share_limits`].
     #[serde(skip)]
     rest: Option<(u64, Reached)>,
+    #[serde(default, skip_serializing_if = "InRuns::is_empty")]
+    pub allow_all: InRuns,
     /// Maybe nobody was asked about its command, because the user trusted the folder.
     #[serde(default)]
     pub needs_trust: bool,
@@ -176,6 +228,14 @@ pub struct Automation {
     /// still does or may do, so that the limit counts for that, too.
     #[serde(default)]
     pub is_removed: bool,
+}
+
+/// The session where it went on isn't there any more.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lost {
+    /// Where its agent has worked. `None` if nobody knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
 }
 
 /// A run whose agent has set up something for later by itself. Its automation has no payer and never gets one:
@@ -237,11 +297,19 @@ pub struct Run {
     pub session: String,
     /// Whether the session is only for this run.
     pub is_own: bool,
-
+    /// The one before that, if it has only said why the run couldn't begin. What the user has said about "Allow all" in
+    /// there is about this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was_in: Option<String>,
     pub prompt: PromptId,
     /// What the command has printed, or why it didn't work. Only as long as it matters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub printed: Option<Result<Vec<String>, String>>,
+    /// Why it can't begin, for example because its folder is gone. It gets a session all the same, and all that
+    /// this one does is to say so, see [`Prompt::missing`](sepulkit_core::agent::Prompt::missing). So the user hears
+    /// of it like of any other failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
     /// In billionths of a credit, all of them together.
     #[serde(default)]
     pub cost: u64,
@@ -427,12 +495,25 @@ pub enum Event {
         session: String,
         to: Whereabouts,
     },
+    /// The user says it for all runs of this automation. `None` takes back what they've said before.
+    AllowAll {
+        id: String,
+        said: Option<AllowAll>,
+        by: Option<GrantId>,
+    },
+    /// That's what counts in this session now. The next run of whatever its agent has set up goes by it.
+    SaidByAgent {
+        session: String,
+        said: Option<AllowAll>,
+        /// See [`Automation::from_runs_of`].
+        runs_of: Option<String>,
+    },
     /// Nobody has this right any more.
     TakeBack(GrantId),
 }
 
 /// Where a session is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Whereabouts {
     /// The user wants it there, or has never wanted anything else.
     InList,
@@ -440,8 +521,8 @@ pub enum Whereabouts {
     InArchive,
     /// They had, and a reminder has brought it back.
     BroughtBack,
-    /// They have deleted it.
-    Nowhere,
+    /// They have deleted it. Its agent has worked in this folder, if somebody still knows that.
+    Nowhere(Option<PathBuf>),
 }
 
 impl Event {
@@ -449,7 +530,7 @@ impl Event {
     pub fn by(&self) -> Option<GrantId> {
         match self {
             Self::Add(new) | Self::Change(new) => new.by,
-            Self::Run { by, .. } => *by,
+            Self::Run { by, .. } | Self::AllowAll { by, .. } => *by,
             _ => None,
         }
     }
@@ -472,6 +553,10 @@ pub struct New {
     pub plan: Plan,
     pub by: Option<GrantId>,
     pub from: Option<String>,
+    /// See [`Automation::from_runs_of`].
+    pub from_runs_of: Option<String>,
+    /// What counts there about "Allow all". Only for a new one.
+    pub allow_all: Option<AllowAll>,
     /// If an agent wants this that works for a run, and nobody was asked about it: the prompt of that run.
     /// Without one, it's as if the user had said it.
     pub work: Option<PromptId>,
@@ -507,8 +592,10 @@ pub enum News {
         said: String,
         is_quiet: bool,
     },
-    /// It can't run, and it never has.
+    /// It can't run, and it never has. This may come twice, because somebody asks again.
     Refused(String),
+    /// Not even a session that says so is possible, see [`Run::missing`]. This is why.
+    Unsaid(String),
     /// Whoever has wanted it may not do that any more. So its prompt is gone if it was still waiting, or its
     /// turn was stopped. It can't go on there.
     TakenBack,
@@ -536,21 +623,26 @@ pub enum Action {
     /// The outage lasts too long, or others have used up its limit by now. Until then, the run was going to go
     /// on by itself, so nobody was told that it has failed.
     GiveUp(String, Uuid),
-    /// The next run has begun. If the user has seen this session, they don't need it any more.
-    TidyUp { session: String },
+    /// The next run has begun. If the user has seen this session, they don't need it any more. Or it only says
+    /// why its run couldn't begin, and that has done so somewhere else by now.
+    TidyUp { session: String, is_outdated: bool },
     /// There was nothing to report in this session, and by now nobody can want to know that any more.
     Forget { session: String },
 }
 
 impl Machine {
     /// With everything that was saved.
-    pub fn new(mut all: Vec<Automation>, gone: VecDeque<String>) -> Self {
+    pub fn new(mut all: Vec<Automation>, gone: Gone) -> Self {
         for it in &mut all {
             match Plan::read(&it.definition) {
                 Ok(plan) => it.plan = Some(plan),
                 Err(problem) => it.stop(problem),
             }
             it.settle(it.settled);
+            // An earlier version hasn't noted that.
+            if it.problem.as_deref() == Some(DELETED) && it.has_session() {
+                it.lost.get_or_insert_default();
+            }
         }
         Self {
             all,
@@ -588,11 +680,12 @@ impl Machine {
                 self.all.iter().for_each(|it| it.go_on(&mut actions));
             }
             Event::Tick => {
-                let payers = self.payers();
-                let is_done = |it: &mut Automation| it.is_done() && !payers.contains(&it.id);
-                let done = self.all.extract_if(.., is_done);
-                let done: Vec<String> = done.map(|it| it.id).collect();
-                done.into_iter().for_each(|id| self.forget(id));
+                let needed = self.needed();
+                let is_done = |it: &mut Automation| it.is_done() && !needed.contains(&it.id);
+                for it in self.all.extract_if(.., is_done) {
+                    self.gone.keep_said(&it);
+                    self.gone.add(it.id);
+                }
                 self.look_at_clock(now);
                 for it in &mut self.all {
                     it.is_hidden = it.is_past();
@@ -604,9 +697,12 @@ impl Machine {
             Event::Remove(id) => {
                 let found = self.all.iter_mut().find(|it| it.id == id);
                 found.into_iter().for_each(|it| it.remove(now));
-                let pays = self.payers().contains(&id);
-                self.all.retain(|it| it.id != id || pays || !it.is_done());
-                self.forget(id);
+                let is_needed = self.needed().contains(&id);
+                let is_done = |it: &mut Automation| it.id == id && !is_needed && it.is_done();
+                for it in self.all.extract_if(.., is_done) {
+                    self.gone.keep_said(&it);
+                }
+                self.gone.add(id);
             }
             Event::Run {
                 id,
@@ -626,14 +722,34 @@ impl Machine {
             }
             Event::NotLooked { look, why } => {
                 if let Some(it) = self.find_by_look(look) {
-                    it.has_not_looked(now, why);
+                    it.has_not_looked(now, why, &mut actions);
                 }
             }
             Event::Heard { run, from, news } => self.hear(now, run, from, news, &mut actions),
             Event::Moved { session, to } => {
                 let all = self.all.iter_mut();
                 let theirs = all.filter(|it| it.goes_on_in(&session));
-                theirs.for_each(|it| it.follow_session(now, to));
+                theirs.for_each(|it| it.follow_session(now, &to));
+            }
+            Event::AllowAll { id, said, .. } => {
+                // Also about one that's over, as long as something of it still goes on.
+                let is_it = |it: &&mut Automation| it.id == id && it.is_visible();
+                let it = self.all.iter_mut().find(is_it).ok_or(NOT_THERE)?;
+                if it.as_runs().kind == Kind::Over {
+                    return Err("It goes on in a session of yours. Say it there.".into());
+                }
+                it.allow_all.say(said, now);
+            }
+            Event::SaidByAgent {
+                session,
+                said,
+                runs_of,
+            } => {
+                let all = self.all.iter_mut();
+                for it in all.filter(|it| it.from.as_ref() == Some(&session)) {
+                    it.hear_agent(now, said);
+                    it.from_runs_of = runs_of.clone();
+                }
             }
             Event::TakeBack(grant) => {
                 let all = self.all.iter_mut();
@@ -672,12 +788,12 @@ impl Machine {
 
     /// When the next [`Event::Tick`] has something to do, unless the clock jumps. It can be over.
     pub fn next(&self, now: Timestamp) -> Option<Timestamp> {
-        let payers = self.payers();
+        let needed = self.needed();
         let next = |it: &Automation| {
             let look = it.look.as_ref().and_then(|look| look.again);
             let run = it.under_way().filter_map(|run| run.again).min();
             let due = it.due.filter(|_| it.definition.enabled);
-            let is_done = it.is_done() && !payers.contains(&it.id);
+            let is_done = it.is_done() && !needed.contains(&it.id);
             let past = (is_done || it.is_past() != it.is_hidden).then_some(now);
             [past, look, run, due].into_iter().flatten().min()
         };
@@ -687,7 +803,7 @@ impl Machine {
     fn find_mut(&mut self, id: &str) -> Result<&mut Automation, String> {
         let is_it = |it: &&mut Automation| it.id == id && !it.is_over && !it.is_removed;
         let found = self.all.iter_mut().find(is_it);
-        found.ok_or_else(|| "This automation isn't there any more.".into())
+        found.ok_or_else(|| NOT_THERE.into())
     }
 
     fn find_by_look(&mut self, look: Uuid) -> Option<&mut Automation> {
@@ -695,12 +811,21 @@ impl Machine {
         self.all.iter_mut().find(is_it)
     }
 
-    fn forget(&mut self, id: String) {
-        self.gone.retain(|it| *it != id);
-        self.gone.push_back(id);
-        while self.gone.len() > MOST_GONE {
-            self.gone.pop_front();
-        }
+    /// What the user has said about all runs of this one, also if it isn't there any more.
+    fn said_about(&self, id: &str) -> InRuns {
+        let gone = || self.gone.said.iter().find(|(gone, _)| gone == id);
+        let all = self.find(id).map(|it| it.allow_all);
+        let all = all.or_else(|| gone().map(|(_, all)| *all));
+        all.unwrap_or_default()
+    }
+
+    /// The sessions of agents where something else may count since this state, because it's about all runs of the
+    /// automation that they work for.
+    pub fn agents_to_ask(&self, before: &Self) -> BTreeSet<String> {
+        let has_changed = |id: &String| self.said_about(id) != before.said_about(id);
+        let all = self.all.iter();
+        let others = all.filter(|it| it.from_runs_of.as_ref().is_some_and(has_changed));
+        others.filter_map(|it| it.from.clone()).collect()
     }
 
     /// Who pays for what the agent of this run sets up.
@@ -715,10 +840,13 @@ impl Machine {
         })
     }
 
-    /// The IDs of those that pay for others. They have to stay as long as they do.
-    fn payers(&self) -> HashSet<String> {
+    /// The IDs of those that have to stay as long as others need them: they pay for what comes of their runs, or an agent
+    /// that has set something up works in one of these. What's allowed there goes by what the user says about them.
+    fn needed(&self) -> HashSet<String> {
         let payers = self.all.iter().filter_map(|it| it.payer.as_ref());
-        payers.map(|payer| payer.automation.clone()).collect()
+        let payers = payers.map(|payer| payer.automation.clone());
+        let of_agents = self.all.iter().filter_map(|it| it.from_runs_of.clone());
+        payers.chain(of_agents).collect()
     }
 
     /// Whatever comes of an automation has the same limit, however many agents and automations are in
@@ -775,7 +903,7 @@ impl Machine {
     /// A client that has lost its connection asks once more, and by then the automation may have run
     /// already and be gone.
     fn add(&mut self, now: Timestamp, new: New, actions: &mut Vec<Action>) -> Result<(), String> {
-        if self.gone.contains(&new.id) {
+        if self.gone.ids.contains(&new.id) {
             return Err("An automation with this ID was there already, and it's gone.".into());
         }
         if let Some(known) = self.find(&new.id) {
@@ -785,7 +913,8 @@ impl Machine {
                 false => Err("There's already another automation with this ID.".into()),
             };
         }
-        if self.all.len() >= MOST {
+        // Nobody sees those that only others still need.
+        if self.all.iter().filter(|it| !it.is_done()).count() >= MOST {
             return Err(format!(
                 "There are {MOST} automations already, and that's the limit. Remove some first."
             ));
@@ -799,6 +928,7 @@ impl Machine {
             plan: Some(new.plan),
             by: new.by,
             from: new.from,
+            from_runs_of: new.from_runs_of,
             created: now,
             modified: now,
             settled: now,
@@ -810,6 +940,7 @@ impl Machine {
             problem: None,
             gave_up: false,
             is_away: false,
+            lost: None,
             left_out: None,
             known: Vec::new(),
             looked: None,
@@ -817,11 +948,13 @@ impl Machine {
             runs: VecDeque::new(),
             costs: BTreeMap::new(),
             chain: new.chain,
+            allow_all: InRuns::default(),
             needs_trust: new.needs_trust,
             is_over: false,
             is_hidden: false,
             is_removed: false,
         };
+        automation.hear_agent(now, new.allow_all);
         automation.settle(now);
         automation.take_first_look(now, new.printed.as_deref(), actions);
         self.all.push(automation);
@@ -895,6 +1028,12 @@ impl Automation {
     /// While a command looks for it, that's the one that somebody has wanted now.
     fn newest_mut(&mut self) -> Option<&mut Run> {
         self.runs.front_mut().filter(|run| run.ended.is_none())
+    }
+
+    /// Whether it goes on in a session of the user, and not in a new one for each run.
+    fn has_session(&self) -> bool {
+        let place = self.plan.as_ref().map(|plan| &plan.place);
+        matches!(place, Some(Place::Session(_)))
     }
 
     fn goes_on_in(&self, session: &str) -> bool {
@@ -1012,17 +1151,21 @@ impl Automation {
 
     /// Whoever archives a session is done with it. So what repeats there stops at once, and not only when it's
     /// due, because nobody would see why. What only comes once brings its session back.
-    fn follow_session(&mut self, now: Timestamp, to: Whereabouts) {
+    fn follow_session(&mut self, now: Timestamp, to: &Whereabouts) {
         let once = self.plan.as_ref().is_some_and(|plan| plan.once);
         let repeats = self.definition.enabled && !once;
         let was_away = self.is_in_archive() || self.is_brought_back();
-        self.is_away = to == Whereabouts::InArchive && !once;
+        self.is_away = *to == Whereabouts::InArchive && !once;
+        if let Whereabouts::Nowhere(folder) = to {
+            let lost = self.lost.get_or_insert_default();
+            lost.folder = folder.clone().or(lost.folder.take());
+        }
         match to {
             Whereabouts::InArchive if repeats || was_away => self.stop(ARCHIVED.into()),
             Whereabouts::InList if self.is_in_archive() => self.start_again(now),
             // Nobody has said that they want this again.
             Whereabouts::BroughtBack if self.is_in_archive() => self.stop(BROUGHT_BACK.into()),
-            Whereabouts::Nowhere if repeats || was_away => self.stop(DELETED.into()),
+            Whereabouts::Nowhere(_) if repeats || was_away => self.stop(DELETED.into()),
             _ => {}
         }
     }
@@ -1071,6 +1214,33 @@ impl Automation {
         self.look.take_if(is_timed);
     }
 
+    /// What the user has said about "Allow all" in its runs, for the sessions of these. Without a session of their
+    /// own, there's nothing to say: then theirs counts.
+    pub fn as_runs(&self) -> Runs {
+        let plan = self.plan.as_ref().filter(|_| self.is_visible());
+        let kind = match plan.filter(|plan| matches!(plan.place, Place::New(_))) {
+            None => Kind::Over,
+            Some(plan) if plan.once => Kind::Single,
+            Some(_) => Kind::Repeating,
+        };
+        Runs {
+            allow_all: self.allow_all,
+            kind,
+        }
+    }
+
+    /// That's what counts where the agent works that has set it up.
+    fn hear_agent(&mut self, now: Timestamp, said: Option<AllowAll>) {
+        let said = said.map(|said| said.with(self.by));
+        self.allow_all.hear_agent(said, now);
+    }
+
+    /// The session of the run that it was for, if that's only one and if it has begun there.
+    pub fn only_session(&self) -> Option<&str> {
+        let run = self.run(self.only_run?)?;
+        run.has_session().then_some(&*run.session)
+    }
+
     /// Whether something stops for good if nobody has this right any more.
     pub fn needs(&self, grant: GrantId) -> bool {
         let is_only = |run: &Run| {
@@ -1083,6 +1253,7 @@ impl Automation {
     /// Nobody has this right any more. If an agent is at work, its session knows whether that's still with
     /// this one, and [says so](News::TakenBack) if it has to stop.
     fn take_back(&mut self, now: Timestamp, grant: GrantId) {
+        self.allow_all.take_back(grant);
         let is_lost = self.needs(grant);
         let runs = self.runs.iter_mut();
         let waits = |run: &&mut Run| run.ended.is_none() && run.again.is_some();
@@ -1250,8 +1421,8 @@ impl Automation {
     ) -> Option<Uuid> {
         let plan = self.plan.as_ref()?;
         let (session, is_own) = plan.place.session();
-        // Its command doesn't work, so it only finds out why.
-        let is_repair = matches!(printed, Some(Err(_)));
+        // Its command doesn't work, so it only finds out why. Or the command couldn't even look.
+        let is_repair = plan.look.is_some() && !matches!(printed, Some(Ok(_)));
         // Whether this is what the automation is for, and nothing that somebody wanted in between.
         let is_due = matches!(cause, Cause::Time { .. }) && !is_repair;
         let id = Uuid::now_v7();
@@ -1263,8 +1434,10 @@ impl Automation {
             started: None,
             session,
             is_own,
+            was_in: None,
             prompt: PromptId::new(),
             printed,
+            missing: None,
             cost: 0,
             costs: Vec::new(),
             again: None,
@@ -1292,15 +1465,21 @@ impl Automation {
         if let Some(last) = self.runs.front_mut() {
             last.printed = None;
             if last.is_own {
-                let session = last.session.clone();
-                actions.push(Action::TidyUp { session });
+                actions.push(Action::TidyUp {
+                    session: last.session.clone(),
+                    is_outdated: false,
+                });
             }
         }
         self.runs.push_front(run);
+        // Its session is still new for the user, however many had nothing to report since then, and clients say what
+        // came of it.
+        let news = self.runs.iter().find(|run| run.has_news());
+        let news = news.map(|run| run.id);
         while self.runs.len() > MOST_RUNS {
             let may_go = |run: &Run| {
                 let is_over = run.ended.is_some() && !run.goes_on_without();
-                is_over && self.only_run != Some(run.id)
+                is_over && ![self.only_run, news].contains(&Some(run.id))
             };
             let oldest = self.runs.iter().rposition(may_go);
             let Some(old) = oldest.and_then(|at| self.runs.remove(at)) else {
@@ -1396,21 +1575,64 @@ impl Automation {
         }
     }
 
-    fn has_not_looked(&mut self, now: Timestamp, why: NotLooked) {
+    fn has_not_looked(&mut self, now: Timestamp, why: NotLooked, actions: &mut Vec<Action>) {
         let Some(look) = self.look.take() else { return };
-        let (problem, stops) = match why {
+        let once = self.plan.as_ref().is_some_and(|plan| plan.once);
+        // Whoever puts away or deletes a session is done with what repeats there.
+        let is_known = |problem: &str| !once && [ARCHIVED, DELETED].contains(&problem);
+        let (problem, stops, is_news) = match why {
             // For the next time, it's the right of whoever has the automation that counts.
-            NotLooked::NoRight(problem) => (problem, look.by == self.by),
-            NotLooked::Never(problem) => (problem, true),
+            NotLooked::NoRight(problem) => (problem, look.by == self.by, false),
+            NotLooked::Never(problem) => {
+                let is_news = !is_known(&problem);
+                (problem, true, is_news)
+            }
         };
-        if let Cause::Hand(_) = look.cause
-            && let Some(run) = self.newest_mut().map(|run| run.id)
+        if problem == DELETED {
+            self.lost.get_or_insert_default();
+        }
+        let run = match look.cause {
+            Cause::Hand(_) => self.newest_mut().map(|run| run.id),
+            due if is_news => self.add_run(now, due, self.by, self.chain, None, actions),
+            Cause::Time { .. } => None,
+        };
+        if let Some(run) = run
+            && !(is_news && self.say_why(run, &problem, actions))
         {
             self.end_run(run, never_ran(now, problem.clone()));
         }
         if stops && self.definition.enabled {
             self.stop(problem);
         }
+    }
+
+    /// This run can't begin, and its session says that, see [`Run::missing`]. If it's one of the user's and they
+    /// have deleted it, or it can't even say this, the run gets one of its own. Returns whether there's still a
+    /// way to say it.
+    fn say_why(&mut self, id: Uuid, problem: &str, actions: &mut Vec<Action>) -> bool {
+        let is_deleted = problem == DELETED;
+        let runs = self.runs.iter_mut();
+        let mut runs = runs.filter(|run| run.id == id && run.started.is_none());
+        let Some(run) = runs.next().filter(|_| !self.is_removed) else {
+            return false;
+        };
+        let has_said_it = run.missing.is_some();
+        if has_said_it && run.is_own {
+            return false;
+        }
+        run.missing = Some(match (is_deleted, has_said_it) {
+            (true, _) => NOWHERE.into(),
+            (false, false) => problem.to_owned(),
+            (false, true) => {
+                format!("The session where this should have gone on can't take it. {problem}")
+            }
+        });
+        if has_said_it || is_deleted && !run.is_own {
+            (run.session, run.is_own) = Place::New(None).session();
+        }
+        (run.again, run.waits, run.trouble_since) = (None, None, None);
+        actions.push(Action::Start(self.id.clone(), id));
+        true
     }
 
     fn hear(
@@ -1542,7 +1764,13 @@ impl Automation {
                 };
                 self.end_run(id, ended);
             }
-            News::Refused(problem) => self.lose_run(now, id, problem),
+            // That was about an earlier start. By now, there's one that says so.
+            News::Refused(_) if run.missing.is_some() && run.started.is_none() => {}
+            News::Refused(problem) | News::Unsaid(problem) => {
+                if !self.say_why(id, &problem, actions) {
+                    self.lose_run(now, id, problem);
+                }
+            }
             News::TakenBack => {
                 run.begin_anew();
                 run.end(stopped(now));
@@ -1557,7 +1785,15 @@ impl Automation {
             }
             News::Gone(problem) => {
                 let is_own = run.is_own;
+                let session = run.session.clone();
+                let is_its_place = self.goes_on_in(&session);
                 let (was_on, failures) = (self.definition.enabled, self.failures);
+                if is_its_place && problem == DELETED {
+                    self.lost.get_or_insert_default();
+                }
+                let Some(run) = self.runs.iter_mut().find(|run| run.id == id) else {
+                    return;
+                };
                 // Whoever deletes a session while the agent works there knows of that. But maybe they
                 // don't know that a prompt was waiting there.
                 let was_at_work = matches!(run.waits, None | Some(Waits::Command));
@@ -1570,15 +1806,30 @@ impl Automation {
                     if let Some(plan) = &self.plan {
                         (run.session, run.is_own) = plan.place.session();
                     }
-                    self.lose_run(now, id, problem.clone());
+                    let is_missed = problem == DELETED && self.only_run == Some(id);
+                    let is_said = match is_own || self.is_removed || !is_missed {
+                        true => false,
+                        false if is_its_place => self.say_why(id, &problem, actions),
+                        false => {
+                            // The user has chosen another place by now.
+                            (run.again, run.waits) = (None, None);
+                            actions.push(Action::Start(automation, id));
+                            true
+                        }
+                    };
+                    if !is_said {
+                        self.lose_run(now, id, problem.clone());
+                    }
                 }
-                // Otherwise, the next run gets a new one. And what's paused stays like that.
                 if !is_own {
                     // Nothing is wrong with the automation.
                     self.failures = failures;
-                    if was_on {
-                        self.stop(problem);
-                    }
+                }
+                // Otherwise, the next run gets a new one. What's paused stays like that. And what comes only once
+                // still does so at its time, wherever that is then.
+                let once = self.plan.as_ref().is_some_and(|plan| plan.once);
+                if is_its_place && was_on && !once {
+                    self.stop(problem);
                 }
             }
         }
@@ -1610,7 +1861,7 @@ impl Automation {
             if more > 0 {
                 run.started.get_or_insert(now);
                 // The model has answered.
-                (run.waits, run.trouble_since) = (None, None);
+                (run.waits, run.trouble_since, run.missing) = (None, None, None);
                 if run.ended.is_some() {
                     // The last host didn't get to hear that it goes on.
                     self.reopen(id);
@@ -1681,7 +1932,7 @@ impl Automation {
             return false;
         };
         let ended = run.ended.take();
-        run.is_paused = false;
+        (run.is_paused, run.missing) = (false, None);
         if is_newest && ended.is_some_and(|ended| run.is_failure(&ended)) {
             // It's still the same one, however often somebody takes it up.
             self.failures = self.failures.saturating_sub(1);
@@ -1701,8 +1952,8 @@ impl Automation {
         let Some(run) = runs.find(|run| run.id == id && run.ended.is_none()) else {
             return;
         };
-        let has_started = run.started.is_some();
-        let is_look_broken = matches!(run.printed, Some(Err(_)));
+        let has_started = run.started.is_some() && run.missing.is_none();
+        let is_look_broken = matches!(run.printed, Some(Err(_))) && run.missing.is_none();
         let is_failure = run.is_failure(&ended);
         // If it can still go on or start, it isn't through with that yet.
         let is_through = has_started && !ended.is_at_limit();
@@ -1787,6 +2038,9 @@ impl Automation {
         if new.pauses {
             (self.problem, self.gave_up) = (None, false);
         }
+        if is_elsewhere {
+            self.lost = None;
+        }
         for run in &mut self.runs {
             // What's still at work goes on.
             run.is_paused = match self.definition.enabled {
@@ -1817,7 +2071,8 @@ impl Automation {
                 self.definition.enabled |= is_under_way;
             } else if self.is_under_way() {
                 self.definition.enabled = false;
-            } else if is_wanted || is_higher && self.run(only).is_some_and(|run| !run.is_paused) {
+            } else if is_wanted || is_higher && self.run(only).is_some_and(Run::needs_only_credits)
+            {
                 self.definition.enabled = false;
                 goes_on = Some(only);
             }
@@ -1856,6 +2111,12 @@ impl Automation {
         if !enabled {
             self.stop_looking();
         }
+        if starts || is_elsewhere {
+            // Whatever has failed because of that isn't news any more.
+            self.runs
+                .iter()
+                .for_each(|run| run.put_away_reason(actions));
+        }
         if is_elsewhere {
             self.is_away = false;
             for run in &mut self.runs {
@@ -1869,6 +2130,7 @@ impl Automation {
         if looks_elsewhere {
             self.failures = 0;
             self.known.clear();
+            self.looked = None;
             self.look_again(is_elsewhere, actions);
             // The session of a run knows it by now, and the new command prints something else.
             for run in &mut self.runs {
@@ -1932,6 +2194,22 @@ impl Automation {
         run.ended = None;
         // Whoever wants this answers for it.
         run.by = self.by;
+        // Its session has only said why it can't begin. What it needs may be somewhere else by now.
+        if run.missing.is_some()
+            && let Some(plan) = &self.plan
+        {
+            run.put_away_reason(actions);
+            let (session, is_own) = plan.place.session();
+            match run.session == session {
+                true => run.begin_anew(),
+                // Others may still work for it, and they know it by this prompt.
+                false => {
+                    run.started = None;
+                    run.was_in = run.is_own.then(|| run.session.clone());
+                }
+            }
+            (run.session, run.is_own, run.missing) = (session, is_own, None);
+        }
         actions.push(match run.started {
             Some(_) => {
                 // Nobody is at work on it yet, and maybe its session isn't there any more.
@@ -2004,9 +2282,19 @@ impl Automation {
 }
 
 impl Run {
+    /// Its session has only said why it can't begin, and by now, the user has done something about that.
+    fn put_away_reason(&self, actions: &mut Vec<Action>) {
+        if self.is_own && self.missing.is_some() {
+            actions.push(Action::TidyUp {
+                session: self.session.clone(),
+                is_outdated: true,
+            });
+        }
+    }
+
     /// Its prompt can't come back. So if somebody wants it to go on after this, its agent gets a new one.
     fn begin_anew(&mut self) {
-        (self.started, self.prompt) = (None, PromptId::new());
+        (self.started, self.prompt, self.leaves) = (None, PromptId::new(), false);
     }
 
     fn end(&mut self, ended: Ended) {
@@ -2035,6 +2323,17 @@ impl Run {
         !self.is_taken_over && ended.is_some_and(|ended| ended.how != End::Cancelled)
     }
 
+    /// Whether a higher limit is all that it could still need.
+    fn needs_only_credits(&self) -> bool {
+        !self.is_paused && self.missing.is_none()
+    }
+
+    /// Whether the user wants to know what has come of it.
+    fn has_news(&self) -> bool {
+        let ended = self.ended.as_ref();
+        ended.is_some_and(|ended| !ended.is_quiet && ended.how != End::Cancelled)
+    }
+
     /// Whether something still goes on that it has started, also if its agent is through.
     fn goes_on_without(&self) -> bool {
         self.leaves || !self.helpers.is_empty()
@@ -2045,8 +2344,18 @@ impl Run {
         names::session_id(&self.session)
     }
 
-    pub fn has_cost_at_home(&self) -> bool {
-        self.costs.iter().any(|it| it.session == self.home())
+    /// Before it has begun, there's no such session, or that one doesn't know of this run. If somebody else has to
+    /// begin with it once more, what was done until then is still there.
+    pub fn has_session(&self) -> bool {
+        self.started.is_some() || self.costs.iter().any(|it| it.session == self.home())
+    }
+
+    /// Who may know how it's going. If it's over and would have to begin anew, its own session has never heard of it.
+    /// And if somebody lets it begin at that moment, what that one says would look like the end of it.
+    pub fn to_ask(&self) -> impl Iterator<Item = SessionId> {
+        let is_known = self.ended.is_none() || self.started.is_some();
+        let home = is_known.then(|| self.home());
+        self.helpers.iter().copied().chain(home)
     }
 
     /// All sessions in which somebody works or has worked for it.
