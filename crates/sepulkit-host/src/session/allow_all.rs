@@ -27,8 +27,8 @@ use sepulkit_core::{
     agent::{Input, Refusal},
     id::{ExecutionId, GrantId},
 };
-use sepulkit_link::extension::SessionExtra;
-use sepulkit_store::SessionInfo;
+use sepulkit_link::{extension::SessionExtra, work::UNKNOWN};
+use sepulkit_store::{SessionInfo, StoreError};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -222,6 +222,54 @@ pub struct SetUpIn {
     pub known: Option<AllowAll>,
 }
 
+/// What counts where an agent works, for another one that wants to give work to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum There {
+    /// The user is asked before some calls.
+    Asks,
+    /// They've allowed everything.
+    AllowsAll,
+    /// Maybe they have, but nobody can tell.
+    #[default]
+    Unclear,
+}
+
+impl There {
+    /// What the user has to know before somebody who has to ask them does that. `None` if they're asked there, too.
+    pub fn warning(self) -> Option<&'static str> {
+        match self {
+            Self::Asks => None,
+            Self::AllowsAll => {
+                Some("You've allowed everything there, so nothing asks you while it works.")
+            }
+            Self::Unclear => Some("Sepulkit can't tell whether anything asks you while it works."),
+        }
+    }
+}
+
+/// The session that somebody calls in some way.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Called {
+    pub there: There,
+    /// `None` if it may be any of several, or if nobody can read it.
+    pub title: Option<String>,
+}
+
+impl Called {
+    /// If it may be any of these.
+    fn any_of(mut all: Vec<Self>) -> Self {
+        if all.len() == 1 {
+            return all.remove(0);
+        }
+        let first = all.first().map(|it| it.there).unwrap_or_default();
+        let is_same = all.iter().all(|it| it.there == first);
+        Self {
+            there: if is_same { first } else { There::Unclear },
+            title: None,
+        }
+    }
+}
+
 /// Everything that they've said that matters in a session.
 #[derive(Default)]
 struct Words {
@@ -307,38 +355,83 @@ impl Host {
         self.allowed(None).is_some()
     }
 
-    /// Whether nothing asks in the session that somebody calls like this. `sepulkit` also takes a part of its ID or title,
-    /// or `last`, so it may mean any of several. Blocks.
-    pub fn allows_all_in(&self, session: &str) -> bool {
-        let uri = match names::Channel::parse(session) {
-            Some(names::Channel::Session(_)) => session.to_owned(),
-            _ => names::session_uri(session),
-        };
-        if let Some((said, _)) = self.said_in(&uri) {
-            return self.allowed(said).is_some();
-        }
-        let part = session.trim().to_lowercase();
-        let is_it = |text: &str| text.to_lowercase().contains(&part);
-        let all = self.store.list().unwrap_or_default().into_iter();
-        let all = all.map(|listed| (Marks::of(&listed.info), listed.info));
-        let fits = |(marks, info): &(Marks, SessionInfo)| {
-            let name = marks.name.as_deref().unwrap_or_default();
-            let id = info.id.to_string();
-            part == "last" || [&id, name, &summary::title(info)].into_iter().any(is_it)
-        };
-        let mut fitting = all.filter(fits).map(|(marks, _)| marks).peekable();
-        match fitting.peek() {
-            Some(_) => fitting.any(|marks| self.allowed(self.words_in(&marks).said).is_some()),
-            // It may be one of another program that isn't here yet.
-            None => self.allows_all(),
+    fn there(&self, said: Option<AllowAll>) -> There {
+        match self.allowed(said) {
+            Some(_) => There::AllowsAll,
+            None => There::Asks,
         }
     }
 
-    /// The same for the next run of this automation, if it gets a session of its own.
-    pub fn allows_all_in_next(&self, automation: &str) -> bool {
+    /// What counts in a new session of nobody in particular.
+    pub fn in_new(&self) -> There {
+        self.there(None)
+    }
+
+    fn called(&self, info: &SessionInfo) -> Called {
+        let words = self.words_in(&Marks::of(info));
+        Called {
+            there: match words.is_unknown {
+                true => There::Unclear,
+                false => self.there(words.said),
+            },
+            title: Some(summary::title(info)),
+        }
+    }
+
+    /// The session with exactly this name. `None` if there's none here. Blocks.
+    pub fn find_exactly(&self, name: &str) -> Option<Called> {
+        let reader = self.store.read(names::session_id(name));
+        match reader.and_then(|reader| reader.info()) {
+            Ok(info) => Some(self.called(&info)),
+            Err(StoreError::NotFound) => None,
+            Err(_) => Some(Called::default()),
+        }
+    }
+
+    /// The session that somebody calls like this. `sepulkit` also takes a part of its ID or title, or `last`, so it may be
+    /// any of several. An [`UNKNOWN`] stands for whatever nobody knows yet. Blocks.
+    pub fn find_called(&self, session: &str) -> Called {
+        let name = match names::Channel::parse(session) {
+            Some(names::Channel::Session(name)) => name,
+            _ => session,
+        };
+        let is_last = session.trim() == "last";
+        if let Some(exact) = self.find_exactly(name).filter(|_| !is_last) {
+            return exact;
+        }
+        let Ok(all) = self.store.list() else {
+            return Called::default();
+        };
+        let lower = name.trim().to_lowercase();
+        let is_it = |text: &str| {
+            let text = text.to_lowercase();
+            lower.split(UNKNOWN).all(|part| text.contains(part))
+        };
+        let fits = |info: &SessionInfo| {
+            let name = Marks::of(info).name.unwrap_or_default();
+            let texts = [info.id.to_string(), name, summary::title(info)];
+            is_last || texts.iter().any(|text| is_it(text))
+        };
+        let fitting = all.into_iter().map(|listed| listed.info);
+        let fitting: Vec<SessionInfo> = fitting.filter(fits).collect();
+        let is_unknown = lower.contains(UNKNOWN);
+        if let ([only], false) = (&*fitting, is_unknown) {
+            // The list may not know its latest state, or that nobody can read it.
+            return self.find_exactly(&only.id.to_string()).unwrap_or_default();
+        }
+        // It may be one of another program that isn't here yet.
+        let new = (fitting.is_empty() || is_unknown).then(|| Called {
+            there: self.in_new(),
+            title: None,
+        });
+        let fitting = fitting.iter().map(|info| self.called(info));
+        Called::any_of(fitting.chain(new).collect())
+    }
+
+    /// What counts in the next run of this automation, if it gets a session of its own.
+    pub fn in_next_run(&self, automation: &str) -> There {
         let runs = self.automations.runs_of(automation);
-        let said = runs.and_then(|runs| runs.allow_all.next());
-        self.allowed(said).is_some()
+        runs.map_or(There::Unclear, |runs| self.there(runs.allow_all.next()))
     }
 
     /// What counts where this agent works, and the automation by whose runs its session goes. `None` if there's no
@@ -651,6 +744,31 @@ mod tests {
         let words = Words::in_run(marks, runs, |_| true);
         let [said, for_old] = [words.said, words.for_old].map(|it| it.map(|said| said.on));
         (said, for_old, words.is_only_here)
+    }
+
+    /// If a name fits several sessions, nobody knows which one it will be.
+    #[test]
+    fn it_is_unclear_if_it_may_be_one_that_asks_or_one_that_does_not() {
+        use There::{AllowsAll, Asks, Unclear};
+        for (all, there, has_title) in [
+            (&[Asks][..], Asks, true),
+            (&[AllowsAll], AllowsAll, true),
+            (&[Unclear], Unclear, true),
+            (&[Asks, Asks], Asks, false),
+            (&[AllowsAll, AllowsAll], AllowsAll, false),
+            (&[Asks, AllowsAll], Unclear, false),
+            (&[Asks, Unclear, Asks], Unclear, false),
+        ] {
+            let called = all.iter().map(|there| Called {
+                there: *there,
+                title: Some("A".into()),
+            });
+            let expected = Called {
+                there,
+                title: has_title.then(|| "A".into()),
+            };
+            assert_eq!(Called::any_of(called.collect()), expected, "{all:?}");
+        }
     }
 
     #[test]

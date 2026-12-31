@@ -173,6 +173,8 @@ pub struct State {
     /// Whether it runs in a container on this one. Of its files, only those matter that are really
     /// somewhere else.
     is_contained: bool,
+    /// Whether it runs in WSL. Files of this computer are also there, but other programs.
+    is_in_wsl: bool,
     /// Other names for commands in PowerShell.
     aliases: HashMap<String, String>,
     /// What comes through the pipe to the current script or block. PowerShell calls it `$_`.
@@ -244,6 +246,7 @@ impl<'a> Walker<'a> {
                 is_used: false,
                 is_remote: false,
                 is_contained: false,
+                is_in_wsl: false,
                 aliases: HashMap::new(),
                 input: Input::default(),
             },
@@ -1487,8 +1490,12 @@ impl<'a> Walker<'a> {
         if ["curl", "wget"].contains(&&*name) && programs::is_web_request(&line) {
             name = "invoke-webrequest".into();
         }
+        // This may be about another Sepulkit than the one here.
+        let state = &self.state;
+        let is_elsewhere = state.is_remote
+            || state.is_contained
+            || state.is_in_wsl && !program.to_lowercase().ends_with(".exe");
         if name == "sepulkit" && rules::is_about_automations(&line) {
-            let is_elsewhere = self.state.is_remote || self.state.is_contained;
             let before = &self.automations;
             let why_ask =
                 (self.situation.automation)(&self.state.folder, is_elsewhere, &line, before);
@@ -1496,6 +1503,12 @@ impl<'a> Walker<'a> {
             if let Some(reason) = why_ask {
                 return Err(reason);
             }
+        }
+        if name == "sepulkit"
+            && rules::may_give_work(&line, input)
+            && let Some(reason) = (self.situation.work)(is_elsewhere, &line, input)
+        {
+            self.note(reason);
         }
         if name == "sc" && self.state.language == Language::PowerShell {
             // The old PowerShell takes it for `Set-Content`, and everybody else for the program that's
@@ -2593,6 +2606,7 @@ impl<'a> Walker<'a> {
                 let folder = value(arguments, &["--cd"]);
                 self.process(Language::Bash, script, input, |this| {
                     this.state.has_unseen_variables = true;
+                    this.state.is_in_wsl = true;
                     this.set("HOME", vec!["/home/\0".into()]);
                     if let Some(folder) = folder {
                         this.state.folder = this.absolute(&folder);

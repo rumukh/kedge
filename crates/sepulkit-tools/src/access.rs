@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AutomationCall, KnownAutomations, blocking,
+    AutomationCall, KnownAutomations, WorkCall, blocking,
     files::{self, explain},
     irreversible::{Found, Language, Situation, Start, in_time, read_settings, why_ask},
     paths,
@@ -305,6 +305,14 @@ impl Access {
                     // The host runs that one in the shell.
                     self.automations.why_ask(&call, |command, folder| {
                         self.check(LANGUAGE, command, folder)
+                    })
+                },
+                work: &|is_remote, arguments, input| {
+                    self.automations.why_ask_for_work(&WorkCall {
+                        session: None,
+                        is_remote,
+                        arguments,
+                        input,
                     })
                 },
             },
