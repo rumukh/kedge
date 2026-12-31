@@ -1041,9 +1041,6 @@ async fn a_host_that_has_just_started_knows_who_is_at_the_limit() {
     let resume = json!({ "type": "chat/turnResume", "turnId": failed });
     act(&client, &talk.chat, resume).await;
     assert_eq!(turn(&mut client, &talk, 3).await, "They're green.");
-    is_result(
-        &ran(&mut client, "tests", 1).await,
-        "They're green.",
-        3 + 50,
-    );
+    let run = is_good(&mut client, "tests", &run).await;
+    is_result(&run, "They're green.", 3 + 50);
 }

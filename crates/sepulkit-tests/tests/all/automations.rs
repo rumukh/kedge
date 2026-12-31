@@ -183,6 +183,22 @@ async fn ran(client: &mut Follower, id: &str, count: usize) -> AutomationRunSumm
         .await
 }
 
+/// The same for a run that had failed and goes on. Its session knows that first, so for a moment, the automation still
+/// shows the failure.
+async fn is_good(
+    client: &mut Follower,
+    id: &str,
+    run: &AutomationRunSummary,
+) -> AutomationRunSummary {
+    let is_good = |it: &Follower| {
+        let mut runs = find(it, id)?.runs.iter();
+        let run = runs.find(|it| it.resource == run.resource)?;
+        matches!(run.lifecycle, AutomationRunLifecycle::Completed(_)).then(|| run.clone())
+    };
+    let what = format!("a good end of a run of {id}");
+    client.until(&what, is_good).await
+}
+
 fn about(run: &AutomationRunSummary) -> RunExtra {
     from_meta(run.meta.as_ref()).unwrap()
 }

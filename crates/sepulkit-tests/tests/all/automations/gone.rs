@@ -129,16 +129,6 @@ async fn resume(client: &Follower, talk: &Talk, run: &AutomationRunSummary) {
     act(client, &talk.chat, resume).await;
 }
 
-/// Waits until this one of its runs is good.
-async fn is_good(client: &mut Follower, id: &str, run: &AutomationRunSummary) {
-    let is_good = |it: &Follower| {
-        let mut runs = find(it, id)?.runs.iter();
-        let run = runs.find(|it| it.resource == run.resource)?;
-        matches!(run.lifecycle, AutomationRunLifecycle::Completed(_)).then_some(())
-    };
-    client.until(&format!("a good run of {id}"), is_good).await;
-}
-
 /// The user hears of it like of any other failure, and no model is asked. Once the folder is there again, they can let
 /// it go on where they've read that.
 #[tokio::test(flavor = "multi_thread")]
