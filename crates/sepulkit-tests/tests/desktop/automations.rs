@@ -911,8 +911,8 @@ async fn go_on_next_to_it(app: &mut Driver) {
     tell_the_rig("waits");
     app.until_pane("the prompt of the run", is_waiting(2)).await;
     // It says whose it is, and never waits for the user.
-    let expected = "An automation, “Look”: comes after this turn";
-    assert_eq!(app.label(("automation", 1_usize)), expected);
+    assert_eq!(app.label(("automation", 1_usize)), "An automation, “Look”");
+    assert_eq!(app.label(("waits-for", 1_usize)), "comes after this turn");
     assert!(!app.is_there(("automation", 0_usize)));
     app.picture("before-a-run");
     app.click("stop");

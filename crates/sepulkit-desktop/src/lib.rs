@@ -37,6 +37,7 @@ pub mod theme;
 pub mod update;
 #[cfg(feature = "view")]
 pub mod view;
+pub mod waiting;
 pub mod words;
 pub mod work;
 pub mod zoom;

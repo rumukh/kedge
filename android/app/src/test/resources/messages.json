@@ -1229,9 +1229,7 @@
             "id": "prompt-1",
             "line": "And then?",
             "pictures": 2,
-            "when": "later",
-            "isThere": false,
-            "problem": "Nobody answers."
+            "note": "Nobody answers."
           }
         ]
       }

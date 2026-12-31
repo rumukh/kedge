@@ -783,10 +783,47 @@ async fn now_or_later(app: &mut Driver) {
         waiting.contains(&("Now".into(), PendingMessageKind::Steering)) && waiting.len() == 2
     })
     .await;
+    // This call can't go on in the background.
+    let waits_for = |place: usize| ("waits-for", place);
+    app.until_label(waits_for(0), "waits for the end of a call")
+        .await;
+    assert_eq!(app.label(waits_for(1)), "after this turn");
     app.picture("waiting");
     release("first");
     app.until_turns(3).await;
     assert_eq!(app.look(asked), ["Start", "Now", "Later"]);
+
+    // The model takes nothing before it's done.
+    hold("reply");
+    let reply = Step {
+        think: "Every run builds the index again. What else could be slow?".into(),
+        held: Some("reply".into()),
+        ..say("It's the index")
+    };
+    send(app, "Why is it slow?", &[reply]).await;
+    app.until_pane("what Enter does", |pane, _| {
+        pane.placeholder()
+            .starts_with("Enter tells the agent before its next step")
+    })
+    .await;
+    app.picture("thinks");
+    send(app, "Look at the disk, too", &[say("It's fine.")]).await;
+    app.until_label(waits_for(0), "waits for the model").await;
+    app.hover(waits_for(0));
+    app.wait(Duration::from_millis(1_200)).await;
+    app.picture("waits-for-the-model");
+    #[cfg(not(target_os = "macos"))]
+    {
+        app.write("And then");
+        app.window(|window, _| window.resize(size(px(560.0), px(400.0))));
+        app.wait(Duration::from_millis(500)).await;
+        app.picture("smallest");
+        for button in ["model", "stop", "later", "send"] {
+            app.assert_not_cut(button);
+        }
+    }
+    release("reply");
+    app.until_turns(5).await;
 }
 
 async fn waiting(app: &mut Driver) {
