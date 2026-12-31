@@ -634,7 +634,7 @@ pub struct StartSignIn {
 /// no sign-in of its own, it uses the one of another program again, if there is one.
 pub const SIGN_OUT: &str = "x-sepulkit/signOut";
 
-/// A request to [`HOST`] with [`TrustFolder`].
+/// A request to [`HOST`] with [`TrustFolder`]. The answer is `null`, or [`StillTrusted`].
 pub const TRUST_FOLDER: &str = "x-sepulkit/trustFolder";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -643,6 +643,23 @@ pub struct TrustFolder {
     pub channel: Uri,
     pub folder: String,
     pub trusted: bool,
+}
+
+/// The user has taken back that they trust exactly this folder. That counts, but they also trust one above it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StillTrusted {
+    pub folder: String,
+    pub because_of: String,
+}
+
+impl StillTrusted {
+    pub fn words(&self) -> String {
+        format!(
+            "You don't trust {} itself any more, but you still trust it because you trust {}.",
+            self.folder, self.because_of
+        )
+    }
 }
 
 /// A request with [`AllowAll`]. There's an answer when it's saved.

@@ -13,7 +13,9 @@ use ahp_types::{
 use sepulkit_link::{
     AGENT_MARK, SESSION_MARK,
     client::Failure,
-    extension::{self, Chain, FromAgent, GIVE_WORK, GiveWork, NewSession, SessionExtra},
+    extension::{
+        self, Chain, FromAgent, GIVE_WORK, GiveWork, NewSession, SessionExtra, StillTrusted,
+    },
     files,
 };
 use sepulkit_tests::{
@@ -324,6 +326,13 @@ async fn an_agent_does_not_vouch_for_what_strangers_have_written() {
     assert!(is_users(&mut client, &helper, THEIRS).await);
     trust(&client, &clone).await;
     assert!(is_users(&mut client, &worker, THEIRS).await);
+    // So does taking that back, although it's still in a folder that they trust.
+    let no_more = json!({ "channel": extension::HOST, "folder": clone, "trusted": false });
+    let still = client
+        .client
+        .request::<StillTrusted>(extension::TRUST_FOLDER, no_more);
+    still.await.unwrap();
+    assert!(!is_users(&mut client, &worker, THEIRS).await);
 }
 
 /// If the host dies right after it has saved a new session, that one only has its folder. The client asks once

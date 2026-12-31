@@ -810,8 +810,9 @@ impl Chatting {
             }
             "trust" | "untrust" => {
                 let folder = link.path(&session_folder(link, talk)?);
-                work::trust(link, &folder, command == "trust").await?;
-                self.console.note(&format!("Done: {folder}"));
+                let still = work::trust(link, &folder, command == "trust").await?;
+                let now = still.map_or_else(|| format!("Done: {folder}"), |still| still.words());
+                self.console.note(&now);
             }
             "allow-all" | "yolo" => {
                 let wish = match rest {
