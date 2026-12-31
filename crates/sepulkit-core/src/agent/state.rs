@@ -419,8 +419,8 @@ pub(super) struct State {
     /// How many messages of the history were in a request that `whom` knows about, or are the reply.
     pub seen: usize,
     pub answered: Option<Answered>,
-    /// What a model has refused and still gets.
-    pub refused: Option<Refused>,
+    /// What a model has refused and still gets, see [`State::refused`].
+    refused: Option<Refused>,
     /// The calls of the last reply, until all of them have ended.
     pub calls: Vec<PlannedCall>,
     pub fresh: Fresh,
@@ -488,7 +488,7 @@ pub(super) struct Answered {
 #[derive(Clone, Debug)]
 pub(super) struct Refused {
     pub model: String,
-    /// What was new to the model: everything after its last complete answer.
+    /// What was new to the model, see [`State::new_part`].
     pub messages: Range<usize>,
 }
 
@@ -664,6 +664,9 @@ impl State {
                 if *why == NoteReason::Repeating {
                     self.carried.streak.hinted = true;
                 }
+                if *why == NoteReason::LastThought {
+                    lose_originals(&mut self.history);
+                }
                 // Whatever it's about, the model gets it, so it goes on.
                 let is_advice = matches!(why, NoteReason::Advice | NoteReason::News);
                 if std::mem::take(&mut self.fresh.is_ending) && is_advice {
@@ -716,6 +719,7 @@ impl State {
                 usage,
             } => {
                 let size = context::size(self);
+                let may_mind_way = self.may_mind_way();
                 let trouble = &mut self.carried.trouble;
                 trouble.failures += 1;
                 trouble.wait = retry_at.map(|until| Wait { since: at, until });
@@ -724,6 +728,8 @@ impl State {
                         trouble.too_long += 1;
                         trouble.rejected.get_or_insert(size);
                     }
+                    // It may only be about what the model has thought last.
+                    FailureKind::Rejected if may_mind_way => lose_originals(&mut self.history),
                     // The same request would only be rejected again.
                     FailureKind::Rejected | FailureKind::NotAllowed => trouble.repair = true,
                     _ => {}
@@ -1119,19 +1125,25 @@ impl State {
         self.calls = planned;
 
         let sent = self.history.len();
+        let is_made_way = reply.stop.is_made_way();
+        let is_refusal = reply.stop == StopReason::Refusal;
         match &self.refused {
-            _ if reply.stop == StopReason::Refusal => {
-                let last = self.history.iter().rposition(|it| is_answer(it));
+            // It has still got what it had refused before, so that's probably the reason.
+            Some(refused) if is_refusal && refused.model == reply.model => {}
+            _ if is_refusal => {
                 self.refused = Some(Refused {
                     model: reply.model.clone(),
-                    messages: last.map_or(0, |last| last + 1)..sent,
+                    messages: self.new_part(),
                 });
             }
+            // Nobody knows how that one would have ended.
+            _ if is_made_way => {}
             // It has got it again and doesn't mind.
             Some(refused) if refused.model == reply.model => self.refused = None,
             _ => {}
         }
-        let kept = has_content(reply);
+        // The original has the thought, too. If there's nothing else yet, that's still worth keeping.
+        let kept = has_content(reply) || (is_made_way && reply.native.is_some());
         if kept {
             self.tell(Message::Assistant(reply.clone()));
         }
@@ -1144,7 +1156,10 @@ impl State {
                 estimate: context::estimate(self, sent),
             };
             let family = context::family(&reply.model).to_owned();
-            self.carried.counted.insert(family, counted);
+            // Nobody has counted that one. But it's still the best guess for the next request.
+            if !is_made_way {
+                self.carried.counted.insert(family, counted);
+            }
             self.measured = Some(Measured {
                 model: reply.model.clone(),
                 input: usage.input,
@@ -1153,6 +1168,40 @@ impl State {
                 messages: self.history.len(),
             });
         }
+    }
+
+    /// What was refused by the model that's asked now. Others may have no problem with it, and it can be
+    /// the very task that they're at.
+    pub fn refused(&self) -> Option<&Refused> {
+        let refused = self.refused.as_ref();
+        refused.filter(|refused| refused.model == self.carried.model.model)
+    }
+
+    /// If a model refuses now, that's probably because of something in here: everything after the last
+    /// answer.
+    ///
+    /// If a reply has made way, nobody knows whether it would have become a refusal. But what the user had
+    /// asked for before that and what was finished never go out. That would be worse than a model that goes
+    /// on refusing. The same goes for a summary, because nothing would be left without it.
+    fn new_part(&self) -> Range<usize> {
+        let is_last = |message: &Arc<Message>| is_answer(message) || is_made_way(message);
+        let last = self.history.iter().rposition(is_last);
+        let last = last.max(self.stretch.as_ref().and_then(|head| head.summary));
+        last.map_or(0, |last| last + 1)..self.history.len()
+    }
+
+    /// Whether the last request had the original of a reply that has [made way](made_way). Nothing has
+    /// shown yet that its server accepts that, and that its model goes on from there.
+    pub fn may_mind_way(&self) -> bool {
+        // The user may have chosen another one since then.
+        let asked = self.whom.last().map(|asked| context::family(&asked.model));
+        made_way(&self.history).any(|(_, reply)| Some(context::family(&reply.model)) == asked)
+    }
+
+    /// Whether the model would get its own words last. No server accepts that.
+    pub fn ends_with_made_way(&self) -> bool {
+        let last = self.history.last().map(|message| &**message);
+        matches!(last, Some(Message::Assistant(reply)) if reply.stop.is_made_way())
     }
 
     fn set_phase(&mut self, id: ExecutionId, change: impl FnOnce(Phase) -> Phase) {
@@ -1364,6 +1413,8 @@ pub(super) fn ends_early(reply: &AssistantMessage) -> Option<EndsEarly> {
     let calls = tool_calls(reply).count();
     match &reply.stop {
         StopReason::Refusal => None,
+        // That wasn't up to the model.
+        stop if stop.is_made_way() => None,
         StopReason::OutputLimit => {
             // If it ends in the middle of a call, that one doesn't run.
             let ends_in_call = matches!(reply.parts.last(), Some(AssistantPart::ToolCall(_)));
@@ -1378,10 +1429,35 @@ pub(super) fn ends_early(reply: &AssistantMessage) -> Option<EndsEarly> {
     }
 }
 
+/// The replies that have [made way](StopReason::made_way) since the last complete one, and their places.
+/// Only those that still have their original: what a model was thinking there is in nothing else yet. If
+/// the user steers several times in a row, there's more than one.
+pub(super) fn made_way(
+    history: &[Arc<Message>],
+) -> impl Iterator<Item = (usize, &AssistantMessage)> {
+    let last = history.iter().rposition(|message| is_answer(message));
+    let start = last.map_or(0, |last| last + 1);
+    let places = history.iter().enumerate().skip(start);
+    places.filter_map(|(place, message)| match &**message {
+        Message::Assistant(reply) if reply.stop.is_made_way() && reply.native.is_some() => {
+            Some((place, reply))
+        }
+        _ => None,
+    })
+}
+
+/// From here on, models only get what people can read of [those](made_way).
+pub(super) fn lose_originals(history: &mut [Arc<Message>]) {
+    let places: Vec<usize> = made_way(history).map(|(place, _)| place).collect();
+    for place in places {
+        history[place] = context::without_original(&history[place]);
+    }
+}
+
 /// Whether nothing follows from a reply without calls. `cut_off` includes this one.
 pub(super) fn says_last_word(reply: &AssistantMessage, cut_off: u32) -> bool {
     match ends_early(reply) {
-        None => reply.stop != StopReason::Refusal,
+        None => reply.stop != StopReason::Refusal && !reply.stop.is_made_way(),
         // It was asked already, so it really has nothing more to say.
         Some(EndsEarly::Empty) => cut_off > 1,
         Some(EndsEarly::OutputLimit | EndsEarly::NoCall) => false,
@@ -1391,16 +1467,22 @@ pub(super) fn says_last_word(reply: &AssistantMessage, cut_off: u32) -> bool {
 /// [`AssistantMessage::stop`] if the user stopped the model while it was writing.
 pub(super) const CUT_SHORT: &str = "stopped";
 
-/// Whether this shows that a model has accepted everything before it.
+/// Whether this shows that a model has accepted everything before it. If a reply didn't come to its end,
+/// nobody knows how that would have been.
 fn is_answer(message: &Message) -> bool {
     match message {
         Message::Assistant(reply) => match &reply.stop {
             StopReason::Refusal => false,
+            stop if stop.is_made_way() => false,
             StopReason::Other(why) => why != CUT_SHORT,
             _ => true,
         },
         _ => false,
     }
+}
+
+fn is_made_way(message: &Message) -> bool {
+    matches!(message, Message::Assistant(reply) if reply.stop.is_made_way())
 }
 
 /// A reply without text or calls means nothing to a model, and some servers reject it.

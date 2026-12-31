@@ -30,14 +30,17 @@ streams! {
 /// to its parts.
 pub async fn replay(api: Api, name: &str) -> AssistantMessage {
     let server = Server::start([Answer::stream(stream(name))]).await;
-    let stream = provider(&server.url).reply(hello(api)).await.unwrap();
+    let stream = provider(&server.url)
+        .reply(hello(api), MakeWay::default())
+        .await
+        .unwrap();
     let (events, reply) = read(stream).await;
     let reply = reply.unwrap();
     assert_eq!(add_up(events), reply.parts, "{name}");
     reply
 }
 
-fn add_up(events: Vec<ReplyEvent>) -> Vec<AssistantPart> {
+pub fn add_up(events: Vec<ReplyEvent>) -> Vec<AssistantPart> {
     let mut parts: Vec<AssistantPart> = Vec::new();
     for event in events {
         match (event, parts.last_mut()) {
@@ -85,7 +88,7 @@ fn numbers(usage: Option<Usage>) -> (u64, u64, u64) {
     )
 }
 
-fn native(reply: &AssistantMessage) -> &str {
+pub fn native(reply: &AssistantMessage) -> &str {
     reply.native.as_ref().unwrap().body.get()
 }
 
@@ -292,16 +295,50 @@ async fn a_thought_that_was_cut_off_is_a_reply() {
 
 #[tokio::test]
 async fn a_refusal_says_why() {
-    let claude = replay(Messages, "claude-refusal").await;
+    let server = Server::start([Answer::stream(stream("claude-refusal"))]).await;
+    let claude = provider(&server.url);
+    let claude = claude.reply(hello(Messages), MakeWay::default()).await;
+    let (events, claude) = read(claude.unwrap()).await;
+    let claude = claude.unwrap();
     let gpt = replay(Responses, "gpt-refusal").await;
     let why = "First you\n\nThis request was declined because it could enable cyber harm.";
     assert_eq!(
         (claude.stop, claude.parts),
         (StopReason::Refusal, vec![text(why)])
     );
+    // Only then, because the agent may ask once more, and then nobody has to read it.
+    assert_eq!(add_up(events), [text("First you")]);
     assert_eq!(
         (gpt.stop, gpt.parts),
         (StopReason::Refusal, vec![text("I can't help with that.")])
+    );
+}
+
+/// The server's own words are for people who copy models. But users only wanted to know how far the
+/// model is.
+#[tokio::test]
+async fn a_question_about_thoughts_is_refused_in_plain_words() {
+    let details = json!({
+        "type": "refusal",
+        "category": "reasoning_extraction",
+        "explanation": "This request was blocked as it seems to violate the Terms of Service.",
+    });
+    let end = json!({"stop_reason": "refusal", "stop_details": details});
+    let server = Server::start([claude(&[
+        json!({"type": "message_delta", "delta": end}),
+        json!({"type": "message_stop"}),
+    ])])
+    .await;
+
+    let reply = ask(&provider(&server.url), hello(Messages)).await.unwrap();
+
+    let [AssistantPart::Text(why)] = &reply.parts[..] else {
+        panic!("{:?}", reply.parts);
+    };
+    assert_eq!(reply.stop, StopReason::Refusal);
+    assert!(
+        why.starts_with("Claude doesn't say what it has thought"),
+        "{why}"
     );
 }
 
@@ -373,7 +410,10 @@ async fn a_call_without_arguments_has_empty_ones() {
         json!({"type": "message_stop"}),
     ])])
     .await;
-    let stream = provider(&server.url).reply(hello(Messages)).await.unwrap();
+    let stream = provider(&server.url)
+        .reply(hello(Messages), MakeWay::default())
+        .await
+        .unwrap();
 
     let (events, reply) = read(stream).await;
 

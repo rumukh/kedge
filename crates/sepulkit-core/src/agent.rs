@@ -23,16 +23,35 @@
 //!
 //! If somebody [steers](Delivery::Steer) a running agent, nothing begins any more from the moment on
 //! that the prompt is saved. It may say that the next call would be wrong. What's running goes on in
-//! the background, or comes to its end if it can't do that. A reply that the model is writing comes to
-//! its end, too. Then the calls that haven't begun get a result that says so, the turn ends as
-//! [`TurnEnd::Steered`], and the next one takes over, all in one step. The agent decides then which of
-//! these calls are still right. If it wasn't done, a note says so, because a prompt alone looks like
-//! the next task.
+//! the background, or comes to its end if it can't do that. A reply that the model is writing [makes
+//! way](#a-reply-that-makes-way). Then the calls that haven't begun get a result that says so, the turn
+//! ends as [`TurnEnd::Steered`], and the next one takes over, all in one step. The agent decides then
+//! which of these calls are still right. If it wasn't done, a note says so, because a prompt alone looks
+//! like the next task.
 //!
 //! A turn that completes is followed by the next waiting prompt. After any other end the waiting
 //! prompts stay where they are: the user may want to change them first. A prompt that arrives
 //! then, or a waiting one that's changed or [started](Input::StartPrompt), starts at once, and
 //! the others follow. All of this is only about prompts of the same [work](#what-others-do-in-a-session).
+//!
+//! # A reply that makes way
+//!
+//! A single reply can take many minutes, often for one long thought. So if somebody steers,
+//! [`Action::MakeWay`] asks for its end as soon as the piece is finished that the model is at. What
+//! there is by then is a reply like any other, also if it's only a thought, but it has a
+//! [reason of its own](crate::message::StopReason::made_way) for its end. It's saved together with
+//! everything that follows from it, so nothing can come in between.
+//!
+//! If the prompt goes away before that, the reply goes on as if nothing had happened. If it goes away too
+//! late, the same turn goes on from there, after a note if there's nothing else to go on with.
+//!
+//! Whether a server takes such a reply back only shows with the next request. And if a thought is all
+//! there is, Claude may refuse to say what it has found out so far, because it doesn't talk about its
+//! thoughts. Notes on both sides of the prompt ask for results instead. If that isn't enough, it gets
+//! the same again without the original of that reply, and a note says in words what it was thinking. Whoever else can't read the original gets that note, too: other models, and the
+//! same one in a fresh stretch. If somebody steers several times in a row, that's about all such replies
+//! since the last complete one, because no model has said yet what came of them. If it was the server, the
+//! replies of this model come to their end from then on, until the host ends.
 //!
 //! # In the background
 //!
@@ -91,9 +110,12 @@
 //! If the model refuses to go on, the turn ends. With the next prompt it still gets everything,
 //! because the user may want to talk about it. But some models, such as Claude, then refuse
 //! everything else, too. So if a model refuses again, what was refused before goes out, and the
-//! model gets another try. A fresh stretch never has it. This only helps if the reason is newer
-//! than the last answer of any model. If it's older, for example because another model had no
-//! problem with it, the user has to go on with that one.
+//! model gets another try. A fresh stretch never has it. For another model, all of it stays, because
+//! it can be the very task that this one is at.
+//!
+//! This only helps if the reason is newer than the last answer of any model. If it's older, for example
+//! because another model had no problem with it, the user has to go on with that one. A reply that has
+//! made way counts like an answer here, although it proves nothing: what was finished never goes out.
 //!
 //! A reply without calls isn't always the end of a turn. If the output limit cut it off, if the
 //! model announced a call but made none, or if it's empty, the model is asked to go on.

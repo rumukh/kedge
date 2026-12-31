@@ -158,12 +158,53 @@ fn end(session: &mut Session, work: &Work, text: &str) -> Output {
     session.handle(NOW, Input::Ran { call, outcome }).unwrap()
 }
 
+/// The sum of what's known and an estimate is an estimate.
+#[test]
+fn an_estimated_cost_stays_one() {
+    let folder = temporary_folder();
+    let store = open(folder.path());
+    let mut session = store.create(new_session(1), setup(), NOW).unwrap();
+    session.handle(NOW, Input::Release).unwrap();
+    for (number, is_estimate, expected) in [
+        (1, false, (500, false)),
+        (2, true, (1_000, true)),
+        (3, false, (1_500, true)),
+    ] {
+        let output = session.handle(NOW, prompt(number, "go")).unwrap();
+        let (request, _) = the_request(&output);
+        let cost = Cost {
+            nanos: 500,
+            unit: CostUnit::CopilotAiCredit,
+            is_estimate,
+        };
+        let reply = AssistantMessage {
+            model: "m".into(),
+            parts: say("Done."),
+            native: None,
+            stop: StopReason::EndTurn,
+            usage: Some(Usage {
+                cost: Some(cost),
+                ..Usage::default()
+            }),
+        };
+        let event = ReplyEvent::Finished(Box::new(reply));
+        session
+            .handle(NOW, Input::Reply { request, event })
+            .unwrap();
+        let reader = store.read(session_id(1)).unwrap();
+        let all = reader.cost().unwrap().unwrap().all;
+        assert_eq!((all.nanos, all.is_estimate), expected);
+        assert_eq!(reader.heads(None, 1).unwrap()[0].usage.cost, Some(cost));
+    }
+}
+
 /// Nobody has done anything, so nothing changes but what the session has cost.
 #[test]
 fn keeping_a_conversation_in_the_cache_only_costs_something() {
     let credits = |nanos| Cost {
         nanos,
         unit: CostUnit::CopilotAiCredit,
+        is_estimate: false,
     };
     let used = |nanos| Usage {
         input: 60_000,

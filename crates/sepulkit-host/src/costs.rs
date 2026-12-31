@@ -114,10 +114,12 @@ fn read(store: &Store, session: &Listed, since: Timestamp) -> Result<Known, Stor
         before = Some(oldest.id);
         let is_wanted = |head: &&TurnHead| head.ended.is_some() && head.started >= since;
         costs.extend(heads.iter().filter(is_wanted).filter_map(|head| {
+            let cost = head.usage.cost?;
             Some(Cost {
                 time: head.started.0,
                 model: head.model.clone(),
-                credits: credits(head.usage.cost?),
+                credits: credits(cost),
+                is_estimate: cost.is_estimate,
                 cache_credits: kept.get(&head.id).copied().map_or(0.0, credits),
                 project: project.clone(),
                 session: id.clone(),

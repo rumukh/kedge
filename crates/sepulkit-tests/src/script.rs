@@ -17,17 +17,17 @@ use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
 use sepulkit_core::{
     message::{
-        AssistantMessage, AssistantPart, Author, Cost, CostUnit, Message, Part, StopReason,
-        ToolCall, Usage,
+        AssistantMessage, AssistantPart, Author, Cost, CostUnit, Message, NativeReply, Part,
+        StopReason, ToolCall, Usage,
     },
     model::{
-        CachePrices, ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, PriceStep,
-        ReplyEvent, ReplyStream,
+        CachePrices, MakeWay, ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest,
+        PriceStep, ReplyEvent, ReplyStream,
     },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::time::sleep;
+use tokio::{select, time::sleep};
 
 use crate::{SIGN_IN_FIRST, is_signed_in, leaks::Leak};
 
@@ -47,7 +47,12 @@ pub struct Step {
     pub error: Option<Failure>,
     /// It starts, but never comes to an end.
     pub hang: bool,
-    /// Like a command with this name, it doesn't end before the test wants it.
+    /// Like most real ones, it can end early if it has to [make way](MakeWay). Whatever has begun by then
+    /// is finished.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub makes_way: bool,
+    /// Like a command with this name, it doesn't end before the test wants it. If it can make way, it
+    /// stops in the middle of its text until then.
     pub held: Option<String>,
     pub crash: bool,
     /// The model declines to go on.
@@ -215,6 +220,7 @@ impl ModelProvider for ScriptedModel {
         let of_token = |nanos| Cost {
             nanos,
             unit: CostUnit::CopilotAiCredit,
+            is_estimate: false,
         };
         let has_prices = self.log.with_file_name(CACHE_PRICES).exists();
         let cache_prices = has_prices.then(|| CachePrices {
@@ -251,7 +257,7 @@ impl ModelProvider for ScriptedModel {
         Ok(models)
     }
 
-    async fn reply(&self, request: ModelRequest) -> Result<ReplyStream, ModelError> {
+    async fn reply(&self, request: ModelRequest, way: MakeWay) -> Result<ReplyStream, ModelError> {
         let at = micros_now();
         let (title, script, step) = find_script(&request.history);
         let line = json!(Request {
@@ -302,7 +308,109 @@ impl ModelProvider for ScriptedModel {
         let held = current.held.as_ref();
         let held = held.map(|name| self.log.with_file_name(format!("{name}.hold")));
         let name = format!("call-{number}-{step}");
-        Ok(write(request.model, current, &name, breaks_off, held))
+        let (makes_way, tokens) = (current.makes_way, current.tokens);
+        let parts = parts_of(&current, &name);
+        let model = request.model.clone();
+        let reply = write(request.model, current, parts.clone(), breaks_off, held);
+        Ok(match makes_way {
+            true => make_way(reply, way, model, parts, tokens),
+            false => reply,
+        })
+    }
+}
+
+fn parts_of(step: &Step, name: &str) -> Vec<AssistantPart> {
+    let mut parts = Vec::new();
+    if !step.think.is_empty() {
+        parts.push(AssistantPart::Thinking(step.think.clone()));
+    }
+    if !step.say.is_empty() {
+        parts.push(AssistantPart::Text(step.say.clone()));
+    }
+    let calls = step.calls.iter().zip(0..).map(|(call, index)| ToolCall {
+        id: format!("{name}-{index}"),
+        name: call.tool.clone(),
+        arguments: call.arguments.to_string(),
+    });
+    parts.extend(calls.map(AssistantPart::ToolCall));
+    parts
+}
+
+/// The same reply, but it ends after one of these parts as soon as somebody wants that.
+fn make_way(
+    reply: ReplyStream,
+    way: MakeWay,
+    model: String,
+    parts: Vec<AssistantPart>,
+    tokens: u64,
+) -> ReplyStream {
+    let end = move |parts: Vec<AssistantPart>| {
+        let body = serde_json::value::to_raw_value(&parts).expect("it's JSON");
+        ReplyEvent::Finished(Box::new(AssistantMessage {
+            model: model.clone(),
+            parts,
+            native: Some(NativeReply {
+                api: "scripted".into(),
+                body: body.into(),
+            }),
+            stop: StopReason::made_way(),
+            usage: Some(Usage {
+                input: tokens,
+                cache_read: tokens - 100,
+                output: 5,
+                cost: Some(Cost {
+                    nanos: 10_000_000,
+                    unit: CostUnit::CopilotAiCredit,
+                    is_estimate: true,
+                }),
+                ..Usage::default()
+            }),
+        }))
+    };
+    let start = (Some(reply), Vec::new());
+    let reply = stream::unfold(start, move |(reply, mut arrived)| {
+        let (way, parts, end) = (way.clone(), parts.clone(), end.clone());
+        async move {
+            let mut reply = reply?;
+            let is_finished = !arrived.is_empty() && parts.starts_with(&arrived);
+            select! {
+                biased;
+                () = is_wanted(&way), if is_finished => Some((Ok(end(arrived)), (None, Vec::new()))),
+                event = reply.next() => {
+                    let event = event?;
+                    if let Ok(event) = &event {
+                        add(&mut arrived, event);
+                    }
+                    Some((event, (Some(reply), arrived)))
+                }
+            }
+        }
+    });
+    reply.boxed()
+}
+
+async fn is_wanted(way: &MakeWay) {
+    if !way.is_wanted() {
+        way.changes_from(false).await;
+    }
+}
+
+fn add(parts: &mut Vec<AssistantPart>, event: &ReplyEvent) {
+    match (event, parts.last_mut()) {
+        (ReplyEvent::Text(piece), Some(AssistantPart::Text(text))) => text.push_str(piece),
+        (ReplyEvent::ToolCallArguments { json, .. }, Some(AssistantPart::ToolCall(call))) => {
+            call.arguments.push_str(json);
+        }
+        (ReplyEvent::Text(piece), _) => parts.push(AssistantPart::Text(piece.clone())),
+        (ReplyEvent::Thinking(text), _) => parts.push(AssistantPart::Thinking(text.clone())),
+        (ReplyEvent::ToolCallStarted { id, name }, _) => {
+            parts.push(AssistantPart::ToolCall(ToolCall {
+                id: id.clone(),
+                name: name.clone(),
+                arguments: String::new(),
+            }));
+        }
+        _ => {}
     }
 }
 
@@ -315,54 +423,46 @@ fn error(kind: ModelErrorKind, message: impl Into<String>) -> ModelError {
 }
 
 /// The reply, piece by piece. If it `breaks_off`, only the first half comes. As long as the file `held`
-/// exists, its end is missing.
+/// exists, its end is missing, or more than that if it can make way.
 fn write(
     model: String,
     step: Step,
-    name: &str,
+    parts: Vec<AssistantPart>,
     breaks_off: bool,
     held: Option<PathBuf>,
 ) -> ReplyStream {
-    let calls = step.calls.iter().zip(0..).map(|(call, index)| ToolCall {
-        id: format!("{name}-{index}"),
-        name: call.tool.clone(),
-        arguments: call.arguments.to_string(),
-    });
-    let calls: Vec<ToolCall> = calls.collect();
-
     let mut events = Vec::new();
-    if !step.think.is_empty() {
-        events.push(ReplyEvent::Thinking(step.think.clone()));
-    }
-    for piece in split(&step.say, step.pieces) {
-        events.push(ReplyEvent::Text(piece));
-    }
-    for call in &calls {
-        let (id, name) = (call.id.clone(), call.name.clone());
-        events.push(ReplyEvent::ToolCallStarted { id, name });
-        for json in split(&call.arguments, 2) {
-            let id = call.id.clone();
-            events.push(ReplyEvent::ToolCallArguments { id, json });
+    for part in &parts {
+        match part {
+            AssistantPart::Thinking(text) => events.push(ReplyEvent::Thinking(text.clone())),
+            AssistantPart::Text(text) => {
+                events.extend(split(text, step.pieces).into_iter().map(ReplyEvent::Text));
+            }
+            AssistantPart::ToolCall(call) => {
+                let (id, name) = (call.id.clone(), call.name.clone());
+                events.push(ReplyEvent::ToolCallStarted { id, name });
+                for json in split(&call.arguments, 2) {
+                    let id = call.id.clone();
+                    events.push(ReplyEvent::ToolCallArguments { id, json });
+                }
+            }
         }
     }
+    let is_text = |event: &ReplyEvent| matches!(event, ReplyEvent::Text(_));
+    let last_text = match step.makes_way {
+        true => events.iter().rposition(is_text),
+        false => None,
+    };
     let mut end = Vec::new();
     if breaks_off {
         events.truncate(events.len().div_ceil(2));
         end.push(Err(error(ModelErrorKind::Connection, "It broke off.")));
     } else if !step.hang {
-        let mut parts = Vec::new();
-        if !step.think.is_empty() {
-            parts.push(AssistantPart::Thinking(step.think));
-        }
-        if !step.say.is_empty() {
-            parts.push(AssistantPart::Text(step.say));
-        }
-        let stop = match calls.is_empty() {
+        let stop = match step.calls.is_empty() {
             _ if step.refuses => StopReason::Refusal,
             true => StopReason::EndTurn,
             false => StopReason::ToolCalls,
         };
-        parts.extend(calls.into_iter().map(AssistantPart::ToolCall));
         end.push(Ok(ReplyEvent::Finished(Box::new(AssistantMessage {
             model,
             parts,
@@ -378,25 +478,29 @@ fn write(
                         credits => credits * 1_000_000_000,
                     },
                     unit: CostUnit::CopilotAiCredit,
+                    is_estimate: false,
                 }),
                 ..Usage::default()
             }),
         }))));
     }
+    let rest = events.split_off(last_text.map_or(events.len(), |at| at.min(events.len())));
     let pause = Duration::from_millis(step.pause);
-    let pieces = stream::iter(events).then(move |event| async move {
-        if !pause.is_zero() {
-            sleep(pause).await;
-        }
-        Ok(event)
-    });
-    let end = stream::once(async move {
+    let slowly = move |events: Vec<ReplyEvent>| {
+        stream::iter(events).then(move |event| async move {
+            if !pause.is_zero() {
+                sleep(pause).await;
+            }
+            Ok(event)
+        })
+    };
+    let rest = stream::once(async move {
         while held.as_ref().is_some_and(|file| file.exists()) {
             sleep(Duration::from_millis(10)).await;
         }
-        stream::iter(end)
+        slowly(rest).chain(stream::iter(end))
     });
-    let pieces = pieces.chain(end.flatten());
+    let pieces = slowly(events).chain(rest.flatten());
     match step.hang {
         true => pieces.chain(stream::pending()).boxed(),
         false => pieces.boxed(),

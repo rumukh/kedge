@@ -24,12 +24,13 @@ use super::{
     record::{Stretch, StretchReason},
     retell::retell,
     said::{Said, is_among, is_prompt, keep_question},
-    state::{Counted, Measured, State},
+    state::{Counted, Measured, State, lose_originals, made_way},
     words::{self, Older},
 };
 use crate::{
     id::ExecutionId,
     message::{AssistantMessage, AssistantPart, Message, Part, Usage, UserMessage},
+    model::Expected,
     time::Timestamp,
     tool::ToolSpec,
 };
@@ -125,7 +126,7 @@ pub(super) fn plan(state: &State, setup: &Setup, trust: &Trust, now: Timestamp) 
     };
     if trouble.repair {
         let mut material = accepted(state);
-        if state.refused.is_none() {
+        if state.refused().is_none() {
             material.history = plain(&material.history);
         }
         return start(StretchReason::Repair, material);
@@ -187,6 +188,17 @@ impl Material {
         messages.map(|(place, _)| place).collect()
     }
 
+    /// The newest models only get to see a thought if nothing before it has changed. But if a reply had to
+    /// make way and no model has gone on from there yet, that may be all there is of it. So this says in
+    /// words what it was.
+    fn tell_last_thoughts(&mut self, state: &State) {
+        lose_originals(&mut self.history);
+        // They're in there only once, because whoever says it takes out the originals.
+        let thoughts = words::last_thoughts(made_way(&state.history).map(|(_, reply)| reply));
+        let note = thoughts.map(|it| Arc::new(Message::User(it)));
+        self.history.extend(note);
+    }
+
     /// See [`cut`].
     fn cut(&mut self, room: u64) {
         let places = self.places_against();
@@ -196,14 +208,14 @@ impl Material {
     }
 }
 
-/// The history without what a model has refused. A fresh stretch never has it, because the model
+/// The history without what the model has refused. A fresh stretch never has it, because the model
 /// could refuse everything else, too.
 fn accepted(state: &State) -> Material {
     let history = &state.history;
     let summary = state.stretch.as_ref().and_then(|head| head.summary);
     let against = state.against.iter().filter_map(|place| history.get(*place));
     let against = against.cloned().collect();
-    let Some(refused) = &state.refused else {
+    let Some(refused) = state.refused() else {
         return Material {
             history: history.clone(),
             against,
@@ -213,20 +225,25 @@ fn accepted(state: &State) -> Material {
         };
     };
     let mut kept = history[..refused.messages.start].to_vec();
+    let removed = history[refused.messages.clone()].iter();
     // The last calls are still there and need results.
-    let results = history[refused.messages.clone()].iter();
-    let mut images = 0;
+    let results = removed.clone();
+    let (mut cleared, mut images) = (0, 0);
     kept.extend(results.map_while(|message| match &**message {
         Message::ToolResult(result) => {
+            let left = words::without_output(&result.parts);
+            cleared += u32::from(left == words::OUTPUT_REFUSED);
             images += text_size(&result.parts).1 as u32;
             let mut result = result.clone();
-            result.parts = vec![Part::Text(words::OUTPUT_REFUSED.into())];
+            result.parts = vec![Part::Text(left.into())];
             Some(Arc::new(Message::ToolResult(result)))
         }
         _ => None,
     }));
-    let cleared = (kept.len() - refused.messages.start) as u32;
     kept.push(Arc::new(Message::User(words::note(words::REFUSED))));
+    // This belongs to the reply before it, which stays.
+    let is_thought = |message: &&Arc<Message>| matches!(&***message, Message::User(it) if words::is_last_thoughts(it));
+    kept.extend(removed.filter(is_thought).cloned());
     // What the model said to it, and the results of calls that never ran.
     let is_answer = |message: &&Arc<Message>| !matches!(&***message, Message::User(_));
     let rest = history[refused.messages.end..].iter();
@@ -351,9 +368,10 @@ fn stretch(
     state: &State,
     setup: &Setup,
     why: StretchReason,
-    material: Material,
+    mut material: Material,
     summary: Option<Usage>,
 ) -> Stretch {
+    material.tell_last_thoughts(state);
     let mut carried = state.carried.clone();
     carried.trouble.repair = false;
     carried.since = state.unseen_since();
@@ -573,6 +591,16 @@ pub(super) fn size(state: &State) -> u64 {
     known + (new as f64 * ratio(state)) as u64
 }
 
+/// See [`ModelRequest::expected`](crate::model::ModelRequest::expected).
+pub(super) fn expected(state: &State, now: Timestamp) -> Expected {
+    let input = size(state);
+    let known = state.measured.as_ref().filter(|_| is_cached(state, now));
+    Expected {
+        input,
+        cached: known.map_or(0, |known| known.tokens.min(input)),
+    }
+}
+
 pub(super) fn context_use(state: &State, setup: &Setup) -> ContextUse {
     ContextUse {
         used: used(state, setup),
@@ -714,7 +742,7 @@ fn to_summarise(
     material: &Material,
 ) -> Vec<Arc<Message>> {
     let model = &state.carried.model;
-    let is_accepted = state.carried.trouble.too_long == 0 && state.refused.is_none();
+    let is_accepted = state.carried.trouble.too_long == 0 && state.refused().is_none();
     let is_cached = !is_forgotten(state, now, model.cache_minutes.unwrap_or(HOUR));
     let last = state.measured.as_ref();
     let last = last.filter(|_| is_accepted && is_cached);
@@ -798,7 +826,11 @@ fn plain(history: &[Arc<Message>]) -> Vec<Arc<Message>> {
         .collect()
 }
 
-fn without_original(message: &Arc<Message>) -> Arc<Message> {
+/// If the model had only been thinking when it had to [make way](StopReason::made_way), nothing is
+/// left that it could read, and it doesn't get that reply any more. For people, it stays.
+///
+/// [`StopReason::made_way`]: crate::message::StopReason::made_way
+pub(super) fn without_original(message: &Arc<Message>) -> Arc<Message> {
     match &**message {
         Message::Assistant(reply) if reply.native.is_some() => {
             Arc::new(Message::Assistant(AssistantMessage {

@@ -15,9 +15,11 @@ use serde_json::{
 use super::{
     Api, Bill, Input, Progress, ReadReply, Sorted,
     effort::Efforts,
+    half_known,
     history::{Entry, ImageUrl, Piece, entries},
     lenient, object, parse,
     parts::Parts,
+    sealed_tokens,
 };
 use crate::error::Complaint;
 
@@ -226,6 +228,8 @@ pub(super) struct Reader {
     fields: Map<String, Value>,
     /// The calls by their index, each with its number among the parts.
     calls: BTreeMap<u64, (usize, Map<String, Value>)>,
+    /// How many of them are complete, and the fields as they were then. That's marked in `parts`.
+    complete: (usize, Map<String, Value>),
     parts: Parts,
     usage: Option<Counters>,
     cost: Option<Cost>,
@@ -239,6 +243,7 @@ impl Reader {
             model,
             fields: Map::new(),
             calls: BTreeMap::new(),
+            complete: (0, Map::new()),
             parts: Parts::default(),
             usage: None,
             cost: None,
@@ -290,6 +295,48 @@ impl Reader {
         }
     }
 
+    /// Nothing says that a piece is complete. But nothing can follow in a call when its arguments are.
+    /// By then, there's also what seals the thought before it.
+    fn look_at_calls(&mut self) {
+        let mut open = self.calls.values().skip(self.complete.0);
+        let is_complete = |(call, _): &(usize, Map<String, Value>)| {
+            let arguments = self.parts.arguments_of(*call);
+            arguments.ends_with('}') && serde_json::from_str::<&RawValue>(arguments).is_ok()
+        };
+        if self.calls.len() > self.complete.0 && open.all(is_complete) {
+            self.complete = (self.calls.len(), self.fields.clone());
+            self.parts.mark();
+        }
+    }
+
+    /// The message as it has to go back. Without any content, a server may refuse it.
+    fn message(
+        mut fields: Map<String, Value>,
+        calls: impl IntoIterator<Item = (usize, Map<String, Value>)>,
+        parts: &[AssistantPart],
+    ) -> Option<NativeReply> {
+        let calls = calls.into_iter().map(|(call, mut fields)| {
+            if let Some(AssistantPart::ToolCall(call)) = parts.get(call) {
+                fields["function"]["arguments"] = object(&call.arguments).get().into();
+            }
+            Value::Object(fields)
+        });
+        let calls: Vec<_> = calls.collect();
+        if calls.is_empty() && fields.values().all(|value| value == "") {
+            return None;
+        }
+        fields.insert("role".into(), "assistant".into());
+        fields.entry("content").or_insert(Value::Null);
+        if !calls.is_empty() {
+            fields.insert("tool_calls".into(), calls.into());
+        }
+        let body = to_raw_value(&fields).ok()?;
+        Some(NativeReply {
+            api: Api::ChatCompletions.name().into(),
+            body: body.into(),
+        })
+    }
+
     fn stop(&mut self, reason: String) {
         self.stop = Some(match reason.as_str() {
             "length" => StopReason::OutputLimit,
@@ -328,6 +375,7 @@ impl ReadReply for Reader {
                     (_, value) => self.field(name, value, shown),
                 }
             }
+            self.look_at_calls();
             if let Some(reason) = choice.finish_reason {
                 self.stop(reason);
             }
@@ -345,28 +393,10 @@ impl ReadReply for Reader {
 
     fn finish(self: Box<Self>, shown: &mut Vec<ReplyEvent>) -> AssistantMessage {
         let parts = self.parts.finish(shown);
-        let mut message = self.fields;
-        // A server may refuse a message without any content.
-        let is_empty = self.calls.is_empty() && message.values().all(|value| value == "");
-        message.insert("role".into(), "assistant".into());
-        message.entry("content").or_insert(Value::Null);
-        if !self.calls.is_empty() {
-            let calls = self.calls.into_values().map(|(call, mut fields)| {
-                if let Some(AssistantPart::ToolCall(call)) = parts.get(call) {
-                    fields["function"]["arguments"] = object(&call.arguments).get().into();
-                }
-                Value::Object(fields)
-            });
-            message.insert("tool_calls".into(), calls.collect());
-        }
-        let body = to_raw_value(&message).ok().filter(|_| !is_empty);
         AssistantMessage {
             model: self.model,
+            native: Self::message(self.fields, self.calls.into_values(), &parts),
             parts,
-            native: body.map(|body| NativeReply {
-                api: Api::ChatCompletions.name().into(),
-                body: body.into(),
-            }),
             stop: self.stop.unwrap_or(StopReason::EndTurn),
             usage: self
                 .usage
@@ -381,6 +411,36 @@ impl ReadReply for Reader {
                     output: usage.completion_tokens,
                     cost: self.cost,
                 }),
+        }
+    }
+
+    /// Only calls count, because of anything else, nobody can say when it's complete. So whatever comes
+    /// between two of them belongs to the second one.
+    fn begun(&self) -> usize {
+        match self.parts.is_at_mark() {
+            true => self.complete.0,
+            false => self.calls.len().max(self.complete.0 + 1),
+        }
+    }
+
+    fn finished(&self) -> usize {
+        self.complete.0
+    }
+
+    fn make_way(mut self: Box<Self>) -> AssistantMessage {
+        self.parts.back_to_mark();
+        let (count, fields) = self.complete;
+        let sealed = fields.get("reasoning_opaque").and_then(Value::as_str);
+        let thought = sealed.map_or(0, |sealed| sealed_tokens(sealed.len(), 1_000, 3.5));
+        let output = thought + self.parts.tokens(3.6);
+        let parts = self.parts.finish(&mut Vec::new());
+        let calls = self.calls.into_values().take(count);
+        AssistantMessage {
+            model: self.model,
+            native: Self::message(fields, calls, &parts),
+            parts,
+            stop: StopReason::made_way(),
+            usage: Some(half_known(None, output)),
         }
     }
 }

@@ -15,11 +15,18 @@ use serde_json::{
 use super::{
     Api, Bill, Input, Progress, ReadReply, Sorted, Transformation, check_thoughts,
     effort::{Change, Efforts},
+    half_known,
     history::{Entry, Image, Piece, entries, note},
     lenient, object, parse,
     parts::Parts,
+    sealed_tokens,
 };
 use crate::error::Complaint;
+
+/// For the user. What the server says about this is for people who copy models.
+const NO_THOUGHTS: &str = "Claude doesn't say what it has thought, and this looked like a question \
+     about that. Ask about its results in other words, for example \u{201c}Which files are \
+     wrong?\u{201d} instead of \u{201c}What have you worked out so far?\u{201d}";
 
 #[derive(Serialize)]
 struct Body<'a> {
@@ -340,6 +347,7 @@ struct Delta {
 
 #[derive(Deserialize)]
 struct StopDetails {
+    category: Option<String>,
     explanation: Option<String>,
 }
 
@@ -354,7 +362,11 @@ struct Counters {
 pub(super) struct Reader {
     model: String,
     strict: bool,
+    /// See [`Model::keeps_thoughts`](crate::Model::keeps_thoughts).
+    keeps_thoughts: bool,
     blocks: BTreeMap<usize, OpenBlock>,
+    /// So many of them are complete, and that's marked in `parts`.
+    complete: usize,
     parts: Parts,
     usage: Counters,
     cost: Option<Cost>,
@@ -367,14 +379,30 @@ struct OpenBlock {
     fields: Map<String, Value>,
     /// For a tool call, its number among the parts and its arguments.
     call: Option<(usize, String)>,
+    is_complete: bool,
+}
+
+impl OpenBlock {
+    fn field(&self, name: &str) -> &str {
+        self.fields
+            .get(name)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    }
+
+    fn is_thought(&self) -> bool {
+        self.field("type").ends_with("thinking")
+    }
 }
 
 impl Reader {
-    pub fn new(model: String, strict: bool) -> Self {
+    pub fn new(model: String, strict: bool, keeps_thoughts: bool) -> Self {
         Self {
             model,
             strict,
+            keeps_thoughts,
             blocks: BTreeMap::new(),
+            complete: 0,
             parts: Parts::default(),
             usage: Counters::default(),
             cost: None,
@@ -398,7 +426,23 @@ impl Reader {
             "redacted_thinking" => {}
             other => tracing::debug!(block = other, "unknown block"),
         }
-        self.blocks.insert(index, OpenBlock { fields, call });
+        let block = OpenBlock {
+            fields,
+            call,
+            is_complete: false,
+        };
+        self.blocks.insert(index, block);
+    }
+
+    /// Only now, a thought has its signature. Without that, no server takes it back.
+    fn end(&mut self, index: usize) {
+        if let Some(block) = self.blocks.get_mut(&index) {
+            block.is_complete = true;
+        }
+        if self.blocks.values().all(|block| block.is_complete) {
+            self.complete = self.blocks.len();
+            self.parts.mark();
+        }
     }
 
     fn piece(&mut self, index: usize, delta: Delta, shown: &mut Vec<ReplyEvent>) {
@@ -439,7 +483,20 @@ impl Reader {
         known.output_tokens = output_tokens.or(known.output_tokens);
     }
 
-    fn stop(&mut self, reason: String, details: Option<StopDetails>, shown: &mut Vec<ReplyEvent>) {
+    fn usage(&self) -> Option<Usage> {
+        let cached = self.usage.cache_read_input_tokens.unwrap_or(0);
+        let written = self.usage.cache_creation_input_tokens.unwrap_or(0);
+        Some(Usage {
+            // Claude counts only what comes after the cached part.
+            input: self.usage.input_tokens? + cached + written,
+            cache_read: cached,
+            cache_write: written,
+            output: self.usage.output_tokens.unwrap_or(0),
+            cost: self.cost,
+        })
+    }
+
+    fn stop(&mut self, reason: String, details: Option<StopDetails>) {
         self.stop = Some(match reason.as_str() {
             "tool_use" | "end_turn" | "stop_sequence" if self.parts.has_calls() => {
                 StopReason::ToolCalls
@@ -449,11 +506,16 @@ impl Reader {
             "refusal" => StopReason::Refusal,
             _ => StopReason::Other(reason),
         });
-        if self.stop == Some(StopReason::Refusal)
-            && let Some(explanation) = details.and_then(|details| details.explanation)
-        {
+        let details = details.filter(|_| self.stop == Some(StopReason::Refusal));
+        let explanation = details.and_then(|details| match details.category.as_deref() {
+            Some("reasoning_extraction") => Some(NO_THOUGHTS.to_owned()),
+            _ => details.explanation,
+        });
+        if let Some(explanation) = explanation {
+            // Nobody hears this before the end of the reply. If the loop asks again without what Claude
+            // didn't like, nobody has to read it at all.
             self.parts.new_paragraph();
-            self.parts.text(&explanation, shown);
+            self.parts.text(&explanation, &mut Vec::new());
         }
     }
 }
@@ -496,12 +558,13 @@ impl ReadReply for Reader {
                 if let Some(delta) = event.delta
                     && let Some(reason) = delta.stop_reason
                 {
-                    self.stop(reason, delta.stop_details, shown);
+                    self.stop(reason, delta.stop_details);
                 }
             }
             "message_stop" => self.ended = true,
             "error" => return Err(Complaint::from_stream(&parse(data)?).into_error()),
-            "content_block_stop" | "ping" => {}
+            "content_block_stop" => self.end(event.index),
+            "ping" => {}
             other => tracing::debug!(event = other, "unknown event"),
         }
         Ok(())
@@ -516,28 +579,55 @@ impl ReadReply for Reader {
     }
 
     fn finish(self: Box<Self>, shown: &mut Vec<ReplyEvent>) -> AssistantMessage {
-        let blocks: Vec<_> = self.blocks.into_values().collect();
-        let body = to_raw_value(&blocks).ok();
-        let cached = self.usage.cache_read_input_tokens.unwrap_or(0);
-        let written = self.usage.cache_creation_input_tokens.unwrap_or(0);
         AssistantMessage {
+            usage: self.usage(),
+            native: native(self.blocks.into_values()),
             model: self.model,
             parts: self.parts.finish(shown),
-            native: body.map(|body| NativeReply {
-                api: Api::Messages.name().into(),
-                body: body.into(),
-            }),
             stop: self.stop.unwrap_or(StopReason::EndTurn),
-            usage: self.usage.input_tokens.map(|fresh| Usage {
-                // Claude counts only what comes after the cached part.
-                input: fresh + cached + written,
-                cache_read: cached,
-                cache_write: written,
-                output: self.usage.output_tokens.unwrap_or(0),
-                cost: self.cost,
-            }),
         }
     }
+
+    fn begun(&self) -> usize {
+        self.blocks.len()
+    }
+
+    fn finished(&self) -> usize {
+        let mut complete = self.blocks.values().take(self.complete);
+        match self.keeps_thoughts || complete.any(|block| !block.is_thought()) {
+            true => self.complete,
+            false => 0,
+        }
+    }
+
+    fn make_way(mut self: Box<Self>) -> AssistantMessage {
+        self.parts.back_to_mark();
+        let told = self.usage();
+        let blocks: Vec<_> = self.blocks.into_values().take(self.complete).collect();
+        let thoughts = blocks.iter().filter(|block| block.is_thought());
+        let thoughts = thoughts.map(|block| {
+            // One of them for a thought that people may read, and the other one for all others.
+            let sealed = block.field("signature").len() + block.field("data").len();
+            sealed_tokens(sealed, 1_200, 2.4)
+        });
+        let output = thoughts.sum::<u64>() + self.parts.tokens(2.3);
+        AssistantMessage {
+            model: self.model,
+            parts: self.parts.finish(&mut Vec::new()),
+            native: native(blocks),
+            stop: StopReason::made_way(),
+            usage: Some(half_known(told, output)),
+        }
+    }
+}
+
+fn native(blocks: impl IntoIterator<Item = OpenBlock>) -> Option<NativeReply> {
+    let blocks: Vec<_> = blocks.into_iter().collect();
+    let body = to_raw_value(&blocks).ok()?;
+    Some(NativeReply {
+        api: Api::Messages.name().into(),
+        body: body.into(),
+    })
 }
 
 impl Serialize for OpenBlock {

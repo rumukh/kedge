@@ -1452,6 +1452,7 @@ fn usage(used: &event::Usage) -> message::Usage {
         cost: cost.map(|nanos| Cost {
             nanos: nanos.0,
             unit: CostUnit::CopilotAiCredit,
+            is_estimate: false,
         }),
     }
 }

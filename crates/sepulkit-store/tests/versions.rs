@@ -157,15 +157,42 @@ impl Player {
         if thinks {
             self.stream(request, [ReplyEvent::Thinking("Let me".into())]);
         }
+        self.finish(request, parts, native, StopReason::Other("pause".into()));
+    }
+
+    /// The model was still at work when somebody had something new to say, and has finished this until
+    /// then.
+    fn make_way(&mut self, parts: Vec<AssistantPart>, native: &str, words: &str) {
+        let (request, _) = self.ask();
+        self.stream(request, [ReplyEvent::Thinking("It's".into())]);
+        let number = words.len() as u128;
+        self.prompt(number, vec![text(words)], Delivery::Steer);
+        let is_wanted = |action: &Action| match action {
+            Action::MakeWay { id, is_wanted } => *id == request && *is_wanted,
+            _ => false,
+        };
+        assert!(self.actions.iter().any(is_wanted));
+        self.finish(request, parts, Some(native), StopReason::made_way());
+        self.advise(&[]);
+    }
+
+    fn finish(
+        &mut self,
+        request: RequestId,
+        parts: Vec<AssistantPart>,
+        native: Option<&str>,
+        stop: StopReason,
+    ) {
         let native = native.map(|body| NativeReply {
             api: "anthropic-messages".into(),
             body: Arc::from(RawValue::from_string(body.into()).unwrap()),
         });
+        let is_estimate = stop.is_made_way();
         let reply = AssistantMessage {
-            model: "claude-haiku-5.5".into(),
+            model: self.session.agent().model().model.clone(),
             parts,
             native,
-            stop: StopReason::Other("pause".into()),
+            stop,
             usage: Some(Usage {
                 input: 1_000,
                 cache_read: 900,
@@ -174,6 +201,7 @@ impl Player {
                 cost: Some(Cost {
                     nanos: 5,
                     unit: CostUnit::CopilotAiCredit,
+                    is_estimate,
                 }),
             }),
         };
@@ -442,6 +470,21 @@ fn write_everything(folder: &Path) -> Vec<String> {
     // The server doesn't take all of it, so it starts over with less. Extensions aren't asked again,
     // because the model hasn't seen yet what they've said, so it still gets that.
     player.fail(ModelErrorKind::InputTooLong);
+
+    // It's still thinking when the user wants to know how far it is. It doesn't talk about its thoughts,
+    // so it only gets what people can read of this one. The next one stays as it was.
+    let thinks = |text: &str| AssistantPart::Thinking(text.into());
+    let native = r#"[{"type":"thinking","signature":"c2U="}]"#;
+    player.make_way(vec![thinks("It's in a.rs.")], native, "So far?");
+    let (request, _) = player.ask();
+    player.finish(request, vec![says("No.")], Some("[]"), StopReason::Refusal);
+    let native = r#"[{"type":"thinking","signature":"Zy8="}, {"input":{"path":"\u0061"}}]"#;
+    let parts = vec![
+        thinks("It's in b.rs."),
+        calls("read", r#"{"path":"\u0061"}"#),
+    ];
+    player.make_way(parts, native, "In b.rs?");
+
     let (request, sent) = player.ask();
     player.actions.push(Action::Ask {
         id: request,
@@ -653,7 +696,7 @@ fn a_file_of_a_newer_version_opens_and_keeps_what_it_has() {
     let store = Store::open(folder.path(), Duration::from_secs(5)).unwrap();
     let reader = store.read(SESSION).unwrap();
     let heads = reader.heads(None, 10).unwrap();
-    assert_eq!(heads.len(), 5);
+    assert_eq!(heads.len(), 7);
     let head = heads.iter().find(|head| head.id == id(1)).unwrap();
     assert_eq!(head.ended.as_ref().unwrap().end, TurnEnd::Completed);
     let first = reader.turn(id(1)).unwrap().unwrap();
@@ -717,6 +760,17 @@ fn the_written_session_has_everything_in_it() {
         panic!("{:#?}", third.items);
     };
     assert_eq!((picture.at, &*picture.address), (length, "out/a.png"));
+
+    // Two of them had to make way for the next one, and people still see all that was finished.
+    for (number, text) in [(5, "It's in a.rs."), (7, "It's in b.rs.")] {
+        let turn = reader.turn(id(number)).unwrap().unwrap();
+        assert_eq!(turn.head.ended.unwrap().end, TurnEnd::Steered);
+        assert!(turn.head.usage.cost.unwrap().is_estimate);
+        let is_thought =
+            |item: &Item| matches!(item, Item::Thinking { text: it, .. } if it == text);
+        assert!(turn.items.iter().any(is_thought), "{:#?}", turn.items);
+    }
+    assert!(reader.cost().unwrap().unwrap().all.is_estimate);
 
     let log = reader.log(1).unwrap();
     let is_failure = |record: &Record| match record {

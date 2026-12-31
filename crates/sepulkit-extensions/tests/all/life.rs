@@ -1240,7 +1240,8 @@ export default extension({
       async run({ days }) {
         const all = await costs({ days });
         const text = all.map((cost) => {
-          return `${cost.model} ${cost.credits + cost.cacheCredits} ${cost.project}`;
+          const about = cost.isEstimate ? "~" : "";
+          return `${cost.model} ${about}${cost.credits + cost.cacheCredits} ${cost.project}`;
         });
         return text.join(", ");
       },
@@ -1251,11 +1252,11 @@ export default extension({
       const cost = { model: "m", credits: 2, project: "/shop", session: "s" };
       const day = 86_400_000;
       fake.costs = [
-        { ...cost, time: Date.now() - 2 * day, cacheCredits: 1 },
+        { ...cost, time: Date.now() - 2 * day, cacheCredits: 1, isEstimate: true },
         { ...cost, time: Date.now(), model: "n" },
       ];
       assertEqual(await call("sum", { days: 1 }), "n 2 /shop");
-      assertEqual(await call("sum", { days: 3 }), "n 2 /shop, m 3 /shop");
+      assertEqual(await call("sum", { days: 3 }), "n 2 /shop, m ~3 /shop");
     },
   },
 });
@@ -1284,6 +1285,7 @@ export default extension({
         time: now - days * 24 * 60 * 60 * 1_000,
         model: "large".into(),
         credits,
+        is_estimate: days == 5,
         cache_credits: 0.5,
         project: "C:/shop".into(),
         session: "1".into(),
@@ -1293,7 +1295,7 @@ export default extension({
     for days in [7, 366] {
         sums.push(session.ok("costs.sum", json!({ "days": days })).await);
     }
-    let week = "large 0.75 C:/shop, large 3.5 C:/shop";
+    let week = "large 0.75 C:/shop, large ~3.5 C:/shop";
     assert_eq!(sums, [week, &format!("{week}, large 7.5 C:/shop")]);
     for days in [0, -1, 367] {
         let problem = session.err("costs.sum", json!({ "days": days })).await;

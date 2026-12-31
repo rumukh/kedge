@@ -18,15 +18,15 @@ use sepulkit_core::{
     blob::BlobId,
     id::{ExecutionId, PromptId, RequestId, SessionId},
     message::{
-        AssistantMessage, AssistantPart, Author, Part, Picture, StopReason, ToolCall, Usage,
-        UserMessage,
+        AssistantMessage, AssistantPart, Author, Cost, CostUnit, NativeReply, Part, Picture,
+        StopReason, ToolCall, Usage, UserMessage,
     },
     model::{ModelError, ModelErrorKind, ReplyEvent},
     time::Timestamp,
     tool::{Background, CallCheck, ToolOutcome, ToolSpec},
 };
 use sepulkit_host::show::{Show, active_turn, turn};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use uuid::Uuid;
 
 /// SplitMix64. Good enough, and a seed always leads to the same conversation.
@@ -163,7 +163,8 @@ impl Conversation {
                 Action::Consult { id, .. } => self.consulting = Some(id),
                 Action::Check(work) => self.checking.push(work.call),
                 Action::Run(work) => self.running.push(work.call),
-                Action::Cancel { .. }
+                Action::MakeWay { .. }
+                | Action::Cancel { .. }
                 | Action::Detach { .. }
                 | Action::EndBackground { .. }
                 | Action::Wake { .. }
@@ -575,18 +576,29 @@ impl Conversation {
         let stop = match self.dice.below(12) {
             0 => StopReason::Refusal,
             1 => StopReason::OutputLimit,
+            // Maybe for a prompt that isn't there any more.
+            2 => StopReason::made_way(),
             _ if parts.iter().any(is_call) => StopReason::ToolCalls,
             _ => StopReason::EndTurn,
         };
+        let native = stop.is_made_way().then(|| NativeReply {
+            api: "fake".into(),
+            body: RawValue::from_string("[]".into()).unwrap().into(),
+        });
         let usage = Usage {
             input: 100 + self.dice.roll() % 1_000,
             output: self.dice.roll() % 1_000,
+            cost: stop.is_made_way().then_some(Cost {
+                nanos: 7,
+                unit: CostUnit::CopilotAiCredit,
+                is_estimate: true,
+            }),
             ..Usage::default()
         };
         AssistantMessage {
             model: "m".into(),
             parts,
-            native: None,
+            native,
             stop,
             usage: (!self.dice.one_in(5)).then_some(usage),
         }

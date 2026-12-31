@@ -17,7 +17,7 @@ use sepulkit_core::{
     agent::{Input, Moment, Work},
     id::{ExecutionId, RequestId},
     message::{Part, Picture},
-    model::{ModelError, ModelErrorKind, ModelProvider, ModelRequest, ReplyEvent},
+    model::{MakeWay, ModelError, ModelErrorKind, ModelProvider, ModelRequest, ReplyEvent},
     tool::{ToolContext, ToolOutcome, Workplace},
 };
 use sepulkit_extensions as extensions;
@@ -33,11 +33,28 @@ use crate::{extensions as desk, host::Host, sessions::Inbox};
 const LIVE_OUTPUT: usize = 8_000;
 
 /// A question to a model or to extensions. Dropping it cancels that.
-pub struct Asking(AbortHandle);
+pub struct Asking {
+    task: AbortHandle,
+    /// Only for the reply of a model.
+    way: MakeWay,
+}
+
+impl Asking {
+    pub fn make_way(&self, is_wanted: bool) {
+        self.way.set(is_wanted);
+    }
+}
+
+impl From<AbortHandle> for Asking {
+    fn from(task: AbortHandle) -> Self {
+        let way = MakeWay::default();
+        Self { task, way }
+    }
+}
 
 impl Drop for Asking {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 
@@ -52,7 +69,10 @@ pub fn ask(
 ) -> Asking {
     let models = host.models.clone();
     let mut pictures = Pictures::new(folder, host.store.blobs());
+    let way = MakeWay::default();
+    let wanted = way.clone();
     let task = host.work.spawn(async move {
+        let question = (question, wanted);
         let relayed = relay(&*models, request, question, &mut pictures, &reports);
         let relayed = AssertUnwindSafe(relayed).catch_unwind();
         let error = match cancel.run_until_cancelled(relayed).await {
@@ -68,13 +88,16 @@ pub fn ask(
         be_silent_if_ending();
         reports.send(Job::Report(Input::ReplyFailed { request, error }));
     });
-    Asking(task.abort_handle())
+    Asking {
+        task: task.abort_handle(),
+        way,
+    }
 }
 
 async fn relay(
     models: &dyn ModelProvider,
     request: RequestId,
-    question: ModelRequest,
+    (question, way): (ModelRequest, MakeWay),
     pictures: &mut Pictures,
     reports: &Inbox,
 ) -> Result<(), ModelError> {
@@ -90,7 +113,7 @@ async fn relay(
             }));
         }
     };
-    let mut reply = models.reply(question).await?;
+    let mut reply = models.reply(question, way).await?;
     while let Some(event) = reply.next().await {
         let event = match event? {
             // It goes on after its pictures. So they have to be there before the rest of it.
@@ -144,7 +167,7 @@ pub fn refresh(
     let models = host.models.clone();
     let task = host.work.spawn(async move {
         let asked = async {
-            let mut reply = models.reply(question).await?;
+            let mut reply = models.reply(question, MakeWay::default()).await?;
             while let Some(event) = reply.next().await {
                 if let ReplyEvent::Finished(reply) = event? {
                     return Ok(reply.usage.unwrap_or_default());
@@ -172,7 +195,7 @@ pub fn refresh(
         }
         reports.send(Job::Report(Input::Refreshed { request, result }));
     });
-    Asking(task.abort_handle())
+    task.abort_handle().into()
 }
 
 /// Asks extensions whether they have something to say.
@@ -205,7 +228,7 @@ pub fn consult(
             news,
         });
     });
-    Asking(task.abort_handle())
+    task.abort_handle().into()
 }
 
 pub fn check(

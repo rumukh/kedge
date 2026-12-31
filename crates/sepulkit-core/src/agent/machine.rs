@@ -29,7 +29,7 @@ use super::{
     reply::{Draft, Settled},
     state::{
         About, EndsEarly, InBackground, KnownPrompt, Left, Phase, PlannedCall, RunningTurn, State,
-        ends_early, tool_calls,
+        ends_early, made_way, tool_calls,
     },
     turn::{Call, CallState, Item},
     words,
@@ -40,7 +40,7 @@ use crate::{
         AssistantMessage, AssistantPart, Author, Message, Part, Picture, StopReason, ToolCall,
         Usage, UserMessage,
     },
-    model::{Asked, ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
+    model::{Asked, Expected, ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
     tool::{Background, CallCheck, ToolOutcome},
 };
@@ -85,6 +85,12 @@ struct Live {
     allows_all: Option<Option<GrantId>>,
     refreshing: Option<RequestId>,
     asking: Option<Asking>,
+    /// Models whose server doesn't take back a reply that has made way. So theirs always come to their
+    /// end.
+    whole: HashSet<String>,
+    /// The server of this one has just rejected a request with such a reply. If it takes the same request
+    /// without that, that was the reason.
+    suspected: Option<String>,
     work: HashMap<ExecutionId, Progress>,
     /// Which works have to end, and why. See [`Input::Halt`].
     halted: BTreeMap<PromptId, String>,
@@ -100,6 +106,8 @@ struct Live {
 struct Asking {
     purpose: Purpose,
     draft: Draft,
+    /// Whether the reply knows that it has to [make way](Action::MakeWay). `None` if it never does.
+    makes_way: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -964,9 +972,19 @@ impl Agent {
                 let Some(asking) = self.live.asking.take() else {
                     return Taken::TooLate;
                 };
+                if asking.purpose == Purpose::Reply {
+                    let suspected = self.live.suspected.take();
+                    let is_it = |model: &String| *model == reply.model;
+                    self.live.whole.extend(suspected.filter(is_it));
+                }
                 let is_refusal = reply.stop == StopReason::Refusal;
                 match asking.purpose {
-                    Purpose::Reply if is_refusal && self.state.refused.is_some() => {
+                    Purpose::Reply if is_refusal && self.state.may_mind_way() => {
+                        fx.events.extend(asking.draft.drop_all(turn));
+                        let message = words::REFUSED_THOUGHT.to_owned();
+                        self.try_without_thought(fx, turn, message, reply.usage);
+                    }
+                    Purpose::Reply if is_refusal && self.state.refused().is_some() => {
                         self.try_without_refused(fx, turn, asking.draft, reply.usage);
                     }
                     Purpose::Reply => self.take_whole_reply(fx, turn, asking.draft, *reply),
@@ -1050,6 +1068,8 @@ impl Agent {
         let text = match too_early {
             _ if stop == StopReason::Refusal => return self.end_turn(fx, TurnEnd::Refused),
             _ if !calls.is_empty() => return,
+            // What comes next is what it has made way for.
+            _ if stop.is_made_way() => return,
             // Others may have to be asked first. Without them, nothing keeps it from ending now.
             _ if self.state.fresh.is_ending => {
                 if !self.wants_to_consult() {
@@ -1135,6 +1155,41 @@ impl Agent {
         }
     }
 
+    /// A reply has made way, and the first request after that didn't work. The server may not take it
+    /// back like that. Or it's Claude and was asked what it has found out so far: all of that is in a
+    /// thought, and it doesn't talk about those. So the model gets the same again, but its last thought
+    /// only as far as people can read it.
+    fn try_without_thought(
+        &mut self,
+        fx: &mut Effects,
+        turn: PromptId,
+        message: String,
+        usage: Option<Usage>,
+    ) {
+        let thoughts = self.last_thoughts();
+        self.save(
+            fx,
+            Record::RequestFailed {
+                failure: Failure {
+                    kind: FailureKind::Rejected,
+                    message,
+                },
+                retry_at: None,
+                usage,
+            },
+        );
+        if usage.is_some() {
+            self.show_usage(fx, turn);
+        }
+        if let Some(thoughts) = thoughts {
+            self.tell(fx, turn, None, thoughts, NoteReason::LastThought);
+        }
+    }
+
+    fn last_thoughts(&self) -> Option<UserMessage> {
+        words::last_thoughts(made_way(&self.state.history).map(|(_, reply)| reply))
+    }
+
     /// Why each call of this reply can't run.
     fn problems(&self, reply: &AssistantMessage) -> Vec<Option<String>> {
         let last = match reply.parts.last() {
@@ -1182,6 +1237,9 @@ impl Agent {
             return Taken::TooLate;
         };
         fx.events.extend(asking.draft.drop_all(turn));
+        // Then it wasn't about that.
+        let is_rejected = error.kind == ModelErrorKind::Rejected;
+        self.live.suspected.take_if(|_| is_rejected);
 
         let trouble = &self.state.carried.trouble;
         if error.kind.is_temporary() && trouble.failures < self.setup.limits.retries {
@@ -1196,6 +1254,13 @@ impl Agent {
                 },
             );
             fx.events.push(Event::Retrying { turn, failure, at });
+        } else if error.kind == ModelErrorKind::Rejected
+            && asking.purpose == Purpose::Reply
+            && self.state.may_mind_way()
+        {
+            let asked = self.state.whom.last();
+            self.live.suspected = asked.map(|asked| asked.model.clone());
+            self.try_without_thought(fx, turn, error.message, None);
         } else if error.kind == ModelErrorKind::InputTooLong && trouble.too_long < MOST_SQUEEZES {
             self.save(
                 fx,
@@ -1511,6 +1576,7 @@ impl Agent {
                 break until;
             }
         };
+        self.make_way_in_reply(fx);
         let refresh = self.refresh(fx);
         if let Some(at) = wait.into_iter().chain(refresh).min()
             && self.live.wake != Some(at)
@@ -1553,6 +1619,10 @@ impl Agent {
             }
             self.end_turn(fx, TurnEnd::Steered);
             return self.start_turn(fx, prompt);
+        }
+        if self.state.ends_with_made_way() {
+            // Whatever it was for, somebody has taken it back in the meantime.
+            self.note(fx, turn.id, words::GO_ON, NoteReason::Steered);
         }
         if self.state.fresh.is_ending {
             if self.wants_to_consult() {
@@ -1632,6 +1702,8 @@ impl Agent {
         });
         if let Some(message) = prompt.missing {
             self.fail_turn(fx, FailureKind::Missing, message);
+        } else if self.last_thoughts().is_some() {
+            self.note(fx, prompt.id, words::ABOUT_RESULTS, NoteReason::Steered);
         }
         Next::Again
     }
@@ -1642,7 +1714,9 @@ impl Agent {
             let request = asking.draft.request;
             fx.actions.push(Action::Abort { id: request });
             if asking.purpose == Purpose::Reply {
-                let model = self.state.carried.model.model.clone();
+                // The user may have chosen another one since then.
+                let asked = self.state.whom.last().map(|asked| asked.model.clone());
+                let model = asked.unwrap_or_else(|| self.state.carried.model.model.clone());
                 let (said, events) = asking.draft.cut_short(turn.id, fx.now, model);
                 fx.events.extend(events);
                 if let Some(said) = said {
@@ -1717,6 +1791,20 @@ impl Agent {
             self.end_unrun_call(fx, planned.id, CallEnd::Skipped, text);
         }
         Next::Again
+    }
+
+    /// The same for what the model is writing: it finishes the piece that it's at. Until then, somebody
+    /// may take the prompt back, and then it goes on as if nothing had happened.
+    fn make_way_in_reply(&mut self, fx: &mut Effects) {
+        let is_wanted = self.state.next_steering().is_some();
+        if let Some(asking) = &mut self.live.asking
+            && let Some(makes_way) = &mut asking.makes_way
+            && *makes_way != is_wanted
+        {
+            *makes_way = is_wanted;
+            let id = asking.draft.request;
+            fx.actions.push(Action::MakeWay { id, is_wanted });
+        }
     }
 
     /// Goes through the calls of the last reply in their order. Those that only read run side by
@@ -1906,6 +1994,16 @@ impl Agent {
     }
 
     fn ask(&mut self, fx: &mut Effects, turn: PromptId) -> Next {
+        // Most other models can't read what this one was thinking.
+        let model = &self.state.carried.model.model;
+        let replies = made_way(&self.state.history).map(|(_, reply)| reply);
+        let others = replies.filter(|reply| reply.model != *model);
+        if words::last_thoughts(others).is_some()
+            && let Some(thoughts) = self.last_thoughts()
+        {
+            self.tell(fx, turn, None, thoughts, NoteReason::LastThought);
+        }
+
         let plan = context::plan(&self.state, &self.setup, self.trust_before(), fx.now);
         let (purpose, history) = match plan {
             Plan::Ask => (Purpose::Reply, self.state.history.clone()),
@@ -1919,12 +2017,20 @@ impl Agent {
             }
         };
         let whom = self.whom(fx, purpose, &history);
-        let Some(request) = self.request(&history, &whom) else {
+        let Some(mut request) = self.request(&history, &whom) else {
             return Next::Wait(None);
         };
+        let mut whole = self.live.whole.iter().chain(&self.live.suspected);
+        let can_make_way = purpose == Purpose::Reply && !whole.any(|model| *model == request.model);
+        if can_make_way {
+            request.expected = context::expected(&self.state, fx.now);
+        }
         let id = self.ids.request(fx.now);
-        let draft = Draft::new(id);
-        self.live.asking = Some(Asking { purpose, draft });
+        self.live.asking = Some(Asking {
+            purpose,
+            draft: Draft::new(id),
+            makes_way: can_make_way.then_some(false),
+        });
         fx.actions.push(Action::Ask { id, request });
         Next::Wait(None)
     }
@@ -1973,6 +2079,7 @@ impl Agent {
             history: context::readable(history, self.state.carried.model.accepts_images),
             cache_key: self.session.to_string(),
             max_output_tokens: None,
+            expected: Expected::default(),
         })
     }
 

@@ -4,7 +4,8 @@ use std::{cell::RefCell, rc::Rc};
 
 use sepulkit_core::{
     agent::{
-        Agent, Entry, Input, KnownPrompt, ModelChoice, Output, Record, Saved, Setup, Step, Turn,
+        Action, Agent, Entry, Input, KnownPrompt, ModelChoice, Output, Record, Saved, Setup, Step,
+        Turn,
     },
     id::{ExecutionId, GrantId, PromptId, SessionId},
     message::{Part, UserMessage},
@@ -75,6 +76,10 @@ pub enum Sabotage {
     ForgetsEnds,
     /// It thinks that everything still goes on in the background after a crash.
     SeesGhosts,
+    /// What was finished of a reply that has made way is gone after a crash.
+    ForgetsThoughts,
+    /// Nobody tells a reply that it has to make way.
+    WritesOn,
 }
 
 /// A log in memory. It goes through JSON like on a real disk.
@@ -136,6 +141,15 @@ impl Memory {
                 for entry in &mut entries {
                     if let Record::TurnStarted { message, .. } = &mut entry.record {
                         message.parts.push(Part::Text(String::new()));
+                    }
+                }
+            }
+            Sabotage::ForgetsThoughts => {
+                for entry in &mut entries {
+                    if let Record::Replied { reply, .. } = &mut entry.record
+                        && reply.stop.is_made_way()
+                    {
+                        reply.native = None;
                     }
                 }
             }
@@ -225,7 +239,11 @@ impl SavedSession for MemorySession {
             }
             input => input,
         };
-        let step = self.agent.handle_for(by, now, input);
+        let mut step = self.agent.handle_for(by, now, input);
+        if self.disk.sabotage == Sabotage::WritesOn {
+            let is_told = |action: &Action| matches!(action, Action::MakeWay { .. });
+            step.output.actions.retain(|action| !is_told(action));
+        }
         self.disk.save(step)
     }
 

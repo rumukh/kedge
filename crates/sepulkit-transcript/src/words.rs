@@ -87,10 +87,15 @@ mod tests {
 
     #[test]
     fn amounts_are_short() {
-        let credits = |nanos| {
-            let unit = "copilot_ai_credit".into();
-            Cost { nanos, unit }.words()
+        let cost = |nanos, is_estimate| {
+            let cost = Cost {
+                nanos,
+                unit: "copilot_ai_credit".into(),
+                is_estimate,
+            };
+            cost.words()
         };
+        let credits = |nanos| cost(nanos, false);
         for (nanos, shown) in [
             (0, "0 credits"),
             (1_000, "less than 0.01 credits"),
@@ -102,6 +107,7 @@ mod tests {
         ] {
             assert_eq!(credits(nanos), shown);
         }
+        assert_eq!(cost(1_296_000_000, true), "about 1.3 credits");
         assert_eq!(count(1, "line", "lines"), "1 line");
         assert_eq!(count(1_234_567, "line", "lines"), "1,234,567 lines");
         assert_eq!(size(999), "999 bytes");

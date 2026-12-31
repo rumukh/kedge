@@ -131,10 +131,6 @@ async fn models_that_cannot_be_called_are_left_out() {
         ]
     );
     let efforts = ["low", "medium", "high", "xhigh", "max"].map(String::from);
-    let of_token = |nanos| Cost {
-        nanos,
-        unit: CostUnit::CopilotAiCredit,
-    };
     assert_eq!(
         models[0].info,
         ModelInfo {
@@ -152,8 +148,8 @@ async fn models_that_cannot_be_called_are_left_out() {
             cache_renews: true,
             new_effort_price: None,
             cache_prices: Some(CachePrices {
-                found: of_token(20_000),
-                forgotten: of_token(800_000),
+                found: credits(20),
+                forgotten: credits(800),
             }),
         }
     );
@@ -174,17 +170,25 @@ async fn models_that_cannot_be_called_are_left_out() {
     assert!(models[0].adaptive_thinking && !models[1].adaptive_thinking);
     let abilities = models.iter().map(|model| {
         let default = model.default_effort.as_deref();
-        (default, model.can_change_effort, model.has_cache_options)
+        let can = [
+            model.can_change_effort,
+            model.has_cache_options,
+            model.keeps_thoughts,
+        ];
+        (default, can)
     });
     assert_eq!(
         abilities.collect::<Vec<_>>(),
         [
-            (Some("medium"), true, false),
-            (None, false, false),
-            (Some("medium"), true, true),
-            (Some("medium"), false, false),
+            (Some("medium"), [true, false, true]),
+            (None, [false, false, false]),
+            (Some("medium"), [true, true, true]),
+            (Some("medium"), [false, false, false]),
         ]
     );
+    let prices = models.iter().map(|model| model.output_price);
+    let expected = [2_000, 500, 600, 1_200].map(|price| Some(credits(price)));
+    assert_eq!(prices.collect::<Vec<_>>(), expected);
     // One answer is enough for everything, and then the runtime has to go.
     copilot.model("gpt-6-luna").await.unwrap();
     copilot.models().await.unwrap();
@@ -212,7 +216,7 @@ async fn requests_are_sent_the_way_the_runtime_says() {
         ..hello(Api::Messages)
     };
 
-    let reply = read(provider.reply(request).await.unwrap())
+    let reply = read(provider.reply(request, MakeWay::default()).await.unwrap())
         .await
         .1
         .unwrap();

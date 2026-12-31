@@ -227,9 +227,10 @@ pub struct BackgroundEnd {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
-    /// As soon as whatever is running has ended. Nothing else begins before that: calls that
-    /// haven't run yet are [skipped](super::CallEnd::Skipped), and a question about one goes away. If it's
-    /// from [another agent](Prompt::from_agent) and the turn does somebody else's work, it waits like all others.
+    /// As soon as whatever is running has ended, and the model has finished the thought, the text or the
+    /// call that it's writing. Nothing else begins before that: calls that haven't run yet are
+    /// [skipped](super::CallEnd::Skipped), and a question about one goes away. If it's from
+    /// [another agent](Prompt::from_agent) and the turn does somebody else's work, it waits like all others.
     Steer,
     /// Together with the next request, whenever that is. It never starts a turn. Meant for notes
     /// from Sepulkit itself.
