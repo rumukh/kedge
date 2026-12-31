@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use gpui_kit::{App, MouseButton, test::TestWindowExt as _};
 use sepulkit_desktop::{
+    folder::Folder,
     host::is_asking,
     settings::Appearance,
     view::{change_settings, frame::Frame},
@@ -20,7 +21,7 @@ use crate::{
     driver::{Driver, Part, Test, pictures, play as play_with},
     pair::Weather,
     rig::{Rig, Talk, calls},
-    tests::{choose_folder, is_called, send, state_of, tell_the_rig, until_told},
+    tests::{choose_folder, is_called, project, send, state_of, tell_the_rig, until_told},
 };
 
 pub const ALL: &[Test] = &[
@@ -68,6 +69,25 @@ pub const ALL: &[Test] = &[
             assert_eq!(pair.server.ledger().get("1"), None);
         });
     }),
+    ("trust_does_not_wait_for_a_device", || {
+        with_server(Rights::Full, async |pair| {
+            let mut owner = pair.server.client().await;
+            make_session(&mut owner, &pair.server, "Made there").await;
+            let part = Part::start(&pair.laptop, "allow/trust");
+            let folder = &pair.laptop.place.folder;
+            pair.laptop.wait_for_file("open");
+            // Nobody in the window knows yet that nothing gets through any more.
+            pair.line.forget();
+            pair.line.set(Weather::Gone);
+            std::fs::write(folder.join("gone"), "").unwrap();
+            pair.laptop.wait_for_file("heard");
+            pair.line.set(Weather::Fine);
+            pair.laptop.wait_for_file("trusted");
+            pair.line.forget();
+            std::fs::write(folder.join("gone-again"), "").unwrap();
+            part.finish();
+        });
+    }),
     ("whoever_only_watches_sees_that_nothing_asks", || {
         with_server(Rights::ViewOnly, async |pair| {
             let mut owner = pair.server.client().await;
@@ -93,6 +113,7 @@ pub fn play(part: &str) {
         "allow/everywhere" => play_with(in_all_sessions),
         "allow/there" => play_with(on_another_device),
         "allow/late" => play_with(too_late),
+        "allow/trust" => play_with(trust_there),
         "allow/watch" => play_with(only_watched),
         _ => panic!("nobody knows the part {part}"),
     }
@@ -361,6 +382,37 @@ async fn too_late(app: &mut Driver) {
     until_says(app, ASK).await;
     app.answer(true).await;
     app.until_turns(2).await;
+    until_says(app, ASK).await;
+}
+
+/// If nothing gets through, more only counts right away, and less as soon as it can.
+async fn trust_there(app: &mut Driver) {
+    app.until_it("the session of the server", |frame, cx| {
+        state_of(frame, "Made there", cx).is_some()
+    })
+    .await;
+    find(app, "server", "Made there").await;
+    app.until_turns(1).await;
+    choose(app, 2, "menu").await;
+    until_says(app, ALLOW).await;
+    tell_the_rig("open");
+    until_told(app, "gone").await;
+    choose(app, 1, "menu").await;
+    app.until_there(("hide", 0_usize)).await;
+    app.picture("lost");
+    tell_the_rig("heard");
+    // Whatever has waited goes out before this.
+    let link = app.frame_now(|frame, cx| server(frame, cx).unwrap().link.clone());
+    let another = Folder::new(project());
+    link.trust(&another, false).await.unwrap();
+    link.arrived().await;
+    // Trust hasn't got there, but there are questions again.
+    until_says(app, ASK).await;
+    choose(app, 1, "menu").await;
+    until_says(app, TRUST).await;
+    tell_the_rig("trusted");
+    until_told(app, "gone-again").await;
+    choose(app, 0, "menu").await;
     until_says(app, ASK).await;
 }
 

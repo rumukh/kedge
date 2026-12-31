@@ -9,6 +9,7 @@ use std::{
 use ahp_types::state::{SessionStatus, SessionSummary};
 use gpui_kit::App;
 use sepulkit_desktop::{
+    folder::Folder,
     host::Host,
     link::Connection,
     sessions::State,
@@ -115,6 +116,34 @@ pub const ALL: &[Test] = &[
             part.finish();
             assert_eq!(pair.server.ledger()["later"], (1, 1));
             assert!(pair.laptop.ledger().is_empty());
+        });
+    }),
+    ("trust_only_waits_with_a_prompt", || {
+        in_the_background(async || {
+            let pair = pair_with_home().await;
+            let part = Part::start(&pair.laptop, "devices/trust");
+            for (before, after) in [("asked", "left"), ("asked-again", "sent")] {
+                pair.laptop.wait_for_file(before);
+                pair.line.set(Weather::Gone);
+                pair.laptop.wait_for_file(after);
+                pair.line.set(Weather::Fine);
+            }
+            part.finish();
+        });
+    }),
+    ("full_control_does_not_wait_for_a_device", || {
+        with_server(Rights::Full, async |pair| {
+            let address = &pair.line.address;
+            introduce(&pair.server, address, &Rig::new(), Rights::ViewOnly).await;
+            let part = Part::start(&pair.laptop, "devices/rights");
+            pair.laptop.wait_for_file("there");
+            // Nobody in the window knows yet that nothing gets through any more.
+            pair.line.forget();
+            pair.line.set(Weather::Gone);
+            fs::write(pair.laptop.place.folder.join("gone"), "").unwrap();
+            pair.laptop.wait_for_file("heard");
+            pair.line.set(Weather::Fine);
+            part.finish();
         });
     }),
     ("a_prompt_takes_its_file_along", || {
@@ -289,6 +318,8 @@ pub fn play(part: &str) {
         "devices/arrive" => play_with(see_them_arrive),
         "devices/begin" => play_with(begin_there),
         "devices/along" => play_with(take_along),
+        "devices/trust" => play_with(trust_without_it),
+        "devices/rights" => play_with(give_rights),
         "devices/begun" => play_with(see_it_begin),
         "devices/move" => play_with(choose_another_folder),
         "devices/watch" => play_with(only_watch),
@@ -581,8 +612,14 @@ async fn until_folders(app: &mut Driver, count: usize) {
     }
 }
 
-/// Goes there from the home folder.
+/// Goes there from the home folder, and trusts it.
 async fn choose_website(app: &mut Driver) {
+    find_website(app).await;
+    app.press("alt-y");
+    app.until_editor().await;
+}
+
+async fn find_website(app: &mut Driver) {
     until_folders(app, 3).await;
     app.press("down");
     app.press("down");
@@ -600,8 +637,103 @@ async fn choose_website(app: &mut Driver) {
     .await;
     app.until_there("trust").await;
     app.picture("trust");
+}
+
+/// The server is away when they trust a folder there. Without a prompt, they don't expect any more that
+/// it counts once it's back.
+async fn trust_without_it(app: &mut Driver) {
+    app.until_pane("page for the first session", |pane, _| pane.is_new())
+        .await;
+    app.until_it("the server", is_there).await;
+    app.press("ctrl-shift-n");
+    app.until_pane("page for the server", is_on("server")).await;
+    find_website(app).await;
+    tell_the_rig("asked");
+    app.until_it("lost connection", |frame, cx| !is_there(frame, cx))
+        .await;
+    app.press("alt-y");
+    app.until_gone("trust").await;
+    app.until_editor().await;
+    app.picture("trusted");
+    app.press("ctrl-n");
+    app.until_pane("page for this computer", |pane, cx| {
+        place(pane, cx).is_none()
+    })
+    .await;
+    tell_the_rig("left");
+    app.until_it("the server", is_there).await;
+    let trusted = |frame: &Frame, cx: &App| {
+        let about = server(frame, cx).and_then(|host| host.about.as_ref());
+        about.map(|about| about.trusted_folders.len())
+    };
+    // Whatever has waited goes out before this.
+    let link = app.frame_now(|frame, cx| server(frame, cx).unwrap().link.clone());
+    let another = Folder::new(project());
+    link.trust(&another, false).await.unwrap();
+    link.arrived().await;
+    assert_eq!(app.frame_now(trusted), Some(0));
+
+    // A prompt that waits takes it along. The user sees that one, and can take it back.
+    app.press("ctrl-shift-n");
+    app.until_pane("page for the server", is_on("server")).await;
+    find_website(app).await;
+    tell_the_rig("asked-again");
+    app.until_it("lost connection", |frame, cx| !is_there(frame, cx))
+        .await;
     app.press("alt-y");
     app.until_editor().await;
+    send(app, "Work there", &[say("Done")]).await;
+    app.until_pane("a prompt that waits", |pane, cx| {
+        draft(pane, cx).is_empty() && !pane.is_blank(cx)
+    })
+    .await;
+    tell_the_rig("sent");
+    app.until_turns(1).await;
+    app.until_it("trust", |frame, cx| trusted(frame, cx) == Some(1))
+        .await;
+}
+
+/// Nothing gets through any more when they give another device full control there.
+async fn give_rights(app: &mut Driver) {
+    let guest = |frame: &Frame, cx: &App| {
+        let guests = server(frame, cx)?.guests.as_ref()?;
+        let guest = guests.devices.last()?;
+        Some((guest.name.clone(), guest.rights))
+    };
+    app.until_it("the server", is_there).await;
+    app.press("ctrl-shift-d");
+    // First come the two that the user works with, and then this one, which can't change itself.
+    let (rights, rename) = (("rights", 3_usize), ("rename", 3_usize));
+    app.until_there(rights).await;
+    app.wait(Duration::from_millis(400)).await;
+    tell_the_rig("there");
+    until_told(app, "gone").await;
+    app.click(rights);
+    app.until_there("outcome").await;
+    let outcome = app.label("outcome");
+    let lost = "The connection was lost before there was an answer.";
+    assert!(outcome.starts_with(lost), "{outcome}");
+    app.wait(Duration::from_millis(400)).await;
+    app.picture("lost");
+    assert!(!app.is_there(rights));
+    tell_the_rig("heard");
+    // Whatever has waited goes out before this.
+    app.until_there(rename).await;
+    app.click(rename);
+    app.write("phone");
+    app.press("enter");
+    app.until_it("the new name", |frame, cx| {
+        guest(frame, cx).is_some_and(|(name, _)| name == "phone")
+    })
+    .await;
+    let (_, now) = app.frame_now(guest).unwrap();
+    assert_eq!(now, Rights::ViewOnly);
+    app.click(rights);
+    app.until_it("full control", |frame, cx| {
+        guest(frame, cx).is_some_and(|(_, rights)| rights == Rights::Full)
+    })
+    .await;
+    app.picture("full");
 }
 
 /// The user drops a file, and only then chooses the device.

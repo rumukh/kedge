@@ -707,7 +707,8 @@ export default extension({
     later: {
       title: "Later",
       run: async (text, { prompt, session }) => {
-        await sleep(2000);
+        await session.writeFile("waits.txt", text);
+        while (!(await session.readFile("go.txt").catch(() => ""))) await sleep(50);
         await session.writeFile("late.txt", text);
         await prompt(text);
       },
@@ -751,11 +752,17 @@ async fn extensions_do_nothing_more_for_a_lost_device() {
     now.await.unwrap();
     let (client, later) = (laptop.client.clone(), command("later", "Two"));
     tokio::spawn(async move { client.request::<Value>(link::RUN_COMMAND, later).await });
-    sleep(Duration::from_millis(500)).await;
+    let waits = server.project().join("waits.txt");
+    eventually("the command that waits", || async {
+        waits.exists().then_some(())
+    })
+    .await;
 
     let ended = lose(server, &pair.laptop_id(), Loss::LockedOut);
     assert_eq!(ended, ended_in(&talk, "Tools", false, 1, 0));
-    sleep(Duration::from_millis(2_500)).await;
+    // Now it could go on. It would only take a moment.
+    server.file("go.txt", "Go");
+    sleep(Duration::from_secs(1)).await;
     server.release("own");
     assert!(is_complete(&owner.end_of(&talk, "own").await));
     assert!(is_complete(&owner.ask(&talk, "Last").await));

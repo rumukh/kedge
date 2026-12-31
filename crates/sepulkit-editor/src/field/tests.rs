@@ -580,10 +580,15 @@ fn an_obstacle_keeps_the_prompt_and_says_why() {
     let mut field = field("a‸");
     field.set_obstacle(Some("Not connected.".into()));
     assert!(field.run(Command::Enter));
-    assert_eq!(field.take_events(), []);
+    assert_eq!(field.take_events(), [Event::Refused]);
     assert_eq!(field.notice(), Some("Not connected."));
+    field.set_obstacle(Some("Not trusted.".into()));
+    assert_eq!(field.notice(), Some("Not trusted."));
     field.set_obstacle(None);
     assert_eq!(field.notice(), None);
+    field.set_obstacle(Some("Not connected.".into()));
+    assert_eq!(field.notice(), None, "the user hasn't tried it again");
+    field.set_obstacle(None);
     field.run(Command::Enter);
     assert_eq!(sent(&mut field).len(), 1);
 }
