@@ -147,25 +147,41 @@ pub struct Situation<'a> {
     /// The session's folder. It has to be absolute and without links, so that the folders above it
     /// are the ones that it's really in.
     pub folder: &'a Path,
+    /// The folder that the user has chosen, in the same form. What's written in its project is as good as
+    /// their own words. It's `folder`, unless an agent has chosen that one and has left the project with it.
+    /// `None` if nobody knows it any more.
+    ///
+    /// Of all other projects, nothing gets into the [`SystemPrompt`], only that this is so. When it was in
+    /// there, below a heading that said whose words these are, GPT-6 Luna still ran the script that they wanted,
+    /// each time.
+    pub users_folder: Option<&'a Path>,
     /// Whether the user trusts a folder or one above it. This gets the session's folder, those
     /// above it up to the root of the repository, those [on the way](on_the_way_to) to a place, and
     /// those that links from there lead to. The latter are as
     /// [`canonicalize`](std::fs::canonicalize) returns them, but without `\\?\` if they are on a
     /// drive and shorter than 260 bytes.
     pub is_trusted: &'a dyn Fn(&Path) -> bool,
-    /// Whether they've said that about this very folder, and not only about one above it.
-    pub is_trusted_itself: &'a dyn Fn(&Path) -> bool,
+    /// Those about which they've said that.
+    pub trusted_folders: &'a [PathBuf],
     /// What runs the agent's commands, such as `PowerShell 7`.
     pub shell: &'a str,
     /// Today, such as `2026-12-26`. Without the time, because then every text would be different.
     pub date: &'a str,
 }
 
+impl<'a> Situation<'a> {
+    /// The [`users_folder`](Self::users_folder) for those that the agent of this session starts.
+    pub fn users_folder_for_others(&self) -> Option<&'a Path> {
+        Project::new(self).users_folder(self)
+    }
+}
+
 /// What an agent is told first, and what's in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemPrompt {
     pub text: Arc<str>,
-    /// Every folder that this has asked about, and whether the user trusts it. With another answer,
+    /// Every folder that this has asked about, and whether the user trusts it. If it also matters whether they
+    /// trust the one of the session itself, that's in here with `itself: ` in front of it. With another answer,
     /// the text could be another one, too.
     pub trust: BTreeMap<String, bool>,
     /// The files whose content is in the text, in the same order.
@@ -200,6 +216,8 @@ pub struct LeftOut {
 pub enum Reason {
     /// It belongs to the project, and the user doesn't trust the folder that it's in.
     NotTrusted,
+    /// They do, but it was an agent that has chosen it, see [`Situation::users_folder`].
+    NotChosen,
     /// Instructions with the same text or a skill with the same name are used instead.
     Replaced(PathBuf),
     /// Something is wrong with it, so the user should know. For example, it's a link to a folder
@@ -211,6 +229,9 @@ impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotTrusted => f.write_str("You don't trust the folder that it's in."),
+            Self::NotChosen => {
+                f.write_str("An agent has chosen this folder, so it doesn't count as your words.")
+            }
             Self::Replaced(other) => write!(f, "{} is used instead.", other.display()),
             Self::Problem(problem) => f.write_str(problem),
         }
@@ -232,6 +253,10 @@ impl SystemPrompt {
             ..*situation
         };
         let project = Project::new(situation);
+        if situation.users_folder != Some(situation.folder) {
+            let itself = format!("itself: {}", situation.folder.display());
+            trust.borrow_mut().insert(itself, project.is_users);
+        }
         let files = Files::new(project.trusted(), situation.is_trusted);
         let mut left_out = Vec::new();
         let instructions = instructions::find(user, &project, &files, &mut left_out);
@@ -255,10 +280,9 @@ pub struct OnTheWay {
     /// one, or Git ignores its folder: the packages in `node_modules` have such files, too, but they're
     /// about something else.
     pub is_new: bool,
-    /// Whether it's as good as the user's own words. That's so in the repository of the session's folder,
-    /// with its worktrees and submodules, below that folder if there's no other repository in between, and
-    /// in a repository that the user trusts itself, and not only a folder above it. In all others, a
-    /// stranger can have written it.
+    /// Whether it's as good as the user's own words. That's so in the project of the
+    /// [`users_folder`](Situation::users_folder), and in a repository that they trust itself, and not only a
+    /// folder above it. In all others, a stranger can have written it.
     pub is_users: bool,
 }
 
@@ -283,6 +307,8 @@ pub fn on_the_way_to(
 struct Project<'a> {
     /// The root of the Git repository that the session's folder is in.
     repository: Option<&'a Path>,
+    /// Whether what's in there is as good as the user's own words.
+    is_users: bool,
     /// The session's folder, then those above it up to the root of the repository.
     folders: Vec<Folder<'a>>,
 }
@@ -294,14 +320,14 @@ struct Folder<'a> {
 
 impl<'a> Project<'a> {
     fn new(situation: &Situation<'a>) -> Self {
-        let mut above = situation.folder.ancestors();
-        // It's a file in worktrees and submodules.
-        let repository = above.find(|folder| files::is_there(folder, ".git"));
+        let repository = sepulkit_paths::checkout(situation.folder);
         let root = repository.unwrap_or(situation.folder);
         let above = situation.folder.ancestors();
         let folders = above.take_while(|path| path.starts_with(root));
+        let is_chosen = situation.users_folder == Some(situation.folder);
         Self {
             repository,
+            is_users: is_chosen || instructions::is_trusted_itself(situation.folder, situation),
             folders: folders
                 .map(|path| Folder {
                     path,
@@ -314,6 +340,23 @@ impl<'a> Project<'a> {
     /// Whether the user trusts the session's folder.
     fn is_trusted(&self) -> bool {
         self.folders.first().is_some_and(|folder| folder.is_trusted)
+    }
+
+    /// Why nothing from this folder counts, if that's so.
+    fn leaves_out(&self, folder: &Folder) -> Option<Reason> {
+        match folder.is_trusted {
+            false => Some(Reason::NotTrusted),
+            true => (!self.is_users).then_some(Reason::NotChosen),
+        }
+    }
+
+    /// Whoever chooses the folder of a session vouches for its project. If that was an agent, it's still
+    /// the one from before.
+    fn users_folder(&self, situation: &Situation<'a>) -> Option<&'a Path> {
+        match self.is_users {
+            true => Some(situation.folder),
+            false => situation.users_folder,
+        }
     }
 
     /// The topmost folder that the user trusts. They trust everything in it, too.

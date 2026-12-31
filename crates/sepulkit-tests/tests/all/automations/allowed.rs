@@ -217,7 +217,7 @@ async fn turn_of(client: &mut Follower, talk: &Talk) -> String {
 }
 
 /// The same as [`change`], but the agent of this session wants it.
-async fn change_by_agent(client: &Follower, agent: &Talk, action: StateAction) {
+pub async fn change_by_agent(client: &Follower, agent: &Talk, action: StateAction) {
     let params = ChangeAutomation {
         channel: AUTOMATIONS.into(),
         action,

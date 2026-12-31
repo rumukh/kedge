@@ -77,8 +77,9 @@ fn measure(user: &Path, folder: &Path, mut work: impl FnMut(&UserFolders, &Situa
     };
     let situation = Situation {
         folder,
+        users_folder: Some(folder),
         is_trusted: &|_| true,
-        is_trusted_itself: &|_| false,
+        trusted_folders: &[],
         shell: "bash",
         date: "2026-12-26",
     };

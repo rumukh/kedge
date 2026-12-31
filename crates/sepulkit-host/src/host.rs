@@ -49,7 +49,7 @@ use crate::{
     notices::Notices,
     once::Once,
     rpc::Fault,
-    session::Job,
+    session::{Job, sent::SentFrom},
     sessions::Sessions,
     settings::{Memory, Remembered, Settings},
     shared::{About, Root},
@@ -284,16 +284,37 @@ impl Host {
     /// What an agent in this folder is told first. The folder has to be one from
     /// [`real_path`](files::real_path). Without one, it's only what doesn't depend on that. Blocks for
     /// some milliseconds.
-    pub fn system_prompt(&self, folder: Option<&Path>) -> SystemPrompt {
+    pub fn system_prompt(
+        &self,
+        folder: Option<&Path>,
+        sent_from: Option<&SentFrom>,
+    ) -> SystemPrompt {
         let date = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
-        let situation = Situation {
-            folder: folder.unwrap_or(&self.user_folders.sepulkit),
+        let folder = folder.unwrap_or(&self.user_folders.sepulkit);
+        self.in_situation(folder, sent_from, &date, |it| {
+            SystemPrompt::new(&self.user_folders, it)
+        })
+    }
+
+    /// Looks at the instructions from a session in this folder.
+    pub fn in_situation<T>(
+        &self,
+        folder: &Path,
+        sent_from: Option<&SentFrom>,
+        date: &str,
+        look: impl FnOnce(&Situation) -> T,
+    ) -> T {
+        look(&Situation {
+            folder,
+            users_folder: match sent_from {
+                Some(it) => it.folder.as_deref(),
+                None => Some(folder),
+            },
             is_trusted: &|folder| self.remembered.is_trusted(folder),
-            is_trusted_itself: &|folder| self.remembered.is_trusted_itself(folder),
+            trusted_folders: &self.remembered.trusted_folders(),
             shell: self.shell,
-            date: &date,
-        };
-        SystemPrompt::new(&self.user_folders, &situation)
+            date,
+        })
     }
 
     /// What the agent in this folder has to follow at other places, except for what's in its system prompt
@@ -301,11 +322,11 @@ impl Host {
     pub fn instructions(
         &self,
         folder: &Path,
+        sent_from: Option<&SentFrom>,
         places: &[PathBuf],
         known: &BTreeSet<String>,
     ) -> Vec<Instructions> {
-        let is_trusted = |folder: &Path| self.remembered.is_trusted(folder);
-        if !is_trusted(folder) {
+        if !self.remembered.is_trusted(folder) {
             return Vec::new();
         }
         let real = |place: &PathBuf| {
@@ -313,15 +334,10 @@ impl Host {
             found.or_else(|gone| place.parent().map_or(Err(gone), files::real_path))
         };
         let places: Vec<PathBuf> = places.iter().filter_map(|it| real(it).ok()).collect();
-        let situation = Situation {
-            folder,
-            is_trusted: &is_trusted,
-            is_trusted_itself: &|folder| self.remembered.is_trusted_itself(folder),
-            shell: self.shell,
-            date: "",
-        };
-        let found = on_the_way_to(&self.user_folders, &situation, &places, known).into_iter();
-        let found = found.map(|it| Instructions {
+        let found = self.in_situation(folder, sent_from, "", |it| {
+            on_the_way_to(&self.user_folders, it, &places, known)
+        });
+        let found = found.into_iter().map(|it| Instructions {
             // Whoever has just read what a stranger wants still has to hear that it's from one.
             is_news: it.is_new && !(it.is_users && places.contains(&it.file)),
             is_users: it.is_users,

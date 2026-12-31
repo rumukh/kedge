@@ -436,7 +436,8 @@ pub struct GiveWork {
 #[serde(rename_all = "camelCase")]
 pub struct NewSession {
     /// The agent that creates it. What the user has said about [`ALLOW_ALL`] in its session counts in the
-    /// new one, too. Missing if it's the user.
+    /// new one, too. If it has chosen a folder outside of the user's project, the instructions there don't
+    /// count as their words. Missing if it's the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<FromAgent>,
 }

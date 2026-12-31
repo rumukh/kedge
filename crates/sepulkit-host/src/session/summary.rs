@@ -25,7 +25,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::allow_all::{AllowAll, InRun};
+use super::{
+    allow_all::{AllowAll, InRun},
+    sent::SentFrom,
+};
 use crate::{models::PROVIDER, names};
 
 /// The title of the chat with the agent of a session. It never changes, because AHP can't tell the
@@ -80,6 +83,10 @@ pub struct Marks {
     /// The agent that has started this session, if it was one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_by: Option<Starter>,
+    /// If an agent has chosen the folder, and it isn't in the user's project. Versions before 0.8.0 haven't noted
+    /// that, so whatever is from them counts as the user's choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent_from: Option<SentFrom>,
     /// See [`chain`](super::chain) for these two. `None` if the user has had the last word here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chain: Option<Chain>,
