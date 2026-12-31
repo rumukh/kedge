@@ -616,6 +616,9 @@ pub enum Action {
     /// The outage lasts too long, or others have used up its limit by now. Until then, the run was going to go
     /// on by itself, so nobody was told that it has failed.
     GiveUp(String, Uuid),
+    /// Everything was allowed where its agent works, and that isn't so any more. So it isn't in this run either, unless
+    /// the user has said it about that one.
+    AskAgain(String, Uuid),
     /// The next run has begun. If the user has seen this session, they don't need it any more. Or it only says
     /// why its run couldn't begin, and that has done so somewhere else by now.
     TidyUp { session: String, is_outdated: bool },
@@ -740,7 +743,7 @@ impl Machine {
             } => {
                 let all = self.all.iter_mut();
                 for it in all.filter(|it| it.from.as_ref() == Some(&session)) {
-                    it.hear_agent(said);
+                    it.hear_agent(said, &mut actions);
                     it.from_runs_of = runs_of.clone();
                 }
             }
@@ -943,7 +946,7 @@ impl Machine {
             is_hidden: false,
             is_removed: false,
         };
-        automation.hear_agent(new.allow_all);
+        automation.hear_agent(new.allow_all, actions);
         automation.settle(now);
         automation.take_first_look(now, new.printed.as_deref(), actions);
         self.all.push(automation);
@@ -1218,9 +1221,16 @@ impl Automation {
         }
     }
 
-    /// That's what counts where the agent works that has set it up.
-    fn hear_agent(&mut self, said: Option<AllowAll>) {
+    /// That's what counts where the agent works that has set it up. A yes is only for the next run, because nobody has
+    /// seen what this one asks.
+    fn hear_agent(&mut self, said: Option<AllowAll>, actions: &mut Vec<Action>) {
         self.allow_all.of_agent = said.map(|said| said.with(self.by));
+        if said.is_none_or(|said| !said.on) {
+            let goes_on = |run: &&Run| run.ended.is_none() || run.goes_on_without();
+            let runs = self.runs.iter().filter(goes_on);
+            let runs = runs.filter(|run| run.has_session());
+            actions.extend(runs.map(|run| Action::AskAgain(self.id.clone(), run.id)));
+        }
     }
 
     /// The session of the run that it was for, if that's only one and if it has begun there.
@@ -2115,6 +2125,7 @@ impl Automation {
         if looks_elsewhere {
             self.failures = 0;
             self.known.clear();
+            self.looked = None;
             self.look_again(is_elsewhere, actions);
             // The session of a run knows it by now, and the new command prints something else.
             for run in &mut self.runs {

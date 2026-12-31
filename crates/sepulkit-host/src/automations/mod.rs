@@ -777,12 +777,12 @@ impl Owner {
         }
     }
 
-    /// Sessions that are open say themselves what counts there. But an automation may go on in one that's closed, and
-    /// clients say with it whether anything asks there.
+    /// Sessions that are open say themselves what counts there. But an automation may go on in one that's closed, or that
+    /// may be the one of its only run, and clients say with it whether anything asks there.
     fn tell_about_closed(&self, machine: &Machine) {
         let place = |it: &Automation| match &it.plan.as_ref()?.place {
             Place::Session(name) => Some(names::session_id(name)),
-            Place::New(_) => None,
+            Place::New(_) => it.only_session().map(names::session_id),
         };
         let sessions: BTreeSet<SessionId> = machine.all.iter().filter_map(place).collect();
         if sessions.is_empty() {
@@ -873,6 +873,13 @@ impl Owner {
                     for session in &run.halted {
                         let name = it.goes_on_with(run).then(|| plan.name.clone());
                         self.give(*session, run, What::Lift { name });
+                    }
+                }
+            }
+            Action::AskAgain(id, run) => {
+                if let Some((it, run)) = find(id, *run) {
+                    for session in run.sessions() {
+                        self.give(session, run, What::AskAgain(it.allow_all.of_agent));
                     }
                 }
             }

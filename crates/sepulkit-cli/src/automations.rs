@@ -3,7 +3,7 @@
 //! An agent doesn't get around the user here: the check of its commands asks before something goes on
 //! for ever.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use ahp_types::{
     actions::{
@@ -19,10 +19,10 @@ use ahp_types::{
 use jiff::{Timestamp, Zoned, tz::TimeZone};
 use sepulkit_link::{
     automations::{
-        self, AUTOMATION, AUTOMATIONS, CHANGE_AUTOMATION, ChangeAutomation, ChangedAutomation,
-        DELETED, DefinitionExtra, Details, EntryExtra, IS_OVER, LeaveReason, RunExtra, RunWish,
-        Standing, Waits, describe_when, going_on_in, has_new_sessions, in_order, is_over,
-        only_time, repeats, standing,
+        self, AUTOMATION, AUTOMATIONS, Allowed, CHANGE_AUTOMATION, ChangeAutomation,
+        ChangedAutomation, DELETED, DefinitionExtra, Details, EntryExtra, IS_OVER, LeaveReason,
+        RunExtra, RunWish, Standing, Waits, describe_when, going_on_in, has_new_sessions, in_order,
+        is_over, only_time, repeats, standing,
     },
     extension::to_meta,
     mirror::Mirror,
@@ -51,7 +51,7 @@ pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -
         AutomationCommand::List => {
             let now = now_of_user();
             let allowed = match json {
-                true => Vec::new(),
+                true => HashMap::new(),
                 false => allowed(link).await?,
             };
             let all = follow(link).await?.to_vec();
@@ -76,8 +76,13 @@ pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -
                 print_json(&entry);
                 return Ok(DONE);
             }
-            let allows_all = allowed(link).await?.contains(&entry.resource);
-            show(&describe_one(link, &entry, allows_all, &now_of_user()));
+            let allowed = allowed(link).await?.remove(&entry.resource);
+            show(&describe_one(
+                link,
+                &entry,
+                allowed.as_ref(),
+                &now_of_user(),
+            ));
         }
         AutomationCommand::Change {
             automation,
@@ -198,24 +203,18 @@ pub fn allows_all(link: &Link, resource: &str) -> Result<bool> {
     }
 }
 
-/// Those in whose runs nothing asks the user, as far as that isn't so in all sessions.
-pub async fn allowed(link: &mut Link) -> Result<Vec<String>> {
-    let entries = follow(link).await?.iter();
-    let known = entries.map(|entry| {
-        let about = EntryExtra::of(entry);
-        let session = DefinitionExtra::of(&entry.definition).session;
-        let session = session.or_else(|| only_session(entry));
-        let allows_all = about.allows_all == Some(true) && session.is_none();
-        (entry.resource.clone(), allows_all, session)
+/// Where nothing asks the user in what they do, by their URIs, as far as that isn't so in all sessions.
+async fn allowed(link: &mut Link) -> Result<HashMap<String, Allowed>> {
+    let entries = follow(link).await?.to_vec();
+    if entries.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let sessions = work::extras(link).await?;
+    let found = entries.into_iter().filter_map(|entry| {
+        let allowed = automations::allowed(&entry, |session| sessions.get(session).cloned());
+        Some((entry.resource, allowed?))
     });
-    let known: Vec<_> = known.collect();
-    let sessions = known.iter().filter_map(|(.., session)| session.clone());
-    let sessions = work::allowed_in(link, &sessions.collect::<Vec<_>>()).await?;
-    let is_allowed = |(_, allows_all, session): &(String, bool, Option<String>)| {
-        *allows_all || session.as_ref().is_some_and(|it| sessions.contains(it))
-    };
-    let allowed = known.into_iter().filter(is_allowed);
-    Ok(allowed.map(|(resource, ..)| resource).collect())
+    Ok(found.collect())
 }
 
 /// The host over there knows nothing of a session here. So the one here counts what its agents set going
@@ -539,7 +538,8 @@ fn describe_change(
 ) -> Vec<String> {
     let once = !repeats(&entry.definition);
     let allows_all = EntryExtra::of(entry).allows_all == Some(true);
-    let mut lines = describe_short(link, entry, allows_all, now);
+    let allowed = allows_all.then_some(Allowed::InRuns);
+    let mut lines = describe_short(link, entry, allowed.as_ref(), now);
     if let Some(printed) = printed {
         let count = printed
             .lines()
@@ -566,7 +566,7 @@ fn describe_change(
 fn describe_all(
     link: &Link,
     entries: &[AutomationEntry],
-    allowed: &[String],
+    allowed: &HashMap<String, Allowed>,
     now: &Zoned,
 ) -> Vec<String> {
     if entries.is_empty() {
@@ -579,8 +579,8 @@ fn describe_all(
     let entries = in_order(entries).into_iter();
     entries
         .flat_map(|entry| {
-            let allows_all = allowed.contains(&entry.resource);
-            describe_short(link, entry, allows_all, now)
+            let allowed = allowed.get(&entry.resource);
+            describe_short(link, entry, allowed, now)
         })
         .collect()
 }
@@ -589,11 +589,11 @@ fn next_run(entry: &AutomationEntry) -> Option<Timestamp> {
     entry.next_run_at.as_ref()?.parse().ok()
 }
 
-/// The name, when it runs, and how it's doing. `allows_all` if nothing asks the user in its runs.
+/// The name, when it runs, and how it's doing. `allowed` says where nothing asks the user.
 fn describe_short(
     link: &Link,
     entry: &AutomationEntry,
-    allows_all: bool,
+    allowed: Option<&Allowed>,
     now: &Zoned,
 ) -> Vec<String> {
     let program = link.program();
@@ -643,17 +643,19 @@ fn describe_short(
             _ => format!("  ! {DELETED} {way_out}"),
         });
     }
-    if allows_all {
-        let name = match &about.session {
-            Some(session) => short_name(session),
-            None => format!("\"{}\"", entry.definition.title),
+    if let Some(allowed) = allowed {
+        let place = match allowed {
+            Allowed::FromNextRun => "from its next run on",
+            Allowed::InThisRun(_) => "in the run that's at work",
+            _ if repeats(&entry.definition) => "in its runs",
+            _ => "in its run",
         };
-        let runs = match repeats(&entry.definition) {
-            true => "runs",
-            false => "run",
+        let name = match allowed {
+            Allowed::InSession(session) | Allowed::InThisRun(session) => short_name(session),
+            _ => format!("\"{}\"", entry.definition.title),
         };
         lines.push(format!(
-            "  ! Nothing asks you in its {runs}. `{program} allow-all off {name}` changes that."
+            "  ! Nothing asks you {place}. `{program} allow-all off {name}` changes that."
         ));
     }
     if let Some(run) = entry.runs.iter().find(|run| ended_at(run).is_some()) {
@@ -768,14 +770,14 @@ fn describe_place(link: &Link, definition: &AutomationDefinition) -> String {
 fn describe_one(
     link: &Link,
     entry: &AutomationEntry,
-    allows_all: bool,
+    allowed: Option<&Allowed>,
     now: &Zoned,
 ) -> Vec<String> {
     let definition = &entry.definition;
     let extra = EntryExtra::of(entry);
     let about = DefinitionExtra::of(definition);
     let program = link.program();
-    let mut lines = describe_short(link, entry, allows_all, now);
+    let mut lines = describe_short(link, entry, allowed, now);
     lines.retain(|line| !line.starts_with("  Last run"));
     if extra.lost_session.is_none() {
         lines.push(describe_place(link, definition));

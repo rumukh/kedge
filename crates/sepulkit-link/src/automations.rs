@@ -27,7 +27,7 @@ use serde_json::Map;
 use uuid::Uuid;
 
 use crate::{
-    extension::{Cost, from_meta, to_meta},
+    extension::{Cost, SessionExtra, from_meta, to_meta},
     when::{self, Cron, When},
 };
 
@@ -541,6 +541,46 @@ pub fn repeats(definition: &AutomationDefinition) -> bool {
     };
     let mut conditions = definition.disable_conditions.iter().flatten();
     !definition.triggers.is_empty() && !conditions.any(is_single)
+}
+
+/// Where nothing asks the user in what an automation does, because they've allowed everything there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Allowed {
+    /// In all runs with a session of their own, or in the only one.
+    InRuns,
+    /// The same, but the one that's at work has begun before that. So it still asks.
+    FromNextRun,
+    /// Only in the one that's at work, which has this session.
+    InThisRun(Uri),
+    /// In this session, where it goes on.
+    InSession(Uri),
+}
+
+/// `said` is what the host says about this session, if it's in the list. What's only so because it counts for all sessions
+/// isn't about this one.
+pub fn allowed(
+    entry: &AutomationEntry,
+    said: impl Fn(&str) -> Option<SessionExtra>,
+) -> Option<Allowed> {
+    let is_on = |session: &Uri| said(session).is_some_and(|it| it.allows_all == Some(true));
+    if let Some(session) = DefinitionExtra::of(&entry.definition).session {
+        return is_on(&session).then_some(Allowed::InSession(session));
+    }
+    let extra = EntryExtra::of(entry);
+    if let Some(session) = &extra.only_session {
+        return is_on(session).then_some(Allowed::InRuns);
+    }
+    let is_on_next = extra.allows_all == Some(true);
+    let is_at_work =
+        |run: &&AutomationRunSummary| matches!(run.lifecycle, AutomationRunLifecycle::Running(_));
+    let at_work = entry.runs.first().filter(is_at_work);
+    let at_work = at_work.and_then(|run| run.primary_session.clone());
+    let apart = at_work.filter(|session| said(session).is_some_and(|it| !it.for_all_runs));
+    match apart {
+        Some(session) if is_on_next && !is_on(&session) => Some(Allowed::FromNextRun),
+        Some(session) if !is_on_next && is_on(&session) => Some(Allowed::InThisRun(session)),
+        _ => is_on_next.then_some(Allowed::InRuns),
+    }
 }
 
 /// Whether each run gets a session of its own. Then what the user says about

@@ -486,7 +486,10 @@ impl World {
         for action in actions {
             let is_real = !matches!(
                 action,
-                Action::GiveUp(..) | Action::TidyUp { .. } | Action::Forget { .. }
+                Action::GiveUp(..)
+                    | Action::AskAgain(..)
+                    | Action::TidyUp { .. }
+                    | Action::Forget { .. }
             );
             let heard = self.carry_out(action);
             if is_real && self.dies_now(Death::AfterDoing) {
@@ -624,7 +627,10 @@ impl World {
                 let is_theirs = |event: &Event| matches!(event, Event::Heard { from: Some(_), .. });
                 self.how_is(&run).into_iter().filter(is_theirs).collect()
             }
-            action @ (Action::GiveUp(..) | Action::TidyUp { .. } | Action::Forget { .. }) => {
+            action @ (Action::GiveUp(..)
+            | Action::AskAgain(..)
+            | Action::TidyUp { .. }
+            | Action::Forget { .. }) => {
                 self.tidied.push(action);
                 Vec::new()
             }
@@ -4120,6 +4126,36 @@ fn the_next_run_goes_by_what_counts_where_its_agent_works() {
     }
     allow(&mut world, "a", None).unwrap();
     assert_eq!(next(&world, "a"), no);
+}
+
+/// Whoever wants to be asked again there doesn't want the run to go on without that either. A yes is only for the next
+/// one, because nobody has seen what this one asks.
+#[test]
+fn only_a_no_also_counts_for_the_run_that_is_at_work() {
+    let mut world = World::new("2027-01-04T12:30:00+01:00[Europe/Berlin]");
+    add_by_agent(&mut world, "a", Some(true));
+    let hears = |world: &mut World, on: Option<bool>| {
+        let event = Event::SaidByAgent {
+            session: AGENT.into(),
+            said: said(on),
+            runs_of: None,
+        };
+        world.host.step(world.now, event).unwrap()
+    };
+    let run = due(&mut world, "2027-01-04T13:00");
+    // It looks there itself when it begins.
+    assert_eq!(hears(&mut world, Some(false)), []);
+    hear(&mut world, run, News::Given(None));
+    let ask_again = Action::AskAgain("a".into(), run);
+    for (on, expected) in [
+        (Some(true), vec![]),
+        (Some(false), vec![ask_again.clone()]),
+        (None, vec![ask_again]),
+    ] {
+        assert_eq!(hears(&mut world, on), expected, "{on:?}");
+    }
+    hear(&mut world, run, ended(End::Completed));
+    assert_eq!(hears(&mut world, None), []);
 }
 
 /// An agent that works for a run of "a" has set up "b". What the user says about all runs of "a" counts where this agent

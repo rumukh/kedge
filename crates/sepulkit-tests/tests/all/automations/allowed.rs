@@ -368,26 +368,28 @@ async fn a_choice_about_the_runs_comes_before_the_one_of_the_agent() {
 }
 
 /// They say it where the agent works that has set it up. A run takes along what counts there when it begins, or when it
-/// goes on after a failure. While it's at work, that's not about this one, and nobody has seen what it asks.
+/// goes on after a failure. A yes doesn't answer what it asks by then, because nobody has seen that. A no counts at once,
+/// also for whoever works for this run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_takes_along_what_counts_where_its_agent_works() {
     let rig = Rig::new();
     set_clock(&rig, &at("08:00:00"));
-    rig.start_host_with(&[(RETRIES, "0")]);
+    rig.start_host();
     let mut client = follow(&rig).await;
     let agent = client.new_session(&rig).await;
     let build = define(&rig, "Build", "every hour", &slow_and_risky());
     add_by_agent(&client, &agent, build).await;
     let (yes, no) = (Some(true), Some(false));
-    let is_about_all =
-        |it: &Follower, talk: &Talk, is_so| (it.extra(talk).for_all_runs == is_so).then_some(());
     set_clock(&rig, &at("08:59:59"));
     let (first, _) = asks(&mut client, 1).await;
     allow(&client, &agent.session, yes).await.unwrap();
     assert_eq!(on_page_soon(&mut client, yes).await, yes);
     // Whatever they say here now is only about this one, so no client says anything else.
-    let is_apart = |it: &Follower| is_about_all(it, &first, false);
+    let is_apart = |it: &Follower| (!it.extra(&first).for_all_runs).then_some(());
     client.until("a choice of its own", is_apart).await;
+    let list = || String::from_utf8(rig.sepulkit(&["automation"]).output().unwrap().stdout);
+    let from_next = "! Nothing asks you from its next run on.";
+    assert!(list().unwrap().contains(from_next), "{:?}", list());
     later::settle(&mut client).await;
     client.question(&first).await;
     assert_eq!(rig.ledger().get("build"), None);
@@ -398,19 +400,30 @@ async fn a_run_takes_along_what_counts_where_its_agent_works() {
     set_clock(&rig, &at("09:59:59"));
     let second = at_work(&rig, &mut client, 2).await;
     client.open(&second, None).await;
-    client
-        .until("one for all", |it| is_about_all(it, &second, true))
-        .await;
+    let about = client.extra(&second);
+    assert_eq!((about.allows_all, about.for_all_runs), (yes, true));
+    let new = define(&rig, "Later", "at 12:00", &risky("later"));
+    let new = AutomationCreateRequestedAction {
+        resource: "ahp-automation:/later".into(),
+        definition: new,
+    };
+    let new = StateAction::AutomationCreateRequested(Box::new(new));
+    change_by_agent(&client, &second, new).await;
     allow(&client, &agent.session, no).await.unwrap();
+    let asks_now = |it: &Follower| {
+        let about = it.extra(&second);
+        (about.allows_all == no && about.for_all_runs).then_some(())
+    };
+    client.until("the no", asks_now).await;
     assert_eq!(on_page_soon(&mut client, no).await, no);
-    client
-        .until("its own", |it| is_about_all(it, &second, false))
-        .await;
     rig.release("slow");
-    is_done(&mut client, 2).await;
-
-    set_clock(&rig, &at("10:59:59"));
-    asks(&mut client, 3).await;
+    client.question(&second).await;
+    assert_eq!(rig.ledger()["build"].0, 1);
+    // What they've said about the first one is only about that one, so it still counts there.
+    assert_eq!(
+        text(&client.ask(&first, &risky("more")).await),
+        "more is done."
+    );
 }
 
 /// There's no connection at 9:00. By the time that it goes on, they've said something else there.
@@ -600,8 +613,19 @@ async fn a_no_also_reaches_a_session_that_is_closed() {
     assert_eq!((about.allows_all, about.for_all_runs), (Some(false), false));
 }
 
-/// Somebody who works for a run looks at something again later, in the same session. Nobody has that one open when the
-/// user says something about all runs. The page says what counts there, and it goes by the list.
+/// What the list of sessions says about this one, as clients have heard it last.
+fn in_list(client: &Follower, talk: &Talk) -> Option<Option<bool>> {
+    client.events.iter().rev().find_map(|event| match event {
+        Event::SessionChanged { session, changes } if *session == talk.session => {
+            from_meta::<SessionExtra>(changes.meta.as_ref()).map(|it| it.allows_all)
+        }
+        _ => None,
+    })
+}
+
+/// Somebody who works for a run looks at something again later, in the same session. And something that only runs once has
+/// failed. Nobody has these sessions open when the user says something. The page says what counts there, and it goes by
+/// the list.
 #[tokio::test(flavor = "multi_thread")]
 async fn clients_also_hear_what_counts_in_a_session_that_is_closed() {
     let rig = Rig::new();
@@ -611,27 +635,30 @@ async fn clients_also_hear_what_counts_in_a_session_that_is_closed() {
     let done = |title: &str| prompt(title, &[say("Done.")]);
     let build = define(&rig, "Build", "every hour", &done("Build"));
     add(&client, "build", build).await.unwrap();
+    let fails = Step {
+        fail: 1,
+        error: Some(script::Failure::Rejected("It's broken.".into())),
+        ..say("Done.")
+    };
+    let once = define(&rig, "Once", "at 9:00", &prompt("Once", &[fails]));
+    add(&client, "once", once).await.unwrap();
     set_clock(&rig, &at("08:59:59"));
     let run = talk_of(&ran(&mut client, "build", 1).await);
+    let failed = talk_of(&ran(&mut client, "once", 1).await);
     let mut helper = rig.sepulkit(&["new", "--id", "helper", &done("Helper")]);
     assert_eq!(as_agent(run.name(), &mut helper).code, 0);
     let helper = Talk::named("helper");
     let later = define_in(&rig, &helper, "Later", "every day at 12:00", "Look");
     add(&client, "later", later).await.unwrap();
     later::settle(&mut client).await;
-    let said = |it: &Follower| {
-        let mut events = it.events.iter().rev();
-        events.find_map(|event| match event {
-            Event::SessionChanged { session, changes } if *session == helper.session => {
-                from_meta::<SessionExtra>(changes.meta.as_ref()).map(|it| it.allows_all)
-            }
-            _ => None,
-        })
-    };
-    for on in [Some(true), Some(false)] {
-        allow(&client, BUILD, on).await.unwrap();
-        let is_said = |it: &Follower| (said(it) == Some(on)).then_some(());
-        client.until(&format!("{on:?} in the list"), is_said).await;
+    for (automation, session) in [("build", &helper), ("once", &failed)] {
+        let automation = format!("{AUTOMATION}{automation}");
+        for on in [Some(true), Some(false)] {
+            allow(&client, &automation, on).await.unwrap();
+            let is_said = |it: &Follower| (in_list(it, session) == Some(on)).then_some(());
+            let what = format!("{on:?} of {automation} in the list");
+            client.until(&what, is_said).await;
+        }
     }
 }
 

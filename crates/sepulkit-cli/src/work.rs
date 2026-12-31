@@ -1,6 +1,7 @@
 //! What the user can do. Single commands and the talk both use these.
 
 use std::{
+    collections::HashMap,
     env,
     path::Path,
     time::{Duration, Instant, SystemTime},
@@ -179,15 +180,11 @@ pub fn extra_of(link: &Link, talk: &Talk) -> SessionExtra {
     extension::from_meta(meta).unwrap_or_default()
 }
 
-/// Those of these sessions where the user has allowed everything.
-pub async fn allowed_in(link: &mut Link, sessions: &[String]) -> Result<Vec<String>> {
-    if sessions.is_empty() {
-        return Ok(Vec::new());
-    }
+/// The same for all sessions, by their URIs.
+pub async fn extras(link: &mut Link) -> Result<HashMap<String, SessionExtra>> {
     let all = link.list().await?.items.into_iter();
-    let allowed = all.filter(|it| extra(it).allows_all == Some(true));
-    let allowed = allowed.map(|it| it.resource);
-    Ok(allowed.filter(|it| sessions.contains(it)).collect())
+    let all = all.map(|it| (it.resource.clone(), extra(&it)));
+    Ok(all.collect())
 }
 
 /// Whether what they say about that in this session is for all runs of its automation.

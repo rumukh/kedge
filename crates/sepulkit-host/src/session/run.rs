@@ -37,7 +37,7 @@ use uuid::Uuid;
 
 use super::{
     Actor, Create,
-    allow_all::SetUpIn,
+    allow_all::{AllowAll, SetUpIn},
     carry_out::Trouble,
     open::Open,
     summary::{self, RunOf, Unseen},
@@ -97,6 +97,8 @@ pub enum What {
     },
     /// It won't go on by itself any more.
     GiveUp,
+    /// That's what counts now where the agent works that has set up its automation, and it isn't a yes.
+    AskAgain(Option<AllowAll>),
 }
 
 impl What {
@@ -211,6 +213,10 @@ impl Actor {
                     }
                     What::GiveUp => {
                         open.give_up(prompt);
+                        Vec::new()
+                    }
+                    What::AskAgain(said) => {
+                        open.ask_again(said);
                         Vec::new()
                     }
                 },

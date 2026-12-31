@@ -13,8 +13,9 @@ use std::{
 use ahp_types::common::Uri;
 use gpui_kit::{
     Action as _, AnyElement, App, AppContext as _, ClickEvent, Context, Div, ElementId, Entity,
-    FocusHandle, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    FocusHandle, FontWeight, Global, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    Window,
     base::TestSupportExt as _,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
@@ -107,6 +108,38 @@ struct Problem {
     modified: Option<String>,
 }
 
+fn modified(hosts: &Entity<Hosts>, key: &Key, cx: &App) -> Option<String> {
+    let host = hosts.read(cx).get(&key.host);
+    let entry = host.automation(&key.automation)?;
+    Some(entry.modified_at.clone())
+}
+
+/// What a note has said last because the user had closed the page. If they open it again, it's there, and the note goes.
+#[derive(Default)]
+struct Untold(Option<Problem>);
+
+impl Global for Untold {}
+
+/// Says why something hasn't worked where nothing else does.
+fn tell(
+    hosts: &Entity<Hosts>,
+    key: Key,
+    title: String,
+    text: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let note = Notification::error(text.clone()).title(title);
+    let note = note.id1::<Untold>(name("note", &key)).autohide(false);
+    window.push_notification(note, cx);
+    let modified = modified(hosts, &key, cx);
+    cx.set_global(Untold(Some(Problem {
+        key,
+        text,
+        modified,
+    })));
+}
+
 impl AutomationsPage {
     pub fn open(hosts: &Entity<Hosts>, window: &mut Window, cx: &mut App) {
         let page = cx.new(|cx| Self::new(hosts.clone(), window, cx));
@@ -151,11 +184,14 @@ impl AutomationsPage {
             removed: None,
             shown: HashMap::new(),
             busy: HashMap::new(),
-            problem: None,
+            problem: cx.default_global::<Untold>().0.take(),
             autostart,
             _clock: clock,
             _subscriptions: subscriptions,
         };
+        if let Some(problem) = &page.problem {
+            window.remove_notification1::<Untold>(name("note", &problem.key), cx);
+        }
         page.arrange(cx);
         page
     }
@@ -203,9 +239,7 @@ impl AutomationsPage {
     }
 
     fn modified(&self, key: &Key, cx: &App) -> Option<String> {
-        let host = self.hosts.read(cx).get(&key.host);
-        let entry = host.automation(&key.automation)?;
-        Some(entry.modified_at.clone())
+        modified(&self.hosts, key, cx)
     }
 
     /// Something has come to its end that the user wanted for this one.
@@ -265,13 +299,16 @@ impl AutomationsPage {
         let work = cx.background_spawn(work(host.link.clone()));
         self.busy.insert(key.clone(), doing);
         self.problem = None;
+        let hosts = self.hosts.clone();
         cx.spawn_in(window, async move |this, cx| {
             let problem = work.await.err();
             let problem = problem.map(|it| SharedString::from(plain(&said(&it.to_string()))));
-            let shown = this.update(cx, |this, cx| this.has_ended(key, problem.clone(), cx));
+            let shown = this.update(cx, |this, cx| {
+                this.has_ended(key.clone(), problem.clone(), cx);
+            });
             if let (Err(_), Some(problem)) = (shown, problem) {
                 let title = format!("The automation {name}");
-                let _ = cx.update(|window, cx| tell(title, problem, window, cx));
+                let _ = cx.update(|window, cx| tell(&hosts, key, title, problem, window, cx));
             }
         })
         .detach();
@@ -501,12 +538,6 @@ fn quiet(text: impl Into<SharedString>, cx: &App) -> Div {
 /// Something that needs the user, or something that doesn't work.
 fn urgent(text: impl Into<SharedString>, state: State, cx: &App) -> Div {
     quiet(text, cx).text_color(color(state, cx))
-}
-
-/// The same where nothing else says it, because the user has closed the page.
-fn tell(title: String, problem: SharedString, window: &mut Window, cx: &mut App) {
-    let note = Notification::error(problem).title(title).autohide(false);
-    window.push_notification(note, cx);
 }
 
 /// Why something hasn't worked that the user has just wanted. A screen reader says it at once.

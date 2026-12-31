@@ -9,7 +9,8 @@
 //! after somebody has made something else of that automation or has removed it.
 //!
 //! As long as they haven't said anything about its runs, each of these takes along what counts in the session of the
-//! agent that has set it up. That's when it begins, or when it goes on after a failure.
+//! agent that has set it up. That's when it begins, or when it goes on after a failure. If they want to be asked again
+//! there, that also counts for the one that's at work. A yes doesn't, because nobody has seen what that one asks.
 //!
 //! A word only counts for what the user has read. An older client has told them that it's only about the run on their
 //! screen, so that's all it's about, see [`InRun`]. The last word counts.
@@ -443,6 +444,19 @@ impl Open {
         });
         self.marks_have_changed();
         self.look_at_allow_all();
+    }
+
+    /// Where its agent works, everything was allowed when this run began, and that's what counts there now instead.
+    pub fn ask_again(&mut self, said: Option<AllowAll>) {
+        // If an older version has saved this, the user may have allowed it here.
+        let Some(in_run) = &mut self.marks.allow_all_in_run else {
+            return;
+        };
+        if in_run.of_agent.take_if(|said| said.on).is_some() {
+            in_run.of_agent = said;
+            self.marks_have_changed();
+            self.look_at_allow_all();
+        }
     }
 
     /// Whether the user still has to decide about this call.

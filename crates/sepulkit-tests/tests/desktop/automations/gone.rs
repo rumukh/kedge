@@ -266,8 +266,17 @@ async fn try_again(app: &mut Driver) {
     until_note(app).await;
     app.picture("closed");
 
-    // Nobody can try the new one before it has a place.
+    // Then the page says it, and the note would only be in the way there.
     open_page(app).await;
+    let problem = button(app, "problem", "Daily");
+    app.until_there(problem.clone()).await;
+    let problem = app.label(problem);
+    assert!(problem.contains("exit code 3"), "{problem}");
+    app.wait(MOVE * 2).await;
+    let has_note = app.window(|window, cx| !window.notifications(cx).is_empty());
+    assert!(!has_note);
+    app.picture("open-again");
+    // Nobody can try the new one before it has a place.
     app.click(button(app, "change", "Daily"));
     app.until_there("save-automation").await;
     app.wait(MOVE).await;

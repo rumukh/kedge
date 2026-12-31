@@ -343,7 +343,7 @@ impl Change {
             true => TRYING,
             false => "Saving…",
         });
-        let (page, key) = (self.page.clone(), self.key.clone());
+        let (hosts, page, key) = (self.hosts.clone(), self.page.clone(), self.key.clone());
         let saving = cx.spawn_in(window, async move |this, cx| {
             let problem = change.await.err();
             let problem = problem.map(|it| SharedString::from(plain(&said(&it.to_string()))));
@@ -362,10 +362,12 @@ impl Change {
                     unsaved.settle(&key, &texts, problem.clone());
                 });
             }
-            let shown = page.update(cx, |page, cx| page.has_saved(key, problem.clone(), cx));
+            let shown = page.update(cx, |page, cx| {
+                page.has_saved(key.clone(), problem.clone(), cx);
+            });
             if let (Err(_), Some(problem)) = (shown, problem) {
                 let title = format!("The automation {name} hasn't changed");
-                let _ = cx.update(|window, cx| tell(title, problem, window, cx));
+                let _ = cx.update(|window, cx| tell(&hosts, key, title, problem, window, cx));
             }
         });
         // A new command may look for two minutes, and somebody has to hear if it doesn't work.

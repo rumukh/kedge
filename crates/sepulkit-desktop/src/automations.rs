@@ -10,11 +10,12 @@ use ahp_types::{
 use jiff::{SignedDuration, Timestamp, Zoned};
 use sepulkit_link::{
     automations::{
-        DELETED, DefinitionExtra, Details, EntryExtra, IS_OVER, LeaveReason, LeftOut, RunExtra,
-        Standing, Waits, describe_to_change, describe_when, difference, going_on_in, is_over,
-        is_single, message, only_time, repeats, set_folder, set_when, standing,
+        self, Allowed as Where, DELETED, DefinitionExtra, Details, EntryExtra, IS_OVER,
+        LeaveReason, LeftOut, RunExtra, Standing, Waits, describe_to_change, describe_when,
+        difference, going_on_in, is_over, is_single, message, only_time, repeats, set_folder,
+        set_when, standing,
     },
-    extension::{Cost, MessageExtra, from_meta, grouped},
+    extension::{Cost, MessageExtra, SessionExtra, from_meta, grouped},
     when::{self, When},
 };
 use sepulkit_transcript::safe;
@@ -514,7 +515,7 @@ impl About {
             when: describe_when(definition, only_time(entry), now),
             state,
             note,
-            allowed: Allowed::of(entry, &extra, host),
+            allowed: Allowed::of(entry, host),
             place: match is_lost {
                 true => Place::nowhere(&about),
                 false => Place::new(definition, &about, host, next),
@@ -577,46 +578,34 @@ impl About {
 
 impl Allowed {
     /// What's only so because the user has said it about all sessions is something for the settings.
-    fn of(entry: &AutomationEntry, extra: &EntryExtra, host: &Host) -> Option<Self> {
-        let Some(session) = DefinitionExtra::of(&entry.definition).session else {
-            return Self::in_new_sessions(entry, extra, host);
+    fn of(entry: &AutomationEntry, host: &Host) -> Option<Self> {
+        let said = |session: &str| {
+            host.sessions.get(session)?;
+            let said = host.said_in(session);
+            Some(SessionExtra {
+                allows_all: said.allows_all,
+                for_all_runs: said.for_all_runs,
+                ..SessionExtra::default()
+            })
         };
-        // An agent that works for another one may have set it up there.
-        if let Some(other) = chooser(host, &session) {
-            let name = safe::title(&other.definition.title);
-            let name = safe::short(&name, LONGEST_NAME);
-            let place = format!("in the runs of “{name}”, where it goes on");
-            let is_on = EntryExtra::of(other).allows_all == Some(true);
-            return is_on.then(|| Self::in_runs(other, &place));
-        }
-        let is_on = host.said_in(&session).allows_all == Some(true);
-        is_on.then(|| Self::in_session(session, "in the session where it goes on", host))
-    }
-
-    fn in_new_sessions(entry: &AutomationEntry, extra: &EntryExtra, host: &Host) -> Option<Self> {
-        if let Some(session) = &extra.only_session {
-            let is_on = host.said_in(session).allows_all == Some(true);
-            return is_on.then(|| Self::in_runs(entry, "in its run"));
-        }
-        // Whatever counts in the next one, the one that's at work may have begun before that.
-        let run = entry.runs.first().filter(|run| is_running(run));
-        let session = run.and_then(|run| host.sessions.get(run.primary_session.as_ref()?));
-        let session = session.map(|session| session.key.session.clone());
-        let here = session.map(|session| (host.said_in(&session), session));
-        let here = here.filter(|(here, _)| !here.for_all_runs);
-        let is_on = extra.allows_all == Some(true);
-        match here {
-            Some((here, session)) if here.allows_all == Some(true) && !is_on => {
-                let place = "in the run that's at work";
-                Some(Self::in_session(session, place, host))
+        Some(match automations::allowed(entry, said)? {
+            Where::InRuns if repeats(&entry.definition) => Self::in_runs(entry, "in its runs"),
+            Where::InRuns => Self::in_runs(entry, "in its run"),
+            Where::FromNextRun => Self::in_runs(entry, "from the next run on"),
+            Where::InThisRun(session) => {
+                Self::in_session(session, "in the run that's at work", host)
             }
-            Some((here, _)) if here.allows_all != Some(true) && is_on => {
-                Some(Self::in_runs(entry, "from the next run on"))
-            }
-            _ if !is_on => None,
-            _ if repeats(&entry.definition) => Some(Self::in_runs(entry, "in its runs")),
-            _ => Some(Self::in_runs(entry, "in its run")),
-        }
+            Where::InSession(session) => match chooser(host, &session) {
+                // An agent that works for another one has set it up there, or the user has.
+                Some(other) => {
+                    let name = safe::title(&other.definition.title);
+                    let name = safe::short(&name, LONGEST_NAME);
+                    let place = format!("in the runs of “{name}”, where it goes on");
+                    Self::in_runs(other, &place)
+                }
+                None => Self::in_session(session, "in the session where it goes on", host),
+            },
+        })
     }
 
     /// Only about this one.
@@ -1655,14 +1644,14 @@ mod tests {
 
         // That's a run of another one, and its agent wants to look at something again later. If the user takes it back
         // here, that's about all of them.
-        for (listed, now) in [(false, true), (true, false)] {
+        for now in [true, false] {
             let own = json!({ "allowsAll": now });
             let mut other = self::entry("every day at 9:00", &[], &own);
             other.definition.title = "Nightly".into();
             entry.resource = "ahp-automation:/later".into();
             add_run(&mut here, 1, true);
             here.take(all(vec![entry.clone(), other]));
-            say(&mut here, 1, Some(listed), true);
+            say(&mut here, 1, Some(now), true);
             let text = "Allow all: nothing asks you in the runs of “Nightly”, where it goes on.";
             let off = Said {
                 allows_all: Some(false),
