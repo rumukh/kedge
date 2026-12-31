@@ -56,9 +56,9 @@ use super::{
 };
 
 mod create;
-#[cfg(test)]
-pub use create::is_from_store;
 use create::{Order, create};
+#[cfg(test)]
+pub use create::{is_from_store, stuck};
 mod job;
 pub use job::MARK;
 use job::{Family, is_alive};

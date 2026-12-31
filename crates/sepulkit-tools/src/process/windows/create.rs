@@ -124,7 +124,8 @@ pub fn create(program: &OsStr, mut order: Order) -> io::Result<Created> {
     created.unwrap_or_else(|| Err(stuck()))
 }
 
-fn stuck() -> io::Error {
+/// Only what it says about the kind of error counts for others.
+pub fn stuck() -> io::Error {
     let problem = "Windows is stuck, and can't start programs from the Store until it's restarted";
     io::Error::new(io::ErrorKind::TimedOut, problem)
 }

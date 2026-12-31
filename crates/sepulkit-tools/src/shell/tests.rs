@@ -1439,6 +1439,8 @@ async fn a_pause_after_the_limit_comes_too_late() {
             ),
             folder: folder.path(),
             variables: &BTreeMap::new(),
+            #[cfg(windows)]
+            fits_both: true,
         };
         let stop = Stop::new().unwrap();
         let watch = Watch {
@@ -2033,6 +2035,54 @@ async fn odd_variables_do_no_harm() {
         let outcome = run(&mut session, &shell, "echo 'a' `").await;
         assert_eq!(text(&outcome), "a\nExit code: 0");
     }
+}
+
+/// Something else has got Windows stuck. Each agent hears that before anything of it runs in a shell that it
+/// doesn't expect.
+#[cfg(windows)]
+#[tokio::test]
+async fn commands_go_on_in_the_other_powershell() {
+    let _turn = turn().await;
+    let Some(new) = Interpreter::new(&variables(&OwnPrograms::default())) else {
+        return;
+    };
+    let shell = Shell::with(new, OwnPrograms::default(), Arc::default());
+    let command = "'ran' > ran.txt; $PSVersionTable.PSVersion.Major";
+    let mut before = Session::new();
+    assert_eq!(
+        text(&run(&mut before, &shell, command).await),
+        "7\nExit code: 0"
+    );
+    // One that's just being created would still work.
+    let begun = Instant::now();
+    while !shell.interpreter.has_all_spares() {
+        assert!(begun.elapsed() < LONGEST_START, "the spares don't start");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    shell.interpreter.get_stuck();
+    shell.interpreter.kill_spares();
+    for mut session in [before, Session::new()] {
+        let file = session.folder().join("ran.txt");
+        let _ = fs::remove_file(&file);
+        let outcome = run(&mut session, &shell, command).await;
+        let said = text(&outcome);
+        assert!(
+            outcome.is_error && said.contains("Windows PowerShell 5.1"),
+            "{said}"
+        );
+        assert!(
+            said.contains("restarted") && said.contains("hasn't run"),
+            "{said}"
+        );
+        assert!(!file.exists());
+        for _ in 0..2 {
+            let outcome = run(&mut session, &shell, command).await;
+            assert_eq!(text(&outcome), "5\nExit code: 0");
+        }
+        assert!(file.exists());
+    }
+    assert!(shell.interpreter.changes_arguments("echo"));
+    assert_eq!(shell.try_out(), Ok(()));
 }
 
 /// Two agents begin their commands at the very moment when the last PowerShell has ended. If that's the one

@@ -129,6 +129,11 @@ impl Interpreter {
         &self.variables
     }
 
+    /// There's only this one.
+    pub fn has_changed(&self) -> bool {
+        false
+    }
+
     /// Programs always get what's written there.
     pub fn changes_arguments(&self, _command: &str) -> bool {
         false
