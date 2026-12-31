@@ -213,6 +213,35 @@ async fn a_run_without_its_folder_says_so_like_any_other_failure() {
     assert_eq!((client.list().await.len(), rig.requests().len()), (1, 1));
 }
 
+/// The session where it should go on can't even say so. So a new one says it, and whose problem that is.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_damaged_session_cannot_say_is_told_in_a_new_one() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    client.ask(&talk, &prompt("Hi", &[say("Hello.")])).await;
+    let call = prompt("Anna", &[say("Call Anna.")]);
+    let once = define_in(&rig, &talk, "Anna", "at 9:00", &call);
+    add(&client, "anna", once).await.unwrap();
+    rig.kill_host();
+    rig.damage(&talk);
+    set_clock(&rig, &at("08:59:59"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let run = ran(&mut client, "anna", 1).await;
+    let new = is_told(&mut client, &run, &call).await;
+    assert_ne!(new.session, talk.session);
+    let said = about(&run).said;
+    let expected = "The session where this should have gone on can't take it. ";
+    let problem = said
+        .strip_prefix(expected)
+        .unwrap_or_else(|| panic!("{said}"));
+    assert!(problem.contains("is damaged"), "{said}");
+    assert_eq!(rig.requests().len(), 1);
+}
+
 /// They can also say on the page where it should run now. Then it begins there. All that the first session has ever said
 /// is outdated, so it goes away, although nobody has read it.
 #[tokio::test(flavor = "multi_thread")]

@@ -524,6 +524,15 @@ impl Rig {
             .join(format!("sessions/{}.db", talk.name()))
     }
 
+    /// Nobody can read this session any more. Only works as long as there's no host.
+    pub fn damage(&self, talk: &Talk) {
+        let file = self.file_of(talk);
+        for suffix in ["-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{suffix}", file.display()));
+        }
+        fs::write(&file, "This isn't a database at all. ".repeat(500)).unwrap();
+    }
+
     /// Nobody can save this session until the result is dropped.
     pub fn lock_file_of(&self, talk: &Talk) -> rusqlite::Connection {
         let file = self.file_of(talk);

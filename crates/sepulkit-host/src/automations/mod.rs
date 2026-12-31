@@ -186,12 +186,18 @@ enum Refused {
 pub struct Reporter {
     run: Uuid,
     from: SessionId,
+    /// The run can't begin, and this session only has to say so.
+    says_why: bool,
     to: UnboundedSender<Message>,
 }
 
 impl Reporter {
     pub fn send(&self, news: News) {
         let (run, from) = (self.run, Some(self.from));
+        let news = match news {
+            News::Refused(problem) if self.says_why => News::Unsaid(problem),
+            news => news,
+        };
         // If nobody is there, the host is about to end, and the next one asks.
         let _ = self
             .to
@@ -279,9 +285,12 @@ impl Automations {
 
     /// Whoever wants to know what this session has to tell about this prompt, if it's the one of a run.
     pub fn reporter(&self, prompt: PromptId, from: SessionId) -> Option<Reporter> {
-        let run = self.runs().get(&prompt)?.run;
-        let to = self.to_owner.clone();
-        Some(Reporter { run, from, to })
+        Some(Reporter {
+            run: self.runs().get(&prompt)?.run,
+            from,
+            says_why: false,
+            to: self.to_owner.clone(),
+        })
     }
 
     /// Whether the run with this prompt may not cost anything more today. See [`Catalogue::wait`] for
@@ -844,7 +853,7 @@ impl Owner {
             }
             Action::Ask(id, run) => {
                 if let Some((_, run)) = find(id, *run) {
-                    for session in run.helpers.iter().copied().chain([run.home()]) {
+                    for session in run.to_ask() {
                         self.give(session, run, What::HowIsIt);
                     }
                 }
@@ -961,11 +970,11 @@ impl Owner {
     }
 
     fn reporter(&self, run: &Run, from: SessionId) -> Reporter {
-        let to = self.host.automations.to_owner.clone();
         Reporter {
             run: run.id,
             from,
-            to,
+            says_why: run.missing.is_some() && run.started.is_none(),
+            to: self.host.automations.to_owner.clone(),
         }
     }
 }

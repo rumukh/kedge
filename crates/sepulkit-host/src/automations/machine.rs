@@ -587,8 +587,10 @@ pub enum News {
         said: String,
         is_quiet: bool,
     },
-    /// It can't run, and it never has.
+    /// It can't run, and it never has. This may come twice, because somebody asks again.
     Refused(String),
+    /// Not even a session that says so is possible, see [`Run::missing`]. This is why.
+    Unsaid(String),
     /// Whoever has wanted it may not do that any more. So its prompt is gone if it was still waiting, or its
     /// turn was stopped. It can't go on there.
     TakenBack,
@@ -1761,7 +1763,9 @@ impl Automation {
                 };
                 self.end_run(id, ended);
             }
-            News::Refused(problem) => {
+            // That was about an earlier start. By now, there's one that says so.
+            News::Refused(_) if run.missing.is_some() && run.started.is_none() => {}
+            News::Refused(problem) | News::Unsaid(problem) => {
                 if !self.say_why(id, &problem, actions) {
                     self.lose_run(now, id, problem);
                 }
@@ -2286,7 +2290,7 @@ impl Run {
 
     /// Its prompt can't come back. So if somebody wants it to go on after this, its agent gets a new one.
     fn begin_anew(&mut self) {
-        (self.started, self.prompt) = (None, PromptId::new());
+        (self.started, self.prompt, self.leaves) = (None, PromptId::new(), false);
     }
 
     fn end(&mut self, ended: Ended) {
@@ -2340,6 +2344,14 @@ impl Run {
     /// begin with it once more, what was done until then is still there.
     pub fn has_session(&self) -> bool {
         self.started.is_some() || self.costs.iter().any(|it| it.session == self.home())
+    }
+
+    /// Who may know how it's going. If it's over and would have to begin anew, its own session has never heard of it.
+    /// And if somebody lets it begin at that moment, what that one says would look like the end of it.
+    pub fn to_ask(&self) -> impl Iterator<Item = SessionId> {
+        let is_known = self.ended.is_none() || self.started.is_some();
+        let home = is_known.then(|| self.home());
+        self.helpers.iter().copied().chain(home)
     }
 
     /// All sessions in which somebody works or has worked for it.
