@@ -71,6 +71,35 @@ fn an_agent_that_checks_work_doesnt_start_another_one_for_its_own() {
     started_by(&rig, &last);
 }
 
+/// With a rule such as "Let another agent use the browser", that one would otherwise start the next.
+#[test]
+fn an_agent_hears_what_is_from_others_and_who_has_started_it() {
+    let rig = Rig::new();
+    let own = new_session(&rig);
+    // Without a script, the model repeats all that it gets.
+    let heard = |prompt: &str, who: &str| format!("Deterministic echo: {prompt}{who}\n\n");
+    let from_agent = "\n(This is from another of the user's agents.)";
+    let delegated = "\n(This is from another of the user's agents. One of them has started you, so this is \
+                     delegated to you already: do it yourself.)";
+    let new = agent(&rig, &own, &["new", "--id", "worker", "Check this"]);
+    assert_eq!(new.out, heard("Check this", delegated), "{new:?}");
+    let next = agent(&rig, &own, &["prompt", "worker", "Check that, too"]);
+    assert_eq!(next.out, heard("Check that, too", delegated), "{next:?}");
+    let back = agent(&rig, "worker", &["prompt", &own, "On purpose?"]);
+    assert_eq!(back.out, heard("On purpose?", from_agent), "{back:?}");
+
+    // What the user writes stays as it is, and people don't see these words.
+    let users = ["prompt", "worker", "--id", "users", "Go on"];
+    assert_eq!(fine(&rig, &users), heard("Go on", ""));
+    let turns = json(&rig, &["show", "worker"])["turns"].take();
+    let turns = turns.as_array().unwrap().iter();
+    let texts: Vec<_> = turns.map(|turn| &turn["message"]["text"]).collect();
+    assert_eq!(texts, ["Check this", "Check that, too", "Go on"]);
+    // Earlier versions have saved the prompts of agents in the same way. If one comes again, it's still the same.
+    let again = agent(&rig, &own, &users);
+    assert_eq!(again.out, heard("Go on", ""), "{again:?}");
+}
+
 /// An agent of the Sepulkit that somebody works with tries out this one here.
 #[test]
 fn an_agent_from_elsewhere_can_start_others_and_they_cant() {
