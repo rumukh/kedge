@@ -251,7 +251,8 @@ private fun Field(
         }
         // Whoever only reads doesn't need this, and the screen is small.
         if (isFocused || !isEmpty || about.isNew) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), Arrangement.SpaceBetween) {
+            // With large text, each of them may need a line of its own.
+            FlowRow(Modifier.fillMaxWidth().padding(horizontal = 4.dp), Arrangement.SpaceBetween) {
                 TextButton(chooseModel, Modifier.weight(1f, fill = false)) {
                     val name = about.model ?: "Model"
                     Text(name, style = look.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
