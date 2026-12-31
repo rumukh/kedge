@@ -1030,9 +1030,10 @@ async fn a_task_goes_on_after_its_call_and_says_how_it_ended() {
         let file = shell.ongoing().look(call).unwrap().file;
         let id = call.to_string();
         let expected = format!(
-            "first\nIt goes on in the background. You're told when it has ended, even if your turn is \
-             over by then. If there's nothing else to do, wait for it: sepulkit running --wait {id}\n\
-             To stop it: sepulkit running --stop {id}\nIts output: {}",
+            "first\nIt goes on in the background. Its folder and variables don't carry over. You're told \
+             when it has ended, even if your turn is over by then. If there's nothing else to do, wait \
+             for it: sepulkit running --wait {id}\nTo stop it: sepulkit running --stop {id}\n\
+             Its output: {}",
             file.display(),
             id = &id[id.len() - 6..],
         );

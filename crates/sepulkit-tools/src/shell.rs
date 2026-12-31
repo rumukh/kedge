@@ -424,17 +424,16 @@ impl Shell {
         let id = self.ongoing.name_of(call).unwrap_or(call.to_string());
         let about = match kind {
             Background::Task => format!(
-                "It goes on in the background. You're told when it has ended, even if your turn is \
-                 over by then. If there's nothing else to do, wait for it: sepulkit running --wait \
-                 {id}"
+                "You're told when it has ended, even if your turn is over by then. If there's nothing \
+                 else to do, wait for it: sepulkit running --wait {id}"
             ),
-            Background::Server => {
-                "It goes on in the background. It stays until somebody stops it.".into()
-            }
+            Background::Server => "It stays until somebody stops it.".into(),
         };
         let place = command.output().place();
+        // The description of the tool promises that they do, and that's right for all other commands.
         let text = format!(
-            "{}{about}\nTo stop it: sepulkit running --stop {id}\n{place}",
+            "{}It goes on in the background. Its folder and variables don't carry over. {about}\n\
+             To stop it: sepulkit running --stop {id}\n{place}",
             with_line_end(so_far.text)
         );
         ToolOutcome {
