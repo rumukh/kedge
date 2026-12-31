@@ -1976,6 +1976,7 @@ async fn update_from_settings(app: &mut Driver) {
         running.is_some_and(|it| it.name == "0.2.0") && !host.update.is_under_way()
     })
     .await;
+    app.until_label("go-back", "Go back to 0.1.0").await;
     app.wait(Duration::from_millis(500)).await;
     app.picture("changed");
 }

@@ -210,11 +210,12 @@ impl Preferences {
         let before = self.versions.iter().find(|it| it.is_before);
         let back = before.zip(place).map(|(before, (place, runtime))| {
             let name = before.version.name.clone();
-            let about = before.about.about.as_ref();
-            let tip = match about {
-                Some(about) => format!("To {name}: {about}"),
-                None => format!("To {name}"),
-            };
+            let about = before.about.about.clone();
+            // If a build runs where it was built, its name is a path.
+            let button = Button::new("go-back")
+                .label(format!("Go back to {name}"))
+                .tooltip(about.unwrap_or_else(|| name.clone()))
+                .max_w(cx.space(16.0));
             let back = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                 let (place, name) = (place.clone(), name.clone());
                 let back = async move { by_hand::go_back(&place, Some(&name), false).await };
@@ -230,8 +231,7 @@ impl Preferences {
                 });
                 failed.detach();
             };
-            let button = Button::new("go-back").label("Go back").outline().small();
-            button.tooltip(tip).on_click(back)
+            button.outline().small().on_click(back)
         });
         // For other systems, releases don't have the app.
         let has_releases = cfg!(windows) && cx.try_global::<Here>().is_some();
@@ -242,9 +242,11 @@ impl Preferences {
         let text = text.into_iter().flatten().collect::<Vec<_>>().join(" ");
         let buttons = div()
             .flex()
-            .gap(cx.space(0.5))
-            .children(back)
-            .children(update.flatten().map(|update| update.small()));
+            .flex_col()
+            .items_end()
+            .gap(cx.space(0.4))
+            .children(update.flatten().map(|update| update.small()))
+            .children(back);
         row("Sepulkit", Some(text.into()), buttons, cx)
     }
 

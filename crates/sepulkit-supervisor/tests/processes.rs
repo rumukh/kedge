@@ -146,8 +146,13 @@ impl Rig {
 
     fn want_with(&self, to: &Version, at_once: bool) -> Uuid {
         let id = Uuid::new_v4();
-        let to = to.clone();
-        let text = serde_json::to_vec(&Request { id, to, at_once }).unwrap();
+        let request = Request {
+            id,
+            to: to.clone(),
+            at_once,
+            is_way_back: false,
+        };
+        let text = serde_json::to_vec(&request).unwrap();
         // The host reads everything in there at any time.
         let new = self.place.folder.join(format!("{id}.new"));
         fs::write(&new, text).unwrap();
@@ -696,9 +701,17 @@ fn the_user_can_go_back() {
     }
     rig.tell(&back(None));
     rig.settle(&second);
-    // The one that nobody wanted is there to go forward again.
-    rig.tell(&back(Some("third")));
-    rig.settle(&third);
+    // The one that nobody wanted is there to go forward again, by hand or as something new. Then the
+    // way back leads to the last one once more.
+    for is_new in [false, true] {
+        match is_new {
+            false => rig.tell(&back(Some("third"))),
+            true => assert_eq!(rig.outcome(rig.want(&third)).problem, None),
+        }
+        rig.settle(&third);
+        rig.tell(&back(None));
+        rig.settle(&second);
+    }
     rig.tell(&back(Some("first")));
     rig.settle(&rig.first);
     rig.supervisor(&rig.first);

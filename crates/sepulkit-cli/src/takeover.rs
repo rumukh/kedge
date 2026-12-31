@@ -148,6 +148,7 @@ async fn take_over(
         to: &version.name,
         session,
         at_once: how.at_once,
+        is_way_back: false,
         after: how.is_compared.then_some(running.name),
     };
     let id = loop {

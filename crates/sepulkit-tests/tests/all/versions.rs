@@ -1044,6 +1044,52 @@ async fn sepulkit_handover_builds_the_next_version() {
     client.runs("A calendar").await;
 }
 
+/// Somebody takes a change out again, and builds the same as before. That version is there already, but
+/// it comes in like any other new one: the one that ran until then is the first to go back to. If an
+/// agent goes back, it's the same as if the user does.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_earlier_version_can_come_in_again_as_a_new_one() {
+    let rig = Rig::supervised();
+    let mut client = start(&rig).await;
+    let talk = client.new_session(&rig).await;
+    let code = Code::new(&rig);
+    code.commit("A clock");
+    code.commit("A calendar");
+    let mut names = Vec::new();
+    for commit in ["HEAD~1", "main", "main~1"] {
+        code.git(&["checkout", "--quiet", commit]);
+        let output = code.handover(&rig, &["--anyway"]).output().unwrap();
+        assert!(output.status.success(), "{}", words(&output));
+        let name = rig.state().in_use().0.unwrap().name.clone();
+        client.settles(&name).await;
+        names.push(name);
+    }
+    let [clock, calendar, again] = &names[..] else {
+        panic!("{names:?}");
+    };
+    assert_eq!(again, clock);
+    let before = || {
+        let before = rig.state().before.into_iter();
+        before.map(|version| version.name).collect::<Vec<_>>()
+    };
+    assert_eq!(before(), [calendar, "first"]);
+
+    rig.hold("back");
+    let steps = prompt("Go back", &[run("back"), say("Done.")]);
+    client.prompt(&talk, "back", &steps).await.unwrap();
+    rig.command("back").await;
+    let session = talk.session.strip_prefix("ahp-session:/").unwrap();
+    let mut back = rig.sepulkit(&["versions", "back"]);
+    back.env(AGENT_MARK, "1").env(SESSION_MARK, session);
+    let output = back.output().unwrap();
+    let expected = format!("goes back to the version {calendar}");
+    assert!(words(&output).contains(&expected), "{output:?}");
+    rig.release("back");
+    assert!(is_complete(&client.end_of(&talk, "back").await));
+    client.settles(calendar).await;
+    assert_eq!(before(), ["first", clock]);
+}
+
 /// An agent tries something in a folder of its own. Then it takes both variables out of its shell,
 /// or only one of them, or leaves one of them behind. Whatever it does, the new version goes to the
 /// Sepulkit that the agent runs in, or nowhere.

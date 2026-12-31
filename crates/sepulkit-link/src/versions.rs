@@ -32,6 +32,9 @@ pub struct ChangeVersion {
     /// Doesn't wait for anything that's running. What can't go on in the other version is stopped.
     #[serde(default)]
     pub at_once: bool,
+    /// It goes back to this version. Otherwise it's something new, also if it has run before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_way_back: bool,
     /// The version that the new one was compared with, so that nothing of it gets lost. If another
     /// one runs by the time of the change, nothing happens, see [`ChangeWanted::overtaken_by`].
     #[serde(default, skip_serializing_if = "Option::is_none")]

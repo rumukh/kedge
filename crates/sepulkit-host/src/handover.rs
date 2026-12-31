@@ -400,6 +400,7 @@ impl Handover {
             id: params.id,
             to,
             at_once: params.at_once,
+            is_way_back: params.is_way_back,
         };
         let had_window = !self.lock().windows.is_empty();
         let mut overtaken_by = None;
