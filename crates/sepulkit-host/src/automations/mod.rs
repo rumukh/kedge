@@ -73,7 +73,7 @@ use crate::{
     rpc::Fault,
     session::{
         Job,
-        allow_all::{AllowAll, Kind, Runs, SetUpIn},
+        allow_all::{AllowAll, Kind, Runs, SetUpIn, is_yes},
         run::{NewSession, RunJob, What, costs_of},
         summary::Marks,
     },
@@ -727,7 +727,12 @@ impl Owner {
     ) -> Result<(), Refused> {
         let mut next = self.machine.clone();
         let now = self.host.automations.now();
+        let asks_again = matches!(&event, Event::SaidByAgent { said, .. } if !is_yes(*said));
         let actions = next.step(now, event).map_err(Refused::Because)?;
+        if asks_again && next != self.machine {
+            // They've been told that already, and a run that's at work doesn't wait for the disk either.
+            self.tell_sessions(&next);
+        }
         let mut agents = BTreeSet::new();
         if next != self.machine || self.is_file_wrong {
             let (all, gone) = (next.all.iter().cloned(), next.gone.clone());

@@ -63,7 +63,7 @@ impl AllowAll {
     }
 }
 
-fn is_yes(said: Option<AllowAll>) -> bool {
+pub fn is_yes(said: Option<AllowAll>) -> bool {
     said.is_some_and(|said| said.on)
 }
 
