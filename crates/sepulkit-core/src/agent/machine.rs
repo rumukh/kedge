@@ -1473,18 +1473,22 @@ impl Agent {
     ) -> Vec<String> {
         let known = self.state.stretch.as_ref().map(|head| &head.instructions);
         found.retain(|it| !known.is_some_and(|known| known.contains(&it.file)));
-        let unread = found.iter().filter(|it| it.is_news);
-        let unread: Vec<&str> = unread.map(|it| &*it.file).collect();
-        if !unread.is_empty() {
-            let mut calls = self.state.calls.iter();
-            let is_command = |call: &PlannedCall| COMMANDS.contains(&&*call.call.name);
-            // The end of an output says how the command has ended. Users see that line if it has failed.
-            let place = match calls.find(|call| call.id == id).is_some_and(is_command) {
-                true => 0,
-                false => parts.len(),
-            };
-            parts.insert(place, Part::Text(words::more_instructions(&unread)));
-        }
+        let news = |are_users: bool| {
+            let news = found
+                .iter()
+                .filter(|it| it.is_news && it.is_users == are_users);
+            let news: Vec<&str> = news.map(|it| &*it.file).collect();
+            (!news.is_empty()).then(|| words::more_instructions(&news, are_users))
+        };
+        let news = [news(true), news(false)].into_iter().flatten();
+        let mut calls = self.state.calls.iter();
+        let is_command = |call: &PlannedCall| COMMANDS.contains(&&*call.call.name);
+        // The end of an output says how the command has ended. Users see that line if it has failed.
+        let place = match calls.find(|call| call.id == id).is_some_and(is_command) {
+            true => 0,
+            false => parts.len(),
+        };
+        parts.splice(place..place, news.map(Part::Text));
         found.into_iter().map(|it| it.file).collect()
     }
 

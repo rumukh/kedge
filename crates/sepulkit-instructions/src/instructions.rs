@@ -106,12 +106,15 @@ pub fn on_the_way(
     let project = Project::new(situation);
     let files = Files::new(project.trusted(), is_trusted);
     let told = find(user, &project, &files, &mut Vec::new());
-    let mut texts: Vec<_> = told.into_iter().map(|it| it.text).collect();
+    let mut texts: Vec<_> = told.into_iter().map(|it| (it.text, true)).collect();
     let mut found = Vec::new();
     for (folder, path) in there {
+        let checkout = folder.ancestors().find(|it| files::is_there(it, ".git"));
+        let is_users = is_users(folder, checkout, situation, &project);
         let settled = OnTheWay {
             file: path.clone(),
             is_new: false,
+            is_users,
         };
         if sepulkit_paths::is_ignored(folder) {
             found.push(settled);
@@ -121,11 +124,21 @@ pub fn on_the_way(
         let Ok(Some((file, content))) = files.find(&path, ROOM + 1) else {
             continue;
         };
+        // A stranger could send the agent to a file that's none of their business.
+        if !is_users && !file.starts_with(checkout.unwrap_or(folder)) {
+            found.push(settled);
+            continue;
+        }
+        // The user may say the same as a stranger. Then it counts, so the agent has to hear of theirs.
+        let is_told = |text: &String| {
+            let mut told = texts.iter();
+            told.any(|(told, by_user)| told == text && (*by_user || !is_users))
+        };
         let is_new = match text(content) {
             Ok(text) if text.is_empty() => continue,
-            Ok(text) if texts.contains(&text) => false,
+            Ok(text) if is_told(&text) => false,
             Ok(text) => {
-                texts.push(text);
+                texts.push((text, is_users));
                 !is_known(&file)
             }
             // It's too long for the system prompt or isn't UTF-8, but the agent can read it.
@@ -134,9 +147,33 @@ pub fn on_the_way(
         if file != path {
             found.push(settled);
         }
-        found.push(OnTheWay { file, is_new });
+        found.push(OnTheWay {
+            file,
+            is_new,
+            is_users,
+        });
     }
     found
+}
+
+/// Whether what's in a folder is as good as the user's own words. `checkout` is the one that the folder is
+/// in. If there's a clone in a folder that the user trusts, anybody can have written it.
+fn is_users(
+    folder: &Path,
+    checkout: Option<&Path>,
+    situation: &Situation,
+    project: &Project,
+) -> bool {
+    let own = project.repository;
+    let is_in_project = match checkout {
+        Some(it) => own.is_some_and(|own| it == own || sepulkit_paths::belongs_to(it, own)),
+        // Without a repository, nobody knows where the project ends, except below the session's folder.
+        None => folder.starts_with(situation.folder),
+    };
+    // Or they've decided about exactly this one.
+    let top = checkout.unwrap_or(folder);
+    let mut inside = folder.ancestors().take_while(|it| it.starts_with(top));
+    is_in_project || inside.any(situation.is_trusted_itself)
 }
 
 /// Windows writes very long paths with a prefix, but not the folders that they're compared with.

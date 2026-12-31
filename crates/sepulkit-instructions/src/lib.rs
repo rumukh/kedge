@@ -153,6 +153,8 @@ pub struct Situation<'a> {
     /// [`canonicalize`](std::fs::canonicalize) returns them, but without `\\?\` if they are on a
     /// drive and shorter than 260 bytes.
     pub is_trusted: &'a dyn Fn(&Path) -> bool,
+    /// Whether they've said that about this very folder, and not only about one above it.
+    pub is_trusted_itself: &'a dyn Fn(&Path) -> bool,
     /// What runs the agent's commands, such as `PowerShell 7`.
     pub shell: &'a str,
     /// Today, such as `2026-12-26`. Without the time, because then every text would be different.
@@ -249,10 +251,15 @@ impl SystemPrompt {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OnTheWay {
     pub file: PathBuf,
-    /// Whether the agent should read it. If not, there's nothing new in it, it's only a link to another
-    /// one, or Git ignores its folder: the packages in `node_modules` have such files, too, but they aren't
-    /// from the user.
+    /// Whether the agent should hear of it. If not, there's nothing new in it, it's only a link to another
+    /// one, or Git ignores its folder: the packages in `node_modules` have such files, too, but they're
+    /// about something else.
     pub is_new: bool,
+    /// Whether it's as good as the user's own words. That's so in the repository of the session's folder,
+    /// with its worktrees and submodules, below that folder if there's no other repository in between, and
+    /// in a repository that the user trusts itself, and not only a folder above it. In all others, a
+    /// stranger can have written it.
+    pub is_users: bool,
 }
 
 /// The files with instructions that count at some places, but aren't in the [`SystemPrompt`] of this

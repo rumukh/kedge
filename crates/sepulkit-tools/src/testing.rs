@@ -118,6 +118,7 @@ pub fn at(places: &[PathBuf]) -> Vec<Instructions> {
     let at = |place: &PathBuf| Instructions {
         file: place.display().to_string(),
         is_news: true,
+        is_users: true,
     };
     places.iter().map(at).collect()
 }

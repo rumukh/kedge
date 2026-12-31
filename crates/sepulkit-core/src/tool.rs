@@ -122,6 +122,8 @@ pub struct Instructions {
     /// Whether the agent should hear of it. If not, it knows what's in it, for example because the call was
     /// about this very file, or it doesn't count. Then this only saves looking at it again.
     pub is_news: bool,
+    /// Whether it's as good as the user's own words. If not, a stranger can have written it.
+    pub is_users: bool,
 }
 
 /// Finds the [instructions](ToolOutcome::instructions) that count for these files and folders. If one of

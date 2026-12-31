@@ -19,7 +19,7 @@ use sepulkit_core::{
     tool::{Instructions, Tool, ToolSpec},
 };
 use sepulkit_extensions::Ext;
-use sepulkit_instructions::{OnTheWay, Situation, SystemPrompt, UserFolders, on_the_way_to};
+use sepulkit_instructions::{Situation, SystemPrompt, UserFolders, on_the_way_to};
 use sepulkit_link::{
     extension::{AboutDevice, HostState, Identity, SignIn, Welcome},
     files,
@@ -289,6 +289,7 @@ impl Host {
         let situation = Situation {
             folder: folder.unwrap_or(&self.user_folders.sepulkit),
             is_trusted: &|folder| self.remembered.is_trusted(folder),
+            is_trusted_itself: &|folder| self.remembered.is_trusted_itself(folder),
             shell: self.shell,
             date: &date,
         };
@@ -315,16 +316,17 @@ impl Host {
         let situation = Situation {
             folder,
             is_trusted: &is_trusted,
+            is_trusted_itself: &|folder| self.remembered.is_trusted_itself(folder),
             shell: self.shell,
             date: "",
         };
-        let found = on_the_way_to(&self.user_folders, &situation, &places, known);
-        let found = found
-            .into_iter()
-            .map(|OnTheWay { file, is_new }| Instructions {
-                is_news: is_new && !places.contains(&file),
-                file: file.to_string_lossy().into_owned(),
-            });
+        let found = on_the_way_to(&self.user_folders, &situation, &places, known).into_iter();
+        let found = found.map(|it| Instructions {
+            // Whoever has just read what a stranger wants still has to hear that it's from one.
+            is_news: it.is_new && !(it.is_users && places.contains(&it.file)),
+            is_users: it.is_users,
+            file: it.file.to_string_lossy().into_owned(),
+        });
         found.collect()
     }
 

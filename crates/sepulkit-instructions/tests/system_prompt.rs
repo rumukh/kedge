@@ -7,7 +7,9 @@ use std::{
     thread,
 };
 
-use sepulkit_instructions::{Reason, Situation, Skill, SystemPrompt, UserFolders, on_the_way_to};
+use sepulkit_instructions::{
+    OnTheWay, Reason, Situation, Skill, SystemPrompt, UserFolders, on_the_way_to,
+};
 use tempfile::TempDir;
 
 /// A computer with nothing on it but what a test puts there. Paths are relative to its root.
@@ -66,6 +68,7 @@ impl Computer {
         use_it(&Situation {
             folder: &self.path(folder),
             is_trusted: &|folder| trusted.iter().any(|trusted| folder.starts_with(trusted)),
+            is_trusted_itself: &|folder| trusted.iter().any(|trusted| folder == trusted),
             shell: "bash",
             date: "2026-12-26",
         })
@@ -79,7 +82,8 @@ impl Computer {
         self.prompt_if(folder, &["work"])
     }
 
-    /// What else counts at these places, for an agent in this folder.
+    /// What else counts at these places, for an agent in this folder. What a stranger may have written is
+    /// in parentheses.
     fn on_the_way_to(&self, places: &[&str], folder: &str, trusted: &[&str]) -> Vec<String> {
         let real = |place: &&str| match self.path(place) {
             long if cfg!(windows) && long.as_os_str().len() >= 260 => {
@@ -96,8 +100,12 @@ impl Computer {
         // Whoever knows them doesn't get them again.
         let known = found.iter().map(|it| it.file.to_str().unwrap().into());
         assert_eq!(find(&known.collect()), []);
-        let found = found.into_iter().filter(|it| it.is_new);
-        self.names(&found.map(|it| it.file).collect::<Vec<_>>())
+        let name = |it: &OnTheWay| match (self.plain(it.file.to_str().unwrap()), it.is_users) {
+            (name, true) => name,
+            (name, false) => format!("({name})"),
+        };
+        let found = found.iter().filter(|it| it.is_new);
+        found.map(name).collect()
     }
 
     /// As on every other computer: without the root, and with slashes.
@@ -316,7 +324,11 @@ fn the_rest_is_on_the_way_to_a_file() {
         ("work/shop/api", "work/shop/web/a", &[web]),
         // It's about one of them itself.
         ("work/shop", &web[1..], &[web]),
-        ("work/shop", "work/other/src/a", &["/work/other/AGENTS.md"]),
+        (
+            "work/shop",
+            "work/other/src/a",
+            &["(/work/other/AGENTS.md)"],
+        ),
         // The agent has the same text already, or there is none.
         ("work/shop", "work/shop/copy/a", &[]),
         ("work/shop", "work/shop/empty/a", &[]),
@@ -341,7 +353,7 @@ fn the_rest_is_on_the_way_to_a_file() {
     computer.folder(&deep);
     let places = ["work/shop/web/cart", "work/other/a", &deep, "work/shop/a"];
     let found = computer.on_the_way_to(&places, "work/shop", &["work"]);
-    assert_eq!(found, ["/work/other/AGENTS.md", web, cart[0], cart[1]]);
+    assert_eq!(found, ["(/work/other/AGENTS.md)", web, cart[0], cart[1]]);
 
     for (folder, place, trusted) in [
         ("work/shop", "work/shop/web/a", "friend"),
@@ -352,6 +364,105 @@ fn the_rest_is_on_the_way_to_a_file() {
     ] {
         let found = computer.on_the_way_to(&[place], folder, &[trusted]);
         assert_eq!(found, [] as [String; 0], "{place} from {folder}");
+    }
+}
+
+/// An agent may clone a repository to look something up. Whoever has written it mustn't speak for the user.
+#[test]
+fn strangers_dont_speak_for_the_user() {
+    let computer = Computer::new();
+    for checkout in [
+        "work/shop",
+        "work/shop/tmp/clone",
+        "work/shop/tmp/sly",
+        "work/notes/clone",
+        "own/tool",
+    ] {
+        computer.folder(&format!("{checkout}/.git"));
+    }
+    // A worktree and a submodule, the way Git writes them, and a folder that would like to be one.
+    let git = "work/shop/.git";
+    let fix = computer.path("work/trees/fix/.git");
+    computer.write(
+        &format!("{git}/worktrees/fix/gitdir"),
+        fix.to_str().unwrap(),
+    );
+    computer.write(&format!("{git}/worktrees/fix/commondir"), "../..\n");
+    for name in ["fix", "false"] {
+        let leads_to = "gitdir: ../../shop/.git/worktrees/fix\n";
+        computer.write(&format!("work/trees/{name}/.git"), leads_to);
+    }
+    let config = "[core]\n\tworktree = ../../../part\n";
+    computer.write(&format!("{git}/modules/part/config"), config);
+    computer.write("work/shop/part/.git", "gitdir: ../.git/modules/part\n");
+    for folder in [
+        "work/shop/web",
+        "work/shop/part",
+        "work/shop/tmp/clone",
+        "work/shop/tmp/clone/src",
+        "work/trees/fix",
+        "work/trees/false",
+        "work/loose",
+        "work/notes/note",
+        "work/notes/clone",
+        "own/tool",
+    ] {
+        computer.write(&format!("{folder}/AGENTS.md"), folder);
+    }
+    // This one would like to send the agent somewhere else.
+    computer.write("work/shop/tmp/sly/CLAUDE.md", "@../../secret.md");
+    computer.write("work/shop/secret.md", "It's a secret.");
+
+    let clone = "(/work/shop/tmp/clone/AGENTS.md)";
+    let clone_is_users = clone.trim_matches(['(', ')']);
+    for (folder, place, expected) in [
+        ("shop", "shop/web/a", &["/work/shop/web/AGENTS.md"][..]),
+        ("shop/web", "shop/part/a", &["/work/shop/part/AGENTS.md"]),
+        ("shop", "trees/fix/a", &["/work/trees/fix/AGENTS.md"]),
+        ("trees/fix", "shop/web/a", &["/work/shop/web/AGENTS.md"]),
+        ("shop", "trees/false/a", &["(/work/trees/false/AGENTS.md)"]),
+        (
+            "shop",
+            "shop/tmp/clone/src/a",
+            &[clone, "(/work/shop/tmp/clone/src/AGENTS.md)"],
+        ),
+        ("shop", "shop/tmp/clone/AGENTS.md", &[clone]),
+        ("shop", "shop/tmp/sly/a", &[]),
+        // Without a repository, only what's below the session's folder is a part of its project.
+        ("shop", "loose/a", &["(/work/loose/AGENTS.md)"]),
+        ("notes", "notes/note/a", &["/work/notes/note/AGENTS.md"]),
+        ("notes", "notes/clone/a", &["(/work/notes/clone/AGENTS.md)"]),
+    ] {
+        let (folder, place) = (format!("work/{folder}"), format!("work/{place}"));
+        let found = computer.on_the_way_to(&[&place], &folder, &["work"]);
+        assert_eq!(found, expected, "{place} from {folder}");
+    }
+
+    // Another clone of the same project says the same, but that doesn't make it less the user's.
+    computer.folder("work/again/.git");
+    computer.write("work/again/web/AGENTS.md", "work/shop/web");
+    let both = ["work/again/web/a", "work/shop/web/a"];
+    let web = ["(/work/again/web/AGENTS.md)", "/work/shop/web/AGENTS.md"];
+    for (folder, expected) in [("work/shop", &web[..]), ("work/shop/web", &[])] {
+        let found = computer.on_the_way_to(&both, folder, &["work"]);
+        assert_eq!(found, expected, "from {folder}");
+    }
+
+    // The user has decided about exactly this one, or only about all that are there.
+    for (place, trusted, expected) in [
+        ("own/tool/a", &["own/tool"][..], "/own/tool/AGENTS.md"),
+        ("own/tool/a", &["own/tool", "own"], "/own/tool/AGENTS.md"),
+        ("own/tool/a", &["own"], "(/own/tool/AGENTS.md)"),
+        ("work/loose/a", &["work/loose"], "/work/loose/AGENTS.md"),
+        (
+            "work/shop/tmp/clone/a",
+            &["work/shop/tmp/clone"],
+            clone_is_users,
+        ),
+    ] {
+        let trusted = [&["work"], trusted].concat();
+        let found = computer.on_the_way_to(&[place], "work/shop", &trusted);
+        assert_eq!(found, [expected], "{place} if they trust {trusted:?}");
     }
 }
 
