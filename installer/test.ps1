@@ -439,6 +439,10 @@ try {
     Wait-Settled $Next
     Assert-Listed $Next
     Assert-Startup
+    # That was the second try, and the way back still leads to the one before it.
+    Invoke-Sepulkit @('versions', 'back') | Write-Host
+    Wait-Window $First
+    Wait-Settled $First
 
     Say '== It goes, and what the user has done stays'
     $code = Invoke-Setup "$setupFolder\unins000.exe" -then {

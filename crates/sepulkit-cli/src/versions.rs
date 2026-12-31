@@ -102,6 +102,7 @@ async fn back(name: Option<String>, now: bool) -> Result<()> {
         to: &to.version.name,
         session: Some(session),
         at_once: false,
+        is_way_back: true,
         after: None,
     };
     wish.ask(&mut link).await?;
@@ -119,6 +120,7 @@ pub struct Change<'a> {
     /// The one of the agent that wants it.
     pub session: Option<String>,
     pub at_once: bool,
+    pub is_way_back: bool,
     /// The version that `to` was compared with.
     pub after: Option<String>,
 }
@@ -142,6 +144,7 @@ impl Change<'_> {
             version: self.to.to_owned(),
             session: self.session.clone(),
             at_once: self.at_once,
+            is_way_back: self.is_way_back,
             after: self.after.clone(),
             by: asked.and_then(|asked| asked.by),
         };

@@ -848,7 +848,12 @@ impl Supervisor {
                     (Ok(()), _) => ToClient::Accepted,
                     // It isn't one that has counted before this one. But it's there, so why not?
                     (Err(_), Some(to)) => {
-                        let request = Request { id, to, at_once };
+                        let request = Request {
+                            id,
+                            to,
+                            at_once,
+                            is_way_back: true,
+                        };
                         self.machine.handle(Input::Wanted(request));
                         ToClient::Accepted
                     }

@@ -717,6 +717,7 @@ mod tests {
                     id: uuid::Uuid::nil(),
                     to: eighth.clone(),
                     at_once: false,
+                    is_way_back: false,
                 },
                 from: seventh.clone(),
                 stage: Stage::Checking,

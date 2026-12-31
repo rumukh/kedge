@@ -93,13 +93,18 @@ cd
 export SEPULKIT_RELEASES=http://127.0.0.1:8123
 until_it "it finds the next one" says "Sepulkit $next is there" sepulkit update --check
 sepulkit update
-kill $server
 until_it "$next runs" runs "$next"
 [ -z "$service" ] || is "its host has a control group of its own" has_group
 is "it isn't replaced by an earlier one" fails "$(unpacked first)"/sepulkit install
 rm -r ~/download
 sepulkit versions back
 until_it "$first runs again" runs "$first"
+say "== The user tries it once more"
+sepulkit update
+kill $server
+until_it "$next runs again" runs "$next"
+sepulkit versions back
+until_it "the last one is still $first" runs "$first"
 is "the session is still there" says "$session" sepulkit list --json
 [ -z "$service" ] || is "it's still a service" systemctl --user is-active --quiet sepulkit-host.service
 
