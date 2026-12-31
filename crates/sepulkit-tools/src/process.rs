@@ -24,10 +24,10 @@ pub use variables::Variables;
 mod windows;
 #[cfg(windows)]
 use windows::Parts;
-#[cfg(all(windows, test))]
-pub use windows::settle;
 #[cfg(windows)]
 pub use windows::{MARK, Progress, Running, Stop, no_error_dialogs};
+#[cfg(all(windows, test))]
+pub use windows::{is_from_store, settle, stuck};
 
 #[cfg(unix)]
 mod unix;

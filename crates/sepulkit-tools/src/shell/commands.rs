@@ -88,6 +88,8 @@ impl Commands {
             text,
             folder: &folder,
             variables: &variables,
+            #[cfg(windows)]
+            fits_both: true,
         };
         let (mut bytes, mut is_too_long) = (Vec::new(), false);
         let mut take = |more: Option<&[u8]>| {

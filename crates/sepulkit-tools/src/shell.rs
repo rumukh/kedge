@@ -108,6 +108,8 @@ struct State {
     folder: Option<PathBuf>,
     /// Those that commands have changed, or removed if there's no value.
     variables: BTreeMap<String, Option<String>>,
+    /// Whether the agent has heard that its commands run in the other PowerShell by now.
+    knows_other: bool,
 }
 
 struct Command<'a> {
@@ -115,6 +117,9 @@ struct Command<'a> {
     folder: &'a Path,
     /// What to change compared with our own variables.
     variables: &'a BTreeMap<String, Option<String>>,
+    /// Whether it may run in both PowerShells, see [`Interpreter::run`].
+    #[cfg(windows)]
+    fits_both: bool,
 }
 
 /// Why a command didn't run.
@@ -254,6 +259,8 @@ impl Shell {
             text: "echo works",
             folder: &env::temp_dir(),
             variables: &BTreeMap::new(),
+            #[cfg(windows)]
+            fits_both: true,
         };
         let mut output = Vec::new();
         let watch = Watch {
@@ -680,6 +687,8 @@ impl Call {
             text: &self.command,
             folder: self.folder(),
             variables: &variables,
+            #[cfg(windows)]
+            fits_both: self.state.knows_other,
         };
         let run = |watch: Watch| interpreter.run(&shell_command, watch, &|| command.begins());
         let ran = match command.watch(run) {
@@ -692,7 +701,13 @@ impl Call {
         let collected = command.output().finish();
         let outcome = match was_let_go {
             true => end_of(command, ran, collected, took),
-            false => self.outcome(own_programs, command, ran, collected, took),
+            false => {
+                let state = State {
+                    knows_other: interpreter.has_changed(),
+                    ..self.state.clone()
+                };
+                self.outcome(own_programs, command, ran, collected, took, state)
+            }
         };
         Some((was_let_go, outcome))
     }
@@ -704,6 +719,7 @@ impl Call {
         ran: Result<Ran, Trouble>,
         collected: Collected,
         took: Duration,
+        mut state: State,
     ) -> ToolOutcome {
         let folder = self.folder();
         let mut notes = String::new();
@@ -715,10 +731,7 @@ impl Call {
                 if folder == self.session_folder {
                     return failure(problem);
                 }
-                let state = State {
-                    folder: None,
-                    ..self.state.clone()
-                };
+                state.folder = None;
                 return ToolOutcome {
                     state: Some(json!(state)),
                     ..failure(format!(
@@ -729,12 +742,14 @@ impl Call {
             }
             Err(Trouble::Shell(problem)) => {
                 let text = with_line_end(collected.text);
-                return failure(format!("{text}The shell failed: {problem}"));
+                return ToolOutcome {
+                    state: (state != self.state).then(|| json!(state)),
+                    ..failure(format!("{text}The shell failed: {problem}"))
+                };
             }
         };
 
-        let mut state = self.state.clone();
-        let changed = ran.changes.take().is_some_and(|mut changes| {
+        if let Some(mut changes) = ran.changes.take() {
             own_programs.remove_from_changes(&mut changes.variables);
             let moved = changes.folder != folder;
             if moved {
@@ -757,8 +772,7 @@ impl Call {
                 state.variables.retain(is_kept);
             }
             state.variables.extend(changes.variables);
-            state != self.state
-        });
+        }
         let meaning = ran.meaning(&self.command, &collected.text);
         notes += &ran.how_it_ended(meaning, command.limit.get());
         let mut details = ran.details(meaning, took, collected.file.as_deref());
@@ -768,7 +782,7 @@ impl Call {
             parts: vec![Part::Text(with_line_end(collected.text) + &notes)],
             is_error: ran.is_error(meaning),
             details,
-            state: changed.then(|| json!(state)),
+            state: (state != self.state).then(|| json!(state)),
             background: None,
         }
     }
