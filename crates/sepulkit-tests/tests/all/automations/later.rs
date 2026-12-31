@@ -382,15 +382,18 @@ async fn a_reminder_that_waits_brings_its_session_back_from_the_archive() {
     assert!(!is(&shown, SessionStatus::IsArchived));
 }
 
-/// The user deletes the session, and doesn't know that a reminder was waiting there.
+/// The user deletes the session, and doesn't know that a reminder was waiting there. So a new one tells them, and
+/// the reminder can still come there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reminder_whose_session_is_gone_says_so() {
     let rig = Rig::new();
     set_clock(&rig, &at("08:00:00"));
     rig.start_host();
     let mut client = follow(&rig).await;
+    let mut phone = phone(&rig).await;
     let talk = client.new_session(&rig).await;
-    let remind = define_in(&rig, &talk, "Anna", "at 9:00", "Call Anna");
+    let remind = prompt("Anna", &[say("Call Anna.")]);
+    let remind = define_in(&rig, &talk, "Anna", "at 9:00", &remind);
     add(&client, "anna", remind).await.unwrap();
     rig.hold("build");
     let build = prompt("Build it", &[call("run", json!({ "id": "build" }))]);
@@ -403,24 +406,28 @@ async fn a_reminder_whose_session_is_gone_says_so() {
         .client
         .request::<serde_json::Value>("disposeSession", delete);
     deleted.await.unwrap();
-    let problem = |it: &Follower| EntryExtra::of(find(it, "anna")?).problem;
-    let problem = client.until("the problem", problem).await;
-    assert_eq!(problem, "Its session was deleted.");
+    let problem = "The session where this should have gone on was deleted.";
+    until_needed(&mut phone, &[(NeedKind::Failed, problem)]).await;
+    let run = ran(&mut client, "anna", 1).await;
+    let known = EntryExtra::of(find(&client, "anna").unwrap()).problem;
+    assert_eq!(known.as_deref(), Some(problem));
+    let new = talk_of(&run);
+    let session = summary_of(&client, &new).await;
+    assert_eq!(session.title, "Anna");
+    // That's where the agent has worked before.
+    let folder = Some(vec![files::uri(&rig.project())]);
+    assert_eq!(session.working_directories, folder);
 
-    // It can still come, in a session of its own.
-    let mut elsewhere = define(&rig, "Anna", "at 10:00", "Call Anna");
-    let goes_on = AutomationDefinitionPatch {
-        session: Some(std::mem::take(&mut elsewhere.session)),
-        meta: elsewhere.meta,
-        enabled: Some(true),
-        ..Default::default()
-    };
-    update(&client, "anna", goes_on).await.unwrap();
+    let count = rig.requests().len();
+    let resume = json!({ "type": "chat/turnResume", "turnId": about(&run).turn });
+    act(&client, &new.chat, resume).await;
     let is_gone = |it: &Follower| find(it, "anna").is_none().then_some(());
     client.until("the reminder", is_gone).await;
-    let sessions = client.list().await;
-    assert_eq!(sessions.len(), 1);
-    assert_eq!(sessions[0].title, "Anna");
+    until_needed(&mut phone, &[(NeedKind::Done, "Call Anna.")]).await;
+    assert_eq!(
+        (client.list().await.len(), rig.requests().len()),
+        (1, count + 1)
+    );
 }
 
 /// An automation looks again and again in a session that the user hasn't read yet. The phone has rung for what's

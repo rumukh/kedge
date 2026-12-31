@@ -359,6 +359,8 @@ pub enum FailureKind {
     Repeating,
     /// Somebody had set a limit for what it may cost, see [`Input::Halt`](super::Input::Halt).
     Limit,
+    /// Something wasn't there that it [needs](super::Prompt::missing).
+    Missing,
     /// Something that only a newer version knows.
     #[serde(other)]
     Other,

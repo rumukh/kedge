@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    ARCHIVED, BROUGHT_BACK, DELETED,
+    ARCHIVED, BROUGHT_BACK, DELETED, NOWHERE,
     plan::{Place, Plan},
 };
 use crate::{names, session::allow_all::AllowAll};
@@ -258,6 +258,11 @@ pub struct Run {
     /// What the command has printed, or why it didn't work. Only as long as it matters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub printed: Option<Result<Vec<String>, String>>,
+    /// Why it can't begin, for example because its folder is gone. It gets a session all the same, and all that
+    /// this one does is to say so, see [`Prompt::missing`](sepulkit_core::agent::Prompt::missing). So the user hears
+    /// of it like of any other failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
     /// In billionths of a credit, all of them together.
     #[serde(default)]
     pub cost: u64,
@@ -558,8 +563,9 @@ pub enum Action {
     /// The outage lasts too long, or others have used up its limit by now. Until then, the run was going to go
     /// on by itself, so nobody was told that it has failed.
     GiveUp(String, Uuid),
-    /// The next run has begun. If the user has seen this session, they don't need it any more.
-    TidyUp { session: String },
+    /// The next run has begun. If the user has seen this session, they don't need it any more. Or it only says
+    /// why its run couldn't begin, and that has done so somewhere else by now.
+    TidyUp { session: String, is_outdated: bool },
     /// There was nothing to report in this session, and by now nobody can want to know that any more.
     Forget { session: String },
 }
@@ -648,7 +654,7 @@ impl Machine {
             }
             Event::NotLooked { look, why } => {
                 if let Some(it) = self.find_by_look(look) {
-                    it.has_not_looked(now, why);
+                    it.has_not_looked(now, why, &mut actions);
                 }
             }
             Event::Heard { run, from, news } => self.hear(now, run, from, news, &mut actions),
@@ -1311,6 +1317,7 @@ impl Automation {
             is_own,
             prompt: PromptId::new(),
             printed,
+            missing: None,
             cost: 0,
             costs: Vec::new(),
             again: None,
@@ -1338,8 +1345,10 @@ impl Automation {
         if let Some(last) = self.runs.front_mut() {
             last.printed = None;
             if last.is_own {
-                let session = last.session.clone();
-                actions.push(Action::TidyUp { session });
+                actions.push(Action::TidyUp {
+                    session: last.session.clone(),
+                    is_outdated: false,
+                });
             }
         }
         self.runs.push_front(run);
@@ -1442,21 +1451,56 @@ impl Automation {
         }
     }
 
-    fn has_not_looked(&mut self, now: Timestamp, why: NotLooked) {
+    fn has_not_looked(&mut self, now: Timestamp, why: NotLooked, actions: &mut Vec<Action>) {
         let Some(look) = self.look.take() else { return };
-        let (problem, stops) = match why {
+        let once = self.plan.as_ref().is_some_and(|plan| plan.once);
+        // Whoever puts away or deletes a session is done with what repeats there.
+        let is_known = |problem: &str| !once && [ARCHIVED, DELETED].contains(&problem);
+        let (problem, stops, is_news) = match why {
             // For the next time, it's the right of whoever has the automation that counts.
-            NotLooked::NoRight(problem) => (problem, look.by == self.by),
-            NotLooked::Never(problem) => (problem, true),
+            NotLooked::NoRight(problem) => (problem, look.by == self.by, false),
+            NotLooked::Never(problem) => {
+                let is_news = !is_known(&problem);
+                (problem, true, is_news)
+            }
         };
-        if let Cause::Hand(_) = look.cause
-            && let Some(run) = self.newest_mut().map(|run| run.id)
+        let run = match look.cause {
+            Cause::Hand(_) => self.newest_mut().map(|run| run.id),
+            due if is_news => self.add_run(now, due, self.by, self.chain, None, actions),
+            Cause::Time { .. } => None,
+        };
+        if let Some(run) = run
+            && !(is_news && self.say_why(run, &problem, actions))
         {
             self.end_run(run, never_ran(now, problem.clone()));
         }
         if stops && self.definition.enabled {
             self.stop(problem);
         }
+    }
+
+    /// This run can't begin, and its session says that, see [`Run::missing`]. If it's one of the user's and they
+    /// have deleted it, or it can't even say this, the run gets one of its own. Returns whether there's still a
+    /// way to say it.
+    fn say_why(&mut self, id: Uuid, problem: &str, actions: &mut Vec<Action>) -> bool {
+        let is_deleted = problem == DELETED;
+        let runs = self.runs.iter_mut();
+        let mut runs = runs.filter(|run| run.id == id && run.started.is_none());
+        let Some(run) = runs.next().filter(|_| !self.is_removed) else {
+            return false;
+        };
+        let has_said_it = run.missing.is_some();
+        if has_said_it && run.is_own {
+            return false;
+        }
+        if has_said_it || is_deleted && !run.is_own {
+            (run.session, run.is_own) = Place::New(None).session();
+        }
+        let problem = if is_deleted { NOWHERE } else { problem };
+        run.missing.get_or_insert_with(|| problem.to_owned());
+        (run.again, run.waits, run.trouble_since) = (None, None, None);
+        actions.push(Action::Start(self.id.clone(), id));
+        true
     }
 
     fn hear(
@@ -1588,7 +1632,11 @@ impl Automation {
                 };
                 self.end_run(id, ended);
             }
-            News::Refused(problem) => self.lose_run(now, id, problem),
+            News::Refused(problem) => {
+                if !self.say_why(id, &problem, actions) {
+                    self.lose_run(now, id, problem);
+                }
+            }
             News::TakenBack => {
                 run.begin_anew();
                 run.end(stopped(now));
@@ -1603,10 +1651,15 @@ impl Automation {
             }
             News::Gone(problem) => {
                 let is_own = run.is_own;
+                let session = run.session.clone();
+                let is_its_place = self.goes_on_in(&session);
                 let (was_on, failures) = (self.definition.enabled, self.failures);
-                if !is_own && problem == DELETED {
+                if is_its_place && problem == DELETED {
                     self.lost.get_or_insert_default();
                 }
+                let Some(run) = self.runs.iter_mut().find(|run| run.id == id) else {
+                    return;
+                };
                 // Whoever deletes a session while the agent works there knows of that. But maybe they
                 // don't know that a prompt was waiting there.
                 let was_at_work = matches!(run.waits, None | Some(Waits::Command));
@@ -1619,15 +1672,28 @@ impl Automation {
                     if let Some(plan) = &self.plan {
                         (run.session, run.is_own) = plan.place.session();
                     }
-                    self.lose_run(now, id, problem.clone());
+                    let is_missed = problem == DELETED && self.only_run == Some(id);
+                    let is_said = match is_own || self.is_removed || !is_missed {
+                        true => false,
+                        false if is_its_place => self.say_why(id, &problem, actions),
+                        false => {
+                            // The user has chosen another place by now.
+                            (run.again, run.waits) = (None, None);
+                            actions.push(Action::Start(automation, id));
+                            true
+                        }
+                    };
+                    if !is_said {
+                        self.lose_run(now, id, problem.clone());
+                    }
                 }
-                // Otherwise, the next run gets a new one. And what's paused stays like that.
                 if !is_own {
                     // Nothing is wrong with the automation.
                     self.failures = failures;
-                    if was_on {
-                        self.stop(problem);
-                    }
+                }
+                // Otherwise, the next run gets a new one. And what's paused stays like that.
+                if is_its_place && was_on {
+                    self.stop(problem);
                 }
             }
         }
@@ -1659,7 +1725,7 @@ impl Automation {
             if more > 0 {
                 run.started.get_or_insert(now);
                 // The model has answered.
-                (run.waits, run.trouble_since) = (None, None);
+                (run.waits, run.trouble_since, run.missing) = (None, None, None);
                 if run.ended.is_some() {
                     // The last host didn't get to hear that it goes on.
                     self.reopen(id);
@@ -1730,7 +1796,7 @@ impl Automation {
             return false;
         };
         let ended = run.ended.take();
-        run.is_paused = false;
+        (run.is_paused, run.missing) = (false, None);
         if is_newest && ended.is_some_and(|ended| run.is_failure(&ended)) {
             // It's still the same one, however often somebody takes it up.
             self.failures = self.failures.saturating_sub(1);
@@ -1750,8 +1816,8 @@ impl Automation {
         let Some(run) = runs.find(|run| run.id == id && run.ended.is_none()) else {
             return;
         };
-        let has_started = run.started.is_some();
-        let is_look_broken = matches!(run.printed, Some(Err(_)));
+        let has_started = run.started.is_some() && run.missing.is_none();
+        let is_look_broken = matches!(run.printed, Some(Err(_))) && run.missing.is_none();
         let is_failure = run.is_failure(&ended);
         // If it can still go on or start, it isn't through with that yet.
         let is_through = has_started && !ended.is_at_limit();
@@ -1988,6 +2054,19 @@ impl Automation {
         run.ended = None;
         // Whoever wants this answers for it.
         run.by = self.by;
+        // Its session has only said why it can't begin. What it needs may be somewhere else by now.
+        if run.missing.take().is_some()
+            && let Some(plan) = &self.plan
+        {
+            if run.is_own {
+                actions.push(Action::TidyUp {
+                    session: run.session.clone(),
+                    is_outdated: true,
+                });
+            }
+            run.begin_anew();
+            (run.session, run.is_own) = plan.place.session();
+        }
         actions.push(match run.started {
             Some(_) => {
                 // Nobody is at work on it yet, and maybe its session isn't there any more.

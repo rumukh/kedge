@@ -691,6 +691,7 @@ impl<D: Disk> World<D> {
                 by: None,
                 ended: None,
                 silent: None,
+                missing: None,
                 ..prompt.clone()
             };
             assert!(
@@ -1185,6 +1186,8 @@ impl<D: Disk> World<D> {
                     by: None,
                     ended: None,
                     silent: None,
+                    // Its folder is gone, for example.
+                    missing: self.rng.percent(5).then(|| "It isn't there.".into()),
                 })
             }
             WishKind::ChangePrompt => {

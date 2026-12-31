@@ -1193,6 +1193,7 @@ impl Open {
                     by: None,
                     ended: None,
                     silent: None,
+                    missing: None,
                 };
                 events.insert(index, Event::PromptWaiting(waiting));
             }

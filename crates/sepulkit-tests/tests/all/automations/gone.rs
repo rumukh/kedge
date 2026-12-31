@@ -1,8 +1,13 @@
 //! What an automation needs isn't there any more: its session, its folder or its model.
 
-use sepulkit_link::automations::{LostSession, set_folder};
+use ahp_types::state::ResponsePart;
+use sepulkit_link::{
+    automations::{LostSession, set_folder},
+    extension::select_model,
+};
 
 use super::*;
+use crate::{copilot::Copilot, imports};
 
 async fn delete(client: &Follower, talk: &Talk) {
     let delete = json!({ "channel": talk.session });
@@ -92,4 +97,192 @@ async fn what_has_lost_its_session_goes_on_in_new_ones() {
     assert_eq!(about(&run).said, "Two new issues.");
     let session = summary_of(&client, &talk_of(&run)).await;
     assert_eq!(session.working_directories, Some(vec![folder]));
+}
+
+/// Why it couldn't even begin.
+fn is_missing(run: &AutomationRunSummary, problem: &str) {
+    let AutomationRunLifecycle::Failed(failed) = &run.lifecycle else {
+        panic!("{run:?}");
+    };
+    assert_eq!(failed.error.message, problem);
+    assert_eq!(about(run).said, problem);
+}
+
+/// What its session shows of it: the prompt, and nothing but the failure.
+async fn is_told(client: &mut Follower, run: &AutomationRunSummary, prompt: &str) -> Talk {
+    let talk = talk_of(run);
+    client.open(&talk, None).await;
+    let [turn] = &client.chat(&talk).turns[..] else {
+        panic!("it should be one turn");
+    };
+    assert_eq!(turn.message.text, prompt);
+    assert_eq!(turn.state, TurnState::Error);
+    let [ResponsePart::Error(failure)] = &turn.response_parts[..] else {
+        panic!("{:?}", turn.response_parts);
+    };
+    assert_eq!(failure.error.error_type, "missing");
+    talk
+}
+
+async fn resume(client: &Follower, talk: &Talk, run: &AutomationRunSummary) {
+    let resume = json!({ "type": "chat/turnResume", "turnId": about(run).turn });
+    act(client, &talk.chat, resume).await;
+}
+
+/// Waits until this one of its runs is good.
+async fn is_good(client: &mut Follower, id: &str, run: &AutomationRunSummary) {
+    let is_good = |it: &Follower| {
+        let mut runs = find(it, id)?.runs.iter();
+        let run = runs.find(|it| it.resource == run.resource)?;
+        matches!(run.lifecycle, AutomationRunLifecycle::Completed(_)).then_some(())
+    };
+    client.until(&format!("a good run of {id}"), is_good).await;
+}
+
+/// The user hears of it like of any other failure, and no model is asked. Once the folder is there again, they can let
+/// it go on where they've read that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_without_its_folder_says_so_like_any_other_failure() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let folder = rig.project().join("gone");
+    fs::create_dir(&folder).unwrap();
+    let look = prompt("Look", &[say("Two new issues.")]);
+    let mut daily = define(&rig, "Issues", "every day at 9:00", &look);
+    set_folder(&mut daily, files::uri(&folder));
+    add(&client, "issues", daily).await.unwrap();
+    fs::remove_dir(&folder).unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    let run = ran(&mut client, "issues", 1).await;
+    let problem = format!("There's no folder {}.", folder.display());
+    is_missing(&run, &problem);
+
+    // The next host knows it, and it's still a single failure.
+    rig.kill_host();
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let mut phone = phone(&rig).await;
+    let needs = until_needed(&mut phone, &[(NeedKind::Failed, &problem)]).await;
+    assert_eq!(needs[0].title, "Issues");
+    assert_eq!(find(&client, "issues").unwrap().runs.len(), 1);
+    let talk = is_told(&mut client, &run, &look).await;
+    let session = summary_of(&client, &talk).await;
+    assert_eq!(session.working_directories, Some(vec![files::uri(&folder)]));
+    assert!(!is(&session, SessionStatus::IsRead));
+    assert_eq!(rig.requests().len(), 0);
+
+    fs::create_dir(&folder).unwrap();
+    resume(&client, &talk, &run).await;
+    is_good(&mut client, "issues", &run).await;
+    until_needed(&mut phone, &[(NeedKind::Done, "Two new issues.")]).await;
+    assert_eq!(find(&client, "issues").unwrap().runs.len(), 1);
+    assert_eq!((client.list().await.len(), rig.requests().len()), (1, 1));
+}
+
+/// They can also say on the page where it should run now. Then it begins there. All that the first session has ever said
+/// is outdated, so it goes away, although nobody has read it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_could_not_begin_does_so_in_another_folder() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let folder = rig.project().join("gone");
+    fs::create_dir(&folder).unwrap();
+    let mut once = define(
+        &rig,
+        "Anna",
+        "at 9:00",
+        &prompt("Anna", &[say("Call Anna.")]),
+    );
+    set_folder(&mut once, files::uri(&folder));
+    add(&client, "anna", once).await.unwrap();
+    fs::remove_dir(&folder).unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    let run = ran(&mut client, "anna", 1).await;
+    let problem = EntryExtra::of(find(&client, "anna").unwrap()).problem;
+    assert_eq!(
+        problem,
+        Some(format!("There's no folder {}.", folder.display()))
+    );
+
+    let here = files::uri(&rig.project());
+    let elsewhere = goes_on(&client, "anna", |it| set_folder(it, here.clone()));
+    update(&client, "anna", elsewhere).await.unwrap();
+    let is_over = |it: &Follower| find(it, "anna").is_none().then_some(());
+    client.until("the reminder", is_over).await;
+    let old = talk_of(&run).session;
+    let new = eventually("both sessions", || async {
+        let list = client.list().await;
+        let (old, new): (Vec<_>, Vec<_>) = list.into_iter().partition(|it| it.resource == old);
+        let is_away = is(old.first()?, SessionStatus::IsArchived);
+        is_away.then_some(new)
+    })
+    .await;
+    assert_eq!(new.len(), 1);
+    assert_eq!(new[0].working_directories, Some(vec![here]));
+    assert!(!is(
+        &new[0],
+        SessionStatus::IsArchived | SessionStatus::IsRead
+    ));
+}
+
+/// The provider doesn't have it any more. It's the same for a new session and for one of the user, and there they can
+/// choose another one and let it go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_without_its_model_says_so_too() {
+    let copilot = Copilot::new();
+    let rig = Rig::with_copilot(copilot.home());
+    let mut log = imports::new_log(&copilot, &rig, 1);
+    log.add("session.model_change", json!({ "newModel": "retired" }));
+    log.model = "retired";
+    log.prompt("Hi");
+    log.reply("Hello.");
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let client = follow(&rig).await;
+    let look = prompt("Look", &[say("It's fine.")]);
+    let mut new = define(&rig, "New", "every day at 9:00", &look);
+    new.session.model = Some(select_model("scripted-small", None));
+    add(&client, "new", new).await.unwrap();
+    let old = define_in(
+        &rig,
+        &imports::talk_of(&log),
+        "Old",
+        "every day at 9:00",
+        &look,
+    );
+    add(&client, "old", old).await.unwrap();
+    rig.kill_host();
+    let file = rig.place.folder.join("automations.json");
+    let saved = fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("scripted-small"));
+    fs::write(&file, saved.replace("scripted-small", "retired")).unwrap();
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    set_clock(&rig, &at("08:59:59"));
+
+    let run = ran(&mut client, "new", 1).await;
+    is_missing(&run, "There's no model called \"retired\".");
+    let talk = is_told(&mut client, &run, &look).await;
+    // Until they've chosen one, it has the one that new sessions have.
+    resume(&client, &talk, &run).await;
+    is_good(&mut client, "new", &run).await;
+
+    let run = ran(&mut client, "old", 1).await;
+    let problem =
+        "The model of this session, \"retired\", doesn't exist any more. Choose another one first.";
+    is_missing(&run, problem);
+    let talk = talk_of(&run);
+    assert_eq!(talk.session, imports::talk_of(&log).session);
+    let count = rig.requests().len();
+    client.open_all(&talk).await;
+    let small = json!({ "id": "scripted-small" });
+    client.use_model(&talk.chat, small).await.unwrap();
+    resume(&client, &talk, &run).await;
+    is_good(&mut client, "old", &run).await;
+    assert_eq!(rig.requests().len(), count + 1);
+    assert_eq!(rig.requests().last().unwrap().model, "scripted-small");
 }

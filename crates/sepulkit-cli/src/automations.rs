@@ -19,7 +19,7 @@ use sepulkit_link::{
     automations::{
         self, AUTOMATION, AUTOMATIONS, CHANGE_AUTOMATION, ChangeAutomation, ChangedAutomation,
         DefinitionExtra, Details, EntryExtra, IS_OVER, LeaveReason, RunExtra, RunWish, Standing,
-        Waits, describe_when, in_order, is_over, only_time, repeats, standing,
+        Waits, describe_when, going_on_in, in_order, is_over, only_time, repeats, standing,
     },
     extension::to_meta,
     mirror::Mirror,
@@ -37,19 +37,20 @@ use crate::{
     work::{self, ago, is_agent, own_call, own_session, own_work, short_id},
 };
 
+const NO_SESSION: &str = "Its session was deleted.";
+
 pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -> Result<u8> {
     match what.unwrap_or(AutomationCommand::List) {
         AutomationCommand::List => {
             let now = now_of_user();
-            let program = link.program();
             let allowed = match json {
                 true => Vec::new(),
                 false => allowed(link).await?,
             };
-            let all = follow(link).await?;
+            let all = follow(link).await?.to_vec();
             match json {
-                true => print_json(&in_order(all)),
-                false => show(&describe_all(all, &allowed, &now, &program)),
+                true => print_json(&in_order(&all)),
+                false => show(&describe_all(link, &all, &allowed, &now)),
             }
         }
         AutomationCommand::Add {
@@ -91,6 +92,7 @@ pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -
         }
         AutomationCommand::Resume { automation } => {
             let entry = find(link, &automation).await?;
+            has_place(link, &entry)?;
             count_here(link).await?;
             let changed = set_enabled(link, &entry, true).await?;
             say(link, &changed, None, json);
@@ -428,6 +430,7 @@ fn session_here(link: &Link) -> Result<String> {
 
 async fn run_now(link: &mut Link, name: &str, no_wait: bool, json: bool) -> Result<u8> {
     let entry = find(link, name).await?;
+    has_place(link, &entry)?;
     count_here(link).await?;
     let is_here = link.there().is_none();
     let wish = RunWish {
@@ -499,12 +502,7 @@ fn say(link: &Link, changed: &ChangedAutomation, is_here: Option<bool>, json: bo
         (_, true) => print_json(changed),
         (Some(entry), false) => {
             let printed = changed.printed.as_deref();
-            show(&describe_change(
-                entry,
-                printed,
-                &now_of_user(),
-                &link.program(),
-            ));
+            show(&describe_change(link, entry, printed, &now_of_user()));
             match is_here {
                 Some(true) => line("  Goes on in this session"),
                 Some(false) => line(&describe_place(link, &entry.definition)),
@@ -516,14 +514,14 @@ fn say(link: &Link, changed: &ChangedAutomation, is_here: Option<bool>, json: bo
 }
 
 fn describe_change(
+    link: &Link,
     entry: &AutomationEntry,
     printed: Option<&str>,
     now: &Zoned,
-    program: &str,
 ) -> Vec<String> {
     let once = !repeats(&entry.definition);
     let allows_all = EntryExtra::of(entry).allows_all == Some(true);
-    let mut lines = describe_short(entry, allows_all, now, program);
+    let mut lines = describe_short(link, entry, allows_all, now);
     if let Some(printed) = printed {
         let count = printed
             .lines()
@@ -548,22 +546,23 @@ fn describe_change(
 }
 
 fn describe_all(
+    link: &Link,
     entries: &[AutomationEntry],
     allowed: &[String],
     now: &Zoned,
-    program: &str,
 ) -> Vec<String> {
     if entries.is_empty() {
         return vec![format!(
             "There are no automations yet. Tell an agent what you want, such as \"Look at the new \
-             issues every weekday at 9\". `{program} automation add --help` says how to do it yourself."
+             issues every weekday at 9\". `{} automation add --help` says how to do it yourself.",
+            link.program()
         )];
     }
     let entries = in_order(entries).into_iter();
     entries
         .flat_map(|entry| {
             let allows_all = allowed.contains(&entry.resource);
-            describe_short(entry, allows_all, now, program)
+            describe_short(link, entry, allows_all, now)
         })
         .collect()
 }
@@ -574,11 +573,12 @@ fn next_run(entry: &AutomationEntry) -> Option<Timestamp> {
 
 /// The name, when it runs, and how it's doing. `allows_all` if nothing asks the user in its runs.
 fn describe_short(
+    link: &Link,
     entry: &AutomationEntry,
     allows_all: bool,
     now: &Zoned,
-    program: &str,
 ) -> Vec<String> {
+    let program = link.program();
     let when = describe_when(&entry.definition, only_time(entry), now);
     let mut lines = vec![format!("{}: {when}", entry.definition.title)];
     let about = DefinitionExtra::of(&entry.definition);
@@ -618,6 +618,13 @@ fn describe_short(
         Standing::Paused => "  Paused.".into(),
         Standing::Waits => format!("  {}", next.unwrap_or_default()),
     });
+    if let Some(way_out) = way_out(link, entry) {
+        lines.push(match standing(entry) {
+            // It has said why already.
+            Standing::Stopped(_) => format!("    {way_out}"),
+            _ => format!("  ! {NO_SESSION} {way_out}"),
+        });
+    }
     if allows_all {
         let name = match (shares_allow_all(entry), &about.session) {
             (false, Some(session)) => short_name(session),
@@ -632,6 +639,50 @@ fn describe_short(
     }
     lines.retain(|line| !line.trim().is_empty());
     lines
+}
+
+/// The command that helps if the session is gone where it goes on. Until then, it can only fail.
+fn way_out(link: &Link, entry: &AutomationEntry) -> Option<String> {
+    let folder = EntryExtra::of(entry).lost_session?.folder;
+    let folder = folder.map_or_else(|| "FOLDER".into(), |uri| link.path(&uri));
+    let (program, name) = (link.program(), &entry.definition.title);
+    let place = match repeats(&entry.definition) {
+        true => "in new sessions",
+        false => "in a new session",
+    };
+    Some(format!(
+        "`{program} automation change \"{name}\" --folder \"{folder}\"` lets it go on {place}."
+    ))
+}
+
+fn has_place(link: &Link, entry: &AutomationEntry) -> Result<()> {
+    match way_out(link, entry) {
+        Some(way_out) => Err(format!("{NO_SESSION} {way_out}")),
+        None => Ok(()),
+    }
+}
+
+/// Deletes a session. What goes on in there loses its place with it, so this returns what the user has to know
+/// about that.
+pub async fn delete_session(link: &mut Link, talk: &Talk) -> Result<Vec<String>> {
+    if link.mirror().automations.is_none() {
+        link.follow_if_there(AUTOMATIONS).await?;
+    }
+    let all = match link.mirror().automations {
+        Some(_) => follow(link).await?,
+        None => &[],
+    };
+    let lost = going_on_in(all, &talk.session, Timestamp::now());
+    let lost: Vec<String> = lost.map(|it| it.definition.title.clone()).collect();
+    link.delete(talk).await?;
+    let program = link.program();
+    let say = |name| {
+        format!(
+            "! The automation \"{name}\" went on in there. `{program} automation show \"{name}\"` says how \
+             it can still do so."
+        )
+    };
+    Ok(lost.into_iter().map(say).collect())
 }
 
 fn in_one_line(text: &str) -> String {
@@ -704,9 +755,11 @@ fn describe_one(
     let extra = EntryExtra::of(entry);
     let about = DefinitionExtra::of(definition);
     let program = link.program();
-    let mut lines = describe_short(entry, allows_all, now, &program);
+    let mut lines = describe_short(link, entry, allows_all, now);
     lines.retain(|line| !line.starts_with("  Last run"));
-    lines.push(describe_place(link, definition));
+    if extra.lost_session.is_none() {
+        lines.push(describe_place(link, definition));
+    }
     let cost = |cost: &Option<_>| {
         let cost: Option<&sepulkit_link::extension::Cost> = cost.as_ref();
         cost.map_or_else(|| "nothing".into(), sepulkit_link::extension::Cost::words)

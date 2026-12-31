@@ -201,6 +201,11 @@ pub struct Prompt {
     /// The same, but this goes on and is [silent](InBackground::is_silent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silent: Option<ExecutionId>,
+    /// Something that it needs isn't there, for example its folder. So its turn fails at once with
+    /// [`FailureKind::Missing`](super::FailureKind::Missing) and this message, and no model is asked. Whoever
+    /// reads the conversation finds out what should have happened, and can resume it later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
 }
 
 /// For whoever shows to the user what an agent hasn't heard yet.

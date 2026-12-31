@@ -268,7 +268,10 @@ impl Open {
         prompt: Prompt,
         by: Option<GrantId>,
     ) -> Result<Accepted, Trouble> {
-        self.need_model()?;
+        // Then it isn't for the model.
+        if prompt.missing.is_none() {
+            self.need_model()?;
+        }
         self.by = by;
         let taken = self.pass_on(Input::Prompt(prompt));
         self.by = None;

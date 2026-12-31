@@ -75,6 +75,7 @@ fn show(session: &mut Session, blob: BlobId) {
         by: None,
         ended: None,
         silent: None,
+        missing: None,
     };
     session.handle(NOW, Input::Prompt(prompt)).unwrap();
 }

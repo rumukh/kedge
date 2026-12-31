@@ -178,8 +178,10 @@ struct World {
     /// Sessions that were cleared up.
     tidied: Vec<Action>,
     starts: u32,
-    /// Why no session takes a prompt.
+    /// Why no run can begin, for example because the folder is gone.
     refuses: Option<String>,
+    /// Why no command may look.
+    never_looks: Option<String>,
     /// Whether the user has a long turn in their own session.
     is_busy: bool,
     /// Their own session isn't there any more.
@@ -224,6 +226,7 @@ impl World {
             tidied: Vec::new(),
             starts: 0,
             refuses: None,
+            never_looks: None,
             is_busy: false,
             is_deleted: false,
             is_archived: false,
@@ -486,6 +489,10 @@ impl World {
         let run_of = |id: &str, run: Uuid| self.host.find(id)?.run(run).cloned();
         match action {
             Action::Look(_, look) => {
+                if let Some(problem) = self.never_looks.clone() {
+                    let why = NotLooked::Never(problem);
+                    return vec![Event::NotLooked { look, why }];
+                }
                 self.looks += 1;
                 let printed = self.prints.clone();
                 vec![Event::Looked { look, printed }]
@@ -497,7 +504,8 @@ impl World {
                 if self.is_deleted && !run.is_own {
                     return self.how_is(&run);
                 }
-                let refused = self.refuses.clone().map(News::Refused);
+                let refused = self.refuses.clone().filter(|_| run.missing.is_none());
+                let refused = refused.map(News::Refused);
                 let refused = match run.by {
                     Some(by) if self.lost == Some(by) => Some(News::TakenBack),
                     _ if self.is_archived && !run.is_own => Some(News::Gone(ARCHIVED.into())),
@@ -507,8 +515,13 @@ impl World {
                     let (run, from) = (run.id, None);
                     return vec![Event::Heard { run, from, news }];
                 }
+                let missing = run.missing.clone().map(|message| End::Failed {
+                    why: Why::Other,
+                    message,
+                });
                 let is_queued = self.is_busy && !run.is_own;
-                let helper = self.agent.helper(self.now).filter(|_| !is_queued);
+                let helper = self.agent.helper(self.now);
+                let helper = helper.filter(|_| !is_queued && missing.is_none());
                 self.talks.entry(run.prompt).or_insert(Talk {
                     automation: id,
                     is_repair: matches!(run.printed, Some(Err(_))),
@@ -517,7 +530,7 @@ impl World {
                     started: self.now,
                     turns: vec![(run.prompt, 0)],
                     before: 0,
-                    ended: None,
+                    ended: missing,
                     wakes: None,
                     is_woken: false,
                     is_halted: false,
@@ -2061,7 +2074,14 @@ fn a_run_that_cannot_begin_is_a_failure() {
             };
             world.host.step(world.now, heard).unwrap()
         };
-        heard(&mut world, news);
+        let says_why = heard(&mut world, news.clone());
+        if let News::Refused(problem) = &news {
+            // So that the user finds it, its session says so, if that's possible at all.
+            assert_eq!(says_why, [Action::Start("a".into(), run)]);
+            let missing = world.one().runs[0].missing.as_ref();
+            assert_eq!(missing, Some(problem));
+            assert_eq!(heard(&mut world, news), []);
+        }
         let (it, now) = (world.one().clone(), world.now);
         match index {
             // It waits for the session, and then tries again.
@@ -2083,23 +2103,131 @@ fn a_run_that_cannot_begin_is_a_failure() {
             index => assert_eq!((it.failures, it.definition.enabled), (index as u32, true)),
         }
     }
-    // Here, there's no point in trying that again.
-    world.add_with("b", "in 5 minutes", |extra| {
-        extra.session = Some("ahp-session:/one".into());
-    });
-    world.now += 5.minutes();
-    world.host.step(world.now, Event::Tick).unwrap();
-    let run = world.host.find("b").unwrap().runs[0].id;
-    let news = News::Gone("Its session was deleted.".into());
-    let gone = Event::Heard {
-        run,
-        from: None,
-        news,
-    };
-    world.host.step(world.now, gone).unwrap();
-    let it = world.host.find("b").unwrap();
-    assert_eq!(it.problem.as_deref(), Some("Its session was deleted."));
-    assert!(!it.definition.enabled);
+}
+
+/// Its folder is gone, for example. That's a failure like any other, so there's a session that says so, and each
+/// one is told only once, whenever the host dies.
+#[test]
+fn whatever_cannot_begin_says_so_in_a_session() {
+    let problem = "There's no such folder.";
+    for death in [None, Some(Death::AfterSaving), Some(Death::AfterDoing)] {
+        let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+        world.add("every hour");
+        world.refuses = Some(problem.into());
+        for hour in 1..=3 {
+            world.dies = death;
+            world.go_on(SignedDuration::from_hours(1));
+            assert_eq!(
+                (world.talks.len(), world.one().failures),
+                (hour, hour as u32)
+            );
+        }
+        let it = world.one();
+        let has_said = |run: &Run| world.talks[&run.prompt].ended.clone();
+        for run in &it.runs {
+            assert!(run.has_failed() && run.is_own, "{run:?}");
+            let message = problem.to_owned();
+            let why = Why::Other;
+            assert_eq!(has_said(run), Some(End::Failed { why, message }));
+        }
+        let stopped = it.problem.as_deref().unwrap();
+        assert!(stopped.ends_with(problem), "{stopped}");
+
+        // The user goes on with it where they've read that. So it's a run like any other from then on.
+        let run = it.runs[0].clone();
+        world.refuses = None;
+        world.take_up(&run);
+        let run = world.one().run(run.id).unwrap();
+        assert!(run.ended.is_none() && run.missing.is_none(), "{run:?}");
+        world.go_on(SignedDuration::from_mins(10));
+        let it = world.one();
+        assert!(it.definition.enabled && it.problem.is_none(), "{it:?}");
+    }
+}
+
+/// The user doesn't trust its folder any more, so its command doesn't run there without a question. It stops at
+/// once, and they find out why.
+#[test]
+fn a_command_that_may_not_look_any_more_is_told_too() {
+    let problem = "You don't trust that folder.";
+    for (when, once, by_hand) in [
+        ("every hour", false, false),
+        ("every hour", false, true),
+        ("every 10 minutes", true, false),
+    ] {
+        let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+        world.add_with("a", when, |extra| {
+            (extra.look, extra.once) = (Some("list-issues".into()), once);
+        });
+        world.never_looks = Some(problem.into());
+        match by_hand {
+            true => world.run_by_hand("a", "1", None).unwrap(),
+            false => world.go_on(SignedDuration::from_hours(1)),
+        }
+        world.go_on(SignedDuration::from_hours(3));
+        let it = world.one();
+        assert_eq!((it.runs.len(), world.talks.len()), (1, 1), "{when}");
+        assert_eq!(it.problem.as_deref(), Some(problem), "{when}");
+        assert!(it.runs[0].has_failed() && !it.is_on(), "{when}: {it:?}");
+        // They do again.
+        world.never_looks = None;
+        world.prints = Ok("#1".into());
+        world.change("a", |definition| definition.enabled = true);
+        world.go_on(SignedDuration::from_hours(1));
+        assert_eq!(world.looks, u32::from(!once), "{when}");
+        assert_eq!(world.talks.len(), 2, "{when}");
+    }
+    // Whoever has deleted its session or put it away is done with what repeats there.
+    for problem in [ARCHIVED, DELETED] {
+        let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+        world.add_with("a", "every hour", |extra| {
+            in_session(extra);
+            extra.look = Some("list-issues".into());
+        });
+        world.never_looks = Some(problem.into());
+        world.go_on(SignedDuration::from_hours(2));
+        assert_eq!((world.talks.len(), world.one().runs.len()), (0, 0));
+        assert_eq!(world.one().problem.as_deref(), Some(problem));
+    }
+}
+
+/// A reminder should have come there. So it comes in a new session, where it can go on, and where its old one has
+/// worked.
+#[test]
+fn what_only_comes_once_does_not_get_lost_with_its_session() {
+    for looks in [false, true] {
+        let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+        let when = if looks {
+            "every 10 minutes"
+        } else {
+            "today at 13:00"
+        };
+        world.add_with("a", when, |extra| {
+            in_session(extra);
+            (extra.once, extra.look) = (true, looks.then(|| "is-it-through".into()));
+        });
+        let folder = PathBuf::from("/work");
+        world.is_deleted = true;
+        world.never_looks = Some(DELETED.into());
+        world.move_to(Whereabouts::Nowhere(Some(folder.clone())));
+        assert!(world.one().definition.enabled);
+        world.go_on(SignedDuration::from_hours(3));
+        let it = world.one();
+        assert_eq!(it.runs.len(), 1);
+        let run = it.runs[0].clone();
+        assert!(run.is_own && run.has_failed(), "{run:?}");
+        assert_eq!(run.missing.as_deref(), Some(NOWHERE));
+        assert_eq!(it.problem.as_deref(), Some(NOWHERE));
+        assert_eq!(
+            it.lost,
+            Some(Lost {
+                folder: Some(folder)
+            })
+        );
+        world.take_up(&run);
+        world.go_on(SignedDuration::from_mins(10));
+        assert_eq!((world.talks.len(), world.host.find("a")), (1, None));
+    }
 }
 
 #[test]
@@ -2109,9 +2237,9 @@ fn only_what_nobody_needs_is_cleared_up() {
     world.agent.is_quiet = true;
     world.go_on(SignedDuration::from_mins(150));
     let first = world.one().runs[1].session.clone();
-    let tidy_up = |session: &str| {
-        let session = session.to_owned();
-        Action::TidyUp { session }
+    let tidy_up = |session: &str| Action::TidyUp {
+        session: session.to_owned(),
+        is_outdated: false,
     };
     assert_eq!(world.tidied, [tidy_up(&first)]);
 
@@ -2231,14 +2359,27 @@ fn what_could_not_begin_begins_when_the_user_wants_it() {
         world.prints = Ok("It's through.".into());
         world.refuses = Some("There's no such folder.".into());
         world.go_on(SignedDuration::from_mins(70));
-        assert_eq!(world.talks.len(), 0);
-        let problem = world.one().problem.clone();
-        assert_eq!(problem.as_deref(), Some("There's no such folder."));
-        world.refuses = None;
-        world.change("a", |definition| definition.enabled = true);
         assert_eq!(world.talks.len(), 1);
+        let it = world.one();
+        assert_eq!(it.problem.as_deref(), Some("There's no such folder."));
+        let (first, old) = (it.runs[0].prompt, it.runs[0].session.clone());
+        world.refuses = None;
+        world.tidied.clear();
+        world.change("a", |definition| definition.enabled = true);
+        // It hasn't begun before, so it does so now. Where it has only said that, nobody needs to look any more.
+        assert!(world.talks.len() == 2 && world.one().runs.len() == 1);
+        assert_ne!(world.one().runs[0].prompt, first);
+        let session = old;
+        let is_outdated = true;
+        assert_eq!(
+            world.tidied,
+            [Action::TidyUp {
+                session,
+                is_outdated
+            }]
+        );
         world.go_on(SignedDuration::from_hours(2));
-        assert_eq!((world.talks.len(), world.host.find("a")), (1, None));
+        assert_eq!((world.talks.len(), world.host.find("a")), (2, None));
     }
 }
 
@@ -2746,7 +2887,7 @@ fn a_run_that_could_not_begin_is_kept_and_goes_where_the_automation_goes_now() {
     });
     let run = world.one().run(first.id).unwrap();
     assert_eq!((run.session.as_str(), run.is_own), ("one", false));
-    assert!(world.talks.contains_key(&first.prompt));
+    assert_eq!(world.talks[&run.prompt].session.as_deref(), Some("one"));
 }
 
 /// Somebody lets the last run go on, on the page or in its session, while the command looks whether there's
@@ -3789,7 +3930,7 @@ fn a_single_one_that_has_lost_its_session_says_so() {
     let gone = || News::Gone("Its session was deleted.".into());
     let refused = || News::Refused("Its session is damaged.".into());
     let given = News::Given;
-    for (name, before, lost, begins_again) in [
+    for (name, before, lost, is_told) in [
         (
             "it waits for the agent",
             vec![given(Some(Waits::Turn))],
@@ -3813,11 +3954,19 @@ fn a_single_one_that_has_lost_its_session_says_so() {
         for news in before {
             hear(&mut world, run, news);
         }
-        hear(&mut world, run, lost);
+        let says_why = hear(&mut world, run, lost);
+        if is_told {
+            // The user may not know that it was still waiting there. So a new session says that.
+            assert_eq!(says_why, [Action::Start("a".into(), run)], "{name}");
+            assert!(world.one().runs[0].is_own, "{name}");
+            let message = world.one().runs[0].missing.clone().unwrap();
+            let why = Why::Other;
+            hear(&mut world, run, ended(End::Failed { why, message }));
+        }
         world.host.step(world.now, Event::Tick).unwrap();
         let it = world.host.find("a").unwrap_or_else(|| panic!("{name}"));
         let problem = it.problem.clone().unwrap_or_default();
-        assert!(problem.starts_with("Its session"), "{name}: {problem}");
+        assert!(problem.contains(" session "), "{name}: {problem}");
 
         // The user lets it go on in another place.
         world.now += SignedDuration::from_mins(10);
@@ -3829,8 +3978,10 @@ fn a_single_one_that_has_lost_its_session_says_so() {
             extra.put_into(definition);
             definition.enabled = true;
         });
-        let begins = world.talks.values().any(|talk| talk.session.is_none());
-        assert_eq!(begins, begins_again, "{name}");
+        let runs = &world.one().runs;
+        let talk = &world.talks[&runs[0].prompt];
+        assert!(runs.len() == 1 && talk.session.is_none(), "{name}");
+        assert!(world.one().lost.is_none(), "{name}");
     }
 
     // Whoever deletes a session while the agent works there knows that this was it.
@@ -4105,6 +4256,32 @@ impl Dice {
         self.0 ^= self.0 << 17;
         self.0 % sides
     }
+}
+
+/// What repeats in a session of the user goes on somewhere else now, but its last run still waits for the network
+/// there. Then they delete that session.
+#[test]
+fn a_session_from_before_stops_nothing() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add_with("a", "every hour", in_session);
+    let run = due(&mut world, "2027-01-04T13:00");
+    hear(&mut world, run, News::Given(None));
+    hear(&mut world, run, failed(Why::Outage));
+    world.change("a", |definition| {
+        let extra = DefinitionExtra {
+            session: None,
+            ..DefinitionExtra::of(definition)
+        };
+        extra.put_into(definition);
+    });
+    hear(&mut world, run, News::Gone(DELETED.into()));
+    let it = world.one();
+    let expected = (true, None, None);
+    let is = (it.definition.enabled, it.problem.clone(), it.lost.clone());
+    assert_eq!(is, expected);
+    assert!(it.runs[0].ended.is_some() && it.failures == 0, "{it:?}");
+    world.go_on(SignedDuration::from_mins(70));
+    assert!(world.one().runs[0].is_own);
 }
 
 /// It's a promise to the user, whatever happens in between and whoever changes it: it has run, or it's

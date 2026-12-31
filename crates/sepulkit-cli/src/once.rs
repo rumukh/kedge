@@ -391,7 +391,8 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         Command::Delete { sessions } => {
             for session in sessions {
                 let talk = work::find_session(link, &session).await?;
-                link.delete(&talk).await?;
+                let lost = automations::delete_session(link, &talk).await?;
+                lost.iter().for_each(|it| Script.note(it));
             }
         }
         Command::SignIn { plain_text } => sign_in(link, plain_text).await?,

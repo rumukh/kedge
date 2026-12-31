@@ -727,9 +727,15 @@ impl Owner {
                     }
                 }
             }
-            Action::TidyUp { session } => {
+            Action::TidyUp {
+                session,
+                is_outdated,
+            } => {
                 let session = names::session_id(session);
-                self.host.sessions.send(&self.host, session, Job::TidyUp);
+                let job = Job::TidyUp {
+                    is_outdated: *is_outdated,
+                };
+                self.host.sessions.send(&self.host, session, job);
             }
             Action::Forget { session } => {
                 let (id, name) = (names::session_id(session), session.clone());
@@ -748,22 +754,28 @@ impl Owner {
         let model = model.map(|it| models::choose(it, &memory.models, memory.long_context()));
         let model = match model.transpose() {
             Ok(model) => model,
+            // Its session says so. If somebody lets it go on there all the same, that's with another one.
+            Err(_) if run.missing.is_some() => None,
             Err(fault) => return reporter.send(News::Refused(fault.message)),
         };
-        let new = match &plan.place {
-            Place::New(folder) if run.is_own => Some(Box::new(NewSession {
+        let folder = match &plan.place {
+            Place::New(folder) => folder.as_ref(),
+            // That one is gone, so the run has one of its own.
+            Place::Session(_) => it.lost.as_ref().and_then(|lost| lost.folder.as_ref()),
+        };
+        let new = run.is_own.then(|| {
+            Box::new(NewSession {
                 name: run.session.clone(),
                 title: plan.name.clone(),
-                folder: folder.clone(),
+                folder: folder.cloned(),
                 model,
                 run: run.id,
                 automation: it.id.clone(),
                 zone: when::name_of(&plan.zone).to_owned(),
                 chain: run.chain,
                 set_up_in: it.from.clone(),
-            })),
-            _ => None,
-        };
+            })
+        });
         let what = What::Start {
             prompt: Box::new(prompt),
             new,
@@ -906,6 +918,8 @@ pub const ARCHIVED: &str = "Its session is archived. Once it's out of the archiv
 pub const BROUGHT_BACK: &str = "You had archived its session. That's back in the list now, but this only goes on \
                                 if you say so.";
 pub const DELETED: &str = "Its session was deleted.";
+/// The same in the new session of a run that should have gone on there.
+const NOWHERE: &str = "The session where this should have gone on was deleted.";
 /// The same for whoever wants it to go on all the same.
 const NEEDS_PLACE: &str = "Its session was deleted, so it needs another place first. It can get a new session \
                            for each run, or go on in another one.";

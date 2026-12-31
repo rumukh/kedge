@@ -242,6 +242,7 @@ impl Actor {
         let allow_all = self.host.allowed_like_in(set_up_in, by);
         if let Some(new) = new {
             let created = self.create(Create {
+                may_lack_folder: prompt.missing.is_some(),
                 title: new.title,
                 model: new.model,
                 run: run.clone(),
@@ -286,6 +287,11 @@ impl Actor {
             Some(_) => {}
             None => open.note_taken(),
         }
+        if prompt.missing.is_some() {
+            // It fails at once, so there's something to see. If the host dies right after that, the next one has to
+            // know that, too.
+            open.set_read(false);
+        }
         // If the host dies after the prompt is saved, nobody comes here again.
         if !open.save_marks() {
             return vec![not_taken(Trouble::NotSaved)];
@@ -297,12 +303,12 @@ impl Actor {
         }
     }
 
-    /// The next run has begun. If the user has seen what was here, and has done nothing with it, it
-    /// goes out of their way.
-    pub fn tidy_up(&mut self) {
+    /// The next run has begun. If the user has seen what was here, or it's outdated, and they've done nothing
+    /// with it, it goes out of their way.
+    pub fn tidy_up(&mut self, is_outdated: bool) {
         if let Ok(open) = self.open()
             && open.is_only_for_run()
-            && open.marks.read
+            && (open.marks.read || is_outdated)
             && !open.is_archived()
         {
             open.put_away();

@@ -36,7 +36,7 @@ use uuid::Uuid;
 use crate::{
     allow_all,
     args::{Allow, PanelAction},
-    calls, choices, editor, extensions, images,
+    automations, calls, choices, editor, extensions, images,
     link::{IMPORTING, LOOKING, Link, NOT_ALL, Result, Sessions, Talk},
     once::{
         self, DONE, INTERRUPTED, NEEDS_APPROVAL, NO_KEYRING, TOO_SOON, describe_answer, read_answer,
@@ -802,9 +802,10 @@ impl Chatting {
                 self.describe_folder();
             }
             "delete" => {
-                link.delete(talk).await?;
+                let lost = automations::delete_session(link, talk).await?;
                 let talk = latest(link).await?;
                 self.open(talk).await?;
+                lost.iter().for_each(|it| self.console.note(it));
             }
             "trust" | "untrust" => {
                 let folder = link.path(&session_folder(link, talk)?);

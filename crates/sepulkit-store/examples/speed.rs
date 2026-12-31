@@ -67,6 +67,7 @@ fn prompt() -> Input {
         by: None,
         ended: None,
         silent: None,
+        missing: None,
     })
 }
 

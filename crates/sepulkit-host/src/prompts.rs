@@ -134,6 +134,7 @@ pub fn from_extension(name: &str, text: &str) -> Prompt {
         by: None,
         ended: None,
         silent: None,
+        missing: None,
     }
 }
 
@@ -176,6 +177,7 @@ pub fn from_automation(
         by: None,
         ended: None,
         silent: None,
+        missing: None,
     }
 }
 
@@ -200,6 +202,7 @@ pub fn goes_on(work: PromptId, name: &str, problem: &str) -> Prompt {
         by: None,
         ended: None,
         silent: None,
+        missing: None,
     }
 }
 
@@ -288,6 +291,7 @@ pub fn read(
         by: None,
         ended: None,
         silent: None,
+        missing: None,
     })
 }
 
@@ -307,6 +311,7 @@ pub fn keep_sender(prompt: &mut Prompt, waiting: &Prompt) {
     };
     if is_same || from.kind == AUTOMATION {
         prompt.work = waiting.work;
+        prompt.missing = waiting.missing.clone();
     }
     if is_same {
         prompt.message = waiting.message.clone();

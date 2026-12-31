@@ -860,6 +860,7 @@ impl<O: Output> Speaker<'_, O> {
                 by: None,
                 ended: None,
                 silent: None,
+                missing: None,
             }),
         )?;
         self.add(

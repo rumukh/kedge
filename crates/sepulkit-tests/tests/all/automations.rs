@@ -465,7 +465,12 @@ async fn a_command_does_not_look_where_the_user_trusts_nothing_any_more() {
     let problem = |it: &Follower| EntryExtra::of(find(it, "news")?).problem;
     let problem = client.until("the end of the automation", problem).await;
     assert!(problem.contains("You don't trust the folder"), "{problem}");
-    assert_eq!(client.list().await, []);
+    // It says so in a session, because the user may not think of the automation any more.
+    let run = ran(&mut client, "news", 1).await;
+    assert_eq!(about(&run).said, problem);
+    let session = summary_of(&client, &talk_of(&run)).await;
+    assert!(is(&session, SessionStatus::Error) && !is(&session, SessionStatus::IsRead));
+    assert_eq!(rig.requests().len(), 0);
     // The user says that it's fine all the same.
     let goes_on = AutomationDefinitionPatch {
         enabled: Some(true),
@@ -473,7 +478,8 @@ async fn a_command_does_not_look_where_the_user_trusts_nothing_any_more() {
     };
     update(&client, "news", goes_on).await.unwrap();
     set_clock(&rig, &at("09:59:59"));
-    ran(&mut client, "news", 1).await;
+    ran(&mut client, "news", 2).await;
+    assert_eq!(rig.requests().len(), 1);
 }
 
 /// 96 notifications a day were too many for somebody.

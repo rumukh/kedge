@@ -87,6 +87,7 @@ fn say(number: u128, text: &str, delivery: Delivery) -> Input {
         by: None,
         ended: None,
         silent: None,
+        missing: None,
     })
 }
 
@@ -1211,6 +1212,46 @@ fn a_turn_that_has_reached_its_limit_ends_after_its_step() {
     rig.send(say(2, "next", Delivery::Queue)).unwrap();
     rig.reply(vec![text("ok")]);
     assert_eq!(rig.ends().len(), 2);
+}
+
+/// Its folder is gone, for example. So the user finds a turn that has failed, and once the folder is there again,
+/// they can resume that.
+#[test]
+fn what_needs_something_that_is_not_there_fails_before_it_asks() {
+    let mut rig = Rig::new();
+    let misses = |input| {
+        let Input::Prompt(prompt) = input else {
+            unreachable!("it's a prompt");
+        };
+        let missing = Some("There's no folder D:\\work.".into());
+        Input::Prompt(Prompt { missing, ..prompt })
+    };
+    rig.send(misses(run(1, "go"))).unwrap();
+    assert!(rig.asks_nothing());
+    let [(turn, TurnEnd::Failed(failure))] = &rig.ends()[..] else {
+        panic!("{:?}", rig.ends());
+    };
+    assert_eq!((*turn, failure.kind), (id(1), FailureKind::Missing));
+    assert_eq!(failure.message, "There's no folder D:\\work.");
+
+    // Another one waits for its turn like everything else, and what comes after it goes on.
+    rig.send(say(2, "hello", Delivery::Queue)).unwrap();
+    rig.send(misses(run(3, "go"))).unwrap();
+    rig.send(run(4, "look")).unwrap();
+    assert_eq!(rig.ends().len(), 1);
+    rig.reply(vec![text("hi")]);
+    rig.reply(vec![text("nothing new")]);
+    let ends = rig.ends();
+    let is_missing =
+        |end: &TurnEnd| matches!(end, TurnEnd::Failed(it) if it.kind == FailureKind::Missing);
+    assert_eq!(ends[1], (id(2), TurnEnd::Completed));
+    assert!(ends[2].0 == id(3) && is_missing(&ends[2].1), "{ends:?}");
+    assert_eq!(ends[3], (id(4), TurnEnd::Completed));
+
+    rig.send(misses(run(5, "go"))).unwrap();
+    rig.send(Input::Resume { turn: id(5) }).unwrap();
+    rig.reply(vec![text("done")]);
+    assert_eq!(rig.ends().last().unwrap(), &(id(5), TurnEnd::Completed));
 }
 
 #[test]

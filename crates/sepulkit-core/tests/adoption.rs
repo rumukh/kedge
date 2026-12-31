@@ -301,6 +301,7 @@ fn go_on_with(
         delivery: Delivery::Queue,
         ended: None,
         silent: None,
+        missing: None,
         model,
         extra: Value::Null,
         work: None,

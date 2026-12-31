@@ -154,8 +154,11 @@ pub enum Job {
     Keep {
         repeats: bool,
     },
-    /// The next run of the automation has begun that had made this session.
-    TidyUp,
+    /// The next run of the automation has begun that had made this session. Or this one had only said why it can't
+    /// begin, and that `is_outdated`.
+    TidyUp {
+        is_outdated: bool,
+    },
     /// The automation doesn't know anything of this session any more, and there was nothing to report.
     /// The text is the name of the session.
     Forget(String),
@@ -346,6 +349,8 @@ struct Create {
     started_by: Option<Starter>,
     chain: Option<Chain>,
     allow_all: Option<AllowAll>,
+    /// All that it has to do is to say that something is missing, and that may be its folder.
+    may_lack_folder: bool,
 }
 
 impl Create {
@@ -361,6 +366,7 @@ impl Create {
             started_by: None,
             chain: None,
             allow_all: None,
+            may_lack_folder: false,
         }
     }
 }
@@ -730,7 +736,7 @@ impl Actor {
                     }
                 }
             }
-            Job::TidyUp => self.tidy_up(),
+            Job::TidyUp { is_outdated } => self.tidy_up(is_outdated),
             Job::Forget(name) => {
                 if self.is_forgettable() {
                     self.delete_for(name, None);
@@ -933,6 +939,7 @@ impl Actor {
             started_by,
             chain,
             allow_all,
+            may_lack_folder,
         } = new;
         let host = self.host.clone();
         if self.open.is_some() || self.coming.is_some() || host.imports.knows(self.id) {
@@ -943,10 +950,15 @@ impl Actor {
         }
         let folder = folder.or_else(std::env::home_dir);
         let folder = folder.ok_or_else(|| Fault::invalid("The session needs a folder."))?;
-        let folder = files::real_path(&folder)
-            .ok()
-            .filter(|folder| folder.is_dir())
-            .ok_or_else(|| Fault::invalid(format!("There's no folder {}.", folder.display())))?;
+        let real = files::real_path(&folder).ok();
+        let folder = match real.filter(|folder| folder.is_dir()) {
+            Some(folder) => folder,
+            None if may_lack_folder => folder,
+            None => {
+                let folder = folder.display();
+                return Err(Fault::invalid(format!("There's no folder {folder}.")));
+            }
+        };
         let new = NewSession {
             id: self.id,
             title,

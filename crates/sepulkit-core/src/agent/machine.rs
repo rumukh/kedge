@@ -1424,6 +1424,7 @@ impl Agent {
             by: None,
             ended: None,
             silent: None,
+            missing: None,
         }
     }
 
@@ -1629,6 +1630,9 @@ impl Agent {
             work: prompt.work,
             waited: fx.arrived != Some(prompt.id) && !prompt.delivery.is_note(),
         });
+        if let Some(message) = prompt.missing {
+            self.fail_turn(fx, FailureKind::Missing, message);
+        }
         Next::Again
     }
 

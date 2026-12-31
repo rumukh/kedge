@@ -115,9 +115,11 @@ pub fn of(automation: &Automation, run: &Run) -> Option<Prompt> {
             Some(("What the command has printed".into(), printed))
         }
     };
-    Some(prompts::from_automation(
-        run.prompt, &plan.name, parts, attached, plan.once,
-    ))
+    let prompt = prompts::from_automation(run.prompt, &plan.name, parts, attached, plan.once);
+    Some(Prompt {
+        missing: run.missing.clone(),
+        ..prompt
+    })
 }
 
 /// Each line has a mark in front of it. So nobody can end the quote from inside.
