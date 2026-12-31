@@ -5,7 +5,7 @@
 //! restored in the middle of anything goes on by itself.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     sync::Arc,
     time::Duration,
@@ -456,6 +456,12 @@ impl Agent {
     /// What this tool has [returned](ToolOutcome::state) last time.
     pub fn tool_state(&self, tool: &str) -> Option<&Value> {
         self.state.carried.tool_states.get(tool)
+    }
+
+    /// Those that nobody has to look at again in this stretch, see [`CallEnded::instructions`].
+    pub fn known_instructions(&self) -> BTreeSet<String> {
+        let head = self.state.stretch.as_ref();
+        head.map_or_else(BTreeSet::new, |head| head.instructions.clone())
     }
 
     /// The waiting prompts in their order. Steering ones go first all the same.
@@ -1467,18 +1473,17 @@ impl Agent {
     ) -> Vec<String> {
         let known = self.state.stretch.as_ref().map(|head| &head.instructions);
         found.retain(|it| !known.is_some_and(|known| known.contains(&it.file)));
-        let unread = found.iter().filter(|it| !it.is_known);
+        let unread = found.iter().filter(|it| it.is_news);
         let unread: Vec<&str> = unread.map(|it| &*it.file).collect();
         if !unread.is_empty() {
-            let call = self.state.calls.iter().find(|call| call.id == id);
-            let is_one_of = |tools: [&str; 2]| {
-                let tool = call.map(|call| &*call.call.name);
-                tool.is_some_and(|tool| tools.contains(&tool))
-            };
-            let text = words::more_instructions(&unread, is_one_of(CHANGES));
+            let mut calls = self.state.calls.iter();
+            let is_command = |call: &PlannedCall| COMMANDS.contains(&&*call.call.name);
             // The end of an output says how the command has ended. Users see that line if it has failed.
-            let place = if is_one_of(COMMANDS) { 0 } else { parts.len() };
-            parts.insert(place, Part::Text(text));
+            let place = match calls.find(|call| call.id == id).is_some_and(is_command) {
+                true => 0,
+                false => parts.len(),
+            };
+            parts.insert(place, Part::Text(words::more_instructions(&unread)));
         }
         found.into_iter().map(|it| it.file).collect()
     }

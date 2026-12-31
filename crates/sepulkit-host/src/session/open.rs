@@ -40,7 +40,7 @@ use sepulkit_core::{
     message::{self, UserMessage},
     model::ReplyEvent,
     time::Timestamp,
-    tool::Workplace,
+    tool::{FindInstructions, Workplace},
 };
 use sepulkit_extensions::{self as extensions, News};
 use sepulkit_import::Source;
@@ -618,8 +618,8 @@ impl Open {
                 };
                 match scratch {
                     Ok(scratch) => {
-                        let (host, folder) = (&self.host, self.folder.clone());
-                        let run = work::run(host, work, place, folder, scratch, cancel, reports);
+                        let (host, more) = (&self.host, self.instructions());
+                        let run = work::run(host, work, place, more, scratch, cancel, reports);
                         self.runs.insert(call, run);
                     }
                     Err(problem) => {
@@ -658,6 +658,17 @@ impl Open {
             state,
             shell_folder: shell.and_then(sepulkit_tools::shell_folder),
         }
+    }
+
+    /// Finds what else counts where a call is at work, with what the agent knows by now.
+    fn instructions(&self) -> Arc<FindInstructions> {
+        let (folder, known) = (self.folder.clone(), self.agent.agent().known_instructions());
+        // A command can go on for longer than its host.
+        let host = Arc::downgrade(&self.host);
+        Arc::new(move |places| {
+            let host = host.upgrade();
+            host.map_or_else(Vec::new, |host| host.instructions(&folder, places, &known))
+        })
     }
 
     /// The same for extensions.

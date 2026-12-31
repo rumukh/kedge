@@ -18,7 +18,7 @@ use sepulkit_core::{
     id::{ExecutionId, RequestId},
     message::{Part, Picture},
     model::{ModelError, ModelErrorKind, ModelProvider, ModelRequest, ReplyEvent},
-    tool::{ToolContext, ToolOutcome, Workplace},
+    tool::{FindInstructions, ToolContext, ToolOutcome, Workplace},
 };
 use sepulkit_extensions as extensions;
 use sepulkit_tools::Ongoing;
@@ -257,12 +257,11 @@ impl Drop for Running {
     }
 }
 
-/// `folder` is where the session really is.
 pub fn run(
-    host: &Arc<Host>,
+    host: &Host,
     work: Work,
     place: Workplace,
-    folder: PathBuf,
+    instructions: Arc<FindInstructions>,
     scratch: PathBuf,
     cancel: CancellationToken,
     reports: Inbox,
@@ -286,14 +285,7 @@ pub fn run(
             let output = output.clone();
             Arc::new(move |text: &str| output.add(text))
         },
-        instructions: {
-            // A command can go on for much longer than its host.
-            let host = Arc::downgrade(host);
-            Arc::new(move |place| {
-                let host = host.upgrade();
-                host.map_or_else(Vec::new, |host| host.instructions(&folder, place))
-            })
-        },
+        instructions,
     };
     let tool = host.tools.get(&work.tool);
     let ongoing = host.ongoing.clone();

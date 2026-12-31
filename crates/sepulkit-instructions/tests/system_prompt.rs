@@ -1,6 +1,7 @@
 //! System prompts for made-up folders.
 
 use std::{
+    collections::BTreeSet,
     env, fs,
     path::{Path, PathBuf},
     thread,
@@ -78,14 +79,25 @@ impl Computer {
         self.prompt_if(folder, &["work"])
     }
 
-    /// What else counts at a place, for an agent in this folder.
-    fn on_the_way_to(&self, place: &str, folder: &str, trusted: &[&str]) -> Vec<String> {
-        let mut place = self.path(place);
-        if cfg!(windows) && place.as_os_str().len() >= 260 {
-            place = fs::canonicalize(place).unwrap();
-        }
-        let find = |it: &Situation| on_the_way_to(&self.user(), it, &place);
-        self.names(&self.situation(folder, trusted, find))
+    /// What else counts at these places, for an agent in this folder.
+    fn on_the_way_to(&self, places: &[&str], folder: &str, trusted: &[&str]) -> Vec<String> {
+        let real = |place: &&str| match self.path(place) {
+            long if cfg!(windows) && long.as_os_str().len() >= 260 => {
+                fs::canonicalize(long).unwrap()
+            }
+            place => place,
+        };
+        let places: Vec<PathBuf> = places.iter().map(real).collect();
+        let find = |known: &BTreeSet<String>| {
+            let find = |it: &Situation| on_the_way_to(&self.user(), it, &places, known);
+            self.situation(folder, trusted, find)
+        };
+        let found = find(&BTreeSet::new());
+        // Whoever knows them doesn't get them again.
+        let known = found.iter().map(|it| it.file.to_str().unwrap().into());
+        assert_eq!(find(&known.collect()), []);
+        let found = found.into_iter().filter(|it| it.is_new);
+        self.names(&found.map(|it| it.file).collect::<Vec<_>>())
     }
 
     /// As on every other computer: without the root, and with slashes.
@@ -321,14 +333,15 @@ fn the_rest_is_on_the_way_to_a_file() {
         ("work/shop", "work/shop/away/a", &[]),
         ("work/shop", "work/shop/node_modules/pad/a", &[]),
     ] {
-        let found = computer.on_the_way_to(place, folder, &["work"]);
+        let found = computer.on_the_way_to(&[place], folder, &["work"]);
         assert_eq!(found, expected, "{place} from {folder}");
     }
-    // Windows writes the place in another way if it's this long.
+    // Windows writes a place in another way if it's this long.
     let deep = format!("work/shop/web/{}/{}", "x".repeat(100), "y".repeat(150));
     computer.folder(&deep);
-    let found = computer.on_the_way_to(&deep, "work/shop", &["work"]);
-    assert_eq!(found, [web]);
+    let places = ["work/shop/web/cart", "work/other/a", &deep, "work/shop/a"];
+    let found = computer.on_the_way_to(&places, "work/shop", &["work"]);
+    assert_eq!(found, ["/work/other/AGENTS.md", web, cart[0], cart[1]]);
 
     for (folder, place, trusted) in [
         ("work/shop", "work/shop/web/a", "friend"),
@@ -337,7 +350,7 @@ fn the_rest_is_on_the_way_to_a_file() {
         // The user's own are in every system prompt.
         ("home", "home/sepulkit/extensions/a", "home"),
     ] {
-        let found = computer.on_the_way_to(place, folder, &[trusted]);
+        let found = computer.on_the_way_to(&[place], folder, &[trusted]);
         assert_eq!(found, [] as [String; 0], "{place} from {folder}");
     }
 }

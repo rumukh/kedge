@@ -715,14 +715,17 @@ fn an_agent_hears_once_that_there_are_more_instructions() {
             .iter()
             .map(|file| Instructions {
                 file: file.trim_start_matches("known ").into(),
-                is_known: file.starts_with("known "),
+                is_news: !file.starts_with("known "),
             })
             .collect(),
         ..outcome(text, false)
     };
-    let more = |files: &str| format!("[More of the user's instructions count here: {files}. ");
-    let before = "Read them before you change anything here, and follow them.]";
-    let after = "Read them now. If your change doesn't follow them, correct it.]";
+    let more = |files: &str| {
+        format!(
+            "[More of the user's instructions count here: {files}. Read them before you change anything \
+             here. If you already have, correct what doesn't follow them.]"
+        )
+    };
 
     // Three at once. The one that comes back first says it.
     rig.send(say(1, "look around", Delivery::Queue)).unwrap();
@@ -733,11 +736,10 @@ fn an_agent_hears_once_that_there_are_more_instructions() {
         rig.ran(reads[read], at(text, &["web/AGENTS.md"]));
     }
     let sent = rig.reply(vec![call("edit", "{}"), call("shell", "{}")]);
-    let hint = format!("Result: b {}{before}", more("web/AGENTS.md"));
+    let hint = format!("Result: b {}", more("web/AGENTS.md"));
     assert_eq!(sent[2..], ["Result: a", &hint, "Result: c"]);
 
-    // After a change, it's a bit late. The last line of a command says how it has ended, so it's
-    // still the last one.
+    // The last line of a command says how it has ended, so it's still the last one.
     let edit = rig.check(false, None);
     let files = ["web/AGENTS.md", "web/cart/AGENTS.md", "web/cart/more.md"];
     rig.ran(edit, at("edited", &files));
@@ -749,8 +751,8 @@ fn an_agent_hears_once_that_there_are_more_instructions() {
     rig.ran(shell, failed);
     let sent = rig.reply(vec![call("read", "{}")]);
     let expected = [
-        format!("Result: edited {}{after}", more(&files[1..].join(", "))),
-        format!("Result!: {}{before} Exit code: 1", more("api/AGENTS.md")),
+        format!("Result: edited {}", more(&files[1..].join(", "))),
+        format!("Result!: {} Exit code: 1", more("api/AGENTS.md")),
     ];
     assert_eq!(sent[6..], expected);
 
@@ -764,6 +766,8 @@ fn an_agent_hears_once_that_there_are_more_instructions() {
     rig.ran(read, at("d", &all));
     let sent = rig.reply(vec![call("read", "{}")]);
     assert_eq!(sent.last().unwrap(), "Result: d");
+    let known = rig.agent.known_instructions();
+    assert!(all.iter().all(|file| known.contains(*file)));
 
     // In a fresh stretch, what it has read may be gone. The next request begins one.
     rig.setup = setup("Nothing in there counts.", false);
@@ -772,10 +776,11 @@ fn an_agent_hears_once_that_there_are_more_instructions() {
     rig.ran(read, at("e", &["web/AGENTS.md"]));
     let sent = rig.reply(vec![call("read", "{}")]);
     assert_eq!(sent.last().unwrap(), "Result: e");
+    assert!(rig.agent.known_instructions().is_empty());
     let read = rig.check(true, None);
     rig.ran(read, at("f", &["web/AGENTS.md"]));
     let sent = rig.reply(vec![text("done")]);
-    let hint = format!("Result: f {}{before}", more("web/AGENTS.md"));
+    let hint = format!("Result: f {}", more("web/AGENTS.md"));
     assert_eq!(sent.last().unwrap(), &hint);
 }
 

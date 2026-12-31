@@ -58,7 +58,7 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fmt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -245,19 +245,31 @@ impl SystemPrompt {
     }
 }
 
-/// The files with instructions that count at a place, but aren't in the [`SystemPrompt`] of this session:
-/// those in the subfolders of its folder, and in other folders that the user trusts. From general to
-/// specific.
+/// A file with instructions that isn't in the [`SystemPrompt`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnTheWay {
+    pub file: PathBuf,
+    /// Whether the agent should read it. If not, there's nothing new in it, it's only a link to another
+    /// one, or Git ignores its folder: the packages in `node_modules` have such files, too, but they aren't
+    /// from the user.
+    pub is_new: bool,
+}
+
+/// The files with instructions that count at some places, but aren't in the [`SystemPrompt`] of this
+/// session: those in the subfolders of its folder, and in other folders that the user trusts. From general
+/// to specific.
 ///
-/// `place` is a file or a folder. Like the session's folder, it has to be absolute and without links. If
-/// there's a link to a file with instructions, this returns where that one really is.
+/// The places are files and folders. Like the session's folder, they have to be absolute and without links.
 ///
-/// What Git ignores doesn't count, because the packages in `node_modules` have such files, too. They
-/// aren't from the user, and they're about something else.
-///
-/// It takes a fraction of a millisecond, or a few if there are some.
-pub fn on_the_way_to(user: &UserFolders, situation: &Situation, place: &Path) -> Vec<PathBuf> {
-    instructions::on_the_way(user, situation, place)
+/// The first time takes some milliseconds. So whoever asks again says what's `known` from before, and gets
+/// only the others. That takes less than one.
+pub fn on_the_way_to(
+    user: &UserFolders,
+    situation: &Situation,
+    places: &[PathBuf],
+    known: &BTreeSet<String>,
+) -> Vec<OnTheWay> {
+    instructions::on_the_way(user, situation, places, known)
 }
 
 /// The folders that can have something for this session.

@@ -353,7 +353,7 @@ async fn change<A: DeserializeOwned + HasPath>(
                 "added": diff.map(|diff| diff.added),
                 "removed": diff.map(|diff| diff.removed),
             }),
-            instructions: (context.instructions)(&path),
+            instructions: (context.instructions)(&[path]),
             ..ToolOutcome::default()
         })
     })
@@ -561,7 +561,7 @@ mod tests {
     use super::*;
     use crate::{
         read::Read,
-        testing::{Session, instructions_at_the_place, link_folder, text},
+        testing::{Session, at, link_folder, text},
     };
 
     fn edit(text: &str, old: &str, new: &str) -> Result<String, String> {
@@ -674,8 +674,8 @@ mod tests {
     #[tokio::test]
     async fn instructions_come_with_the_file() {
         let mut session = Session::new();
-        session.instructions = instructions_at_the_place();
-        let file = session.folder().join("a.txt");
+        session.instructions = Arc::new(at);
+        let file = [session.folder().join("a.txt")];
         let (write, edit) = (Write::new(Arc::default()), Edit::new(Arc::default()));
         let edits = json!({ "path": "a.txt", "old_text": "one", "new_text": "two" });
         let tools: [(&dyn Tool, Value); 3] = [
@@ -685,7 +685,7 @@ mod tests {
         ];
         for (tool, arguments) in tools {
             let outcome = session.call(tool, arguments).await;
-            assert_eq!(outcome.instructions, (session.instructions)(&file));
+            assert_eq!(outcome.instructions, at(&file));
         }
         let outcome = session.call(&edit, edits).await;
         assert!(outcome.is_error && outcome.instructions.is_empty());

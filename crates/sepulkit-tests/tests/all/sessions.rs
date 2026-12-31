@@ -742,11 +742,21 @@ async fn an_agent_hears_which_instructions_count_where_it_works() {
     client.open(&talk, None).await;
     let write = steps("write", json!({ "path": "sub/b", "content": "new" }));
     let turn = client.ask(&talk, &prompt("Write another", &write)).await;
-    let expected = format!(
-        "Created {} with 1 line.",
-        Path::new("sub").join("b").display()
-    );
+    let file = Path::new("sub").join("b");
+    let expected = format!("Created {} with 1 line.", file.display());
     assert_eq!(text(&turn), expected);
+
+    // Some models do everything with commands.
+    let api = rig.project().join("api");
+    fs::create_dir(&api).unwrap();
+    fs::write(api.join("CLAUDE.md"), "Use spaces.").unwrap();
+    let command = steps("shell", json!({ "command": "echo x > api/new" }));
+    let turn = client.ask(&talk, &prompt("Create it", &command)).await;
+    let shown = text(&turn);
+    let (hint, end) = shown.rsplit_once('\n').unwrap();
+    assert!(hint.starts_with("[More of the user's instructions count here: "));
+    assert!(hint.contains("CLAUDE.md. Read them"), "{shown}");
+    assert_eq!(end, "Exit code: 0");
 }
 
 /// The host may be on a server far away from its user. With this, `sepulkit` knows what they call 9:00.

@@ -1,9 +1,6 @@
 //! What an agent tool has to do.
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -122,13 +119,14 @@ pub struct ToolOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instructions {
     pub file: String,
-    /// The call was about this very file. So the agent knows what's in it.
-    pub is_known: bool,
+    /// Whether the agent should hear of it. If not, it knows what's in it, for example because the call was
+    /// about this very file, or it doesn't count. Then this only saves looking at it again.
+    pub is_news: bool,
 }
 
-/// Finds the [instructions](ToolOutcome::instructions) that count for a file or folder. It looks at the
-/// disk, so it blocks.
-pub type FindInstructions = dyn Fn(&Path) -> Vec<Instructions> + Send + Sync;
+/// Finds the [instructions](ToolOutcome::instructions) that count for these files and folders. If one of
+/// them isn't there any more, it's about the folder that it was in. This looks at the disk, so it blocks.
+pub type FindInstructions = dyn Fn(&[PathBuf]) -> Vec<Instructions> + Send + Sync;
 
 /// What goes on in the background after its call has returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

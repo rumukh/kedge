@@ -115,7 +115,7 @@ impl Tool for Read {
             if is_unclear {
                 outcome.parts.push(Part::Text(format!("[From {name}]")));
             }
-            outcome.instructions = (context.instructions)(&path);
+            outcome.instructions = (context.instructions)(&[path]);
             Ok(outcome)
         })
         .await

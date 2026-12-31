@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -113,14 +113,13 @@ impl Session {
     }
 }
 
-/// Each place has a file with its name.
-pub fn instructions_at_the_place() -> Arc<FindInstructions> {
-    Arc::new(|place| {
-        vec![Instructions {
-            file: place.display().to_string(),
-            is_known: false,
-        }]
-    })
+/// Instructions that say for which places they are.
+pub fn at(places: &[PathBuf]) -> Vec<Instructions> {
+    let at = |place: &PathBuf| Instructions {
+        file: place.display().to_string(),
+        is_news: true,
+    };
+    places.iter().map(at).collect()
 }
 
 #[cfg(windows)]

@@ -22,7 +22,7 @@ use crate::{
     AutomationEffect, Automations, Thing, ThingRef,
     edit::{Edit, Write as WriteFile},
     read::Read,
-    testing::{Session, instructions_at_the_place, link_folder, text, write_program},
+    testing::{Session, at, link_folder, text, write_program},
 };
 
 /// Shells take a lot of time to start if all tests do it at once. Hold the permit while a test
@@ -604,9 +604,7 @@ async fn folder_and_variables_carry_over() {
         let mut session = Session::new();
         let sub = session.folder().join("sub dir");
         fs::create_dir(&sub).unwrap();
-        session.instructions = instructions_at_the_place();
-        let outcome = run(&mut session, &shell, "echo here").await;
-        assert_eq!(outcome.instructions, [], "it hasn't gone anywhere");
+        session.instructions = Arc::new(at);
 
         let set = on(
             "cd 'sub dir'; $env:SEPULKIT_A = 'x=1; ü \"q\"'; $env:SEPULKIT_B = 'b'; $local = 5",
@@ -614,7 +612,8 @@ async fn folder_and_variables_carry_over() {
         );
         let outcome = run(&mut session, &shell, set).await;
         assert!(text(&outcome).starts_with("Folder: "), "{}", text(&outcome));
-        assert_eq!(outcome.instructions, (session.instructions)(&sub));
+        let now = at(std::slice::from_ref(&sub));
+        assert_eq!(outcome.instructions, now, "the agent works there now");
         let show = on(
             "(Get-Location).Path; $env:SEPULKIT_A; \"$env:SEPULKIT_B\"; \"[$local]\"",
             "pwd; echo \"$SEPULKIT_A\"; echo \"$SEPULKIT_B\"; echo \"[$local]\"",
@@ -623,7 +622,9 @@ async fn folder_and_variables_carry_over() {
         let expected = format!("{}\nx=1; ü \"q\"\nb\n[]\nExit code: 0", sub.display());
         assert_eq!(text(&outcome), expected);
         assert_eq!(outcome.state, None, "nothing has changed");
-        assert_eq!(outcome.instructions, (session.instructions)(&sub));
+        let outcome = run(&mut session, &shell, "echo x > new/a; echo ../b").await;
+        let named = [sub.join("new/a"), sub.join("../b"), sub];
+        assert_eq!(outcome.instructions, at(&named));
 
         // Also after an early exit, and variables can go away again.
         let leave = on(

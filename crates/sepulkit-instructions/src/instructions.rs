@@ -1,9 +1,12 @@
 //! Finds the instructions of the user and of the project.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use crate::{
-    LeftOut, Project, Reason, Situation, UserFolders,
+    LeftOut, OnTheWay, Project, Reason, Situation, UserFolders,
     files::{self, CLAUDE, Files, Owner},
 };
 
@@ -71,57 +74,76 @@ pub fn find(
 }
 
 /// See [`on_the_way_to`](crate::on_the_way_to).
-pub fn on_the_way(user: &UserFolders, situation: &Situation, place: &Path) -> Vec<PathBuf> {
+pub fn on_the_way(
+    user: &UserFolders,
+    situation: &Situation,
+    places: &[PathBuf],
+    known: &BTreeSet<String>,
+) -> Vec<OnTheWay> {
     let is_trusted = situation.is_trusted;
-    // A very long one has a prefix, but the folders that it's compared with don't.
-    let plain = place.to_str().and_then(|it| it.strip_prefix(r"\\?\"));
-    let plain = plain.filter(|it| it.as_bytes().get(1) == Some(&b':'));
-    let place = plain.map_or(place, Path::new);
     // The system prompt has looked everywhere from the session's folder upwards.
     let is_elsewhere = |folder: &&Path| !situation.folder.starts_with(folder) && is_trusted(folder);
-    let has_some = |folder: &&Path| {
-        let mut names = NAMES.iter().copied().flatten();
-        names.any(|name| files::is_there(folder, name))
-    };
-    let folders = place.ancestors().take_while(is_elsewhere);
+    // Each folder comes before those in it.
+    let folders: BTreeSet<&Path> = places
+        .iter()
+        .flat_map(|place| plain(place).ancestors().take_while(is_elsewhere))
+        .collect();
+    let is_known = |file: &Path| known.contains(&*file.to_string_lossy());
+    let mut there = Vec::new();
+    for folder in folders {
+        for names in NAMES.iter().rev() {
+            let mut names = names.iter();
+            let name = names.find(|name| files::is_there(folder, name));
+            let path = name.map(|name| files::inside(folder, name));
+            there.extend(path.filter(|it| !is_known(it)).map(|path| (folder, path)));
+        }
+    }
     // Nearly always, it ends here.
-    let folders: Vec<_> = folders.filter(has_some).collect();
-    if folders.is_empty() || !is_trusted(situation.folder) {
+    if there.is_empty() || !is_trusted(situation.folder) {
         return Vec::new();
     }
 
     let project = Project::new(situation);
     let files = Files::new(project.trusted(), is_trusted);
-    let known = find(user, &project, &files, &mut Vec::new());
-    let mut known: Vec<_> = known.into_iter().map(|it| it.text).collect();
+    let told = find(user, &project, &files, &mut Vec::new());
+    let mut texts: Vec<_> = told.into_iter().map(|it| it.text).collect();
     let mut found = Vec::new();
-    for folder in folders {
+    for (folder, path) in there {
+        let settled = OnTheWay {
+            file: path.clone(),
+            is_new: false,
+        };
         if sepulkit_paths::is_ignored(folder) {
+            found.push(settled);
             continue;
         }
-        for names in NAMES {
-            let look = |name| files.find(&files::inside(folder, name), ROOM + 1);
-            let mut there = names.iter().filter_map(|name| look(name).transpose());
-            // The system prompt goes without what's wrong with one, and so does this.
-            let Some(Ok((file, content))) = there.next() else {
-                continue;
-            };
-            let is_new = match text(content) {
-                Ok(text) if text.is_empty() || known.contains(&text) => false,
-                Ok(text) => {
-                    known.push(text);
-                    true
-                }
-                // It's too long for the system prompt or isn't UTF-8, but the agent can read it.
-                Err(_) => true,
-            };
-            if is_new {
-                found.push(file);
+        // The system prompt goes without those that something is wrong with, and so does this.
+        let Ok(Some((file, content))) = files.find(&path, ROOM + 1) else {
+            continue;
+        };
+        let is_new = match text(content) {
+            Ok(text) if text.is_empty() => continue,
+            Ok(text) if texts.contains(&text) => false,
+            Ok(text) => {
+                texts.push(text);
+                !is_known(&file)
             }
+            // It's too long for the system prompt or isn't UTF-8, but the agent can read it.
+            Err(_) => !is_known(&file),
+        };
+        if file != path {
+            found.push(settled);
         }
+        found.push(OnTheWay { file, is_new });
     }
-    found.reverse();
     found
+}
+
+/// Windows writes very long paths with a prefix, but not the folders that they're compared with.
+fn plain(path: &Path) -> &Path {
+    let plain = path.to_str().and_then(|it| it.strip_prefix(r"\\?\"));
+    let plain = plain.filter(|it| it.as_bytes().get(1) == Some(&b':'));
+    plain.map_or(path, Path::new)
 }
 
 impl Search<'_> {

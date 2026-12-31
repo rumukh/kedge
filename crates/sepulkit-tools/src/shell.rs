@@ -44,6 +44,7 @@ mod meaning;
 mod ongoing;
 mod output;
 mod own_programs;
+mod places;
 pub use commands::Commands;
 use ongoing::Watched;
 pub use ongoing::{Held, Look, Offered, Ongoing};
@@ -711,13 +712,14 @@ impl Call {
                     ..self.state.clone()
                 };
                 let mut outcome = self.outcome(own_programs, command, ran, collected, took, state);
-                // Nobody knows which files it was about. But if it has gone into another folder, the
-                // agent works there now.
-                let folder = match &outcome.state {
+                let now = match &outcome.state {
                     Some(state) => folder(state),
-                    None => self.state.folder,
+                    None => self.state.folder.clone(),
                 };
-                outcome.instructions = folder.map_or_else(Vec::new, |it| instructions(&it));
+                let now = now.unwrap_or_else(|| self.session_folder.clone());
+                let mut places = places::named(&self.command, &[self.folder(), &now]);
+                places.push(now);
+                outcome.instructions = instructions(&places);
                 outcome
             }
         };
