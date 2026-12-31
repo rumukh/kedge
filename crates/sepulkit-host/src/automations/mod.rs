@@ -480,8 +480,19 @@ impl Owner {
     /// Sessions wait until clients can see the automations, but not for long. So what's saved counts at once.
     async fn go_on(&mut self) {
         self.tell_sessions(&self.machine);
-        self.ask_agents(self.agents());
-        let costs = self.find_costs().await;
+        let until = Instant::now() + LONGEST_CATCH_UP;
+        let (host, agents) = (self.host.clone(), self.agents());
+        let look = spawn_blocking(move || look_at_agents(&host, agents));
+        let costs = self.find_costs(until).await;
+        // The last host may have died right after a no where one of them works. So this comes before any run goes on.
+        match timeout_at(until, look).await {
+            Ok(Ok(said)) => self.waiting.extend(said),
+            _ => {
+                tracing::warn!("couldn't find out yet what's allowed where agents work");
+                self.ask_agents(self.agents());
+            }
+        }
+        self.catch_up().await;
         if !self.try_to_take(Event::Started(costs)).await {
             // It counts all the same.
             self.halt();
@@ -496,25 +507,21 @@ impl Owner {
         all.filter_map(|it| it.from.clone()).collect()
     }
 
-    /// What counts in these is only for whoever looks at what these agents have set up. So nobody waits for it.
+    /// Finds out what counts there by now. Nobody waits for it.
     fn ask_agents(&self, sessions: BTreeSet<String>) {
         if sessions.is_empty() {
             return;
         }
         let host = self.host.clone();
         self.host.work.spawn_blocking(move || {
-            for session in sessions {
-                // Otherwise, it's still what was known before.
-                if let Some((said, runs_of)) = host.said_in(&session) {
-                    let automations = &host.automations;
-                    automations.agent_has_said(&session, said, runs_of.as_deref());
-                }
+            for event in look_at_agents(&host, sessions) {
+                let _ = host.automations.to_owner.send(Message::Tell(event));
             }
         });
     }
 
     /// If the last host has died too early, the sessions know more about the costs than what's saved here.
-    async fn find_costs(&self) -> Vec<(Uuid, Cost)> {
+    async fn find_costs(&self, until: Instant) -> Vec<(Uuid, Cost)> {
         let runs = self.machine.all.iter().flat_map(Automation::to_catch_up);
         let asked = runs.flat_map(|run| {
             let (id, prompt) = (run.id, run.prompt);
@@ -525,7 +532,6 @@ impl Owner {
             })
         });
         let asked: Vec<_> = asked.collect();
-        let until = Instant::now() + LONGEST_CATCH_UP;
         let mut all = Vec::new();
         for (run, session, costs) in asked {
             let costs = timeout_at(until, costs).await;
@@ -865,7 +871,6 @@ impl Owner {
                     let what = What::Resume {
                         name: plan.name.clone(),
                         brings_back: plan.once,
-                        set_up_in: run.is_own.then(|| set_up_in(it)),
                     };
                     self.give(run.home(), run, what);
                 }
@@ -891,13 +896,6 @@ impl Owner {
                     for session in &run.halted {
                         let name = it.goes_on_with(run).then(|| plan.name.clone());
                         self.give(*session, run, What::Lift { name });
-                    }
-                }
-            }
-            Action::AskAgain(id, run) => {
-                if let Some((it, run)) = find(id, *run) {
-                    for session in run.sessions() {
-                        self.give(session, run, What::AskAgain(it.allow_all.of_agent));
                     }
                 }
             }
@@ -945,7 +943,10 @@ impl Owner {
                 model,
                 run: run.id,
                 automation: it.id.clone(),
-                set_up_in: set_up_in(it),
+                set_up_in: SetUpIn {
+                    session: it.from.clone(),
+                    known: it.allow_all.of_agent,
+                },
                 was_in: run.was_in.clone(),
                 zone: when::name_of(&plan.zone).to_owned(),
                 chain: run.chain,
@@ -980,11 +981,17 @@ impl Owner {
     }
 }
 
-fn set_up_in(it: &Automation) -> SetUpIn {
-    SetUpIn {
-        session: it.from.clone(),
-        known: it.allow_all.of_agent,
-    }
+/// What counts in the sessions where these agents work. If one can't be read, it's still what was known before. Blocks.
+fn look_at_agents(host: &Host, sessions: BTreeSet<String>) -> Vec<Event> {
+    let look = |session: String| {
+        let (said, runs_of) = host.said_in(&session)?;
+        Some(Event::SaidByAgent {
+            session,
+            said,
+            runs_of,
+        })
+    };
+    sessions.into_iter().filter_map(look).collect()
 }
 
 /// If the file is damaged, it's set aside. Any other problem may go away.

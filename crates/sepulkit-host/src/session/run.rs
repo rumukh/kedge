@@ -37,7 +37,7 @@ use uuid::Uuid;
 
 use super::{
     Actor, Create,
-    allow_all::{AllowAll, SetUpIn},
+    allow_all::SetUpIn,
     carry_out::Trouble,
     open::Open,
     summary::{self, RunOf, Unseen},
@@ -84,8 +84,6 @@ pub enum What {
         name: String,
         /// See [`prompts::brings_back`].
         brings_back: bool,
-        /// If the session is only for this run: the user may want to be asked again there since then.
-        set_up_in: Option<SetUpIn>,
     },
     /// It has used up what it may cost. Its turn ends after its step, and none that something in the
     /// background would start later gets to the model.
@@ -97,8 +95,6 @@ pub enum What {
     },
     /// It won't go on by itself any more.
     GiveUp,
-    /// That's what counts now where the agent works that has set up its automation, and it isn't a yes.
-    AskAgain(Option<AllowAll>),
 }
 
 impl What {
@@ -197,11 +193,9 @@ impl Actor {
             what => match self.open_for_run() {
                 Ok(open) => match what {
                     What::Start { .. } | What::HowIsIt => open.how_is(prompt),
-                    What::Resume {
-                        name,
-                        brings_back,
-                        set_up_in,
-                    } => open.resume_run(prompt, &name, by, brings_back, set_up_in.as_ref()),
+                    What::Resume { name, brings_back } => {
+                        open.resume_run(prompt, &name, by, brings_back)
+                    }
                     What::Halt(limit) => {
                         open.halt(prompt, limit);
                         Vec::new()
@@ -210,15 +204,11 @@ impl Actor {
                         open.lift(prompt);
                         match name.filter(|_| !open.has_prompt(prompt)) {
                             None => Vec::new(),
-                            Some(name) => open.resume_run(prompt, &name, by, false, None),
+                            Some(name) => open.resume_run(prompt, &name, by, false),
                         }
                     }
                     What::GiveUp => {
                         open.give_up(prompt);
-                        Vec::new()
-                    }
-                    What::AskAgain(said) => {
-                        open.ask_again(said);
                         Vec::new()
                     }
                 },
@@ -253,7 +243,8 @@ impl Actor {
         let like = new.as_ref();
         let like = like.map(|new| {
             let host = &self.host;
-            host.like_agent(&new.set_up_in, new.was_in.as_deref(), by)
+            let was_in = new.was_in.as_deref();
+            host.like_agent(&new.automation, &new.set_up_in, was_in, by)
         });
         let like = like.unwrap_or_default();
         if let Some(new) = new {
@@ -700,7 +691,6 @@ impl Open {
         name: &str,
         by: Option<GrantId>,
         brings_back: bool,
-        set_up_in: Option<&SetUpIn>,
     ) -> Vec<News> {
         let failed = self.agent.agent().failed();
         let failed = failed.filter(|(_, failed)| *failed == Some(work));
@@ -741,9 +731,6 @@ impl Open {
                 true => return vec![gone()],
                 false => return vec![News::Gone(ARCHIVED.into())],
             }
-        }
-        if let Some(set_up_in) = set_up_in {
-            self.ask_again(self.host.counts_there(set_up_in));
         }
         self.by = by;
         let taken = self.pass_on(input);

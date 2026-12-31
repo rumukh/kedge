@@ -426,21 +426,113 @@ async fn a_run_takes_along_what_counts_where_its_agent_works() {
     );
 }
 
+/// They want to be asked again where the agent works that has set it up. That counts for whatever comes from there: the
+/// run that's at work, what its agent has set up in turn, and also a run that was over already, if somebody goes on with
+/// it. It doesn't matter whether they've allowed everything there or everywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_no_where_its_agent_works_counts_for_whatever_comes_from_there() {
+    let (yes, no) = (Some(true), Some(false));
+    for (everywhere, there) in [(None, yes), (yes, None)] {
+        let rig = Rig::new();
+        set_clock(&rig, &at("08:00:00"));
+        rig.start_host();
+        let mut client = follow(&rig).await;
+        allow(&client, HOST, everywhere.or(no)).await.unwrap();
+        let agent = client.new_session(&rig).await;
+        allow(&client, &agent.session, there).await.unwrap();
+        let build = define(&rig, "Build", "every hour", &slow_and_risky());
+        add_by_agent(&client, &agent, build).await;
+        set_clock(&rig, &at("08:59:59"));
+        is_done(&mut client, 1).await;
+        let old = talk_of(&find(&client, "build").unwrap().runs[0]);
+
+        rig.hold("slow");
+        rig.hold("wait");
+        set_clock(&rig, &at("09:59:59"));
+        let run = at_work(&rig, &mut client, 2).await;
+        let wait = call("run", json!({ "id": "wait" }));
+        let asks = call("run", json!({ "id": "later", "ask": true }));
+        let later = prompt("Later", &[wait, asks, say("later is done.")]);
+        let new = AutomationCreateRequestedAction {
+            resource: "ahp-automation:/later".into(),
+            definition: define(&rig, "Later", "at 10:30", &later),
+        };
+        let new = StateAction::AutomationCreateRequested(Box::new(new));
+        change_by_agent(&client, &run, new).await;
+        set_clock(&rig, &at("10:29:59"));
+        rig.command("wait").await;
+        let session = |it: &Follower| {
+            let run = find(it, "later")?.runs.first()?;
+            run.primary_session.is_some().then(|| talk_of(run))
+        };
+        let theirs = client.until("the session of the other one", session).await;
+
+        allow(&client, &agent.session, no).await.unwrap();
+        for talk in [&run, &theirs] {
+            client.open(talk, None).await;
+            let is_no = |it: &Follower| (it.extra(talk).allows_all == no).then_some(());
+            client.until("the no", is_no).await;
+        }
+        rig.release("slow");
+        rig.release("wait");
+        for talk in [&run, &theirs] {
+            client.question(talk).await;
+        }
+        client.open(&old, None).await;
+        client.prompt(&old, "more", &risky("more")).await.unwrap();
+        client.question(&old).await;
+        let ledger = rig.ledger();
+        let ran = ["build", "later", "more"].map(|id| ledger.get(id).map_or(0, |it| it.0));
+        assert_eq!(ran, [1, 0, 0]);
+    }
+}
+
+/// The host dies right after they've said it, so the automation hasn't heard of it. The next one looks there before the
+/// run goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_no_where_its_agent_works_outlasts_a_crash() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let agent = client.new_session(&rig).await;
+    allow(&client, &agent.session, Some(true)).await.unwrap();
+    let build = define(&rig, "Build", "every hour", &slow_and_risky());
+    add_by_agent(&client, &agent, build).await;
+    rig.hold("slow");
+    set_clock(&rig, &at("08:59:59"));
+    let run = at_work(&rig, &mut client, 1).await;
+    rig.kill_host();
+    save_as_old(&rig, &agent, &json!({ "on": false }));
+    rig.release("slow");
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    client.open(&run, None).await;
+    client.question(&run).await;
+    assert_eq!(rig.ledger().get("build"), None);
+}
+
 /// There's no connection at 9:00, or the model doesn't want to help. By the time that the run goes on, they've said
 /// something else there. If that's a yes, nobody has seen what this one asks.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_that_goes_on_only_asks_more_than_before() {
     let (yes, no) = (Some(true), Some(false));
-    for (there, later, goes_on_by_itself) in [
-        (yes, no, true),
-        (yes, no, false),
-        (None, yes, true),
-        (None, yes, false),
+    for (everywhere, there, later, goes_on_by_itself) in [
+        (no, yes, no, true),
+        (no, yes, no, false),
+        (no, None, yes, true),
+        (no, None, yes, false),
+        (yes, None, no, true),
+        (yes, None, no, false),
+        // That's like a yes there.
+        (yes, no, None, true),
+        (yes, no, None, false),
     ] {
         let rig = Rig::new();
         set_clock(&rig, &at("08:00:00"));
         rig.start_host_with(&[(RETRIES, "0")]);
         let mut client = follow(&rig).await;
+        allow(&client, HOST, everywhere).await.unwrap();
         let agent = client.new_session(&rig).await;
         allow(&client, &agent.session, there).await.unwrap();
         let error = match goes_on_by_itself {

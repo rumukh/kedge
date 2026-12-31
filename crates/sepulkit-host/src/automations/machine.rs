@@ -113,13 +113,15 @@ impl Gone {
 
     fn keep_said(&mut self, it: &Automation) {
         // Also if they've taken it back: what they've said before that in one of its sessions still doesn't count.
-        if it.allow_all.at.is_none() {
+        if it.allow_all.at.is_none() && it.allow_all.again.is_none() {
             return;
         }
         self.said.push_back((it.id.clone(), it.allow_all));
         if self.said.len() > MOST_GONE {
             // Without a yes, a session only asks once more. But nothing may ever make a yes of a no.
-            let is_no = |(_, all): &(String, InRuns)| all.said.is_some_and(|said| !said.on);
+            let is_no = |(_, all): &(String, InRuns)| {
+                all.said.is_some_and(|said| !said.on) || all.again.is_some()
+            };
             let oldest = self.said.iter().position(|it| !is_no(it));
             self.said.remove(oldest.unwrap_or_default());
         }
@@ -621,9 +623,6 @@ pub enum Action {
     /// The outage lasts too long, or others have used up its limit by now. Until then, the run was going to go
     /// on by itself, so nobody was told that it has failed.
     GiveUp(String, Uuid),
-    /// Everything was allowed where its agent works, and that isn't so any more. So it isn't in this run either, unless
-    /// the user has said it about that one.
-    AskAgain(String, Uuid),
     /// The next run has begun. If the user has seen this session, they don't need it any more. Or it only says
     /// why its run couldn't begin, and that has done so somewhere else by now.
     TidyUp { session: String, is_outdated: bool },
@@ -748,7 +747,7 @@ impl Machine {
             } => {
                 let all = self.all.iter_mut();
                 for it in all.filter(|it| it.from.as_ref() == Some(&session)) {
-                    it.hear_agent(said, &mut actions);
+                    it.hear_agent(now, said);
                     it.from_runs_of = runs_of.clone();
                 }
             }
@@ -812,15 +811,15 @@ impl Machine {
         self.all.iter_mut().find(is_it)
     }
 
-    /// What the user has said about all runs of this one, also if it isn't there any more, and when.
-    fn said_about(&self, id: &str) -> (Option<AllowAll>, Option<Timestamp>) {
+    /// What the user has said about all runs of this one, also if it isn't there any more.
+    fn said_about(&self, id: &str) -> InRuns {
         let gone = || self.gone.said.iter().find(|(gone, _)| gone == id);
-        let all = self.find(id).map(|it| &it.allow_all);
-        let all = all.or_else(|| gone().map(|(_, all)| all));
-        all.map_or((None, None), |all| (all.said, all.at))
+        let all = self.find(id).map(|it| it.allow_all);
+        let all = all.or_else(|| gone().map(|(_, all)| *all));
+        all.unwrap_or_default()
     }
 
-    /// The sessions of agents where something else counts since this state, because it's about all runs of the
+    /// The sessions of agents where something else may count since this state, because it's about all runs of the
     /// automation that they work for.
     pub fn agents_to_ask(&self, before: &Self) -> BTreeSet<String> {
         let has_changed = |id: &String| self.said_about(id) != before.said_about(id);
@@ -951,7 +950,7 @@ impl Machine {
             is_hidden: false,
             is_removed: false,
         };
-        automation.hear_agent(new.allow_all, actions);
+        automation.hear_agent(now, new.allow_all);
         automation.settle(now);
         automation.take_first_look(now, new.printed.as_deref(), actions);
         self.all.push(automation);
@@ -1226,16 +1225,10 @@ impl Automation {
         }
     }
 
-    /// That's what counts where the agent works that has set it up. A yes is only for the next run, because nobody has
-    /// seen what this one asks.
-    fn hear_agent(&mut self, said: Option<AllowAll>, actions: &mut Vec<Action>) {
-        self.allow_all.of_agent = said.map(|said| said.with(self.by));
-        if said.is_none_or(|said| !said.on) {
-            let goes_on = |run: &&Run| run.ended.is_none() || run.goes_on_without();
-            let runs = self.runs.iter().filter(goes_on);
-            let runs = runs.filter(|run| run.has_session());
-            actions.extend(runs.map(|run| Action::AskAgain(self.id.clone(), run.id)));
-        }
+    /// That's what counts where the agent works that has set it up.
+    fn hear_agent(&mut self, now: Timestamp, said: Option<AllowAll>) {
+        let said = said.map(|said| said.with(self.by));
+        self.allow_all.hear_agent(said, now);
     }
 
     /// The session of the run that it was for, if that's only one and if it has begun there.

@@ -9,8 +9,9 @@
 //! after somebody has made something else of that automation or has removed it.
 //!
 //! As long as they haven't said anything about its runs, each of these takes along what counts in the session of the
-//! agent that has set it up when it begins. If they want to be asked again there, that also counts for the one that's at
-//! work, and for one that goes on after a failure. A yes doesn't, because nobody has seen what these ask.
+//! agent that has set it up when it begins. If they want to be asked again there after that, it asks again, too: the
+//! automation remembers when that was, see [`Again`], and each run looks it up. A yes is only for the next one, because
+//! nobody has seen what this one asks.
 //!
 //! A word only counts for what the user has read. An older client has told them that it's only about the run on their
 //! screen, so that's all it's about, see [`InRun`]. The last word counts.
@@ -35,7 +36,7 @@ use super::{
     Job,
     carry_out::{Accepted, Trouble},
     open::Open,
-    summary::Marks,
+    summary::{self, Marks},
 };
 use crate::{
     host::{Host, not_saved},
@@ -62,6 +63,16 @@ impl AllowAll {
     }
 }
 
+fn is_yes(said: Option<AllowAll>) -> bool {
+    said.is_some_and(|said| said.on)
+}
+
+/// `now`, but always after the last time. The clock may have been set back since then.
+fn after(last: Option<Timestamp>, now: Timestamp) -> Timestamp {
+    let next = |at: Timestamp| at.checked_add(1.nanosecond()).unwrap_or(at).max(now);
+    last.map_or(now, next)
+}
+
 /// What they've said about all runs of an automation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -76,6 +87,19 @@ pub struct InRuns {
     /// wants to know what the next one will do, and for later, if that session isn't there any more.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub of_agent: Option<AllowAll>,
+    /// The last time that they've wanted to be asked again there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub again: Option<Again>,
+}
+
+/// The user has wanted to be asked again where the agent works that has set up an automation. That's also for the runs
+/// that have begun before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Again {
+    pub at: Timestamp,
+    /// Their no. `None` if it should be like in all other sessions there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    said: Option<AllowAll>,
 }
 
 impl InRuns {
@@ -84,10 +108,19 @@ impl InRuns {
     }
 
     pub fn say(&mut self, said: Option<AllowAll>, now: Timestamp) {
-        // Also if the clock was set back since then.
-        let after = |at: Timestamp| at.checked_add(1.nanosecond()).unwrap_or(at).max(now);
-        self.at = Some(self.at.map_or(now, after));
+        self.at = Some(after(self.at, now));
         self.said = said;
+    }
+
+    /// That's what counts where its agent works. It may well be the same as before, because each host looks once.
+    pub fn hear_agent(&mut self, said: Option<AllowAll>, now: Timestamp) {
+        let before = mem::replace(&mut self.of_agent, said);
+        let is_same = before.map(|said| said.on) == said.map(|said| said.on);
+        // If they take back a no, that's no reason to ask.
+        if !is_same && !is_yes(said) && (said.is_some() || is_yes(before)) {
+            let at = after(self.again.map(|again| again.at), now);
+            self.again = Some(Again { at, said });
+        }
     }
 
     /// What the next one goes by, unless they say something else before that.
@@ -128,6 +161,9 @@ pub struct InRun {
     /// What the run has taken along from the session whose agent has set up its automation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub of_agent: Option<AllowAll>,
+    /// What it knew by then of [`InRuns::again`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    again: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     here: Option<Here>,
     /// The ID of the automation, if an agent has started this session that has worked for one of its runs.
@@ -144,6 +180,17 @@ impl InRun {
             ..Self::default()
         };
         marks.allow_all_in_run.clone().unwrap_or_else(of_old)
+    }
+
+    /// If they've wanted to be asked again where its agent works since it has begun, it goes by that.
+    fn hear(&mut self, again: Option<Again>) {
+        let Some(Again { at, said }) = again.filter(|again| self.again != Some(again.at)) else {
+            return;
+        };
+        self.again = Some(at);
+        if said.is_some() || is_yes(self.of_agent) {
+            self.of_agent = said;
+        }
     }
 }
 
@@ -196,7 +243,9 @@ impl Words {
     fn in_run(marks: &Marks, known: Option<Runs>, counts: impl Fn(&AllowAll) -> bool) -> Self {
         let runs = known.unwrap_or_default();
         let of_all = runs.allow_all;
-        let InRun { of_agent, here, .. } = InRun::of(marks);
+        let mut in_run = InRun::of(marks);
+        in_run.hear(of_all.again);
+        let InRun { of_agent, here, .. } = in_run;
         // A device that's lost has said nothing here.
         let still_counts = |here: &Here| here.said.as_ref().is_none_or(&counts);
         let here = here.filter(|here| here.after >= of_all.at);
@@ -272,7 +321,8 @@ impl Host {
         let all = all.map(|listed| (Marks::of(&listed.info), listed.info));
         let fits = |(marks, info): &(Marks, SessionInfo)| {
             let name = marks.name.as_deref().unwrap_or_default();
-            part == "last" || is_it(&info.id.to_string()) || is_it(name) || is_it(&info.title)
+            let id = info.id.to_string();
+            part == "last" || [&id, name, &summary::title(info)].into_iter().any(is_it)
         };
         let mut fitting = all.filter(fits).map(|(marks, _)| marks).peekable();
         match fitting.peek() {
@@ -312,14 +362,15 @@ impl Host {
         };
         let said = marks.allow_all.filter(|said| self.still_counts(said));
         let in_run = marks.runs_of().map(|id| {
-            let InRun { of_agent, here, .. } = InRun::of(&marks);
+            let own = InRun::of(&marks);
             InRun {
-                of_agent: of_agent.map(|said| said.with(by)),
-                here: here.map(|here| Here {
+                of_agent: own.of_agent.map(|said| said.with(by)),
+                here: own.here.map(|here| Here {
                     said: here.said.map(|said| said.with(by)),
                     ..here
                 }),
                 helps: Some(id.to_owned()),
+                ..own
             }
         });
         Like {
@@ -328,22 +379,28 @@ impl Host {
         }
     }
 
-    /// What counts where this automation was set up. Blocks.
-    pub fn counts_there(&self, place: &SetUpIn) -> Option<AllowAll> {
+    /// What a run of this automation takes along when it begins with this right. If it had a session before that has only
+    /// said why it can't begin, what they've said there still counts. Blocks.
+    pub fn like_agent(
+        &self,
+        automation: &str,
+        place: &SetUpIn,
+        was_in: Option<&str>,
+        by: Option<GrantId>,
+    ) -> Like {
+        // This comes first. If they want to be asked again there from now on, that's news for this run.
+        let known = self.automations.runs_of(automation);
+        let again = known.and_then(|runs| runs.allow_all.again);
         let there = place.session.as_deref();
         let there = there.and_then(|session| self.said_in(session));
-        there.map_or(place.known, |(said, _)| said)
-    }
-
-    /// What a run takes along when it begins with this right. If it had one before that has only said why it can't begin,
-    /// what they've said there still counts. Blocks.
-    pub fn like_agent(&self, place: &SetUpIn, was_in: Option<&str>, by: Option<GrantId>) -> Like {
-        let said = self.counts_there(place).map(|said| said.with(by));
+        let said = there.map_or(place.known, |(said, _)| said);
+        let said = said.map(|said| said.with(by));
         let before = was_in.and_then(|name| self.marks_of(&names::session_uri(name)));
         Like {
             said,
             in_run: Some(InRun {
                 of_agent: said,
+                again: again.map(|again| again.at),
                 here: before.and_then(|marks| InRun::of(&marks).here),
                 helps: None,
             }),
@@ -491,21 +548,6 @@ impl Open {
         self.look_at_allow_all();
     }
 
-    /// That's what counts by now where its agent works. If everything was allowed there when this run began, and isn't
-    /// any more, it isn't here either. A yes is only for the next run.
-    pub fn ask_again(&mut self, said: Option<AllowAll>) {
-        // If an older version has saved this, the user may have allowed it here.
-        let Some(in_run) = &mut self.marks.allow_all_in_run else {
-            return;
-        };
-        let is_yes = |said: &Option<AllowAll>| said.is_some_and(|said| said.on);
-        if is_yes(&in_run.of_agent) && !is_yes(&said) {
-            in_run.of_agent = said;
-            self.marks_have_changed();
-            self.look_at_allow_all();
-        }
-    }
-
     /// Whether the user still has to decide about this call.
     fn asks_about(&self, call: &str) -> bool {
         let questions = self.agent.agent().questions();
@@ -538,6 +580,8 @@ impl Open {
     /// [`Marks::allow_all`]. If the user goes back to one of them while something is waiting for a yes, that's no yes.
     fn note_allow_all(&mut self, words: &Words) {
         let mut in_run = InRun::of(&self.marks);
+        // If they allow it there again after this, it's still a no here.
+        in_run.hear(words.runs.and_then(|runs| runs.allow_all.again));
         if !words.is_only_here {
             in_run.here = None;
         }
@@ -584,7 +628,7 @@ mod tests {
             allow_all_in_run: Some(InRun {
                 of_agent: said(of_agent),
                 here,
-                helps: None,
+                ..InRun::default()
             }),
             ..Marks::default()
         }
@@ -594,7 +638,7 @@ mod tests {
         let allow_all = InRuns {
             said: said(on),
             at: second.map(at),
-            of_agent: None,
+            ..InRuns::default()
         };
         let kind = Kind::Repeating;
         Some(Runs { allow_all, kind })
@@ -683,6 +727,53 @@ mod tests {
             };
             let found = counts(&marks, runs(None, second));
             assert_eq!(found, (expected, expected, false), "{second:?} {own:?}");
+        }
+    }
+
+    /// What they say where its agent works, one word after the other. The run begins after the first one. Its session looks
+    /// each time if it's open, and otherwise only at the end.
+    #[test]
+    fn a_run_asks_again_once_they_want_that_where_its_agent_works() {
+        for (words, open, closed) in [
+            (&[YES][..], YES, YES),
+            (&[YES, NO], NO, NO),
+            (&[YES, None], None, None),
+            (&[None, NO], NO, NO),
+            // Nobody has seen what this one asks.
+            (&[None, YES], None, None),
+            (&[NO, YES], NO, NO),
+            (&[YES, NO, YES], NO, NO),
+            (&[YES, None, YES], None, None),
+            // To take back a no is no yes.
+            (&[NO, None], NO, NO),
+            (&[YES, NO, None], NO, NO),
+            // Nobody has asked anything in there since the no.
+            (&[YES, NO, YES, None], NO, None),
+        ] {
+            for (looks, expected) in [(true, open), (false, closed)] {
+                let mut all = InRuns::default();
+                all.hear_agent(said(words[0]), at(1));
+                let mut in_run = InRun {
+                    of_agent: said(words[0]),
+                    again: all.again.map(|again| again.at),
+                    ..InRun::default()
+                };
+                for on in &words[1..] {
+                    // Also if the clock has stopped.
+                    all.hear_agent(said(*on), at(1));
+                    if looks {
+                        in_run.hear(all.again);
+                    }
+                }
+                let marks = Marks {
+                    allow_all_in_run: Some(in_run),
+                    ..run(None, None)
+                };
+                let allow_all = all;
+                let kind = Kind::Repeating;
+                let found = counts(&marks, Some(Runs { allow_all, kind }));
+                assert_eq!(found, (expected, expected, false), "{words:?} {looks}");
+            }
         }
     }
 

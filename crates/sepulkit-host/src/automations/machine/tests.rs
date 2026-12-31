@@ -510,10 +510,7 @@ impl World {
         for action in actions {
             let is_real = !matches!(
                 action,
-                Action::GiveUp(..)
-                    | Action::AskAgain(..)
-                    | Action::TidyUp { .. }
-                    | Action::Forget { .. }
+                Action::GiveUp(..) | Action::TidyUp { .. } | Action::Forget { .. }
             );
             let heard = self.carry_out(action);
             if is_real && self.dies_now(Death::AfterDoing) {
@@ -662,10 +659,7 @@ impl World {
                 };
                 self.how_is(&run).into_iter().filter(is_theirs).collect()
             }
-            action @ (Action::GiveUp(..)
-            | Action::AskAgain(..)
-            | Action::TidyUp { .. }
-            | Action::Forget { .. }) => {
+            action @ (Action::GiveUp(..) | Action::TidyUp { .. } | Action::Forget { .. }) => {
                 self.tidied.push(action);
                 Vec::new()
             }
@@ -4194,6 +4188,17 @@ fn what_was_said_about_its_runs_outlasts_it() {
     assert_eq!(world.host.gone.said.len(), MOST_GONE);
     let left = ["yes", "no", "taken back"].map(|id| known(&world, id));
     assert_eq!(left, [None, Some((no, true)), None]);
+
+    // The same if they've wanted to be asked again where its agent works.
+    add_by_agent(&mut world, "theirs", yes);
+    allow_there(&mut world, no, None);
+    world.tell(Event::Remove("theirs".into())).unwrap();
+    for index in 0..=MOST_GONE {
+        add_and_remove(&mut world, &format!("more {index}"), &[yes]);
+    }
+    let all = world.host.gone.said.iter();
+    let kept: Vec<_> = all.filter(|(_, all)| all.again.is_some()).collect();
+    assert!(matches!(&kept[..], [(id, _)] if id == "theirs"), "{kept:?}");
 }
 
 /// As long as they've said nothing about its runs, the next one takes along what counts where its agent works.
@@ -4215,42 +4220,16 @@ fn the_next_run_goes_by_what_counts_where_its_agent_works() {
     assert_eq!(next(&world, "a"), no);
 }
 
-/// Whoever wants to be asked again there doesn't want the run to go on without that either. A yes is only for the next
-/// one, because nobody has seen what this one asks.
-#[test]
-fn only_a_no_also_counts_for_the_run_that_is_at_work() {
-    let mut world = World::new("2027-01-04T12:30:00+01:00[Europe/Berlin]");
-    add_by_agent(&mut world, "a", Some(true));
-    let hears = |world: &mut World, on: Option<bool>| {
-        let event = Event::SaidByAgent {
-            session: AGENT.into(),
-            said: said(on),
-            runs_of: None,
-        };
-        world.host.step(world.now, event).unwrap()
-    };
-    let run = due(&mut world, "2027-01-04T13:00");
-    // It looks there itself when it begins.
-    assert_eq!(hears(&mut world, Some(false)), []);
-    hear(&mut world, run, News::Given(None));
-    let ask_again = Action::AskAgain("a".into(), run);
-    for (on, expected) in [
-        (Some(true), vec![]),
-        (Some(false), vec![ask_again.clone()]),
-        (None, vec![ask_again]),
-    ] {
-        assert_eq!(hears(&mut world, on), expected, "{on:?}");
-    }
-    hear(&mut world, run, ended(End::Completed));
-    assert_eq!(hears(&mut world, None), []);
-}
-
-/// An agent that works for a run of "a" has set up "b". What the user says about all runs of "a" counts where this agent
-/// works. So somebody has to look there once more what the next run of "b" goes by.
+/// An agent that works for a run of "a" has set up "b". What the user says about all runs of "a", or that they want to be
+/// asked again where that one comes from, counts where this agent works. So somebody has to look there once more.
 #[test]
 fn a_word_about_all_runs_also_counts_where_their_agents_work() {
     let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
-    world.add("every hour");
+    let first = "ahp-session:/first";
+    let from = Some(first.to_owned());
+    let new = world.new_one("a", "every hour", |_| {});
+    let new = Event::Add(Box::new(New { from, ..new }));
+    world.tell(new).unwrap();
     add_by_agent(&mut world, "b", None);
     allow_there(&mut world, None, Some("a"));
     let mut agents = |change: &dyn Fn(&mut World)| {
@@ -4262,6 +4241,16 @@ fn a_word_about_all_runs_also_counts_where_their_agents_work() {
         let found = agents(&|world| allow(world, "a", on).unwrap());
         assert_eq!(found, BTreeSet::from([AGENT.to_owned()]), "{on:?}");
     }
+    let found = agents(&|world| {
+        let (session, said, runs_of) = (first.into(), said(Some(false)), None);
+        let event = Event::SaidByAgent {
+            session,
+            said,
+            runs_of,
+        };
+        world.tell(event).unwrap();
+    });
+    assert_eq!(found, BTreeSet::from([AGENT.to_owned()]));
     // It's still what they've said about the sessions of these.
     let found = agents(&|world| world.tell(Event::Remove("a".into())).unwrap());
     assert_eq!(found, BTreeSet::new());
