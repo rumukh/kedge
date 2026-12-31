@@ -1,5 +1,5 @@
 // Expect TooSlow.
-import { panel, text } from "kedge";
+import { panel, text } from "sepulkit";
 
 while (true) {}
 

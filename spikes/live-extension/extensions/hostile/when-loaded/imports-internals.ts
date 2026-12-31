@@ -1,8 +1,8 @@
 // Expect Threw. The type check cannot see this one.
-import { panel, text } from "kedge";
+import { panel, text } from "sepulkit";
 
 const load = new Function("name", "return import(name)") as (name: string) => Promise<unknown>;
-await load("kedge:internal");
+await load("sepulkit:internal");
 
 export default panel({
   title: "Hostile",

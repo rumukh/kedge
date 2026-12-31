@@ -1,5 +1,5 @@
 // Expect TooSlow. The log keeps only the first lines.
-import { button, column, panel, text } from "kedge";
+import { button, column, panel, text } from "sepulkit";
 
 export default panel({
   title: "Hostile",

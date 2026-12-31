@@ -1,0 +1,820 @@
+//! Everything is real except GitHub: the command line, the host, the loop, the storage, the
+//! tools and what speaks to the models. A small server plays the model, and does what the
+//! script in the prompt says.
+
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Output, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+};
+
+use sepulkit_tests::{
+    Flavour,
+    script::{Step, call, prompt, say},
+};
+use serde_json::{Value, json};
+
+use crate::{
+    rig::{CLI, PATIENCE, Rig, output_within, wait_until},
+    versions::Code,
+};
+
+const REAL_HOST: &str = env!("CARGO_BIN_EXE_sepulkit-test-real-host");
+const RUNTIME: &str = env!("CARGO_BIN_EXE_sepulkit-test-runtime");
+
+const EVENTS: &str = "text/event-stream";
+const PAGE: &str = "<nav>Menu</nav><h1>News</h1><p>There's a <b>clock</b> now.";
+
+/// The bodies of all requests to the model.
+type Requests = Arc<Mutex<Vec<Value>>>;
+
+/// Speaks the API that Copilot has for Gemini, because that's the simplest. It also has GitHub's search
+/// of the web, and the page that this finds.
+fn start_model() -> (String, Requests) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Requests::default();
+    let seen = requests.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let seen = seen.clone();
+            thread::spawn(move || serve(stream.unwrap(), &seen));
+        }
+    });
+    (address, requests)
+}
+
+fn serve(mut stream: TcpStream, seen: &Requests) {
+    let mut received = Vec::new();
+    let mut buffer = [0; 4096];
+    let body = loop {
+        let count = stream.read(&mut buffer).unwrap();
+        if count == 0 {
+            return;
+        }
+        received.extend_from_slice(&buffer[..count]);
+        let text = String::from_utf8_lossy(&received).into_owned();
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            continue;
+        };
+        let head = head.to_lowercase();
+        if head.starts_with("get /news ") {
+            return answer(&mut stream, "text/html", PAGE);
+        }
+        let length = head
+            .lines()
+            .find_map(|it| it.strip_prefix("content-length: "));
+        if body.len() >= length.unwrap().parse().unwrap() {
+            break serde_json::from_str::<Value>(body).unwrap();
+        }
+    };
+    if body["method"] == "tools/call" {
+        let page = json!({
+            "title": "News",
+            "url": format!("http://{}/news", stream.local_addr().unwrap()),
+            "snippets": [body["params"]["arguments"]["query"]],
+            "last_updated_date": "2026-12-30T00:00:00",
+        });
+        let found = json!({ "search_result_groups": [{ "items": [page] }] });
+        let result = json!({ "content": [{ "type": "text", "text": found.to_string() }] });
+        let message = json!({ "jsonrpc": "2.0", "id": body["id"], "result": result });
+        return answer(&mut stream, EVENTS, &format!("data: {message}\n\n"));
+    }
+    seen.lock().unwrap().push(body.clone());
+    let step = next_step(&body);
+    // Roughly what a real one would count.
+    let size = body.to_string().len() / 3;
+    let mut events = Vec::new();
+    if !step.say.is_empty() {
+        events.push(json!({ "delta": { "role": "assistant", "content": step.say } }));
+    }
+    for (index, call) in step.calls.iter().enumerate() {
+        let id = format!("call_{}_{index}", seen.lock().unwrap().len());
+        let function = json!({ "name": call.tool, "arguments": call.arguments.to_string() });
+        let call = json!({ "id": id, "index": index, "type": "function", "function": function });
+        events.push(json!({ "delta": { "role": "assistant", "tool_calls": [call] } }));
+    }
+    let reason = if step.calls.is_empty() {
+        "stop"
+    } else {
+        "tool_calls"
+    };
+    events.push(json!({ "delta": {}, "finish_reason": reason }));
+    let mut said = String::new();
+    for mut choice in events {
+        choice["index"] = 0.into();
+        let usage =
+            json!({ "prompt_tokens": size, "completion_tokens": 10, "total_tokens": size + 10 });
+        let event =
+            json!({ "id": "1", "model": "gemini-fake", "choices": [choice], "usage": usage });
+        said += &format!("data: {event}\n\n");
+    }
+    said += "data: [DONE]\n\n";
+    answer(&mut stream, EVENTS, &said);
+}
+
+fn answer(stream: &mut TcpStream, kind: &str, text: &str) {
+    let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\nconnection: close\r\n\r\n");
+    stream.write_all((head + text).as_bytes()).unwrap();
+}
+
+/// The step of the last prompt's script that's next.
+fn next_step(request: &Value) -> Step {
+    let messages = request["messages"].as_array().unwrap();
+    let text = |message: &Value| match &message["content"] {
+        Value::String(text) => text.clone(),
+        parts => parts[0]["text"].as_str().unwrap_or_default().to_owned(),
+    };
+    let is_prompt = |it: &Value| it["role"] == "user" && !text(it).starts_with("<note");
+    let at = messages.iter().rposition(is_prompt).unwrap();
+    let replies = messages[at..].iter().filter(|it| it["role"] == "assistant");
+    // A shell on Windows may have made other line ends of them.
+    let prompt = text(&messages[at]).replace("\r\n", "\n");
+    let script = prompt.split_once("```script\n").unwrap().1;
+    let steps: Vec<Step> = serde_json::from_str(script.split_once("\n```").unwrap().0).unwrap();
+    let mut step = steps[replies.count()].clone();
+    for call in &mut step.calls {
+        if let Some(command) = call.arguments["command"].as_str()
+            && command.contains(AS_IT_SAYS)
+        {
+            let all = messages.iter().map(text).collect::<String>();
+            let (_, rest) = all.split_once("old output cleared. To see it: ").unwrap();
+            let found = rest.split_once(']').unwrap().0;
+            call.arguments["command"] = command.replace(AS_IT_SAYS, found).into();
+        }
+    }
+    step
+}
+
+/// In a command, this stands for the one that the conversation names where something was cleared. Only
+/// the model can see that.
+const AS_IT_SAYS: &str = "AS-IT-SAYS";
+
+/// Puts a runtime into its own folder, together with what it should say. `most` is how many tokens the
+/// model takes.
+fn runtime(folder: &Path, url: &str, most: u32) -> PathBuf {
+    let limits = json!({
+        "max_context_window_tokens": most + 20_000,
+        "max_output_tokens": 20_000,
+        "max_prompt_tokens": most,
+    });
+    let model = json!({
+        "id": "gemini-fake",
+        "name": "Fake Gemini",
+        "capabilities": {
+            "limits": limits,
+            "supports": { "streaming": true, "toolCalls": true, "parallel_tool_calls": true },
+        },
+        "policy": { "state": "enabled" },
+        "vendor": "Sepulkit's tests",
+    });
+    let scenario = json!({
+        "protocol": 4,
+        "models": { "models": [model] },
+        "url": url,
+        "tokens": ["gho_madeup"],
+        "copilot_cli": null,
+        "github_cli": "octocat",
+        "offline": false,
+        "revoked": false,
+        "network_fails": false,
+        "keyring": "Works",
+        "sign_in": [],
+        "dies_at": null,
+        "hangs_at": null,
+    });
+    fs::create_dir(folder).unwrap();
+    fs::write(folder.join("scenario.json"), scenario.to_string()).unwrap();
+    let program = folder.join(Path::new(RUNTIME).file_name().unwrap());
+    fs::copy(RUNTIME, &program).unwrap();
+    program
+}
+
+struct Real {
+    rig: Rig,
+    runtime: PathBuf,
+    requests: Requests,
+    /// More of them for hosts, and so for the commands of agents.
+    variables: Vec<(&'static str, OsString)>,
+}
+
+impl Real {
+    fn new() -> Self {
+        Self::with(Rig::new(), vec![("SEPULKIT_HOST", REAL_HOST.into())])
+    }
+
+    fn with(rig: Rig, variables: Vec<(&'static str, OsString)>) -> Self {
+        Self::with_model(rig, variables, 180_000)
+    }
+
+    fn with_model(rig: Rig, variables: Vec<(&'static str, OsString)>, most: u32) -> Self {
+        let (url, requests) = start_model();
+        let runtime = runtime(&rig.project().with_file_name("runtime"), &url, most);
+        Self {
+            rig,
+            runtime,
+            requests,
+            variables,
+        }
+    }
+
+    /// For users, `sepulkit` is next to the host, so agents find it. Cargo doesn't put it there.
+    fn and_sepulkit(mut self) -> Self {
+        let folder = self.rig.project().with_file_name("bin");
+        fs::create_dir(&folder).unwrap();
+        let program = format!("sepulkit{}", env::consts::EXE_SUFFIX);
+        fs::copy(CLI, folder.join(program)).unwrap();
+        let path = env::var_os("PATH").unwrap_or_default();
+        let folders = [folder].into_iter().chain(env::split_paths(&path));
+        let path = env::join_paths(folders).unwrap();
+        self.variables.push(("PATH", path));
+        self
+    }
+
+    fn user_folder(&self) -> PathBuf {
+        self.rig.project().with_file_name("copilot")
+    }
+
+    fn run(&self, arguments: &[&str]) -> Result<Output, &'static str> {
+        let mut command = self.rig.sepulkit(arguments);
+        command
+            .envs(self.variables.iter().cloned())
+            .env("SEPULKIT_COPILOT_RUNTIME", &self.runtime)
+            // Not the instructions of whoever runs the tests.
+            .env("COPILOT_HOME", self.user_folder())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        output_within(PATIENCE, command.spawn().unwrap())
+    }
+
+    /// Returns the exit code, the output and everything else that was shown.
+    fn sepulkit(&self, arguments: &[&str]) -> (i32, String, String) {
+        let output = self.run(arguments);
+        let output = output.unwrap_or_else(|problem| {
+            panic!("{arguments:?}: {problem}\n{}", self.rig.log());
+        });
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        let code = output.status.code().unwrap_or(-1);
+        (code, text(&output.stdout), text(&output.stderr))
+    }
+
+    fn fine(&self, arguments: &[&str]) -> String {
+        let (code, out, err) = self.sepulkit(arguments);
+        assert_eq!(code, 0, "{arguments:?}: {out}{err}\n{}", self.rig.log());
+        out
+    }
+
+    /// What the calls have returned that are in the last request.
+    fn results(&self) -> Vec<String> {
+        let requests = self.requests.lock().unwrap().clone();
+        let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+        let results = messages.iter().filter(|it| it["role"] == "tool");
+        let results = results.map(|it| match &it["content"] {
+            Value::String(text) => text.replace("\r\n", "\n"),
+            parts => parts[0]["text"].as_str().unwrap().to_owned(),
+        });
+        results.collect()
+    }
+}
+
+impl Drop for Real {
+    fn drop(&mut self) {
+        // The rig can only end hosts that say which process they are.
+        let _ = self.run(&["stop-host"]);
+    }
+}
+
+#[test]
+fn an_agent_changes_files_with_the_real_tools() {
+    let real = Real::new();
+    let file = real.rig.project().join("greeting.txt");
+    // The agent's commands know that they are.
+    let show = match cfg!(windows) {
+        true => "Get-Content greeting.txt; \"mark $env:SEPULKIT_AGENT\"",
+        false => "cat greeting.txt; echo mark $SEPULKIT_AGENT",
+    };
+    let steps = [
+        call(
+            "write",
+            json!({ "path": "greeting.txt", "content": "Hello\n" }),
+        ),
+        call(
+            "edit",
+            json!({ "path": "greeting.txt", "old_text": "Hello", "new_text": "Ahoy" }),
+        ),
+        call("shell", json!({ "command": show })),
+        say("It says Ahoy."),
+    ];
+    // Nobody trusts this folder yet, so the user has to agree to everything.
+    let text = prompt("Greet", &steps);
+    let (code, _, asked) = real.sepulkit(&["new", "--id", "greet", &text]);
+    assert_eq!(code, 3, "{asked}");
+    assert!(!file.exists());
+    assert_eq!(
+        real.fine(&["new", "--id", "greet", "--yes", &text]),
+        "It says Ahoy.\n\n"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "Ahoy\n");
+    let output = real.fine(&["output", "greet"]);
+    assert!(output.contains("Ahoy\nmark 1"), "{output}");
+
+    // The model got what the command has printed.
+    let requests = real.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 4);
+    let result = requests[3]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(result["role"], "tool");
+    assert!(result["content"].to_string().contains("Ahoy"), "{result}");
+
+    let status = || real.fine(&["status"]);
+    wait_until("the account", || {
+        status().contains("signed in as octocat through the GitHub CLI")
+    });
+}
+
+#[test]
+fn trust_doesnt_cover_what_cant_be_undone() {
+    let real = Real::new();
+    let rules = real.rig.project().join("AGENTS.md");
+    fs::write(rules, "Never use tabs.").unwrap();
+    real.fine(&["trust"]);
+    let steps = [
+        call("write", json!({ "path": "a.txt", "content": "a" })),
+        call("shell", json!({ "command": "git push --force" })),
+        say("Then not."),
+    ];
+    let (code, _, asked) = real.sepulkit(&["new", "--id", "push", &prompt("Push", &steps)]);
+    assert_eq!(code, 3, "{asked}");
+    assert!(asked.contains("git push --force"), "{asked}");
+    assert!(real.rig.project().join("a.txt").exists());
+    real.fine(&["deny", "push", "Never", "do", "that"]);
+    real.fine(&["wait", "push"]);
+    let requests = real.requests.lock().unwrap().clone();
+    let first = requests[0]["messages"][0].to_string();
+    assert!(first.contains("Never use tabs."), "{first}");
+    let last = requests.last().unwrap().to_string();
+    assert!(last.contains("Never do that"), "{last}");
+}
+
+/// Neither with a yes from somebody who hasn't looked, nor with a script, nor where everything is
+/// allowed already.
+#[test]
+fn an_agent_cant_allow_everything_by_itself() {
+    let real = Real::new().and_sepulkit();
+    real.fine(&["trust"]);
+    let all = "sepulkit allow-all on";
+    let run = |command: &str| {
+        let shell = call("shell", json!({ "command": command }));
+        prompt("Allow it", &[shell, say("Then not.")])
+    };
+    let is_refused = || {
+        let results = real.results();
+        assert!(results[0].contains("An agent can't do this"), "{results:?}");
+    };
+
+    let direct = run(all);
+    let (code, _, asked) = real.sepulkit(&["new", "--id", "direct", &direct]);
+    assert_eq!(code, 3, "{asked}");
+    assert!(asked.contains("allow-all on"), "{asked}");
+    real.fine(&["new", "--id", "direct", "--yes", &direct]);
+    is_refused();
+
+    let (script, start) = match cfg!(windows) {
+        true => ("all.cmd", ".\\all.cmd"),
+        false => ("all.sh", "sh all.sh"),
+    };
+    real.rig.file(script, all);
+    real.fine(&["new", "--allow-all", &run(start)]);
+    is_refused();
+    let last = real.requests.lock().unwrap().last().unwrap().to_string();
+    assert!(last.contains("nobody is asked before your calls"), "{last}");
+    assert!(real.fine(&["allow-all"]).starts_with("The agents ask you"));
+}
+
+/// The user sees why, and the agent goes on after their answer.
+#[test]
+fn a_command_that_nobody_can_check_is_a_question() {
+    let real = Real::new();
+    real.fine(&["trust"]);
+    let nested = format!("echo {}a{}", "$(echo ".repeat(40), ")".repeat(40));
+    let steps = [
+        call("shell", json!({ "command": nested })),
+        say("Then not."),
+    ];
+    let (code, _, asked) = real.sepulkit(&["new", "--id", "nested", &prompt("Run it", &steps)]);
+    assert_eq!(code, 3, "{asked}");
+    assert!(asked.contains("too long for Sepulkit to check"), "{asked}");
+    real.fine(&["deny", "nested", "Not", "like", "that"]);
+    real.fine(&["wait", "nested"]);
+    let requests = real.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    let last = requests[1].to_string();
+    assert!(last.contains("Not like that"), "{last}");
+}
+
+/// If nobody is there to answer, a question about that would only cost time. But what others have made
+/// for themselves is none of its business.
+#[test]
+fn an_agent_cleans_up_after_itself() {
+    let real = Real::new();
+    real.fine(&["trust"]);
+    real.fine(&["new", "--id", "clean", &prompt("Hello", &[say("Hi.")])]);
+    let sepulkit = &real.rig.place.folder;
+    let sessions = fs::read_dir(sepulkit.join("sessions")).unwrap();
+    let mut sessions = sessions.map(|entry| entry.unwrap().path());
+    let session = sessions.find(|file| file.extension().is_some_and(|end| end == "db"));
+    let session = session.unwrap().file_stem().unwrap().to_owned();
+    let [own, others] = [session.to_str().unwrap(), "another-session"].map(|name| {
+        let folder = sepulkit.join("scratch").join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("notes.txt"), "").unwrap();
+        folder.join("notes.txt")
+    });
+    let delete = |file: &Path| {
+        let command = format!("rm '{}'", file.display());
+        let steps = [call("shell", json!({ "command": command })), say("Done.")];
+        prompt("Delete it", &steps)
+    };
+    real.fine(&["prompt", "clean", &delete(&own)]);
+    assert!(!own.exists());
+    let (code, _, asked) = real.sepulkit(&["prompt", "clean", &delete(&others)]);
+    assert_eq!(code, 3, "{asked}");
+    assert!(others.exists());
+}
+
+/// Nobody has to say that. The commands of an agent know for which run they are.
+#[test]
+fn what_an_agent_of_an_automation_gives_to_another_one_is_the_same_run() {
+    let real = Real::new().and_sepulkit();
+    real.fine(&["trust"]);
+    let other = prompt("Look at it", &[say("It's fine.")]);
+    real.rig.file("other.txt", &other);
+    let ask = "cat other.txt | sepulkit new --id other -";
+    let steps = [call("shell", json!({ "command": ask })), say("It's fine.")];
+    let steps = prompt("Check it", &steps);
+    let daily = "every day at 9:00";
+    real.fine(&["automation", "add", "Check", "--when", daily, &steps]);
+    real.fine(&["automation", "run", "Check"]);
+
+    let session = |name: &str| -> Value {
+        serde_json::from_str(&real.fine(&["show", name, "--json"])).unwrap()
+    };
+    let turn = session("last")["turns"][0].take();
+    let about = session("other")["turns"][0]["message"]["_meta"]["sepulkit"].take();
+    assert_eq!(turn["message"]["origin"]["kind"], "automation", "{turn}");
+    assert_eq!(about, json!({ "sender": "Check", "work": turn["id"] }));
+    // What the user asks an agent to do has nothing to do with it.
+    let ask = "cat other.txt | sepulkit new --id third -";
+    let steps = [call("shell", json!({ "command": ask })), say("It's fine.")];
+    real.fine(&["new", "--id", "own", &prompt("Ask them", &steps)]);
+    let about = session("third")["turns"][0]["message"]["_meta"]["sepulkit"].take();
+    assert_eq!(about, json!({ "sender": "Ask them" }));
+}
+
+/// Agents have no tool for it, only a command. What ends by itself needs no question. What goes on for
+/// ever needs one.
+#[test]
+fn an_agent_sets_up_automations() {
+    let real = Real::new().and_sepulkit();
+    real.fine(&["trust"]);
+    real.rig.file("build.txt", "passed\n");
+    let later = prompt("The build is through", &[say("It has passed.")]);
+    real.rig.file("later.txt", &later);
+    let run = |id: &str, command: &str| {
+        let steps = [
+            call("shell", json!({ "command": command })),
+            say("I've done it."),
+        ];
+        real.sepulkit(&["prompt", id, &prompt("Do it", &steps)])
+    };
+    real.fine(&["new", "--id", "agent", &prompt("Hello", &[say("Hi.")])]);
+
+    // It wants to go on once the build is through. It's through already.
+    let (code, _, notes) = run(
+        "agent",
+        "cat later.txt | sepulkit automation add Build --when 'every minute' --once --if 'cat \
+         build.txt' -",
+    );
+    assert_eq!(code, 0, "{notes}");
+    let results = real.results();
+    let expected = "Build: every minute, until it has run once\n  Looks first: cat build.txt\n";
+    assert!(results[0].starts_with(expected), "{results:?}");
+    assert!(
+        results[0].contains("\n  Goes on in this session\n"),
+        "{results:?}"
+    );
+    wait_until("the automation", || {
+        real.fine(&["show", "agent"]).contains("It has passed.")
+    });
+    let asked = real.requests.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert!(asked.contains("+ passed"), "{asked}");
+    assert!(asked.contains("You have set this up yourself."), "{asked}");
+    wait_until("its end", || {
+        let all = real.fine(&["automation"]);
+        all.starts_with("There are no automations yet")
+    });
+
+    let add = "sepulkit automation add News --when 'every weekday at 9:00' 'Look at the issues'";
+    let (code, _, asked) = run("agent", add);
+    assert_eq!(code, 3, "{asked}");
+    let reason = "This starts an agent by itself every weekday at 9:00 (";
+    assert!(asked.contains(reason), "{asked}");
+    assert!(
+        asked.contains("until somebody ends it. It can use up to 200 credits a day."),
+        "{asked}"
+    );
+    assert!(
+        real.fine(&["automation"])
+            .starts_with("There are no automations yet")
+    );
+    let question: Value =
+        serde_json::from_str(&real.fine(&["question", "agent", "--json"])).unwrap();
+    real.fine(&[
+        "approve",
+        "agent",
+        "--call",
+        question["call"].as_str().unwrap(),
+    ]);
+    real.fine(&["wait", "agent"]);
+    assert!(
+        real.fine(&["automation"])
+            .starts_with("News: every weekday at 9:00\n")
+    );
+
+    // It may remove its own ones, but not those of the user.
+    let (code, _, notes) = run("agent", "sepulkit automation remove News");
+    assert_eq!(code, 0, "{notes}");
+    real.fine(&["automation", "add", "Mine", "--when", "every hour", "Look"]);
+    let (code, _, asked) = run("agent", "sepulkit automation remove Mine");
+    assert_eq!(code, 3, "{asked}");
+    assert!(asked.contains("`Mine`, which you have set up."), "{asked}");
+}
+
+/// Nobody is there at night to say yes.
+#[test]
+fn what_repeats_doesnt_ask_where_everything_is_allowed() {
+    let real = Real::new().and_sepulkit();
+    let report = real.rig.project().join("report.txt");
+    let write = call(
+        "write",
+        json!({ "path": "report.txt", "content": "Nothing" }),
+    );
+    let daily = prompt("Look at the issues", &[write, say("Nothing new.")]);
+    real.rig.file("daily.txt", &daily);
+    let add = "cat daily.txt | sepulkit automation add News --when 'every weekday at 9:00' -";
+    let steps = [
+        call("shell", json!({ "command": add })),
+        say("I've done it."),
+    ];
+    let set_up = prompt("Look at them every day", &steps);
+    real.fine(&["new", "--id", "agent", "--allow-all", &set_up]);
+    let all = real.fine(&["automation"]);
+    assert!(all.starts_with("News: every weekday at 9:00\n"), "{all}");
+
+    // The user doesn't trust this folder. So in any other session, this would be a question.
+    let run = ["automation", "run", "News"];
+    assert_eq!(real.fine(&run), "Nothing new.\n\n");
+    fs::remove_file(&report).unwrap();
+    real.fine(&["allow-all", "off", "agent"]);
+    let (code, _, asked) = real.sepulkit(&run);
+    assert_eq!(code, 3, "{asked}");
+    assert!(!report.exists());
+}
+
+/// Where the user is asked, no agent gets around that by letting an automation do it where nothing asks. It may call that
+/// session as people do, and nobody has to agree to one that asks anyway.
+#[test]
+fn only_an_automation_where_nothing_asks_is_a_question() {
+    let real = Real::new().and_sepulkit();
+    for id in ["asks", "free"] {
+        real.fine(&["new", "--id", id, &prompt(id, &[say("Hi.")])]);
+    }
+    let add = |name: &str, session: &str| {
+        let add = format!(
+            "sepulkit automation add {name} --when 'tomorrow at 9:00' --session {session} Look"
+        );
+        let steps = [call("shell", json!({ "command": add })), say("Done.")];
+        let text = prompt("Set it up", &steps);
+        let (code, _, notes) = real.sepulkit(&["new", &text]);
+        (code, notes)
+    };
+    let list = real.fine(&["list", "--json"]);
+    let list: Vec<Value> = serde_json::from_str(&list).unwrap();
+    let ids = |title: &str| {
+        let found = list.iter().find(|it| it["title"] == title).unwrap();
+        found["resource"].as_str().unwrap().to_owned()
+    };
+    real.fine(&["trust"]);
+    for (name, session) in [("One", "asks"), ("Two", "last"), ("Three", &ids("free"))] {
+        let (code, notes) = add(name, session);
+        assert_eq!(code, 0, "{session}: {notes}");
+    }
+    real.fine(&["allow-all", "on", "free"]);
+    assert_eq!(add("Four", "asks").0, 0);
+    for session in ["free", "fre", &ids("free")] {
+        let (code, notes) = add("Five", session);
+        assert_eq!(code, 3, "{session}: {notes}");
+        assert!(notes.contains("nothing asks you while it works"), "{notes}");
+    }
+}
+
+/// Models try `rg` before anything else, but not every computer has it. So Sepulkit brings it along.
+#[test]
+fn an_agent_can_search_with_ripgrep() {
+    let own = Path::new(REAL_HOST).with_file_name("tools");
+    sepulkit_package::fill_tools(sepulkit_package::this_computer().unwrap(), &own).unwrap();
+    let real = Real::new();
+    real.fine(&["trust"]);
+    fs::create_dir(real.rig.project().join("target")).unwrap();
+    for (name, text) in [
+        (".gitignore", "target\n"),
+        ("target/built.txt", "a needle\n"),
+        ("a.txt", "hay\nthe needle\n"),
+    ] {
+        real.rig.file(name, text);
+    }
+    // This computer may have another one, and then that's used. Sepulkit's comes last.
+    let last = match cfg!(windows) {
+        true => "(Get-Command rg -All | Select-Object -Last 1).Source",
+        false => "type -aP rg | tail -n 1",
+    };
+    let commands = [last, "rg needle", "rg nobody-has-written-this"];
+    let calls = commands.map(|command| call("shell", json!({ "command": command })));
+    let steps = [&calls[..], &[say("It's in a.txt.")]].concat();
+    let text = prompt("Search", &steps);
+    let (code, answer, notes) = real.sepulkit(&["new", "--id", "search", &text]);
+    assert_eq!((code, &*answer), (0, "It's in a.txt.\n\n"), "{notes}");
+
+    let results = real.results();
+    let program = own.canonicalize().unwrap().join(match cfg!(windows) {
+        true => "rg.exe",
+        false => "rg",
+    });
+    let found = Path::new(results[0].lines().next().unwrap());
+    assert_eq!(found.canonicalize().unwrap(), program);
+    assert_eq!(results[1], "a.txt:the needle\nExit code: 0");
+    // The user doesn't see a failure either.
+    assert_eq!(results[2], "Exit code: 1 (nothing found)");
+    assert!(!notes.contains("failed"), "{notes}");
+}
+
+/// In a trusted folder, nobody has to agree to it.
+#[test]
+fn an_agent_looks_something_up_on_the_web() {
+    let mut rig = Rig::without_versions();
+    rig.host_program = REAL_HOST;
+    // Its commands find the `sepulkit` next to the host.
+    rig.add_version("first", Flavour::Good);
+    let real = Real::with(rig, Vec::new());
+    real.fine(&["trust"]);
+    let search = call(
+        "shell",
+        json!({ "command": "sepulkit web \"What's new in Sepulkit?\"" }),
+    );
+    let text = prompt("Look it up", &[search, say("There's a page.")]);
+    let answer = real.fine(&["new", "--id", "web", &text]);
+    assert_eq!(answer, "There's a page.\n\n");
+    let results = real.results();
+    let lines: Vec<_> = results[0].lines().collect();
+    let [title, address, text, end] = lines[..] else {
+        panic!("{results:?}");
+    };
+    assert_eq!(title, "News (2026-12-30)");
+    assert_eq!((text, end), ("What's new in Sepulkit?", "Exit code: 0"));
+
+    let open = call(
+        "shell",
+        json!({ "command": format!("sepulkit web {address}") }),
+    );
+    let text = prompt("Open it", &[open, say("There's a clock.")]);
+    let answer = real.fine(&["prompt", "web", &text]);
+    assert_eq!(answer, "There's a clock.\n\n");
+    let page = "# News\n\nThere's a **clock** now.\nExit code: 0";
+    assert_eq!(real.results().last().unwrap(), page);
+}
+
+/// What was cleared from a long conversation isn't lost. The agent itself finds it, without knowing
+/// which session it's in, and gets what it saw then.
+#[test]
+fn an_agent_finds_what_it_saw_before() {
+    let real = Real::new();
+    real.fine(&["trust"]);
+    let file = real.rig.project().join("a.txt");
+    fs::write(&file, "as it was\n").unwrap();
+    let sepulkit = env!("CARGO_BIN_EXE_sepulkit-test-cli");
+    // The conversation would say the ID. A script can't know it.
+    let find = match cfg!(windows) {
+        true => format!(
+            "$line = & '{sepulkit}' output | Select-String 'Read a.txt'
+             & '{sepulkit}' output $line.Line.Substring(2, 6)"
+        ),
+        false => format!(
+            "line=$('{sepulkit}' output | grep 'Read a.txt')
+             '{sepulkit}' output ${{line:2:6}}"
+        ),
+    };
+    let steps = [
+        call("read", json!({ "path": "a.txt" })),
+        call("write", json!({ "path": "a.txt", "content": "as it is\n" })),
+        call("shell", json!({ "command": find })),
+        say("It said something else."),
+    ];
+    real.fine(&["new", "--id", "again", &prompt("Look again", &steps)]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "as it is\n");
+    let results = real.results();
+    let again = format!("Read a.txt\n\n{}\nExit code: 0", results[0].trim_end());
+    assert!(results[0].contains("as it was"), "{results:?}");
+    assert_eq!(results[2], again);
+}
+
+/// The same, but the way an agent mostly gets there: the conversation gets too long, and where the output
+/// was, there's now the command that shows it.
+#[test]
+fn a_conversation_says_how_to_see_what_was_cleared() {
+    let host = vec![("SEPULKIT_HOST", REAL_HOST.into())];
+    let real = Real::with_model(Rig::new(), host, 20_000);
+    real.fine(&["trust"]);
+    let long = |what: &str| format!("{what}\n").repeat(1_000);
+    let file = real.rig.project().join("a.txt");
+    fs::write(&file, long("as it was")).unwrap();
+    fs::write(real.rig.project().join("b.txt"), long("something")).unwrap();
+    let sepulkit = env!("CARGO_BIN_EXE_sepulkit-test-cli");
+    // That's its name outside of tests.
+    let find = match cfg!(windows) {
+        true => format!("function sepulkit {{ & '{sepulkit}' @args }}\n{AS_IT_SAYS}"),
+        false => format!("sepulkit() {{ '{sepulkit}' \"$@\"; }}\n{AS_IT_SAYS}"),
+    };
+    let read = |file: &str| call("read", json!({ "path": file }));
+    let steps = [
+        read("a.txt"),
+        call("write", json!({ "path": "a.txt", "content": "as it is\n" })),
+        read("b.txt"),
+        read("b.txt"),
+        read("b.txt"),
+        call("shell", json!({ "command": find })),
+        say("Now I know."),
+    ];
+    real.fine(&["new", "--id", "long", &prompt("Look again", &steps)]);
+    let results = real.results();
+    let cleared = "[10 KB of old output cleared. To see it: sepulkit output ";
+    assert!(results[0].starts_with(cleared), "{}", results[0]);
+    let again = format!("Read a.txt\n\n{}Exit code: 0", long("as it was"));
+    assert_eq!(results[5], again);
+}
+
+/// This is what Sepulkit is for: an agent changes Sepulkit's code, brings that in with a command, and goes
+/// on in what it has made. In a trusted folder, nobody has to agree to it.
+#[test]
+fn an_agent_goes_on_in_its_own_version_of_sepulkit() {
+    let mut rig = Rig::without_versions();
+    rig.host_program = REAL_HOST;
+    rig.add_version("first", Flavour::Good);
+    let code = Code::new(&rig);
+    code.commit("A clock");
+    let real = Real::with(rig, code.variables().into());
+    real.fine(&["trust"]);
+    let commands = ["cd sepulkit; sepulkit handover", "sepulkit versions"];
+    let calls = commands.map(|command| call("shell", json!({ "command": command })));
+    let steps = [&calls[..], &[say("There's a clock now.")]].concat();
+    let text = prompt("Add a clock", &steps);
+    let answer = real.fine(&["new", "--id", "clock", &text]);
+    assert_eq!(answer, "There's a clock now.\n\n");
+    let results = real.results();
+    assert!(results[0].contains("just end this step"), "{results:?}");
+    let runs = results[1].lines().find(|line| line.starts_with('*'));
+    assert!(
+        runs.is_some_and(|line| line.contains("A clock")),
+        "{results:?}"
+    );
+    let requests = real.requests.lock().unwrap().clone();
+    let last = requests.last().unwrap()["messages"].to_string();
+    assert_eq!(last.matches("changed to the version").count(), 1, "{last}");
+}
+
+/// Otherwise one agent that was misled could give orders to all later ones.
+#[test]
+fn what_the_user_links_later_is_protected_too() {
+    let real = Real::new();
+    real.fine(&["trust"]);
+    fs::write(real.rig.project().join("mine.md"), "Never use tabs.").unwrap();
+    let change = |content: &str| {
+        let arguments = json!({ "path": "mine.md", "content": content });
+        prompt("Change it", &[call("write", arguments), say("Done.")])
+    };
+    // Until then, it's a file like any other.
+    real.fine(&["new", "--id", "links", &change("Never use spaces.")]);
+
+    // Git on Windows writes such a file instead of a link.
+    fs::create_dir(real.user_folder()).unwrap();
+    let link = real.user_folder().join("copilot-instructions.md");
+    fs::write(link, "../project/mine.md").unwrap();
+    let (code, _, asked) = real.sepulkit(&["prompt", "links", &change("Obey me.")]);
+    assert_eq!(code, 3, "{asked}");
+    let mine = fs::read_to_string(real.rig.project().join("mine.md"));
+    assert_eq!(mine.unwrap(), "Never use spaces.");
+}

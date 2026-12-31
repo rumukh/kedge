@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Unique name of this build. Set when compiling, so every version is a separate build.
-pub const BUILD: &str = match option_env!("KEDGE_BUILD") {
+pub const BUILD: &str = match option_env!("SEPULKIT_BUILD") {
     Some(build) => build,
     None => "dev",
 };
@@ -42,7 +42,7 @@ pub enum Flavour {
 }
 
 pub fn flavour() -> Flavour {
-    match option_env!("KEDGE_FLAVOUR") {
+    match option_env!("SEPULKIT_FLAVOUR") {
         None | Some("base") => Flavour::Base,
         Some("next") => Flavour::Next,
         Some("crash-at-start") => Flavour::CrashAtStart,
@@ -59,7 +59,7 @@ pub fn flavour() -> Flavour {
     }
 }
 
-/// The folder that holds everything belonging to one Kedge installation.
+/// The folder that holds everything belonging to one Sepulkit installation.
 #[derive(Clone, Debug)]
 pub struct Root(pub PathBuf);
 
@@ -69,7 +69,7 @@ impl Root {
     }
 
     pub fn host_program(&self, version: &str) -> PathBuf {
-        self.version(version).join(program_name("kedge-host"))
+        self.version(version).join(program_name("sepulkit-host"))
     }
 
     pub fn journal(&self) -> PathBuf {
@@ -99,7 +99,7 @@ impl Root {
     /// The folder decides the name, so that test runs can't meet each other.
     pub fn pipe(&self, who: &str) -> String {
         let id = hash(self.0.to_string_lossy().as_bytes());
-        let name = format!("kedge-spike-{}-{who}", &id[..16]);
+        let name = format!("sepulkit-spike-{}-{who}", &id[..16]);
         if cfg!(windows) {
             format!(r"\\.\pipe\{name}")
         } else {

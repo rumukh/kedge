@@ -16,7 +16,7 @@ pub enum ClientToHost {
     },
     /// Answer to `Undecided`.
     Decide { swap: String, interrupt: bool },
-    /// Sent by `kedge handover`, from inside a command of that session.
+    /// Sent by `sepulkit handover`, from inside a command of that session.
     Handover {
         session: String,
         call: String,

@@ -1,5 +1,5 @@
 // Expect BadPanel.
-import { button, column, panel, text } from "kedge";
+import { button, column, panel, text } from "sepulkit";
 
 function nest(depth: number): ReturnType<typeof text> {
   return depth === 0 ? text("bottom") : column([nest(depth - 1)]);

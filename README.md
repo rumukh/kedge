@@ -1,79 +1,119 @@
-# Kedge
+# Sepulkit
 
 A native, open-source agent harness that can extend itself while it runs.
 
-> **Status: pre-alpha.** The desktop app works on Windows, with previews for Linux and macOS, and the command line works everywhere. There is no installer yet.
+<!-- crates/sepulkit-tests/tests/desktop/demo.rs says how to record this again. -->
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/pictures/demo-still.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/demo-dark.webp">
+  <img src="docs/pictures/demo-light.webp" width="868" alt="An agent runs the 240 tests of a small shop, which takes minutes. Meanwhile, somebody asks for a panel with a small square for each test, and it's there without a restart. The panel's next version is all red and hangs, and a few seconds later, the one before is back by itself. The tests went on all the time, and in the end, all of them have passed.">
+</picture>
 
-A kedge is a small anchor a boat uses to pull itself forward.
+<sub>The app, the agent (GPT-6 Luna) and its extension are real. The tea shop is made up, and a script does the typing. All of it took almost four minutes. Where you'd only wait, time runs faster or is cut, as the clock shows.</sub>
 
-## What it will be
+> **Status: pre-alpha.** The desktop app works on Windows, with previews for Linux and macOS, and the command line works everywhere. It's new, so expect rough edges, and tell us about them in the [issues](https://github.com/rumukh/sepulkit/issues).
+
+The name comes from the [sepulki](https://en.wikipedia.org/wiki/Sepulka) in Stanisław Lem's *The Star Diaries*. The encyclopedia there only says *see Sepulkaria*, which says *see Sepuling*, which says *see Sepulka*. An app that builds itself seemed to belong in that circle.
+
+## What it is
 
 - **Native and fast.** One Rust codebase, drawn on the GPU with [GPUI](https://github.com/zed-industries/gpui). No Electron and no browser engine.
 - **Self-extending.** The agent can add tools, panels, commands and themes to the running app. Broken extensions roll back on their own.
 - **Reliable.** Agents run in a background host that saves every step before acting on it. Closing or crashing the window doesn't stop them.
-- **Remote.** The desktop app can control sessions on your other machines over the open [Agent Host Protocol](https://microsoft.github.io/agent-host-protocol/).
+- **Remote.** The desktop app and your phone can control sessions on your other machines over the open [Agent Host Protocol](https://microsoft.github.io/agent-host-protocol/).
 - **Small.** Four agent tools: shell, read, edit and write.
 
-The first version uses GitHub Copilot as its model provider and can import sessions from the Copilot app and CLI. Other providers and import sources come later.
+So far, it uses GitHub Copilot as its model provider and can import sessions from the Copilot app and CLI. Other providers and import sources come later.
 
 The full design is in [docs/design.md](docs/design.md).
 
-Kedge is an independent project. It isn't affiliated with or endorsed by GitHub or Microsoft.
+Sepulkit is an independent project. It isn't affiliated with or endorsed by GitHub or Microsoft.
 
-## Building
+## Getting it
+
+**Windows 10 and 11:** run [the installer](https://github.com/rumukh/sepulkit/releases/latest/download/sepulkit-windows-x86_64-setup.exe). It needs no administrator, and adds Sepulkit to the Start menu and `sepulkit` to your terminals. It isn't signed yet, so Windows asks whether you want to run it: *More info*, then *Run anyway*.
+
+**Linux,** for agents on a computer without a screen. [docs/server.md](docs/server.md) says how it goes on.
+
+```sh
+curl -fsSLO https://github.com/rumukh/sepulkit/releases/latest/download/sepulkit-linux-x86_64.tar.gz
+tar -xzf sepulkit-linux-x86_64.tar.gz
+./sepulkit-linux-x86_64/sepulkit install
+```
+
+**Android 10 and later,** to see and answer your agents from your phone: [the app](https://github.com/rumukh/sepulkit/releases/latest/download/sepulkit-android.apk). [docs/android.md](docs/android.md) says how to pair it with a computer.
+
+- **A later release** comes with `sepulkit update`, or with a button in the settings of the window. Your agents go on in it. Sepulkit only looks for one when you ask it to. For another device, it's `sepulkit --on NAME update`, or the button next to it under "Other devices".
+- **Back** to the last version, it's `sepulkit versions back` in any terminal, even if the window doesn't open any more.
+- **After a restart of Windows,** nothing of Sepulkit runs until you open it. With "Start with Windows" in the settings, or `sepulkit autostart on`, it works in the background once you've signed in. Then your agents go on, and your phone reaches the computer.
+- **To remove Sepulkit,** use the list of apps in the settings of Windows, or `sepulkit uninstall`. Your sessions and settings stay, unless you want them to go.
+- **To see that a file really comes from here,** run `gh attestation verify FILE --repo rumukh/sepulkit`. Each release also has the SHA-256 of all its files.
+
+### From the code
 
 You need [rustup](https://rustup.rs), which installs the right Rust version by itself. On Windows you also need the Visual Studio C++ build tools with a Windows SDK. On Debian and Ubuntu, the desktop app needs `libfontconfig-dev` and `libxkbcommon-x11-dev`, and a driver for Vulkan to run.
 
 ```sh
-cargo build
-cargo test
+git clone https://github.com/rumukh/sepulkit
+cd sepulkit
+cargo run --profile handover --locked -p sepulkit-cli -- handover
 ```
 
-The program that checks and compiles extensions has a workspace of its own. `cargo test` builds it when it needs it. To build it yourself, run `cargo build` in `crates/kedge-builder`. The tests also download [ripgrep](https://github.com/BurntSushi/ripgrep) once, which Kedge ships.
+This builds everything and installs it for you alone, in `%LOCALAPPDATA%\Sepulkit` or `~/.local/share/sepulkit`. The programs in the folder `bin` there always start the version that counts, such as `sepulkit-desktop.exe`. After a change to the code, `sepulkit handover` changes the running Sepulkit to it, and agents can do that themselves.
+
+The tests are `cargo test`. They also build what extensions need, and download [ripgrep](https://github.com/BurntSushi/ripgrep) once, which Sepulkit ships. [AGENTS.md](AGENTS.md) has everything else for whoever works on Sepulkit.
 
 ## The desktop app
 
-It's made for Windows. On Linux and macOS, it's a preview that nobody has worked with yet.
+It's made for Windows. On Linux and macOS, it's a preview that nobody has worked with yet, and you only get it [from the code](#from-the-code), with `handover --desktop`. Your agents work in a program of their own, so they go on when you close the window.
 
-```sh
-cargo build --release
-target\release\kedge-desktop
-```
-
-Keep `kedge-desktop`, `kedge-host` and `kedge-engine` in the same folder, and put `kedge-builder` from `crates/kedge-builder/target/release` there, too. `cargo run --release -p kedge-package -- tools` adds ripgrep, because agents like to search with it. The app starts the host by itself, and the host goes on when you close the window, so your agents do, too.
-
-- **Your Copilot sessions are already in the list,** and you can go on with them. Kedge makes a copy in the background and never changes Copilot's files.
-- **Ctrl+N** starts a session, **Ctrl+K** finds one, and **F1** shows all commands and their keys.
+- **Your Copilot sessions are already in the list,** and you can go on with them. Sepulkit makes a copy of each that you open, and never changes Copilot's files.
+- **Two things are up to you,** because they cost something while you do nothing: copying all of Copilot's sessions at once, which needs disk space, and keeping long conversations ready while you're away, which takes a few credits but saves many more when you come back. The first start asks for both and says what they cost. Until you answer, both are off. The settings (**Ctrl+,**) have them, too.
+- **Ctrl+N** starts a session, **Ctrl+K** finds one, **Ctrl+F** finds a text in the open one, and **F1** shows all commands and their keys.
 - **Your other devices:** **Ctrl+Shift+D** pairs them with this one. Then their sessions are in the same list, and **Ctrl+Shift+N** starts one there.
-- **While an agent works,** Enter gives it your prompt at its next step, and Alt+Enter after it's done. Escape, twice, stops it.
-- **Trust:** Kedge asks for each new folder whether the agent may work there without asking. Even then, it asks before things that can't be undone.
+- **While an agent works,** Enter gives it your prompt before it starts anything else, and Alt+Enter after it's done. Escape, twice, stops it.
+- **Images** are in the conversation: yours, and those that an agent has made or shows in its answer. A click shows one large, and from there you can copy it, save it or open it in another program.
+- **Trust:** Sepulkit asks for each new folder whether the agent may work there without asking. Even then, it asks before things that can't be undone.
+- **Allow all:** if you're tired of saying yes, **Alt+A** or the button in a question lets the agent do everything in this session without asking, also what can't be undone. If an automation has started it, that's for all of its runs. The settings have a switch for all sessions. As long as it's on, the line below the prompt says so, and a click there changes it.
+- **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments", "Draw CSV in your answers as a chart" or "Give Sepulkit a dark green theme". It's there a moment later, without a restart. **Ctrl+Shift+E** shows all of them, with their versions and a way back.
+- **Automations** are prompts that start by themselves. Tell an agent what should happen, and when, such as "Look at the new issues every weekday at 9". If it repeats, you're asked once. **Ctrl+Shift+R** shows all of them, on all your devices: when each comes next, what its last run has found, and what it has cost. There you can also run, pause, change and remove them.
 - **Closing it is safe.** Drafts, sessions and your place in them are there again the next time.
 
 ## The command line
 
-`kedge` can do everything with sessions that the app can. Put it into the same folder as the others.
+`sepulkit` can do everything with sessions that the app can.
 
 ```sh
-kedge                          # talk to an agent in this folder
-kedge new "Fix the tests"      # start a session, print the answer
-kedge prompt last "And now?"   # go on with it
-kedge list                     # also has the sessions of GitHub Copilot
-kedge pair                     # let another device work with the sessions here
-kedge --on server list         # do the same with the sessions on another device
-kedge --help
+sepulkit                          # talk to an agent in this folder
+sepulkit new "Fix the tests"      # start a session, print the answer
+sepulkit prompt last "And now?"   # go on with it
+sepulkit list                     # also has the sessions of GitHub Copilot
+sepulkit web "What's new in Go?"  # search the web, or print a page as text
+sepulkit automation               # what starts by itself, and what has come of it
+sepulkit pair                     # let another device work with the sessions here
+sepulkit --on server list         # do the same with the sessions on another device
+sepulkit --help
 ```
 
-- **The agents run in the background,** in `kedge-host`. They go on when `kedge` ends, and also when the host was restarted.
+- **The agents run in the background,** in `sepulkit-host`. They go on when `sepulkit` ends, and also when the host was restarted.
 - **Scripts** get JSON with `--json` and can tell from the exit code how it ended. With `--id`, a command can be repeated and the prompt still runs only once.
-- **Sessions of the Copilot app and CLI** are there, too, and you can go on with them. Kedge makes a copy in the background and never changes Copilot's files. If you don't want a copy of everything, `kedge import --help` says how to turn that off.
-- **On other devices:** `kedge pair` shows a command to run on your PC or laptop, and a code to enter there. From then on, each command there also works with `--on NAME`. Everything is encrypted. If the network is down, what you've asked for waits, and then happens once. [docs/server.md](docs/server.md) explains how to have your agents on a server.
-- **Signing in** isn't necessary if you use the Copilot CLI or the GitHub CLI. Otherwise `kedge sign-in` shows a code to enter on any device.
-- **Trust:** an agent asks before it changes anything, until you say `kedge trust` in the folder. Then it only asks before things that can't be undone, and it follows the project's own instructions, such as `AGENTS.md`. Best do that before the first prompt.
-- **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments". It's there a moment later, and it stays. While you talk to an agent, `/panel` shows one, `/extensions` all of them, and `/back` returns to an earlier version. `kedge extension --help` has everything else.
-- **Questions:** in a terminal, `kedge` asks you. Everywhere else, it prints what the agent wants to do and the command that allows it. `kedge question SESSION` shows all of it, however long it is.
+- **Sessions of the Copilot app and CLI** are there, too, and you can go on with them. Sepulkit makes a copy of each that you open, and never changes Copilot's files.
+- **What costs something is up to you:** copying all of Copilot's sessions, and keeping long conversations ready while you're away. The first time that you talk to an agent, `sepulkit` asks for both, one after the other, or you just write your prompt. `sepulkit settings` shows what they cost and changes them. Until you say yes, both are off.
+- **On other devices:** `sepulkit pair` shows a command to run on your PC or laptop, and a code to enter there. From then on, each command there also works with `--on NAME`. The first time, Windows asks whether others may connect to Sepulkit. Everything is encrypted. If the network is down, what you've asked for waits, and then happens once. [docs/server.md](docs/server.md) explains how to have your agents on a server.
+- **Signing in** isn't necessary if you use the Copilot CLI or the GitHub CLI. Otherwise `sepulkit sign-in` shows a code to enter on any device.
+- **Trust:** an agent asks before it changes anything, until you say `sepulkit trust` in the folder. Then it only asks before things that can't be undone, and it follows the project's own instructions, such as `AGENTS.md` or `CLAUDE.md`. That also counts for an agent that's already at work.
+- **Allow all:** if you're tired of saying yes, `sepulkit --allow-all` or `/allow-all` lets the agent do everything in this session without asking, also what can't be undone. `sepulkit allow-all on` does that for all sessions, with the name of an automation for all of its runs, and `off` takes it back. No agent can switch it on.
+- **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments". It's there a moment later, and it stays. While you talk to an agent, `/panel` shows one, `/extensions` all of them, and `/back` returns to an earlier version. `sepulkit extension --help` has everything else.
+- **Automations:** tell an agent what you want, such as "Look at the new issues every weekday at 9" or "Go on as soon as the build is through". It sets that up with `sepulkit automation`, and asks you first if it repeats. A command can look first, so nothing costs anything as long as there's nothing to do. Each has a limit for a day, 200 credits unless you change it. An agent with nothing to report doesn't disturb you.
+- **Servers and long jobs** go on in the background when an agent starts them, also after it's done or was stopped, and while Sepulkit changes to another version. The window and the phone show them above the prompt, with what they print and a button that stops them. `sepulkit running` lists those of all sessions, and with `--stop ID`, it ends one.
+- **Images:** `sepulkit show` names each one in a conversation, and `sepulkit image` saves it as a file.
+- **Outputs:** `sepulkit output SESSION` prints everything that the last call has returned to the agent. With `--list`, it shows all calls and their IDs, and with an ID, it prints that one.
+- **The web:** `sepulkit web "What's new in Go?"` lists what GitHub's search finds, and `sepulkit web https://go.dev/blog` prints a page as Markdown. No sign-in, no cookie and nothing else about you goes to a site. Copilot Free doesn't have the search, and with other plans, you may have to [switch it on](https://github.com/settings/copilot/features) first.
+- **Agents can use `sepulkit`, too.** They search the web, look up what isn't in their conversation any more, or start another agent that checks their work with fresh eyes. It then has a session of its own in the list. For an agent, `sepulkit --help` has a page about that. What only you may decide, such as approving something, it refuses.
+- **Questions:** in a terminal, `sepulkit` asks you. Everywhere else, it prints what the agent wants to do and the command that allows it. `sepulkit question SESSION` shows all of it, however long it is.
 
 ## Licence
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT licence](LICENSE-MIT), at your option.
 
-Unless you state otherwise, any contribution you intentionally submit for inclusion in Kedge is dual licensed as above, without any additional terms or conditions. There is no contributor agreement.
+Unless you state otherwise, any contribution you intentionally submit for inclusion in Sepulkit is dual licensed as above, without any additional terms or conditions. There is no contributor agreement.

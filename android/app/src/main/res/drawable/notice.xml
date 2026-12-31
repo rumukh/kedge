@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The same creature, with fewer details, because it's tiny here. Android only looks at its shape. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="58"
+    android:viewportHeight="58">
+    <group
+        android:translateX="-3"
+        android:translateY="-0.45">
+        <path
+            android:pathData="M25.46,11.88A6.6,6.6 0 1,1 36.06,18C33.2,20.6 32,21.6 32,26.4"
+            android:strokeWidth="6.6"
+            android:strokeColor="#ffffff"
+            android:strokeLineCap="round" />
+        <path
+            android:fillColor="#ffffff"
+            android:fillType="evenOdd"
+            android:pathData="M8,43C8,30.5 17.5,25 32,25S56,30.5 56,43C56,52 48.5,56 32,56S8,52 8,43ZM17,41a5.6,5.6 0 1,0 11.2,0a5.6,5.6 0 1,0 -11.2,0ZM35.8,41a5.6,5.6 0 1,0 11.2,0a5.6,5.6 0 1,0 -11.2,0Z" />
+    </group>
+</vector>

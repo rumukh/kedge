@@ -1,0 +1,331 @@
+//! What an agent can do: run commands, and read and change files. What extensions add has a tool of
+//! its own, see `sepulkit-extensions`.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use sepulkit_core::{
+    message::Part,
+    tool::{CallCheck, Tool, ToolOutcome, Workplace},
+};
+use sepulkit_paths as paths;
+use serde::Deserialize;
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+mod access;
+mod automations;
+mod diff;
+mod edit;
+mod files;
+mod image;
+mod irreversible;
+pub mod pictures;
+mod process;
+mod read;
+mod shell;
+#[cfg(test)]
+mod testing;
+mod text;
+mod trust;
+
+pub use access::{Access, Ended, Program, Reach};
+use automations::KnownAutomations;
+pub use automations::{AutomationCall, AutomationEffect, Automations};
+use edit::{Edit, Write};
+use files::Permit;
+pub use process::{Thing, ThingRef};
+use read::Read;
+pub use shell::{Commands, Held, Look, Offered, Ongoing, folder as shell_folder};
+use shell::{OwnPrograms, Shell};
+use trust::CurrentSettings;
+
+/// All the tools of an agent. One set is enough for all sessions.
+pub struct Tools {
+    shell: Arc<Shell>,
+    all: Arc<[Arc<dyn Tool>]>,
+    own_programs: OwnPrograms,
+    own_settings: Arc<CurrentSettings>,
+}
+
+impl Tools {
+    /// `own_settings` are the files and folders that decide what an agent may do and what it's
+    /// told: permissions, the user's instructions, skills. Agents may read them, but only change
+    /// them with approval, even in a trusted folder.
+    ///
+    /// Fails if there's no shell.
+    pub fn new(own_settings: Vec<PathBuf>) -> Result<Self, String> {
+        Self::with_programs(own_settings, &[])
+    }
+
+    /// The same, but commands also find the programs in these folders. They come last in `PATH`, so
+    /// they're only for computers that don't have them. If one isn't there, everything else works.
+    pub fn with_programs(own_settings: Vec<PathBuf>, folders: &[PathBuf]) -> Result<Self, String> {
+        let own_settings = Arc::new(CurrentSettings::new(own_settings));
+        let own_programs = OwnPrograms::new(folders);
+        let shell = Shell::new(own_programs.clone(), own_settings.clone())?;
+        let shell = Arc::new(shell);
+        let all: [Arc<dyn Tool>; 4] = [
+            shell.clone(),
+            Arc::new(Read::new()),
+            Arc::new(Edit::new(own_settings.clone())),
+            Arc::new(Write::new(own_settings.clone())),
+        ];
+        Ok(Self {
+            shell,
+            all: all.into(),
+            own_programs,
+            own_settings,
+        })
+    }
+
+    /// Replaces the list of own settings, for all sessions at once. From then on, every check goes
+    /// by the new one.
+    ///
+    /// This finds out where each of them leads, so it can take as long as the disk needs. No call of
+    /// a tool has to wait for it.
+    pub fn protect(&self, own_settings: Vec<PathBuf>) {
+        self.own_settings.replace(own_settings);
+    }
+
+    /// For the code of extensions. The same own settings and programs count for it.
+    pub fn access(&self) -> Access {
+        let automations = self.shell.automations().clone();
+        Access::new(self.own_settings.clone(), &self.own_programs, automations)
+    }
+
+    /// For commands that the host runs by itself.
+    pub fn commands(&self) -> Commands {
+        Commands::new(&self.shell)
+    }
+
+    /// The shell that commands are written for, in words for a model: `bash on Linux`.
+    pub fn shell(&self) -> &'static str {
+        self.shell.name()
+    }
+
+    /// Finds out whether commands work here at all, with one that changes nothing. The error is for
+    /// the user. Blocks.
+    pub fn try_out(&self) -> Result<(), String> {
+        self.shell.try_out()
+    }
+
+    /// Always the same ones in the same order.
+    pub fn all(&self) -> &Arc<[Arc<dyn Tool>]> {
+        &self.all
+    }
+
+    /// The commands that go on although their calls have returned. They end with these tools at the
+    /// latest.
+    pub fn ongoing(&self) -> &Ongoing {
+        self.shell.ongoing()
+    }
+
+    /// Makes the next command start faster. Call this when one is likely to come soon, for example
+    /// when a prompt arrives. It returns at once.
+    pub fn warm_up(&self) {
+        self.shell.warm_up();
+    }
+}
+
+/// The ID of the session whose agent runs this command. The same in `sepulkit-link`.
+pub const SESSION_MARK: &str = "SEPULKIT_SESSION";
+
+/// The time zone of whoever that agent works for. The same as in `sepulkit-link`.
+pub const ZONE_MARK: &str = "SEPULKIT_TIME_ZONE";
+
+/// The run of an automation that this command is for. The same in `sepulkit-link`.
+pub const WORK_MARK: &str = "SEPULKIT_WORK";
+
+/// The call that has started this command. The same in `sepulkit-link`.
+pub const CALL_MARK: &str = "SEPULKIT_CALL";
+
+/// Says that an agent runs this command. The same in `sepulkit-link`.
+pub const AGENT_MARK: &str = "SEPULKIT_AGENT";
+
+/// What a call would do, and why the user has to approve it. Each reason is one line.
+fn call_check(title: &str, read_only: bool, needs_approval: Option<&str>) -> CallCheck {
+    CallCheck {
+        title: in_one_line(title),
+        read_only,
+        needs_approval: needs_approval.map(|reasons| {
+            let reasons = reasons.lines().map(in_one_line);
+            reasons.collect::<Vec<_>>().join("\n")
+        }),
+        details: Value::Null,
+    }
+}
+
+/// Some characters break up a line or turn its order around, and then a command could look like a
+/// different one to the person who approves it.
+fn in_one_line(text: &str) -> String {
+    let is_tricky = |char: char| {
+        char.is_control()
+            || matches!(
+                char,
+                '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            )
+    };
+    text.replace('\t', " ").replace(is_tricky, "\u{fffd}")
+}
+
+fn arguments<'a, T: Deserialize<'a>>(value: &'a Value) -> Result<T, String> {
+    T::deserialize(value).map_err(|problem| format!("Invalid arguments: {problem}."))
+}
+
+/// Whether a path from a model means something else in its shell. If that has gone into a subfolder, the
+/// model may believe that `read` and the others start there, too. So their results name the whole path.
+fn is_unclear(path: &str, place: &Workplace) -> bool {
+    let is_relative = paths::absolute(Path::new(""), path).is_relative();
+    let shell = place.shell_folder.as_ref().filter(|_| is_relative);
+    let real = |folder: &Path| paths::real(folder).unwrap_or_else(|_| folder.into());
+    shell.is_some_and(|shell| {
+        paths::away_from(&place.folder, shell).is_some() || real(shell) != real(&place.folder)
+    })
+}
+
+/// A number of things, from 1. Some models write whole numbers as `10.0`.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(try_from = "f64")]
+struct Count(usize);
+
+impl TryFrom<f64> for Count {
+    type Error = &'static str;
+
+    fn try_from(number: f64) -> Result<Self, Self::Error> {
+        if number.fract() != 0.0 {
+            return Err("it must be a whole number");
+        }
+        if number < 1.0 {
+            return Err("it must be 1 or more");
+        }
+        Ok(Self(number as usize))
+    }
+}
+
+/// Runs work with files where it doesn't get into anyone's way.
+///
+/// If the call is cancelled, this returns soon, even if a network drive doesn't answer any more.
+/// The work may still go on then, but without its permit it can't change anything.
+async fn blocking<T: Send + 'static>(
+    cancel: &CancellationToken,
+    work: impl FnOnce(&Permit) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let permit = Arc::new(Permit::default());
+    // Also if nobody waits for this function any more.
+    let _guard = WithdrawOnDrop(Arc::clone(&permit));
+    let theirs = Arc::clone(&permit);
+    let work = tokio::task::spawn_blocking(move || work(&theirs));
+    let withdrawn = async {
+        cancel.cancelled().await;
+        permit.is_unused().await
+    };
+    tokio::select! {
+        result = work => {
+            result.unwrap_or_else(|_| Err("Sepulkit failed while it did this.".into()))
+        }
+        is_unused = withdrawn => Err(if is_unused {
+            "The call was interrupted before it had changed anything.".into()
+        } else {
+            "The call was interrupted. Whether it has changed the file isn't known.".into()
+        }),
+    }
+}
+
+struct WithdrawOnDrop(Arc<Permit>);
+
+impl Drop for WithdrawOnDrop {
+    fn drop(&mut self) {
+        self.0.withdraw();
+    }
+}
+
+fn failure(problem: impl Into<String>) -> ToolOutcome {
+    ToolOutcome {
+        parts: vec![Part::Text(problem.into())],
+        is_error: true,
+        ..ToolOutcome::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use sepulkit_core::{id::SessionId, tool::Workplace};
+    use serde_json::json;
+
+    use super::*;
+
+    fn check(tools: &Tools, folder: &std::path::Path, name: &str, arguments: Value) -> CallCheck {
+        let place = Workplace {
+            session: SessionId::new(),
+            folder: folder.into(),
+            scratch: folder.join("scratch"),
+            trusted: true,
+            time_zone: None,
+            work: None,
+            trusted_folder: None,
+            state: None,
+            shell_folder: None,
+        };
+        let mut all = tools.all().iter();
+        let tool = all.find(|tool| tool.spec().name == name).unwrap();
+        tool.check(&arguments, &place).unwrap()
+    }
+
+    #[test]
+    fn own_settings_can_be_replaced() {
+        let folder = tempfile::tempdir().unwrap();
+        let skill = folder.path().join("skill.md");
+        fs::write(&skill, "").unwrap();
+        let tools = Tools::new(Vec::new()).unwrap();
+        let asks = || {
+            [
+                ("write", json!({ "path": "skill.md", "content": "" })),
+                (
+                    "edit",
+                    json!({ "path": "skill.md", "old_text": "a", "new_text": "b" }),
+                ),
+                ("shell", json!({ "command": "echo a > skill.md" })),
+            ]
+            .map(|(name, arguments)| {
+                let check = check(&tools, folder.path(), name, arguments);
+                check.needs_approval.is_some()
+            })
+        };
+        assert_eq!(asks(), [false; 3]);
+        tools.protect(vec![skill]);
+        assert_eq!(asks(), [true; 3]);
+        tools.protect(Vec::new());
+        assert_eq!(asks(), [false; 3]);
+    }
+
+    #[test]
+    fn a_title_shows_what_is_there() {
+        let folder = tempfile::tempdir().unwrap();
+        let tools = Tools::new(Vec::new()).unwrap();
+        for (command, expected) in [
+            ("a b", "Run a b"),
+            ("\n a\tb \r\n\r\n", "Run a b"),
+            ("a\nb", "Run a ..."),
+            ("a\rb", "Run a ..."),
+            (
+                "a # \u{202e}b\u{2028}c\x08",
+                "Run a # \u{fffd}b\u{fffd}c\u{fffd}",
+            ),
+        ] {
+            let arguments = json!({ "command": command });
+            let check = check(&tools, folder.path(), "shell", arguments);
+            assert_eq!(check.title, expected);
+        }
+        let arguments = json!({ "path": "a\u{202e}b", "content": "" });
+        let write = check(&tools, folder.path(), "write", arguments);
+        assert_eq!(write.title, "Create a\u{fffd}b");
+        let arguments = json!({ "command": "ssh host rm -r /a\u{202e}b" });
+        let question = check(&tools, folder.path(), "shell", arguments).needs_approval;
+        assert!(question.unwrap().contains("a\u{fffd}b"));
+    }
+}

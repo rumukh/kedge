@@ -1,0 +1,515 @@
+name: release
+
+# A tag such as `v0.1.0` publishes a release. It has to be the version in `Cargo.toml`. Everything
+# else only builds one and tries it out: a push that changes how that's done, or somebody by hand.
+on:
+  push:
+    tags: ["v*"]
+    branches: ["**"]
+    paths:
+      - .github/workflows/release.yml
+      - Cargo.toml
+      - installer/**
+      - crates/sepulkit-package/**
+      - crates/sepulkit-launcher/**
+      - crates/sepulkit-supervisor/**
+      - crates/sepulkit-cli/src/install.rs
+      - crates/sepulkit-cli/src/uninstall.rs
+      - crates/sepulkit-cli/src/update.rs
+      - android/sign.sh
+      - android/app/build.gradle.kts
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Nobody should stop one that's about to be published.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The version, and another one that comes after it for the tests.
+  number:
+    name: Find out which version it is
+    runs-on: ubuntu-latest
+    outputs:
+      number: ${{ steps.number.outputs.number }}
+      next: ${{ steps.number.outputs.next }}
+      about: ${{ steps.number.outputs.about }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - id: number
+        run: |
+          number=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "sepulkit-cli").version')
+          IFS=. read -r major minor patch <<< "${number%%-*}"
+          if [[ "$GITHUB_REF" != refs/tags/* ]]; then
+            # A branch can be older than the last releases. But this has to be newer than all of them.
+            # Otherwise nobody who has one of those could install it.
+            released=$(git ls-remote --tags origin "refs/tags/v*" |
+              sed -nE 's|.*refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$|\1|p' | sort --version-sort | tail -n 1)
+            latest=$(printf '%s\n' "$number" "$released" | sort --version-sort | tail -n 1)
+            if [[ "$latest" == "$released" ]]; then
+              IFS=. read -r major minor patch <<< "$released"
+              number="$major.$minor.$((patch + 1))"
+            fi
+            # This comes before the real one. So whoever has installed it can still update to that.
+            number="$number-ci.$GITHUB_RUN_NUMBER"
+          elif [[ "$GITHUB_REF_NAME" != "v$number" ]]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $number."
+            exit 1
+          fi
+          # The same goes for the other one: every real version that comes later is later than this.
+          case "$number" in
+            *-*) next="$number.1" ;;
+            *) next="$major.$minor.$((patch + 1))-test" ;;
+          esac
+          # What somebody has written about it: `git tag --annotate v0.1.0`.
+          about=""
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            git fetch --quiet --force origin "$GITHUB_REF:$GITHUB_REF"
+            about=$(git for-each-ref --format='%(contents:subject)' "$GITHUB_REF")
+          fi
+          {
+            echo "number=$number"
+            echo "next=$next"
+            echo "about=$about"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  windows:
+    name: Build for Windows
+    runs-on: windows-latest
+    needs: number
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: ./.github/actions/inno-setup
+        id: inno
+      - name: Build it
+        shell: bash
+        env:
+          NUMBER: ${{ needs.number.outputs.number }}
+          NEXT: ${{ needs.number.outputs.next }}
+          ABOUT: ${{ needs.number.outputs.about }}
+          ISCC: ${{ steps.inno.outputs.program }}
+        run: |
+          make() {
+            cargo run --quiet --locked --package sepulkit-package -- release --target x86_64-pc-windows-msvc \
+              --folder "$1" --number "$2" --commit "$GITHUB_SHA" ${3:+--about "$3"}
+            MSYS2_ARG_CONV_EXCL="*" "$ISCC" /Q "/DNumber=$2" "/DRelease=$(cygpath -w "$PWD/$1/sepulkit-windows-x86_64")" \
+              "/O$(cygpath -w "$PWD/$1")" installer/sepulkit.iss
+          }
+          make release "$NUMBER" "$ABOUT"
+          make next "$NEXT" "Only for a test."
+          ls -l release next
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows
+          path: release/sepulkit-*.*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: only-for-tests-windows
+          path: next/sepulkit-*.*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  linux:
+    name: Build for Linux
+    runs-on: ubuntu-latest
+    # Its C library is from 2018, so what's built with it runs nearly everywhere.
+    container: quay.io/pypa/manylinux_2_28_x86_64@sha256:277f0f39fe27975b3e40beaab66f459089f574bd0429b84baa319052a9fada8a
+    needs: number
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          . "$HOME/.cargo/env"
+          rustup toolchain install
+      - name: Build it
+        shell: bash
+        env:
+          NUMBER: ${{ needs.number.outputs.number }}
+          NEXT: ${{ needs.number.outputs.next }}
+          ABOUT: ${{ needs.number.outputs.about }}
+        run: |
+          make() {
+            cargo run --quiet --locked --package sepulkit-package -- release --target x86_64-unknown-linux-gnu \
+              --folder "$1" --number "$2" --commit "$GITHUB_SHA" ${3:+--about "$3"}
+          }
+          make release "$NUMBER" "$ABOUT"
+          make next "$NEXT" "Only for a test."
+          ls -l release next
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux
+          path: release/sepulkit-*.*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: only-for-tests-linux
+          path: next/sepulkit-*.*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  # From here on, nobody has the code any more, only what people download.
+  together:
+    name: Put it together
+    runs-on: ubuntu-latest
+    needs: [number, windows, linux]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: release
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: only-for-tests-*
+          path: next
+          merge-multiple: true
+      # What people have so far. There's nothing before the first release. Those from before the new name
+      # don't have this list, and nobody changes from one of them to this.
+      - name: Get the last release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ needs.number.outputs.number }}
+        run: |
+          last=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
+            --json tagName --jq '.[].tagName' | grep -vx "v$NUMBER" | head -n 1 || true)
+          has_list() {
+            gh release view "$1" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -qx latest.json
+          }
+          mkdir before
+          if [ -n "$last" ] && has_list "$last"; then
+            gh release download "$last" --repo "$GITHUB_REPOSITORY" --dir before
+          else
+            echo "There's none." | tee before/none.txt
+          fi
+          ls -l before
+      - name: Write down what there is
+        env:
+          NUMBER: ${{ needs.number.outputs.number }}
+          NEXT: ${{ needs.number.outputs.next }}
+          ABOUT: ${{ needs.number.outputs.about }}
+        run: |
+          cargo run --quiet --locked --package sepulkit-package -- list --folder release --number "$NUMBER" ${ABOUT:+--about "$ABOUT"}
+          cargo run --quiet --locked --package sepulkit-package -- list --folder next --number "$NEXT" --about "Only for a test."
+          cat release/latest.json release/SHA256SUMS
+      # This was called Kedge before. Whoever still has that looks for this file, and gets to read what it
+      # says. It couldn't do anything with a program that has another name. `kedge update` only says that
+      # there's no version with this number for the computer, so the number has to explain itself.
+      - name: Tell those who still have Kedge
+        env:
+          NUMBER: ${{ needs.number.outputs.number }}
+        run: |
+          about="Kedge is called Sepulkit now, and this version can't change to it by itself."
+          about+=" You find it at https://github.com/$GITHUB_REPOSITORY."
+          jq --null-input --arg number "$NUMBER+is-called-Sepulkit-now" --arg about "$about" \
+            '{number: $number, about: $about, archives: {}}' | tee release/release.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release/*
+          compression-level: 0
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: only-for-tests
+          path: next/*
+          compression-level: 0
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: before
+          path: before/*
+          compression-level: 0
+          retention-days: 1
+
+  test-windows:
+    name: Try it on Windows
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-2022]
+    runs-on: ${{ matrix.os }}
+    needs: [number, together]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: both/first
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: only-for-tests
+          path: both/next
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: before
+          path: both/before
+      - name: Leave out what nobody has
+        shell: bash
+        run: "[ ! -f both/before/none.txt ] || rm -r both/before"
+      # Whoever gets a warning about a virus can't use it.
+      - name: Let Defender look at it
+        shell: pwsh
+        run: installer\scan.ps1 -Folder both\first
+      - name: Change it while the window is on another virtual desktop
+        shell: pwsh
+        run: installer\test-desktops.ps1 -Folder both -Results C:\Test\results
+      - name: Install, change, go back and remove it
+        shell: pwsh
+        env:
+          FIRST: ${{ needs.number.outputs.number }}
+          NEXT: ${{ needs.number.outputs.next }}
+        run: installer\try.ps1 -Folder both -First $env:FIRST -Next $env:NEXT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: results-${{ matrix.os }}
+          path: C:\Test\results
+          retention-days: 7
+
+  test-linux:
+    name: Try it on Linux
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    needs: [number, together]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: both/first
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: only-for-tests
+          path: both/next
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: before
+          path: both/before
+      - name: Leave out what nobody has
+        shell: bash
+        run: "[ ! -f both/before/none.txt ] || rm -r both/before"
+      - name: As a service, for somebody who has never used Sepulkit
+        env:
+          FIRST: ${{ needs.number.outputs.number }}
+          NEXT: ${{ needs.number.outputs.next }}
+        run: |
+          # These are for all users, but they only fit for the one that runs the jobs.
+          sudo sed -i '/^XDG_/d' /etc/environment
+          sudo useradd --create-home --shell /bin/bash somebody
+          sudo loginctl enable-linger somebody
+          sudo cp -r both installer/test.sh /srv && sudo chmod -R a+rX /srv
+          sudo su - somebody -c "CI=true XDG_RUNTIME_DIR=/run/user/\$(id -u) bash /srv/test.sh /srv/both $FIRST $NEXT --service"
+      - name: On other systems, without systemd
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          FIRST: ${{ needs.number.outputs.number }}
+          NEXT: ${{ needs.number.outputs.next }}
+        run: |
+          # The packages come from servers of others, and sometimes one of them doesn't answer. So each system
+          # gets three tries of three minutes for them. The test itself only gets one.
+          prepare() {
+            for attempt in 1 2 3; do
+              if printf 'FROM %s\nRUN %s\n' "$1" "$2" |
+                timeout --kill-after=10 180 docker build --tag ready - > setup.txt 2>&1; then
+                return
+              fi
+              tail -n 30 setup.txt
+              echo "::warning::$1 couldn't install its packages. That was try $attempt of 3."
+              sleep 20
+            done
+            echo "::error::$1 couldn't install its packages, so nobody has tried Sepulkit there."
+            return 1
+          }
+          try() {
+            prepare "$1" "$2"
+            docker run --rm --volume /srv:/srv:ro ready sh -c "
+              useradd --create-home --shell /bin/bash somebody
+              su - somebody -c 'CI=true bash /srv/test.sh /srv/both $FIRST $NEXT'"
+          }
+          try debian:12 'apt-get update && apt-get install -y python3 procps ca-certificates'
+          try almalinux:8 'dnf install -y python3 procps-ng util-linux'
+          try fedora:latest 'dnf install -y python3 procps-ng util-linux'
+
+  publish:
+    name: Publish it
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    needs: [number, together, test-windows, test-linux, sign-app]
+    permissions:
+      # For the release, and to write down where its files come from.
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app-signed
+          path: release
+      - name: Write down the hash of the app
+        working-directory: release
+        run: sha256sum sepulkit-android.apk | tee -a SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*
+      - name: Make the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ needs.number.outputs.number }}
+          ABOUT: ${{ needs.number.outputs.about }}
+        run: |
+          {
+            echo "$ABOUT"
+            echo
+            echo "- **Windows:** \`sepulkit-windows-x86_64-setup.exe\`. It isn't signed, so Windows asks whether you want to run it: *More info*, then *Run anyway*."
+            echo "- **Linux, without a screen:** \`sepulkit-linux-x86_64.tar.gz\`, see [Sepulkit on a server](https://github.com/$GH_REPO/blob/v$NUMBER/docs/server.md)."
+            echo "- **Android 10 and later:** \`sepulkit-android.apk\`, see [Sepulkit on a phone](https://github.com/$GH_REPO/blob/v$NUMBER/docs/android.md)."
+            echo "- **You have Sepulkit already?** \`sepulkit update\`"
+            echo
+            echo "\`gh attestation verify FILE --repo $GH_REPO\` shows that a file was built here from this code. \`SHA256SUMS\` has their hashes."
+          } > notes.md
+          kind=(); [[ "$NUMBER" != *-* ]] || kind=(--prerelease)
+          # It only becomes visible when all files are there. If one of them can't be uploaded, nothing stays
+          # of it, so this can be repeated.
+          gh release create "v$NUMBER" --verify-tag --title "Sepulkit $NUMBER" --notes-file notes.md "${kind[@]}" release/*
+
+  app:
+    name: Build for Android
+    runs-on: ubuntu-latest
+    needs: number
+    timeout-minutes: 60
+    env:
+      NDK: 29.0.14206865
+      GRADLE_OPTS: -Dorg.gradle.daemon=false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain, for Android as well
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+      - name: Choose Java, and get the NDK
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK" > /dev/null || true
+          test -d "$ANDROID_HOME/ndk/$NDK"
+      - name: Build it
+        working-directory: android
+        env:
+          NUMBER: ${{ needs.number.outputs.number }}
+        run: ./gradlew --console=plain "-PappVersion=$NUMBER" :app:assembleRelease
+      # Only a tag gets the real key. So this shows with another one that signing works, and that
+      # nobody can publish the app with a wrong key.
+      - name: Try out how it's signed
+        env:
+          ANDROID_KEY_PASSWORD: only-for-this-test
+          BUILT: android/app/build/outputs/apk/release/app-release.apk
+        run: |
+          key="$RUNNER_TEMP/test.p12"
+          keytool="$JAVA_HOME/bin/keytool"
+          "$keytool" -genkeypair -keystore "$key" -storetype PKCS12 -alias release -keyalg RSA -keysize 4096 \
+            -validity 36500 -dname CN=Test -storepass:env ANDROID_KEY_PASSWORD
+          ANDROID_KEY=$(base64 --wrap=0 "$key")
+          ANDROID_KEY_FINGERPRINT=$("$keytool" -exportcert -keystore "$key" -alias release \
+            -storepass:env ANDROID_KEY_PASSWORD | sha256sum | cut -d ' ' -f 1)
+          export ANDROID_KEY ANDROID_KEY_FINGERPRINT
+          bash android/sign.sh "$BUILT" "$RUNNER_TEMP/right.apk"
+          # Windows PowerShell may have put this before both of them.
+          mark=$'\xef\xbb\xbf'
+          ANDROID_KEY=$mark$ANDROID_KEY ANDROID_KEY_PASSWORD=$mark$ANDROID_KEY_PASSWORD \
+            bash android/sign.sh "$BUILT" "$RUNNER_TEMP/marked.apk"
+          if ANDROID_KEY_FINGERPRINT=0 bash android/sign.sh "$BUILT" "$RUNNER_TEMP/wrong.apk"; then
+            echo "::error::It takes any key."
+            exit 1
+          fi
+          test ! -e "$RUNNER_TEMP/wrong.apk"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # Before anything gets published, because the README and the release lead to the app.
+  sign-app:
+    name: Sign the app
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    needs: app
+    # The key is in there, and only tags get in.
+    environment: release
+    steps:
+      - name: Look for the key
+        env:
+          ANDROID_KEY: ${{ secrets.ANDROID_KEY }}
+        run: |
+          if [ -z "$ANDROID_KEY" ]; then
+            echo "::error::There's no key for the app, so nothing gets published. See android/release-key.ps1."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app
+      - name: Sign it
+        env:
+          ANDROID_KEY: ${{ secrets.ANDROID_KEY }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_FINGERPRINT: ${{ vars.ANDROID_KEY_FINGERPRINT }}
+        run: bash android/sign.sh app-release.apk sepulkit-android.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-signed
+          path: sepulkit-android.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

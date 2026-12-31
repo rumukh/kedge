@@ -1,0 +1,138 @@
+name: android
+
+# The app for phones. `ci.yml` doesn't build it, and this only runs if something has changed that the
+# app is made of. What the desktop app draws isn't a part of that. It's a single job, because almost every
+# branch changes some of that, and `ci.yml` needs computers, too. `phone.yml` tries the app.
+on:
+  push:
+    branches: ["**"]
+    paths: &paths
+      - .github/workflows/android.yml
+      - android/**
+      - Cargo.lock
+      - Cargo.toml
+      - deny.toml
+      - rust-toolchain.toml
+      - crates/sepulkit-core/**
+      - crates/sepulkit-desktop/**
+      - "!crates/sepulkit-desktop/src/view/**"
+      - crates/sepulkit-editor/src/content.rs
+      - crates/sepulkit-editor/src/text.rs
+      - crates/sepulkit-extension-messages/**
+      - crates/sepulkit-highlight/**
+      - crates/sepulkit-link/**
+      - crates/sepulkit-mobile/**
+      - crates/sepulkit-panels/src/door.rs
+      - crates/sepulkit-panels/src/given.rs
+      - crates/sepulkit-panels/src/names.rs
+      - crates/sepulkit-panels/src/outgoing.rs
+      - crates/sepulkit-panels/src/reader.rs
+      - crates/sepulkit-text/**
+      - crates/sepulkit-transcript/**
+      - "!crates/sepulkit-transcript/src/view/**"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Its files from one run are of no use for the next one.
+  GRADLE_OPTS: -Dorg.gradle.daemon=false
+  NDK: 29.0.14206865
+
+jobs:
+  app:
+    name: Build and check the app
+    # Branches in this repo already run on push.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain, for Android as well
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-linux-android x86_64-linux-android
+      - name: Choose Java, and get the NDK
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK" > /dev/null || true
+          test -d "$ANDROID_HOME/ndk/$NDK"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-android
+          # As in `ci.yml`.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/robolectric
+            ~/.gradle/wrapper
+          key: v1-gradle-${{ hashFiles('android/gradle/**') }}
+          restore-keys: v1-gradle-
+      # In a build of the whole workspace, somebody always wants to draw with GPUI. So nobody else would
+      # notice that these don't fit together without it.
+      - name: The half in Rust, without GPUI and for Android
+        run: |
+          cargo clippy -p sepulkit-desktop --lib --no-default-features --locked -- -D warnings
+          tools="$ANDROID_HOME/ndk/$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_x86_64_linux_android="$tools/x86_64-linux-android29-clang"
+          export AR_x86_64_linux_android="$tools/llvm-ar"
+          cargo clippy -p sepulkit-mobile --lib --target x86_64-linux-android --locked -- -D warnings
+      - name: The half in Kotlin
+        if: ${{ !cancelled() }}
+        working-directory: android
+        env:
+          SEPULKIT_PICTURES: ${{ runner.temp }}/pictures
+        run: ./gradlew --console=plain -Pabis=x86_64 :app:testDebugUnitTest :app:lintRelease :app:licensee
+      # Each run makes a later version, so that it can take the place of an earlier one.
+      - name: The app for phones
+        if: ${{ !cancelled() }}
+        working-directory: android
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' ../Cargo.toml | head -n 1)
+          ./gradlew --console=plain "-PappVersion=$version-ci.$GITHUB_RUN_NUMBER" :app:assembleRelease
+          "$ANDROID_HOME"/build-tools/36.0.0/apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk
+          ls -l app/build/outputs/apk/release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: app
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: pictures
+          path: ${{ runner.temp }}/pictures
+          retention-days: 14
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/robolectric
+            ~/.gradle/wrapper
+          key: v1-gradle-${{ hashFiles('android/gradle/**') }}
+      # Only what's in the app, so without what the desktop app draws with.
+      - name: Take only its own parts for the next check
+        if: ${{ !cancelled() }}
+        run: sed '/^all-features/d' deny.toml > deny-android.toml
+      - name: Licences and advisories
+        if: ${{ !cancelled() }}
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: crates/sepulkit-mobile/Cargo.toml
+          arguments: --target aarch64-linux-android --config deny-android.toml

@@ -3,3 +3,8 @@ target/
 .env
 .env.*
 node_modules/
+
+# Logs say much about the computer that they come from.
+*.log
+# What tests see. It belongs somewhere else, see SEPULKIT_PICTURES.
+/crates/sepulkit-tests/**/*.png

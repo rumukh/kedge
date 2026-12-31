@@ -315,7 +315,7 @@ fn execute(
     call: &Call,
     started: impl FnOnce(Arc<Job>),
 ) -> Result<Value> {
-    // The command finds the `kedge` program of the version it runs under.
+    // The command finds the `sepulkit` program of the version it runs under.
     let mut folders = vec![args.root.version(&args.version)];
     folders.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
@@ -327,9 +327,9 @@ fn execute(
                 .to_string_lossy()
                 .into_owned(),
         ),
-        ("KEDGE_ROOT", args.root.0.display().to_string()),
-        ("KEDGE_SESSION", session.to_owned()),
-        ("KEDGE_CALL", call.id.clone()),
+        ("SEPULKIT_ROOT", args.root.0.display().to_string()),
+        ("SEPULKIT_SESSION", session.to_owned()),
+        ("SEPULKIT_CALL", call.id.clone()),
     ];
     let (job, process) = start_command(args, &call.id, &call.command, &variables)?;
     let job = Arc::new(job);

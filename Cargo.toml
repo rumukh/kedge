@@ -2,37 +2,50 @@
 resolver = "3"
 members = ["crates/*"]
 # The type checker needs exactly icu_normalizer 2.3.0, and gpui-kit needs a later one.
-exclude = ["spikes", "crates/kedge-builder"]
+exclude = ["spikes", "crates/sepulkit-builder"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.7.1"
 edition = "2024"
 rust-version = "1.101"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/rumukh/kedge"
+repository = "https://github.com/rumukh/sepulkit"
 publish = false
+
+# How `sepulkit handover` builds a version from this code: with these arguments for Cargo. The last line
+# of the output says where each file is.
+[workspace.metadata.sepulkit]
+build = ["run", "--quiet", "--package", "sepulkit-package", "--", "version"]
 
 [workspace.lints.rust]
 unsafe_code = "deny"
 
+# Whoever wants to draw with GPUI has to ask for the feature `view` of those crates that have one. The
+# Android app uses the rest of them.
 [workspace.dependencies]
-kedge-cli = { path = "crates/kedge-cli" }
-kedge-contain = { path = "crates/kedge-contain" }
-kedge-core = { path = "crates/kedge-core" }
-kedge-desktop = { path = "crates/kedge-desktop" }
-kedge-editor = { path = "crates/kedge-editor" }
-kedge-extension-messages = { path = "crates/kedge-extension-messages" }
-kedge-extensions = { path = "crates/kedge-extensions" }
-kedge-highlight = { path = "crates/kedge-highlight" }
-kedge-host = { path = "crates/kedge-host" }
-kedge-import = { path = "crates/kedge-import" }
-kedge-instructions = { path = "crates/kedge-instructions" }
-kedge-link = { path = "crates/kedge-link" }
-kedge-models = { path = "crates/kedge-models" }
-kedge-package = { path = "crates/kedge-package" }
-kedge-store = { path = "crates/kedge-store" }
-kedge-tools = { path = "crates/kedge-tools" }
-kedge-transcript = { path = "crates/kedge-transcript" }
+sepulkit-cli = { path = "crates/sepulkit-cli" }
+sepulkit-contain = { path = "crates/sepulkit-contain" }
+sepulkit-core = { path = "crates/sepulkit-core" }
+sepulkit-desktop = { path = "crates/sepulkit-desktop", default-features = false }
+sepulkit-easel = { path = "crates/sepulkit-easel" }
+sepulkit-editor = { path = "crates/sepulkit-editor", default-features = false }
+sepulkit-extension-messages = { path = "crates/sepulkit-extension-messages" }
+sepulkit-extensions = { path = "crates/sepulkit-extensions" }
+sepulkit-highlight = { path = "crates/sepulkit-highlight" }
+sepulkit-host = { path = "crates/sepulkit-host" }
+sepulkit-import = { path = "crates/sepulkit-import" }
+sepulkit-instructions = { path = "crates/sepulkit-instructions" }
+sepulkit-link = { path = "crates/sepulkit-link" }
+sepulkit-mobile = { path = "crates/sepulkit-mobile" }
+sepulkit-models = { path = "crates/sepulkit-models" }
+sepulkit-package = { path = "crates/sepulkit-package" }
+sepulkit-panels = { path = "crates/sepulkit-panels", default-features = false }
+sepulkit-paths = { path = "crates/sepulkit-paths" }
+sepulkit-store = { path = "crates/sepulkit-store" }
+sepulkit-supervisor = { path = "crates/sepulkit-supervisor" }
+sepulkit-text = { path = "crates/sepulkit-text" }
+sepulkit-tools = { path = "crates/sepulkit-tools" }
+sepulkit-transcript = { path = "crates/sepulkit-transcript", default-features = false }
 
 ahp = "1.1"
 ahp-types = "1.1"
@@ -43,27 +56,31 @@ aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sy
 base64 = "0.23"
 bytes = "1"
 clap = { version = "4.6", features = ["derive"] }
+encoding_rs = "0.8"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Later versions of the two have to be tried first, see docs/gates/typing-streaming.md.
 gpui = "=0.3.0"
+html5gum = { version = "0.9", default-features = false }
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["component", "gpui-pre", "x11"] }
 if-addrs = "0.16"
 ignore = "0.4.35"
-jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
+# On Android, all time zones are in a single file, and that takes `tzdb-concatenated`.
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-concatenated", "tzdb-zoneinfo"] }
 memchr = "2"
 portable-pty = "0.9"
 pulldown-cmark = { version = "0.13", default-features = false }
 reqwest = { version = "0.13", default-features = false }
-rusqlite = { version = "0.44", features = ["backup", "bundled"] }
+rusqlite = { version = "0.44", features = ["backup", "bundled", "hooks", "limits"] }
 rustix = { version = "1", default-features = false, features = ["std"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std"] }
 # Without `buffer-redux`, what is typed before the next line starts gets lost on Unix.
 rustyline = { version = "19", default-features = false, features = ["buffer-redux", "with-file-history"] }
 same-file = "1"
+semver = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 # GPUI turns on `preserve_order`, which then counts for every crate that's built together with it.
-# Kedge has to do the same thing on every system, and with and without a window.
+# Sepulkit has to do the same thing on every system, and with and without a window.
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sha2 = "0.11"
 similar = "3.3"
@@ -81,7 +98,22 @@ unicode-segmentation = "1"
 url = "2"
 uuid = { version = "1", features = ["serde", "v7"] }
 vt100 = "0.18"
+windows-registry = "0.101"
 windows-sys = "0.101"
+
+# For versions that `sepulkit handover` builds. They're for every day, but after a change, they have to
+# be there again in a minute or two. There are several of them side by side, so they have no debug
+# information: on Linux, it would make each of them four times as large.
+[profile.handover]
+inherits = "release"
+incremental = true
+codegen-units = 256
+
+# For the library in the Android app. People download it over mobile data, so it should be small.
+[profile.phone]
+inherits = "release"
+codegen-units = 1
+lto = "fat"
 
 # With all debug information, build folders are about twice as large. This is enough for a backtrace
 # with functions and lines.
@@ -89,9 +121,25 @@ windows-sys = "0.101"
 debug = "line-tables-only"
 
 # It runs on every line of code that's shown, so debug builds would feel slow without this.
-[profile.dev.package.kedge-highlight]
+[profile.dev.package.sepulkit-highlight]
 opt-level = 2
 
 # The same goes for the engine that runs extensions.
 [profile.dev.package.rquickjs-sys]
+opt-level = 3
+
+# It paints pixel by pixel.
+[profile.dev.package.sepulkit-easel]
+opt-level = 3
+
+# These decode and shrink images. Without this, a large one takes seconds.
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+
+# Each new version is hashed several times, and that's a hundred times slower without this.
+[profile.dev.package.sha2]
 opt-level = 3

@@ -2,6 +2,8 @@ name: ci
 
 on:
   push:
+    # The commit of a tag has had its run on `main`.
+    branches: ["**"]
   pull_request:
 
 permissions:
@@ -23,9 +25,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        # GitHub has few machines with macOS, and when many branches wait for one, nobody gets any. So
+        # only `main`, what's about to be merged, and branches with "mac" in their name use them.
+        os: >-
+          ${{ fromJSON((github.event_name == 'pull_request'
+          || contains(fromJSON('["main", "rumukh-next"]'), github.ref_name)
+          || contains(github.ref_name, 'mac'))
+          && '["windows-latest", "ubuntu-latest", "macos-latest"]'
+          || '["windows-latest", "ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # Without a cache, for example under a new name, it takes about 45 minutes.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,7 +52,7 @@ jobs:
         with:
           workspaces: |
             .
-            crates/kedge-builder
+            crates/sepulkit-builder
           # Change this whenever a setting changes how everything is compiled. Otherwise, the files from
           # before would stay in the caches for a week.
           prefix-key: v1-rust
@@ -51,32 +61,75 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # It has a workspace of its own, see its Cargo.toml. The tests of extensions need it.
       - name: The builder of extensions, compared with Microsoft's compiler
-        working-directory: crates/kedge-builder
+        working-directory: crates/sepulkit-builder
         shell: bash
         run: |
           npm ci --prefix tests/typescript --ignore-scripts --no-audit --no-fund
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # With KEDGE_WINDOWS, the desktop app may open its window, see crates/kedge-tests/tests/desktop.rs.
-      - run: cargo test --workspace --locked
-        if: runner.os != 'Linux'
+      # Whatever fails, all that follows runs as well. Otherwise, each run would only show one problem.
+      # Later steps say `--workspace`, too, although they only want a few tests: with `-p`, Cargo picks other
+      # features and builds half of everything once more.
+      # With SEPULKIT_WINDOWS, the desktop app may open its window, see crates/sepulkit-tests/tests/desktop.rs.
+      - run: cargo test --workspace --locked --no-fail-fast
+        if: ${{ !cancelled() && runner.os != 'Linux' }}
         env:
-          KEDGE_WINDOWS: 1
+          SEPULKIT_WINDOWS: 1
+      # Most people with Windows have PowerShell from the Store. All programs of such a package share a job of their
+      # own, so what runs commands is tested with that one, too. Windows checks who has signed it.
+      - name: Install PowerShell from the Store
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: 7.7.1
+        run: |
+          $package = "PowerShell-$env:VERSION.msixbundle"
+          gh release download "v$env:VERSION" -R PowerShell/PowerShell --pattern $package --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Add-AppxPackage "$env:RUNNER_TEMP\$package" -ErrorAction Stop
+          Remove-Item "$env:RUNNER_TEMP\$package"
+      - name: What runs commands, with PowerShell from the Store
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: bash
+        run: |
+          PATH="$(cygpath "$LOCALAPPDATA")/Microsoft/WindowsApps:$PATH"
+          where.exe pwsh | head -n 1 | grep WindowsApps
+          cargo test --workspace --lib --locked -- shell:: access:: || failed=yes
+          cargo test --workspace --test all --locked -- --exact \
+            sessions::a_command_knows_the_clock_of_the_user \
+            sessions::results_say_what_the_agent_could_get_wrong \
+            versions::what_a_command_has_started_goes_on_with_it || failed=yes
+          [[ -z "${failed:-}" ]]
+      # Our tests kill programs all the time, also while they create others.
+      - name: Nothing sleeps that nobody can wake up
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: >-
+          cargo test --workspace --lib --locked -- --ignored --exact
+          hosts::tests::nothing_sleeps_that_nobody_can_wake_up
       # The runner has no screen, and without a window manager, no window would ever get the focus.
-      - name: cargo test --workspace --locked, with a screen
-        if: runner.os == 'Linux'
+      - name: cargo test --workspace --locked --no-fail-fast, with a screen
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         env:
-          KEDGE_WINDOWS: 1
+          SEPULKIT_WINDOWS: 1
         run: |
           xvfb-run --auto-servernum --server-args='-screen 0 1600x1200x24' \
-            bash -c 'openbox & cargo test --workspace --locked'
+            bash -c 'openbox & cargo test --workspace --locked --no-fail-fast'
       # The last line of the speed budgets in docs/design.md. One system is enough.
       - name: 10,000 sessions with injected failures
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         env:
-          KEDGE_RUNS: 10000
-        run: cargo test -p kedge-store --test simulation --locked nothing_is_lost
+          SEPULKIT_RUNS: 10000
+        run: cargo test -p sepulkit-store --test simulation --locked nothing_is_lost
+      # It installs a service for the user and changes its version. Nobody wants that on their own
+      # computer.
+      - name: The service with a real systemd
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          cargo test --workspace --test all --locked -- --ignored --exact service::a_service_with_a_real_systemd
 
   checks:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
@@ -91,7 +144,7 @@ jobs:
         run: rustup toolchain install
       - run: cargo fmt --all --check
       - run: cargo fmt --check
-        working-directory: crates/kedge-builder
+        working-directory: crates/sepulkit-builder
       - name: Scan the history for secrets
         env:
           VERSION: 8.30.1
@@ -124,5 +177,5 @@ jobs:
           arguments: --all-features --target ${{ matrix.target }}
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
-          manifest-path: crates/kedge-builder/Cargo.toml
+          manifest-path: crates/sepulkit-builder/Cargo.toml
           arguments: --all-features --target ${{ matrix.target }}

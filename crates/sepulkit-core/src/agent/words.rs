@@ -1,0 +1,499 @@
+//! Everything Sepulkit itself says to a model.
+//!
+//! What was already sent is saved word for word and stays as it was. So changing a text is safe, except
+//! for those that [`said`](super::said) looks for: [`NOT_ALLOWED`], [`NOT_ANSWERED`], [`STOPPED`],
+//! [`ASKED`], [`PROMPTS_MISSING`] and [`AUTOMATION`]. It wouldn't recognise the old ones any more, and
+//! then the next fresh stretch wouldn't have what they say.
+
+use std::path::Path;
+
+use super::{context::shorten, input::Stopped, state::InBackground};
+use crate::{
+    message::{Author, Part, ToolCall, UserMessage},
+    tool::Background,
+};
+
+pub(super) fn note(text: impl Into<String>) -> UserMessage {
+    UserMessage {
+        author: Author::Sepulkit,
+        parts: vec![Part::Text(text.into())],
+    }
+}
+
+pub(super) fn lost(read_only: bool) -> String {
+    if read_only {
+        "Sepulkit stopped while this was running, so there's no result. It only reads, so you can \
+         repeat it."
+    } else {
+        "Outcome unknown: Sepulkit stopped while this was running. It may have been done completely, \
+         partly or not at all. Check before you repeat it."
+    }
+    .into()
+}
+
+/// The same for what went on in the background.
+pub(super) fn lost_in_background(title: &str, kind: Background) -> String {
+    match kind {
+        Background::Task => format!(
+            "Outcome unknown: Sepulkit stopped while this went on in the background, so it was stopped, \
+             too: \"{title}\". It may have been done completely, partly or not at all. Check before \
+             you repeat it."
+        ),
+        Background::Server => format!(
+            "This doesn't run in the background any more, because Sepulkit stopped: \"{title}\". If \
+             it's still needed, start it again."
+        ),
+    }
+}
+
+/// If whoever has ended says nothing about it.
+pub(super) fn ended_in_background(title: &str) -> String {
+    format!("This has ended in the background: \"{title}\".")
+}
+
+/// Goes behind that if it didn't end by itself. `None` if the agent knows it.
+pub(super) fn stopped_because(why: Stopped) -> Option<&'static str> {
+    Some(match why {
+        Stopped::ByUser => "The user has stopped it.",
+        Stopped::ByAgent => return None,
+        Stopped::Forgotten => {
+            "Sepulkit has stopped it, because it had done hardly anything for a day, and nothing had \
+             happened in this conversation for as long. If it's still needed, start it again."
+        }
+        Stopped::Archived => "It was stopped, because the user has archived this conversation.",
+        Stopped::NoRight => {
+            "It was stopped, because the device that had wanted it isn't allowed to do that any more."
+        }
+        Stopped::HostEnds => {
+            "It was stopped, because Sepulkit had to end. If it's still needed, start it again."
+        }
+    })
+}
+
+/// Goes behind a summary, because the calls that have started these may be gone.
+pub(super) fn still_running(all: &[InBackground]) -> String {
+    if all.is_empty() {
+        return String::new();
+    }
+    let all = all.iter().map(|it| format!("\"{}\"", it.title));
+    format!(
+        "\n\nThis goes on in the background: {}. `sepulkit running` says more.",
+        all.collect::<Vec<_>>().join(", ")
+    )
+}
+
+pub(super) const NO_OUTPUT: &str = "(No output.)";
+
+/// Comes before the output of a command. Otherwise, a test that passes would look like a proof that a
+/// change works that was never made.
+pub(super) fn without_changes(files: &[String]) -> String {
+    match files {
+        [file] => format!("[A change to {file} before this wasn't made, so this ran without it.]"),
+        files => format!(
+            "[{} changes before this weren't made, so this ran without them: {}]",
+            files.len(),
+            files.join(", ")
+        ),
+    }
+}
+
+pub(super) const NOT_STARTED: &str = "Not run: the user stopped you first.";
+
+/// The prompt follows. It may come from another agent.
+pub(super) const OVERTAKEN: &str = "Not run: a new prompt came before this had begun. If it's still \
+     right after that, make the call again.";
+
+/// The same for a call that was waiting for the user's permission.
+pub(super) const NOT_ANSWERED: &str = "Not run: a new prompt came before anybody had allowed this. \
+     If it's still right after that, make the call again.";
+
+/// Comes before the prompt. Without it, some models take that for the next task, and forget what was
+/// left of the last one.
+pub(super) const NOT_DONE: &str = "A new prompt came before you were done. What was left to do still \
+     counts, unless the prompt changes it.";
+
+pub(super) const CANCELLED_BY_USER: &str =
+    "The user stopped this before it was finished. What's above may be incomplete.";
+
+pub(super) const INTERRUPTED: &str = "Sepulkit had to stop this before it was finished, to restart \
+     itself. What's above may be incomplete. Check what was done before you repeat it.";
+
+pub(super) const UNRESPONSIVE: &str = "Outcome unknown: the user stopped this, but it didn't \
+     react. It may still be running.";
+
+pub(super) const CALL_CUT_OFF: &str = "Not run: your reply hit the output limit in the middle of \
+     this call. Make it smaller, for example by writing a file in several steps.";
+
+pub(super) const DECLINED: &str = "Not run, because you declined to go on.";
+
+pub(super) const TOOL_IS_GONE: &str = "Not run: this tool isn't available any more.";
+
+pub(super) const APPROVAL_IS_GONE: &str = "Not run: this was approved from a device that isn't \
+     allowed to do that any more. If you still need it, make the same call again, so that the user \
+     can decide.";
+
+/// Its ID and its name follow.
+const AUTOMATION: &str = "(This is from the automation ";
+
+/// How the second part of a prompt has to begin that an automation has sent. The first one is what
+/// the user, or an agent, wanted it to say.
+pub fn from_automation(id: &str, name: &str) -> String {
+    format!("{AUTOMATION}{id}, \"{name}\"")
+}
+
+/// The ID of the automation that has sent this prompt.
+pub(super) fn automation_of(prompt: &UserMessage) -> Option<&str> {
+    let Some(Part::Text(about)) = prompt.parts.get(1) else {
+        return None;
+    };
+    let (id, _) = about.strip_prefix(AUTOMATION)?.split_once(", \"")?;
+    Some(id)
+}
+
+/// What they've said follows.
+const NOT_ALLOWED: &str = "Not run: the user didn't allow it. They say: ";
+
+pub(super) fn denied(message: Option<&str>) -> String {
+    match message {
+        Some(message) => format!("{NOT_ALLOWED}{message}"),
+        None => "Not run: the user didn't allow it.".into(),
+    }
+}
+
+/// What the user has said against a call, as a prompt. `result` is what the model has got instead of
+/// an output. `None` if they haven't said anything.
+pub(super) fn said_against(call: Option<&ToolCall>, result: &str) -> Option<String> {
+    let said = result.strip_prefix(NOT_ALLOWED)?;
+    let call = call.map_or("something".into(), describe);
+    Some(format!(
+        "When you wanted to call {call}, I didn't allow it: {said}"
+    ))
+}
+
+/// The question that a call was, for a user who has written something new instead of an answer.
+pub(super) fn may_i(call: &ToolCall) -> String {
+    format!("May I call {}?", describe(call))
+}
+
+fn describe(call: &ToolCall) -> String {
+    format!("`{}` with {}", call.name, shorten(&call.arguments, 200))
+}
+
+pub(super) fn broken_arguments(problem: &str) -> String {
+    format!("Not run: the arguments aren't a valid JSON object ({problem}).")
+}
+
+pub(super) fn unknown_tool<'a>(name: &str, tools: impl Iterator<Item = &'a str>) -> String {
+    let tools = tools.collect::<Vec<_>>().join(", ");
+    format!("Not run: there's no tool called \"{name}\". You have: {tools}.")
+}
+
+pub(super) fn repeating(tool: &str, calls: u32, failing: bool) -> String {
+    let what = if failing {
+        "and it keeps failing"
+    } else {
+        "and it won't tell you anything new"
+    };
+    format!(
+        "You've now made the same `{tool}` call {calls} times in a row, {what}. Think about why \
+         and try something else. If you can't get any further, tell the user what's in the way."
+    )
+}
+
+pub(super) const REPLY_CUT_OFF: &str = "Your last reply hit the output limit. Go on where it \
+     ended, in smaller steps.";
+
+pub(super) const NO_CALL: &str = "You stopped to call a tool, but there's no call in your last \
+     reply. Make it now. If you don't need it any more, finish your answer.";
+
+pub(super) const NO_REPLY: &str = "Your last reply was empty. If there's still something to do, \
+     go on. If not, tell the user how it ended.";
+
+pub(super) const STOPPED: &str =
+    "The user stopped you here. Don't go on with this unless they ask for it.";
+
+pub(super) const REFUSED: &str = "You declined to go on here. What you had got last was removed \
+     from this conversation, so that you can go on with what follows.";
+
+pub(super) const OUTPUT_REFUSED: &str = "[Removed, because you declined to go on after this.]";
+
+pub(super) fn moved(from: &Path, to: &Path) -> String {
+    format!(
+        "The user has moved this session from {} to {}. Your commands and relative paths start \
+         there now. What you know about files in the old folder may be different in the new one.",
+        from.display(),
+        to.display()
+    )
+}
+
+/// The model knows this one and the next by their words, and hears them once more if they've changed.
+pub(super) const NOBODY_IS_ASKED: &str = "The user has allowed everything in this session, so nobody \
+     is asked before your calls run. You don't have to avoid calls that would need a yes, or announce \
+     them. Whatever can't be undone happens at once, so be sure that it's what they want.";
+
+pub(super) const USER_IS_ASKED: &str = "From now on, the user is asked again before some of your \
+     calls run.";
+
+pub(super) const NO_IMAGES: &str = "[An image. You can't see images.]";
+
+pub(super) const IMAGE_CLEARED: &str = "[An image was here. It was cleared to save space.]";
+
+/// What was there is still saved. If it's a file, it may look different by now, so reading it again is no
+/// answer to what the agent saw then. There can be hundreds of these, so they're short.
+pub(super) fn output_cleared(bytes: usize, images: usize, id: Option<&str>) -> String {
+    let images = match images {
+        0 => String::new(),
+        1 => " and an image".into(),
+        more => format!(" and {more} images"),
+    };
+    let size = size(bytes);
+    match id {
+        Some(id) => format!("[{size}{images} of old output cleared. To see it: {OUTPUT} {id}]"),
+        None => format!("[{size}{images} of old output cleared to save space.]"),
+    }
+}
+
+/// The command with which an agent finds what a call has returned.
+const OUTPUT: &str = "sepulkit output";
+
+/// In the middle of a text. `id` is the call that has returned it.
+pub(super) fn left_out(bytes: usize, id: Option<&str>) -> String {
+    let size = size(bytes);
+    match id {
+        Some(id) => format!("\n[… {size} left out. To see it: {OUTPUT} {id} …]\n"),
+        None => format!("\n[… {size} left out to save space …]\n"),
+    }
+}
+
+fn size(bytes: usize) -> String {
+    match bytes {
+        0..1_000 => format!("{bytes} bytes"),
+        _ => format!("{} KB", bytes / 1_000),
+    }
+}
+
+/// In the place of prompts in the middle of a very long conversation.
+pub(super) const PROMPTS_MISSING: &str =
+    "[Some of the user's prompts are missing here, because there were too many of them.]";
+
+/// The question follows, or whatever the agent had said last.
+const ASKED: &str = "Before the user's next prompt, you had asked:\n";
+
+/// Comes before an answer when everything else from that time is gone.
+pub(super) fn asked(question: &str) -> String {
+    format!("{ASKED}{question}")
+}
+
+/// The question in such a note.
+pub(super) fn asked_in(note: &UserMessage) -> Option<&str> {
+    match &note.parts[..] {
+        [Part::Text(text)] => text.strip_prefix(ASKED),
+        _ => None,
+    }
+}
+
+pub(super) const SUMMARISE: &str = "\
+This conversation has become too long. Write a summary that replaces everything up to here. You'll \
+go on working with nothing but this summary, your most recent steps and the user's prompts. Long \
+prompts are cut in the middle, and if there are very many, some are missing.
+
+Don't call any tools, and write only the summary. It has to say:
+
+- What the user has decided: every wish, rule and limit that still counts, and what it's about. That \
+includes small things, things from long ago, and everything that an earlier summary says about it. \
+If a later decision changes an earlier one, say what counts now, and for what. Often, only a part \
+changes, and the earlier one still counts for the rest.
+- What has been done and found out, with exact file paths, commands, names, numbers and error \
+messages.
+- What didn't work and why, so that nobody tries it again.
+- What's still open, and the next step.
+
+Leave out what can easily be looked up again, such as the content of files.";
+
+/// For a model that hasn't got the conversation itself.
+pub(super) fn summarise_told(told: &str) -> String {
+    format!(
+        "This is what has happened in this conversation so far. Long texts are cut, and most outputs \
+         are missing.\n\n<conversation>\n{told}\n</conversation>\n\n{SUMMARISE}"
+    )
+}
+
+pub(super) fn told_prompt(text: &str) -> String {
+    format!("The user wrote:\n{text}")
+}
+
+pub(super) fn told_note(text: &str) -> String {
+    format!("Sepulkit noted:\n{text}")
+}
+
+pub(super) fn told_reply(text: &str) -> String {
+    format!("You wrote:\n{text}")
+}
+
+/// Without an output, nobody knows what it was.
+pub(super) fn told_call(tool: &str, arguments: &str, output: &str, has_failed: bool) -> String {
+    let result = match (output, has_failed) {
+        ("", false) => String::new(),
+        ("", true) => " It failed.".into(),
+        (output, false) => format!(" It returned:\n{output}"),
+        (output, true) => format!(" It failed:\n{output}"),
+    };
+    format!("You called `{tool}` with {arguments}.{result}")
+}
+
+pub(super) const TOLD_IMAGE: &str = "[An image.]";
+
+/// Before the first thing that isn't missing.
+pub(super) const TOLD_GAP: &str =
+    "[What else has happened up to here is missing, because it's too long.]";
+
+/// The user's prompts that come before a summary.
+#[derive(Clone, Copy)]
+pub(super) enum Older {
+    Nothing,
+    Prompts,
+    /// What follows after the summary has no other prompt, so it belongs to the last one of these.
+    /// Most of the time, the agent is still at work on it.
+    AtWork,
+}
+
+impl Older {
+    /// Whether there are prompts before the summary, and after it.
+    pub fn new(before: bool, after: bool) -> Self {
+        match (before, after) {
+            (false, _) => Self::Nothing,
+            (true, true) => Self::Prompts,
+            (true, false) => Self::AtWork,
+        }
+    }
+
+    /// How to read them. Otherwise, an agent could begin again with something that was done long ago.
+    fn about(self) -> &'static str {
+        match self {
+            Self::Nothing => "",
+            Self::Prompts | Self::AtWork => {
+                " The messages before this one are the user's prompts from the older part, in their \
+                 own words and in this order. What they decide still counts, except for what a later \
+                 one has changed. What they ask for may be done already, so check that before you \
+                 begin with any of it."
+            }
+        }
+    }
+
+    /// Goes behind the last sentence about what follows.
+    fn about_the_rest(self) -> &'static str {
+        match self {
+            Self::Nothing | Self::Prompts => "",
+            Self::AtWork => " All of that belongs to the last of these prompts.",
+        }
+    }
+}
+
+pub(super) fn summary(text: &str, older: Older, running: &[InBackground]) -> String {
+    let (prompts, rest) = (older.about(), older.about_the_rest());
+    let running = still_running(running);
+    format!(
+        "The conversation became too long, so this summary replaces its older part.{prompts}\n\n\
+         {text}{running}\n\nThe most recent steps follow unchanged.{rest}"
+    )
+}
+
+pub(super) const NO_SUMMARY: &str = "(There's no summary, because writing it failed. Look at the \
+     files to find out what has been done.)";
+
+pub(super) const NOTHING_SINCE: &str = "(What came after this summary is missing, because writing \
+     a new one failed. Look at the files to find out what has been done since.)";
+
+// What a model gets of a conversation that another program has recorded.
+
+/// Comes before the part that's still there.
+pub(super) fn adopted(
+    from: &str,
+    summary: Option<&str>,
+    is_cut: bool,
+    older: Older,
+    files: &str,
+) -> String {
+    let mut text = format!(
+        "This conversation began in {from}, and now it goes on in Sepulkit. You're the same agent, but \
+         your tools are different ones. Notes like this one say what the old tools did.{files}"
+    );
+    text += older.about();
+    match (summary, is_cut) {
+        (Some(summary), _) => {
+            text += &format!(
+                " This summary replaces everything else from the older part:\n\n{summary}\n\n"
+            );
+            text += match is_cut {
+                true => {
+                    "Some of what was done after this summary is missing. Look at the files to find \
+                     out about it. The most recent part follows."
+                }
+                false => "What came after this summary follows.",
+            };
+        }
+        (None, true) => {
+            text += " Everything else from the older part is missing, because it was too long. Look \
+                     at the files to find out what was done. The most recent part follows.";
+        }
+        (None, false) => {}
+    }
+    text + older.about_the_rest()
+}
+
+pub(super) fn adopted_files(from: &str, folder: &str, names: &[&str]) -> String {
+    format!(
+        " {from} still keeps files that belong to this conversation in the folder {folder}: {}. \
+         Read them if you need them, but don't change anything in there.",
+        names.join(", ")
+    )
+}
+
+pub(super) fn adopted_calls(from: &str, calls: &str) -> String {
+    format!("What the tools of {from} did next:\n\n{}", calls.trim_end())
+}
+
+/// One of the most recent calls. `has_failed` is `None` if it has no result.
+pub(super) fn adopted_call(
+    title: &str,
+    tool: &str,
+    arguments: &str,
+    output: &str,
+    has_failed: Option<bool>,
+) -> String {
+    let result = match (output, has_failed) {
+        ("", Some(true)) => "It failed.".to_owned(),
+        ("", Some(false)) => "It returned nothing.".to_owned(),
+        (output, Some(true)) => format!("It failed:\n{output}"),
+        (output, Some(false)) => format!("It returned:\n{output}"),
+        (output, None) => output.to_owned(),
+    };
+    format!("- {title}\n`{tool}` with {arguments}\n{result}\n\n")
+}
+
+/// An older call. The model can look up again what it needs.
+pub(super) fn adopted_old_call(title: &str, is_failure: bool) -> String {
+    match is_failure {
+        true => format!("- {title} (failed)\n"),
+        false => format!("- {title}\n"),
+    }
+}
+
+pub(super) const ADOPTED_IMAGE: &str = "[An image. It's attached.]";
+
+pub(super) fn adopted_failure(problem: &str) -> String {
+    format!("Your work was interrupted here, because something went wrong: {problem}")
+}
+
+/// For the log.
+pub(super) const REFUSED_AGAIN: &str =
+    "The model refused again, maybe because of what it had refused before.";
+
+/// For the user.
+pub(super) fn gave_up_repeating(tool: &str, calls: u32) -> String {
+    format!("The agent made the same `{tool}` call {calls} times in a row, and it always failed.")
+}
+
+/// For the user.
+pub(super) const GAVE_UP_CUT_OFF: &str =
+    "The model's replies ended too early several times in a row.";

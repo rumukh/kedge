@@ -1,6 +1,6 @@
-# Kedge and the Agent Host Protocol
+# Sepulkit and the Agent Host Protocol
 
-The host speaks [AHP](https://microsoft.github.io/agent-host-protocol/) 1.1, and also 1.0 and 0.9 with older clients. `kedge`, the desktop app and every other client use the same protocol.
+The host speaks [AHP](https://microsoft.github.io/agent-host-protocol/) 1.1, and also 1.0 and 0.9 with older clients. `sepulkit`, the desktop app and every other client use the same protocol.
 
 ## Connections
 
@@ -10,46 +10,63 @@ The host speaks [AHP](https://microsoft.github.io/agent-host-protocol/) 1.1, and
 | TLS, on port 7373 | The user's other devices, once they're paired. Off until then, see [Remote control](design.md#remote-control). The messages are the same lines of JSON |
 | WebSocket | Programs on this machine that have the key. Off by default |
 
-**To turn on the WebSocket,** put `{ "websocket_port": 4242 }` into `settings.json` in Kedge's folder and restart the host. The key is in `websocket-key` next to it. Clients send it as `Authorization: Bearer <key>`, or as `tkn` or `key` in the address: `ws://127.0.0.1:4242?tkn=<key>`. The host only listens on 127.0.0.1 and refuses every request that comes from a web page. VS Code's own window is one as well, but it comes from the installation, and no website can claim that.
+**To turn on the WebSocket,** put `{ "websocket_port": 4242 }` into `settings.json` in Sepulkit's folder and restart the host. The key is in `websocket-key` next to it. Clients send it as `Authorization: Bearer <key>`, or as `tkn` or `key` in the address: `ws://127.0.0.1:4242?tkn=<key>`. The host only listens on 127.0.0.1 and refuses every request that comes from a web page. VS Code's own window is one as well, but it comes from the installation, and no website can claim that.
 
-**VS Code** can work with Kedge's sessions in its Agents window (`code --agents`). It connects by itself with these settings:
+**VS Code** can work with Sepulkit's sessions in its Agents window (`code --agents`). It connects by itself with these settings:
 
 ```json
 "chat.remoteAgentHosts": [
-    { "address": "127.0.0.1:4242", "name": "Kedge", "connectionToken": "<key>" }
+    { "address": "127.0.0.1:4242", "name": "Sepulkit", "connectionToken": "<key>" }
 ],
 "chat.agentHost.allowSignedOutWhenUsable": true
 ```
 
-Without the last one, it insists on its own sign-in to GitHub. That was tried with VS Code 1.143. When its terminal panel is open, it asks every host for a terminal and shows an error, because Kedge has none. AHP can't say so in advance.
+Without the last one, it insists on its own sign-in to GitHub. That was tried with VS Code 1.143. When its terminal panel is open, it asks every host for a terminal and shows an error, because Sepulkit has none. AHP can't say so in advance.
 
 The key stays the same until you delete its file. On a computer that several people use, keep the WebSocket off: while your host isn't running, someone else could listen on its port, and a client that connects then would tell them the key.
 
-Kedge's folder is `%LOCALAPPDATA%\Kedge` on Windows, `~/.local/share/kedge` on Linux and `~/Library/Application Support/Kedge` on macOS. `KEDGE_FOLDER` and `KEDGE_PIPE` move it, for example for tests. Kedge creates its folder so that only you can open it. If you choose one that exists already, make sure that this is true for it, too. On Linux and macOS, the host doesn't start otherwise.
+Sepulkit's folder is `%LOCALAPPDATA%\Sepulkit` on Windows, `~/.local/share/sepulkit` on Linux and `~/Library/Application Support/Sepulkit` on macOS. `SEPULKIT_FOLDER` and `SEPULKIT_PIPE` move it, for example for tests. A Sepulkit that's installed somewhere else finds its folder by itself. Sepulkit creates its folder so that only you can open it. If you choose one that exists already, make sure that this is true for it, too. On Linux and macOS, the host doesn't start otherwise.
 
-## What Kedge adds
+## What Sepulkit adds
 
-Everything has a name that starts with `x-kedge`, or is under `kedge` in a `_meta` object. Clients that don't know it can still use all the rest.
+Everything has a name that starts with `x-sepulkit`, or is under `sepulkit` in a `_meta` object. Clients that don't know it can still use all the rest.
 
 | Addition | Why AHP isn't enough |
 |---|---|
 | Who the host is, in the results of `initialize` and `reconnect` | Nothing says that a host was restarted, and that the reply it was writing is gone |
 | What the client may do there, the user's home folder and how paths look, in the same place | AHP has no rights, and it says the rest only to new clients, not to one that comes back |
 | How many turns a client wants and which host it knew, in `reconnect` | A restarted host would send whole chats, with thousands of turns. And it can't know what the client has missed |
-| `x-kedge/dispatchAction` | `dispatchAction` has no answer, so after a lost connection nobody knows whether a prompt arrived. This one can be repeated until there is an answer, and still counts once |
-| `x-kedge/useModel` | AHP has a model for each message, but none for an agent that's already working |
-| `x-kedge/moveSession` | AHP only lets clients change folders if a session can have several. All clients then get its `session/workingDirectoryReplaced` |
-| `x-kedge/import` | Kedge looks for [sessions of GitHub Copilot](design.md#importing-copilot-sessions) by itself. With this, a client can ask for it, and hears what couldn't be read |
-| `x-kedge/findFiles` | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
-| `x-kedge/addFile` | A file from the user's device for an agent on another one. With `resourceWrite`, a client would have to know a good place for it, and a large file would hold up everything else |
-| The channel `x-kedge-extensions://`, and one for each open panel that starts with `x-kedge-panel:/` | [Extensions](#extensions): which there are, what they show, and what the user does with them |
-| The channel `x-kedge-host://` | Signing in, trusted folders, the model for new sessions, how many sessions are still being imported, and restarting the host |
-| The channel `x-kedge-devices://`, with `x-kedge/pair`, `stopPairing`, `changeDevice` and `removeDevice` | Which other devices may connect, and what they may do |
-| `x-kedge/addressesChanged`, for other devices | Where the host can be reached from now on |
-| `x-kedge/listening`, from both sides between two devices | That a long message is still arriving, and so the other side hasn't gone |
-| Details of sessions, prompts, calls, notifications and costs | Whether a folder is trusted, where a session comes from and whether its model or folder is gone, whether a command was lost, what a notification is about, and what a turn costs |
+| `x-sepulkit/dispatchAction` | `dispatchAction` has no answer, so after a lost connection nobody knows whether a prompt arrived. This one can be repeated until there is an answer, and still counts once |
+| `x-sepulkit/useModel` | AHP has a model for each message, but none for an agent that's already working |
+| `x-sepulkit/moveSession` | AHP only lets clients change folders if a session can have several. All clients then get its `session/workingDirectoryReplaced` |
+| Whether some sessions are still missing, in the answer to `listSessions` | Sepulkit doesn't wait long for its first look for sessions of GitHub Copilot, and AHP can't say that a list isn't complete yet. The rest arrives as `root/sessionAdded` |
+| `x-sepulkit/allowAll` | Whether [nothing asks the user](design.md#agent-tools) before a call any more, in a session or in all of them. The details of a session only have what the user has said about it. If there's nothing, it goes by the state of the host. A new session that an agent wants gets the same as the one of that agent. If it's the answer to a question, the request says to which one, and the host refuses it as soon as that isn't open any more. If an automation has a new session for each run, there's one choice for all of them. The details of these sessions say so, and the request can also be about the automation itself. `forAllRuns` means that the client has told the user that it's for all runs. Without it, for example from an older client, it only counts for the run of that session. If an automation only runs once, that's where clients find what counts once it has begun, and the details of the automation say which session that is |
+| `x-sepulkit/choose` | Whether the host may do [what costs something](design.md#what-costs-something-needs-a-yes) by itself: copy all sessions of GitHub Copilot, and keep conversations in the model's cache. What the user has said so far, and what it would cost, is in the state of the host |
+| `x-sepulkit/import` | Sepulkit looks for [sessions of GitHub Copilot](design.md#importing-copilot-sessions) by itself. With this, a client can ask for it, and hears what couldn't be read |
+| `x-sepulkit/giveWork`, and in `createSession` which agent wants the session | An agent can start others or send them prompts, and those can do the same. Its host has to say yes first, and says what else to do if [that has gone too far](design.md#agents-that-give-work-to-each-other). The session then says who has started it, and AHP only has an origin for those of automations. A prompt from an agent has AHP's origin `agent`, because every other one counts as a word from the user. If the agent works for an automation, the prompt also says for which run, because that has to pay for it. And the request says from which of the agent's calls it comes, because whoever has set that going [has to answer for it](design.md#in-the-background) |
+| `x-sepulkit/findFiles` | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
+| `x-sepulkit/addFile` | A file from the user's device for an agent on another one. With `resourceWrite`, a client would have to know a good place for it, and a large file would hold up everything else |
+| `x-sepulkit/findCalls` | A call by the end of its ID, or all calls of a chat in pages, the latest first, each with the address of its output. In AHP, a client only knows the calls of the turns that it has loaded, and a session can have thousands of turns |
+| `x-sepulkit/stopBackground` and `x-sepulkit/readBackground` | [What goes on in the background](design.md#in-the-background). In AHP, a chat only lists it. With these, a client can stop a command, or all of them, and read the latest lines that one has written |
+| `x-sepulkit/readImage` | An image of a conversation with as many pixels as the client can use, always as PNG, JPEG or WebP. `resourceRead` has all of it, and a screenshot can take seconds on a slow line |
+| The channel `x-sepulkit-extensions://`, and one for each open panel that starts with `x-sepulkit-panel:/` | [Extensions](#extensions): which there are, what they show, and what the user does with them |
+| The channel `x-sepulkit-host://` | Signing in, trusted folders, the model for new sessions, how many sessions are still being imported, what the host may do by itself, whether nothing asks the user before a call, which version of Sepulkit runs, and restarting the host |
+| `x-sepulkit/changeVersion` and `x-sepulkit/decideChange` | [Changing Sepulkit to another version](design.md#handover-to-a-new-version), and what to do about commands that are still running. If another version has come in since the client looked, nothing happens, and the answer says which one. How it goes on is in the state of the host, and clients connect again to the next one |
+| `x-sepulkit/lookForUpdate` and `x-sepulkit/update` | Whether there's a later release of Sepulkit for the host's computer, and changing to it. The host downloads it itself. The answer to `x-sepulkit/update` only comes when everything is over, and by then, another host is usually there. So the client asks that one again, as after every lost connection, and the ID says which update it was |
+| `x-sepulkit/searchWeb` | What [the search of the web](design.md#the-web) finds. Only the host has the sign-in for it |
+| `x-sepulkit/openPage` | A page of the web as text, the way the host's computer gets it, for example at its `localhost`. It's for other devices. On the host's computer, clients do that without the host |
+| `x-sepulkit/windowWorks` | That the desktop app shows a chat. A new version has to prove that if there was a window before |
+| The channel `x-sepulkit-devices://`, with `x-sepulkit/pair`, `stopPairing`, `changeDevice` and `removeDevice` | Which other devices may connect, and what they may do. When one of them loses rights, the answer says what it had set going, because that ends then |
+| `x-sepulkit/addressesChanged`, for other devices | Where the host can be reached from now on |
+| `x-sepulkit/listening`, from both sides between two devices | That a long message is still arriving, and so the other side hasn't gone |
+| The channel `x-sepulkit-attention://` | What needs the user: open questions, then failures and answers that nobody has seen, 20 at most. The list of sessions says it, too, but it changes with everything that an agent does, and each message wakes a phone up |
+| `rests` in `initialize` and `reconnect` | That a client may say nothing for an hour, because its device sleeps. The host says `silence` then, in seconds. Each device has only one such connection, and the last one counts |
+| `x-sepulkit/changeAutomation` | AHP only has actions that add, change and remove [automations](design.md#automations), so nobody hears whether it has worked. The answer also has what a new command has printed that looks first. If an agent asks for it, it says in which session it is, because whoever it works for has to answer for it, for which run it works, because that one [has to pay for it](design.md#automations), and from which call it comes. The same is in the details of a `runAutomation` |
+| Details of automations and their runs | AHP can't wake a session that's there already, let a command look first, or limit what a day costs. It also can't say why an automation has stopped, where the session was that it has lost, what was left out, whether nothing asks in its runs, which other one pays for it, what a run waits for, and in one line what has come of it. And its cron knows no years, so a single time is there as well |
+| `timeZone` in `initialize` and `reconnect`, and `x-sepulkit/timeZoneChanged` | The user's 9:00 may not be the host's, and they can travel while a client stays connected. The details of a session have the one of its last prompt |
+| Details of sessions, prompts, calls, notifications and costs | Whether a folder is trusted, whether nothing asks in a session, whether it only has what has come of a run, where it comes from and whether its model or folder is gone, whether only other agents wait for its end, whether a command was lost, which images a call shows to the user, where in an answer an image belongs and how large it is, what a notification is about, and what a turn costs |
 
-`crates/kedge-link/src/extension.rs`, `extensions.rs` and `devices.rs` have the details, and `crates/kedge-link/src/client.rs` is a client that uses them.
+`crates/sepulkit-link/src/extension.rs`, `extensions.rs`, `automations.rs`, `choices.rs`, `devices.rs`, `versions.rs` and `web.rs` have the details, and `crates/sepulkit-link/src/client.rs` is a client that uses them.
 
 ### Extensions
 
@@ -57,40 +74,55 @@ The code of [extensions](design.md#extensions) only runs in the host. Clients dr
 
 | Channel, action or request | What it does |
 |---|---|
-| `x-kedge-extensions://`, `x-kedge/extensionsChanged` | All extensions with their commands, panels, themes and problems. After each change, the whole list comes again |
-| `x-kedge/extensionSuggested` | An agent wants to show a panel or a theme to the user. It's an action without a place in the state, so a client that connects later doesn't get it |
-| `x-kedge-panel:/{extension}/{panel}/{session}`, `x-kedge/panelChanged` | A panel for a session, as a tree of building blocks. It's only drawn while a client has subscribed to it. After each change, the whole tree comes again |
-| `x-kedge/showRows` | Which rows of a list the user can see. Without this, a list has its first 100 |
-| `x-kedge/panelEvent` | A click, a changed field, something that was sent, or the wish to see what's new. Whatever has changed in the panel arrives before the answer |
-| `x-kedge/runCommand`, `x-kedge/render` | A command of an extension, and a block of code that one can draw |
-| `x-kedge/publishExtension`, `x-kedge/changeExtension`, `x-kedge/setSecret` | What `kedge extension` does: adding a version, going back, switching on and off, removing, and entering a secret |
-| `x-kedge/extensionVersions`, `x-kedge/extensionSource`, `x-kedge/extensionLog` | Everything about one of them |
+| `x-sepulkit-extensions://`, `x-sepulkit/extensionsChanged` | All extensions with their commands, panels, themes and problems. After each change, the whole list comes again |
+| `x-sepulkit/extensionSuggested` | An agent wants to show a panel or a theme to the user. It's an action without a place in the state, so a client that connects later doesn't get it |
+| `x-sepulkit-panel:/{extension}/{panel}/{session}`, `x-sepulkit/panelChanged` | A panel for a session, as a tree of building blocks. It's only drawn while a client has subscribed to it. After each change, the whole tree comes again |
+| `x-sepulkit/showRows` | Which rows of a list the user can see. Without this, a list has its first 100 |
+| `x-sepulkit/panelEvent` | A click, a changed field, a key, something that was sent, or the wish to see what's new. Whatever has changed in the panel arrives before the answer |
+| `x-sepulkit/runCommand`, `x-sepulkit/render` | A command of an extension, and a block of code that one can draw. Without a tree in the answer, the code stays as it is |
+| `x-sepulkit/publishExtension`, `x-sepulkit/changeExtension`, `x-sepulkit/setSecret` | What `sepulkit extension` does: adding a version, going back, switching on and off, removing, and entering a secret |
+| `x-sepulkit/extensionVersions`, `x-sepulkit/extensionSource`, `x-sepulkit/extensionLog` | Everything about one of them |
 
 - **Requests that change something have an ID** and happen once, also if a client repeats them after a lost connection. That ends with the host: if it was restarted in the meantime, nobody knows, and the client has to say so instead of asking again.
-- **A question about privileges is a tool call like any other** that waits for approval. `question` in its details has each privilege with the author's reason, and what they add up to. For a new version of an extension, it also says what's different, with a diff of the code. Clients that don't know it show the same as text. Names that the author has chosen are between backticks there, because a folder could be called like a sentence of Kedge.
-- **Something needs a yes first?** Then the answer to `x-kedge/panelEvent` and `x-kedge/runCommand` is an error, and its `data` has the question and the version that asks it. Once the user has said yes, the client sends the same again with a new ID and that in `confirmed`. If there's another version or another question by then, the user is asked once more.
+- **A question about privileges is a tool call like any other** that waits for approval. `question` in its details has each privilege with the author's reason, and what they add up to. For a new version of an extension, it also says what's different, with a diff of the code. Clients that don't know it show the same as text. Names that the author has chosen are between backticks there, because a folder could be called like a sentence of Sepulkit.
+- **Something needs a yes first?** Then the answer to `x-sepulkit/panelEvent` and `x-sepulkit/runCommand` is an error, and its `data` has the question and the version that asks it. Once the user has said yes, the client sends the same again with a new ID and that in `confirmed`. If there's another version or another question by then, the user is asked once more.
+- **A board** is one part with all of its cells. Going to a cell is a change of the board like a new text in a field. A click on it comes after that as an event of its own. If only the extension moves the cursor, the board says so.
+- **Keys** are only for panels that say so in their state. A client keeps Tab, Escape and everything with Ctrl or Alt for itself. The arrows, Enter and the space bar belong to a board first. With several of them, it's the one that wants to hear where its cursor is, then the one whose cursor the extension moves, and otherwise the one that the user has touched last. So a click on a row of digits doesn't take the arrows from a sudoku.
+- **What the user decides is about what they've seen.** `seen` in `x-sepulkit/changeExtension` is the version that counted then, and `server` in `x-sepulkit/setSecret` is the only one that gets the secret. If one of them is different by now, nothing happens, and the answer says so.
+- **What a tool has for the user** is `view` in the details of its call, next to the names of the extension and the tool. It's a tree of the same building blocks as a panel, but nothing in it can be clicked except for links. A large one has to be read like all large contents. Clients that don't know it show the text for the agent.
 - **A device that may only watch** gets the list, but no panels and no blocks of code that an extension draws. For those, the host would have to run its code.
 - **A prompt from an extension** has the origin `tool`, and its details say which one it was. Notes of extensions for the agent and news about extensions are system notifications of their own kinds.
 
-`crates/kedge-link/src/extensions.rs` has the types.
+`crates/sepulkit-link/src/extensions.rs` has the types.
 
 ## What works differently
 
 - **A model has up to two settings** in its `configSchema`: `thinkingLevel`, and `contextTier` if it costs more in a long conversation. The state of a session always has the current values. A choice that says nothing about `contextTier` leaves it as it is, also with another model.
 - **A turn has the ID of its prompt.** Sending the same prompt again with the same ID changes nothing, and another text with that ID is an error. Only `chat/pendingMessageSet` changes a waiting prompt.
 - **Everything arrives in the order in which it happened,** over all channels. So the number of the last action that a client has got is enough to continue after a lost connection.
+- **`reconnect` doesn't repeat all `automation/set` actions.** Each of them has the whole automation, so only the last one about it comes. Otherwise, a device that was asleep would have to load hundreds of them first.
 - **A prompt that can't be saved,** for example because the disk is full, isn't refused, because it runs as soon as it's saved. The answer comes then. If that takes more than ten seconds, the client gets an error that says so. Until it's saved, the session takes nothing new, except a wish to stop, and the activity of the chat says why.
-- **Requests can be repeated with the same ID** after a lost connection, if the client comes back with the same `clientId`. If the host has done it before, the answer is the old one. A host that was restarted only knows that for prompts, approvals and files, because they have IDs of their own. The rest says how something should be, so doing it again only matters if somebody else has changed it in between. If it gives somebody more rights, better ask the user again.
+- **Requests can be repeated with the same ID** after a lost connection, if the client comes back with the same `clientId`. If the host has done it before, the answer is the old one. A host that was restarted only knows that for prompts, approvals, files and updates, because they have IDs of their own. The rest says how something should be, so doing it again only matters if somebody else has changed it in between. If it gives somebody more rights, better ask the user again.
 - **If something crashes** while a client waits for its answer, the host closes the connection instead of guessing. The client comes back and asks again.
+- **When the host ends,** it closes its side of the connection after the last answer, and waits for a second at most until the client has closed it, too. So a client should read to the end, and then close it at once.
 - **`fetchTurns` wants the newest cursor** that the client has got. With an older one, there would be a hole, so it's a conflict.
 - **`customizations`** has the folders with instructions and skills. If one is disabled, the user doesn't trust it. If one is degraded, something in it can't be used, and the message says why.
-- **A steering message ends the running turn** after its current step and starts the next one, which goes on with the same work. AHP can only call the first one complete. So its last part is a system notification that says so, with the kind `steered`. Whoever waits for the end of the work should then wait for the next turn, as `kedge` does.
+- **A steering message ends the running turn** as soon as nothing runs any more, and starts the next one, which goes on with the same work. Calls that haven't begun are cancelled with the reason `skipped`, and one that waits for an approval at once. AHP can only call the first turn complete. So its last part is a system notification that says so, with the kind `steered`. Whoever waits for the end of the work should then wait for the next turn, as `sepulkit` does.
 - **If the agent isn't working, a steering message starts a turn at once.** AHP says to keep it until there's another turn. But then a message that arrives a moment after the end of a turn would wait until the user writes something else.
+- **A turn can run while prompts wait for the user.** After a stop or a failure, what they've written before only goes on when they want that. But an automation can be at work in the same session, and its turn changes nothing about these. Then `held` in the details of the session has the IDs of those that wait for a word from the user.
+- **`backgroundWork` has no terminals,** because Sepulkit has none. What a command writes is in a file, and `x-sepulkit/readBackground` returns the latest lines of it. The details of a session, under `sepulkit` in its `_meta`, say more about each command: whether the agent waits for its end, and how it has ended if the agent doesn't know that yet. Lists of sessions have the same. As long as `awaited` is set there, the agent will go on by itself, so whoever waits for the end of the work should wait for that, too. If a command does nothing for a long time, the agent hears that once. Then `silent` is set, and nobody waits for it any more.
 - **A session has one chat with its agent.** Its title is always "Chat", because AHP has no action that changes the title of a chat. The session has the real title.
-- **Imported sessions can have more chats,** which can only be read. Their names have `/x-kedge-branch/` in them. Some sessions have hundreds, so the list of sessions leaves them out. The state of the session has them.
+- **Imported sessions can have more chats,** which can only be read. Their names have `/x-sepulkit-branch/` in them. Some sessions have hundreds, so the list of sessions leaves them out. The state of the session has them.
 - **An imported session may not be complete yet** when somebody opens it. Then `import.isComing` is set in its details, and the chat has its newest turns. Whatever a client wants gets its answer when the rest is there. Usually, nothing of what the client has changes then. If it does, for example because the last turn went on, the host sends `chat/truncated` and `chat/turnsLoaded`.
 - **A turn from another program can be unfinished,** mostly because that program is still at work on it. Nothing has failed, and nobody has stopped it, but AHP can only call it cancelled. So its last part is a system notification that says so, with the kind `unfinished`. A call that was still running then has the `end` `unfinished`.
-- **Files:** `resourceList`, `resourceResolve` and `resourceRead` work for everything that the user can open, except for Kedge's own folder. A device that may only watch gets nothing but the contents of sessions. Changing files is up to the agents. `x-kedge/addFile` only makes new ones, in the session's scratch folder.
+- **Automations start at times and nothing else,** so `listAutomationTriggerDefinitions` is always empty. For everything else, a command can look first.
+- **An automation that's only for once is gone after its run.** Its session stays. But if the run couldn't begin or has failed, the automation stays and says why, until somebody lets it go on, writes something else in its session, or removes it.
+- **A run that has failed can go on,** after an outage, with a higher limit, or because somebody resumes its turn. Then its `lifecycle` is `running` again, with the same turn in the same session.
+- **A run can have several turns,** because its agent can leave something [in the background](design.md#in-the-background) and go on when that has ended. The `turn` in its details is the first one. Until the last one has ended, the `lifecycle` is `running`, and the details say what it waits for.
+- **Nobody can cancel a run,** but its turn can be stopped like any other. If its automation is removed or paused, it goes on to its end, and the limit still counts. The state has the last 20 runs of each automation, and there's nothing older. The list of sessions still has those that had a result.
+- **Files:** `resourceList`, `resourceResolve` and `resourceRead` work for everything that the user can open, except for Sepulkit's own folder. A device that may only watch gets nothing but the contents of sessions. Changing files is up to the agents. `x-sepulkit/addFile` only makes new ones, in the session's scratch folder.
+- **Images divide an answer.** If it names one that's a file, as in `![A chart](out/chart.png)`, a `contentRef` with a copy comes right after that paragraph, and the text goes on in another part. So every client shows it where it belongs. AHP has no place for what else a client has to know, so it's in the address, behind a `?`: what the text calls the image, and how large it is. With that, a client can show the image instead of its name in the text.
+- **An image can be missing for good.** Then its address is `x-sepulkit-content:/missing` or `x-sepulkit-content:/not-found`, and reading it says why. A client that knows that needs less space for it.
 - **Large contents are left out** of the state: outputs of more than 2 KB, images and long arguments. Clients read them with `resourceRead` when somebody wants to see them.
 - **A client that asks for no limit** gets up to 64 MB of a chat, and the rest in pages. On another device, it only gets a page of at most 20 turns.
 - **Limits for other devices:** at most 500 channels for each connection, and 64 chats in one answer. Whatever is missing in it can be subscribed to one by one.
@@ -102,27 +134,27 @@ The code of [extensions](design.md#extensions) only runs in the host. Clients dr
 
 | Failures | Tests | Why |
 |---|---|---|
-| 53 | `resources/*`, except reading and listing | They change and watch files through the protocol. In Kedge, only agents do that, and clients read what agents have produced |
+| 53 | `resources/*`, except reading and listing | They change and watch files through the protocol. In Sepulkit, only agents do that, and clients read what agents have produced |
 | 4 | `chats/pending-message-*` with a steering message in an idle chat | It starts a turn, see above |
 | 4 | `tools/client-tools/*` | Agents only use the tools of the host. Extensions will add more |
-| 3 | `chats/truncated/*` | Kedge never removes a part of a conversation |
+| 3 | `chats/truncated/*` | Sepulkit never removes a part of a conversation |
 | 3 | `chats/attachments/*` | A chat can't be attached to a prompt yet |
 
-What the suite doesn't cover is in Kedge's own tests in `crates/kedge-tests`: the pages of AHP 1.1, the additions above, restarts of the host, and what happens when anything is killed at any moment.
+What the suite doesn't cover is in Sepulkit's own tests in `crates/sepulkit-tests`: the pages of AHP 1.1, the additions above, restarts of the host, and what happens when anything is killed at any moment.
 
 **To run it,** start a host with a scripted model and an open WebSocket:
 
 ```sh
-cargo build -p kedge-tests
-export KEDGE_FOLDER=/tmp/kedge-conformance
-mkdir -p -m 700 $KEDGE_FOLDER && echo '{ "websocket_port": 18999 }' > $KEDGE_FOLDER/settings.json
-target/debug/kedge-test-host &
+cargo build -p sepulkit-tests
+export SEPULKIT_FOLDER=/tmp/sepulkit-conformance
+mkdir -p -m 700 $SEPULKIT_FOLDER && echo '{ "websocket_port": 18999 }' > $SEPULKIT_FOLDER/settings.json
+target/debug/sepulkit-test-host &
 cd agent-host-protocol-samples/tools/ahp-conformance && npm install
-export KEY="Bearer $(cat $KEDGE_FOLDER/websocket-key)"
-node src/cli.ts kedge.yml --reporter cli --proposed
+export KEY="Bearer $(cat $SEPULKIT_FOLDER/websocket-key)"
+node src/cli.ts sepulkit.yml --reporter cli --proposed
 ```
 
-with this `kedge.yml`:
+with this `sepulkit.yml`:
 
 ```yaml
 target:

@@ -1,0 +1,75 @@
+//! How Sepulkit programs on one machine find each other and talk.
+//!
+//! - [`attention`]: what needs the user, for a phone in a pocket.
+//! - [`automations`]: prompts that start by themselves.
+//! - [`place`]: the folder of a host, and the name of its pipe.
+//! - [`pipe`]: the local connection, which only the current user can open.
+//! - [`extension`]: what Sepulkit adds to the Agent Host Protocol.
+//! - [`extensions`]: the same for the extensions that agents and users write.
+//! - [`client`]: what every client needs. It starts a host, reconnects and never loses a prompt.
+//! - [`choices`]: what a host only does by itself if the user wants to pay for it.
+//! - [`devices`]: what a host says about the devices that may connect to it.
+//! - [`files`]: names of files.
+//! - [`frugal`]: sockets that still work when the system has no memory left for them.
+//! - [`memory`]: gives memory back to the system.
+//! - [`mirror`]: the client's copy of what the host shows.
+//! - [`often`]: what happens again and again, for logs.
+//! - [`pass`]: gives another process what's open in this one.
+//! - [`remote`]: hosts on other devices.
+//! - [`save`]: small files that several programs change.
+//! - [`text`]: text that comes from somewhere else.
+//! - [`versions`]: what a host says about its version, and how it changes to another one.
+//! - [`web`]: a search, and pages as text.
+//! - [`when`]: times at which something happens by itself, in words and as cron expressions.
+//!
+//! Host and clients speak AHP 1.1. On the pipe, every message is one line of JSON.
+
+pub mod attention;
+pub mod automations;
+pub mod choices;
+pub mod client;
+pub mod devices;
+pub mod extension;
+pub mod extensions;
+pub mod files;
+pub mod frugal;
+pub mod memory;
+pub mod mirror;
+pub mod often;
+pub mod pass;
+pub mod pipe;
+pub mod place;
+pub mod remote;
+pub mod save;
+pub mod text;
+pub mod versions;
+pub mod web;
+pub mod when;
+#[cfg(windows)]
+mod windows;
+
+/// Set for all commands of agents. They can do what the user can, but they can't widen what
+/// they're allowed to do. So `sepulkit` doesn't let them approve anything, for example.
+///
+/// This is only against accidents and against agents that somebody has misled. A program that
+/// removes the variable gets around it.
+pub const AGENT_MARK: &str = "SEPULKIT_AGENT";
+
+/// The ID of the session whose agent runs this command. The same in `sepulkit-tools`.
+pub const SESSION_MARK: &str = "SEPULKIT_SESSION";
+
+/// The time zone of whoever that agent works for, if somebody knows it. This computer may be in another
+/// one. The same in `sepulkit-tools`.
+pub const ZONE_MARK: &str = "SEPULKIT_TIME_ZONE";
+
+/// The run of an automation that this command is for, by the ID of its prompt. If it gives some of that to
+/// another agent, the [message](extension::MessageExtra::work) has this. So what the other one costs counts
+/// for the automation, too. The same in `sepulkit-tools`.
+pub const WORK_MARK: &str = "SEPULKIT_WORK";
+
+/// The ID of the call that has started this command. If the command wants something of the host, that has the
+/// right of whoever has set the call going. The same in `sepulkit-tools`.
+pub const CALL_MARK: &str = "SEPULKIT_CALL";
+
+/// Set for `sepulkit update` if the host runs it for another device, see [`versions::Asked`].
+pub const UPDATE_MARK: &str = "SEPULKIT_UPDATE";

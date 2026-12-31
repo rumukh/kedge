@@ -1,0 +1,27 @@
+{
+  "session": {
+    "host": "pprhbpq09ze7nqw8rnn4gtnj3m",
+    "session": "ahp-session:/01a2c36c-bb94-70d8-a131-36ff452e3773"
+  },
+  "chat": "ahp-chat:/01a2c36c-bb94-70d8-a131-36ff452e3773",
+  "draft": {
+    "prompt": [
+      {
+        "text": "A draft about the cache"
+      },
+      {
+        "image": {
+          "blob": "a6d3a1f2b2d96e28c6668f2223736443832de2417019328f8abd5764a6ec01de",
+          "media_type": "image/png",
+          "width": 3,
+          "height": 2,
+          "name": "made-up.png"
+        }
+      }
+    ],
+    "selection": {
+      "anchor": 26,
+      "head": 26
+    }
+  }
+}

@@ -127,7 +127,7 @@ mod tests {
 
     #[test]
     fn tasks_with_similar_seeds_share_no_file_names() {
-        let root = std::env::temp_dir().join(format!("kedge-chain-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("sepulkit-chain-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         let run = 1_798_215_432_364;
         for number in 0..8_u64 {

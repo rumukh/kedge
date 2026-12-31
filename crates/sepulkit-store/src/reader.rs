@@ -1,0 +1,106 @@
+//! Shows what a session contains.
+
+use std::collections::HashMap;
+
+use sepulkit_core::{
+    agent::{CallEnded, Entry, Turn, TurnHead},
+    id::{ExecutionId, PromptId},
+    message::Cost,
+};
+use serde_json::Value;
+
+use crate::{
+    Branch, CallHead, SessionInfo, Since, Spent, StoreError,
+    file::{
+        SessionFile, read_branches, read_call, read_call_heads, read_cost, read_heads, read_info,
+        read_kept, read_turn,
+    },
+    import::since,
+};
+
+/// Shows what a session contains, also while it's running. It has its own connection, so it
+/// never holds up the agent.
+pub struct Reader(SessionFile);
+
+impl Reader {
+    pub(crate) fn new(file: SessionFile) -> Self {
+        Self(file)
+    }
+
+    pub fn info(&self) -> Result<SessionInfo, StoreError> {
+        let info = read_info(self.0.db())?;
+        info.map(|(info, _)| info).ok_or(StoreError::NotFound)
+    }
+
+    /// Turns without their content, oldest first: the newest ones, or the newest ones before
+    /// another turn.
+    pub fn heads(
+        &self,
+        before: Option<PromptId>,
+        newest: usize,
+    ) -> Result<Vec<TurnHead>, StoreError> {
+        read_heads(self.0.db(), before, newest)
+    }
+
+    /// One turn. So that it's quick even with hundreds of calls, outputs of more than
+    /// [`LARGEST_SHOWN`](sepulkit_core::agent::LARGEST_SHOWN) bytes are left out. [`Reader::call`]
+    /// gets them.
+    ///
+    /// If the turn is running, the reply that's still being written is missing, see
+    /// [`Session::running_turn`](crate::Session::running_turn).
+    pub fn turn(&self, id: PromptId) -> Result<Option<Turn>, StoreError> {
+        read_turn(self.0.db(), id)
+    }
+
+    /// Other conversations that belong to this one, such as those of sub-agents. The oldest first.
+    /// [`Store::branch`](crate::Store::branch) opens them.
+    pub fn branches(&self) -> Result<Vec<Branch>, StoreError> {
+        read_branches(self.0.db())
+    }
+
+    /// What the last import has left for the next one, see [`Recording::state`]. `None` if the
+    /// session wasn't imported.
+    ///
+    /// [`Recording::state`]: crate::Recording::state
+    pub fn import_state(&self) -> Result<Option<Value>, StoreError> {
+        self.0.import_state()
+    }
+
+    /// The same as [`Recording::since`](crate::Recording::since).
+    pub fn since(&self, last: i64) -> Result<Since, StoreError> {
+        since(&self.0, last)
+    }
+
+    /// All records from this one on, complete. The first one is number 1.
+    #[doc(hidden)]
+    pub fn log(&self, first: i64) -> Result<Vec<Entry>, StoreError> {
+        self.0.entries(first)
+    }
+
+    /// What the session has cost. If it was paid in several units, it's the one of the newest turn.
+    pub fn cost(&self) -> Result<Option<Spent>, StoreError> {
+        read_cost(self.0.db())
+    }
+
+    /// What was paid after each turn only to keep the conversation in the server's cache. It isn't
+    /// in the usage of the turn. Turns without that are missing.
+    pub fn costs_of_keeping(&self) -> Result<HashMap<PromptId, Cost>, StoreError> {
+        read_kept(self.0.db())
+    }
+
+    /// Calls that have ended, the newest first: all, or those whose ID ends like this. If there's a
+    /// call in `before`, they have ended before that one.
+    pub fn calls(
+        &self,
+        id_ends_with: Option<&str>,
+        before: Option<ExecutionId>,
+        newest: usize,
+    ) -> Result<Vec<CallHead>, StoreError> {
+        read_call_heads(self.0.db(), id_ends_with, before, newest)
+    }
+
+    /// Everything a call has returned. `None` if it hasn't ended.
+    pub fn call(&self, id: ExecutionId) -> Result<Option<CallEnded>, StoreError> {
+        read_call(self.0.db(), id)
+    }
+}

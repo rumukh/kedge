@@ -91,7 +91,7 @@ impl App {
     fn launch(source: &str, arguments: &[String]) -> Result<(Self, ScreenReader)> {
         use_physical_pixels();
         keep_display_on();
-        let folder = std::env::temp_dir().join(format!("kedge-extension-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("sepulkit-extension-{}", std::process::id()));
         std::fs::create_dir_all(&folder)?;
         let file = folder.join("extension.ts");
         std::fs::write(&file, source)?;
@@ -495,7 +495,7 @@ fn system_time() -> SystemTime {
 /// A small panel to go back to.
 fn counter() -> String {
     String::from(
-        r#"import { button, column, panel, text } from "kedge";
+        r#"import { button, column, panel, text } from "sepulkit";
 export default panel({
   title: "Counter",
   state: { clicks: 0 },

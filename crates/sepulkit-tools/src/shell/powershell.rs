@@ -1,0 +1,547 @@
+//! Commands for PowerShell.
+
+use std::{
+    cell::Cell,
+    env,
+    ffi::OsString,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
+    thread,
+    time::{Duration, Instant},
+};
+
+use super::{Command, Ran, Snapshot, Trouble, Went, changes};
+use crate::{
+    irreversible::Language,
+    process::{self, Channels, End, Launch, Outcome, Paused, Progress, Running, Variables, Watch},
+};
+
+pub const LANGUAGE: Language = Language::PowerShell;
+
+const START: &str = include_str!("powershell.ps1");
+
+const OLD: &str = "Windows PowerShell 5.1 (which has no `&&`, `||` and `?:`)";
+
+/// For an agent that only knows the other one, and for the user, who has to do something about it.
+const CHANGED: &str = "Windows is stuck, and can't start PowerShell 7 from the Store until the computer is \
+                       restarted. From now on, commands run in Windows PowerShell 5.1. That one has no `&&`, \
+                       `||` and `?:`, and uses other encodings for files unless you say `-Encoding utf8`. \
+                       This command hasn't run. Call it again if it's right for that one";
+
+/// How many PowerShells wait for a command. They're for commands that come in quick succession.
+const SPARES: usize = 2;
+
+/// How long PowerShell may take to start. Usually it's a second.
+const LONGEST_START: Duration = Duration::from_secs(120);
+
+/// How long they wait, counted from the last command. Each one takes 50 to 70 MB.
+const KEEP: Duration = Duration::from_secs(5 * 60);
+
+/// Starting PowerShell takes about half a second, so this keeps some that have already started.
+/// Each of them still runs only one command.
+pub struct Interpreter {
+    launcher: Arc<Launcher>,
+    pub description: &'static str,
+    /// The one that comes with Windows, as soon as Windows can't start this one any more.
+    other: OnceLock<Option<Box<Interpreter>>>,
+}
+
+struct Launcher {
+    program: OsString,
+    variables: Variables,
+    spares: Mutex<Spares>,
+    changed: Condvar,
+    #[cfg(test)]
+    is_stuck: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Default)]
+struct Spares {
+    waiting: Vec<Running>,
+    /// Until when to keep them. `None` if nobody takes care of them.
+    keep: Option<Instant>,
+}
+
+impl Interpreter {
+    pub fn find(variables: Variables) -> Result<Self, String> {
+        Self::new(&variables)
+            .or_else(|| Self::old(variables))
+            .ok_or("PowerShell isn't installed.".into())
+    }
+
+    /// PowerShell 7, wherever it's installed.
+    pub fn new(variables: &Variables) -> Option<Self> {
+        let path = variables.get("PATH").unwrap_or_default();
+        let in_path = env::split_paths(path).map(|folder| folder.join("pwsh.exe"));
+        let usual = variables
+            .get("ProgramFiles")
+            .map(|folder| Path::new(folder).join("PowerShell\\7\\pwsh.exe"));
+        // What the Store puts into the path isn't a normal file. Looking at what's behind it fails.
+        let program = in_path
+            .chain(usual)
+            .find(|program| program.is_absolute() && fs::symlink_metadata(program).is_ok())?;
+        Some(Self::with(
+            program,
+            variables.clone(),
+            "PowerShell 7 on Windows",
+        ))
+    }
+
+    /// The one that comes with Windows.
+    pub fn old(mut variables: Variables) -> Option<Self> {
+        // If we were started from PowerShell 7, this leads to modules that don't work here.
+        // PowerShell sets it by itself.
+        variables.remove("PSModulePath");
+        let system = Path::new(variables.get("SystemRoot")?);
+        let program = system.join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        program
+            .is_file()
+            .then(|| Self::with(program, variables, OLD))
+    }
+
+    /// Whether programs may get other arguments than those that are written there. The one that comes with
+    /// Windows leaves out empty ones and doesn't mask quotation marks. The new one only does that if it's
+    /// told to.
+    pub fn changes_arguments(&self, command: &str) -> bool {
+        let wish = "psnativecommandargumentpassing";
+        self.description == OLD || self.has_changed() || command.to_lowercase().contains(wish)
+    }
+
+    /// Whether commands run in the other PowerShell by now.
+    pub fn has_changed(&self) -> bool {
+        self.other().is_some()
+    }
+
+    fn other(&self) -> Option<&Self> {
+        self.other.get()?.as_deref()
+    }
+
+    fn with(program: PathBuf, mut variables: Variables, description: &'static str) -> Self {
+        for (name, value) in [
+            // We start many of them, and each would report that to Microsoft.
+            ("POWERSHELL_TELEMETRY_OPTOUT", "1"),
+            // Python can't write all characters into a pipe otherwise.
+            ("PYTHONIOENCODING", "utf-8"),
+            // `wsl --list` would write UTF-16.
+            ("WSL_UTF8", "1"),
+        ] {
+            if variables.get(name).is_none() {
+                variables.set(name, value);
+            }
+        }
+        Self {
+            launcher: Arc::new(Launcher {
+                program: program.into(),
+                variables,
+                spares: Mutex::default(),
+                changed: Condvar::new(),
+                #[cfg(test)]
+                is_stuck: false.into(),
+            }),
+            description,
+            other: OnceLock::new(),
+        }
+    }
+
+    /// Those that commands start with.
+    pub fn variables(&self) -> &Variables {
+        &self.launcher.variables
+    }
+
+    pub fn warm_up(&self) {
+        if let Some(other) = self.other() {
+            return other.warm_up();
+        }
+        let mut spares = self.launcher.spares();
+        let keeper_exists = spares.keep.is_some();
+        spares.keep = Some(Instant::now() + KEEP);
+        drop(spares);
+        self.launcher.changed.notify_all();
+        if !keeper_exists {
+            let launcher = Arc::clone(&self.launcher);
+            let keeper = thread::Builder::new().name("spare shells".into());
+            if keeper.spawn(move || launcher.keep_spares()).is_err() {
+                self.launcher.spares().keep = None;
+            }
+        }
+    }
+
+    /// `begins` is called when the command begins, because PowerShell may have to start before that.
+    ///
+    /// If Windows can't start this one any more, the other one is used from then on. But whoever has written
+    /// a command has to know that before it runs.
+    pub fn run(&self, command: &Command, watch: Watch, begins: &dyn Fn()) -> Result<Went, Trouble> {
+        if let Some(other) = self.other() {
+            return match command.fits_both {
+                true => other.run(command, watch, begins),
+                false => Err(Trouble::Shell(io::Error::other(CHANGED))),
+            };
+        }
+        let Watch {
+            limit,
+            stop,
+            output,
+            used,
+        } = watch;
+        // PowerShell stops practising when it sees the first byte.
+        let mut message = b"!".to_vec();
+        push_string(&mut message, &command.folder.to_string_lossy());
+        let count = i32::try_from(command.variables.len()).unwrap_or(i32::MAX);
+        message.extend(count.to_le_bytes());
+        for (name, value) in command.variables {
+            push_string(&mut message, name);
+            match value {
+                Some(value) => push_string(&mut message, &format!("={value}")),
+                None => push_string(&mut message, "-"),
+            }
+        }
+        push_string(&mut message, command.text);
+
+        let mut spare = self.launcher.take();
+        // Once the command runs, there's time to start the next PowerShell. Earlier they would
+        // get into each other's way.
+        let is_running = Cell::new(false);
+        let look_at_notes = |notes: &[u8]| {
+            let reports = Reports::new(notes);
+            if reports.started && !is_running.replace(true) {
+                begins();
+                self.warm_up();
+            }
+            reports.progress()
+        };
+        loop {
+            let is_spare = spare.is_some();
+            let running = match spare.take() {
+                Some(running) => running,
+                None => match self.launcher.start() {
+                    Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                        let old = || Self::old(self.launcher.variables.clone()).map(Box::new);
+                        if self.description == OLD || self.other.get_or_init(old).is_none() {
+                            return Err(error.into());
+                        }
+                        let watch = Watch {
+                            limit,
+                            stop,
+                            output,
+                            used,
+                        };
+                        return self.run(command, watch, begins);
+                    }
+                    started => started?,
+                },
+            };
+            // Its own complaints, such as those about the folder, aren't the command's output.
+            let mut early = Vec::new();
+            let mut show = |bytes: Option<&[u8]>| {
+                if is_running.get() {
+                    if !early.is_empty() {
+                        output(Some(&std::mem::take(&mut early)));
+                    }
+                    output(bytes);
+                } else {
+                    early.extend_from_slice(bytes.unwrap_or_default());
+                }
+            };
+            // The limit is for the command, and not for PowerShell.
+            let watch = Watch {
+                limit,
+                stop,
+                output: &mut show,
+                used,
+            };
+            let finished = match running.finish(&message, LONGEST_START, look_at_notes, watch)? {
+                Outcome::Finished(finished) => finished,
+                Outcome::Paused(paused) => {
+                    output(Some(&early));
+                    output(None);
+                    return Ok(Went::Paused(paused));
+                }
+            };
+            let reports = Reports::new(&finished.notes);
+            if reports.started && !early.is_empty() {
+                output(Some(&early));
+                output(None);
+            }
+            if reports.no_folder {
+                return Err(Trouble::Folder);
+            }
+            if !reports.started && finished.end == End::TimedOut {
+                return Err(Trouble::Shell(io::Error::other(format!(
+                    "it didn't start within {} s",
+                    LONGEST_START.as_secs()
+                ))));
+            }
+            if !reports.started
+                && let End::Exited(code) = finished.end
+            {
+                if is_spare {
+                    // It died while it was waiting. It would have said so before running
+                    // anything, so nothing happens twice.
+                    continue;
+                }
+                return Err(Trouble::Shell(io::Error::other(format!(
+                    "it ended with exit code {code} before it had run the command: {}",
+                    String::from_utf8_lossy(&early).trim()
+                ))));
+            }
+            let changes = match (reports.before, reports.after) {
+                (Some(before), Some(after)) => {
+                    let mut before = before.variables;
+                    before.change(command.variables);
+                    // Every shell gets another one, and it has to keep it.
+                    before.remove(process::MARK);
+                    Some(changes(&before, after))
+                }
+                _ => None,
+            };
+            return Ok(Went::Ended(Ran {
+                is_from_shell: reports.is_from_shell,
+                changes,
+                ..Ran::unchanged(finished)
+            }));
+        }
+    }
+}
+
+/// Goes on with a command whose call has returned. So it doesn't matter any more what it changes for the
+/// next one.
+pub fn go_on(paused: Paused, _command: &str, watch: Watch) -> Result<Went, Trouble> {
+    let progress = |notes: &[u8]| Reports::new(notes).progress();
+    Ok(match paused.finish(progress, watch)? {
+        Outcome::Paused(paused) => Went::Paused(paused),
+        Outcome::Finished(finished) => Went::Ended(Ran {
+            is_from_shell: Reports::new(&finished.notes).is_from_shell,
+            ..Ran::unchanged(finished)
+        }),
+    })
+}
+
+#[cfg(test)]
+impl Interpreter {
+    /// Whether nobody is starting another one at the moment.
+    pub fn has_all_spares(&self) -> bool {
+        self.launcher.spares().waiting.len() == SPARES
+    }
+
+    pub fn start_one(&self) -> io::Result<Running> {
+        self.launcher.start()
+    }
+
+    pub fn is_from_store(&self) -> bool {
+        process::is_from_store(&self.launcher.program)
+    }
+
+    /// From now on, it's as if Windows couldn't start it any more.
+    pub fn get_stuck(&self) {
+        self.launcher
+            .is_stuck
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn kill_spares(&self) {
+        for spare in &mut self.launcher.spares().waiting {
+            spare.kill();
+        }
+    }
+}
+
+impl Drop for Interpreter {
+    fn drop(&mut self) {
+        let mut spares = self.launcher.spares();
+        if spares.keep.is_some() {
+            spares.keep = Some(Instant::now());
+        }
+        drop(spares);
+        self.launcher.changed.notify_all();
+    }
+}
+
+impl Launcher {
+    fn start(&self) -> io::Result<Running> {
+        #[cfg(test)]
+        if self.is_stuck.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(process::stuck());
+        }
+        Running::start(&Launch {
+            is_plain: false,
+            program: &self.program,
+            arguments: &|channels| {
+                [
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-OutputFormat",
+                    "Text",
+                    "-Command",
+                ]
+                .map(OsString::from)
+                .into_iter()
+                .chain([start_script(channels).into()])
+                .collect()
+            },
+            // Windows doesn't let anyone delete or rename a folder that a process is in. So
+            // nobody should wait in the user's folders.
+            folder: &env::temp_dir(),
+            variables: &self.variables,
+        })
+    }
+
+    fn take(&self) -> Option<Running> {
+        let mut spares = self.spares();
+        loop {
+            // The one that has been waiting longest is the most likely to be ready.
+            if spares.waiting.is_empty() {
+                return None;
+            }
+            let running = spares.waiting.remove(0);
+            if running.is_alive() {
+                return Some(running);
+            }
+        }
+    }
+
+    /// Runs on a thread of its own as long as spares are wanted.
+    fn keep_spares(&self) {
+        let mut spares = self.spares();
+        while let Some(keep) = spares.keep {
+            let left = keep.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            if spares.waiting.len() < SPARES {
+                drop(spares);
+                let started = self.start();
+                spares = self.spares();
+                match started {
+                    Ok(running) => spares.waiting.push(running),
+                    // The next command will fail the same way, and then someone sees why.
+                    Err(_) => break,
+                }
+                continue;
+            }
+            spares = self
+                .changed
+                .wait_timeout(spares, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        spares.keep = None;
+        spares.waiting.clear();
+    }
+
+    fn spares(&self) -> MutexGuard<'_, Spares> {
+        self.spares.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn start_script(channels: Channels) -> String {
+    START
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("{message}", &channels.message.to_string())
+        .replace("{notes}", &channels.notes.to_string())
+}
+
+/// In the form of .NET's `BinaryReader`: the length, seven bits at a time, then UTF-8.
+fn push_string(message: &mut Vec<u8>, text: &str) {
+    let mut length = text.len();
+    while length > 127 {
+        message.push((length & 127) as u8 | 128);
+        length >>= 7;
+    }
+    message.push(length as u8);
+    message.extend_from_slice(text.as_bytes());
+}
+
+/// The strings that have arrived completely.
+fn strings(mut notes: &[u8]) -> Vec<&str> {
+    let mut strings = Vec::new();
+    loop {
+        let mut length = 0;
+        let mut digits = 0;
+        loop {
+            let Some((&byte, rest)) = notes.split_first() else {
+                return strings;
+            };
+            notes = rest;
+            length |= usize::from(byte & 127) << (7 * digits);
+            digits += 1;
+            if byte < 128 || digits == 5 {
+                break;
+            }
+        }
+        let Some((text, rest)) = notes.split_at_checked(length) else {
+            return strings;
+        };
+        strings.push(str::from_utf8(text).unwrap_or_default());
+        notes = rest;
+    }
+}
+
+/// What `powershell.ps1` writes.
+#[derive(Default)]
+struct Reports {
+    /// The number of its process.
+    shell: usize,
+    /// While it's waiting for a command.
+    before: Option<Snapshot>,
+    /// Whether the command may have done something.
+    started: bool,
+    /// Whether it couldn't go to the folder. Then nothing has run.
+    no_folder: bool,
+    /// Only there if PowerShell has nothing left to do.
+    exit_code: Option<i32>,
+    /// Whether that's about PowerShell itself, and not about a program.
+    is_from_shell: bool,
+    after: Option<Snapshot>,
+}
+
+impl Reports {
+    fn new(notes: &[u8]) -> Self {
+        let strings = strings(notes);
+        let mut reports = Self::default();
+        if let Some([shell, before @ ..]) = strings.get(..4) {
+            reports.shell = shell.parse().unwrap_or_default();
+            reports.before = snapshot(before);
+        }
+        reports.started = strings.get(4) == Some(&"started");
+        reports.no_folder = strings.get(4) == Some(&"folder");
+        if let Some([code, after @ ..]) = strings.get(5..9) {
+            let own = code.strip_suffix('!');
+            reports.is_from_shell = own.is_some();
+            reports.exit_code = own.unwrap_or(code).parse().ok();
+            reports.after = snapshot(after);
+        }
+        reports
+    }
+
+    fn progress(&self) -> Progress {
+        let shell = self.shell;
+        match self.exit_code {
+            Some(code) => Progress::Done { shell, code },
+            None if self.started => Progress::Running { shell },
+            None => Progress::Starting,
+        }
+    }
+}
+
+/// The folder, all names and all values. Returns `None` if they don't fit together.
+fn snapshot(strings: &[&str]) -> Option<Snapshot> {
+    let [folder, names, values] = strings else {
+        return None;
+    };
+    let names: Vec<&str> = names.split('\0').collect();
+    let values: Vec<&str> = values.split('\0').collect();
+    (names.len() == values.len()).then(|| {
+        let mut variables: Variables = names.into_iter().zip(values).collect();
+        variables.remove(process::MARK);
+        Snapshot {
+            folder: folder.into(),
+            variables,
+        }
+    })
+}
