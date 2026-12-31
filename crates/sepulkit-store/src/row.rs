@@ -395,6 +395,7 @@ mod tests {
             state: None,
             by: None,
             background: None,
+            instructions: Vec::new(),
             left_out: LeftOut::default(),
         };
         let row = to_row(&Record::CallEnded(ended.clone())).unwrap();
@@ -429,6 +430,7 @@ mod tests {
             state: None,
             by: None,
             background: None,
+            instructions: Vec::new(),
             left_out: LeftOut::default(),
         };
         let row = to_row(&Record::CallEnded(ended.clone())).unwrap();

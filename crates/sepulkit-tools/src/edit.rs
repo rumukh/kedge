@@ -354,6 +354,7 @@ async fn change<A: DeserializeOwned + HasPath>(
                 "added": diff.map(|diff| diff.added),
                 "removed": diff.map(|diff| diff.removed),
             }),
+            instructions: (context.instructions)(&[path]),
             ..ToolOutcome::default()
         })
     })
@@ -559,7 +560,10 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::testing::{Session, link_folder, text};
+    use crate::{
+        read::Read,
+        testing::{Session, at, link_folder, text},
+    };
 
     fn edit(text: &str, old: &str, new: &str) -> Result<String, String> {
         replace_once(text.as_bytes(), old, new)
@@ -666,6 +670,26 @@ mod tests {
         let outcome = session.call(&tool, arguments).await;
         assert!(outcome.is_error);
         assert_eq!(text(&outcome), "nope: it doesn't exist");
+    }
+
+    #[tokio::test]
+    async fn instructions_come_with_the_file() {
+        let mut session = Session::new();
+        session.instructions = Arc::new(at);
+        let file = [session.folder().join("a.txt")];
+        let (write, edit) = (Write::new(Arc::default()), Edit::new(Arc::default()));
+        let edits = json!({ "path": "a.txt", "old_text": "one", "new_text": "two" });
+        let tools: [(&dyn Tool, Value); 3] = [
+            (&write, json!({ "path": "a.txt", "content": "one" })),
+            (&edit, edits.clone()),
+            (&Read::new(), json!({ "path": "a.txt" })),
+        ];
+        for (tool, arguments) in tools {
+            let outcome = session.call(tool, arguments).await;
+            assert_eq!(outcome.instructions, at(&file));
+        }
+        let outcome = session.call(&edit, edits).await;
+        assert!(outcome.is_error && outcome.instructions.is_empty());
     }
 
     #[cfg(windows)]

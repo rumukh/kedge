@@ -687,7 +687,7 @@ pub fn outcome(work: &Work, is_partial: bool) -> ToolOutcome {
         is_error: flag(work, "fail"),
         details: json!({"exit_code": 0, "diff": "d".repeat(size / 4)}),
         state: (!flag(work, "read")).then(|| json!({ "count": count })),
-        background: None,
+        ..ToolOutcome::default()
     }
 }
 

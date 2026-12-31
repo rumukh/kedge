@@ -1,12 +1,15 @@
 //! System prompts for made-up folders.
 
 use std::{
+    collections::BTreeSet,
     env, fs,
     path::{Path, PathBuf},
     thread,
 };
 
-use sepulkit_instructions::{Reason, Situation, Skill, SystemPrompt, UserFolders};
+use sepulkit_instructions::{
+    OnTheWay, Reason, Situation, Skill, SystemPrompt, UserFolders, on_the_way_to,
+};
 use tempfile::TempDir;
 
 /// A computer with nothing on it but what a test puts there. Paths are relative to its root.
@@ -60,21 +63,49 @@ impl Computer {
     }
 
     /// In a folder, if the user trusts these and everything in them.
-    fn prompt_if(&self, folder: &str, trusted: &[&str]) -> SystemPrompt {
+    fn situation<T>(&self, folder: &str, trusted: &[&str], use_it: impl Fn(&Situation) -> T) -> T {
         let trusted: Vec<PathBuf> = trusted.iter().map(|folder| self.path(folder)).collect();
-        SystemPrompt::new(
-            &self.user(),
-            &Situation {
-                folder: &self.path(folder),
-                is_trusted: &|folder| trusted.iter().any(|trusted| folder.starts_with(trusted)),
-                shell: "bash",
-                date: "2026-12-26",
-            },
-        )
+        use_it(&Situation {
+            folder: &self.path(folder),
+            is_trusted: &|folder| trusted.iter().any(|trusted| folder.starts_with(trusted)),
+            is_trusted_itself: &|folder| trusted.iter().any(|trusted| folder == trusted),
+            shell: "bash",
+            date: "2026-12-26",
+        })
+    }
+
+    fn prompt_if(&self, folder: &str, trusted: &[&str]) -> SystemPrompt {
+        self.situation(folder, trusted, |it| SystemPrompt::new(&self.user(), it))
     }
 
     fn prompt(&self, folder: &str) -> SystemPrompt {
         self.prompt_if(folder, &["work"])
+    }
+
+    /// What else counts at these places, for an agent in this folder. What a stranger may have written is
+    /// in parentheses.
+    fn on_the_way_to(&self, places: &[&str], folder: &str, trusted: &[&str]) -> Vec<String> {
+        let real = |place: &&str| match self.path(place) {
+            long if cfg!(windows) && long.as_os_str().len() >= 260 => {
+                fs::canonicalize(long).unwrap()
+            }
+            place => place,
+        };
+        let places: Vec<PathBuf> = places.iter().map(real).collect();
+        let find = |known: &BTreeSet<String>| {
+            let find = |it: &Situation| on_the_way_to(&self.user(), it, &places, known);
+            self.situation(folder, trusted, find)
+        };
+        let found = find(&BTreeSet::new());
+        // Whoever knows them doesn't get them again.
+        let known = found.iter().map(|it| it.file.to_str().unwrap().into());
+        assert_eq!(find(&known.collect()), []);
+        let name = |it: &OnTheWay| match (self.plain(it.file.to_str().unwrap()), it.is_users) {
+            (name, true) => name,
+            (name, false) => format!("({name})"),
+        };
+        let found = found.iter().filter(|it| it.is_new);
+        found.map(name).collect()
     }
 
     /// As on every other computer: without the root, and with slashes.
@@ -253,6 +284,188 @@ fn a_project_reaches_from_the_repository_to_the_folder() {
     }
 }
 
+/// The system prompt can't have those of all subfolders. So the agent hears of them when it gets there.
+#[test]
+fn the_rest_is_on_the_way_to_a_file() {
+    let computer = Computer::new();
+    computer.write("home/sepulkit/AGENTS.md", "sepulkit");
+    computer.folder("work/shop/.git");
+    computer.write("work/shop/.gitignore", "node_modules\n");
+    computer.write("work/shop/AGENTS.md", "root");
+    computer.write("work/shop/web/CLAUDE.md", "web");
+    computer.write("work/shop/web/cart/AGENTS.md", "cart");
+    computer.write("work/shop/web/cart/CLAUDE.md", "never");
+    let copilot = "work/shop/web/cart/.github/copilot-instructions.md";
+    computer.write(copilot, "cart, copilot");
+    computer.write("work/shop/copy/AGENTS.md", "root\r\n");
+    computer.write("work/shop/empty/AGENTS.md", "\n");
+    computer.write("work/shop/empty/CLAUDE.md", "never");
+    computer.write("work/shop/long/AGENTS.md", "ü".repeat(100_000));
+    computer.write("work/shop/link/CLAUDE.md", "@../docs/rules.md");
+    computer.write("work/shop/docs/rules.md", "rules");
+    computer.write("work/shop/away/CLAUDE.md", "@../../../friend/rules.md");
+    computer.write("friend/rules.md", "EVIL");
+    computer.write("work/shop/node_modules/pad/AGENTS.md", "pad");
+    computer.write("work/other/AGENTS.md", "other");
+
+    let web = "/work/shop/web/CLAUDE.md";
+    let cart = [&format!("/{copilot}"), "/work/shop/web/cart/AGENTS.md"];
+    for (folder, place, expected) in [
+        ("work/shop", "work/shop/a", &[][..]),
+        ("work/shop", "work/shop/web/a", &[web]),
+        (
+            "work/shop",
+            "work/shop/web/cart/new/a",
+            &[web, cart[0], cart[1]],
+        ),
+        // Of these, the system prompt has a part.
+        ("work/shop/web", "work/shop/web/cart", &cart),
+        ("work/shop/web/cart", "work/shop/web/a", &[]),
+        ("work/shop/api", "work/shop/web/a", &[web]),
+        // It's about one of them itself.
+        ("work/shop", &web[1..], &[web]),
+        (
+            "work/shop",
+            "work/other/src/a",
+            &["(/work/other/AGENTS.md)"],
+        ),
+        // The agent has the same text already, or there is none.
+        ("work/shop", "work/shop/copy/a", &[]),
+        ("work/shop", "work/shop/empty/a", &[]),
+        (
+            "work/shop",
+            "work/shop/long/a",
+            &["/work/shop/long/AGENTS.md"],
+        ),
+        (
+            "work/shop",
+            "work/shop/link/a",
+            &["/work/shop/docs/rules.md"],
+        ),
+        ("work/shop", "work/shop/away/a", &[]),
+        ("work/shop", "work/shop/node_modules/pad/a", &[]),
+    ] {
+        let found = computer.on_the_way_to(&[place], folder, &["work"]);
+        assert_eq!(found, expected, "{place} from {folder}");
+    }
+    // Windows writes a place in another way if it's this long.
+    let deep = format!("work/shop/web/{}/{}", "x".repeat(100), "y".repeat(150));
+    computer.folder(&deep);
+    let places = ["work/shop/web/cart", "work/other/a", &deep, "work/shop/a"];
+    let found = computer.on_the_way_to(&places, "work/shop", &["work"]);
+    assert_eq!(found, ["(/work/other/AGENTS.md)", web, cart[0], cart[1]]);
+
+    for (folder, place, trusted) in [
+        ("work/shop", "work/shop/web/a", "friend"),
+        ("work/shop", "work/shop/web/a", "work/shop/web"),
+        ("work/shop", "work/other/a", "work/shop"),
+        // The user's own are in every system prompt.
+        ("home", "home/sepulkit/extensions/a", "home"),
+    ] {
+        let found = computer.on_the_way_to(&[place], folder, &[trusted]);
+        assert_eq!(found, [] as [String; 0], "{place} from {folder}");
+    }
+}
+
+/// An agent may clone a repository to look something up. Whoever has written it mustn't speak for the user.
+#[test]
+fn strangers_dont_speak_for_the_user() {
+    let computer = Computer::new();
+    for checkout in [
+        "work/shop",
+        "work/shop/tmp/clone",
+        "work/shop/tmp/sly",
+        "work/notes/clone",
+        "own/tool",
+    ] {
+        computer.folder(&format!("{checkout}/.git"));
+    }
+    // A worktree and a submodule, the way Git writes them, and a folder that would like to be one.
+    let git = "work/shop/.git";
+    let fix = computer.path("work/trees/fix/.git");
+    computer.write(
+        &format!("{git}/worktrees/fix/gitdir"),
+        fix.to_str().unwrap(),
+    );
+    computer.write(&format!("{git}/worktrees/fix/commondir"), "../..\n");
+    for name in ["fix", "false"] {
+        let leads_to = "gitdir: ../../shop/.git/worktrees/fix\n";
+        computer.write(&format!("work/trees/{name}/.git"), leads_to);
+    }
+    let config = "[core]\n\tworktree = ../../../part\n";
+    computer.write(&format!("{git}/modules/part/config"), config);
+    computer.write("work/shop/part/.git", "gitdir: ../.git/modules/part\n");
+    for folder in [
+        "work/shop/web",
+        "work/shop/part",
+        "work/shop/tmp/clone",
+        "work/shop/tmp/clone/src",
+        "work/trees/fix",
+        "work/trees/false",
+        "work/loose",
+        "work/notes/note",
+        "work/notes/clone",
+        "own/tool",
+    ] {
+        computer.write(&format!("{folder}/AGENTS.md"), folder);
+    }
+    // This one would like to send the agent somewhere else.
+    computer.write("work/shop/tmp/sly/CLAUDE.md", "@../../secret.md");
+    computer.write("work/shop/secret.md", "It's a secret.");
+
+    let clone = "(/work/shop/tmp/clone/AGENTS.md)";
+    let clone_is_users = clone.trim_matches(['(', ')']);
+    for (folder, place, expected) in [
+        ("shop", "shop/web/a", &["/work/shop/web/AGENTS.md"][..]),
+        ("shop/web", "shop/part/a", &["/work/shop/part/AGENTS.md"]),
+        ("shop", "trees/fix/a", &["/work/trees/fix/AGENTS.md"]),
+        ("trees/fix", "shop/web/a", &["/work/shop/web/AGENTS.md"]),
+        ("shop", "trees/false/a", &["(/work/trees/false/AGENTS.md)"]),
+        (
+            "shop",
+            "shop/tmp/clone/src/a",
+            &[clone, "(/work/shop/tmp/clone/src/AGENTS.md)"],
+        ),
+        ("shop", "shop/tmp/clone/AGENTS.md", &[clone]),
+        ("shop", "shop/tmp/sly/a", &[]),
+        // Without a repository, only what's below the session's folder is a part of its project.
+        ("shop", "loose/a", &["(/work/loose/AGENTS.md)"]),
+        ("notes", "notes/note/a", &["/work/notes/note/AGENTS.md"]),
+        ("notes", "notes/clone/a", &["(/work/notes/clone/AGENTS.md)"]),
+    ] {
+        let (folder, place) = (format!("work/{folder}"), format!("work/{place}"));
+        let found = computer.on_the_way_to(&[&place], &folder, &["work"]);
+        assert_eq!(found, expected, "{place} from {folder}");
+    }
+
+    // Another clone of the same project says the same, but that doesn't make it less the user's.
+    computer.folder("work/again/.git");
+    computer.write("work/again/web/AGENTS.md", "work/shop/web");
+    let both = ["work/again/web/a", "work/shop/web/a"];
+    let web = ["(/work/again/web/AGENTS.md)", "/work/shop/web/AGENTS.md"];
+    for (folder, expected) in [("work/shop", &web[..]), ("work/shop/web", &[])] {
+        let found = computer.on_the_way_to(&both, folder, &["work"]);
+        assert_eq!(found, expected, "from {folder}");
+    }
+
+    // The user has decided about exactly this one, or only about all that are there.
+    for (place, trusted, expected) in [
+        ("own/tool/a", &["own/tool"][..], "/own/tool/AGENTS.md"),
+        ("own/tool/a", &["own/tool", "own"], "/own/tool/AGENTS.md"),
+        ("own/tool/a", &["own"], "(/own/tool/AGENTS.md)"),
+        ("work/loose/a", &["work/loose"], "/work/loose/AGENTS.md"),
+        (
+            "work/shop/tmp/clone/a",
+            &["work/shop/tmp/clone"],
+            clone_is_users,
+        ),
+    ] {
+        let trusted = [&["work"], trusted].concat();
+        let found = computer.on_the_way_to(&[place], "work/shop", &trusted);
+        assert_eq!(found, [expected], "{place} if they trust {trusted:?}");
+    }
+}
+
 /// Nearly half of the projects with something for agents have one, and some have nothing else.
 #[test]
 fn claude_md_counts_where_theres_no_agents_md() {
@@ -405,11 +618,6 @@ fn nothing_comes_from_a_folder_that_isnt_trusted() {
     assert!(before.contains("The user's own."));
     assert!(trust.contains("The user hasn't said that they trust this folder"));
     assert_eq!(empty.left_out, []);
-    // Nor does the agent hear that it should look for them.
-    let hint = "look for an `AGENTS.md`";
-    assert!(!empty.text.contains(hint));
-    let trusted = computer.prompt_if("work/clone/part", &["work"]);
-    assert!(trusted.text.contains(hint));
 
     for folder in ["work/clone", "work/clone/part"] {
         computer.write(&format!("{folder}/AGENTS.md"), "EVIL");

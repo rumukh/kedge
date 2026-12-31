@@ -12,6 +12,9 @@
 //! - Limits for how much to write between two calls. They made Claude 3% worse in one of
 //!   Anthropic's tests (<https://www.anthropic.com/research/april-23-postmortem>).
 //! - Anything that asks for the model's thoughts. Claude may refuse that.
+//! - A request to look for the instructions of subfolders. The agent hears of them when it gets there, see
+//!   [`on_the_way_to`](crate::on_the_way_to). When it was asked, a small model searched the whole project
+//!   before it began, and that takes long in a large one.
 //! - "Never", where there are exceptions. The newest models take it literally.
 //!
 //! Changing a text is safe. A conversation keeps what it has started with.
@@ -26,7 +29,7 @@ program that carries out your tool calls and shows the user what you write. Your
 real computer with the user's rights, without a sandbox.
 ";
 
-const WORK: [&str; 15] = [
+const WORK: [&str; 14] = [
     // Without this, models stop early, above all at low effort.
     "Go on until everything the user asked for is done. If something is unclear, look it up, or \
      assume what makes the most sense and say so. Stop to ask only if you can't go on without the \
@@ -44,7 +47,6 @@ const WORK: [&str; 15] = [
      unless they want something else instead.",
     "Before you change code, read what's around it. Follow the conventions you find, and use what's \
      already there.",
-    SUBFOLDERS,
     // Small models otherwise call a change done that they've never run.
     "Before you call something done, run a real check: the tests, the build or the changed program \
      itself. If you can't, say what you haven't checked and why. Then remove files that only you \
@@ -84,11 +86,6 @@ const WORK: [&str; 15] = [
     "When the conversation gets too long, Sepulkit shortens its older part, and you can go on. So its \
      length is no reason to stop early.",
 ];
-
-/// Only in a folder that the user trusts. Sepulkit doesn't look for these files itself, because that
-/// would take too long in a large project.
-const SUBFOLDERS: &str = "Before you change something in a subfolder, look for an `AGENTS.md` (or else \
-     a `CLAUDE.md`) there and in the folders on the way, and follow it.";
 
 const WRITING: [&str; 4] = [
     // Otherwise some models work for minutes without a word.
@@ -142,9 +139,7 @@ pub fn system_prompt(
 
     section(&mut text, "How you work");
     for rule in WORK {
-        if is_trusted || rule != SUBFOLDERS {
-            _ = writeln!(text, "- {rule}");
-        }
+        _ = writeln!(text, "- {rule}");
     }
     section(&mut text, "How you write");
     for rule in WRITING {

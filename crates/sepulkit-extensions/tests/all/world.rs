@@ -259,6 +259,7 @@ impl Session<'_> {
             cancel,
             detach: CancellationToken::new(),
             live_output: Arc::new(|_| {}),
+            instructions: Arc::new(|_| Vec::new()),
         }
     }
 

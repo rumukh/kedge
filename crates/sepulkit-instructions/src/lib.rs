@@ -15,6 +15,9 @@
 //!    repository down to the session's folder. Without a repository, only the session's folder
 //!    counts. In a folder without an `AGENTS.md`, `CLAUDE.md` takes its place.
 //!
+//! Those in other folders aren't in the text, because nobody knows yet whether the agent will work
+//! there. When it does, [`on_the_way_to`] finds them.
+//!
 //! # Skills
 //!
 //! The text only lists them. If two have the same name, the one from the first of these places
@@ -55,7 +58,7 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fmt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -145,10 +148,13 @@ pub struct Situation<'a> {
     /// are the ones that it's really in.
     pub folder: &'a Path,
     /// Whether the user trusts a folder or one above it. This gets the session's folder, those
-    /// above it up to the root of the repository, and those that links from there lead to. The
-    /// latter are as [`canonicalize`](std::fs::canonicalize) returns them, but without `\\?\` if
-    /// they are on a drive and shorter than 260 bytes.
+    /// above it up to the root of the repository, those [on the way](on_the_way_to) to a place, and
+    /// those that links from there lead to. The latter are as
+    /// [`canonicalize`](std::fs::canonicalize) returns them, but without `\\?\` if they are on a
+    /// drive and shorter than 260 bytes.
     pub is_trusted: &'a dyn Fn(&Path) -> bool,
+    /// Whether they've said that about this very folder, and not only about one above it.
+    pub is_trusted_itself: &'a dyn Fn(&Path) -> bool,
     /// What runs the agent's commands, such as `PowerShell 7`.
     pub shell: &'a str,
     /// Today, such as `2026-12-26`. Without the time, because then every text would be different.
@@ -239,6 +245,38 @@ impl SystemPrompt {
             left_out,
         }
     }
+}
+
+/// A file with instructions that isn't in the [`SystemPrompt`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnTheWay {
+    pub file: PathBuf,
+    /// Whether the agent should hear of it. If not, there's nothing new in it, it's only a link to another
+    /// one, or Git ignores its folder: the packages in `node_modules` have such files, too, but they're
+    /// about something else.
+    pub is_new: bool,
+    /// Whether it's as good as the user's own words. That's so in the repository of the session's folder,
+    /// with its worktrees and submodules, below that folder if there's no other repository in between, and
+    /// in a repository that the user trusts itself, and not only a folder above it. In all others, a
+    /// stranger can have written it.
+    pub is_users: bool,
+}
+
+/// The files with instructions that count at some places, but aren't in the [`SystemPrompt`] of this
+/// session: those in the subfolders of its folder, and in other folders that the user trusts. From general
+/// to specific.
+///
+/// The places are files and folders. Like the session's folder, they have to be absolute and without links.
+///
+/// The first time takes some milliseconds. So whoever asks again says what's `known` from before, and gets
+/// only the others. That takes less than one.
+pub fn on_the_way_to(
+    user: &UserFolders,
+    situation: &Situation,
+    places: &[PathBuf],
+    known: &BTreeSet<String>,
+) -> Vec<OnTheWay> {
+    instructions::on_the_way(user, situation, places, known)
 }
 
 /// The folders that can have something for this session.

@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -12,7 +12,7 @@ use sepulkit_core::{
     blob::{BlobId, Blobs},
     id::{ExecutionId, PromptId, SessionId},
     message::Part,
-    tool::{Tool, ToolContext, ToolOutcome, Workplace},
+    tool::{FindInstructions, Instructions, Tool, ToolContext, ToolOutcome, Workplace},
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -22,6 +22,7 @@ pub struct Session {
     states: HashMap<String, Value>,
     pub blobs: Arc<Memory>,
     pub live_output: Arc<dyn Fn(&str) + Send + Sync>,
+    pub instructions: Arc<FindInstructions>,
     _temporary: TempDir,
 }
 
@@ -50,6 +51,7 @@ impl Session {
             states: HashMap::new(),
             blobs: Arc::default(),
             live_output: Arc::new(|_| {}),
+            instructions: Arc::new(|_| Vec::new()),
             _temporary: temporary,
         }
     }
@@ -96,6 +98,7 @@ impl Session {
             cancel: Default::default(),
             detach: Default::default(),
             live_output: Arc::clone(&self.live_output),
+            instructions: Arc::clone(&self.instructions),
         }
     }
 
@@ -108,6 +111,16 @@ impl Session {
         }
         outcome
     }
+}
+
+/// Instructions that say for which places they are.
+pub fn at(places: &[PathBuf]) -> Vec<Instructions> {
+    let at = |place: &PathBuf| Instructions {
+        file: place.display().to_string(),
+        is_news: true,
+        is_users: true,
+    };
+    places.iter().map(at).collect()
 }
 
 #[cfg(windows)]

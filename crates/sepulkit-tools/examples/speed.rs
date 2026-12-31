@@ -184,6 +184,7 @@ impl Lab {
             cancel: Default::default(),
             detach: Default::default(),
             live_output: Arc::new(|_| {}),
+            instructions: Arc::new(|_| Vec::new()),
         };
         let begun = Instant::now();
         tool.check(arguments, &context.place)?;
