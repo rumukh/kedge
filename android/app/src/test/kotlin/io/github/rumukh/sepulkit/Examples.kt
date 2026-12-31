@@ -35,6 +35,20 @@ fun scene(name: String): List<Show> {
     return json.decodeFromString(text.decodeToString())
 }
 
+/** The same in a session that an automation has made. */
+fun List<Show>.inRun(scope: Scope): List<Show> = map { show ->
+    when (show) {
+        is Show.Talk -> show.copy(talk = show.talk.copy(scope = scope))
+        is Show.Rows -> show.copy(changes = show.changes.map { it.copy(rows = it.rows.map { row -> row.inRun(scope) }) })
+        else -> show
+    }
+}
+
+private fun Item.inRun(scope: Scope): Item {
+    val choice = content as? Content.Choice ?: return this
+    return copy(content = choice.copy(offersAll = scope))
+}
+
 /** A phone with two devices and some sessions, which has heard all of this. */
 fun phone(shows: List<Show> = emptyList(), orders: MutableList<Order> = mutableListOf()): Phone {
     lateinit var phone: Phone

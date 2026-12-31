@@ -677,6 +677,8 @@ pub struct Talk {
     pub folder: Option<String>,
     pub is_trusted: Option<bool>,
     pub allows_all: AllowsAll,
+    /// For what it counts if the user changes that here.
+    pub scope: Scope,
     /// The device doesn't know it yet: the first prompt brings it into being.
     pub is_new: bool,
     pub is_archived: bool,
@@ -716,10 +718,23 @@ pub struct Talk {
 pub enum AllowsAll {
     #[default]
     No,
-    /// Only in this session.
+    /// Only in this session, or wherever its [`Scope`] says.
     Here,
     /// In all sessions of the device, unless the user has said something else about one of them.
     Everywhere,
+}
+
+/// For what it counts if the user allows everything in a session, or takes that back. Nobody should think
+/// that the next run of an automation asks them if it doesn't.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Scope {
+    #[default]
+    Session,
+    /// An automation has made this session. It has no other runs, or the next one asks again.
+    Run,
+    /// The same, but it's for all runs of that automation, now and later.
+    AllRuns,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -226,7 +226,7 @@ sealed interface Order {
 enum class Answer {
     @SerialName("deny") Deny,
     @SerialName("allow") Allow,
-    /** And everything else in this session from now on. */
+    /** And everything else from now on, see [Scope]. */
     @SerialName("allowAll") AllowAll,
 }
 
@@ -629,6 +629,7 @@ data class About(
     val folder: String? = null,
     val isTrusted: Boolean? = null,
     val allowsAll: AllowsAll = AllowsAll.No,
+    val scope: Scope = Scope.Session,
     val isNew: Boolean = false,
     val isArchived: Boolean = false,
     val model: String? = null,
@@ -653,10 +654,20 @@ data class About(
 @Serializable
 enum class AllowsAll {
     @SerialName("no") No,
-    /** Only in this session. */
+    /** Only in this session, or wherever its [Scope] says. */
     @SerialName("here") Here,
     /** In all sessions of the computer, unless the user has said something else about one of them. */
     @SerialName("everywhere") Everywhere,
+}
+
+/** For what it counts if the user allows everything in a session, or takes that back. */
+@Serializable
+enum class Scope {
+    @SerialName("session") Session,
+    /** An automation has made this session. It has no other runs, or the next one asks again. */
+    @SerialName("run") Run,
+    /** The same, but it's for all runs of that automation, now and later. */
+    @SerialName("allRuns") AllRuns,
 }
 
 @Serializable data class Note(val text: String, val isObstacle: Boolean, val way: Way)
@@ -941,8 +952,8 @@ sealed interface Content {
     data class Choice(
         val device: String?,
         val isViewOnly: Boolean,
-        /** Besides yes and no, there's a yes to everything from now on. */
-        val offersAll: Boolean,
+        /** Besides yes and no, there's a yes to everything from now on, and this is for what it counts. */
+        val offersAll: Scope?,
         val known: Known,
         val answer: Boolean?,
         val problem: String?,

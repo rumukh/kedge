@@ -248,15 +248,29 @@ class ConversationTest {
         assertEquals(listOf(Order.Answer(session, choice, 3, Answer.AllowAll)), answers)
     }
 
+    /** The next run may come at night. So nobody should think that it asks them if it doesn't. */
+    @Test
+    fun `a yes to everything in a run says that it's for all runs`() {
+        val told = scene("question").inRun(Scope.AllRuns)
+        val (session, about) = told.first() as Show.Talk
+        val phone = phone(told)
+        compose.setContent { Theme { ConversationScreen(phone, session, null, {}, {}, {}, {}) } }
+        compose.onNodeWithText("Allow all in all runs of this automation").assertExists()
+        compose.runOnIdle { phone.take(Show.Talk(session, about.copy(allowsAll = AllowsAll.Here))) }
+        compose.onNodeWithText("Allow all, in all runs").performClick()
+        compose.onNodeWithText("any run of this automation, now and later", substring = true).assertExists()
+        compose.onNodeWithText("Ask me again in all runs").assertExists()
+    }
+
     /**
      * With large text, not all of it fits on a small phone that lies on its side. Whoever sees yes and no
-     * can still answer, and nobody can hit what they only see a part of.
+     * can still answer, and nobody can hit what they only see a part of. This is the longest button.
      */
     @Config(qualifiers = "w640dp-h360dp-land-420dpi")
     @Test
     fun `there's room for an answer on every screen`() {
         val orders = mutableListOf<Order>()
-        val told = scene("question")
+        val told = scene("question").inRun(Scope.AllRuns)
         val session = (told.first() as Show.Talk).session
         val phone = phone(told, orders)
         val conversation = phone.conversation(session)
@@ -280,7 +294,7 @@ class ConversationTest {
         }
         scroll(0)
         val size = list.layoutInfo.visibleItemsInfo.first { it.key == choice.id }.size
-        val all = compose.onNodeWithText("Allow all in this session")
+        val all = compose.onNodeWithText("Allow all in all runs of this automation")
         val look = {
             for ((hidden, counts) in listOf(conversation.apart[choice.id]!! / 2 to false, 0 to true)) {
                 scroll(size - hidden - list.layoutInfo.viewportEndOffset)
@@ -300,6 +314,34 @@ class ConversationTest {
         }
         compose.waitForIdle()
         look()
+    }
+
+    /**
+     * Rust forgets what somebody has seen of a row as soon as that says something else. If it's as high as
+     * before, nothing has moved, but it still has to hear that somebody sees it. Or no answer would count.
+     */
+    @Test
+    fun `a question that says something else counts again`() {
+        val orders = mutableListOf<Order>()
+        val told = scene("question")
+        val session = (told.first() as Show.Talk).session
+        val phone = phone(told, orders)
+        compose.setContent { Theme { ConversationScreen(phone, session, null, {}, {}, {}, {}) } }
+        compose.waitForIdle()
+        val seen = { orders.filterIsInstance<Order.Watch>() }
+        val before = seen()
+        assertNotNull(before.last().buttons)
+        val rows = phone.conversation(session).rows
+        val at = rows.indexOfFirst { it.content is Content.Choice }
+        val choice = rows[at].content as Content.Choice
+        val other = rows[at].copy(content = choice.copy(device = "laptop"))
+        compose.runOnIdle { phone.take(Show.Rows(session, false, listOf(Change(at, 1, listOf(other))), null)) }
+        compose.onNodeWithText("Allow on laptop").assertExists()
+        assertEquals(before + before.last(), seen())
+        // Something above it isn't a part of it.
+        compose.runOnIdle { phone.take(Show.Rows(session, false, listOf(Change(0, 1, listOf(rows[0]))), null)) }
+        compose.waitForIdle()
+        assertEquals(before.size + 1, seen().size)
     }
 
     /** Whoever can't change it has to know it as well. */

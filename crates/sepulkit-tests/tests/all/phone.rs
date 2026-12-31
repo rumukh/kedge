@@ -20,7 +20,7 @@ use sepulkit_mobile::{
     message::{
         self, Alerts, AllowsAll, Answer, Attached, Choice, Connection, Did, Folders, InBackground,
         List, Model, Notice, NoticeKind, Order, Pairing, PanelKey, PanelName, Picture, Piece,
-        Ready, Section, Seen, Show, State, Way,
+        Ready, Scope, Section, Seen, Show, State, Way,
     },
     parts::Node,
     phone::{Phone, Start},
@@ -32,7 +32,7 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 use crate::{
-    allow_all::{allow, risky},
+    allow_all::{allow, as_agent, risky},
     extensions::{ext, publish, start_on},
     pair::{self, Line, Weather},
     remote::fine,
@@ -591,6 +591,11 @@ impl App {
             let about = &screen.talks.get(&talk.session)?.about;
             (about.allows_all == expected).then_some(())
         });
+    }
+
+    /// For what that counts.
+    fn scope(&self, talk: &Talk) -> Scope {
+        self.screen.talks[&talk.session].about.scope
     }
 }
 
@@ -1538,8 +1543,8 @@ fn refusal(screen: &Screen, talk: &Talk) -> Option<String> {
     })
 }
 
-/// Whether a question on the screen can be answered with "Allow all".
-fn offers_all(screen: &Screen, talk: &Talk) -> Option<bool> {
+/// Whether a question on the screen can be answered with "Allow all", and for what that would count.
+fn offers_all(screen: &Screen, talk: &Talk) -> Option<Option<Scope>> {
     let mut rows = screen.talks.get(&talk.session)?.rows.iter();
     rows.find_map(|row| match row.content {
         Content::Choice { offers_all, .. } => Some(offers_all),
@@ -1558,7 +1563,7 @@ async fn everything_can_be_allowed_from_the_phone() {
     app.open(&talk);
     app.send(&talk, &risky("a"), When::Now);
     let read = app.read_question(&talk);
-    assert_eq!(offers_all(&app.screen, &talk), Some(true));
+    assert_eq!(offers_all(&app.screen, &talk), Some(Some(Scope::Session)));
     app.until_allows(&talk, AllowsAll::No);
     app.answer(&talk, read, Answer::AllowAll);
     // Its second call doesn't ask any more.
@@ -1575,6 +1580,89 @@ async fn everything_can_be_allowed_from_the_phone() {
     app.until_allows(&talk, AllowsAll::No);
     app.send(&talk, &risky("b"), When::Now);
     app.read_question(&talk);
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
+/// Starts a run of this automation. Returns its session.
+fn run(server: &Rig, name: &str) -> Talk {
+    let started = fine(&mut server.sepulkit(&["automation", "run", name, "--no-wait"]));
+    Talk::named(started.trim())
+}
+
+/// Each run of an automation has a session of its own, but there's one choice for all of them. Here, they go
+/// by the session of the agent that has set it up, where the user has allowed everything. "Ask me again" is
+/// a no all the same, and so is the next yes for all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_choice_on_the_phone_is_for_all_runs_of_an_automation() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let agent = there.new_session(&server).await;
+    allow(&there, &agent.session, Some(true)).await.unwrap();
+    let build = [
+        "automation",
+        "add",
+        "Build",
+        "--when",
+        "every day at 9:00",
+        &risky("build"),
+    ];
+    let added = as_agent(agent.name(), &mut server.sepulkit(&build));
+    assert_eq!(added.code, 0, "{added:?}");
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+
+    let first = run(&server, "Build");
+    app.open(&first);
+    app.wait_for_words(&first, "build is done.");
+    app.until_allows(&first, AllowsAll::Here);
+    assert_eq!(app.scope(&first), Scope::AllRuns);
+    app.order(Order::AskAgain {
+        session: app.key(&first),
+    });
+    app.until_allows(&first, AllowsAll::No);
+
+    let second = run(&server, "Build");
+    app.open(&second);
+    let read = app.read_question(&second);
+    assert_eq!(offers_all(&app.screen, &second), Some(Some(Scope::AllRuns)));
+    app.answer(&second, read, Answer::AllowAll);
+    app.wait_for_words(&second, "build is done.");
+    app.until_allows(&second, AllowsAll::Here);
+
+    let third = run(&server, "Build");
+    app.open(&third);
+    app.wait_for_words(&third, "build is done.");
+    app.until_allows(&first, AllowsAll::Here);
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
+/// What runs only once has no other runs, so it's only about this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_choice_about_a_single_run_says_so() {
+    let (server, line) = server().await;
+    let once = [
+        "automation",
+        "add",
+        "Once",
+        "--when",
+        "tomorrow at 9:00",
+        &risky("once"),
+    ];
+    fine(&mut server.sepulkit(&once));
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    let talk = run(&server, "Once");
+    app.open(&talk);
+    app.until("the button", |screen| {
+        (offers_all(screen, &talk)? == Some(Scope::Run)).then_some(())
+    });
+    let read = app.read_question(&talk);
+    app.answer(&talk, read, Answer::AllowAll);
+    app.wait_for_words(&talk, "once is done.");
+    app.until_allows(&talk, AllowsAll::Here);
+    assert_eq!(app.scope(&talk), Scope::Run);
+    app.order(Order::AskAgain {
+        session: app.key(&talk),
+    });
+    app.until_allows(&talk, AllowsAll::No);
     assert_eq!(app.screen.problems, [""; 0]);
 }
 
@@ -1704,7 +1792,7 @@ async fn a_phone_that_only_watches_sees_that_nothing_asks() {
     app.open(&talk);
     there.prompt(&talk, "a", &risky("a")).await.unwrap();
     let offers = app.until("a question", |screen| offers_all(screen, &talk));
-    assert!(!offers);
+    assert_eq!(offers, None);
     allow(&there, &talk.session, Some(true)).await.unwrap();
     app.wait_for_words(&talk, "a is done.");
     app.until_allows(&talk, AllowsAll::Here);

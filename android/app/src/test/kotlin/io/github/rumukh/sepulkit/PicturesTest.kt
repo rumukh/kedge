@@ -146,10 +146,14 @@ class PicturesTest(private val name: String, private val screen: Screen) {
         }
 
         /** Nothing asks in this conversation. */
-        private fun phoneWithoutQuestions(allowsAll: AllowsAll, onlyWatched: String? = null): Phone {
+        private fun phoneWithoutQuestions(
+            allowsAll: AllowsAll,
+            onlyWatched: String? = null,
+            scope: Scope = Scope.Session,
+        ): Phone {
             val told = scene("reply")
             val (session, about) = told.first() as Show.Talk
-            val with = about.copy(allowsAll = allowsAll, onlyWatched = onlyWatched)
+            val with = about.copy(allowsAll = allowsAll, scope = scope, onlyWatched = onlyWatched)
             return phone(told + Show.Talk(session, with))
         }
 
@@ -307,6 +311,31 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                         }) {
                             val session = (scene("reply").first() as Show.Talk).session
                             ConversationScreen(it, session, null, {}, {}, {}, {})
+                        },
+                    "question-in-runs" to
+                        Screen({
+                            val told = scene("question").inRun(Scope.AllRuns)
+                            val rows = told.filterIsInstance<Show.Rows>().flatMap { it.changes }.flatMap { it.rows }
+                            val choice = rows.first { it.content is Content.Choice }.id
+                            phone(told + Show.Ready((told.first() as Show.Talk).session, choice, Ready.Now(1)))
+                        }) {
+                            val session = (scene("question").first() as Show.Talk).session
+                            ConversationScreen(it, session, null, {}, {}, {}, {})
+                        },
+                    "all-allowed-in-runs" to
+                        Screen({ phoneWithoutQuestions(AllowsAll.Here, scope = Scope.AllRuns) }) {
+                            val session = (scene("reply").first() as Show.Talk).session
+                            ConversationScreen(it, session, null, {}, {}, {}, {})
+                        },
+                    "about-all-allowed-in-runs" to
+                        Screen({ phone() }) {
+                            val run = About(place = "server", allowsAll = AllowsAll.Here, scope = Scope.Run)
+                            val runs = run.copy(scope = Scope.AllRuns, isTrusted = true)
+                            Column(Modifier.background(look.background)) {
+                                AboutAllAllowed(runs) {}
+                                AboutAllAllowed(runs.copy(allowsAll = AllowsAll.Everywhere)) {}
+                                AboutAllAllowed(run) {}
+                            }
                         },
                     "all-allowed-new" to
                         Screen({ phone(listOf(newSessionWithoutQuestions())) }) {

@@ -23,8 +23,10 @@ needs for that is in [Sepulkit on a server](server.md).
   question. "Allow" only works once you've seen all of it.
 - **"Allow all in this session"** is below the other two answers, for whoever is tired of saying yes. Then
   nothing in this session asks you any more, not even before something that can't be undone. As long as
-  that's so, "Allow all" is above the prompt, and a tap on it leads back. The switch for all sessions is in the
-  settings on the computer. The app only says that it's on. It needs Sepulkit 0.6.5 or later there.
+  that's so, "Allow all" is above the prompt, and a tap on it leads back. In a session that an automation has
+  made, it's for all of its runs, now and later, and so is the way back. The button says that. The switch for
+  all sessions is in the settings on the computer. The app only says that it's on. It needs Sepulkit 0.6.5 or
+  later there.
 - **Hold a session** to rename it, to mark it as new, to put it away or to delete it. The archive is at the
   end of the list, and a search also finds what's in there.
 - **Without a connection,** you can still read the last ten conversations that you've opened, write, add

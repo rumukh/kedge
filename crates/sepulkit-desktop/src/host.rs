@@ -598,9 +598,12 @@ impl Host {
         about.is_some_and(|about| about.allows_all_in(session))
     }
 
-    /// What the user has said about that in this session, also if nobody has it open.
+    /// What the user has said about that in this session, also if nobody has it open. If somebody has, the list
+    /// of all sessions may still be on its way.
     pub fn said_in(&self, session: &str) -> Said {
-        self.said.get(session).copied().unwrap_or_default()
+        let open = self.session(session).map(|it| it.meta.as_ref().into());
+        let said = open.or_else(|| self.said.get(session).copied());
+        said.unwrap_or_default()
     }
 
     /// Whether the user can choose that there. An older host doesn't know it yet.
@@ -1083,6 +1086,15 @@ mod tests {
             for_all_runs: true,
         };
         assert_eq!(host.said_in(SESSION), expected);
+        // Somebody has come here from a notification, and the list is still on its way.
+        let mut early = there(Rights::Full);
+        early.take(session());
+        let run = json!({
+            "type": "session/metaChanged",
+            "_meta": { "sepulkit": { "allowsAll": false, "forAllRuns": true } },
+        });
+        early.take(changed(SESSION, run));
+        assert_eq!(early.said_in(SESSION), expected);
         // It was deleted while there was no connection.
         host.take(Update::Sessions(vec![summary("2", 1, 1)]));
         assert_eq!(host.said_in(SESSION), Said::default());

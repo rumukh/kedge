@@ -21,6 +21,7 @@ use sepulkit_transcript::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    message::Scope,
     parts::{self, Hands, Node},
     pictures::Image,
 };
@@ -208,8 +209,8 @@ pub enum Content {
     Choice {
         device: Option<String>,
         is_view_only: bool,
-        /// Besides yes and no, there's a yes to everything from now on.
-        offers_all: bool,
+        /// Besides yes and no, there's a yes to everything from now on, and this is for what it counts.
+        offers_all: Option<Scope>,
         known: Known,
         /// The answer that's on its way to the host.
         answer: Option<bool>,
@@ -599,7 +600,8 @@ fn content(content: &document::Content, host: &HostId) -> Content {
         From::Choice(choice) => Content::Choice {
             device: choice.device.clone(),
             is_view_only: choice.is_view_only,
-            offers_all: choice.offers_all,
+            // Whoever knows for what it counts has to say that.
+            offers_all: choice.offers_all.then(Scope::default),
             known: match choice.known {
                 call::Known::All => Known::All,
                 call::Known::Coming => Known::Coming,

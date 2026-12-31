@@ -17,7 +17,8 @@ use sepulkit_mobile::{
         Alerts, AllowsAll, Answer, Attached, Change, Choice, Command, CommandName, Connection,
         Context, Did, Field, Folder, Folders, Host, InBackground, List, Model, Need, Note, Notice,
         NoticeKind, Order, Page, Pairing, Panel, PanelKey, PanelName, Picture, Piece, Place,
-        Question, Ready, Section, Seen, Session, Show, State, Strip, Talk, Waiting, Way, WayOut,
+        Question, Ready, Scope, Section, Seen, Session, Show, State, Strip, Talk, Waiting, Way,
+        WayOut,
     },
     parts::{Board, Cell, Choice as PartChoice, Form, Lines, Node, Shape, Style, Tone},
     pictures::Image,
@@ -549,6 +550,7 @@ fn shows() -> Vec<Show> {
         folder: some("/home/example/code"),
         is_trusted: Some(true),
         allows_all: AllowsAll::Here,
+        scope: Scope::AllRuns,
         is_new: true,
         is_archived: true,
         model: some("Example Large, high"),
@@ -695,6 +697,7 @@ fn shows() -> Vec<Show> {
             session: session.clone(),
             talk: Talk {
                 allows_all: AllowsAll::Everywhere,
+                scope: Scope::Run,
                 ..Talk::default()
             }
             .into(),
@@ -1360,7 +1363,12 @@ fn contents() -> Vec<Content> {
     contents.extend(all.map(|known| Content::Choice {
         device: some("Server"),
         is_view_only: known == Known::Hidden,
-        offers_all: known == Known::All,
+        offers_all: match known {
+            Known::All => Some(Scope::Session),
+            Known::Coming => Some(Scope::Run),
+            Known::Failed => Some(Scope::AllRuns),
+            Known::Hidden => None,
+        },
         known,
         answer: (known == Known::All).then_some(true),
         problem: (known == Known::Failed).then(|| "Nobody answers.".into()),

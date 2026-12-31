@@ -5,7 +5,7 @@
 
 use std::{
     collections::HashMap,
-    mem::take,
+    mem::{replace, take},
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -24,7 +24,7 @@ use sepulkit_transcript::{
 };
 
 use crate::{
-    message::{self, Answer, Change, Place, Ready, Seen},
+    message::{self, Answer, Change, Place, Ready, Scope, Seen},
     pace::Pace,
     parts, pictures, rows,
 };
@@ -141,6 +141,8 @@ pub struct Talk {
     pictures: HashMap<String, Weak<Picture>>,
     /// The extensions that draw something here.
     painters: Painters,
+    /// For what it counts if the user allows everything here.
+    scope: Scope,
     /// The rows that were on the screen the last time.
     seen: Option<(Key, usize)>,
     wants: Vec<Want>,
@@ -210,6 +212,7 @@ impl Talk {
             images: HashMap::new(),
             pictures: HashMap::new(),
             painters: Painters::new(),
+            scope: Scope::default(),
             seen: None,
             wants: Vec::new(),
             news: Pace::new(ROWS_PAUSE),
@@ -294,6 +297,24 @@ impl Talk {
         self.apply(&changes);
         let changes = self.document.set_models(models);
         self.apply(&changes);
+    }
+
+    /// What the button that allows everything says. If somebody has answered with it, they've read this.
+    pub fn scope(&self) -> Scope {
+        self.scope
+    }
+
+    /// The button that allows everything says for what. So that's something that the user has to read, too.
+    pub fn set_scope(&mut self, scope: Scope) {
+        if replace(&mut self.scope, scope) == scope {
+            return;
+        }
+        let questions = self.document.questions().into_iter();
+        let buttons = questions.map(|(_, rows)| document::Change {
+            old: rows.end - 1..rows.end,
+            new: 1,
+        });
+        self.apply(&buttons.collect::<Vec<_>>());
     }
 
     /// Kotlin has nothing of it any more, or it never had.
@@ -415,7 +436,11 @@ impl Talk {
                 let pictures = pictures.map(|(id, picture)| (id, Arc::downgrade(&picture)));
                 self.pictures.extend(pictures);
             }
-            rows::row(row, self.names.number(row.key), host)
+            let mut made = rows::row(row, self.names.number(row.key), host);
+            if let rows::Content::Choice { offers_all, .. } = &mut made.content {
+                *offers_all = offers_all.map(|_| self.scope);
+            }
+            made
         });
         Change {
             at,
@@ -890,6 +915,78 @@ mod tests {
         assert!(talk.take_rows(None, start + STEP * 2).is_none());
         let next = talk.due(start + STEP * 2);
         assert!(next.is_none_or(|next| next > start + STEP * 2), "{next:?}");
+    }
+
+    /// Somebody has read that it's only for this session. That's no yes to every night from now on.
+    #[test]
+    fn a_yes_to_everything_counts_for_what_the_button_says() {
+        let at = "2026-06-10T12:00:00Z";
+        let call = json!({
+            "status": "pending-confirmation", "toolCallId": "1", "toolName": "shell",
+            "displayName": "shell", "invocationMessage": "Run x", "confirmationTitle": "Why",
+            "toolInput": json!({ "command": "x" }).to_string(),
+        });
+        let chat: ChatState = serde_json::from_value(json!({
+            "resource": "ahp-chat:/a", "title": "Chat", "status": 1, "modifiedAt": at, "turns": [],
+            "activeTurn": {
+                "id": "t", "startedAt": at,
+                "message": { "text": "Go", "origin": { "kind": "user" } },
+                "responseParts": [{ "kind": "toolCall", "toolCall": call }],
+            },
+        }))
+        .unwrap();
+        let key = SessionKey::new(&HostId::here(), "ahp-session:/a");
+        let mut talk = Talk::new(key, "ahp-chat:/a".into(), None);
+        talk.is_open = true;
+        talk.arrived(None, &chat);
+        talk.set_around(None, false, true, Models::new());
+        let start = Instant::now();
+        let says = |rows: &[rows::Row]| {
+            rows.iter().find_map(|row| match row.content {
+                rows::Content::Choice { offers_all, .. } => offers_all,
+                _ => None,
+            })
+        };
+        let rows = talk.take_rows(Some(&chat), start).unwrap().changes;
+        let rows = rows.into_iter().flat_map(|change| change.rows);
+        let rows: Vec<_> = rows.filter(|row| row.is_asked).collect();
+        assert_eq!(says(&rows), Some(Scope::Session));
+        let button = rows.last().unwrap().id;
+        let seen: Vec<_> = rows
+            .iter()
+            .map(|row| Seen {
+                row: row.id,
+                height: 40.0,
+                space: 0.0,
+                start: 0.0,
+                end: 40.0,
+            })
+            .collect();
+        let read = |talk: &mut Talk, now: Instant| {
+            talk.watch(button, Some((0.0, 0.0)), &seen, true, now);
+            match talk.look_at_questions(now + STEP).0[..] {
+                [(_, Ready::Now { ticket })] => ticket,
+                ref ready => panic!("{ready:?}"),
+            }
+        };
+        let ticket = read(&mut talk, start);
+
+        let now = start + STEP;
+        talk.set_scope(Scope::AllRuns);
+        assert!(!talk.answer(button, ticket, Answer::AllowAll, now));
+        let changes = talk.take_rows(Some(&chat), now).unwrap().changes;
+        let [change] = &changes[..] else {
+            panic!("{changes:?}");
+        };
+        assert_eq!(says(&change.rows), Some(Scope::AllRuns));
+        let ticket = read(&mut talk, now);
+        assert!(talk.answer(button, ticket, Answer::AllowAll, now + STEP));
+        let wants = talk.take_wants();
+        assert!(
+            matches!(wants[..], [Want::ApproveAll { .. }]),
+            "{} of them",
+            wants.len()
+        );
     }
 
     /// Everything else would be worse: then nothing new would ever come.

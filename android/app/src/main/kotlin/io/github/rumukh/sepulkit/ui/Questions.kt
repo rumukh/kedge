@@ -43,6 +43,7 @@ import io.github.rumukh.sepulkit.Conversation
 import io.github.rumukh.sepulkit.Known
 import io.github.rumukh.sepulkit.Order
 import io.github.rumukh.sepulkit.Ready
+import io.github.rumukh.sepulkit.Scope
 import io.github.rumukh.sepulkit.Seen
 import kotlinx.coroutines.delay
 
@@ -119,8 +120,8 @@ fun Choice(choice: Content.Choice, id: Int, conversation: Conversation) {
             val style = look.small.copy(color = look.danger)
             Text("Your answer didn't get through: $it", style = style)
         }
-        if (choice.offersAll) {
-            AllowAll(id, conversation, isOpen) { gate.pass { answer(Answer.AllowAll) } }
+        choice.offersAll?.let {
+            AllowAll(it, id, conversation, isOpen) { gate.pass { answer(Answer.AllowAll) } }
         }
     }
 }
@@ -132,7 +133,13 @@ fun Choice(choice: Content.Choice, id: Int, conversation: Conversation) {
  * moment.
  */
 @Composable
-private fun AllowAll(id: Int, conversation: Conversation, isOpen: Boolean, act: () -> Unit) {
+private fun AllowAll(scope: Scope, id: Int, conversation: Conversation, isOpen: Boolean, act: () -> Unit) {
+    val name =
+        when (scope) {
+            Scope.Session -> "Allow all in this session"
+            Scope.Run -> "Allow all in this run"
+            Scope.AllRuns -> "Allow all in all runs of this automation"
+        }
     val below = with(LocalDensity.current) { (16.sp * INSIDE).toPx() }
     val isThere by
         remember(conversation, id, below) { derivedStateOf { isEndInSight(conversation, id, below) } }
@@ -146,7 +153,7 @@ private fun AllowAll(id: Int, conversation: Conversation, isOpen: Boolean, act: 
     Outlined(act, measured.padding(top = space(0.3f)).heightIn(min = 48.dp), counts, look.warning) {
         Picture(Icon.Warning, null, size = space(1f), color = LocalContentColor.current)
         Spacer(Modifier.width(space(0.5f)))
-        Text("Allow all in this session", color = if (counts) look.text else Color.Unspecified)
+        Text(name, color = if (counts) look.text else Color.Unspecified)
     }
 }
 
@@ -172,8 +179,8 @@ fun Outlined(
 }
 
 /**
- * Tells Rust what can be seen of a question, whenever that changes. [top] is where the list starts in
- * the window.
+ * Tells Rust what can be seen of a question, whenever that changes. It also has to know that if a row says
+ * something else at the same place. [top] is where the list starts in the window.
  */
 @Composable
 fun WatchQuestions(conversation: Conversation, top: () -> Float) {
@@ -182,12 +189,15 @@ fun WatchQuestions(conversation: Conversation, top: () -> Float) {
     val place = rememberUpdatedState(top)
     LaunchedEffect(conversation, density) {
         var last: Order.Watch? = null
-        snapshotFlow { whatIsSeen(conversation, density, place.value(), window.isWindowFocused) }
-            .collect { seen ->
+        snapshotFlow {
+                conversation.version to
+                    whatIsSeen(conversation, density, place.value(), window.isWindowFocused)
+            }
+            .collect { (_, seen) ->
                 // One that's out of sight is still a question.
                 val gone = last?.takeIf { it.question != seen?.question }
                 if (gone != null) conversation.watch(gone.copy(buttons = null, rows = emptyList()))
-                if (seen != null && seen != last) conversation.watch(seen)
+                if (seen != null) conversation.watch(seen)
                 last = seen
             }
     }
@@ -213,7 +223,7 @@ private fun whatIsSeen(
             .filter { it.index in start..end }
             .map {
                 val row = rows[it.index]
-                val offersAll = (row.content as? Content.Choice)?.offersAll == true
+                val offersAll = (row.content as? Content.Choice)?.offersAll != null
                 val size = it.size - if (offersAll) conversation.apart[row.id] ?: 0 else 0
                 val from = (view.viewportStartOffset - it.offset).coerceIn(0, size)
                 val to = (view.viewportEndOffset - it.offset).coerceIn(0, size)
