@@ -5,6 +5,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     path::Path,
+    process::Child,
 };
 
 /// Every host of a test writes its number into this file, inside the folder for the data, and when
@@ -68,6 +69,36 @@ impl Hosts {
     }
 }
 
+/// Hosts are killed at any time, also while they create a process, and nobody else would wake that up. This
+/// ends it, but only what comes from this host. It has to have ended.
+pub fn tidy_up_after(host: &Child) {
+    #[cfg(windows)]
+    end_what_sleeps(std::os::windows::io::AsHandle::as_handle(host));
+    #[cfg(unix)]
+    let _ = host;
+}
+
+#[cfg(windows)]
+fn end_what_sleeps(host: std::os::windows::io::BorrowedHandle) {
+    for sleeper in sepulkit_contain::sleepers::left_by(host).unwrap() {
+        sleeper.end().unwrap();
+    }
+}
+
+/// What the hosts in this folder have left behind all the same. This only looks.
+#[cfg(windows)]
+pub fn left_behind(folder: &Path) -> Vec<sepulkit_contain::sleepers::About> {
+    let hosts = read(folder);
+    let is_theirs = |parent: u32, created: u64| {
+        let mut hosts = hosts.iter();
+        hosts.any(|(number, start)| *number == parent && *start <= created)
+    };
+    let orphans = sepulkit_contain::sleepers::orphans().unwrap().into_iter();
+    orphans
+        .filter(|it| is_theirs(it.parent, it.created))
+        .collect()
+}
+
 /// The number of the one that was started last.
 pub fn newest(folder: &Path) -> Option<u32> {
     read(folder).last().map(|(number, _)| *number)
@@ -118,7 +149,7 @@ fn start_of(process: u32) -> Option<u64> {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub fn kill(process: u32, program: &Path) -> bool {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
@@ -146,11 +177,13 @@ pub fn kill(process: u32, program: &Path) -> bool {
         return false;
     }
     // SAFETY: The handle is open and has these rights.
-    unsafe {
+    let killed = unsafe {
         let killed = TerminateProcess(handle.as_raw_handle(), 1) != 0;
         WaitForSingleObject(handle.as_raw_handle(), 60_000);
         killed
-    }
+    };
+    end_what_sleeps(handle.as_handle());
+    killed
 }
 
 #[cfg(unix)]
@@ -210,5 +243,13 @@ mod tests {
         fs::write(folder.path().join(NUMBERS), line).unwrap();
         let program = std::env::current_exe().unwrap();
         assert_eq!(Hosts::default().kill_all(folder.path(), &program), 0);
+    }
+
+    /// After all other tests. Before we had this, 700 of them came together in three days.
+    #[test]
+    #[ignore = "on a computer where somebody works, they can be from anything"]
+    fn nothing_sleeps_that_nobody_can_wake_up() {
+        let orphans = sepulkit_contain::sleepers::orphans().unwrap();
+        assert!(orphans.is_empty(), "{orphans:#?}");
     }
 }

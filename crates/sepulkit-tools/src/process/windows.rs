@@ -195,8 +195,13 @@ impl Running {
                 OwnedHandle::from_raw_handle(started.hThread),
             )
         };
-        // It hasn't run yet. Windows could also create it inside the job, but refuses that for
-        // programs from the Store.
+        // It sleeps until it's in the job, so it can't have started anything before. If we're killed in the
+        // meantime, whoever has started us ends it, see `sepulkit_contain::sleepers`.
+        //
+        // Windows could also create it inside the job. Don't do that: if it's from the Store, and the first of
+        // its package, all others that the user starts later get into our job, too, and end with our command.
+        // Two more ways are no better. If it's awake at once, or belongs to us as to a debugger, and we're
+        // killed at the wrong moment, Windows ends all others from its package.
         if let Err(error) = family.add(&process) {
             // SAFETY: The handle is valid.
             unsafe { TerminateProcess(process.as_raw_handle(), 1) };

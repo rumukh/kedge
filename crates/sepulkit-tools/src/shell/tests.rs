@@ -1652,11 +1652,59 @@ async fn nothing_outlives_a_killed_host() {
         }
         // Those outside of the job have to be found first.
         thread::sleep(Duration::from_secs(3));
+        let begun = Instant::now();
+        let log = || fs::read_to_string(hearts.file("host.log")).unwrap();
+        while !log().contains(IS_QUIET) && begun.elapsed() < Duration::from_secs(120) {
+            thread::sleep(Duration::from_millis(20));
+        }
         host.kill().unwrap();
         host.wait().unwrap();
         hearts.assert_all_stop(number);
     }
 }
+
+/// A host may be killed at any time, also in the few milliseconds in which it creates a shell that nobody else
+/// would wake up. All of those are found, and nobody else is hit.
+///
+/// Whoever is killed while creating a program from the Store can do harm to others of this user. It has never
+/// happened with one that sleeps, but on a computer where somebody works, nobody should try that.
+#[cfg(windows)]
+#[tokio::test]
+async fn no_shell_sleeps_for_ever_if_its_host_is_killed() {
+    use sepulkit_contain::sleepers;
+    use std::os::windows::io::AsHandle;
+    let _turn = turn().await;
+    let nobody_works_here = env::var_os("CI").is_some();
+    for (number, shell) in shells().iter().enumerate() {
+        if shell.interpreter.is_from_store() && !nobody_works_here {
+            continue;
+        }
+        let bystander = shell.interpreter.start_one().unwrap();
+        let mut count = 0;
+        for round in 0..20 {
+            let mut host = Command::new(env::current_exe().unwrap());
+            host.args(ROLE)
+                .env("SEPULKIT_ROLE", format!("creates {number}"))
+                .stdout(Stdio::null());
+            let mut host = host.spawn().unwrap();
+            thread::sleep(Duration::from_millis(200 + round * 37 % 100));
+            host.kill().unwrap();
+            host.wait().unwrap();
+            for sleeper in sleepers::left_by(host.as_handle()).unwrap() {
+                sleeper.end().unwrap();
+                count += 1;
+            }
+            let mut orphans = sleepers::orphans().unwrap();
+            orphans.retain(|it| it.parent == host.id());
+            assert_eq!(orphans, []);
+        }
+        println!("{count} of 20 hosts have left one behind");
+        assert!(bystander.is_alive());
+    }
+}
+
+/// What a host of a test says when it doesn't start anything any more.
+const IS_QUIET: &str = "nothing starts any more";
 
 /// How this test program is asked to be something else.
 const ROLE: [&str; 4] = [
@@ -1713,9 +1761,26 @@ fn a_role_for_another_test() {
             if let Ok(background) = env::var("SEPULKIT_BACKGROUND") {
                 arguments["background"] = json!(background);
             }
-            let outcome = runtime.block_on(shell.run(arguments, session.context(&shell)));
-            assert!(outcome.background.is_some(), "{}", text(&outcome));
-            thread::sleep(Duration::from_secs(600));
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    #[cfg(windows)]
+                    while !shell.interpreter.has_all_spares() {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    println!("{IS_QUIET}");
+                });
+                // Not every call returns.
+                let outcome = runtime.block_on(shell.run(arguments, session.context(&shell)));
+                assert!(outcome.background.is_some(), "{}", text(&outcome));
+                thread::sleep(Duration::from_secs(600));
+            });
+        }
+        #[cfg(windows)]
+        Some(("creates", number)) => {
+            let shell = shells().swap_remove(number.parse().unwrap());
+            loop {
+                drop(shell.interpreter.start_one());
+            }
         }
         _ => {}
     }

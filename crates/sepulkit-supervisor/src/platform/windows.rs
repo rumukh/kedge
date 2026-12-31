@@ -8,7 +8,7 @@ use std::{
     mem::{forget, zeroed},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
     process::{Child, Command},
@@ -16,6 +16,7 @@ use std::{
     sync::Arc,
 };
 
+use sepulkit_contain::sleepers;
 use tokio::sync::Notify;
 use uuid::Uuid;
 use windows_sys::{
@@ -302,6 +303,36 @@ fn check(result: i32) -> io::Result<()> {
     match result {
         0 => Err(io::Error::last_os_error()),
         _ => Ok(()),
+    }
+}
+
+/// What a host has just created when it ends, but couldn't wake up any more, see [`sleepers`].
+pub struct Leftovers {
+    /// `None` if it had ended before anybody could look. By then, it hasn't started anything.
+    host: Option<OwnedHandle>,
+}
+
+impl Leftovers {
+    /// Call this as soon as the host is there. From then on, nobody else gets its number, and that's how
+    /// what comes from it is recognised.
+    pub fn of(host: &Process) -> Self {
+        Self { host: find(host) }
+    }
+
+    /// Ends all of it, once the host itself has ended. Blocks for a few milliseconds.
+    pub fn end(&self) {
+        let Some(host) = &self.host else { return };
+        let left = sleepers::left_by(host.as_handle()).unwrap_or_else(|error| {
+            tracing::warn!(%error, "nobody knows whether the host has left something behind");
+            Vec::new()
+        });
+        for sleeper in left {
+            let about = sleeper.about.clone();
+            match sleeper.end() {
+                Ok(()) => tracing::info!(?about, "the host has ended before it could start this"),
+                Err(error) => tracing::warn!(?about, %error, "this sleeps, and doesn't end"),
+            }
+        }
     }
 }
 
