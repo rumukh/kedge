@@ -22,6 +22,7 @@ If `cargo` isn't found on Windows, prepend `$env:USERPROFILE\.cargo\bin` to `PAT
 - **Copilot runtime.** Always a separate process. Never load or link it into a Sepulkit process, and never add it to the repo or a release.
 - **UI thread.** No file, process, network or database work, and no waiting for the host or an extension.
 - **The user's desktop is in use.** Tests never open a window on it, take the focus, or read or change the real clipboard. Look at rendered pictures instead, on a virtual display or in CI. If something needs the real screen, ask first.
+- **Other people's processes.** Whatever ends a process only does that to one that it has started itself, known by its number and start time, never by its name. Experiments that kill programs run in CI. On Windows, killing one that's just starting the PowerShell from the Store can end all others of that kind, also those of the user.
 - **Save before acting,** and never re-run a command automatically. See "Rules the code must keep" in the design.
 - **Unsafe code** is denied by default. Allow it only in small platform modules, with a comment on why it's sound.
 - **Experiments** live in `spikes/<name>` as their own Cargo workspace, so their dependencies stay out of the product.

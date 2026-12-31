@@ -23,6 +23,31 @@ pub fn write_down(folder: &Path) -> io::Result<()> {
     file.write_all(format!("{number} {start}\n").as_bytes())
 }
 
+/// Whoever runs tests in the background while somebody else works on this computer wants the same for their
+/// hosts. But a host raises itself above all others when it starts. So call this before that, and what it
+/// returns afterwards.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn stay_in_background() -> impl FnOnce() {
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, IDLE_PRIORITY_CLASS,
+        SetPriorityClass,
+    };
+    // SAFETY: The handle always refers to this process, and there are no pointers.
+    let class = unsafe { GetPriorityClass(GetCurrentProcess()) };
+    move || {
+        if matches!(class, IDLE_PRIORITY_CLASS | BELOW_NORMAL_PRIORITY_CLASS) {
+            // SAFETY: The same.
+            unsafe { SetPriorityClass(GetCurrentProcess(), class) };
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn stay_in_background() -> impl FnOnce() {
+    || {}
+}
+
 /// The hosts or clients that were started in a folder.
 #[derive(Default)]
 pub struct Hosts {
