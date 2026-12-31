@@ -21,7 +21,6 @@ use sepulkit_desktop::{
 };
 use sepulkit_link::{
     attention::{Attention, Need, NeedKind},
-    automations::AUTOMATIONS,
     client::{Watched, Watcher, WatcherState},
     remote::reach::Way,
     save,
@@ -207,11 +206,6 @@ impl Core {
                 ear.rests = rests;
                 let host = self.hosts.iter().find(|host| host.id == ear.host);
                 if let Some(host) = host {
-                    if rests {
-                        // An older version would tell the next connection everything that they do until then,
-                        // before anything else. The app gets them again as soon as somebody looks.
-                        host.link.unsubscribe(AUTOMATIONS);
-                    }
                     host.link.pause(rests);
                 }
             }
