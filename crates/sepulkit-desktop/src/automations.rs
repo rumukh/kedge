@@ -2170,6 +2170,29 @@ mod tests {
         assert_eq!(result(&here, &session).as_deref(), Some("Two."));
     }
 
+    /// Somebody has removed it, or it's done.
+    fn removed(automation: &str) -> Update {
+        let gone = json!({ "type": "automation/removed", "resource": automation });
+        let gone = json!({ "channel": AUTOMATIONS, "action": gone, "serverSeq": 1 });
+        Update::Changed(serde_json::from_value(gone).unwrap())
+    }
+
+    /// Its run goes on to the end, but nobody hears of that any more.
+    #[test]
+    fn a_run_without_its_automation_is_not_at_work_for_ever() {
+        let mut here = host(&[WORKS, NEW]);
+        let own = json!({ "turn": "", "said": "Nothing new." });
+        let runs = [
+            run("running", Some(1), &json!({ "turn": "" })),
+            run("completed", Some(2), &own),
+        ];
+        here.take(all(vec![entry("every hour", &runs, &json!({}))]));
+        assert!(works_in(&here, "ahp-session:/1"));
+        here.take(removed("ahp-automation:/a"));
+        assert!(!works_in(&here, "ahp-session:/1"));
+        assert!(last_run(&here, "ahp-session:/2").is_some());
+    }
+
     /// The host takes it out of the list as soon as it's done, and the notification comes a moment later.
     #[test]
     fn a_reminder_that_is_gone_has_still_said_something() {
@@ -2181,9 +2204,7 @@ mod tests {
         let about = About::new(&gone, &here, &now());
         let farewell = |about: &About, host: &Host| about.farewell(&gone.resource, host);
         assert_eq!(farewell(&about, &here), "It isn't there any more.");
-        let gone = json!({ "type": "automation/removed", "resource": gone.resource });
-        let gone = json!({ "channel": AUTOMATIONS, "action": gone, "serverSeq": 1 });
-        here.take(Update::Changed(serde_json::from_value(gone).unwrap()));
+        here.take(removed(&gone.resource));
         assert_eq!(count([&here].into_iter()), (0, 0));
         let run = last_run(&here, "ahp-session:/1").unwrap();
         assert_eq!(run.said, "Call Anna.");

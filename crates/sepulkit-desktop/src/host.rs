@@ -14,10 +14,10 @@ use ahp_types::{
     actions::StateAction,
     common::{JsonObject, Uri},
     state::{
-        AutomationEntry, AutomationRunSummary, AutomationState, ChatInteractivity, ChatState,
-        ChatSummary, ChildCustomization, Customization, CustomizationLoadState,
-        DirectoryCustomization, ModelSelection, ResponsePart, SessionModelInfo, SessionState,
-        SessionSummary, ToolCallState,
+        AutomationEntry, AutomationRunLifecycle, AutomationRunSummary, AutomationState,
+        ChatInteractivity, ChatState, ChatSummary, ChildCustomization, Customization,
+        CustomizationLoadState, DirectoryCustomization, ModelSelection, ResponsePart,
+        SessionModelInfo, SessionState, SessionSummary, ToolCallState,
     },
 };
 use jiff::Timestamp;
@@ -481,8 +481,9 @@ impl Host {
             if let StateAction::AutomationRemoved(gone) = action {
                 let mut all = automations.entries.iter_mut();
                 let gone = all.find(|entry| entry.resource == gone.resource);
-                self.last_runs
-                    .extend(gone.and_then(|it| it.runs.drain(..).next()));
+                // Nobody would hear of the end of one that's still at work.
+                let last = gone.and_then(|it| it.runs.drain(..).find(has_ended));
+                self.last_runs.extend(last);
                 while self.last_runs.len() > MOST_LAST_RUNS {
                     self.last_runs.pop_front();
                 }
@@ -625,6 +626,11 @@ impl Host {
             None => self.about.as_ref()?.model.clone(),
         }
     }
+}
+
+fn has_ended(run: &AutomationRunSummary) -> bool {
+    use AutomationRunLifecycle::{Pending, Running};
+    !matches!(run.lifecycle, Pending(_) | Running(_))
 }
 
 /// Taking a long chat apart takes a while, and the window shouldn't wait for that.
