@@ -865,7 +865,7 @@ impl Owner {
                     let what = What::Resume {
                         name: plan.name.clone(),
                         brings_back: plan.once,
-                        set_up_in: set_up_in(it),
+                        set_up_in: run.is_own.then(|| set_up_in(it)),
                     };
                     self.give(run.home(), run, what);
                 }
@@ -946,6 +946,7 @@ impl Owner {
                 run: run.id,
                 automation: it.id.clone(),
                 set_up_in: set_up_in(it),
+                was_in: run.was_in.clone(),
                 zone: when::name_of(&plan.zone).to_owned(),
                 chain: run.chain,
             })

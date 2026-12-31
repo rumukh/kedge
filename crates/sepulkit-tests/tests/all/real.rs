@@ -586,6 +586,43 @@ fn what_repeats_doesnt_ask_where_everything_is_allowed() {
     assert!(!report.exists());
 }
 
+/// Where the user is asked, no agent gets around that by letting an automation do it where nothing asks. It may call that
+/// session as people do, and nobody has to agree to one that asks anyway.
+#[test]
+fn only_an_automation_where_nothing_asks_is_a_question() {
+    let real = Real::new().and_sepulkit();
+    for id in ["asks", "free"] {
+        real.fine(&["new", "--id", id, &prompt(id, &[say("Hi.")])]);
+    }
+    let add = |name: &str, session: &str| {
+        let add = format!(
+            "sepulkit automation add {name} --when 'tomorrow at 9:00' --session {session} Look"
+        );
+        let steps = [call("shell", json!({ "command": add })), say("Done.")];
+        let text = prompt("Set it up", &steps);
+        let (code, _, notes) = real.sepulkit(&["new", &text]);
+        (code, notes)
+    };
+    let list = real.fine(&["list", "--json"]);
+    let list: Vec<Value> = serde_json::from_str(&list).unwrap();
+    let ids = |title: &str| {
+        let found = list.iter().find(|it| it["title"] == title).unwrap();
+        found["resource"].as_str().unwrap().to_owned()
+    };
+    real.fine(&["trust"]);
+    for (name, session) in [("One", "asks"), ("Two", "last"), ("Three", &ids("free"))] {
+        let (code, notes) = add(name, session);
+        assert_eq!(code, 0, "{session}: {notes}");
+    }
+    real.fine(&["allow-all", "on", "free"]);
+    assert_eq!(add("Four", "asks").0, 0);
+    for session in ["free", "fre", &ids("free")] {
+        let (code, notes) = add("Five", session);
+        assert_eq!(code, 3, "{session}: {notes}");
+        assert!(notes.contains("nothing asks you while it works"), "{notes}");
+    }
+}
+
 /// Models try `rg` before anything else, but not every computer has it. So Sepulkit brings it along.
 #[test]
 fn an_agent_can_search_with_ripgrep() {

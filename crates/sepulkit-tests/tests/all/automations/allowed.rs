@@ -426,30 +426,88 @@ async fn a_run_takes_along_what_counts_where_its_agent_works() {
     );
 }
 
-/// There's no connection at 9:00. By the time that it goes on, they've said something else there.
+/// There's no connection at 9:00, or the model doesn't want to help. By the time that the run goes on, they've said
+/// something else there. If that's a yes, nobody has seen what this one asks.
 #[tokio::test(flavor = "multi_thread")]
-async fn after_an_outage_a_run_looks_there_again() {
+async fn a_run_that_goes_on_only_asks_more_than_before() {
+    let (yes, no) = (Some(true), Some(false));
+    for (there, later, goes_on_by_itself) in [
+        (yes, no, true),
+        (yes, no, false),
+        (None, yes, true),
+        (None, yes, false),
+    ] {
+        let rig = Rig::new();
+        set_clock(&rig, &at("08:00:00"));
+        rig.start_host_with(&[(RETRIES, "0")]);
+        let mut client = follow(&rig).await;
+        let agent = client.new_session(&rig).await;
+        allow(&client, &agent.session, there).await.unwrap();
+        let error = match goes_on_by_itself {
+            true => script::Failure::Connection,
+            false => script::Failure::Rejected("It's broken.".into()),
+        };
+        let fails = Step {
+            fail: 1,
+            error: Some(error),
+            ..call("run", json!({ "id": "build", "ask": true }))
+        };
+        let build = prompt("Build", &[fails, say("build is done.")]);
+        let build = define(&rig, "Build", "at 9:00", &build);
+        add_by_agent(&client, &agent, build).await;
+        set_clock(&rig, &at("08:59:59"));
+        let has_failed = async || match goes_on_by_itself {
+            true => saved(&rig, "build")?["runs"][0]["again"].as_str().map(drop),
+            false => saved(&rig, "build")?["problem"].as_str().map(drop),
+        };
+        eventually("the failure", has_failed).await;
+        allow(&client, &agent.session, later).await.unwrap();
+        match goes_on_by_itself {
+            true => set_clock(&rig, &at("09:30:00")),
+            false => {
+                let resume = &["automation", "resume", "Build"];
+                assert_eq!(end(start(&mut rig.sepulkit(resume))).code, 0);
+            }
+        }
+        asks(&mut client, 1).await;
+        assert!(rig.ledger().is_empty(), "{:?}", rig.ledger());
+    }
+}
+
+/// Its folder is gone, and its session says so. The user wants to be asked in this run. Then it begins in another folder,
+/// and that's still the same run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_in_a_run_that_could_not_begin_still_counts_when_it_does() {
     let rig = Rig::new();
     set_clock(&rig, &at("08:00:00"));
-    rig.start_host_with(&[(RETRIES, "0")]);
+    rig.start_host();
     let mut client = follow(&rig).await;
     let agent = client.new_session(&rig).await;
     allow(&client, &agent.session, Some(true)).await.unwrap();
-    let fails = Step {
-        fail: 1,
-        error: Some(script::Failure::Connection),
-        ..call("run", json!({ "id": "build", "ask": true }))
-    };
-    let build = prompt("Build", &[fails, say("build is done.")]);
-    let build = define(&rig, "Build", "every hour", &build);
+    let old = rig.project().join("old");
+    fs::create_dir(&old).unwrap();
+    let mut build = define(&rig, "Build", "at 9:00", &risky("build"));
+    build.session.working_directories = Some(vec![files::uri(&old)]);
     add_by_agent(&client, &agent, build).await;
+    fs::remove_dir(&old).unwrap();
     set_clock(&rig, &at("08:59:59"));
-    let goes_on_later = async || saved(&rig, "build")?["runs"][0]["again"].as_str().map(drop);
-    eventually("the time of the next try", goes_on_later).await;
-    allow(&client, &agent.session, Some(false)).await.unwrap();
-    set_clock(&rig, &at("09:30:00"));
-    asks(&mut client, 1).await;
-    assert!(rig.ledger().is_empty(), "{:?}", rig.ledger());
+    let first = talk_of(&ran(&mut client, "build", 1).await);
+    client.open(&first, None).await;
+    say_here(&client, &first, None, None).await;
+    let old = find(&client, "build").unwrap().definition.clone();
+    let mut new = old.clone();
+    automations::set_folder(&mut new, files::uri(&rig.project()));
+    new.enabled = true;
+    let new = automations::difference(&old, new);
+    update(&client, "build", new).await.unwrap();
+    let is_elsewhere = |it: &Follower| {
+        let run = find(it, "build")?.runs.first()?;
+        let session = run.primary_session.as_ref()?;
+        (*session != first.session).then(|| talk_of(run))
+    };
+    let second = client.until("the new session", is_elsewhere).await;
+    client.open(&second, None).await;
+    client.question(&second).await;
 }
 
 /// The agent of a run sets something up for later. Then the user wants to be asked in this run, and only in this one.
@@ -504,6 +562,34 @@ async fn a_no_in_one_run_counts_for_what_its_agent_has_set_up() {
     assert!(client.until("the yes in the next one", is_on).await);
     later::settle(&mut client).await;
     client.question(&build).await;
+}
+
+/// The file with the automations is damaged, so nobody knows any more what they've said about all runs. But the session of
+/// the one that asks still knows that it's a no.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_file_is_no_yes() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let build = define(&rig, "Build", "every hour", &risky("build"));
+    add(&client, "build", build).await.unwrap();
+    allow(&client, HOST, Some(true)).await.unwrap();
+    allow(&client, BUILD, Some(false)).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    let (run, _) = asks(&mut client, 1).await;
+    let no = json!({ "on": false });
+    let is_saved = async || (marks_of(&rig, &run)["allow_all"] == no).then_some(());
+    eventually("the no in the session", is_saved).await;
+    rig.kill_host();
+    fs::write(rig.place.folder.join("automations.json"), "{").unwrap();
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    client.open(&run, None).await;
+    let question = client.question(&run).await;
+    assert!(rig.ledger().is_empty(), "{:?}", rig.ledger());
+    say_here(&client, &run, None, Some(&question.1)).await;
+    assert_eq!(turn_of(&mut client, &run).await, "build is done.");
 }
 
 /// The user goes back to 0.7.0, or comes from there. It knows one word for each session, and nothing about all runs.

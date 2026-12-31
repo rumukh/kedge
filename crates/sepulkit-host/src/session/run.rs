@@ -84,8 +84,8 @@ pub enum What {
         name: String,
         /// See [`prompts::brings_back`].
         brings_back: bool,
-        /// It looks there once more what's allowed, as the next run would.
-        set_up_in: SetUpIn,
+        /// If the session is only for this run: the user may want to be asked again there since then.
+        set_up_in: Option<SetUpIn>,
     },
     /// It has used up what it may cost. Its turn ends after its step, and none that something in the
     /// background would start later gets to the model.
@@ -119,6 +119,8 @@ pub struct NewSession {
     pub automation: String,
     pub run: Uuid,
     pub set_up_in: SetUpIn,
+    /// See [`Run::was_in`](crate::automations::Run::was_in).
+    pub was_in: Option<String>,
     /// Nobody has written anything there yet, so it goes by the clock of the automation.
     pub zone: String,
     /// See [`Marks::chain`](super::summary::Marks::chain).
@@ -199,7 +201,7 @@ impl Actor {
                         name,
                         brings_back,
                         set_up_in,
-                    } => open.resume_run(prompt, &name, by, brings_back, Some(&set_up_in)),
+                    } => open.resume_run(prompt, &name, by, brings_back, set_up_in.as_ref()),
                     What::Halt(limit) => {
                         open.halt(prompt, limit);
                         Vec::new()
@@ -249,7 +251,10 @@ impl Actor {
         let zone = new.as_ref().map(|new| new.zone.clone());
         let chain = new.as_ref().and_then(|new| new.chain);
         let like = new.as_ref();
-        let like = like.map(|new| self.host.like_agent(&new.set_up_in, by));
+        let like = like.map(|new| {
+            let host = &self.host;
+            host.like_agent(&new.set_up_in, new.was_in.as_deref(), by)
+        });
         let like = like.unwrap_or_default();
         if let Some(new) = new {
             let created = self.create(Create {
@@ -737,9 +742,8 @@ impl Open {
                 false => return vec![News::Gone(ARCHIVED.into())],
             }
         }
-        if let Some(set_up_in) = set_up_in.filter(|_| self.marks.run.is_some()) {
-            let like = self.host.like_agent(set_up_in, by);
-            self.take_along(like);
+        if let Some(set_up_in) = set_up_in {
+            self.ask_again(self.host.counts_there(set_up_in));
         }
         self.by = by;
         let taken = self.pass_on(input);

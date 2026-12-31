@@ -295,7 +295,10 @@ pub struct Run {
     pub session: String,
     /// Whether the session is only for this run.
     pub is_own: bool,
-
+    /// The one before that, if it has only said why the run couldn't begin. What the user has said about "Allow all" in
+    /// there is about this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was_in: Option<String>,
     pub prompt: PromptId,
     /// What the command has printed, or why it didn't work. Only as long as it matters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1434,6 +1437,7 @@ impl Automation {
             started: None,
             session,
             is_own,
+            was_in: None,
             prompt: PromptId::new(),
             printed,
             missing: None,
@@ -2202,7 +2206,10 @@ impl Automation {
             match run.session == session {
                 true => run.begin_anew(),
                 // Others may still work for it, and they know it by this prompt.
-                false => run.started = None,
+                false => {
+                    run.started = None;
+                    run.was_in = run.is_own.then(|| run.session.clone());
+                }
             }
             (run.session, run.is_own, run.missing) = (session, is_own, None);
         }

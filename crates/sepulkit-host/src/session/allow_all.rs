@@ -9,8 +9,8 @@
 //! after somebody has made something else of that automation or has removed it.
 //!
 //! As long as they haven't said anything about its runs, each of these takes along what counts in the session of the
-//! agent that has set it up. That's when it begins, or when it goes on after a failure. If they want to be asked again
-//! there, that also counts for the one that's at work. A yes doesn't, because nobody has seen what that one asks.
+//! agent that has set it up when it begins. If they want to be asked again there, that also counts for the one that's at
+//! work, and for one that goes on after a failure. A yes doesn't, because nobody has seen what these ask.
 //!
 //! A word only counts for what the user has read. An older client has told them that it's only about the run on their
 //! screen, so that's all it's about, see [`InRun`]. The last word counts.
@@ -27,6 +27,7 @@ use sepulkit_core::{
     id::{ExecutionId, GrantId},
 };
 use sepulkit_link::extension::SessionExtra;
+use sepulkit_store::SessionInfo;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -147,12 +148,15 @@ impl InRun {
 }
 
 /// What they've said only about this session. It counts until they say something about all of them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 struct Here {
     /// `None` if it should be like in all other sessions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     said: Option<AllowAll>,
-    at: Timestamp,
+    /// Their last word about all of them by then, see [`InRuns::at`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after: Option<Timestamp>,
 }
 
 /// What a new session has from the one whose agent has started it: the same as there. Otherwise, it would wait for a
@@ -176,6 +180,9 @@ pub struct SetUpIn {
 struct Words {
     /// What counts, unless that's what they've said about all sessions.
     said: Option<AllowAll>,
+    /// The same for a version before 0.7.1. That one doesn't know what they've said about all runs. So a yes about these
+    /// isn't in here: if they take it back while this session is closed, nobody would tell that version.
+    for_old: Option<AllowAll>,
     /// If it goes by the runs of an automation.
     runs: Option<Runs>,
     /// The host can't read these, or has only just started.
@@ -188,20 +195,36 @@ impl Words {
     /// The last word counts. `known` is what they've said about all runs.
     fn in_run(marks: &Marks, known: Option<Runs>, counts: impl Fn(&AllowAll) -> bool) -> Self {
         let runs = known.unwrap_or_default();
+        let of_all = runs.allow_all;
         let InRun { of_agent, here, .. } = InRun::of(marks);
-        let is_last = |here: &Here| runs.allow_all.at.is_none_or(|at| here.at >= at);
         // A device that's lost has said nothing here.
         let still_counts = |here: &Here| here.said.as_ref().is_none_or(&counts);
-        let here = here.filter(is_last).filter(still_counts);
-        let others = [runs.allow_all.said, of_agent].into_iter().flatten();
+        let here = here.filter(|here| here.after >= of_all.at);
+        let here = here.filter(still_counts);
+        // The host doesn't know their no any more, for example because its file was damaged.
+        let forgotten = marks.allow_all.filter(|said| !said.on);
+        let forgotten = forgotten.filter(|_| of_all.at.is_none());
+        let own = forgotten.or(of_agent.filter(&counts));
+        let of_all = of_all.said.filter(&counts);
+        let or_here = |of_all: Option<AllowAll>| match here {
+            Some(here) => here.said,
+            None => of_all.or(own),
+        };
         Self {
-            said: match here {
-                Some(here) => here.said,
-                None => others.into_iter().find(counts),
-            },
+            said: or_here(of_all),
+            for_old: or_here(of_all.filter(|said| !said.on)),
             runs: Some(runs),
             is_unknown: known.is_none(),
             is_only_here: here.is_some(),
+        }
+    }
+
+    /// If it goes by nothing but what they've said here.
+    fn of(said: Option<AllowAll>) -> Self {
+        Self {
+            said,
+            for_old: said,
+            ..Self::default()
         }
     }
 }
@@ -215,10 +238,7 @@ impl Host {
         let counts = |said: &AllowAll| self.still_counts(said);
         match marks.runs_of() {
             Some(id) => Words::in_run(marks, self.automations.runs_of(id), counts),
-            None => Words {
-                said: marks.allow_all.filter(counts),
-                ..Words::default()
-            },
+            None => Words::of(marks.allow_all.filter(counts)),
         }
     }
 
@@ -236,10 +256,30 @@ impl Host {
         self.allowed(None).is_some()
     }
 
-    /// Whether nothing asks in this session. `None` if nobody can tell. Blocks.
-    pub fn allows_all_in(&self, session: &str) -> Option<bool> {
-        let (said, _) = self.said_in(session)?;
-        Some(self.allowed(said).is_some())
+    /// Whether nothing asks in the session that somebody calls like this. `sepulkit` also takes a part of its ID or title,
+    /// or `last`, so it may mean any of several. Blocks.
+    pub fn allows_all_in(&self, session: &str) -> bool {
+        let uri = match names::Channel::parse(session) {
+            Some(names::Channel::Session(_)) => session.to_owned(),
+            _ => names::session_uri(session),
+        };
+        if let Some((said, _)) = self.said_in(&uri) {
+            return self.allowed(said).is_some();
+        }
+        let part = session.trim().to_lowercase();
+        let is_it = |text: &str| text.to_lowercase().contains(&part);
+        let all = self.store.list().unwrap_or_default().into_iter();
+        let all = all.map(|listed| (Marks::of(&listed.info), listed.info));
+        let fits = |(marks, info): &(Marks, SessionInfo)| {
+            let name = marks.name.as_deref().unwrap_or_default();
+            part == "last" || is_it(&info.id.to_string()) || is_it(name) || is_it(&info.title)
+        };
+        let mut fitting = all.filter(fits).map(|(marks, _)| marks).peekable();
+        match fitting.peek() {
+            Some(_) => fitting.any(|marks| self.allowed(self.words_in(&marks).said).is_some()),
+            // It may be one of another program that isn't here yet.
+            None => self.allows_all(),
+        }
     }
 
     /// The same for the next run of this automation, if it gets a session of its own.
@@ -288,17 +328,24 @@ impl Host {
         }
     }
 
-    /// What a run takes along when it begins with this right. Blocks.
-    pub fn like_agent(&self, place: &SetUpIn, by: Option<GrantId>) -> Like {
+    /// What counts where this automation was set up. Blocks.
+    pub fn counts_there(&self, place: &SetUpIn) -> Option<AllowAll> {
         let there = place.session.as_deref();
         let there = there.and_then(|session| self.said_in(session));
-        let said = there.map_or(place.known, |(said, _)| said);
-        let said = said.map(|said| said.with(by));
+        there.map_or(place.known, |(said, _)| said)
+    }
+
+    /// What a run takes along when it begins with this right. If it had one before that has only said why it can't begin,
+    /// what they've said there still counts. Blocks.
+    pub fn like_agent(&self, place: &SetUpIn, was_in: Option<&str>, by: Option<GrantId>) -> Like {
+        let said = self.counts_there(place).map(|said| said.with(by));
+        let before = was_in.and_then(|name| self.marks_of(&names::session_uri(name)));
         Like {
             said,
             in_run: Some(InRun {
                 of_agent: said,
-                ..InRun::default()
+                here: before.and_then(|marks| InRun::of(&marks).here),
+                helps: None,
             }),
         }
     }
@@ -416,10 +463,9 @@ impl Open {
             Some(_) if words.is_only_here && words.said == said => return Ok(Accepted::Already),
             None => None,
             Some(runs) => {
-                let now = host.automations.now();
-                let at = runs.allow_all.at.map_or(now, |at| at.max(now));
+                let after = runs.allow_all.at;
                 Some(InRun {
-                    here: Some(Here { said, at }),
+                    here: Some(Here { said, after }),
                     ..InRun::of(&self.marks)
                 })
             }
@@ -435,24 +481,25 @@ impl Open {
         Ok(Accepted::Done)
     }
 
-    /// The run begins here, or goes on. What they've said in this session still counts.
+    /// The run begins here. If the user has said something in this session already, that still counts.
     pub fn take_along(&mut self, like: Like) {
-        let InRun { of_agent, .. } = like.in_run.unwrap_or_default();
-        self.marks.allow_all_in_run = Some(InRun {
-            of_agent,
-            ..InRun::of(&self.marks)
-        });
-        self.marks_have_changed();
+        let in_run = self.marks.allow_all_in_run.as_ref();
+        if in_run.is_none_or(|it| it.here.is_none()) {
+            (self.marks.allow_all, self.marks.allow_all_in_run) = (like.said, like.in_run);
+            self.marks_have_changed();
+        }
         self.look_at_allow_all();
     }
 
-    /// Where its agent works, everything was allowed when this run began, and that's what counts there now instead.
+    /// That's what counts by now where its agent works. If everything was allowed there when this run began, and isn't
+    /// any more, it isn't here either. A yes is only for the next run.
     pub fn ask_again(&mut self, said: Option<AllowAll>) {
         // If an older version has saved this, the user may have allowed it here.
         let Some(in_run) = &mut self.marks.allow_all_in_run else {
             return;
         };
-        if in_run.of_agent.take_if(|said| said.on).is_some() {
+        let is_yes = |said: &Option<AllowAll>| said.is_some_and(|said| said.on);
+        if is_yes(&in_run.of_agent) && !is_yes(&said) {
             in_run.of_agent = said;
             self.marks_have_changed();
             self.look_at_allow_all();
@@ -498,11 +545,11 @@ impl Open {
             .of_agent
             .take_if(|said| !self.host.still_counts(said));
         let is_same = in_run == InRun::of(&self.marks) || words.runs.is_none();
-        if is_same && self.marks.allow_all == words.said {
+        if is_same && self.marks.allow_all == words.for_old {
             return;
         }
         self.marks.allow_all_in_run = words.runs.map(|_| in_run);
-        self.marks.allow_all = words.said;
+        self.marks.allow_all = words.for_old;
         self.marks_have_changed();
     }
 }
@@ -522,11 +569,12 @@ mod tests {
         Timestamp::from_second(second).unwrap()
     }
 
-    /// The session of a run that has taken this along.
-    fn run(of_agent: Option<bool>, here: Option<(Option<bool>, i64)>) -> Marks {
-        let here = here.map(|(on, second)| Here {
+    /// The session of a run that has taken this along. `here` is what they've said in it, and after which word about all of
+    /// them.
+    fn run(of_agent: Option<bool>, here: Option<(Option<bool>, Option<i64>)>) -> Marks {
+        let here = here.map(|(on, after)| Here {
             said: said(on),
-            at: at(second),
+            after: after.map(at),
         });
         Marks {
             run: Some(RunOf {
@@ -552,28 +600,55 @@ mod tests {
         Some(Runs { allow_all, kind })
     }
 
-    /// What counts there, and whether that's only about this session.
-    fn counts(marks: &Marks, runs: Option<Runs>) -> (Option<bool>, bool) {
+    /// What counts there, what an older version would go by, and whether that's only about this session.
+    fn counts(marks: &Marks, runs: Option<Runs>) -> (Option<bool>, Option<bool>, bool) {
         let words = Words::in_run(marks, runs, |_| true);
-        (words.said.map(|said| said.on), words.is_only_here)
+        let [said, for_old] = [words.said, words.for_old].map(|it| it.map(|said| said.on));
+        (said, for_old, words.is_only_here)
     }
 
     #[test]
     fn the_last_word_counts() {
+        let no_here = |after| Some((NO, after));
         for (marks, runs, expected) in [
             // Nobody has said anything about the runs, so it's what the run has taken along.
-            (run(None, None), runs(None, None), (None, false)),
-            (run(YES, None), runs(None, None), (YES, false)),
-            (run(YES, None), runs(NO, Some(1)), (NO, false)),
+            (run(None, None), runs(None, None), (None, None, false)),
+            (run(YES, None), runs(None, None), (YES, YES, false)),
+            (run(YES, None), runs(NO, Some(1)), (NO, NO, false)),
             // They've taken back what they've said about these.
-            (run(YES, None), runs(None, Some(1)), (YES, false)),
-            (run(YES, Some((NO, 2))), runs(YES, Some(1)), (NO, true)),
-            (run(YES, Some((NO, 2))), runs(YES, Some(3)), (YES, false)),
-            (run(YES, Some((NO, 2))), runs(None, Some(3)), (YES, false)),
+            (run(YES, None), runs(None, Some(1)), (YES, YES, false)),
+            // An older version wouldn't hear of it if they took this back.
+            (run(None, None), runs(YES, Some(1)), (YES, None, false)),
+            (run(NO, None), runs(YES, Some(1)), (YES, NO, false)),
+            (run(YES, no_here(None)), runs(None, None), (NO, NO, true)),
+            (
+                run(YES, no_here(Some(1))),
+                runs(YES, Some(1)),
+                (NO, NO, true),
+            ),
+            (
+                run(YES, no_here(None)),
+                runs(YES, Some(1)),
+                (YES, YES, false),
+            ),
+            (
+                run(YES, no_here(Some(1))),
+                runs(YES, Some(3)),
+                (YES, YES, false),
+            ),
+            (
+                run(YES, no_here(Some(1))),
+                runs(None, Some(3)),
+                (YES, YES, false),
+            ),
             // An older version has forgotten what they've said about these.
-            (run(YES, Some((NO, 2))), runs(None, None), (NO, true)),
+            (run(YES, no_here(Some(1))), runs(None, None), (NO, NO, true)),
             // It should be like everywhere, whatever else counts here.
-            (run(YES, Some((None, 2))), runs(YES, Some(1)), (None, true)),
+            (
+                run(YES, Some((None, Some(1)))),
+                runs(YES, Some(1)),
+                (None, None, true),
+            ),
         ] {
             assert_eq!(counts(&marks, runs), expected, "{marks:?} {runs:?}");
         }
@@ -589,7 +664,25 @@ mod tests {
                 ..run(None, None)
             };
             let second = all.map(|_| 1);
-            assert_eq!(counts(&old, runs(all, second)), (expected, false));
+            assert_eq!(counts(&old, runs(all, second)), (expected, own, false));
+        }
+    }
+
+    /// The file with the automations was damaged, for example. The session still knows that they've said no.
+    #[test]
+    fn a_no_that_only_the_session_still_knows_counts() {
+        for (second, own, expected) in [
+            (None, NO, NO),
+            (None, YES, None),
+            // They've taken it back.
+            (Some(1), NO, None),
+        ] {
+            let marks = Marks {
+                allow_all: said(own),
+                ..run(None, None)
+            };
+            let found = counts(&marks, runs(None, second));
+            assert_eq!(found, (expected, expected, false), "{second:?} {own:?}");
         }
     }
 
@@ -607,7 +700,7 @@ mod tests {
 
     #[test]
     fn what_a_lost_device_has_allowed_does_not_count() {
-        let mut marks = run(NO, Some((YES, 2)));
+        let mut marks = run(NO, Some((YES, Some(1))));
         let words = |marks: &Marks| Words::in_run(marks, runs(YES, Some(1)), |said| !said.on);
         let of_lost = words(&marks);
         assert_eq!((of_lost.said, of_lost.is_only_here), (said(NO), false));
