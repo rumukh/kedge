@@ -81,8 +81,10 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
 
     fun order(order: Order) = send(order)
 
+    /** Once is enough. But if they can do something about it, that's about what they've done last. */
     fun say(word: Word) {
-        if (words.none { it.text == word.text }) words += word
+        val same = words.indexOfFirst { it.text == word.text }
+        if (same < 0) words += word else if (word.label != null) words[same] = word
     }
 
     /** The user has read this question. By now, there can be others. */

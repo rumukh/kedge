@@ -29,6 +29,10 @@ needs for that is in [Sepulkit on a server](server.md).
   later there.
 - **Hold a session** to rename it, to mark it as new, to put it away or to delete it. The archive is at the
   end of the list, and a search also finds what's in there.
+- **The runs of an automation share a row** once they're over, so they don't fill the list. It says how many are
+  new, and what has come of the one that a tap leads to: the last one that has failed, or else the last one
+  that's new. The number beside it shows each run. Hold the row to mark all of them as read, or to put them
+  away.
 - **Without a connection,** you can still read the last ten conversations that you've opened, write, add
   pictures and start sessions. What you've sent goes out as soon as a computer is there again, and only
   once.

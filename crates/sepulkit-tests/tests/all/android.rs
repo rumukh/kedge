@@ -710,7 +710,8 @@ fn question(name: &str) -> String {
 }
 
 /// An automation needs somebody at night. Whoever allows everything then isn't asked by the next run either,
-/// and has to know that. The way back is for all of them, too.
+/// and has to know that. The way back is for all of them, too. In the morning, the runs that were done share
+/// a row in the list.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "it needs an emulator with the app"]
 async fn somebody_allows_everything_in_all_runs() {
@@ -733,7 +734,9 @@ async fn somebody_allows_everything_in_all_runs() {
     phone.tap_notice("Build");
     phone.tap_when_it_counts("Allow all in all runs of this automation");
     phone.find("build is done.");
-    assert_eq!(automation(&["run", "Build"]), is_done);
+    for _ in 0..2 {
+        assert_eq!(automation(&["run", "Build"]), is_done);
+    }
     phone.tap("Allow all, in all runs");
     phone.tap("Ask me again in all runs");
     phone.until("that they ask again", |nodes| {
@@ -741,6 +744,17 @@ async fn somebody_allows_everything_in_all_runs() {
         nodes.iter().all(is_over).then_some(())
     });
     assert_eq!(automation(&["run", "Build"]), asks);
+
+    phone.shell(["input", "keyevent", "KEYCODE_BACK"]);
+    phone.tap("Show all");
+    let last = phone.until("each run", |nodes| {
+        let results = nodes.iter().filter(|node| node.text == "build is done.");
+        let results: Vec<_> = results.map(|node| node.middle).collect();
+        // The row that they share says it, too.
+        (results.len() > 2).then(|| results[results.len() - 1])
+    });
+    phone.tap_at(last);
+    phone.find("What should it do?");
 }
 
 /// Not everybody allows the app to use the battery as it likes. Android has to let it listen again

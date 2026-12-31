@@ -5,6 +5,7 @@
 
 use std::{collections::BTreeMap, path::PathBuf};
 
+use ahp_types::common::Uri;
 use sepulkit_desktop::{
     key::{HostId, SessionKey},
     notice,
@@ -50,8 +51,17 @@ pub enum Order {
         session: SessionKey,
         is_archived: bool,
     },
+    /// The same for several sessions of a device. Where something still goes on, nothing changes, because the
+    /// archive would end it.
+    ArchiveAll {
+        host: HostId,
+        sessions: Vec<Uri>,
+        is_archived: bool,
+    },
     /// Whether the user has seen what's new in a session.
     MarkRead { session: SessionKey, is_read: bool },
+    /// They've seen what's new in all of these.
+    ReadAll { host: HostId, sessions: Vec<Uri> },
     /// The session is gone for good after this, with everything that the user has written for it. If they've
     /// only heard that this `is_unsent`, nothing else goes.
     Delete {
@@ -66,6 +76,8 @@ pub enum Order {
         most: usize,
         /// What the user has put away, instead of everything else.
         is_archive: bool,
+        /// The [`Runs`] of which the user wants to see each one, by their keys.
+        open_runs: Vec<String>,
     },
     /// The user looks for a folder on this device. Without one, it's about those where somebody has
     /// worked before. [`Show::Folders`] has the answer.
@@ -621,6 +633,45 @@ pub struct Session {
     pub started: i64,
     /// Why it can't be opened.
     pub damage: Option<String>,
+    /// An automation has made it for one of its runs, and the user hasn't done anything in it.
+    #[serde(default)]
+    pub is_run: bool,
+    /// What has come of that run, in one line. Without it, only its time says which one it is.
+    #[serde(default)]
+    pub result: Option<String>,
+    /// This row stands for all of these.
+    #[serde(default)]
+    pub runs: Option<Runs>,
+    /// It's one of those that the row above stands for.
+    #[serde(default)]
+    pub in_runs: Option<InRuns>,
+}
+
+/// Runs of an automation that are over. They'd all look the same, so several of them share a row. It looks
+/// like the one that the user needs most, and leads there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Runs {
+    /// For [`Order::List`].
+    pub key: String,
+    /// Their sessions, the latest first.
+    pub all: Vec<Uri>,
+    /// In how many of them something is new.
+    pub new: usize,
+    /// In how many of them something still goes on in the background. Those don't go into the archive.
+    pub going_on: usize,
+    /// All of them come next.
+    pub is_open: bool,
+}
+
+/// What the row of a single run says, as the one above has the name of the automation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InRuns {
+    /// What has come of it.
+    Result,
+    /// Its title, too, because somebody has given it another one.
+    Title,
 }
 
 /// The parts of the list, from top to bottom.

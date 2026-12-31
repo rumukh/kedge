@@ -1401,6 +1401,7 @@ async fn only_what_was_on_the_screen_counts_as_seen() {
         search: String::new(),
         most: 1,
         is_archive: false,
+        open_runs: Vec::new(),
     });
     line.set(Weather::Fine);
     app.until_there();
@@ -2880,6 +2881,7 @@ async fn the_list_can_be_tidied_up_from_the_phone() {
         search: words.into(),
         most: 50,
         is_archive,
+        open_runs: Vec::new(),
     };
     app.order(archive(true));
     app.until("an empty list", |screen| {
@@ -2917,6 +2919,95 @@ async fn the_list_can_be_tidied_up_from_the_phone() {
     assert_eq!(there.list().await.len(), 0);
     let drafts = app.folder.path().join("app/drafts");
     assert_eq!(fs::read_dir(drafts).unwrap().count(), 0);
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
+/// An automation that has something to say each time fills no list. The user sees what has come of the last
+/// run, and what's new in the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_runs_of_an_automation_are_one_row_on_the_phone() {
+    let (server, line) = server().await;
+    let add = |name: &str, prompt: &str| {
+        let arguments = ["automation", "add", name, "--when", "every day at 9:00"];
+        fine(server.sepulkit(&arguments).arg(prompt));
+    };
+    add("Build", &prompt("Build it", &[say("All tests pass.")]));
+    add("Careful", &risky("a"));
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    let list = |app: &App, is_archive, runs: &[&message::Runs]| {
+        app.order(Order::List {
+            search: String::new(),
+            most: 50,
+            is_archive,
+            open_runs: runs.iter().map(|runs| runs.key.clone()).collect(),
+        });
+    };
+    // Two runs of an automation never go on at the same time.
+    let mut talks = Vec::new();
+    for count in 1..=3 {
+        talks.insert(0, run(&server, "Build"));
+        app.until("the end of a run", |screen| {
+            let row = screen.list.sessions.first()?;
+            let known = row.runs.as_ref().map_or(1, |runs| runs.new);
+            (row.section == Section::New && known == count).then_some(())
+        });
+    }
+    let asks = run(&server, "Careful");
+    let rows = app.until("both rows", |screen| {
+        let rows = &screen.list.sessions;
+        let has_result =
+            |it: &message::Session| it.section == Section::NeedsYou || it.result.is_some();
+        (rows.len() == 2 && rows.iter().all(has_result)).then(|| rows.clone())
+    });
+    assert_eq!((&rows[0].key, &rows[0].runs), (&app.key(&asks), &None));
+    let runs = rows[1].runs.clone().unwrap();
+    let all: Vec<_> = talks.iter().map(|talk| talk.session.clone()).collect();
+    assert_eq!((&runs.all, runs.new, runs.is_open), (&all, 3, false));
+    assert_eq!((&*rows[1].title, &rows[1].key.session), ("Build", &all[0]));
+    assert_eq!(rows[1].result.as_deref(), Some("All tests pass."));
+
+    // The user has read this one, so the row leads to the next one.
+    app.open(&talks[0]);
+    app.wait_for_words(&talks[0], "All tests pass.");
+    list(&app, false, &[&runs]);
+    let shown = app.until("each run", |screen| {
+        let rows = &screen.list.sessions[1..];
+        let runs = rows.first()?.runs.as_ref()?;
+        (runs.new == 2 && runs.is_open).then(|| rows.to_vec())
+    });
+    let keys: Vec<_> = shown.iter().map(|it| &*it.key.session).collect();
+    assert_eq!(keys, [&*all[1], &*all[0], &*all[1], &*all[2]]);
+
+    let host = app.screen.hosts[0].id.clone();
+    let sessions = || runs.all.clone();
+    app.order(Order::ReadAll {
+        host: host.clone(),
+        sessions: sessions(),
+    });
+    app.until("that all of them are read", |screen| {
+        let row = screen.list.sessions.get(1)?;
+        (row.section == Section::Rest && row.runs.as_ref()?.new == 0).then_some(())
+    });
+    let archive = |is_archived| Order::ArchiveAll {
+        host: host.clone(),
+        sessions: sessions(),
+        is_archived,
+    };
+    app.order(archive(true));
+    app.until("the one that asks alone", |screen| {
+        (screen.list.sessions.len() == 1 && screen.list.archived == 3).then_some(())
+    });
+    list(&app, true, &[]);
+    app.until("one row in the archive", |screen| {
+        let rows = &screen.list.sessions;
+        let of_runs = rows.iter().filter_map(|it| it.runs.as_ref());
+        of_runs.map(|it| it.all.len()).eq([3]).then_some(())
+    });
+    app.order(archive(false));
+    list(&app, false, &[]);
+    app.until("that they're back", |screen| {
+        (screen.list.sessions.len() == 2 && screen.list.archived == 0).then_some(())
+    });
     assert_eq!(app.screen.problems, [""; 0]);
 }
 

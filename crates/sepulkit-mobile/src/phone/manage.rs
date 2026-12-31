@@ -2,7 +2,13 @@
 
 use std::time::Instant;
 
-use sepulkit_desktop::{key::SessionKey, link::Link};
+use ahp_types::common::Uri;
+use futures_util::future::join_all;
+use sepulkit_desktop::{
+    automations::is_at_rest,
+    key::{HostId, SessionKey},
+    link::Link,
+};
 use sepulkit_link::client::Failure;
 
 use super::Core;
@@ -24,6 +30,21 @@ impl Core {
         }
     }
 
+    /// The same for several sessions of a device. All of it begins at once, and if it doesn't work, the user
+    /// only hears that once.
+    fn manage_all<F>(&self, id: &HostId, sessions: Vec<Uri>, change: impl Fn(Link, Uri) -> F)
+    where
+        F: Future<Output = Result<(), Failure>> + Send + 'static,
+    {
+        let Some(host) = self.host(id) else { return };
+        if let Some(text) = host.refusal(Instant::now()) {
+            return self.tell(Show::Problem { text });
+        }
+        let link = || host.link.clone();
+        let all = join_all(sessions.into_iter().map(|session| change(link(), session)));
+        self.try_to(async move { all.await.into_iter().collect() });
+    }
+
     pub(super) fn retitle(&self, session: &SessionKey, title: &str) {
         let (name, title) = (session.session.clone(), title.trim().to_owned());
         if !title.is_empty() {
@@ -38,6 +59,31 @@ impl Core {
         let name = session.session.clone();
         self.manage(session, |link| async move {
             link.archive(&name, is_archived).await
+        });
+    }
+
+    pub(super) fn archive_all(&self, id: &HostId, mut sessions: Vec<Uri>, is_archived: bool) {
+        if let Some(host) = self.host(id).filter(|_| is_archived) {
+            let is_at_rest = |session: &Uri| {
+                let entry = host.sessions.get(session);
+                entry.is_some_and(|entry| is_at_rest(host, entry))
+            };
+            sessions.retain(is_at_rest);
+        }
+        self.manage_all(id, sessions, |link, session| async move {
+            link.archive(&session, is_archived).await
+        });
+    }
+
+    pub(super) fn read_all(&mut self, id: &HostId, mut sessions: Vec<Uri>) {
+        let Some(host) = self.host(id) else { return };
+        let is_new = |session: &Uri| host.sessions.get(session).is_some_and(|it| !it.is_read);
+        sessions.retain(is_new);
+        for talk in self.talks.iter_mut().filter(|talk| talk.key.host == *id) {
+            talk.stays_new &= !sessions.contains(&talk.key.session);
+        }
+        self.manage_all(id, sessions, |link, session| async move {
+            link.mark_read(&session, true).await
         });
     }
 

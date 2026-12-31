@@ -44,6 +44,7 @@ use sepulkit_desktop::{
     work::When,
 };
 use sepulkit_link::{
+    automations::AUTOMATIONS,
     client::{Failure, NOT_WELCOME, Options, Patience, Target, Watched},
     extension::SessionExtra,
     remote::{
@@ -498,17 +499,25 @@ impl Core {
                 session,
                 is_archived,
             } => self.archive(&session, is_archived),
+            Order::ArchiveAll {
+                host,
+                sessions,
+                is_archived,
+            } => self.archive_all(&host, sessions, is_archived),
             Order::MarkRead { session, is_read } => self.mark_read(&session, is_read),
+            Order::ReadAll { host, sessions } => self.read_all(&host, sessions),
             Order::Delete { session, is_unsent } => self.delete(&session, is_unsent),
             Order::List {
                 search,
                 most,
                 is_archive,
+                open_runs,
             } => {
                 self.wanted = Wanted {
                     search,
                     most,
                     is_archive,
+                    open_runs,
                 };
                 self.list_news.note();
             }
@@ -891,6 +900,7 @@ impl Core {
             self.let_in(id);
             self.tell_seen(id);
             self.deliver_all(id);
+            self.follow_automations(id);
         }
     }
 
@@ -936,7 +946,9 @@ impl Core {
                     self.tell_around(id);
                     self.note_talks(id);
                 }
-                News::Guests | News::Automations => {}
+                News::Guests => {}
+                // The list says what has come of their runs.
+                News::Automations => self.list_news.note(),
                 News::List => {
                     self.list_news.note();
                     self.tell_scopes(id);
@@ -973,6 +985,22 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// After each start, a device can have another version of Sepulkit. An older one doesn't know what an
+    /// automation is, so nobody waits for this.
+    fn follow_automations(&self, id: &HostId) {
+        let Some(host) = self.host(id) else { return };
+        let (link, id) = (host.link.clone(), id.clone());
+        let follow = async move { link.subscribe(AUTOMATIONS, None).await };
+        self.spawn(follow, move |core, done| {
+            let Err(problem) = done else { return };
+            tracing::info!("a device doesn't show its automations: {problem}");
+            let is_unknown = problem.code() == Some(NOT_FOUND);
+            if let Some(host) = core.host_mut(&id).filter(|_| is_unknown) {
+                host.lack_automations();
+            }
+        });
     }
 
     fn talk_of(&mut self, id: &HostId, chat: &str) -> Option<&mut Talk> {

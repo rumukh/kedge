@@ -30,6 +30,7 @@ import io.github.rumukh.sepulkit.ui.Offers
 import io.github.rumukh.sepulkit.ui.PairScreen
 import io.github.rumukh.sepulkit.ui.PanelScreen
 import io.github.rumukh.sepulkit.ui.Scanner
+import io.github.rumukh.sepulkit.ui.RunsActions
 import io.github.rumukh.sepulkit.ui.SessionActions
 import io.github.rumukh.sepulkit.ui.SessionsScreen
 import io.github.rumukh.sepulkit.ui.SettingsScreen
@@ -371,6 +372,21 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                                 SessionActions(chosen, {}, {}) {}
                                 val away = "laptop isn't there, so nothing about this can be changed."
                                 SessionActions(chosen.copy(refusal = away), {}, {}) {}
+                            }
+                        },
+                    "runs" to
+                        Screen({ phone(listOf(Show.List(runs(isOpen = true)))) }) {
+                            SessionsScreen(it, {}, {}, {}, {}, {})
+                        },
+                    "runs-menu" to
+                        Screen({ phone() }) {
+                            val chosen = Chosen(SessionKey("server", "1"), "Nightly build", "server", false, false, false, null)
+                            val runs = Runs("nightly", List(24) { "$it" }, new = 23, goingOn = 1, isOpen = false)
+                            Column(Modifier.background(look.background)) {
+                                RunsActions(chosen, runs, {}) {}
+                                RunsActions(chosen.copy(isArchived = true), runs.copy(new = 0, isOpen = true), {}) {}
+                                val away = "server isn't there, so nothing about this can be changed."
+                                RunsActions(chosen.copy(refusal = away), runs, {}) {}
                             }
                         },
                     "share" to

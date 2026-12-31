@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 ahp-types.workspace = true
+futures-util.workspace = true
 jiff.workspace = true
 sepulkit-core.workspace = true
 sepulkit-desktop.workspace = true

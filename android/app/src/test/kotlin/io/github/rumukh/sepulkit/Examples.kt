@@ -210,6 +210,42 @@ val models =
 private const val MINUTE = 60_000L
 private const val HOUR = 60 * MINUTE
 
+/** An automation that somebody has a look at: each of its last runs is there, and one of them has failed. */
+fun runs(isOpen: Boolean): Sessions {
+    val now = System.currentTimeMillis()
+    fun run(id: Int, ago: Long, result: String?, state: State = State.New, inRuns: InRuns? = InRuns.Result) =
+        Session(
+            key = SessionKey(server.id, "ahp-session:/run-$id"),
+            title = if (inRuns == InRuns.Title) "The one with the new compiler" else "Nightly build",
+            section = Section.NeedsYou,
+            state = state,
+            project = "app",
+            place = "server",
+            isThere = true,
+            activity = null,
+            isRead = state == State.Quiet,
+            isArchived = false,
+            changed = now - ago,
+            started = now - ago,
+            damage = null,
+            isRun = true,
+            result = result,
+            inRuns = inRuns,
+        )
+    val problem = "There isn't enough space for the build. It needs 12 GB, and there are only 3 GB left."
+    val each =
+        listOf(
+            run(4, 7 * HOUR, "All 412 tests pass."),
+            run(3, 31 * HOUR, problem, State.Failed),
+            run(2, 55 * HOUR, "All 409 tests pass, but 3 of them were slow.", State.Quiet, InRuns.Title),
+            run(1, 79 * HOUR, null, State.Quiet),
+        )
+    val all = each.map { it.key.session }
+    val row = each[1].copy(inRuns = null, runs = Runs("nightly", all, new = 2, goingOn = 0, isOpen))
+    val others = sessions().filter { it.section == Section.Working || it.section == Section.New }
+    return Sessions(listOf(row) + (if (isOpen) each else emptyList()) + others)
+}
+
 private fun sessions(): List<Session> {
     var count = 0
     fun session(
@@ -259,6 +295,11 @@ private fun sessions(): List<Session> {
             server,
             HOUR,
             background = InBackground.HasEnded,
+        ),
+        session("Look for new issues", Section.New, State.New, server, 3 * HOUR).copy(
+            isRun = true,
+            result = "Two people can't start the app after the last update.",
+            runs = Runs("issues", (1..24).map { "ahp-session:/issues-$it" }, new = 23, goingOn = 0, isOpen = false),
         ),
         session(
             "Update the dependencies",

@@ -31,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.rumukh.sepulkit.Order
 import io.github.rumukh.sepulkit.Phone
+import io.github.rumukh.sepulkit.Runs
 import io.github.rumukh.sepulkit.SessionKey
 import io.github.rumukh.sepulkit.Word
 
@@ -88,19 +89,61 @@ fun SessionMenu(chosen: Chosen, phone: Phone, leave: () -> Unit, close: () -> Un
     }
 }
 
+/** What can be done with several runs of an automation at once. [toggle] shows each of them, or hides them. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RunsMenu(chosen: Chosen, runs: Runs, phone: Phone, toggle: () -> Unit, close: () -> Unit) {
+    val show = {
+        close()
+        toggle()
+    }
+    ModalBottomSheet(close, containerColor = look.background) {
+        RunsActions(chosen, runs, show) {
+            close()
+            phone.order(it)
+            if (it is Order.ArchiveAll && it.isArchived) {
+                val undo = { phone.order(it.copy(isArchived = false)) }
+                val rest = if (runs.goingOn > 0) ", except for what still goes on" else ""
+                phone.say(Word("The runs of \"${chosen.title}\" are in the archive$rest.", "Undo", undo))
+            }
+        }
+    }
+}
+
+@Composable
+fun RunsActions(chosen: Chosen, runs: Runs, toggle: () -> Unit, order: (Order) -> Unit) {
+    val host = chosen.key.host
+    Column(Modifier.navigationBarsPadding().padding(bottom = 8.dp)) {
+        Name(chosen)
+        Action(Icon.Group, if (runs.isOpen) "Hide the others" else "Show all ${runs.all.size} runs", act = toggle)
+        if (chosen.refusal != null) return@Column Text(chosen.refusal, IN_MENU, style = look.small)
+        if (runs.new > 0) {
+            Action(Icon.New, "Mark all as read") { order(Order.ReadAll(host, runs.all)) }
+        }
+        if (chosen.isArchived) {
+            Action(Icon.Archive, "Take all back from the archive") {
+                order(Order.ArchiveAll(host, runs.all, isArchived = false))
+            }
+        } else if (runs.goingOn < runs.all.size) {
+            Action(Icon.Archive, "Archive all") { order(Order.ArchiveAll(host, runs.all, isArchived = true)) }
+        }
+    }
+}
+
+private val IN_MENU = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
+
+@Composable
+private fun Name(chosen: Chosen) {
+    val style = look.line.copy(fontWeight = FontWeight.SemiBold)
+    val place = IN_MENU.semantics { heading() }
+    Text(chosen.title, place, style = style, maxLines = 2, overflow = TextOverflow.Ellipsis)
+}
+
 @Composable
 fun SessionActions(chosen: Chosen, rename: () -> Unit, delete: () -> Unit, order: (Order) -> Unit) {
     Column(Modifier.navigationBarsPadding().padding(bottom = 8.dp)) {
-        val style = look.line.copy(fontWeight = FontWeight.SemiBold)
-        val place = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
-        Text(
-            chosen.title,
-            place.semantics { heading() },
-            style = style,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-        if (chosen.refusal != null) return@Column Text(chosen.refusal, place, style = look.small)
+        Name(chosen)
+        if (chosen.refusal != null) return@Column Text(chosen.refusal, IN_MENU, style = look.small)
         if (!chosen.isUnsent) {
             Action(Icon.Edit, "Rename", act = rename)
             if (chosen.isRead) {
