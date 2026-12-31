@@ -2190,7 +2190,8 @@ mod tests {
         assert!(works_in(&here, "ahp-session:/1"));
         here.take(removed("ahp-automation:/a"));
         assert!(!works_in(&here, "ahp-session:/1"));
-        assert!(last_run(&here, "ahp-session:/2").is_some());
+        // This isn't what has come of the last one.
+        assert_eq!(last_run(&here, "ahp-session:/2"), None);
     }
 
     /// The host takes it out of the list as soon as it's done, and the notification comes a moment later.

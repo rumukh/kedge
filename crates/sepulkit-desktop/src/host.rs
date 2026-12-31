@@ -481,9 +481,10 @@ impl Host {
             if let StateAction::AutomationRemoved(gone) = action {
                 let mut all = automations.entries.iter_mut();
                 let gone = all.find(|entry| entry.resource == gone.resource);
-                // Nobody would hear of the end of one that's still at work.
-                let last = gone.and_then(|it| it.runs.drain(..).find(has_ended));
-                self.last_runs.extend(last);
+                // Nobody would hear of the end of one that's still at work. The one before that would only look
+                // like the last one.
+                let last = gone.and_then(|it| it.runs.drain(..).next());
+                self.last_runs.extend(last.filter(has_ended));
                 while self.last_runs.len() > MOST_LAST_RUNS {
                     self.last_runs.pop_front();
                 }
