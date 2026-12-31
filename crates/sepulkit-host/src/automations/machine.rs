@@ -680,8 +680,8 @@ impl Machine {
                 self.all.iter().for_each(|it| it.go_on(&mut actions));
             }
             Event::Tick => {
-                let payers = self.payers();
-                let is_done = |it: &mut Automation| it.is_done() && !payers.contains(&it.id);
+                let needed = self.needed();
+                let is_done = |it: &mut Automation| it.is_done() && !needed.contains(&it.id);
                 for it in self.all.extract_if(.., is_done) {
                     self.gone.keep_said(&it);
                     self.gone.add(it.id);
@@ -697,8 +697,8 @@ impl Machine {
             Event::Remove(id) => {
                 let found = self.all.iter_mut().find(|it| it.id == id);
                 found.into_iter().for_each(|it| it.remove(now));
-                let pays = self.payers().contains(&id);
-                let is_done = |it: &mut Automation| it.id == id && !pays && it.is_done();
+                let is_needed = self.needed().contains(&id);
+                let is_done = |it: &mut Automation| it.id == id && !is_needed && it.is_done();
                 for it in self.all.extract_if(.., is_done) {
                     self.gone.keep_said(&it);
                 }
@@ -788,12 +788,12 @@ impl Machine {
 
     /// When the next [`Event::Tick`] has something to do, unless the clock jumps. It can be over.
     pub fn next(&self, now: Timestamp) -> Option<Timestamp> {
-        let payers = self.payers();
+        let needed = self.needed();
         let next = |it: &Automation| {
             let look = it.look.as_ref().and_then(|look| look.again);
             let run = it.under_way().filter_map(|run| run.again).min();
             let due = it.due.filter(|_| it.definition.enabled);
-            let is_done = it.is_done() && !payers.contains(&it.id);
+            let is_done = it.is_done() && !needed.contains(&it.id);
             let past = (is_done || it.is_past() != it.is_hidden).then_some(now);
             [past, look, run, due].into_iter().flatten().min()
         };
@@ -840,10 +840,13 @@ impl Machine {
         })
     }
 
-    /// The IDs of those that pay for others. They have to stay as long as they do.
-    fn payers(&self) -> HashSet<String> {
+    /// The IDs of those that have to stay as long as others need them: they pay for what comes of their runs, or an agent
+    /// that has set something up works in one of these. What's allowed there goes by what the user says about them.
+    fn needed(&self) -> HashSet<String> {
         let payers = self.all.iter().filter_map(|it| it.payer.as_ref());
-        payers.map(|payer| payer.automation.clone()).collect()
+        let payers = payers.map(|payer| payer.automation.clone());
+        let of_agents = self.all.iter().filter_map(|it| it.from_runs_of.clone());
+        payers.chain(of_agents).collect()
     }
 
     /// Whatever comes of an automation has the same limit, however many agents and automations are in

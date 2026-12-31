@@ -487,6 +487,42 @@ async fn a_no_where_its_agent_works_counts_for_whatever_comes_from_there() {
     }
 }
 
+/// What it was for is over, but its agent goes on in the same session later. By then, they want to be asked again where the
+/// first agent works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_no_where_its_agent_works_still_counts_when_it_is_over() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let agent = client.new_session(&rig).await;
+    allow(&client, &agent.session, Some(true)).await.unwrap();
+    rig.hold("slow");
+    let build = define(&rig, "Build", "at 9:00", &slow_and_risky());
+    add_by_agent(&client, &agent, build).await;
+    set_clock(&rig, &at("08:59:59"));
+    let run = at_work(&rig, &mut client, 1).await;
+    let later = define_in(&rig, &run, "Later", "at 9:30", &risky("later"));
+    let new = AutomationCreateRequestedAction {
+        resource: "ahp-automation:/later".into(),
+        definition: later,
+    };
+    let new = StateAction::AutomationCreateRequested(Box::new(new));
+    change_by_agent(&client, &run, new).await;
+    rig.release("slow");
+    let is_over = |it: &Follower| find(it, "build").is_none().then_some(());
+    client.until("the end of the first one", is_over).await;
+    assert_eq!(rig.ledger()["build"], (1, 1));
+
+    allow(&client, &agent.session, Some(false)).await.unwrap();
+    client.open(&run, None).await;
+    let is_no = |it: &Follower| (it.extra(&run).allows_all == Some(false)).then_some(());
+    client.until("the no", is_no).await;
+    set_clock(&rig, &at("09:29:59"));
+    client.question(&run).await;
+    assert_eq!(rig.ledger().get("later"), None);
+}
+
 /// The host dies right after they've said it, so the automation hasn't heard of it. The next one looks there before the
 /// run goes on.
 #[tokio::test(flavor = "multi_thread")]

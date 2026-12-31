@@ -248,7 +248,9 @@ impl Words {
         let InRun { of_agent, here, .. } = in_run;
         // A device that's lost has said nothing here.
         let still_counts = |here: &Here| here.said.as_ref().is_none_or(&counts);
-        let here = here.filter(|here| here.after >= of_all.at);
+        // Whatever the clock says. After an older version, nobody knows any more when that was.
+        let is_last = |here: &Here| of_all.at.is_none() || here.after == of_all.at;
+        let here = here.filter(is_last);
         let here = here.filter(still_counts);
         // The host doesn't know their no any more, for example because its file was damaged.
         let forgotten = marks.allow_all.filter(|said| !said.on);
@@ -687,6 +689,12 @@ mod tests {
             ),
             // An older version has forgotten what they've said about these.
             (run(YES, no_here(Some(1))), runs(None, None), (NO, NO, true)),
+            // The clock was ahead when they said it here.
+            (
+                run(None, Some((YES, Some(9)))),
+                runs(NO, Some(1)),
+                (NO, NO, false),
+            ),
             // It should be like everywhere, whatever else counts here.
             (
                 run(YES, Some((None, Some(1)))),

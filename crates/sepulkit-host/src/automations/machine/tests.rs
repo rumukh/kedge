@@ -4258,6 +4258,36 @@ fn a_word_about_all_runs_also_counts_where_their_agents_work() {
     assert_eq!(found, BTreeSet::new());
 }
 
+/// The run of "a" is long over, but its agent has set up something that goes on. If the user wants to be asked again where
+/// the agent works that has set up "a", that still has to get there.
+#[test]
+fn an_automation_stays_as_long_as_its_agents_have_set_something_up() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    let first = "ahp-session:/first";
+    let from = Some(first.to_owned());
+    let new = world.new_one("a", "today at 13:00", |_| {});
+    let new = Event::Add(Box::new(New { from, ..new }));
+    world.tell(new).unwrap();
+    add_by_agent(&mut world, "b", Some(true));
+    allow_there(&mut world, Some(true), Some("a"));
+    world.go_on(SignedDuration::from_hours(3));
+    let is_visible = |world: &World| world.host.find("a").map(Automation::is_visible);
+    assert_eq!(is_visible(&world), Some(false));
+    let before = world.host.clone();
+    let event = Event::SaidByAgent {
+        session: first.into(),
+        said: said(Some(false)),
+        runs_of: None,
+    };
+    world.tell(event).unwrap();
+    let agents = world.host.agents_to_ask(&before);
+    assert_eq!(agents, BTreeSet::from([AGENT.to_owned()]));
+
+    world.tell(Event::Remove("b".into())).unwrap();
+    world.go_on(SignedDuration::from_hours(1));
+    assert_eq!(is_visible(&world), None);
+}
+
 /// What a device has allowed goes with it. What it has said no to, nobody has said yes to.
 #[test]
 fn a_lost_device_has_allowed_nothing() {
