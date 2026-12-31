@@ -4756,7 +4756,7 @@ fn a_single_one_never_ends_in_silence() {
             .tell(Event::Add(Box::new(New { by, ..theirs })))
             .unwrap();
         let (mut changes, mut known) = (0, HashMap::new());
-        for _ in 0..60 {
+        for step in 0..60 {
             let what = dice.roll(4);
             world.prints = match what {
                 0 => Err("There's no connection.".into()),
@@ -4795,7 +4795,7 @@ fn a_single_one_never_ends_in_silence() {
                 .find(id)
                 .is_some_and(|it| !it.is_over && !it.is_removed);
             let now = world.now.to_zoned(world.zone.clone());
-            match dice.roll(13) {
+            match dice.roll(15) {
                 0 if is_there => {
                     let limit = Some(5 + dice.roll(40) as u32);
                     world.change(id, set_limit(limit));
@@ -4833,6 +4833,22 @@ fn a_single_one_never_ends_in_silence() {
                 9 if dice.roll(4) == 0 => world.delete(),
                 10 => world.ask(),
                 11 => world.take_over_one(id),
+                12 if is_there => {
+                    let (is_theirs, goes_on) = (dice.roll(2) == 0, dice.roll(2) == 0);
+                    let place = |definition: &mut AutomationDefinition| {
+                        let extra = DefinitionExtra {
+                            session: is_theirs.then(|| "ahp-session:/one".into()),
+                            ..DefinitionExtra::of(definition)
+                        };
+                        extra.put_into(definition);
+                        definition.enabled |= goes_on;
+                    };
+                    let _ = world.try_change(id, place);
+                }
+                13 if is_there => {
+                    let wish = format!("wish {step}");
+                    let _ = world.run_by_hand(id, &wish, None);
+                }
                 _ => world.go_on(SignedDuration::from_mins(dice.roll(60) as i64)),
             }
             world.listen();
