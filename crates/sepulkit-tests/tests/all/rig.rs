@@ -579,7 +579,8 @@ pub fn output_within(time: Duration, client: Child) -> Result<Output, &'static s
     thread::spawn(move || ended.send(client.wait_with_output()));
     match end.recv_timeout(time) {
         Ok(output) => Ok(output.unwrap()),
-        Err(_) if hosts::kill(process, Path::new(CLI)) => Err("it was still running"),
+        // The thread has it open.
+        Err(_) if hosts::kill(process, None, Path::new(CLI)) => Err("it was still running"),
         Err(_) => Err("it had ended, but somebody still had its output open"),
     }
 }

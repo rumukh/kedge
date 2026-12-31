@@ -62,8 +62,8 @@ impl Hosts {
     pub fn kill_all(&mut self, folder: &Path, program: &Path) -> usize {
         let hosts = read(folder);
         let new = hosts[self.dead.min(hosts.len())..].iter();
-        let alive = new.filter(|(number, start)| start_of(*number) == Some(*start));
-        let killed = alive.filter(|(number, _)| kill(*number, program)).count();
+        let killed = new.filter(|(number, start)| kill(*number, Some(*start), program));
+        let killed = killed.count();
         self.dead = hosts.len();
         killed
     }
@@ -104,6 +104,12 @@ pub fn newest(folder: &Path) -> Option<u32> {
     read(folder).last().map(|(number, _)| *number)
 }
 
+/// Kills that one.
+pub fn kill_newest(folder: &Path, program: &Path) {
+    let (number, start) = *read(folder).last().expect("there's a host");
+    assert!(kill(number, Some(start), program), "it's gone already");
+}
+
 fn read(folder: &Path) -> Vec<(u32, u64)> {
     let hosts = fs::read_to_string(folder.join(NUMBERS)).unwrap_or_default();
     let hosts = hosts.lines().filter_map(|line| {
@@ -117,18 +123,22 @@ fn read(folder: &Path) -> Vec<(u32, u64)> {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn start_of(process: u32) -> Option<u64> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::{
-        Foundation::FILETIME,
-        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
-    };
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     // SAFETY: It has no pointers.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process) };
     if handle.is_null() {
         return None;
     }
     // SAFETY: It's a valid handle, and nobody else closes it.
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    start_of_open(&unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn start_of_open(handle: &std::os::windows::io::OwnedHandle) -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
     let mut times = [FILETIME::default(); 4];
     let [start, end, kernel, user] = &mut times;
     // SAFETY: The handle is open, and each pointer is a place of its own for one result.
@@ -145,10 +155,11 @@ fn start_of(process: u32) -> Option<u64> {
     test_kill_process(process).is_ok().then_some(0)
 }
 
-/// Kills a process and waits until it's gone, but only if it runs this program.
+/// Kills a process and waits until it's gone, but only if it runs this program and was started at this time. The
+/// last one can only be missing if somebody has it open, so that nobody else gets its number.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-pub fn kill(process: u32, program: &Path) -> bool {
+pub fn kill(process: u32, start: Option<u64>, program: &Path) -> bool {
     use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -162,6 +173,9 @@ pub fn kill(process: u32, program: &Path) -> bool {
     }
     // SAFETY: It's a valid handle, and nobody else closes it.
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    if start.is_some() && start_of_open(&handle) != start {
+        return false;
+    }
     let mut name = [0_u16; 1024];
     let mut length = name.len() as u32;
     // SAFETY: The handle is open, and `length` is the length of `name`.
@@ -187,7 +201,7 @@ pub fn kill(process: u32, program: &Path) -> bool {
 }
 
 #[cfg(unix)]
-pub fn kill(process: u32, program: &Path) -> bool {
+pub fn kill(process: u32, _start: Option<u64>, program: &Path) -> bool {
     use rustix::{
         io::Errno,
         process::{Pid, Signal, kill_process},
