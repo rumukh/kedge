@@ -16,15 +16,20 @@ pub const ALL: &[Test] = &[
         let part = Part::start(&rig, "automations/allowed/agent");
         rig.wait_for_file("made");
         let session = first_session(&rig);
-        let mut by_agent = rig.sepulkit(&["automation", "add", "Careful", "--when", WHEN]);
-        by_agent.arg(careful()).env(AGENT_MARK, "1");
-        by_agent.env(SESSION_MARK, session.rsplit('/').next().unwrap());
-        let added = by_agent.output().unwrap();
-        assert!(added.status.success(), "{added:?}");
+        let project = rig.project();
+        let once = ["Once", "--when", "tomorrow at 9:00", "--folder"];
+        let once = [&once[..], &[project.to_str().unwrap()]].concat();
+        for new in [&["Careful", "--when", WHEN][..], &once] {
+            let mut by_agent = rig.sepulkit(&["automation", "add"]);
+            by_agent.args(new).arg(careful()).env(AGENT_MARK, "1");
+            by_agent.env(SESSION_MARK, session.rsplit('/').next().unwrap());
+            let added = by_agent.output().unwrap();
+            assert!(added.status.success(), "{added:?}");
+        }
         let there = ["--session", &session, "Look"];
         add(&rig, &[&["Here", "--when", WHEN], &there[..]].concat());
         part.finish();
-        assert_eq!(rig.ledger()["asks"], (2, 2));
+        assert_eq!(rig.ledger()["asks"], (3, 3));
     }),
     ("whoever_only_watches_runs_cannot_make_them_ask", || {
         with_server(Rights::ViewOnly, async |pair| {
@@ -162,13 +167,14 @@ async fn say_it_once(app: &mut Driver) {
 /// Its runs go by the session of the agent that has set it up, until the user says something else about them.
 async fn ask_only_in_its_runs(app: &mut Driver) {
     start(app).await;
-    send(app, "Work", &[say("Done.")]).await;
+    // The folder of a test can be below one that's called "work", and the search finds that, too.
+    send(app, "Chores", &[say("Done.")]).await;
     app.until_turns(1).await;
     app.press("alt-a");
     app.until_label("trust", "Allow all").await;
     tell_the_rig("made");
-    app.until_it("both of them", |frame, cx| {
-        let mut names = ["Careful", "Here"].into_iter();
+    app.until_it("all of them", |frame, cx| {
+        let mut names = ["Careful", "Once", "Here"].into_iter();
         names.all(|name| find(frame, name, cx).is_some())
     })
     .await;
@@ -195,11 +201,27 @@ async fn ask_only_in_its_runs(app: &mut Driver) {
     app.answer(true).await;
     app.until_turns(1).await;
 
+    // That one is only due tomorrow. Below the prompt of this run, it's about nothing else.
     open_page(app).await;
+    let in_its_run = "Allow all: nothing asks you in its run.";
+    assert_eq!(on_page(app, "Once").as_deref(), Some(in_its_run));
+    app.click(button(app, "run", "Once"));
+    let last = button(app, "last", "Once");
+    app.until_there(last.clone()).await;
+    app.click(last);
+    app.until_pane("its session", |pane, cx| is_called(pane, "Once", cx))
+        .await;
+    app.until_dialog(false).await;
+    app.until_label("trust", "Allow all in this run").await;
+    choose(app, 1).await;
+    app.until_label("trust", TRUST).await;
+    open_page(app).await;
+    assert_eq!(on_page(app, "Once").as_deref(), Some(in_its_run));
+
     ask_again(app, "Here").await;
     app.press("escape");
     app.until_dialog(false).await;
-    find_session(app, "Work", "Work").await;
+    find_session(app, "Chores", "Chores").await;
     app.until_label("trust", TRUST).await;
 }
 

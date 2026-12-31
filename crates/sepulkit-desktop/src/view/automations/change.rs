@@ -12,7 +12,6 @@ use gpui_kit::{
         input::{
             IndentInline, Input, InputEvent, InputState, OutdentInline, Textarea, TextareaState,
         },
-        notification::Notification,
     },
     div,
 };
@@ -20,7 +19,7 @@ use jiff::Zoned;
 use sepulkit_link::automations::{EntryExtra, Standing, difference, standing};
 use sepulkit_transcript::safe;
 
-use super::{AutomationsPage, TRYING, failure, quiet};
+use super::{AutomationsPage, TRYING, failure, quiet, tell};
 use crate::{
     automations::{Field, Key, Mistake, Texts, said},
     devices::plain,
@@ -365,11 +364,8 @@ impl Change {
             }
             let shown = page.update(cx, |page, cx| page.has_saved(key, problem.clone(), cx));
             if let (Err(_), Some(problem)) = (shown, problem) {
-                // The page isn't there any more either, so nothing else says it.
-                let note = Notification::error(problem)
-                    .title(format!("The automation {name} hasn't changed"))
-                    .autohide(false);
-                let _ = cx.update(|window, cx| window.push_notification(note, cx));
+                let title = format!("The automation {name} hasn't changed");
+                let _ = cx.update(|window, cx| tell(title, problem, window, cx));
             }
         });
         // A new command may look for two minutes, and somebody has to hear if it doesn't work.
