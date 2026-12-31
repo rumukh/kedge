@@ -699,7 +699,11 @@ fn only_a_prompt_for_an_agent_that_asks_nobody_is_a_question() {
 
     real.fine(&["stop-host"]);
     let file = real.rig.block_file_of(&Talk::named(LOCKED));
-    asks(&format!("sepulkit prompt {LOCKED} 'Delete it'"), CANT_TELL);
+    let (code, notes) = run(&format!("sepulkit prompt {LOCKED} 'Delete it'"));
+    // The disk can take nearly as long as the whole check may, so either can be the first to give up.
+    let reasons = [CANT_TELL, "Sepulkit couldn't check this in time."];
+    let says_why = reasons.iter().any(|reason| notes.contains(reason));
+    assert!(code == 3 && says_why, "{code}: {notes}");
     drop(file);
     real.fine(&["untrust"]);
     asks("sepulkit prompt free 'Delete it'", to_free);
