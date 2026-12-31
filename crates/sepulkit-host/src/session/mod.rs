@@ -48,7 +48,7 @@ use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, mpsc::UnboundedSender, oneshot};
 
 use self::{
-    allow_all::AllowAll,
+    allow_all::Like,
     carry_out::{Accepted, Trouble},
     chain::Wish,
     coming::{Arrival, Coming},
@@ -346,10 +346,11 @@ struct Create {
     run: Option<RunOf>,
     /// See [`Marks::zone`].
     zone: Option<String>,
-    /// See [`Marks`] for these three.
+    /// See [`Marks`] for these two.
     started_by: Option<Starter>,
     chain: Option<Chain>,
-    allow_all: Option<AllowAll>,
+    /// What the user has said about "Allow all" in the session of the agent that wants this one.
+    like: Like,
     /// All that it has to do is to say that something is missing, and that may be its folder.
     may_lack_folder: bool,
 }
@@ -366,7 +367,7 @@ impl Create {
             zone: None,
             started_by: None,
             chain: None,
-            allow_all: None,
+            like: Like::default(),
             may_lack_folder: false,
         }
     }
@@ -634,7 +635,7 @@ impl Actor {
                 let session = started_by.as_ref().and_then(|it| it.session.as_deref());
                 let created = self.create(Create {
                     client,
-                    allow_all: self.host.allowed_like_in(session, by),
+                    like: self.host.like_in(session, by),
                     started_by,
                     chain,
                     ..Create::new(name, folder)
@@ -926,7 +927,7 @@ impl Actor {
         open.follow(&alive);
         self.taken_back.extend(open.take_back());
         // Before the agent goes on.
-        if open.marks.run.is_some() {
+        if open.marks.runs_of().is_some() {
             // Right after the start, nobody knows yet what the user has said about its automation.
             open.host.automations.shown.wait();
         }
@@ -948,7 +949,7 @@ impl Actor {
             zone,
             started_by,
             chain,
-            allow_all,
+            like,
             may_lack_folder,
         } = new;
         let host = self.host.clone();
@@ -990,7 +991,9 @@ impl Actor {
             zone,
             started_by,
             chain,
-            allow_all,
+            allow_all: like.said,
+            allow_all_in_run: like.in_run,
+            allow_all_like_runs_of: like.runs_of,
             ..Marks::default()
         };
         agent.set_extra(Marks::KEY, Some(marks.to_json()))?;

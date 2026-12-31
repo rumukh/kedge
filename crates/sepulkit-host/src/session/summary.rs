@@ -92,25 +92,20 @@ pub struct Marks {
     /// 9:00, it's theirs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zone: Option<String>,
-    /// `None` if the session goes by what counts for all of them.
+    /// `None` if the session goes by what counts for all of them, or by the runs of an automation. For the last one,
+    /// see [`allow_all`](super::allow_all).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_all: Option<AllowAll>,
-    /// What the user has said last about all runs of its automation. If that one goes away or changes while the
-    /// run is still at work, this counts here all the same. Only a no is saved, because by the time somebody
-    /// reads a yes, they may have said something else.
-    #[serde(skip_serializing_if = "is_no_refusal")]
-    pub allow_all_in_runs: Option<AllowAll>,
-    /// What they've said since then, but only about this run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_all_in_run: Option<InRun>,
+    /// The ID of an automation, if an agent has started this session that worked for one of its runs. What the user
+    /// says about these counts here, too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_all_like_runs_of: Option<String>,
 }
 
 fn is_zero(count: &u32) -> bool {
     *count == 0
-}
-
-fn is_no_refusal(said: &Option<AllowAll>) -> bool {
-    said.is_none_or(|said| said.on)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -157,6 +152,12 @@ impl Marks {
 
     pub fn to_json(&self) -> serde_json::Value {
         json!(self)
+    }
+
+    /// The ID of the automation by whose runs this session goes, as long as the user doesn't say anything in it.
+    pub fn runs_of(&self) -> Option<&str> {
+        let own = self.run.as_ref().map(|run| run.automation.as_str());
+        own.or(self.allow_all_like_runs_of.as_deref())
     }
 
     /// If it's from another program, that one says it until the user goes on with it in Sepulkit.

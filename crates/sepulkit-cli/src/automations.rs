@@ -21,7 +21,7 @@ use sepulkit_link::{
     automations::{
         self, AUTOMATION, AUTOMATIONS, CHANGE_AUTOMATION, ChangeAutomation, ChangedAutomation,
         DefinitionExtra, Details, EntryExtra, IS_OVER, LeaveReason, RunExtra, RunWish, Standing,
-        Waits, describe_when, going_on_in, in_order, is_over, only_time, repeats, shares_allow_all,
+        Waits, describe_when, going_on_in, has_new_sessions, in_order, is_over, only_time, repeats,
         standing,
     },
     extension::to_meta,
@@ -44,7 +44,7 @@ use crate::{
 
 const NO_SESSION: &str = "Its session was deleted.";
 
-/// How long to look for what goes on in a session before that's deleted. If the host can't read its automations,
+/// How long to wait for the list of all automations if somebody wants something else. If the host can't read them,
 /// this mustn't hold anybody up.
 const LONGEST_LOOK: Duration = Duration::from_secs(2);
 
@@ -152,59 +152,62 @@ async fn find(link: &mut Link, name: &str) -> Result<AutomationEntry> {
     Ok(found.clone())
 }
 
-/// If this name is about the runs of an automation that all go by the same choice about "Allow all", that one.
+/// If this name is about the runs of an automation that have sessions of their own, that one. All of these have its
+/// name, and a session of the user may have a longer one that this is a part of. So it comes first.
 pub async fn find_by_runs(link: &mut Link, name: &str) -> Result<Option<AutomationEntry>> {
-    let origin = match name {
-        "last" => None,
-        name => work::automation_of(link, name).await?,
-    };
-    let Some(origin) = origin else {
-        return Ok(None);
-    };
-    if link.mirror().automations.is_none() && !link.follow_if_there(AUTOMATIONS).await? {
+    if name == "last" {
         return Ok(None);
     }
-    let entries = follow(link).await?;
-    let found = match origin {
-        Some(origin) => entries.iter().find(|it| it.resource == origin),
-        None => automations::find(entries, name).ok(),
+    let all = all_soon(link).await;
+    let called: Vec<_> = automations::called(&all, name).collect();
+    let found = match called[..] {
+        [it] => Some(it),
+        _ => match work::automation_of(link, name).await? {
+            Some(Some(origin)) => all.iter().find(|it| it.resource == origin),
+            Some(None) => automations::find(&all, name).ok(),
+            None => None,
+        },
     };
-    Ok(found.filter(|it| shares_allow_all(&it.definition)).cloned())
+    Ok(found.filter(|it| has_new_sessions(&it.definition)).cloned())
 }
 
-/// Whether nothing asks the user in the runs of this automation, wherever they've said that.
-pub async fn allows_all(link: &mut Link, resource: &str) -> Result<bool> {
-    let mut entries = follow(link).await?.iter();
-    let entry = entries.find(|it| it.resource == resource);
-    let entry = entry.ok_or("This automation isn't there any more.")?;
-    let extra = EntryExtra::of(entry);
-    let session = DefinitionExtra::of(&entry.definition).session;
-    let said = match (extra.allows_all, session.or(extra.set_up_in)) {
-        (None, Some(session)) => work::said_in(link, &session).await?,
-        (said, _) => said,
-    };
-    match said {
+/// All of them, or none if this host is too old, or if it can't read them. Nobody should wait for that.
+async fn all_soon(link: &mut Link) -> Vec<AutomationEntry> {
+    let all = timeout(LONGEST_LOOK, async {
+        let is_there =
+            link.mirror().automations.is_some() || link.follow_if_there(AUTOMATIONS).await?;
+        Ok::<_, String>(match is_there {
+            true => follow(link).await?.to_vec(),
+            false => Vec::new(),
+        })
+    });
+    all.await.ok().and_then(Result::ok).unwrap_or_default()
+}
+
+/// Whether nothing asks the user in the runs of this one from now on.
+pub fn allows_all(link: &Link, resource: &str) -> Result<bool> {
+    let all = link.mirror().automations.iter().flat_map(|it| &it.entries);
+    let mut all = all.filter(|it| it.resource == resource);
+    let entry = all.next().ok_or("This automation isn't there any more.")?;
+    match EntryExtra::of(entry).allows_all {
         Some(said) => Ok(said),
         None => allow_all::for_all(link),
     }
 }
 
-/// Those in whose runs the user has allowed everything, as far as that isn't so in all sessions. If they haven't said
-/// anything about these, it's the session that counts where they go on, or the one whose agent has set them up.
+/// Those in whose runs nothing asks the user, as far as that isn't so in all sessions.
 pub async fn allowed(link: &mut Link) -> Result<Vec<String>> {
     let entries = follow(link).await?.iter();
     let known = entries.map(|entry| {
-        let own = DefinitionExtra::of(&entry.definition).session;
-        let extra = EntryExtra::of(entry);
-        let session = own.or(extra.set_up_in);
-        (entry.resource.clone(), extra.allows_all, session)
+        let session = DefinitionExtra::of(&entry.definition).session;
+        let allows_all = EntryExtra::of(entry).allows_all == Some(true);
+        (entry.resource.clone(), allows_all, session)
     });
     let known: Vec<_> = known.collect();
-    let open = known.iter().filter(|(_, said, _)| said.is_none());
-    let sessions: Vec<String> = open.filter_map(|(.., session)| session.clone()).collect();
-    let sessions = work::allowed_in(link, &sessions).await?;
-    let is_allowed = |(_, said, session): &(String, Option<bool>, Option<String>)| {
-        said.unwrap_or_else(|| session.as_ref().is_some_and(|it| sessions.contains(it)))
+    let sessions = known.iter().filter_map(|(.., session)| session.clone());
+    let sessions = work::allowed_in(link, &sessions.collect::<Vec<_>>()).await?;
+    let is_allowed = |(_, allows_all, session): &(String, bool, Option<String>)| {
+        *allows_all || session.as_ref().is_some_and(|it| sessions.contains(it))
     };
     let allowed = known.into_iter().filter(is_allowed);
     Ok(allowed.map(|(resource, ..)| resource).collect())
@@ -636,14 +639,16 @@ fn describe_short(
         });
     }
     if allows_all {
-        let whose = about.session.clone();
-        let whose = whose.or_else(|| EntryExtra::of(entry).set_up_in);
-        let name = match whose.filter(|_| !shares_allow_all(&entry.definition)) {
-            Some(session) => short_name(&session),
+        let name = match &about.session {
+            Some(session) => short_name(session),
             None => format!("\"{}\"", entry.definition.title),
         };
+        let runs = match repeats(&entry.definition) {
+            true => "runs",
+            false => "run",
+        };
         lines.push(format!(
-            "  ! Nothing asks you in its runs. `{program} allow-all off {name}` changes that."
+            "  ! Nothing asks you in its {runs}. `{program} allow-all off {name}` changes that."
         ));
     }
     if let Some(run) = entry.runs.iter().find(|run| ended_at(run).is_some()) {
@@ -659,11 +664,15 @@ fn way_out(link: &Link, entry: &AutomationEntry) -> Option<String> {
     let folder = folder.map_or_else(|| "FOLDER".into(), |uri| link.path(&uri));
     let (program, name) = (link.program(), &entry.definition.title);
     let place = match repeats(&entry.definition) {
-        true => "in new sessions",
-        false => "in a new session",
+        true => "new sessions",
+        false => "a new session",
+    };
+    let effect = match is_paused(entry) {
+        true => format!("gives it {place}"),
+        false => format!("lets it go on in {place}"),
     };
     Some(format!(
-        "`{program} automation change \"{name}\" --folder \"{folder}\"` lets it go on {place}."
+        "`{program} automation change \"{name}\" --folder \"{folder}\"` {effect}."
     ))
 }
 
@@ -677,15 +686,7 @@ fn has_place(link: &Link, entry: &AutomationEntry) -> Result<()> {
 /// Deletes a session. What goes on in there loses its place with it, so this returns what the user has to know
 /// about that.
 pub async fn delete_session(link: &mut Link, talk: &Talk) -> Result<Vec<String>> {
-    let all = timeout(LONGEST_LOOK, async {
-        let is_there =
-            link.mirror().automations.is_some() || link.follow_if_there(AUTOMATIONS).await?;
-        Ok::<_, String>(match is_there {
-            true => follow(link).await?.to_vec(),
-            false => Vec::new(),
-        })
-    });
-    let all = all.await.ok().and_then(Result::ok).unwrap_or_default();
+    let all = all_soon(link).await;
     let lost = going_on_in(&all, &talk.session, Timestamp::now());
     let lost: Vec<String> = lost.map(|it| it.definition.title.clone()).collect();
     link.delete(talk).await?;

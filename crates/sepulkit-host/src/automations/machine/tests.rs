@@ -204,7 +204,8 @@ struct World {
 #[derive(Serialize, Deserialize)]
 struct Saved {
     all: Vec<Automation>,
-    gone: VecDeque<String>,
+    #[serde(flatten)]
+    gone: Gone,
 }
 
 impl World {
@@ -264,6 +265,8 @@ impl World {
             definition,
             by: None,
             from: None,
+            from_runs_of: None,
+            allow_all: None,
             work: None,
             chain: None,
             needs_trust: false,
@@ -339,6 +342,8 @@ impl World {
             definition,
             by: None,
             from: None,
+            from_runs_of: None,
+            allow_all: None,
             work: None,
             chain: None,
             needs_trust: false,
@@ -3986,52 +3991,186 @@ fn nothing_starts_before_everything_is_counted() {
     assert_eq!(why, Some(LeaveReason::Limit));
 }
 
-/// What the user has allowed was about all runs that would have followed. Once there are none, nobody remembers it, also
-/// if there are some again one day. And with a device, it goes as well.
-#[test]
-fn everything_is_only_allowed_where_there_are_more_runs() {
-    let laptop = GrantId(Uuid::from_u128(1));
-    let say = |world: &mut World, by| {
-        let said = Some(AllowAll { on: true, by });
-        let id = "a".into();
-        world.tell(Event::AllowAll { id, said, by })
+const AGENT: &str = "ahp-session:/agent";
+
+fn said(on: Option<bool>) -> Option<AllowAll> {
+    on.map(|on| AllowAll { on, by: None })
+}
+
+/// What they say about the runs of this one.
+fn allow(world: &mut World, id: &str, on: Option<bool>) -> Result<(), String> {
+    let (id, said, by) = (id.into(), said(on), None);
+    world.tell(Event::AllowAll { id, said, by })
+}
+
+/// What they say in the session of the agent that has set some of them up.
+fn allow_there(world: &mut World, on: Option<bool>) {
+    let (session, said) = (AGENT.into(), said(on));
+    world.tell(Event::SaidByAgent { session, said }).unwrap();
+}
+
+/// An agent sets this one up. `runs_of` is the automation that it works for, and `on` is what the user has said there.
+fn add_by_agent(world: &mut World, id: &str, runs_of: Option<&str>, on: Option<bool>) {
+    let new = New {
+        from: Some(AGENT.into()),
+        from_runs_of: runs_of.map(str::to_owned),
+        allow_all: said(on),
+        ..world.new_one(id, "every hour", |_| {})
     };
+    world.tell(Event::Add(Box::new(new))).unwrap();
+}
+
+/// What counts in its run that's at work, and what does in the next one.
+fn heard(world: &World, id: &str) -> [Option<bool>; 2] {
+    let all = world.host.find(id).unwrap().as_runs().allow_all;
+    [all.now(), all.next()].map(|said| said.map(|said| said.on))
+}
+
+/// They've allowed it for runs like these. If it becomes something else, nobody remembers that, also if it's the same
+/// again one day. But a no stays: an agent can do that without a question, and that's no way around it.
+#[test]
+fn only_a_yes_is_forgotten_if_it_becomes_something_else() {
     let session = |definition: &mut AutomationDefinition| {
         let mut extra = DefinitionExtra::of(definition);
         extra.session = Some("ahp-session:/one".into());
         extra.put_into(definition);
     };
     let once = |definition: &mut AutomationDefinition| shared::set_once(definition, true);
-    for change in [&session as &dyn Fn(&mut AutomationDefinition), &once] {
-        let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
-        world.add("every hour");
-        say(&mut world, None).unwrap();
-        world.change("a", |definition| definition.title = "Another name".into());
-        assert!(world.one().allow_all.is_some());
-        world.change("a", change);
-        assert_eq!(world.one().allow_all, None);
-        assert!(say(&mut world, None).is_err());
+    type Change = fn(&mut AutomationDefinition);
+    for (change, kind) in [
+        (session as Change, Kind::Over),
+        (once as Change, Kind::Single),
+    ] {
+        for (on, left) in [(true, None), (false, Some(false))] {
+            let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+            world.add("every hour");
+            let before = world.one().definition.clone();
+            assert_eq!(world.one().as_runs().kind, Kind::Repeating);
+            allow(&mut world, "a", Some(on)).unwrap();
+            world.change("a", |definition| definition.title = "Another name".into());
+            assert_eq!(heard(&world, "a"), [Some(on); 2]);
+            world.change("a", change);
+            assert_eq!(
+                (world.one().as_runs().kind, heard(&world, "a")),
+                (kind, [left; 2])
+            );
+            // Where it goes on in a session of the user, that's where they say it.
+            let done = allow(&mut world, "a", Some(on));
+            assert_eq!(done.is_ok(), kind == Kind::Single);
+            world.change("a", |definition| *definition = before);
+            assert_eq!(heard(&world, "a"), [left; 2]);
+        }
     }
+}
 
+/// Their sessions are still there, and one of them may just be asking something.
+#[test]
+fn what_was_said_about_its_runs_outlasts_it() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    let known = |world: &World, id: &str| {
+        let mut said = world.host.gone.said.iter();
+        said.find(|(it, _)| it == id)
+            .map(|(_, said)| said.now().unwrap().on)
+    };
+    for (id, on) in [("yes", Some(true)), ("no", Some(false)), ("none", None)] {
+        add_by_agent(&mut world, id, None, on);
+        world.tell(Event::Remove(id.into())).unwrap();
+        assert_eq!(known(&world, id), on, "{id}");
+    }
+    // There's only room for the last ones, and an agent could remove a lot of them.
+    for index in 0..=MOST_GONE {
+        let id = index.to_string();
+        add_by_agent(&mut world, &id, None, Some(true));
+        world.tell(Event::Remove(id)).unwrap();
+    }
+    assert_eq!(world.host.gone.said.len(), MOST_GONE);
+    assert_eq!(
+        [known(&world, "yes"), known(&world, "no")],
+        [None, Some(false)]
+    );
+}
+
+/// As long as they've said nothing about its runs, these go by the session of the agent that has set it up. A no counts
+/// at once. A yes only does so from the next run on, because nobody has seen what this one asks.
+#[test]
+fn its_runs_go_by_what_was_said_where_its_agent_works() {
+    let mut world = World::new("2027-01-04T12:30:00+01:00[Europe/Berlin]");
+    add_by_agent(&mut world, "a", None, Some(false));
+    allow_there(&mut world, Some(true));
+    assert_eq!(heard(&world, "a"), [Some(true); 2], "nothing is at work");
+    allow_there(&mut world, None);
+    assert_eq!(heard(&world, "a"), [None; 2]);
+
+    let run = due(&mut world, "2027-01-04T13:00");
+    allow_there(&mut world, Some(true));
+    assert_eq!(heard(&world, "a"), [None, Some(true)]);
+    hear(&mut world, run, ended(End::Completed));
+    world.now = world.at("2027-01-04T14:00");
+    world.host.step(world.now, Event::Tick).unwrap();
+    assert!(world.one().is_under_way());
+    assert_eq!(heard(&world, "a"), [Some(true); 2]);
+    allow_there(&mut world, Some(false));
+    assert_eq!(heard(&world, "a"), [Some(false); 2]);
+    allow_there(&mut world, Some(true));
+    allow_there(&mut world, None);
+    assert_eq!(heard(&world, "a"), [None; 2], "only the last word counts");
+
+    // What they say about its runs comes first, and is also for the one that's at work.
+    for on in [true, false] {
+        allow(&mut world, "a", Some(on)).unwrap();
+        allow_there(&mut world, Some(!on));
+        assert_eq!(heard(&world, "a"), [Some(on); 2]);
+    }
+    allow(&mut world, "a", None).unwrap();
+    assert_eq!(heard(&world, "a"), [Some(false), Some(true)]);
+}
+
+/// A run has set one up, and a run of that one has done so again. Whatever the user says about the first runs counts
+/// where all of these agents have worked.
+#[test]
+fn what_runs_have_set_up_goes_by_what_was_said_about_these() {
     let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
     world.add("every hour");
-    say(&mut world, Some(laptop)).unwrap();
-    world.lose_device(GrantId(Uuid::from_u128(2)));
-    assert!(world.one().allow_all.is_some());
-    world.lose_device(laptop);
-    assert_eq!(world.one().allow_all, None);
-    // What it has said no to, nobody has said yes to.
-    let no = Some(AllowAll {
-        on: false,
-        by: Some(laptop),
-    });
-    world.host.all[0].allow_all = no;
-    world.lose_device(laptop);
-    assert_eq!(world.one().allow_all, no);
-    assert!(
-        world.one().definition.enabled,
-        "it goes on, and only asks again"
-    );
+    add_by_agent(&mut world, "b", Some("a"), None);
+    add_by_agent(&mut world, "c", Some("b"), None);
+    let all = |world: &World| ["a", "b", "c"].map(|id| heard(world, id)[0]);
+    for on in [Some(true), Some(false), None] {
+        allow(&mut world, "a", on).unwrap();
+        assert_eq!(all(&world), [on; 3]);
+    }
+    // Their own comes first.
+    allow(&mut world, "b", Some(false)).unwrap();
+    allow(&mut world, "a", Some(true)).unwrap();
+    assert_eq!(all(&world), [Some(true), Some(false), Some(false)]);
+
+    // Clients choose the IDs, so there may be a circle.
+    world.host.all[0].from_runs_of = Some("c".into());
+    allow(&mut world, "a", None).unwrap();
+    assert_eq!(all(&world), [Some(false); 3]);
+}
+
+/// What a device has allowed goes with it. What it has said no to, nobody has said yes to.
+#[test]
+fn a_lost_device_has_allowed_nothing() {
+    let (laptop, other) = (GrantId(Uuid::from_u128(1)), GrantId(Uuid::from_u128(2)));
+    for (on, left) in [(true, None), (false, Some(false))] {
+        let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+        world.add("every hour");
+        add_by_agent(&mut world, "b", None, None);
+        let by = Some(laptop);
+        let (id, said) = ("a".into(), Some(AllowAll { on, by }));
+        world.tell(Event::AllowAll { id, said, by }).unwrap();
+        let session = AGENT.into();
+        world.tell(Event::SaidByAgent { session, said }).unwrap();
+        for (grant, expected) in [(other, Some(on)), (laptop, left)] {
+            world.lose_device(grant);
+            for id in ["a", "b"] {
+                assert_eq!(heard(&world, id), [expected; 2]);
+                let is_on = world.host.find(id).unwrap().definition.enabled;
+                assert!(is_on, "it goes on, and only asks again");
+            }
+        }
+    }
 }
 
 /// Every client that opens the session makes it say once more that there's no connection.

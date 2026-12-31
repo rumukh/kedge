@@ -190,13 +190,6 @@ pub async fn allowed_in(link: &mut Link, sessions: &[String]) -> Result<Vec<Stri
     Ok(allowed.filter(|it| sessions.contains(it)).collect())
 }
 
-/// What the user has said about that in this session. `None` if it isn't there, too.
-pub async fn said_in(link: &mut Link, session: &str) -> Result<Option<bool>> {
-    let mut all = link.list().await?.items.into_iter();
-    let found = all.find(|it| it.resource == session);
-    Ok(found.and_then(|it| extra(&it).allows_all))
-}
-
 /// Whether what they say about that in this session is for all runs of its automation.
 pub async fn is_for_all_runs(link: &mut Link, talk: &Talk) -> Result<bool> {
     if link.session(talk).is_ok() {

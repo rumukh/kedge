@@ -134,8 +134,10 @@ pub struct EntryExtra {
     /// not after that either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only_time: Option<String>,
-    /// What the user has said about [`ALLOW_ALL`](crate::extension::ALLOW_ALL) in all of its runs. Missing if
-    /// these go by the session whose agent has set it up, and by what counts for all sessions.
+    /// Whether nothing asks the user in its runs from now on: what they've said about
+    /// [`ALLOW_ALL`](crate::extension::ALLOW_ALL) in these, or else in the session whose agent has set it up. Missing
+    /// if that's nothing, so what counts for all sessions counts there. Also missing if it goes on in a session of
+    /// theirs, because then it's in that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allows_all: Option<bool>,
     /// The session where it went on was deleted. So it can't run before somebody gives it another place, for
@@ -416,21 +418,32 @@ pub fn difference(
 /// The shortest part of an ID that counts.
 const SHORTEST_PART: usize = 4;
 
+fn id(entry: &AutomationEntry) -> String {
+    let id = entry.resource.strip_prefix(AUTOMATION);
+    id.unwrap_or(&entry.resource).to_lowercase()
+}
+
+/// All that have exactly this title, or this ID.
+pub fn called<'a>(
+    entries: &'a [AutomationEntry],
+    name: &str,
+) -> impl Iterator<Item = &'a AutomationEntry> {
+    let wanted = name.trim().to_lowercase();
+    let title = |it: &AutomationEntry| it.definition.title.trim().to_lowercase();
+    let is_it = move |it: &&AutomationEntry| id(it) == wanted || title(it) == wanted;
+    entries.iter().filter(is_it)
+}
+
 /// The automation that somebody means: with its title, its ID, or a part of these that no other one has.
 /// The error is for them.
 pub fn find<'a>(entries: &'a [AutomationEntry], name: &str) -> Result<&'a AutomationEntry, String> {
     let wanted = name.trim().to_lowercase();
-    let id = |it: &AutomationEntry| {
-        let id = it.resource.strip_prefix(AUTOMATION);
-        id.unwrap_or(&it.resource).to_lowercase()
-    };
     let title = |it: &AutomationEntry| it.definition.title.trim().to_lowercase();
-    let is_it = |it: &&AutomationEntry| id(it) == wanted || title(it) == wanted;
     let is_part = |it: &&AutomationEntry| {
         let is_id = wanted.len() >= SHORTEST_PART && id(it).contains(&wanted);
         is_id || !wanted.is_empty() && title(it).contains(&wanted)
     };
-    let mut found: Vec<_> = entries.iter().filter(is_it).collect();
+    let mut found: Vec<_> = called(entries, name).collect();
     if found.is_empty() {
         found = entries.iter().filter(is_part).collect();
     }
@@ -516,11 +529,10 @@ pub fn repeats(definition: &AutomationDefinition) -> bool {
     !definition.triggers.is_empty() && !conditions.any(is_single)
 }
 
-/// Whether one choice about [`ALLOW_ALL`](crate::extension::ALLOW_ALL) is for all of its runs. What only runs once has
-/// no others, and in a session of the user, theirs counts.
-pub fn shares_allow_all(definition: &AutomationDefinition) -> bool {
-    let extra = DefinitionExtra::of(definition);
-    !extra.once && extra.session.is_none()
+/// Whether each run gets a session of its own. Then what the user says about
+/// [`ALLOW_ALL`](crate::extension::ALLOW_ALL) is about its runs. Otherwise, it's about the session where it goes on.
+pub fn has_new_sessions(definition: &AutomationDefinition) -> bool {
+    DefinitionExtra::of(definition).session.is_none()
 }
 
 /// When it's due, if that's a single time. It can be over, for example because it was paused then.

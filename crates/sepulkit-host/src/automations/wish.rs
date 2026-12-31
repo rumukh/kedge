@@ -238,6 +238,11 @@ impl Who {
         };
         let chain = self.give_work(host, &definition).await?;
         keep_session(host, &plan);
+        let from = self.about.as_ref().map(|it| it.session.clone());
+        // It has just looked, and the user may have said something else in the meantime.
+        let (here, agent) = (host.clone(), from.clone());
+        let said = spawn_blocking(move || here.said_in(&agent?)).await;
+        let (allow_all, from_runs_of) = said.ok().flatten().unwrap_or_default();
         let event = Event::Add(Box::new(New {
             id: id.to_owned(),
             work: self.payer(&definition),
@@ -245,7 +250,9 @@ impl Who {
             definition,
             plan,
             by: self.by,
-            from: self.about.as_ref().map(|it| it.session.clone()),
+            from,
+            from_runs_of,
+            allow_all,
             needs_trust,
             printed: printed.clone(),
             pauses: false,
@@ -288,7 +295,7 @@ impl Who {
             let looks_anew = is_elsewhere || before.is_none_or(|it| it.look != plan.look);
             let has_new_model = before.is_none_or(|it| it.model != plan.model);
             let starts = definition.enabled && !base.enabled;
-            if starts && !is_elsewhere && known.lost.is_some() {
+            if (starts || looks_anew) && !is_elsewhere && known.lost.is_some() {
                 return Err(Fault::invalid(NEEDS_PLACE));
             }
             let folder = match looks_anew || has_new_model || starts {
@@ -326,6 +333,8 @@ impl Who {
                 by: self.by,
                 chain,
                 from: known.from.clone(),
+                from_runs_of: None,
+                allow_all: None,
                 needs_trust,
                 printed: printed.clone(),
                 pauses: update.changes.enabled == Some(false),

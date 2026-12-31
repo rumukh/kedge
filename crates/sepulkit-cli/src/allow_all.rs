@@ -1,6 +1,10 @@
 //! Whether anything asks the user before a call, see [`ALLOW_ALL`].
 
-use sepulkit_link::extension::{ALLOW_ALL, AllowAll};
+use ahp_types::state::AutomationDefinition;
+use sepulkit_link::{
+    automations::repeats,
+    extension::{ALLOW_ALL, AllowAll},
+};
 use serde_json::Value;
 
 use crate::{
@@ -65,9 +69,18 @@ pub fn describe(link: &Link, talk: &Talk, command: impl Fn(&str) -> String) -> S
     describe_in(link.host().allows_all_in(&extra), place, command)
 }
 
-/// The same for all runs of the automation with this name.
-pub fn describe_runs(allows_all: bool, name: &str, command: impl Fn(&str) -> String) -> String {
-    describe_in(allows_all, &format!("in the runs of \"{name}\""), command)
+/// The same for the runs of an automation.
+pub fn describe_runs(
+    allows_all: bool,
+    definition: &AutomationDefinition,
+    command: impl Fn(&str) -> String,
+) -> String {
+    let runs = match repeats(definition) {
+        true => "runs",
+        false => "run",
+    };
+    let place = format!("in the {runs} of \"{}\"", definition.title);
+    describe_in(allows_all, &place, command)
 }
 
 fn describe_in(allows_all: bool, place: &str, command: impl Fn(&str) -> String) -> String {

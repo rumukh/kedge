@@ -46,9 +46,15 @@ impl Automations for Check {
                 sepulkit_paths::other_computer(folder, &[call.session_folder]).is_none()
                     && files::real_path(folder).is_ok_and(|it| host.remembered.is_trusted(&it))
             },
-            allows_all: &|extra, definition| match DefinitionExtra::of(definition).session {
-                Some(session) => host.allows_all_in_runs(None, Some(&session)),
-                None => host.allows_all_in_runs(extra.allows_all, extra.set_up_in.as_deref()),
+            allows_all: &|extra, definition| {
+                let said = match DefinitionExtra::of(definition).session {
+                    Some(session) => {
+                        let said = host.said_in(&session).and_then(|(said, _)| said);
+                        said.map(|said| said.on)
+                    }
+                    None => extra.allows_all,
+                };
+                host.allows_all_where(said)
             },
         };
         world.effect(call)

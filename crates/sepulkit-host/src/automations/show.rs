@@ -37,7 +37,7 @@ use crate::{
     host::Host,
     hub::{ConnectionId, Hub},
     names,
-    session::Subscriber,
+    session::{Subscriber, allow_all::Kind},
     show,
 };
 
@@ -235,6 +235,9 @@ fn entry(it: &Automation, all: &[Automation], now: Timestamp) -> AutomationEntry
         let days = it.costs.iter().filter(|(day, _)| **day > start);
         days.map(|(_, cost)| cost).sum()
     });
+    // If it goes on in a session of the user, that's where this is.
+    let runs = Some(it.as_runs()).filter(|runs| runs.kind != Kind::Over);
+    let said = runs.and_then(|runs| runs.allow_all.next());
     AutomationEntry {
         resource: names::automation_uri(&it.id),
         definition: it.definition.clone(),
@@ -260,7 +263,7 @@ fn entry(it: &Automation, all: &[Automation], now: Timestamp) -> AutomationEntry
             is_at_limit: it.is_held_up(now),
             paid_by: payer.map(|it| it.definition.title.clone()),
             only_time: it.only_time.map(time),
-            allows_all: it.allow_all.map(|said| said.on),
+            allows_all: said.map(|said| said.on),
             lost_session: it.lost.as_ref().map(|lost| LostSession {
                 folder: lost.folder.as_deref().map(files::uri),
             }),

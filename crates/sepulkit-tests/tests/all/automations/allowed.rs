@@ -1,6 +1,7 @@
 //! "Allow all" in the runs of an automation. Each has a session of its own, but the user only has to say it once.
 
 use sepulkit_link::extension::{ALLOW_ALL, AllowAll, HOST};
+use sepulkit_tests::LINGER;
 
 use super::*;
 use crate::allow_all::{allow, answer, as_agent, risky};
@@ -163,38 +164,132 @@ async fn an_older_app_only_speaks_about_one_run() {
     assert_eq!(here(&client, &last), (Some(true), false));
 }
 
-/// What runs only once has no other runs for which it could count, and a session of the user goes by their choice
-/// there. It's the same choice as without an automation.
+/// If it goes on in a session of the user, theirs counts there. It's the same choice as without an automation.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_single_run_and_a_session_of_the_user_keep_it_to_themselves() {
-    for is_own in [false, true] {
-        let rig = Rig::new();
-        set_clock(&rig, &at("08:00:00"));
-        rig.start_host();
-        let mut client = follow(&rig).await;
-        let talk = client.new_session(&rig).await;
-        let build = match is_own {
-            true => define_in(&rig, &talk, "Build", "every hour", &risky("build")),
-            false => define(&rig, "Build", "at 9:00", &risky("build")),
-        };
-        add(&client, "build", build).await.unwrap();
-        set_clock(&rig, &at("08:59:59"));
-        let (talk, question) = asks(&mut client, 1).await;
-        assert!(!client.extra(&talk).for_all_runs);
-        let refused = allow(&client, BUILD, Some(true)).await.unwrap_err();
-        assert!(refused.to_string().contains("Say it there"), "{refused}");
-        answer(&client, &talk.session, Some(true), &question)
-            .await
-            .unwrap();
-        assert_eq!(turn_of(&mut client, &talk).await, "build is done.");
-        assert_eq!(client.extra(&talk).allows_all, Some(true));
-        assert!(find(&client, "build").is_none() || on_page(&client).is_none());
-    }
+async fn a_session_of_the_user_keeps_it_to_itself() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    let build = define_in(&rig, &talk, "Build", "every hour", &risky("build"));
+    add(&client, "build", build).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    let (talk, question) = asks(&mut client, 1).await;
+    assert!(!client.extra(&talk).for_all_runs);
+    let refused = allow(&client, BUILD, Some(true)).await.unwrap_err();
+    assert!(refused.to_string().contains("Say it there"), "{refused}");
+    answer(&client, &talk.session, Some(true), &question)
+        .await
+        .unwrap();
+    assert_eq!(turn_of(&mut client, &talk).await, "build is done.");
+    assert_eq!(client.extra(&talk).allows_all, Some(true));
+    assert_eq!(on_page(&client), None);
 }
 
 /// The text of the first turn, once it's complete.
 async fn turn_of(client: &mut Follower, talk: &Talk) -> String {
     later::turn(client, talk, 1).await
+}
+
+/// The same as [`change`], but the agent of this session wants it.
+async fn change_by_agent(client: &Follower, agent: &Talk, action: StateAction) {
+    let params = ChangeAutomation {
+        channel: AUTOMATIONS.into(),
+        action,
+        session: Some(agent.session.clone()),
+        work: None,
+        call: None,
+    };
+    let done = client
+        .client
+        .request::<ChangedAutomation>(CHANGE_AUTOMATION, params);
+    done.await.unwrap();
+}
+
+async fn add_by_agent(client: &Follower, agent: &Talk, definition: AutomationDefinition) {
+    let new = AutomationCreateRequestedAction {
+        resource: BUILD.into(),
+        definition,
+    };
+    let new = StateAction::AutomationCreateRequested(Box::new(new));
+    change_by_agent(client, agent, new).await;
+}
+
+/// First it does something that takes a while, and then it asks.
+fn slow_and_risky() -> String {
+    let slow = call("run", json!({ "id": "slow" }));
+    let asks = call("run", json!({ "id": "build", "ask": true }));
+    prompt("Build", &[slow, asks, say("build is done.")])
+}
+
+/// The session of its newest run, once that's at work on the slow part.
+async fn at_work(rig: &Rig, client: &mut Follower, number: usize) -> Talk {
+    let session = |it: &Follower| {
+        let runs = &find(it, "build")?.runs;
+        runs.first()
+            .filter(|_| runs.len() == number)?
+            .primary_session
+            .clone()
+    };
+    client.until("the session of the run", session).await;
+    rig.command("slow").await;
+    talk_of(&find(client, "build").unwrap().runs[0])
+}
+
+/// If there's only one run, it's the same choice on the page and in its session, and neither says that it's about more
+/// than that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_single_run_has_the_choice_of_its_automation() {
+    for asks_again in [true, false] {
+        let rig = Rig::new();
+        set_clock(&rig, &at("08:00:00"));
+        rig.start_host();
+        let mut client = follow(&rig).await;
+        let agent = client.new_session(&rig).await;
+        allow(&client, &agent.session, Some(asks_again))
+            .await
+            .unwrap();
+        let build = define(&rig, "Build", "at 9:00", &slow_and_risky());
+        add_by_agent(&client, &agent, build).await;
+        assert_eq!(
+            on_page_soon(&mut client, Some(asks_again)).await,
+            Some(asks_again)
+        );
+        rig.hold("slow");
+        set_clock(&rig, &at("08:59:59"));
+        let run = at_work(&rig, &mut client, 1).await;
+        client.open(&run, None).await;
+        let about = client.extra(&run);
+        assert_eq!(
+            (about.allows_all, about.for_all_runs),
+            (Some(asks_again), false)
+        );
+        let (page, session) = (BUILD, &*run.session);
+        // They say the opposite, wherever they are.
+        let where_they_say_it = if asks_again { page } else { session };
+        allow(&client, where_they_say_it, Some(!asks_again))
+            .await
+            .unwrap();
+        let is_said = |it: &Follower| {
+            let is_same = on_page(it) == it.extra(&run).allows_all;
+            (is_same && on_page(it) == Some(!asks_again)).then_some(())
+        };
+        client.until("the same everywhere", is_said).await;
+        rig.release("slow");
+        if asks_again {
+            client.question(&run).await;
+            allow(&client, page, Some(true)).await.unwrap();
+        }
+        assert_eq!(turn_of(&mut client, &run).await, "build is done.");
+        // That one is gone now, but its run is still allowed what it was.
+        let is_over = |it: &Follower| find(it, "build").is_none().then_some(());
+        client.until("the end of the automation", is_over).await;
+        assert_eq!(
+            text(&client.ask(&run, &risky("more")).await),
+            "more is done."
+        );
+    }
 }
 
 /// An agent has set it up where the user has allowed everything, so nothing asks in its runs either. But what they say
@@ -207,24 +302,11 @@ async fn a_choice_about_the_runs_comes_before_the_one_of_the_agent() {
     let mut client = follow(&rig).await;
     let agent = client.new_session(&rig).await;
     allow(&client, &agent.session, Some(true)).await.unwrap();
-    let new = AutomationCreateRequestedAction {
-        resource: BUILD.into(),
-        definition: define(&rig, "Build", "every hour", &risky("build")),
-    };
-    let params = ChangeAutomation {
-        channel: AUTOMATIONS.into(),
-        action: StateAction::AutomationCreateRequested(Box::new(new)),
-        session: Some(agent.session.clone()),
-        work: None,
-        call: None,
-    };
-    let added = client
-        .client
-        .request::<ChangedAutomation>(CHANGE_AUTOMATION, params);
-    added.await.unwrap();
+    let build = define(&rig, "Build", "every hour", &risky("build"));
+    add_by_agent(&client, &agent, build).await;
     set_clock(&rig, &at("08:59:59"));
     is_done(&mut client, 1).await;
-    assert_eq!(on_page(&client), None);
+    assert_eq!(on_page(&client), Some(true));
 
     allow(&client, BUILD, Some(false)).await.unwrap();
     set_clock(&rig, &at("09:59:59"));
@@ -236,8 +318,111 @@ async fn a_choice_about_the_runs_comes_before_the_one_of_the_agent() {
     is_done(&mut client, 2).await;
     assert_eq!(
         (on_page(&client), client.extra(&second).allows_all),
-        (None, Some(true))
+        (Some(true), Some(true))
     );
+}
+
+/// They say it where the agent works that has set it up. A no also reaches the run that's at work. A yes doesn't answer
+/// what that one asks, because they haven't seen that, but the next one doesn't ask any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_where_its_agent_works_reaches_the_runs() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let agent = client.new_session(&rig).await;
+    let build = define(&rig, "Build", "every hour", &slow_and_risky());
+    add_by_agent(&client, &agent, build).await;
+    set_clock(&rig, &at("08:59:59"));
+    let (first, _) = asks(&mut client, 1).await;
+    allow(&client, &agent.session, Some(true)).await.unwrap();
+    assert_eq!(on_page_soon(&mut client, Some(true)).await, Some(true));
+    // Whatever they say here now is only about this one, so no client says anything else.
+    let is_apart = |it: &Follower| (!it.extra(&first).for_all_runs).then_some(());
+    client.until("a choice of its own", is_apart).await;
+    later::settle(&mut client).await;
+    client.question(&first).await;
+    assert_eq!(rig.ledger().get("build"), None);
+    say_in_old_app(&client, &first, Some(true), None).await;
+    is_done(&mut client, 1).await;
+
+    rig.hold("slow");
+    set_clock(&rig, &at("09:59:59"));
+    let second = at_work(&rig, &mut client, 2).await;
+    client.open(&second, None).await;
+    assert!(client.extra(&second).for_all_runs);
+    allow(&client, &agent.session, Some(false)).await.unwrap();
+    let is_no = |it: &Follower| (it.extra(&second).allows_all == Some(false)).then_some(());
+    client.until("the no", is_no).await;
+    rig.release("slow");
+    client.question(&second).await;
+    assert_eq!(rig.ledger()["build"].0, 1);
+}
+
+/// Nothing asks anywhere else. An agent makes a single one of it, and that needs no question. Then the user does the
+/// same and takes it back, while a run asks. Their no is still a no.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_gets_around_a_no() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let agent = client.new_session(&rig).await;
+    let build = |when: &str| define(&rig, "Build", when, &risky("build"));
+    let becomes = |new: AutomationDefinition| {
+        let changes = AutomationDefinitionPatch {
+            triggers: Some(new.triggers),
+            disable_conditions: Some(new.disable_conditions.unwrap_or_default()),
+            meta: new.meta,
+            ..Default::default()
+        };
+        let resource = BUILD.into();
+        let update = AutomationUpdateRequestedAction { resource, changes };
+        StateAction::AutomationUpdateRequested(Box::new(update))
+    };
+    add(&client, "build", build("every hour")).await.unwrap();
+    allow(&client, HOST, Some(true)).await.unwrap();
+    allow(&client, BUILD, Some(false)).await.unwrap();
+    change_by_agent(&client, &agent, becomes(build("at 9:00"))).await;
+    set_clock(&rig, &at("08:59:59"));
+    let (run, _) = asks(&mut client, 1).await;
+    for when in ["every hour", "tomorrow at 9:00", "every hour"] {
+        change(&client, becomes(build(when))).await.unwrap();
+    }
+    later::settle(&mut client).await;
+    client.question(&run).await;
+    assert!(rig.ledger().is_empty(), "{:?}", rig.ledger());
+    assert_eq!(on_page(&client), Some(false));
+}
+
+/// Nobody has the session of a run open while the user says no and then removes its automation. It still knows that,
+/// also in the next host.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_no_also_reaches_a_session_that_is_closed() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host_with(&[(LINGER, "100")]);
+    let mut client = follow(&rig).await;
+    let build = prompt("Build", &[say("build is done.")]);
+    let build = define(&rig, "Build", "every hour", &build);
+    add(&client, "build", build).await.unwrap();
+    allow(&client, HOST, Some(true)).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    let run = talk_of(&ran(&mut client, "build", 1).await);
+    let is_closed = async || rig.log().contains("closed a session").then_some(());
+    eventually("the end of its session", is_closed).await;
+    allow(&client, BUILD, Some(false)).await.unwrap();
+    let resource = BUILD.into();
+    let remove = StateAction::AutomationRemoved(AutomationRemovedAction { resource });
+    change(&client, remove).await.unwrap();
+    rig.kill_host();
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    client.open(&run, None).await;
+    client.prompt(&run, "more", &risky("more")).await.unwrap();
+    client.question(&run).await;
+    let about = client.extra(&run);
+    assert_eq!((about.allows_all, about.for_all_runs), (Some(false), false));
 }
 
 /// A laptop has said it, and then it's locked out. So the next run asks again, and so does the session where it has said
@@ -307,13 +492,21 @@ async fn it_can_also_be_said_in_a_terminal() {
     let mut client = follow(&rig).await;
     let build = define(&rig, "Build", "every hour", &risky("build"));
     add(&client, "build", build).await.unwrap();
-    set_clock(&rig, &at("08:59:59"));
-    let (first, _) = asks(&mut client, 1).await;
     let sepulkit = |arguments: &[&str]| {
         let done = end(start(&mut rig.sepulkit(arguments)));
         assert_eq!(done.code, 0, "{done:?}");
         done.out
     };
+    // Its first run is still to come, and the only session that this could mean is another one.
+    let own = client.new_session(&rig).await;
+    let title = "Build the app every hour";
+    client.ask(&own, &prompt(title, &[say("Done.")])).await;
+    sepulkit(&["allow-all", "on", "Build"]);
+    assert_eq!(on_page_soon(&mut client, Some(true)).await, Some(true));
+    sepulkit(&["allow-all", "off", "Build"]);
+    assert_eq!(client.extra(&own).allows_all, None);
+    set_clock(&rig, &at("08:59:59"));
+    let (first, _) = asks(&mut client, 1).await;
     let how_it_is = sepulkit(&["allow-all"]);
     assert!(how_it_is.starts_with("The agents ask you"), "{how_it_is}");
     // It's the title of all its sessions, and the start of one is enough, too.
@@ -370,6 +563,9 @@ async fn whoever_works_for_a_run_gets_the_same() {
     allow(&client, HOST, Some(true)).await.unwrap();
     allow(&client, BUILD, Some(false)).await.unwrap();
     assert_eq!(new("c"), asks);
+    // If the run gives something else to the one from before, that isn't free any more either.
+    let again = &mut rig.sepulkit(&["prompt", "b", &risky("again")]);
+    assert_eq!(as_agent(run.name(), again).code, asks);
     allow(&client, BUILD, None).await.unwrap();
     assert_eq!(new("d"), free);
 }
@@ -475,6 +671,9 @@ async fn a_run_asks_as_long_as_nobody_knows_what_was_said() {
         refused.to_string().contains("nothing has changed"),
         "{refused}"
     );
+    let said = end(start(&mut rig.sepulkit(&["allow-all", "on", run.name()])));
+    assert_eq!(said.code, 1, "{said:?}");
+    assert!(said.err.contains("nothing has changed"), "{said:?}");
     // Each piece of a reply is something to do for the session.
     let begin = Instant::now();
     let long = Step {

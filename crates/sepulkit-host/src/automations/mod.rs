@@ -23,7 +23,10 @@ use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -57,7 +60,7 @@ pub use self::{
     wish::{Agent, change, run_now},
 };
 use self::{
-    machine::{Action, Automation, Event, MOST_RUNS, Machine, Run},
+    machine::{Action, Automation, Event, Gone, MOST_RUNS, Machine, Run},
     plan::Place,
     show::Catalogue,
 };
@@ -68,7 +71,7 @@ use crate::{
     rpc::Fault,
     session::{
         Job,
-        allow_all::{AllRuns, AllowAll, OfRuns},
+        allow_all::{AllowAll, Kind, Runs},
         run::{NewSession, RunJob, What, costs_of},
         summary::Marks,
     },
@@ -117,9 +120,9 @@ pub struct Automations {
     pub shown: Catalogue,
     /// All runs by their prompts. Every session asks this about each turn that belongs to one.
     runs: Mutex<HashMap<PromptId, Known>>,
-    /// What the user has said about "Allow all" in the runs of those where that's one choice for all of them.
-    /// The key is the ID. `None` until the host has read them.
-    allowed: Mutex<Option<HashMap<String, AllRuns>>>,
+    /// What the user has said about "Allow all" in the runs of each, also of those that aren't there any more. The
+    /// key is the ID. `None` until the host has read them.
+    allowed: Mutex<Option<HashMap<String, Runs>>>,
     looks: Semaphore,
 }
 
@@ -140,9 +143,31 @@ enum Message {
         base: Option<Box<AutomationDefinition>>,
         answer: oneshot::Sender<Result<(), Refused>>,
     },
+    /// The same with an [`Event::AllowAll`], but nobody waits for that for ever.
+    AllowAll {
+        event: Event,
+        claim: Claim,
+        answer: oneshot::Sender<Result<(), Refused>>,
+    },
     Find(String, oneshot::Sender<Option<Box<Automation>>>),
     /// Nobody has this right any more. The answer has the names of what stops because of that.
     TakeBack(GrantId, oneshot::Sender<Vec<String>>),
+}
+
+/// Whoever takes it first decides: the owner that has just saved something, or whoever doesn't want to wait for it any
+/// longer. So the user never hears that nothing has changed if it has.
+#[derive(Clone, Default)]
+struct Claim(Arc<AtomicBool>);
+
+impl Claim {
+    fn is_taken(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Whether nobody has done so before.
+    fn take(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
 }
 
 /// Why something that a client wants hasn't happened.
@@ -201,22 +226,19 @@ impl Automations {
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn allowed(&self) -> MutexGuard<'_, Option<HashMap<String, AllRuns>>> {
+    fn allowed(&self) -> MutexGuard<'_, Option<HashMap<String, Runs>>> {
         self.allowed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What the user has said about "Allow all" in all runs of this automation. See [`Catalogue::wait`] for
-    /// whoever needs to be sure.
-    pub fn allows_all(&self, id: &str) -> OfRuns {
-        match &*self.allowed() {
-            None => OfRuns::Unknown,
-            Some(all) => all
-                .get(id)
-                .map_or(OfRuns::Apart, |said| OfRuns::Shared(*said)),
-        }
+    /// What the user has said about "Allow all" in the runs of this automation. `None` if the host doesn't know that
+    /// yet, see [`Catalogue::wait`] for whoever needs to be sure.
+    pub fn runs_of(&self, id: &str) -> Option<Runs> {
+        let all = self.allowed();
+        all.as_ref()
+            .map(|all| all.get(id).copied().unwrap_or_default())
     }
 
-    /// They say it. Blocks until that's saved, and all sessions of its runs hear of it.
+    /// They say it about all runs. Blocks until that's saved, and all sessions of these can see it.
     pub fn allow_all(
         &self,
         host: &Host,
@@ -224,12 +246,29 @@ impl Automations {
         said: Option<AllowAll>,
         by: Option<GrantId>,
     ) -> Result<(), Fault> {
-        let id = id.to_owned();
-        let asked = self.ask(Event::AllowAll { id, said, by }, None);
-        let asked = async { timeout(LONGEST_ANSWER, asked).await };
-        let answer = host.work.block_on(asked);
-        let answer = answer.unwrap_or_else(|_| Err(Refused::NotSaved("It takes too long.".into())));
-        answer.map_err(wish::fault)
+        let (answer, mut done) = oneshot::channel();
+        let (id, claim) = (id.to_owned(), Claim::default());
+        let _ = self.to_owner.send(Message::AllowAll {
+            event: Event::AllowAll { id, said, by },
+            claim: claim.clone(),
+            answer,
+        });
+        let done = host.work.block_on(async {
+            match timeout(LONGEST_ANSWER, &mut done).await {
+                Ok(done) => done,
+                // It has just been saved, so this only takes a moment.
+                Err(_) if !claim.take() => done.await,
+                Err(_) => Ok(Err(Refused::NotSaved("It takes too long.".into()))),
+            }
+        });
+        done.unwrap_or_else(|_| Err(is_over())).map_err(wish::fault)
+    }
+
+    /// They've said something where an agent works. What that one has set up goes by it.
+    pub fn agent_has_said(&self, session: &str, said: Option<AllowAll>) {
+        let session = session.to_owned();
+        let event = Event::SaidByAgent { session, said };
+        let _ = self.to_owner.send(Message::Tell(event));
     }
 
     /// Whoever wants to know what this session has to tell about this prompt, if it's the one of a run.
@@ -298,9 +337,12 @@ impl Automations {
             base,
             answer,
         });
-        let is_over = || Refused::NotSaved("The host is about to end.".into());
         done.await.unwrap_or_else(|_| Err(is_over()))
     }
+}
+
+fn is_over() -> Refused {
+    Refused::NotSaved("The host is about to end.".into())
 }
 
 /// Looks after all automations. Runs as long as the host, whatever crashes in there.
@@ -347,6 +389,8 @@ struct Owner {
     others: Vec<Value>,
     /// What has happened, but isn't saved yet.
     waiting: VecDeque<Event>,
+    /// The file has something that has never happened.
+    is_file_wrong: bool,
     /// When somebody has asked last how the runs are going.
     asked: Instant,
 }
@@ -355,7 +399,8 @@ struct Owner {
 #[serde(default)]
 struct Saved {
     automations: Vec<Kept>,
-    gone: VecDeque<String>,
+    #[serde(flatten)]
+    gone: Gone,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -406,12 +451,14 @@ impl Owner {
         }
         let mut machine = Machine::new(known, saved.gone);
         machine.share_limits(host.automations.now());
+        hear_agents(&host, &mut machine).await;
         Self {
             host,
             path,
             machine,
             others,
             waiting: VecDeque::new(),
+            is_file_wrong: false,
             asked: Instant::now(),
         }
     }
@@ -542,17 +589,6 @@ impl Owner {
                 base,
                 answer,
             } => {
-                let before = match &event {
-                    Event::AllowAll { id, .. } => {
-                        let it = self.machine.find(id);
-                        it.map(|it| (id.clone(), it.allow_all))
-                    }
-                    _ => None,
-                };
-                if before.is_some() && answer.is_closed() {
-                    // They've been told that it takes too long, and maybe they've decided something else.
-                    return;
-                }
                 let is_outdated = match (&event, base) {
                     (Event::Change(new), Some(base)) => {
                         let known = self.machine.find(&new.id);
@@ -568,13 +604,22 @@ impl Owner {
                     Ok(()) if is_outdated => Err(Refused::Outdated),
                     Ok(()) => self.step(event).await,
                 };
-                if answer.send(done).is_err()
-                    && let Some((id, said)) = before
-                {
-                    // The same, but it was just being saved.
-                    let by = None;
-                    self.waiting.push_back(Event::AllowAll { id, said, by });
+                let _ = answer.send(done);
+            }
+            Message::AllowAll {
+                event,
+                claim,
+                answer,
+            } => {
+                if claim.is_taken() {
+                    // They've been told that it takes too long, and maybe they've decided something else.
+                    return;
                 }
+                let done = match self.host.devices.check(event.by()) {
+                    Err(fault) => Err(Refused::Because(fault.message)),
+                    Ok(()) => self.step_if(event, || claim.take()).await,
+                };
+                let _ = answer.send(done);
             }
             Message::Find(id, answer) => {
                 let found = self.machine.find(&id).filter(|it| it.is_visible());
@@ -617,21 +662,38 @@ impl Owner {
     }
 
     async fn step(&mut self, event: Event) -> Result<(), Refused> {
+        self.step_if(event, || true).await
+    }
+
+    /// Once it's saved, `is_wanted` has the last word. If it isn't, nobody hears of it.
+    async fn step_if(
+        &mut self,
+        event: Event,
+        is_wanted: impl FnOnce() -> bool,
+    ) -> Result<(), Refused> {
         let mut next = self.machine.clone();
         let now = self.host.automations.now();
         let actions = next.step(now, event).map_err(Refused::Because)?;
-        if next != self.machine {
+        if next != self.machine || self.is_file_wrong {
             let (all, gone) = (next.all.iter().cloned(), next.gone.clone());
             let known = all.map(|it| Kept::Known(Box::new(it)));
             let others = self.others.iter().cloned().map(Kept::Other);
-            let automations = known.chain(others).collect();
-            let (path, saved) = (self.path.clone(), Saved { automations, gone });
+            let saved = Saved {
+                automations: known.chain(others).collect(),
+                gone,
+            };
+            let path = self.path.clone();
             let saved = spawn_blocking(move || {
                 let text = serde_json::to_vec_pretty(&saved).map_err(io::Error::from)?;
                 save::replace(&path, &text)
             });
             let saved = saved.await.map_err(io::Error::other).and_then(|it| it);
             saved.map_err(|error| Refused::NotSaved(format!("It couldn't be saved: {error}.")))?;
+            // The next step saves it once more as it was.
+            self.is_file_wrong = !is_wanted();
+            if self.is_file_wrong {
+                return Ok(());
+            }
             self.machine = next;
         }
         self.show();
@@ -669,12 +731,12 @@ impl Owner {
             })
         });
         *self.host.automations.runs() = known.collect();
-        let shares = machine.all.iter().filter(|it| it.shares_allow_all());
-        let said = |it: &Automation| AllRuns {
-            said: it.allow_all,
-            count: it.allow_all_count,
-        };
-        let new = shares.map(|it| (it.id.clone(), said(it))).collect();
+        let gone = machine.gone.said.iter().map(|(id, said)| {
+            let (allow_all, kind) = (*said, Kind::Over);
+            (id.clone(), Runs { allow_all, kind })
+        });
+        let there = machine.all.iter().map(|it| (it.id.clone(), it.as_runs()));
+        let new = gone.chain(there).collect();
         let old = self.host.automations.allowed().replace(new);
         if old != *self.host.automations.allowed() {
             self.host.sessions.tell_all(|| Job::AllowAllChanged);
@@ -799,7 +861,6 @@ impl Owner {
                 automation: it.id.clone(),
                 zone: when::name_of(&plan.zone).to_owned(),
                 chain: run.chain,
-                set_up_in: it.from.clone(),
             })
         });
         let what = What::Start {
@@ -827,6 +888,30 @@ impl Owner {
             run: run.id,
             from,
             to,
+        }
+    }
+}
+
+/// If the last host has died too early, or was an older one, what the user has said in the sessions of agents isn't
+/// known here yet. Their automations go by that.
+async fn hear_agents(host: &Arc<Host>, machine: &mut Machine) {
+    let agents = machine.all.iter().filter_map(Automation::agent_to_ask);
+    let agents: BTreeSet<String> = agents.map(str::to_owned).collect();
+    let asked = agents.into_iter().map(|session| {
+        let (host, name) = (host.clone(), session.clone());
+        (session, spawn_blocking(move || host.said_in(&name)))
+    });
+    let asked: Vec<_> = asked.collect();
+    let until = Instant::now() + LONGEST_CATCH_UP;
+    for (session, said) in asked {
+        match timeout_at(until, said).await {
+            Ok(Ok(Some((said, _)))) => {
+                let event = Event::SaidByAgent { session, said };
+                let _ = machine.step(host.automations.now(), event);
+            }
+            // Then it's still what was known before.
+            Ok(Ok(None)) => {}
+            _ => tracing::warn!(session, "couldn't find out what's allowed in a session"),
         }
     }
 }

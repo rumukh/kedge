@@ -1256,12 +1256,11 @@ async fn allow_all(
         if let Some(wish) = wish {
             allow_all::change(link, &entry.resource, wish).await?;
         }
-        let now = automations::allows_all(link, &entry.resource).await?;
-        let title = &entry.definition.title;
-        let command = |wish: &str| format!("{command} {wish} \"{title}\"");
+        let now = automations::allows_all(link, &entry.resource)?;
+        let command = |wish: &str| format!("{command} {wish} \"{}\"", entry.definition.title);
         match json {
             true => print_json(&json!({ "automation": entry.resource, "allowsAll": now })),
-            false => line(&allow_all::describe_runs(now, title, command)),
+            false => line(&allow_all::describe_runs(now, &entry.definition, command)),
         }
         return Ok(());
     }
