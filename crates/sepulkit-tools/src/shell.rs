@@ -21,7 +21,10 @@ use async_trait::async_trait;
 use sepulkit_core::{
     id::{PromptId, SessionId},
     message::Part,
-    tool::{Background, CallCheck, Tool, ToolContext, ToolOutcome, ToolSpec, Workplace},
+    tool::{
+        Background, CallCheck, FindInstructions, Tool, ToolContext, ToolOutcome, ToolSpec,
+        Workplace,
+    },
 };
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
@@ -361,10 +364,11 @@ impl Tool for Shell {
             let interpreter = Arc::clone(&self.interpreter);
             let own_programs = self.own_programs.clone();
             let command = Arc::clone(&command);
+            let instructions = Arc::clone(&context.instructions);
             // A thread of its own can wait for the process, its output and its time limit all at
             // once, and it keeps the time limit even if everything else is busy.
             thread::Builder::new().name("shell".into()).spawn(move || {
-                let run = || call.run(&interpreter, &own_programs, &command);
+                let run = || call.run(&interpreter, &own_programs, &command, &*instructions);
                 let ended = panic::catch_unwind(AssertUnwindSafe(run));
                 let ended = ended.unwrap_or_else(|_| Some((command.is_over(), failure(CRASHED))));
                 match ended {
@@ -673,6 +677,7 @@ impl Call {
         interpreter: &Interpreter,
         own_programs: &OwnPrograms,
         command: &Watched,
+        instructions: &FindInstructions,
     ) -> Option<(bool, ToolOutcome)> {
         let mut variables = self.state.variables.clone();
         own_programs.add_to_changes(&mut variables);
@@ -705,7 +710,15 @@ impl Call {
                     knows_other: interpreter.has_changed(),
                     ..self.state.clone()
                 };
-                self.outcome(own_programs, command, ran, collected, took, state)
+                let mut outcome = self.outcome(own_programs, command, ran, collected, took, state);
+                // Nobody knows which files it was about. But if it has gone into another folder, the
+                // agent works there now.
+                let folder = match &outcome.state {
+                    Some(state) => folder(state),
+                    None => self.state.folder,
+                };
+                outcome.instructions = folder.map_or_else(Vec::new, |it| instructions(&it));
+                outcome
             }
         };
         Some((was_let_go, outcome))
@@ -782,7 +795,7 @@ impl Call {
             is_error: ran.is_error(meaning),
             details,
             state: (state != self.state).then(|| json!(state)),
-            background: None,
+            ..ToolOutcome::default()
         }
     }
 }

@@ -257,6 +257,14 @@ fn short_text(path: &Path) -> Option<String> {
 /// Goes through everything in a folder that Git would show, and nothing that's in a `.git`. Whoever uses
 /// it can change everything about it but the filter.
 pub fn walk(folder: &Path) -> WalkBuilder {
+    walk_where(folder, |_| true)
+}
+
+/// The same, but only through what this says.
+fn walk_where(
+    folder: &Path,
+    is_wanted: impl Fn(&Path) -> bool + Send + Sync + 'static,
+) -> WalkBuilder {
     let excluded = excluded(folder);
     let mut walk = WalkBuilder::new(folder);
     // Such as `.github`.
@@ -266,9 +274,25 @@ pub fn walk(folder: &Path) -> WalkBuilder {
         .filter_entry(move |entry| {
             let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
             let hides = |it: &Gitignore| it.matched(entry.path(), is_folder).is_ignore();
-            entry.file_name() != ".git" && !excluded.as_ref().is_some_and(hides)
+            is_wanted(entry.path())
+                && entry.file_name() != ".git"
+                && !excluded.as_ref().is_some_and(hides)
         });
     walk
+}
+
+/// Whether Git ignores a folder or one that it's in. What's there mostly comes from others, such as the
+/// packages in `node_modules`. The folder has to be real.
+pub fn is_ignored(folder: &Path) -> bool {
+    let mut above = folder.ancestors();
+    let Some(top) = above.find(|top| repository(top).is_some()) else {
+        return false;
+    };
+    let wanted = folder.to_owned();
+    let mut way = walk_where(top, move |path| wanted.starts_with(path));
+    // That one is for searches, and Git doesn't know it.
+    let mut found = way.ignore(false).build().flatten();
+    !found.any(|entry| entry.path() == folder)
 }
 
 /// What the user has written into `.git/info/exclude`, if there's something in it.
@@ -482,6 +506,40 @@ mod tests {
         let mut expected = expected.to_vec();
         expected.insert(3, "part");
         assert_eq!(names(&root.join("shop")), expected);
+    }
+
+    #[test]
+    fn git_ignores_what_others_have_made() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        write(root.join("shop/.git/info/exclude"), "/notes\n");
+        write(
+            root.join("shop/.gitignore"),
+            "node_modules/\n/out/*\n!/out/kept\n/trees\n",
+        );
+        // That's how Python does it.
+        write(root.join("shop/.venv/.gitignore"), "*\n");
+        write(root.join("shop/.ignore"), "docs\n");
+        write(root.join("shop/trees/fix/.git/HEAD"), "");
+        for (name, expected) in [
+            ("shop", false),
+            ("shop/src/deep/down", false),
+            ("shop/docs", false),
+            ("shop/notes/old", true),
+            ("shop/node_modules", true),
+            ("shop/web/node_modules/left-pad/lib", true),
+            ("shop/out/new", true),
+            ("shop/out/kept/a", false),
+            ("shop/.venv/lib/a", true),
+            // It's a repository of its own.
+            ("shop/trees/fix/src", false),
+            ("shop/trees/fix/node_modules", false),
+            ("loose/node_modules", false),
+        ] {
+            let folder = root.join(name);
+            fs::create_dir_all(&folder).unwrap();
+            assert_eq!(is_ignored(&folder), expected, "{name}");
+        }
     }
 
     #[test]

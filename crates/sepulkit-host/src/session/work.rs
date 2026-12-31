@@ -257,10 +257,12 @@ impl Drop for Running {
     }
 }
 
+/// `folder` is where the session really is.
 pub fn run(
-    host: &Host,
+    host: &Arc<Host>,
     work: Work,
     place: Workplace,
+    folder: PathBuf,
     scratch: PathBuf,
     cancel: CancellationToken,
     reports: Inbox,
@@ -283,6 +285,14 @@ pub fn run(
         live_output: {
             let output = output.clone();
             Arc::new(move |text: &str| output.add(text))
+        },
+        instructions: {
+            // A command can go on for much longer than its host.
+            let host = Arc::downgrade(host);
+            Arc::new(move |place| {
+                let host = host.upgrade();
+                host.map_or_else(Vec::new, |host| host.instructions(&folder, place))
+            })
         },
     };
     let tool = host.tools.get(&work.tool);

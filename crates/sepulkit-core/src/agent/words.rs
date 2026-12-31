@@ -97,6 +97,17 @@ pub(super) fn without_changes(files: &[String]) -> String {
     }
 }
 
+/// The system prompt says how to take instructions, so this only says that there are more of them. An agent
+/// that has only read a file may never change it, so that one can do without them.
+pub(super) fn more_instructions(files: &[&str], has_changed: bool) -> String {
+    let files = files.join(", ");
+    let what_now = match has_changed {
+        true => "Read them now. If your change doesn't follow them, correct it.",
+        false => "Read them before you change anything here, and follow them.",
+    };
+    format!("[More of the user's instructions count here: {files}. {what_now}]")
+}
+
 pub(super) const NOT_STARTED: &str = "Not run: the user stopped you first.";
 
 /// The prompt follows. It may come from another agent.

@@ -618,8 +618,8 @@ impl Open {
                 };
                 match scratch {
                     Ok(scratch) => {
-                        let host = &self.host;
-                        let run = work::run(host, work, place, scratch, cancel, reports);
+                        let (host, folder) = (&self.host, self.folder.clone());
+                        let run = work::run(host, work, place, folder, scratch, cancel, reports);
                         self.runs.insert(call, run);
                     }
                     Err(problem) => {

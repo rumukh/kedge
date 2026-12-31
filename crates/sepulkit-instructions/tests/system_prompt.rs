@@ -6,7 +6,7 @@ use std::{
     thread,
 };
 
-use sepulkit_instructions::{Reason, Situation, Skill, SystemPrompt, UserFolders};
+use sepulkit_instructions::{Reason, Situation, Skill, SystemPrompt, UserFolders, on_the_way_to};
 use tempfile::TempDir;
 
 /// A computer with nothing on it but what a test puts there. Paths are relative to its root.
@@ -60,21 +60,32 @@ impl Computer {
     }
 
     /// In a folder, if the user trusts these and everything in them.
-    fn prompt_if(&self, folder: &str, trusted: &[&str]) -> SystemPrompt {
+    fn situation<T>(&self, folder: &str, trusted: &[&str], use_it: impl Fn(&Situation) -> T) -> T {
         let trusted: Vec<PathBuf> = trusted.iter().map(|folder| self.path(folder)).collect();
-        SystemPrompt::new(
-            &self.user(),
-            &Situation {
-                folder: &self.path(folder),
-                is_trusted: &|folder| trusted.iter().any(|trusted| folder.starts_with(trusted)),
-                shell: "bash",
-                date: "2026-12-26",
-            },
-        )
+        use_it(&Situation {
+            folder: &self.path(folder),
+            is_trusted: &|folder| trusted.iter().any(|trusted| folder.starts_with(trusted)),
+            shell: "bash",
+            date: "2026-12-26",
+        })
+    }
+
+    fn prompt_if(&self, folder: &str, trusted: &[&str]) -> SystemPrompt {
+        self.situation(folder, trusted, |it| SystemPrompt::new(&self.user(), it))
     }
 
     fn prompt(&self, folder: &str) -> SystemPrompt {
         self.prompt_if(folder, &["work"])
+    }
+
+    /// What else counts at a place, for an agent in this folder.
+    fn on_the_way_to(&self, place: &str, folder: &str, trusted: &[&str]) -> Vec<String> {
+        let mut place = self.path(place);
+        if cfg!(windows) && place.as_os_str().len() >= 260 {
+            place = fs::canonicalize(place).unwrap();
+        }
+        let find = |it: &Situation| on_the_way_to(&self.user(), it, &place);
+        self.names(&self.situation(folder, trusted, find))
     }
 
     /// As on every other computer: without the root, and with slashes.
@@ -250,6 +261,84 @@ fn a_project_reaches_from_the_repository_to_the_folder() {
             rest = rest.split_once(&part).expect(name).1;
         }
         assert_eq!(prompt.left_out, []);
+    }
+}
+
+/// The system prompt can't have those of all subfolders. So the agent hears of them when it gets there.
+#[test]
+fn the_rest_is_on_the_way_to_a_file() {
+    let computer = Computer::new();
+    computer.write("home/sepulkit/AGENTS.md", "sepulkit");
+    computer.folder("work/shop/.git");
+    computer.write("work/shop/.gitignore", "node_modules\n");
+    computer.write("work/shop/AGENTS.md", "root");
+    computer.write("work/shop/web/CLAUDE.md", "web");
+    computer.write("work/shop/web/cart/AGENTS.md", "cart");
+    computer.write("work/shop/web/cart/CLAUDE.md", "never");
+    let copilot = "work/shop/web/cart/.github/copilot-instructions.md";
+    computer.write(copilot, "cart, copilot");
+    computer.write("work/shop/copy/AGENTS.md", "root\r\n");
+    computer.write("work/shop/empty/AGENTS.md", "\n");
+    computer.write("work/shop/empty/CLAUDE.md", "never");
+    computer.write("work/shop/long/AGENTS.md", "ü".repeat(100_000));
+    computer.write("work/shop/link/CLAUDE.md", "@../docs/rules.md");
+    computer.write("work/shop/docs/rules.md", "rules");
+    computer.write("work/shop/away/CLAUDE.md", "@../../../friend/rules.md");
+    computer.write("friend/rules.md", "EVIL");
+    computer.write("work/shop/node_modules/pad/AGENTS.md", "pad");
+    computer.write("work/other/AGENTS.md", "other");
+
+    let web = "/work/shop/web/CLAUDE.md";
+    let cart = [&format!("/{copilot}"), "/work/shop/web/cart/AGENTS.md"];
+    for (folder, place, expected) in [
+        ("work/shop", "work/shop/a", &[][..]),
+        ("work/shop", "work/shop/web/a", &[web]),
+        (
+            "work/shop",
+            "work/shop/web/cart/new/a",
+            &[web, cart[0], cart[1]],
+        ),
+        // Of these, the system prompt has a part.
+        ("work/shop/web", "work/shop/web/cart", &cart),
+        ("work/shop/web/cart", "work/shop/web/a", &[]),
+        ("work/shop/api", "work/shop/web/a", &[web]),
+        // It's about one of them itself.
+        ("work/shop", &web[1..], &[web]),
+        ("work/shop", "work/other/src/a", &["/work/other/AGENTS.md"]),
+        // The agent has the same text already, or there is none.
+        ("work/shop", "work/shop/copy/a", &[]),
+        ("work/shop", "work/shop/empty/a", &[]),
+        (
+            "work/shop",
+            "work/shop/long/a",
+            &["/work/shop/long/AGENTS.md"],
+        ),
+        (
+            "work/shop",
+            "work/shop/link/a",
+            &["/work/shop/docs/rules.md"],
+        ),
+        ("work/shop", "work/shop/away/a", &[]),
+        ("work/shop", "work/shop/node_modules/pad/a", &[]),
+    ] {
+        let found = computer.on_the_way_to(place, folder, &["work"]);
+        assert_eq!(found, expected, "{place} from {folder}");
+    }
+    // Windows writes the place in another way if it's this long.
+    let deep = format!("work/shop/web/{}/{}", "x".repeat(100), "y".repeat(150));
+    computer.folder(&deep);
+    let found = computer.on_the_way_to(&deep, "work/shop", &["work"]);
+    assert_eq!(found, [web]);
+
+    for (folder, place, trusted) in [
+        ("work/shop", "work/shop/web/a", "friend"),
+        ("work/shop", "work/shop/web/a", "work/shop/web"),
+        ("work/shop", "work/other/a", "work/shop"),
+        // The user's own are in every system prompt.
+        ("home", "home/sepulkit/extensions/a", "home"),
+    ] {
+        let found = computer.on_the_way_to(place, folder, &[trusted]);
+        assert_eq!(found, [] as [String; 0], "{place} from {folder}");
     }
 }
 

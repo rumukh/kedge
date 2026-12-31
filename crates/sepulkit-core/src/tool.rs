@@ -1,6 +1,9 @@
 //! What an agent tool has to do.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -92,6 +95,7 @@ pub struct ToolContext {
     pub detach: CancellationToken,
     /// Shows output to the user while the call runs. It's neither saved nor sent to the model.
     pub live_output: Arc<dyn Fn(&str) + Send + Sync>,
+    pub instructions: Arc<FindInstructions>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -107,7 +111,24 @@ pub struct ToolOutcome {
     /// Something that this call has started goes on without it. Its end comes later, as
     /// [`Input::BackgroundEnded`](crate::agent::Input::BackgroundEnded).
     pub background: Option<Background>,
+    /// What the user wants to be followed where this call was at work, for example in a subfolder. The
+    /// agent hears of it unless it knows it by now, see [`CallEnded::instructions`].
+    ///
+    /// [`CallEnded::instructions`]: crate::agent::CallEnded::instructions
+    pub instructions: Vec<Instructions>,
 }
+
+/// A file with instructions that isn't in the system prompt, such as the `AGENTS.md` of a subfolder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Instructions {
+    pub file: String,
+    /// The call was about this very file. So the agent knows what's in it.
+    pub is_known: bool,
+}
+
+/// Finds the [instructions](ToolOutcome::instructions) that count for a file or folder. It looks at the
+/// disk, so it blocks.
+pub type FindInstructions = dyn Fn(&Path) -> Vec<Instructions> + Send + Sync;
 
 /// What goes on in the background after its call has returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

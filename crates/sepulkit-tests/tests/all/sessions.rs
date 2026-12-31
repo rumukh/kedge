@@ -703,6 +703,52 @@ async fn results_say_what_the_agent_could_get_wrong() {
     assert_eq!(fs::read_to_string(file).unwrap(), "OLD");
 }
 
+/// The system prompt can't have the instructions of every subfolder, and not every agent looks for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_hears_which_instructions_count_where_it_works() {
+    let rig = Rig::new();
+    rig.start_host_with(&[(REAL_TOOLS, "1")]);
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let sub = rig.project().join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("AGENTS.md"), "Use tabs.").unwrap();
+    fs::write(sub.join("a"), "old").unwrap();
+    let steps = |tool, arguments| {
+        let repeat = Step {
+            repeat_result: true,
+            ..Step::default()
+        };
+        [calls([(tool, arguments)]), repeat]
+    };
+    let read = || steps("read", json!({ "path": "sub/a" }));
+
+    // Until the user trusts the folder, nothing in there is an instruction.
+    let turn = client.ask(&talk, &prompt("Read it", &read())).await;
+    assert_eq!(text(&turn), "old");
+
+    trust(&client, &rig).await;
+    let turn = client.ask(&talk, &prompt("Read it again", &read())).await;
+    let shown = text(&turn);
+    let hint = shown.strip_prefix("old\n[More of the user's instructions count here: ");
+    let (file, _) = hint.unwrap().split_once(". Read them before you").unwrap();
+    assert!(Path::new(file).is_absolute(), "{shown}");
+    assert_eq!(fs::read_to_string(file).unwrap(), "Use tabs.");
+
+    // Once is enough, also for another tool and after a restart.
+    rig.kill_host();
+    rig.start_host_with(&[(REAL_TOOLS, "1")]);
+    let mut client = rig.client().await;
+    client.open(&talk, None).await;
+    let write = steps("write", json!({ "path": "sub/b", "content": "new" }));
+    let turn = client.ask(&talk, &prompt("Write another", &write)).await;
+    let expected = format!(
+        "Created {} with 1 line.",
+        Path::new("sub").join("b").display()
+    );
+    assert_eq!(text(&turn), expected);
+}
+
 /// The host may be on a server far away from its user. With this, `sepulkit` knows what they call 9:00.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_knows_the_clock_of_the_user() {

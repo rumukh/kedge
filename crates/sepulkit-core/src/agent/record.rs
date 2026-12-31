@@ -224,6 +224,10 @@ pub struct CallEnded {
     /// Something of it goes on without the call. Its end is a record of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<Background>,
+    /// Files with instructions that the agent knows since this call. It was told about them, or it has
+    /// read them. The next stretch forgets that, because it may not have the text any more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instructions: Vec<String>,
     /// Never saved.
     #[serde(skip)]
     pub left_out: LeftOut,
@@ -242,6 +246,7 @@ impl CallEnded {
             state: None,
             by: None,
             background: None,
+            instructions: Vec::new(),
             left_out: LeftOut::default(),
         }
     }

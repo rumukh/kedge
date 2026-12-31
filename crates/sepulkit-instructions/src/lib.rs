@@ -15,6 +15,9 @@
 //!    repository down to the session's folder. Without a repository, only the session's folder
 //!    counts. In a folder without an `AGENTS.md`, `CLAUDE.md` takes its place.
 //!
+//! Those in other folders aren't in the text, because nobody knows yet whether the agent will work
+//! there. When it does, [`on_the_way_to`] finds them.
+//!
 //! # Skills
 //!
 //! The text only lists them. If two have the same name, the one from the first of these places
@@ -145,9 +148,10 @@ pub struct Situation<'a> {
     /// are the ones that it's really in.
     pub folder: &'a Path,
     /// Whether the user trusts a folder or one above it. This gets the session's folder, those
-    /// above it up to the root of the repository, and those that links from there lead to. The
-    /// latter are as [`canonicalize`](std::fs::canonicalize) returns them, but without `\\?\` if
-    /// they are on a drive and shorter than 260 bytes.
+    /// above it up to the root of the repository, those [on the way](on_the_way_to) to a place, and
+    /// those that links from there lead to. The latter are as
+    /// [`canonicalize`](std::fs::canonicalize) returns them, but without `\\?\` if they are on a
+    /// drive and shorter than 260 bytes.
     pub is_trusted: &'a dyn Fn(&Path) -> bool,
     /// What runs the agent's commands, such as `PowerShell 7`.
     pub shell: &'a str,
@@ -239,6 +243,21 @@ impl SystemPrompt {
             left_out,
         }
     }
+}
+
+/// The files with instructions that count at a place, but aren't in the [`SystemPrompt`] of this session:
+/// those in the subfolders of its folder, and in other folders that the user trusts. From general to
+/// specific.
+///
+/// `place` is a file or a folder. Like the session's folder, it has to be absolute and without links. If
+/// there's a link to a file with instructions, this returns where that one really is.
+///
+/// What Git ignores doesn't count, because the packages in `node_modules` have such files, too. They
+/// aren't from the user, and they're about something else.
+///
+/// It takes a fraction of a millisecond, or a few if there are some.
+pub fn on_the_way_to(user: &UserFolders, situation: &Situation, place: &Path) -> Vec<PathBuf> {
+    instructions::on_the_way(user, situation, place)
 }
 
 /// The folders that can have something for this session.

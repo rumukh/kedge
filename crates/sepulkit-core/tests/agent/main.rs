@@ -23,7 +23,7 @@ use sepulkit_core::{
     },
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
-    tool::{CallCheck, ToolOutcome, ToolSpec},
+    tool::{CallCheck, Instructions, ToolOutcome, ToolSpec},
 };
 use serde_json::{json, value::RawValue};
 use uuid::Uuid;
@@ -698,6 +698,85 @@ fn a_command_says_which_changes_are_missing() {
     run(&mut rig, "PASS", false);
     let sent = rig.reply(vec![text("done")]);
     assert_eq!(sent.last().unwrap(), "Result: PASS");
+}
+
+/// The system prompt can't have those of every subfolder. An agent that has to look for them itself
+/// forgets it sooner or later.
+#[test]
+fn an_agent_hears_once_that_there_are_more_instructions() {
+    let setup = |system: &str, is_trusted| Setup {
+        system: system.into(),
+        trust: [("/work".into(), is_trusted)].into(),
+        ..setup()
+    };
+    let mut rig = Rig::with(setup("Use tabs.", true));
+    let at = |text: &str, files: &[&str]| ToolOutcome {
+        instructions: files
+            .iter()
+            .map(|file| Instructions {
+                file: file.trim_start_matches("known ").into(),
+                is_known: file.starts_with("known "),
+            })
+            .collect(),
+        ..outcome(text, false)
+    };
+    let more = |files: &str| format!("[More of the user's instructions count here: {files}. ");
+    let before = "Read them before you change anything here, and follow them.]";
+    let after = "Read them now. If your change doesn't follow them, correct it.]";
+
+    // Three at once. The one that comes back first says it.
+    rig.send(say(1, "look around", Delivery::Queue)).unwrap();
+    rig.reply(vec![call("read", "{}"); 3]);
+    let reads: Vec<_> = (0..3).map(|_| rig.check(true, None)).collect();
+    assert_eq!(rig.runs().len(), 3);
+    for (read, text) in [(1, "b"), (0, "a"), (2, "c")] {
+        rig.ran(reads[read], at(text, &["web/AGENTS.md"]));
+    }
+    let sent = rig.reply(vec![call("edit", "{}"), call("shell", "{}")]);
+    let hint = format!("Result: b {}{before}", more("web/AGENTS.md"));
+    assert_eq!(sent[2..], ["Result: a", &hint, "Result: c"]);
+
+    // After a change, it's a bit late. The last line of a command says how it has ended, so it's
+    // still the last one.
+    let edit = rig.check(false, None);
+    let files = ["web/AGENTS.md", "web/cart/AGENTS.md", "web/cart/more.md"];
+    rig.ran(edit, at("edited", &files));
+    let shell = rig.check(false, None);
+    let failed = ToolOutcome {
+        is_error: true,
+        ..at("Exit code: 1", &["api/AGENTS.md"])
+    };
+    rig.ran(shell, failed);
+    let sent = rig.reply(vec![call("read", "{}")]);
+    let expected = [
+        format!("Result: edited {}{after}", more(&files[1..].join(", "))),
+        format!("Result!: {}{before} Exit code: 1", more("api/AGENTS.md")),
+    ];
+    assert_eq!(sent[6..], expected);
+
+    // It has read this one by itself, so there's nothing to say about it. A restart changes nothing.
+    let own = rig.check(true, None);
+    rig.ran(own, at("rules", &["known docs/AGENTS.md"]));
+    rig.crash();
+    let all = ["web/AGENTS.md", "docs/AGENTS.md", "api/AGENTS.md"];
+    rig.reply(vec![call("read", "{}")]);
+    let read = rig.check(true, None);
+    rig.ran(read, at("d", &all));
+    let sent = rig.reply(vec![call("read", "{}")]);
+    assert_eq!(sent.last().unwrap(), "Result: d");
+
+    // In a fresh stretch, what it has read may be gone. The next request begins one.
+    rig.setup = setup("Nothing in there counts.", false);
+    rig.agent.set_setup(rig.setup.clone());
+    let read = rig.check(true, None);
+    rig.ran(read, at("e", &["web/AGENTS.md"]));
+    let sent = rig.reply(vec![call("read", "{}")]);
+    assert_eq!(sent.last().unwrap(), "Result: e");
+    let read = rig.check(true, None);
+    rig.ran(read, at("f", &["web/AGENTS.md"]));
+    let sent = rig.reply(vec![text("done")]);
+    let hint = format!("Result: f {}{before}", more("web/AGENTS.md"));
+    assert_eq!(sent.last().unwrap(), &hint);
 }
 
 #[test]

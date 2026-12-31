@@ -16,10 +16,10 @@ use sepulkit_core::{
     agent::{Limits, ModelChoice, Setup, Trust},
     id::GrantId,
     model::{ModelErrorKind, ModelProvider},
-    tool::{Tool, ToolSpec},
+    tool::{Instructions, Tool, ToolSpec},
 };
 use sepulkit_extensions::Ext;
-use sepulkit_instructions::{Situation, SystemPrompt, UserFolders};
+use sepulkit_instructions::{Situation, SystemPrompt, UserFolders, on_the_way_to};
 use sepulkit_link::{
     extension::{AboutDevice, HostState, Identity, SignIn, Welcome},
     files,
@@ -293,6 +293,26 @@ impl Host {
             date: &date,
         };
         SystemPrompt::new(&self.user_folders, &situation)
+    }
+
+    /// What the agent in this folder has to follow at another place, and doesn't know from its system
+    /// prompt. The folder has to be one from [`real_path`](files::real_path). Blocks.
+    pub fn instructions(&self, folder: &Path, place: &Path) -> Vec<Instructions> {
+        let Ok(place) = files::real_path(place) else {
+            return Vec::new();
+        };
+        let situation = Situation {
+            folder,
+            is_trusted: &|folder| self.remembered.is_trusted(folder),
+            shell: self.shell,
+            date: "",
+        };
+        let found = on_the_way_to(&self.user_folders, &situation, &place).into_iter();
+        let found = found.map(|file| Instructions {
+            is_known: file == place,
+            file: file.to_string_lossy().into_owned(),
+        });
+        found.collect()
     }
 
     /// From now on, agents need the user's approval to change what the user's instructions and

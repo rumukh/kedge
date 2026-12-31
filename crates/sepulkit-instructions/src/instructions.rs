@@ -1,9 +1,9 @@
 //! Finds the instructions of the user and of the project.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::{
-    LeftOut, Project, Reason, UserFolders,
+    LeftOut, Project, Reason, Situation, UserFolders,
     files::{self, CLAUDE, Files, Owner},
 };
 
@@ -68,6 +68,60 @@ pub fn find(
     }
     search.found[count..].reverse();
     search.found
+}
+
+/// See [`on_the_way_to`](crate::on_the_way_to).
+pub fn on_the_way(user: &UserFolders, situation: &Situation, place: &Path) -> Vec<PathBuf> {
+    let is_trusted = situation.is_trusted;
+    // A very long one has a prefix, but the folders that it's compared with don't.
+    let plain = place.to_str().and_then(|it| it.strip_prefix(r"\\?\"));
+    let plain = plain.filter(|it| it.as_bytes().get(1) == Some(&b':'));
+    let place = plain.map_or(place, Path::new);
+    // The system prompt has looked everywhere from the session's folder upwards.
+    let is_elsewhere = |folder: &&Path| !situation.folder.starts_with(folder) && is_trusted(folder);
+    let has_some = |folder: &&Path| {
+        let mut names = NAMES.iter().copied().flatten();
+        names.any(|name| files::is_there(folder, name))
+    };
+    let folders = place.ancestors().take_while(is_elsewhere);
+    // Nearly always, it ends here.
+    let folders: Vec<_> = folders.filter(has_some).collect();
+    if folders.is_empty() || !is_trusted(situation.folder) {
+        return Vec::new();
+    }
+
+    let project = Project::new(situation);
+    let files = Files::new(project.trusted(), is_trusted);
+    let known = find(user, &project, &files, &mut Vec::new());
+    let mut known: Vec<_> = known.into_iter().map(|it| it.text).collect();
+    let mut found = Vec::new();
+    for folder in folders {
+        if sepulkit_paths::is_ignored(folder) {
+            continue;
+        }
+        for names in NAMES {
+            let look = |name| files.find(&files::inside(folder, name), ROOM + 1);
+            let mut there = names.iter().filter_map(|name| look(name).transpose());
+            // The system prompt goes without what's wrong with one, and so does this.
+            let Some(Ok((file, content))) = there.next() else {
+                continue;
+            };
+            let is_new = match text(content) {
+                Ok(text) if text.is_empty() || known.contains(&text) => false,
+                Ok(text) => {
+                    known.push(text);
+                    true
+                }
+                // It's too long for the system prompt or isn't UTF-8, but the agent can read it.
+                Err(_) => true,
+            };
+            if is_new {
+                found.push(file);
+            }
+        }
+    }
+    found.reverse();
+    found
 }
 
 impl Search<'_> {

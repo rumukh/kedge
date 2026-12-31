@@ -42,7 +42,7 @@ use crate::{
     },
     model::{Asked, ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
-    tool::{Background, CallCheck, ToolOutcome},
+    tool::{Background, CallCheck, Instructions, ToolOutcome},
 };
 
 /// How often the context gets smaller because the server says it's too long.
@@ -1287,6 +1287,7 @@ impl Agent {
         }
         let missing = self.missing_changes(call);
         parts.splice(..0, missing.map(Part::Text));
+        let instructions = self.tell_instructions(call, outcome.instructions, &mut parts);
         let end = match note {
             Some(_) => CallEnd::Cancelled,
             None => CallEnd::Finished,
@@ -1303,6 +1304,7 @@ impl Agent {
                 state: outcome.state,
                 by: None,
                 background,
+                instructions,
                 left_out: LeftOut::default(),
             },
         );
@@ -1453,6 +1455,32 @@ impl Agent {
         });
         let files: Vec<String> = failed.map(|call| file_of(&call.call)).collect();
         (!files.is_empty()).then(|| words::without_changes(&files))
+    }
+
+    /// Adds to what a call has returned that there are more instructions where it was at work. Returns
+    /// those that the agent hasn't known until now.
+    fn tell_instructions(
+        &self,
+        id: ExecutionId,
+        mut found: Vec<Instructions>,
+        parts: &mut Vec<Part>,
+    ) -> Vec<String> {
+        let known = self.state.stretch.as_ref().map(|head| &head.instructions);
+        found.retain(|it| !known.is_some_and(|known| known.contains(&it.file)));
+        let unread = found.iter().filter(|it| !it.is_known);
+        let unread: Vec<&str> = unread.map(|it| &*it.file).collect();
+        if !unread.is_empty() {
+            let call = self.state.calls.iter().find(|call| call.id == id);
+            let is_one_of = |tools: [&str; 2]| {
+                let tool = call.map(|call| &*call.call.name);
+                tool.is_some_and(|tool| tools.contains(&tool))
+            };
+            let text = words::more_instructions(&unread, is_one_of(CHANGES));
+            // The end of an output says how the command has ended. Users see that line if it has failed.
+            let place = if is_one_of(COMMANDS) { 0 } else { parts.len() };
+            parts.insert(place, Part::Text(text));
+        }
+        found.into_iter().map(|it| it.file).collect()
     }
 
     fn interrupt(&mut self, fx: &mut Effects) {
