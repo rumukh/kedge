@@ -36,7 +36,7 @@ use crate::{
     extensions::{ext, publish, start_on},
     pair::{self, Line, Weather},
     remote::fine,
-    rig::{Follower, PATIENCE, Rig, Talk, wait_until},
+    rig::{Follower, PATIENCE, Rig, Talk, text, wait_until},
 };
 
 /// What Kotlin knows, and what it would draw.
@@ -424,11 +424,11 @@ impl App {
         });
     }
 
-    fn send(&self, talk: &Talk, text: &str, when: When) {
+    fn send(&self, talk: &Talk, text: &str, when: impl Into<Option<When>>) {
         self.order(Order::Send {
             session: self.key(talk),
             text: text.into(),
-            when,
+            when: when.into(),
         });
     }
 
@@ -2336,6 +2336,57 @@ async fn a_prompt_without_a_connection_arrives_once() {
     assert!(app.screen.problems.is_empty());
 }
 
+/// Meanwhile, an automation begins in the same conversation and asks something. Whoever writes in the underground
+/// can't know that, so this isn't the answer, and it doesn't end the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_that_comes_late_from_the_phone_does_not_end_a_run() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    line.set(Weather::Gone);
+    line.forget();
+    app.until("the end of the connection", |screen| {
+        (screen.hosts[0].connection != Connection::There).then_some(())
+    });
+    app.send(&talk, &prompt("Also this", &[say("Fine.")]), None);
+    server.hold("look");
+    let look = call("run", json!({ "id": "look", "ask": true }));
+    let look = prompt("Look", &[look, say("Nothing new.")]);
+    let when = "every day at 9:00";
+    let look = [
+        "add",
+        "Look",
+        "--when",
+        when,
+        "--session",
+        talk.name(),
+        &look,
+    ];
+    fine(server.sepulkit(&["automation"]).args(look));
+    run(&server, "Look");
+    let question = there.question(&talk).await;
+    line.set(Weather::Fine);
+    app.until("the prompt at the computer", |screen| {
+        let waiting = &screen.talks[&talk.session].about.waiting;
+        (waiting.len() == 1 && waiting[0].note == "After this turn").then_some(())
+    });
+    there.answer(&talk, &question, true, None).await.unwrap();
+    app.until("a word about the run", |screen| {
+        let about = &screen.talks[&talk.session].about;
+        (about.usual == When::Later && !about.is_asking).then_some(())
+    });
+    server.release("look");
+    app.wait_for_words(&talk, "Fine.");
+    let turns = there.until("both turns", |it| {
+        let turns = it.chat(&talk).turns.iter().map(text).collect::<Vec<_>>();
+        (turns.len() == 2).then_some(turns)
+    });
+    assert_eq!(turns.await, ["Nothing new.", "Fine."]);
+    assert_eq!(server.ledger()["look"], (1, 1));
+}
+
 /// Somebody gets a later version of the app while their computer is away. `tests/phones` has what
 /// earlier versions have left on a phone. **Never change these files.** If this fails, the code has
 /// to change, because people have files like that. For those of another version, `.gitleaksignore` needs a
@@ -2722,7 +2773,7 @@ async fn a_new_session_can_be_thrown_away() {
     app.order(Order::Send {
         session: session.clone(),
         text: "A bad idea".into(),
-        when: When::Now,
+        when: None,
     });
     app.until("that it waits", |screen| {
         (screen.list.sessions.first()?.state == State::Waits).then_some(())

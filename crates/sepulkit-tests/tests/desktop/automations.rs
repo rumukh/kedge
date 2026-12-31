@@ -964,7 +964,7 @@ async fn go_on_next_to_it(app: &mut Driver) {
     assert_eq!(app.look(asked), ["Work", "Look", "At once", "Next", "Last"]);
 }
 
-/// Enter only means "now" if that doesn't end the run of an automation.
+/// Whoever just sends something doesn't say when the agent should get it, with Enter or with a click.
 async fn send_it_late(app: &mut Driver) {
     app.until_it("the session of the server", |frame, cx| {
         state_of(frame, "Made there", cx).is_some()
@@ -979,16 +979,19 @@ async fn send_it_late(app: &mut Driver) {
     })
     .await;
     send(app, "Also this", &[say("Fine.")]).await;
+    app.write(&prompt("And this", &[say("This, too.")]));
+    app.click("send");
     tell_the_rig("sent");
-    let expected = ("Also this".to_owned(), PendingMessageKind::Queued);
-    app.until_pane("the prompt at the server", |pane, cx| {
-        waiting_prompts(pane, cx).contains(&expected)
+    let expected = ["Also this", "And this"];
+    let expected = expected.map(|prompt| (prompt.to_owned(), PendingMessageKind::Queued));
+    app.until_pane("both prompts at the server", |pane, cx| {
+        waiting_prompts(pane, cx) == expected
     })
     .await;
     tell_the_rig("arrived");
-    app.until_turns(3).await;
+    app.until_turns(4).await;
     let all = app.look(asked);
-    assert_eq!(all[1..], ["Look", "Also this"]);
+    assert_eq!(all[1..], ["Look", "Also this", "And this"]);
 }
 
 async fn use_it_there(app: &mut Driver) {

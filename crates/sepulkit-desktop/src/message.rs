@@ -13,7 +13,7 @@ use ahp_types::state::{
 use base64::{Engine, prelude::BASE64_STANDARD};
 use sepulkit_core::blob::BlobId;
 use sepulkit_editor::{File, Image, Part, Prompt, Session};
-use sepulkit_link::extension::{self, BLOB};
+use sepulkit_link::extension::{self, BLOB, META, Timing};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -125,6 +125,20 @@ pub fn message(
         agent: None,
         meta,
         extra: Map::new(),
+    }
+}
+
+/// The user has only sent it, and `asked` is the call about which the agent was asking them. So the host decides
+/// when the agent gets it.
+pub fn leave_open(message: &mut Message, asked: Option<String>) {
+    let timing = Timing {
+        undecided: true,
+        asked,
+    };
+    let meta = message.meta.get_or_insert_default();
+    let own = meta.entry(META).or_insert_with(|| json!({}));
+    if let (Value::Object(own), Value::Object(timing)) = (own, json!(timing)) {
+        own.extend(timing);
     }
 }
 
@@ -424,6 +438,16 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(last_words(&chat).as_deref(), Some("It's done"));
+    }
+
+    #[test]
+    fn whatever_is_left_open_still_has_its_images() {
+        let mut sent = message(&all_kinds(), None, Vec::new());
+        leave_open(&mut sent, Some("call-1".into()));
+        assert_eq!(prompt(&through_the_host(&sent)), all_kinds());
+        let timing: Timing = extension::from_meta(sent.meta.as_ref()).unwrap();
+        assert!(timing.undecided);
+        assert_eq!(timing.asked.as_deref(), Some("call-1"));
     }
 
     #[test]

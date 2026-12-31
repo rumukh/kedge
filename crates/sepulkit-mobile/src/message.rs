@@ -191,11 +191,12 @@ pub enum Order {
     Write { session: SessionKey, text: String },
     /// They've written something for a session that doesn't exist any more, and it goes to this one.
     MoveDraft { from: SessionKey, to: SessionKey },
-    /// The user has sent it, so it isn't a draft any more.
+    /// The user has sent it, so it isn't a draft any more. If they haven't said `when`, it's up to the host,
+    /// see [`Talk::usual`].
     Send {
         session: SessionKey,
         text: String,
-        when: When,
+        when: Option<When>,
     },
     /// The user doesn't want to send this any more, wherever it waits. `prompt` is the ID from
     /// [`Waiting`].
@@ -743,6 +744,8 @@ pub struct Talk {
     pub is_asking: bool,
     /// The user wants it to stop, and it hasn't stopped yet.
     pub is_stopping: bool,
+    /// When the agent gets a prompt that the user just sends.
+    pub usual: When,
     /// Whether the device is there at the moment.
     pub is_there: bool,
     /// Why nothing can be changed there, if that's so for longer than for a moment.

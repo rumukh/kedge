@@ -12,7 +12,7 @@ use std::{
 use ahp_types::{
     common::Uri,
     errors::ahp_error_codes::{NOT_FOUND, SESSION_NOT_FOUND},
-    state::{ChatState, MessageKind, ModelSelection, PendingMessage, PendingMessageKind},
+    state::{ChatState, ModelSelection, PendingMessage, PendingMessageKind},
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, DispatchPhase, Div, DragMoveEvent, Entity,
@@ -40,7 +40,6 @@ use super::{
     start::{self, Start},
 };
 use crate::{
-    automations,
     folder::Folder,
     host::{self, Host, News, Skill},
     key::{HostId, SessionKey},
@@ -114,8 +113,6 @@ pub struct Pane {
     when: Option<When>,
     /// Prompts that the host doesn't have yet.
     outbox: Outbox,
-    /// See [`Self::catch_up`].
-    catching_up: Option<Task<()>>,
     /// See [`Self::set_leaving`].
     is_leaving: bool,
     /// Those of the prompts that the draft still has that are commands of extensions.
@@ -291,7 +288,6 @@ impl Pane {
             editor,
             when: None,
             outbox: Outbox::default(),
-            catching_up: None,
             is_leaving: false,
             orders: Vec::new(),
             early: HashMap::new(),
@@ -641,9 +637,6 @@ impl Pane {
                 if self.host(cx).is_connected() {
                     self.outbox.connected();
                     self.try_again(cx);
-                    self.catch_up(cx);
-                } else {
-                    self.outbox.disconnected();
                 }
                 cx.notify();
             }
@@ -867,29 +860,14 @@ impl Pane {
         }
     }
 
-    /// Whether the agent works for an automation right now. A prompt for now would end that, and mostly,
-    /// the user doesn't even mean that one.
-    fn works_for_run(&self, cx: &App) -> bool {
-        let turn = self.state(cx).and_then(|chat| chat.active_turn.as_ref());
-        turn.is_some_and(|turn| {
-            // The end of a command wakes the agent, and only the automation knows whose that was.
-            let is_note = turn.message.origin.kind == MessageKind::SystemNotification;
-            crate::waiting::is_for_run(&turn.message)
-                || is_note && automations::is_at_work_in(self.host(cx), &self.key.session)
-        })
-    }
-
     /// When the agent gets a prompt that's just sent, without a word about that.
     pub fn when_of_enter(&self, cx: &App) -> When {
-        match self.works_for_run(cx) && !self.is_asking(cx) {
-            true => When::Later,
-            false => When::Now,
-        }
+        crate::waiting::usual(self.host(cx), &self.key.session, self.state(cx))
     }
 
-    /// Sends what's in the editor.
-    pub fn send_prompt(&mut self, when: When, cx: &mut Context<Self>) {
-        self.when = Some(when);
+    /// Sends what's in the editor. `when` is what the user has said about when the agent should get it.
+    pub fn send_prompt(&mut self, when: Option<When>, cx: &mut Context<Self>) {
+        self.when = when;
         self.editor.update(cx, |editor, cx| editor.send(cx));
         // It doesn't always send something. For example, the user may have to look at it first.
         // Then this doesn't count for the next prompt.
