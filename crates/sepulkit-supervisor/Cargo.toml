@@ -20,6 +20,7 @@ test = false
 
 [dependencies]
 jiff.workspace = true
+semver.workspace = true
 sepulkit-link.workspace = true
 serde.workspace = true
 serde_json.workspace = true

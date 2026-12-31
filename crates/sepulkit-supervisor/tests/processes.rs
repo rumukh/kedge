@@ -730,6 +730,56 @@ fn the_user_can_go_back() {
     assert_eq!(rig.outcomes(id).len(), 1, "nobody hears that it was fine");
 }
 
+/// Like a supervisor up to 0.7.0 leaves it: the version that ran last is always at the end. That's only
+/// right after a way back.
+#[test]
+fn an_order_from_an_older_supervisor_is_repaired() {
+    for is_way_back in [false, true] {
+        let rig = Rig::new();
+        let first = rig.first.clone();
+        let [second, third] = ["second", "third"].map(|name| rig.version(name, "good"));
+        for (version, added) in [(&second, 1), (&third, 2)] {
+            let manifest = Manifest {
+                number: "0.7.0".into(),
+                added,
+                ..rig.versions.manifest(version).unwrap()
+            };
+            let file = rig.versions.folder(version).join("version.json");
+            fs::write(file, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        }
+        let (last, current) = match is_way_back {
+            true => (third, second),
+            false => (second, third),
+        };
+        let state = State {
+            current: Some(current.clone()),
+            before: vec![first.clone(), last.clone()],
+            ended: vec![Outcome {
+                id: Uuid::new_v4(),
+                from: last.clone(),
+                to: current.clone(),
+                problem: None,
+                was_fine: false,
+                has_worked: true,
+                is_wanted: false,
+                at: 0,
+            }],
+            ..State::default()
+        };
+        let (mut file, _) = StateFile::open(&rig.versions.state()).unwrap();
+        file.save(&state).unwrap();
+        drop(file);
+
+        let _supervisor = rig.start();
+        rig.settle(&current);
+        let expected = match is_way_back {
+            true => [first, last],
+            false => [last, first],
+        };
+        assert_eq!(rig.state().before, expected);
+    }
+}
+
 #[test]
 fn a_change_waits_until_nothing_runs() {
     let rig = Rig::new();

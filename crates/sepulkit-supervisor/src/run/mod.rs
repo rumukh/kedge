@@ -481,6 +481,7 @@ impl Supervisor {
                 if is_replaced {
                     state.current = Some(own.clone());
                 }
+                versions.repair_order(&mut state);
                 Found::OnDisk(state)
             }
             _ => Found::Guessed(versions.guess(own)),
