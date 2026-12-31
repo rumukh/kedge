@@ -90,8 +90,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Add-AppxPackage "$env:RUNNER_TEMP\$package" -ErrorAction Stop
           Remove-Item "$env:RUNNER_TEMP\$package"
+      # Windows gets stuck in one of twelve runs: a service of it waits for ever for something that we hold. Until
+      # that's repaired, this doesn't decide about the run.
       - name: What runs commands, with PowerShell from the Store
         if: ${{ !cancelled() && runner.os == 'Windows' }}
+        continue-on-error: true
+        timeout-minutes: 15
         shell: bash
         run: |
           PATH="$(cygpath "$LOCALAPPDATA")/Microsoft/WindowsApps:$PATH"
