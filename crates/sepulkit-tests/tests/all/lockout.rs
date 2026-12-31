@@ -555,10 +555,11 @@ async fn a_lost_device_doesnt_delete_a_session_that_still_works() {
     let mut scene = Scene::new().await;
     let talk = scene.talk.clone();
     // This one doesn't listen when somebody wants it to stop.
-    let step = call("block", json!({ "ms": 5_000 }));
+    let begun = scene.pair.server.project().join("begun");
+    let step = call("block", json!({ "ms": 5_000, "begun": begun }));
     let own = prompt("Work", &[step, say("Never.")]);
     scene.owner.prompt(&talk, "a", &own).await.unwrap();
-    scene.until_running().await;
+    eventually("the command", async || begun.exists().then_some(())).await;
     let ask = |method: &'static str| {
         let laptop = scene.from_laptop.client.clone();
         let about = json!({ "channel": talk.session });

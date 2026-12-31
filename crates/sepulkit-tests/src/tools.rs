@@ -333,6 +333,10 @@ impl Tool for Block {
 
     async fn run(&self, arguments: Value, _: ToolContext) -> ToolOutcome {
         let ms = arguments["ms"].as_u64().unwrap_or(1_000);
+        // Clients see that a call runs a moment before it does.
+        if let Some(begun) = arguments["begun"].as_str() {
+            std::fs::write(begun, "").unwrap();
+        }
         std::thread::sleep(Duration::from_millis(ms));
         ToolOutcome::default()
     }
