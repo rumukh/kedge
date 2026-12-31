@@ -206,7 +206,7 @@ fn part(item: &Item) -> Option<ResponsePart> {
         }),
         // The state of the turn already says it.
         Item::Note {
-            why: NoteReason::Stopped | NoteReason::Steered,
+            why: NoteReason::Stopped | NoteReason::Steered | NoteReason::LastThought,
             ..
         } => return None,
         Item::Note {
@@ -230,6 +230,7 @@ fn part(item: &Item) -> Option<ResponsePart> {
                 NoteReason::Background => NoteExtra::Background,
                 NoteReason::Stopped
                 | NoteReason::Steered
+                | NoteReason::LastThought
                 | NoteReason::Prompt
                 | NoteReason::AllowsAll
                 | NoteReason::AsksAgain => NoteExtra::Other,
@@ -406,6 +407,7 @@ pub fn cost(cost: Cost) -> extension::Cost {
         unit: match cost.unit {
             CostUnit::CopilotAiCredit => "copilot_ai_credit".into(),
         },
+        is_estimate: cost.is_estimate,
     }
 }
 

@@ -4,7 +4,8 @@
 //! it without warning, again and again. In the end, the files are compared with what the clients
 //! were told and with a ledger that only the tools write to.
 //!
-//! Some commands go on for a moment after their calls, and end with the process.
+//! Some commands go on for a moment after their calls, and end with the process. Some prompts come while
+//! the model is thinking, and then its reply has to make way for them.
 //!
 //! `SEPULKIT_KILLS` sets the number of kills.
 
@@ -27,9 +28,10 @@ use sepulkit_core::{
         Action, CallEnd, Decision, Delivery, Entry, Input, Limits, ModelChoice, Prompt, Record,
         Setup, Status, TurnEnd,
     },
-    id::{ExecutionId, PromptId, SessionId},
+    id::{ExecutionId, PromptId, RequestId, SessionId},
     message::{
-        AssistantMessage, AssistantPart, Author, Message, Part, StopReason, ToolCall, UserMessage,
+        AssistantMessage, AssistantPart, Author, Message, NativeReply, Part, StopReason, ToolCall,
+        UserMessage,
     },
     model::{ModelRequest, ReplyEvent},
     time::Timestamp,
@@ -120,26 +122,70 @@ fn serve(store: &Store, number: usize, folder: &Path, prompts: &Receiver<String>
         inputs.push_back(Input::Decide { call, decision });
     }
     session.consults(true);
-    let mut wake = None;
+    let mut later = Later::default();
     loop {
         while let Ok(prompt) = prompts.try_recv() {
             inputs.push_back(prompt_input(&prompt));
         }
-        inputs.extend(wake.take_if(|at| *at <= now()).map(|_| Input::Wake));
+        inputs.extend(later.wake.take_if(|at| *at <= now()).map(|_| Input::Wake));
+        let is_done = |reply: &mut Writing| reply.until <= Instant::now();
+        inputs.extend(later.reply.take_if(is_done).map(Writing::finish));
         let input = match inputs.pop_front() {
             Some(input) => input,
             None => {
                 if !session.agent().is_unfinished() {
                     say(format!("idle {number}"));
                 }
-                match prompts.recv_timeout(Duration::from_millis(20)) {
+                let longest = Duration::from_millis(20);
+                let reply = later.reply.as_ref();
+                let left = reply.map(|it| it.until.saturating_duration_since(Instant::now()));
+                match prompts.recv_timeout(left.map_or(longest, |left| left.min(longest))) {
                     Ok(prompt) => prompt_input(&prompt),
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
         };
-        step(&mut session, number, folder, input, &mut inputs, &mut wake);
+        step(&mut session, number, folder, input, &mut inputs, &mut later);
+    }
+}
+
+/// What comes by itself.
+#[derive(Default)]
+struct Later {
+    wake: Option<Timestamp>,
+    reply: Option<Writing>,
+}
+
+/// A reply on its way.
+struct Writing {
+    request: RequestId,
+    reply: AssistantMessage,
+    until: Instant,
+    makes_way: bool,
+}
+
+impl Writing {
+    fn finish(self) -> Input {
+        let mut reply = self.reply;
+        if self.makes_way {
+            // The model was still thinking, or it had made the first call.
+            let length = reply
+                .parts
+                .len()
+                .min(1 + self.request.0.as_u128() as usize % 3);
+            reply.parts.truncate(length);
+            let body = serde_json::value::to_raw_value(&reply.parts).unwrap();
+            reply.native = Some(NativeReply {
+                api: "fake".into(),
+                body: body.into(),
+            });
+            reply.stop = StopReason::made_way();
+        }
+        Input::Reply {
+            request: self.request,
+            event: ReplyEvent::Finished(Box::new(reply)),
+        }
     }
 }
 
@@ -155,7 +201,7 @@ fn step(
     folder: &Path,
     input: Input,
     inputs: &mut VecDeque<Input>,
-    wake: &mut Option<Timestamp>,
+    later: &mut Later,
 ) {
     let prompt = match &input {
         Input::Prompt(prompt) => Some(prompt.id),
@@ -174,8 +220,18 @@ fn step(
                     &format!("requests-{number}"),
                     &fingerprint(&request),
                 );
-                let event = ReplyEvent::Finished(Box::new(reply(&request)));
-                inputs.push_back(Input::Reply { request: id, event });
+                let time = Duration::from_millis(id.0.as_u128() as u64 % 20);
+                later.reply = Some(Writing {
+                    request: id,
+                    reply: reply(&request),
+                    until: Instant::now() + time,
+                    makes_way: false,
+                });
+            }
+            Action::MakeWay { is_wanted, .. } => {
+                if let Some(reply) = &mut later.reply {
+                    reply.makes_way = is_wanted;
+                }
             }
             Action::Check(work) => {
                 let n = work.arguments["n"].as_u64().unwrap();
@@ -216,7 +272,7 @@ fn step(
                 let notes = Vec::new();
                 inputs.push_back(Input::Advised { request, notes });
             }
-            Action::Wake { at } => *wake = Some(at),
+            Action::Wake { at } => later.wake = Some(at),
             Action::Abort { .. }
             | Action::Cancel { .. }
             | Action::Detach { .. }
@@ -238,13 +294,17 @@ fn append(folder: &Path, name: &str, line: &str) {
 }
 
 fn prompt_input(id: &str) -> Input {
+    let id: Uuid = id.parse().unwrap();
     Input::Prompt(Prompt {
-        id: PromptId(id.parse().unwrap()),
+        id: PromptId(id),
         message: UserMessage {
             author: Author::User,
             parts: vec![Part::Text(format!("Prompt {id}"))],
         },
-        delivery: Delivery::Queue,
+        delivery: match id.as_u128().is_multiple_of(2) {
+            true => Delivery::Steer,
+            false => Delivery::Queue,
+        },
         model: None,
         extra: Value::Null,
         work: None,
@@ -268,7 +328,10 @@ fn reply(request: &ModelRequest) -> AssistantMessage {
         .filter(|message| matches!(***message, Message::Assistant(_)))
         .count();
     let hash = fnv(&serde_json::to_string(&request.history).unwrap());
-    let mut parts = vec![AssistantPart::Text(format!("Step {steps}, {hash:x}."))];
+    let mut parts = vec![
+        AssistantPart::Thinking(format!("Is it {hash:x}?")),
+        AssistantPart::Text(format!("Step {steps}, {hash:x}.")),
+    ];
     if steps < 1 + hash as usize % 4 {
         for index in 0..=hash % 3 {
             parts.push(AssistantPart::ToolCall(ToolCall {
@@ -472,7 +535,7 @@ fn check(folder: &Path, sent: &[(usize, String)]) -> String {
     let store = Store::open(&folder.join("store"), Duration::from_secs(10)).unwrap();
     assert!(store.unfinished().unwrap().is_empty());
     let (mut lost, mut stretches, mut records) = (0, 0, 0);
-    let (mut background, mut gone) = (0, 0);
+    let (mut background, mut gone, mut made_way) = (0, 0, 0);
     let mut in_log: HashSet<ExecutionId> = HashSet::new();
     for number in 0..SESSIONS {
         let id = session_id(number);
@@ -503,6 +566,8 @@ fn check(folder: &Path, sent: &[(usize, String)]) -> String {
                     match call.end {
                         CallEnd::Finished => assert!(has_ended, "a result out of nowhere"),
                         CallEnd::Unknown => lost += 1,
+                        // A new prompt came first.
+                        CallEnd::Skipped => assert!(!in_log.contains(&call.call), "it has run"),
                         end => panic!("{end:?}"),
                     }
                 }
@@ -515,7 +580,7 @@ fn check(folder: &Path, sent: &[(usize, String)]) -> String {
             }
         }
         assert!(goes_on.is_empty(), "nobody knows how it ended");
-        check_requests(folder, number, &log);
+        made_way += check_requests(folder, number, &log);
     }
     for call in started.keys() {
         let call = ExecutionId(call.parse().unwrap());
@@ -523,7 +588,8 @@ fn check(folder: &Path, sent: &[(usize, String)]) -> String {
     }
     format!(
         "{records} records, {} commands, {lost} of them with an unknown outcome, {background} that \
-         went on, {gone} of them until a kill, {stretches} stretches",
+         went on, {gone} of them until a kill, {stretches} stretches, {made_way} replies that have \
+         made way",
         started.len()
     )
 }
@@ -547,7 +613,7 @@ fn check_prompts<'a>(log: &[Entry], sent: impl Iterator<Item = &'a str>) {
     let completed = count(&|record| match record {
         Record::TurnEnded {
             turn,
-            end: TurnEnd::Completed,
+            end: TurnEnd::Completed | TurnEnd::Steered,
         } => Some(*turn),
         _ => None,
     });
@@ -558,8 +624,9 @@ fn check_prompts<'a>(log: &[Entry], sent: impl Iterator<Item = &'a str>) {
     }
 }
 
-/// Within a stretch, requests only grow, also across all the hosts that died.
-fn check_requests(folder: &Path, number: usize, log: &[Entry]) {
+/// Within a stretch, requests only grow, also across all the hosts that died. Returns how many replies
+/// have made way. Whatever was finished of them went back to the model.
+fn check_requests(folder: &Path, number: usize, log: &[Entry]) -> usize {
     let requests = fs::read_to_string(folder.join(format!("requests-{number}"))).unwrap();
     let requests: Vec<Vec<&str>> = requests.lines().map(|it| it.split(' ').collect()).collect();
     let mut breaks = 0;
@@ -583,4 +650,25 @@ fn check_requests(folder: &Path, number: usize, log: &[Entry]) {
         breaks <= stretches + summaries,
         "{breaks} breaks, {stretches} stretches"
     );
+    let sent: HashSet<&str> = requests.concat().into_iter().collect();
+    let mut made_way = 0;
+    for (place, entry) in log.iter().enumerate() {
+        let Record::Replied { reply, .. } = &entry.record else {
+            continue;
+        };
+        if !reply.stop.is_made_way() {
+            continue;
+        }
+        made_way += 1;
+        // A fresh stretch may leave out its thoughts right after that.
+        let mut next = log[place + 1..].iter().map(|entry| &entry.record);
+        let next = next.find(|it| matches!(it, Record::Replied { .. } | Record::StretchStarted(_)));
+        let message = Message::Assistant(reply.clone());
+        let message = format!("{:x}", fnv(&serde_json::to_string(&message).unwrap()));
+        assert!(
+            sent.contains(message.as_str()) || matches!(next, Some(Record::StretchStarted(_))),
+            "something finished is lost"
+        );
+    }
+    made_way
 }

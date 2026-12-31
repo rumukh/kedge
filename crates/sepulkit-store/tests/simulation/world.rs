@@ -8,12 +8,12 @@ use std::{
 
 use sepulkit_core::{
     agent::{
-        Action, Agent, CallState, Decision, Delivery, Event, InBackground, Input, Item, Limits,
-        ModelChoice, NoteReason, Output, Prompt, Record, Refusal, Setup, Status, Stopped, Taken,
-        Turn, TurnEnd, Work,
+        Action, Agent, CallState, Decision, Delivery, Event, FailureKind, InBackground, Input,
+        Item, Limits, ModelChoice, NoteReason, Output, Prompt, Record, Refusal, Setup, Status,
+        Stopped, Taken, Turn, TurnEnd, Work,
     },
     id::{ExecutionId, GrantId, PromptId, RequestId},
-    message::{Author, Part, StopReason, UserMessage},
+    message::{AssistantMessage, Author, Part, StopReason, UserMessage},
     model::ReplyEvent,
     time::Timestamp,
     tool::Background,
@@ -69,6 +69,8 @@ pub struct World<D: Disk> {
     commands: HashMap<ExecutionId, Command>,
     /// What moves on to the next host.
     alive: Vec<ExecutionId>,
+    /// Replies that can end early.
+    ways: HashMap<RequestId, Way>,
 
     /// How often the host dies before or after it saves something, in percent.
     deaths: u64,
@@ -95,6 +97,14 @@ struct Host<S> {
     has_handover: bool,
 }
 
+/// A reply that a model is writing.
+struct Way {
+    /// When it can end, and what it is then.
+    borders: Vec<(Time, AssistantMessage)>,
+    /// How often somebody has changed their mind about that.
+    changes: u32,
+}
+
 /// A tool at work.
 struct Command {
     work: Work,
@@ -111,6 +121,12 @@ enum Happening {
     Report {
         life: u32,
         input: Box<Input>,
+    },
+    /// A reply ends early, unless somebody has changed their mind.
+    MakesWay {
+        life: u32,
+        request: RequestId,
+        changes: u32,
     },
     /// A command comes to its end, in whatever host it runs by then.
     Over {
@@ -233,6 +249,7 @@ impl<D: Disk> World<D> {
             was_unfinished: false,
             commands: HashMap::new(),
             alive: Vec::new(),
+            ways: HashMap::new(),
             deaths,
             model,
             wishes: Vec::new(),
@@ -407,6 +424,15 @@ impl<D: Disk> World<D> {
             Happening::Report { life, input } => {
                 if life == self.life && self.host.is_some() {
                     self.deliver(*input);
+                }
+            }
+            Happening::MakesWay {
+                life,
+                request,
+                changes,
+            } => {
+                if life == self.life && self.host.is_some() {
+                    self.make_way(request, changes);
                 }
             }
             Happening::Over { call, is_partial } => self.is_over(call, is_partial),
@@ -663,10 +689,13 @@ impl<D: Disk> World<D> {
         let entries = self.disk.log(self.seen);
         self.seen += entries.len();
         for entry in &entries {
-            if let Record::Replied { reply, .. } = &entry.record
-                && reply.stop == StopReason::Refusal
-            {
-                self.model.refusal_arrived(&reply.model);
+            match &entry.record {
+                Record::Replied { reply, .. } if reply.stop == StopReason::Refusal => {
+                    self.model.refusal_arrived(&reply.model);
+                }
+                Record::ModelChosen(choice) => self.model.chosen.clone_from(&choice.model),
+                Record::StretchStarted(_) => self.model.stretch_began(),
+                _ => {}
             }
         }
         self.checks.saved(&entries, self.real_time());
@@ -743,6 +772,14 @@ impl<D: Disk> World<D> {
                     *end != TurnEnd::Refused || !self.model.refuses_again,
                     "it still gets what it has refused before"
                 );
+                let is_about_way = match end {
+                    TurnEnd::Failed(failure) => failure.kind == FailureKind::Rejected,
+                    _ => *end == TurnEnd::Refused,
+                };
+                assert!(
+                    !is_about_way || !self.model.minds_way,
+                    "it ends because of a reply that has made way"
+                );
                 // Whoever starts something new may try at once. Steering isn't new.
                 if *end != TurnEnd::Steered
                     && let Some(host) = &mut self.host
@@ -801,8 +838,17 @@ impl<D: Disk> World<D> {
                 }
                 let stream = self.model.answer(&request, host.session.agent().model());
                 let mut time = self.rng.below(200);
-                for (after, event) in stream.pieces {
+                let mut borders = stream.borders.into_iter().peekable();
+                let mut way = Way {
+                    borders: Vec::new(),
+                    changes: 0,
+                };
+                for (number, (after, event)) in stream.pieces.into_iter().enumerate() {
                     time += after;
+                    while let Some((_, reply)) = borders.next_if(|(count, _)| *count == number + 1)
+                    {
+                        way.borders.push((self.now + time, reply));
+                    }
                     let request = id;
                     let is_text = matches!(event, ReplyEvent::Text(_));
                     let input = Input::Reply { request, event };
@@ -816,10 +862,37 @@ impl<D: Disk> World<D> {
                         self.report(time, life, input);
                     }
                 }
+                self.ways.insert(id, way);
                 if let Some((after, error)) = stream.failure {
                     let request = id;
                     let input = Input::ReplyFailed { request, error };
                     self.report(time + after, life, input);
+                }
+                // If it takes long, the user loses their patience.
+                if time > 2_000 && !self.calm {
+                    self.wish(time, WishKind::Prompt(Delivery::Steer));
+                }
+            }
+            Action::MakeWay { id, is_wanted } => {
+                self.checks.tells_reply(id, is_wanted);
+                let way = self.ways.get_mut(&id).expect("nobody writes that");
+                // Sometimes, it's too late to change one's mind.
+                way.changes += u32::from(is_wanted || self.rng.percent(50));
+                let changes = way.changes;
+                let mut times = way.borders.iter().map(|(time, _)| *time);
+                if is_wanted && let Some(time) = times.find(|time| *time >= self.now) {
+                    // It may still finish more than that.
+                    let time = time - self.now + self.rng.below(100);
+                    let request = id;
+                    let happening = Happening::MakesWay {
+                        life,
+                        request,
+                        changes,
+                    };
+                    self.schedule(time, happening);
+                }
+                if is_wanted && self.is_unlucky(50) {
+                    self.regret();
                 }
             }
             Action::Refresh { id, request, until } => {
@@ -838,20 +911,11 @@ impl<D: Disk> World<D> {
             // The rest of the stream still arrives now and then. Nobody may care.
             Action::Abort { id } => {
                 host.aborted.insert(id);
-                let is_late = self.rng.percent(50);
-                self.happenings.retain(|_, happening| match happening {
-                    Happening::Report { input, .. } => match **input {
-                        Input::Reply { request, .. }
-                        | Input::ReplyFailed { request, .. }
-                        | Input::Refreshed { request, .. }
-                        | Input::Advised { request, .. } => request != id || is_late,
-                        _ => true,
-                    },
-                    _ => true,
-                });
-                let left: HashSet<u64> = self.happenings.keys().copied().collect();
-                self.future
-                    .retain(|Reverse((_, number))| left.contains(number));
+                self.ways.remove(&id);
+                self.checks.drops_reply(id);
+                if self.rng.percent(50) {
+                    self.cancel(id);
+                }
             }
             Action::Consult { id, moment } => {
                 self.checks.consults(&moment);
@@ -923,6 +987,51 @@ impl<D: Disk> World<D> {
                 let input = Input::Wake;
                 self.report(time, life, input);
             }
+        }
+    }
+
+    /// Nothing more comes of this request.
+    fn cancel(&mut self, id: RequestId) {
+        self.happenings.retain(|_, happening| match happening {
+            Happening::Report { input, .. } => match **input {
+                Input::Reply { request, .. }
+                | Input::Picture { request, .. }
+                | Input::ReplyFailed { request, .. }
+                | Input::Refreshed { request, .. }
+                | Input::Advised { request, .. } => request != id,
+                _ => true,
+            },
+            _ => true,
+        });
+        let left: HashSet<u64> = self.happenings.keys().copied().collect();
+        self.future
+            .retain(|Reverse((_, number))| left.contains(number));
+    }
+
+    fn make_way(&mut self, id: RequestId, changes: u32) {
+        let is_end = |happening: &Happening| match happening {
+            Happening::Report { input, .. } => match &**input {
+                Input::Reply { request, event } => {
+                    *request == id && matches!(event, ReplyEvent::Finished(_))
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        let is_there = self.happenings.values().any(is_end);
+        let way = self.ways.get(&id).filter(|way| way.changes == changes);
+        let Some(way) = way.filter(|_| is_there) else {
+            return;
+        };
+        let finished = way.borders.iter().rev().find(|(time, _)| *time <= self.now);
+        let reply = Box::new(finished.unwrap().1.clone());
+        self.cancel(id);
+        self.ways.remove(&id);
+        let event = ReplyEvent::Finished(reply);
+        self.deliver(Input::Reply { request: id, event });
+        // Before there's an answer, something else comes to the user's mind.
+        if !self.calm {
+            self.wish(300, WishKind::Prompt(Delivery::Steer));
         }
     }
 
@@ -1085,6 +1194,17 @@ impl<D: Disk> World<D> {
         });
         let time = self.rng.below(3_000);
         self.schedule(time, Happening::Wish(self.wishes.len() - 1));
+    }
+
+    /// The user takes back what they've just said.
+    fn regret(&mut self) {
+        let mut waiting = self.client.waiting.iter().rev();
+        let Some(prompt) = waiting.find(|prompt| prompt.delivery == Delivery::Steer) else {
+            return;
+        };
+        let input = Some(Input::RemovePrompt(prompt.id));
+        self.wish(1_000, WishKind::RemovePrompt);
+        self.wishes.last_mut().unwrap().input = input;
     }
 
     fn grant(&mut self, number: usize) {
@@ -1313,6 +1433,7 @@ fn brief_action(action: &Action) -> String {
     match action {
         Action::Ask { request, .. } => format!("Ask({})", request.history.len()),
         Action::Refresh { request, .. } => format!("Refresh({})", request.history.len()),
+        Action::MakeWay { is_wanted, .. } => format!("MakeWay({is_wanted})"),
         Action::Abort { .. } => "Abort".into(),
         Action::Consult { moment, .. } => format!("Consult({:?})", moment.about),
         Action::Check(work) => format!("Check({})", work.tool),

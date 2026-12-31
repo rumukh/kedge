@@ -151,9 +151,11 @@ fn the_last_request_comes_again_before_the_server_forgets_it() {
     assert_eq!(refresh.request.max_output_tokens, Some(1));
     let same = |request: &ModelRequest| ModelRequest {
         max_output_tokens: None,
+        expected: Expected::default(),
         ..request.clone()
     };
-    assert_eq!(format!("{:?}", same(&refresh.request)), format!("{last:?}"));
+    let is_same = format!("{:?}", same(&refresh.request)) == format!("{:?}", same(&last));
+    assert!(is_same, "{:?}", refresh.request);
     let again = rig.now;
     rig.send(Input::Wake).unwrap();
     assert!(rig.refresh().is_none(), "one is enough");

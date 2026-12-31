@@ -347,7 +347,7 @@ impl Pane {
                 .id("cost")
                 .flex_none()
                 .pl(cx.space(0.6))
-                .tooltip(explain(explain_cost(extra.cost_of_keeping.as_ref())))
+                .tooltip(explain(explain_cost(cost, extra.cost_of_keeping.as_ref())))
                 .child(cost.words())
         });
         div()
@@ -369,7 +369,7 @@ impl Pane {
 }
 
 /// `kept` is a part of what the session has cost.
-fn explain_cost(kept: Option<&Cost>) -> String {
+fn explain_cost(cost: &Cost, kept: Option<&Cost>) -> String {
     let mut text = "What this session has cost so far.".to_owned();
     if let Some(kept) = kept {
         let kept = kept.words();
@@ -377,6 +377,12 @@ fn explain_cost(kept: Option<&Cost>) -> String {
             " {kept} of that kept the conversation in the model's cache while you were away, so that \
              your next question costs less."
         ));
+    }
+    if cost.is_estimate {
+        text.push_str(
+            " A part of it is an estimate: when the model has to end a reply early for a message of \
+             yours, nobody says what that reply has cost.",
+        );
     }
     text
 }
@@ -400,16 +406,22 @@ fn meter(share: f32, cx: &App) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
 
     #[test]
     fn the_cost_says_what_it_was_for() {
-        assert_eq!(explain_cost(None), "What this session has cost so far.");
-        let kept = json!({ "nanos": 4_000_000_000_u64, "unit": "copilot_ai_credit" });
-        let kept: Cost = serde_json::from_value(kept).unwrap();
-        let text = explain_cost(Some(&kept));
+        let cost = |more: Value| -> Cost {
+            let mut cost = json!({ "nanos": 4_000_000_000_u64, "unit": "copilot_ai_credit" });
+            cost["isEstimate"] = more;
+            serde_json::from_value(cost).unwrap()
+        };
+        let (exact, about) = (cost(false.into()), cost(true.into()));
+        let text = explain_cost(&exact, None);
+        assert_eq!(text, "What this session has cost so far.");
+        let text = explain_cost(&about, Some(&exact));
         assert!(text.contains(". 4 credits of that kept"), "{text}");
+        assert!(text.contains(" A part of it is an estimate"), "{text}");
     }
 }

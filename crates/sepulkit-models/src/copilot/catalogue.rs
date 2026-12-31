@@ -113,13 +113,17 @@ impl Prices {
             .into_iter()
             .flatten()
             .fold(self.input_price?, f64::max);
+        let (found, forgotten) = (self.of_token(self.cache_read_price?)?, self.of_token(new)?);
+        (forgotten.nanos > found.nanos).then_some(CachePrices { found, forgotten })
+    }
+
+    fn of_token(&self, price: f64) -> Option<Cost> {
         let size = self.batch_size.filter(|size| *size > 0.0)?;
-        let of_token = |price: f64| Cost {
+        Some(Cost {
             nanos: (price * 1e9 / size).round() as u64,
             unit: CostUnit::CopilotAiCredit,
-        };
-        let (found, forgotten) = (of_token(self.cache_read_price?), of_token(new));
-        (forgotten.nanos > found.nanos).then_some(CachePrices { found, forgotten })
+            is_estimate: false,
+        })
     }
 }
 
@@ -144,6 +148,8 @@ pub(super) struct Candidate {
     default_effort: Option<String>,
     /// Whether Claude's cache can last for an hour. Without a price for that, it can't.
     has_hour: bool,
+    input_price: Option<Cost>,
+    output_price: Option<Cost>,
 }
 
 /// The list doesn't say it, so this is what Anthropic and OpenAI promise. If a model refuses it
@@ -161,6 +167,17 @@ fn has_cache_options(id: &str) -> bool {
     id.starts_with("gpt-") && version(id) >= Some((5, 6))
 }
 
+/// Nor this. Tried with one model of each family in December 2026. MAI forgets what it has thought with
+/// the next prompt, and older ones of Claude and GPT probably do so, too.
+fn keeps_thoughts(id: &str) -> bool {
+    match id.split_once('-') {
+        Some(("claude", _)) => version(id) >= Some((5, 5)),
+        Some(("gpt", _)) => version(id) >= Some((5, 6)),
+        Some(("grok", _)) => version(id) >= Some((4, 7)),
+        _ => false,
+    }
+}
+
 /// The first number in an ID such as `gpt-6-luna` or `claude-opus-5.6`.
 fn version(id: &str) -> Option<(u32, u32)> {
     id.split('-').find_map(|part| {
@@ -168,6 +185,7 @@ fn version(id: &str) -> Option<(u32, u32)> {
         Some((major.parse().ok()?, minor.parse().ok()?))
     })
 }
+
 /// Reads the list and leaves out what an agent can't use: models that are turned off, that can't
 /// call tools, and `auto`, which only stands for other models.
 pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> {
@@ -203,6 +221,8 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
             adaptive_thinking: supports.adaptive_thinking,
             default_effort: entry.default_reasoning_effort,
             has_hour: prices.cache_write_1h_price.is_some(),
+            input_price: prices.input_price.and_then(|price| prices.of_token(price)),
+            output_price: prices.output_price.and_then(|price| prices.of_token(price)),
             info: ModelInfo {
                 price_step: prices.step(),
                 // That depends on the API.
@@ -267,6 +287,9 @@ impl Candidate {
             adaptive_thinking: adaptive_thinking.is_some_and(|support| support != "unsupported"),
             can_change_effort: can_change_effort(&self.info.id),
             has_cache_options,
+            keeps_thoughts: keeps_thoughts(&self.info.id),
+            input_price: self.input_price,
+            output_price: self.output_price,
             default_effort: self.default_effort,
             info: ModelInfo {
                 cache_minutes,
@@ -290,21 +313,27 @@ mod tests {
 
     #[test]
     fn newer_models_can_do_more() {
-        for (id, effort, cache) in [
-            ("claude-opus-5.6", true, false),
-            ("claude-haiku-5.5", true, false),
-            ("claude-sonnet-5", false, false),
-            ("claude-haiku-4.5", false, false),
-            ("claude-opus-6-fast", true, false),
-            ("gpt-6-luna", true, true),
-            ("gpt-10.1-sol", true, true),
-            ("gpt-5.6-sol-fast", false, true),
-            ("gpt-5.3-codex", false, false),
-            ("gpt-next", false, false),
-            ("grok-6.1", false, false),
+        for (id, effort, cache, thoughts) in [
+            ("claude-opus-5.6", true, false, true),
+            ("claude-haiku-5.5", true, false, true),
+            ("claude-sonnet-5", false, false, false),
+            ("claude-haiku-4.5", false, false, false),
+            ("claude-opus-6-fast", true, false, true),
+            ("gpt-6-luna", true, true, true),
+            ("gpt-10.1-sol", true, true, true),
+            ("gpt-5.6-sol-fast", false, true, true),
+            ("gpt-5.3-codex", false, false, false),
+            ("gpt-next", false, false, false),
+            ("grok-6.1", false, false, true),
+            ("mai-code-2-flash", false, false, false),
+            ("gemini-4-neon", false, false, false),
         ] {
-            let can = (can_change_effort(id), has_cache_options(id));
-            assert_eq!(can, (effort, cache), "{id}");
+            let can = (
+                can_change_effort(id),
+                has_cache_options(id),
+                keeps_thoughts(id),
+            );
+            assert_eq!(can, (effort, cache, thoughts), "{id}");
         }
     }
 

@@ -22,11 +22,11 @@ serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "test-util"] }
 tracing-subscriber = { workspace = true, features = ["fmt", "tracing-log"] }
 
 # Stands in for the Copilot runtime in the tests. It isn't part of Sepulkit.

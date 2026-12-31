@@ -9,7 +9,7 @@ use std::path::Path;
 
 use super::{context::shorten, input::Stopped, state::InBackground};
 use crate::{
-    message::{Author, Part, ToolCall, UserMessage},
+    message::{AssistantMessage, AssistantPart, Author, Part, ToolCall, UserMessage},
     tool::Background,
 };
 
@@ -135,8 +135,47 @@ pub(super) const NOT_ANSWERED: &str = "Not run: a new prompt came before anybody
 
 /// Comes before the prompt. Without it, some models take that for the next task, and forget what was
 /// left of the last one.
+///
+/// The second half is for a prompt like "What have you found so far?" when all of that is still in a
+/// thought. Claude takes this for a question about its thoughts, and often refuses to answer.
+/// [`ABOUT_RESULTS`] says it once more behind the prompt. With only one of the two, Claude refused in half
+/// of the tries, and with both in none. So try it again with real models after any change.
 pub(super) const NOT_DONE: &str = "A new prompt came before you were done. What was left to do still \
-     counts, unless the prompt changes it.";
+     counts, unless the prompt changes it. If it asks about your work so far, tell the user your \
+     results, as you'd do it in an answer, and not your thoughts.";
+
+/// Comes behind the prompt if a reply has made way for it that has a thought, see [`NOT_DONE`].
+pub(super) const ABOUT_RESULTS: &str = "If this asks how far you are, it's about your results. Answer \
+     with them as in any other answer, without quoting or describing your thoughts.";
+
+/// If that prompt was taken back in the last moment.
+pub(super) const GO_ON: &str = "You had to stop here for a new prompt, but it was taken back. Go on \
+     where you were.";
+
+/// Claude doesn't mind these words, but refuses others, such as "what you had thought". So the same goes
+/// for them as for [`NOT_DONE`].
+const LAST_THOUGHTS: &str = "Your last thoughts before the new prompt aren't there any more. This is how \
+     far you had come:";
+
+pub(super) fn is_last_thoughts(message: &UserMessage) -> bool {
+    let is_it = |part: &Part| matches!(part, Part::Text(text) if text.starts_with(LAST_THOUGHTS));
+    message.author == Author::Sepulkit && message.parts.first().is_some_and(is_it)
+}
+
+/// What a model was thinking when it had to make way, if it doesn't get to see that any more. `None` if
+/// nobody can read it.
+pub(super) fn last_thoughts<'a>(
+    replies: impl Iterator<Item = &'a AssistantMessage>,
+) -> Option<UserMessage> {
+    let parts = replies.flat_map(|reply| &reply.parts);
+    let thoughts = parts.filter_map(|part| match part {
+        AssistantPart::Thinking(text) => Some(text.trim()),
+        _ => None,
+    });
+    let thoughts = thoughts.filter(|text| !text.is_empty());
+    let thoughts = thoughts.collect::<Vec<_>>().join("\n\n");
+    (!thoughts.is_empty()).then(|| note(format!("{LAST_THOUGHTS}\n\n{thoughts}")))
+}
 
 pub(super) const CANCELLED_BY_USER: &str =
     "The user stopped this before it was finished. What's above may be incomplete.";
@@ -176,13 +215,15 @@ pub(super) fn automation_of(prompt: &UserMessage) -> Option<&str> {
     Some(id)
 }
 
+const DENIED: &str = "Not run: the user didn't allow it.";
+
 /// What they've said follows.
 const NOT_ALLOWED: &str = "Not run: the user didn't allow it. They say: ";
 
 pub(super) fn denied(message: Option<&str>) -> String {
     match message {
         Some(message) => format!("{NOT_ALLOWED}{message}"),
-        None => "Not run: the user didn't allow it.".into(),
+        None => DENIED.into(),
     }
 }
 
@@ -242,6 +283,28 @@ pub(super) const REFUSED: &str = "You declined to go on here. What you had got l
      from this conversation, so that you can go on with what follows.";
 
 pub(super) const OUTPUT_REFUSED: &str = "[Removed, because you declined to go on after this.]";
+
+/// What's left of a result that a model may have refused. If the call never ran, it still has to know that.
+pub(super) fn without_output(result: &[Part]) -> &'static str {
+    const NEVER_RAN: [&str; 8] = [
+        NOT_STARTED,
+        OVERTAKEN,
+        NOT_ANSWERED,
+        CALL_CUT_OFF,
+        DECLINED,
+        TOOL_IS_GONE,
+        APPROVAL_IS_GONE,
+        DENIED,
+    ];
+    match result {
+        [Part::Text(text)] if text.starts_with(NOT_ALLOWED) => DENIED,
+        [Part::Text(text)] => {
+            let mut texts = NEVER_RAN.into_iter();
+            texts.find(|it| it == text).unwrap_or(OUTPUT_REFUSED)
+        }
+        _ => OUTPUT_REFUSED,
+    }
+}
 
 pub(super) fn moved(from: &Path, to: &Path) -> String {
     format!(
@@ -514,6 +577,10 @@ pub(super) fn adopted_failure(problem: &str) -> String {
 /// For the log.
 pub(super) const REFUSED_AGAIN: &str =
     "The model refused again, maybe because of what it had refused before.";
+
+/// For the log.
+pub(super) const REFUSED_THOUGHT: &str =
+    "The model refused, maybe because this was about its last thought.";
 
 /// For the user.
 pub(super) fn gave_up_repeating(tool: &str, calls: u32) -> String {

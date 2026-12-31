@@ -72,6 +72,24 @@ One rule worked in every test: **keep one history and send each reply back exact
 
 Claude's thinking has no readable text unless the request sets `display: "summarized"`.
 
+## Ending a reply early
+
+Tested in December 2026, for prompts that [steer](../design.md#agent-loop). The stream was closed after a finished piece. The next request had everything that was finished by then, and a new prompt.
+
+| | If that was only a thought |
+|---|---|
+| Claude Opus 5.6 and Haiku 5.5 | Kept, also in strict mode |
+| GPT-6 Luna, GPT-5.6 Luna and Grok 4.7 | Kept |
+| MAI Code 2 and MAI Code 2 Flash | Accepted, but the server removes all thinking before a new prompt |
+| Gemini 4 Neon | Not possible. The thinking is only sealed with the first call, or at the end |
+
+- **Finished calls** are kept by all of them, with a result that says why they didn't run.
+- **Claude refuses to talk about a thought** that no answer has followed yet. "What have you worked out so far?" was refused in 6 of 6 tries with Haiku 5.5 and in the only one with Opus 5.6, with the category `reasoning_extraction`. After a whole reply with a text, it was 0 of 3. A note before the prompt that asks for results instead of thoughts was enough after a short thought: both models answered this and similar questions in 11 of 11 tries, and only "Answer only from what you've worked out so far" was still refused. A refusal costs only the input.
+- **After a long thought, that note has to be on both sides of the prompt.** With the same request of Sepulkit to Haiku 5.5, 8 of 17 were refused with the note only before the prompt, 5 of 8 with it only behind, and 0 of 16 with both.
+- **Words can take the place of a thought.** With its readable summary in a note, and without the thought itself, nothing was refused in 41 tries. But the words matter: a note that called this "what you had thought" was refused in 4 of 9. And Sonnet 5.5 refused when it got both the thought and the words for it. So any change of these notes needs a try with real models.
+- **The end of a reply** came at most 0.24 seconds after its last piece, and the next piece at most 0.03 seconds after the one before.
+- **OpenAI's `response.steer`** doesn't work. Copilot refuses it.
+
 ## Prompt caching
 
 It works on our own requests from the second call on:

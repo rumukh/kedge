@@ -418,6 +418,10 @@ pub enum NoteReason {
     /// A prompt that [steers](super::Delivery::Steer) came before the agent was done. The same goes for
     /// this one.
     Steered,
+    /// What the model was thinking when it had to [make way](crate::message::StopReason::made_way), in
+    /// words. From here on, no model gets the original of that reply any more. With both of them, Claude
+    /// takes a question about its work for one about its thoughts, and refuses.
+    LastThought,
     /// Somebody who was [consulted](super::Action::Consult) had something to say.
     Advice,
     /// The same, but it only tells the model what it can do. Users don't need to read it.

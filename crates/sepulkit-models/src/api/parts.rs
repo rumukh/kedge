@@ -3,6 +3,9 @@ use sepulkit_core::{
     model::ReplyEvent,
 };
 
+/// Besides its name and its arguments, a call has about 40 tokens with Claude, and less with others.
+const AROUND_CALL: u64 = 50;
+
 /// Collects the parts of a reply and says what to show on the way.
 ///
 /// The shown pieces add up to the parts: all text between two other things is one part, and so is
@@ -11,9 +14,53 @@ use sepulkit_core::{
 pub(super) struct Parts {
     parts: Vec<AssistantPart>,
     new_paragraph: bool,
+    /// How many there were, and how long the last one was.
+    mark: (usize, usize),
 }
 
 impl Parts {
+    /// Remembers this place, because everything until here is finished.
+    pub fn mark(&mut self) {
+        self.mark = self.place();
+    }
+
+    /// Whether nothing has come after that.
+    pub fn is_at_mark(&self) -> bool {
+        self.mark == self.place()
+    }
+
+    fn place(&self) -> (usize, usize) {
+        let length = match self.parts.last() {
+            Some(AssistantPart::Text(text) | AssistantPart::Thinking(text)) => text.len(),
+            _ => 0,
+        };
+        (self.parts.len(), length)
+    }
+
+    /// Leaves out everything that has come after that.
+    pub fn back_to_mark(&mut self) {
+        let (count, length) = self.mark;
+        self.parts.truncate(count);
+        let last = self.parts.last_mut();
+        if let Some(AssistantPart::Text(text) | AssistantPart::Thinking(text)) = last {
+            text.truncate(length);
+        }
+    }
+
+    /// Roughly how many tokens the model has written. Its thoughts don't count, because nobody can see how
+    /// long they really are.
+    pub fn tokens(&self, bytes_for_each: f64) -> u64 {
+        let of = |bytes: usize| (bytes as f64 / bytes_for_each) as u64;
+        let parts = self.parts.iter().map(|part| match part {
+            AssistantPart::Text(text) => of(text.len()),
+            AssistantPart::ToolCall(call) => {
+                AROUND_CALL + of(call.name.len() + call.arguments.len())
+            }
+            AssistantPart::Thinking(_) => 0,
+        });
+        parts.sum()
+    }
+
     /// The next piece starts a new paragraph if it goes on with the same part.
     pub fn new_paragraph(&mut self) {
         self.new_paragraph = true;
@@ -81,6 +128,13 @@ impl Parts {
         };
         if let Some(missing) = all.get(known..) {
             self.arguments(call, missing, shown);
+        }
+    }
+
+    pub fn arguments_of(&self, call: usize) -> &str {
+        match self.parts.get(call) {
+            Some(AssistantPart::ToolCall(call)) => &call.arguments,
+            _ => "",
         }
     }
 

@@ -12,7 +12,7 @@ mod simulation;
 
 pub(crate) use history::Images;
 use sepulkit_core::{
-    message::{AssistantMessage, Cost, CostUnit},
+    message::{AssistantMessage, Cost, CostUnit, Usage},
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
@@ -130,6 +130,9 @@ pub(crate) fn prepare(input: &Input) -> Result<Prepared, ModelError> {
 }
 
 /// Builds a reply from the events of one stream.
+///
+/// A reply consists of pieces: thoughts, texts and calls. If it has to
+/// [make way](sepulkit_core::model::MakeWay), it can only end between two of them.
 pub(crate) trait ReadReply: Send {
     /// Takes the data of one event, and adds what there is to show to `shown`.
     fn event(&mut self, data: &str, shown: &mut Vec<ReplyEvent>) -> Result<(), ModelError>;
@@ -139,6 +142,32 @@ pub(crate) trait ReadReply: Send {
     /// The reply, once there is [progress](Self::progress) beyond [`Progress::Writing`]. Adds what
     /// hasn't been shown yet to `shown`.
     fn finish(self: Box<Self>, shown: &mut Vec<ReplyEvent>) -> AssistantMessage;
+
+    /// How many pieces have begun.
+    fn begun(&self) -> usize;
+
+    /// After how many pieces the reply can end, so that its server takes them back without the rest.
+    /// That's as many as possible, and all of them are finished. 0 if it can't end yet.
+    fn finished(&self) -> usize;
+
+    /// The reply as far as it's [finished](Self::finished). The server hasn't said yet what it has
+    /// used, only sometimes how large the request was. So its `output` is an estimate.
+    fn make_way(self: Box<Self>) -> AssistantMessage;
+}
+
+/// Roughly how many tokens a thought had that came back sealed. Each server adds `more` characters to
+/// it, whatever its length is.
+fn sealed_tokens(characters: usize, more: usize, for_each: f64) -> u64 {
+    (characters.saturating_sub(more) as f64 / for_each) as u64
+}
+
+/// The usage of a reply that has made way. `told` is what the server has said before that.
+fn half_known(told: Option<Usage>, output: u64) -> Usage {
+    Usage {
+        output,
+        cost: None,
+        ..told.unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,11 +182,12 @@ pub(crate) enum Progress {
 
 /// Reads the reply of `model`. With `strict`, it's an error if the server had to leave out an
 /// earlier thought because something before it has changed.
-pub(crate) fn reader(api: Api, model: String, strict: bool) -> Box<dyn ReadReply> {
-    match api {
-        Api::Messages => Box::new(messages::Reader::new(model, strict)),
-        Api::Responses => Box::new(responses::Reader::new(model, strict)),
-        Api::ChatCompletions => Box::new(chat::Reader::new(model)),
+pub(crate) fn reader(model: &Model, strict: bool) -> Box<dyn ReadReply> {
+    let (id, keeps_thoughts) = (model.info.id.clone(), model.keeps_thoughts);
+    match model.endpoint.api {
+        Api::Messages => Box::new(messages::Reader::new(id, strict, keeps_thoughts)),
+        Api::Responses => Box::new(responses::Reader::new(id, strict, keeps_thoughts)),
+        Api::ChatCompletions => Box::new(chat::Reader::new(id)),
     }
 }
 
@@ -196,6 +226,7 @@ impl Bill {
         Cost {
             nanos: self.total_nano_aiu.max(0.0) as u64,
             unit: CostUnit::CopilotAiCredit,
+            is_estimate: false,
         }
     }
 }

@@ -20,11 +20,11 @@ use sepulkit_core::{
         TurnHead,
     },
     id::{ExecutionId, GrantId, PromptId, SessionId},
-    message::{AssistantPart, Cost, Part, Usage},
+    message::{AssistantPart, Cost, CostUnit, Part, Usage},
     time::Timestamp,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{
     Branch, CallHead, SessionInfo, Spent, StoreError,
@@ -692,24 +692,31 @@ pub(crate) fn read_cost(db: &Connection) -> Result<Option<Spent>, StoreError> {
     let spent = db
         .prepare_cached(
             "SELECT ifnull(usage ->> '$.cost.unit', usage ->> '$.kept.cost.unit') AS unit,
-                 total(usage ->> '$.cost.nanos'), total(usage ->> '$.kept.cost.nanos')
+                 total(usage ->> '$.cost.nanos'), total(usage ->> '$.kept.cost.nanos'),
+                 total(usage ->> '$.cost.is_estimate') > 0
              FROM turns WHERE unit IS NOT NULL
              GROUP BY unit ORDER BY max(number) DESC LIMIT 1",
         )?
         .query_row([], |row| {
             let (unit, turns, kept): (String, f64, f64) = (row.get(0)?, row.get(1)?, row.get(2)?);
-            Ok((unit, turns as u64, kept as u64))
+            Ok((unit, turns as u64, kept as u64, row.get(3)?))
         })
         .optional()?;
     // Only a newer version knows other units.
-    Ok(spent.and_then(|(unit, turns, kept)| {
-        let cost =
-            |nanos: u64| serde_json::from_value(json!({ "unit": unit, "nanos": nanos })).ok();
-        Some(Spent {
-            all: cost(turns + kept)?,
-            kept: cost(kept).filter(|_| kept > 0),
-        })
-    }))
+    Ok(
+        spent.and_then(|(unit, turns, kept, is_estimate): (_, _, _, bool)| {
+            let unit: CostUnit = serde_json::from_value(unit.into()).ok()?;
+            let cost = |nanos, is_estimate| Cost {
+                nanos,
+                unit,
+                is_estimate,
+            };
+            Some(Spent {
+                all: cost(turns + kept, is_estimate),
+                kept: (kept > 0).then(|| cost(kept, false)),
+            })
+        }),
+    )
 }
 
 /// What came after turns only to keep the conversation in the server's cache.

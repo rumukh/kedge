@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use crate::{
     disk::text_of,
-    fakes::{HALF_A_SUMMARY, flag, is_summary, trust, words_of},
+    fakes::{HALF_A_SUMMARY, flag, is_complete, is_summary, trust, words_of},
     works::Works,
     world::Time,
 };
@@ -68,6 +68,14 @@ pub struct Checks {
     step: Vec<ExecutionId>,
     /// The last reply was a refusal.
     refused: bool,
+    /// The reply that a model is writing, and whether it was told to make way.
+    writing: Option<(RequestId, bool)>,
+    /// This host has found out that these servers don't take back what's left of a reply then.
+    whole: HashSet<String>,
+    /// It thinks so of this one.
+    suspected: Option<String>,
+    /// The replies that have made way since the last complete one.
+    finished: Vec<Finished>,
     /// Every call that a tool has really run.
     executed: HashSet<ExecutionId>,
     running: HashMap<ExecutionId, bool>,
@@ -153,6 +161,16 @@ pub struct Counts {
     pub unanswered: usize,
     pub refused: usize,
     pub refused_again: usize,
+    /// Replies that have ended early for a new prompt.
+    pub made_way: usize,
+    /// Some of them although the prompt was taken back.
+    pub for_nothing: usize,
+    /// The model didn't want to go on from what was finished, or its server didn't take it.
+    pub without_thought: usize,
+    /// They came after another one, without a complete reply in between.
+    pub in_a_row: usize,
+    /// Requests that say in words what the last model was thinking.
+    pub thoughts_told: usize,
     pub too_early: usize,
     pub approvals: usize,
     pub consulted: usize,
@@ -226,6 +244,11 @@ impl Counts {
         self.unanswered += more.unanswered;
         self.refused += more.refused;
         self.refused_again += more.refused_again;
+        self.made_way += more.made_way;
+        self.for_nothing += more.for_nothing;
+        self.without_thought += more.without_thought;
+        self.in_a_row += more.in_a_row;
+        self.thoughts_told += more.thoughts_told;
         self.too_early += more.too_early;
         self.approvals += more.approvals;
         self.consulted += more.consulted;
@@ -389,6 +412,10 @@ impl Checks {
             }
             Record::TurnEnded { turn, end } => {
                 assert_eq!(self.turn.take(), Some(*turn));
+                self.writing = None;
+                if matches!(end, TurnEnd::Failed(it) if it.kind == FailureKind::Rejected) {
+                    self.suspected = None;
+                }
                 self.all_calls_have_ended();
                 let is_stop = matches!(end, TurnEnd::Stopped | TurnEnd::TakenBack);
                 assert!(is_stop || !self.has_lost_turn());
@@ -417,6 +444,9 @@ impl Checks {
                     self.counts.reminded += 1;
                     assert!(self.reminders <= MOST_REMINDERS, "it never comes to an end");
                 }
+                if *why == NoteReason::LastThought {
+                    self.lose_originals();
+                }
                 if let Some(prompt) = prompt {
                     self.starts(*prompt);
                 }
@@ -424,6 +454,18 @@ impl Checks {
             }
             Record::StretchStarted(stretch) => {
                 self.all_calls_have_ended();
+                self.lose_originals();
+                let line = |message| serde_json::to_string(message).unwrap();
+                let lines: HashSet<String> = stretch.history.iter().map(line).collect();
+                let is_there = |it: &Finished| lines.contains(&it.without_original);
+                // The rest is in the summary then.
+                let gets_smaller = matches!(
+                    stretch.why,
+                    StretchReason::Full | StretchReason::TooLong | StretchReason::Break
+                );
+                let are_all_there = gets_smaller || self.finished.iter().all(is_there);
+                assert!(are_all_there, "something finished is lost");
+                self.finished.retain(is_there);
                 if stretch.why == StretchReason::Break {
                     let is_real = self.clock_was_set || self.is_after_break(&self.model, now);
                     assert!(is_real, "there was no long break");
@@ -455,8 +497,19 @@ impl Checks {
             } => {
                 self.has_answered(*request, reply);
                 self.all_calls_have_ended();
-                self.is_ending = calls.is_empty();
+                let made_way = reply.stop.is_made_way();
+                self.is_ending = calls.is_empty() && !made_way;
                 self.refused = reply.stop == StopReason::Refusal;
+                if made_way {
+                    self.counts.made_way += 1;
+                    self.counts.for_nothing += usize::from(!self.works.is_steered());
+                    if is_kept(reply) {
+                        self.finished.push(Finished::new(reply));
+                    }
+                    self.counts.in_a_row += usize::from(self.finished.len() > 1);
+                }
+                let suspected = self.suspected.take();
+                self.whole.extend(suspected.filter(|it| *it == reply.model));
                 let planned = reply.parts.iter().filter_map(|part| match part {
                     AssistantPart::ToolCall(call) => Some(call),
                     _ => None,
@@ -478,9 +531,20 @@ impl Checks {
                 }
             }
             Record::RequestFailed { failure, .. } => {
+                self.writing = None;
                 self.counts.failed_requests += 1;
-                let is_refusal = failure.kind == FailureKind::Rejected;
-                self.counts.refused_again += usize::from(is_refusal);
+                if failure.kind == FailureKind::Rejected {
+                    if self.may_be_about_finished() {
+                        self.counts.without_thought += 1;
+                        self.lose_originals();
+                    } else {
+                        self.counts.refused_again += 1;
+                    }
+                    // That's what the server says. If only the model has refused, the loop says it.
+                    if failure.message == "Rejected" {
+                        self.suspected = self.whom.last().map(|asked| asked.0.clone());
+                    }
+                }
             }
             Record::ApprovalWanted { call, .. } => {
                 let call = self.open_call(*call);
@@ -562,18 +626,48 @@ impl Checks {
     }
 
     fn has_answered(&mut self, request: RequestId, reply: &AssistantMessage) {
+        self.writing = None;
         self.answered = self.sent.get(&request).cloned();
         (self.kept, self.has_failed) = (0, false);
-        // Only then it gets the reply back.
-        let says_something = reply.parts.iter().any(|part| match part {
-            AssistantPart::Text(text) => !text.trim().is_empty(),
-            AssistantPart::ToolCall(_) => true,
-            AssistantPart::Thinking(_) => false,
-        });
-        if let Some(last) = self.answered.as_ref().filter(|_| says_something) {
+        if is_kept(reply) && is_complete(&reply.stop) {
+            self.finished.clear();
+        }
+        if let Some(last) = self.answered.as_ref().filter(|_| is_kept(reply)) {
             // Two of the lines aren't messages.
             self.replies.push((last.lines.len() - 2, last.whom.clone()));
         }
+    }
+
+    /// The last request didn't work, maybe because of a reply in it that has made way.
+    fn may_be_about_finished(&self) -> bool {
+        let family = |model: &str| model.split('-').next().map(str::to_owned);
+        let asked = self.whom.last().and_then(|whom| family(&whom.0));
+        let mut finished = self.finished.iter();
+        finished.any(|it| it.has_original && family(&it.model) == asked)
+    }
+
+    /// From now on, models only get what people can read of the replies that have made way.
+    fn lose_originals(&mut self) {
+        for finished in &mut self.finished {
+            finished.has_original = false;
+            let requests = self.last_request.iter_mut();
+            for line in requests.flat_map(|(_, lines)| lines) {
+                if *line == finished.line {
+                    line.clone_from(&finished.without_original);
+                }
+            }
+        }
+    }
+
+    pub fn drops_reply(&mut self, id: RequestId) {
+        self.writing.take_if(|(writing, _)| *writing == id);
+    }
+
+    /// A reply has to know at once whether somebody has something new to say.
+    pub fn tells_reply(&mut self, id: RequestId, is_wanted: bool) {
+        let (writing, was_wanted) = self.writing.as_mut().expect("nobody writes anything");
+        assert_eq!((*writing, *was_wanted), (id, !is_wanted), "it knows that");
+        *was_wanted = is_wanted;
     }
 
     /// Whether the server of this model has forgotten everything.
@@ -647,6 +741,10 @@ impl Checks {
         };
         self.sent.insert(id, sent);
         let is_expensive = !self.clock_was_set && self.is_after_break(&request.model, now);
+        let mut whole = self.whole.iter().chain(&self.suspected);
+        if !is_summary(request) && !whole.any(|model| *model == request.model) {
+            self.writing = Some((id, false));
+        }
         if is_summary(request) {
             if request.history.len() > 1 {
                 assert!(!is_expensive, "everything again for a summary");
@@ -677,6 +775,11 @@ impl Checks {
         {
             assert!(lines.starts_with(before), "what was sent has changed");
         }
+        let mut are_told = false;
+        for finished in &self.finished {
+            are_told |= finished.check(&lines, &request.model);
+        }
+        self.counts.thoughts_told += usize::from(are_told);
         let everything = lines.join("\n");
         assert!(!everything.contains(HALF_A_SUMMARY));
         let summaries = everything
@@ -824,10 +927,15 @@ impl Checks {
         self.were_told.insert(call);
     }
 
-    /// If somebody has something new to say, nobody just waits for what's still running.
+    /// If somebody has something new to say, nobody just waits for what's still running, or for what the
+    /// model is writing.
     pub fn makes_way(&self) {
+        let is_steered = self.works.is_steered();
         let mut running = self.running.keys();
-        assert!(!self.works.is_steered() || running.all(|call| self.were_told.contains(call)));
+        assert!(!is_steered || running.all(|call| self.were_told.contains(call)));
+        if let Some((_, is_wanted)) = self.writing {
+            assert_eq!(is_wanted, is_steered, "the reply doesn't know it");
+        }
     }
 
     /// The agent waits for every task that does something, for what it hasn't heard yet, and for nothing
@@ -886,6 +994,9 @@ impl Checks {
     }
 
     pub fn host_died(&mut self) {
+        self.writing = None;
+        self.whole.clear();
+        self.suspected = None;
         // The next one gets to know what everything costs, and says it again.
         self.halted.clear();
         self.running.clear();
@@ -922,6 +1033,79 @@ fn first_text(parts: &[Part]) -> Option<String> {
     }
 }
 
+/// What was finished when a reply had to make way.
+struct Finished {
+    /// As it is in a request.
+    line: String,
+    without_original: String,
+    model: String,
+    /// How the first of its thoughts begins, as far as people can read it.
+    thought: Option<String>,
+    /// Models still get it as it came. Only then, they get its thoughts, too.
+    has_original: bool,
+}
+
+impl Finished {
+    fn new(reply: &AssistantMessage) -> Self {
+        let line = |reply| serde_json::to_string(&Message::Assistant(reply)).unwrap();
+        let mut thoughts = reply.parts.iter().filter_map(|part| match part {
+            AssistantPart::Thinking(text) if reply.native.is_some() => Some(text.trim()),
+            _ => None,
+        });
+        let first = thoughts.find(|text| !text.is_empty());
+        Self {
+            line: line(reply.clone()),
+            without_original: line(AssistantMessage {
+                native: None,
+                ..reply.clone()
+            }),
+            model: reply.model.clone(),
+            thought: first.map(|it| it.chars().take(60).collect()),
+            has_original: reply.native.is_some(),
+        }
+    }
+
+    /// Whoever is asked next gets all of it, either as it came or in words, but not both. Returns whether
+    /// it's in words.
+    fn check(&self, lines: &[String], model: &str) -> bool {
+        let is_told = |line: &&String| {
+            let Ok(Message::User(message)) = serde_json::from_str(line) else {
+                return false;
+            };
+            let [Part::Text(text)] = &message.parts[..] else {
+                return false;
+            };
+            // A fresh stretch cuts long ones in the middle.
+            let is_cut = text.contains("left out to save space");
+            let is_it = |thought: &String| is_cut || text.contains(thought);
+            text.starts_with("Your last thoughts before") && self.thought.iter().all(is_it)
+        };
+        let is_it = |line: &String| *line == self.line || *line == self.without_original;
+        // The ones before that are about others.
+        let start = lines.iter().rposition(is_it).map_or(2, |place| place + 1);
+        let told = lines[start..].iter().filter(is_told).count();
+        if self.has_original {
+            assert!(lines.contains(&self.line), "something finished is lost");
+            assert_eq!(told, 0, "it's there twice");
+            let can_read = self.model == model || self.thought.is_none();
+            assert!(can_read, "this model can't read it");
+            return false;
+        }
+        let is_missing = self.thought.is_some();
+        assert!(told >= usize::from(is_missing), "its thoughts are lost");
+        is_missing
+    }
+}
+/// Whether models get this reply back. A thought alone only counts if it's all that there was time for.
+fn is_kept(reply: &AssistantMessage) -> bool {
+    let says_something = reply.parts.iter().any(|part| match part {
+        AssistantPart::Text(text) => !text.trim().is_empty(),
+        AssistantPart::ToolCall(_) => true,
+        AssistantPart::Thinking(_) => false,
+    });
+    says_something || (reply.stop.is_made_way() && reply.native.is_some())
+}
+
 fn whom_of(request: &ModelRequest) -> Whom {
     (request.model.clone(), request.effort.clone())
 }
@@ -939,19 +1123,26 @@ fn lines_of(request: &ModelRequest) -> Vec<String> {
 
 /// Real servers answer 400 to anything else.
 fn accepted_by_server(request: &ModelRequest) {
-    let first = request.history.first().map(|message| &**message);
+    // Without its original, nothing is left of a thought. So a provider leaves out such a reply.
+    let is_left_out = |message: &Message| match message {
+        Message::Assistant(reply) => reply.stop.is_made_way() && !is_kept(reply),
+        _ => false,
+    };
+    let history = request.history.iter().map(|message| &**message);
+    let history: Vec<&Message> = history.filter(|it| !is_left_out(it)).collect();
+    let first = history.first();
     assert!(
         matches!(first, Some(Message::User(_))),
         "starts with {first:?}"
     );
-    let last = request.history.last().map(|message| &**message);
+    let last = history.last();
     assert!(
         !matches!(last, Some(Message::Assistant(_))),
         "ends with {last:?}"
     );
     let mut open: Vec<&str> = Vec::new();
-    for message in &request.history {
-        match &**message {
+    for message in history {
+        match message {
             Message::ToolResult(result) => {
                 assert!(!open.is_empty(), "a result without a call");
                 assert_eq!(open.remove(0), result.call_id);
@@ -963,15 +1154,12 @@ fn accepted_by_server(request: &ModelRequest) {
             }
             Message::Assistant(reply) => {
                 assert!(open.is_empty(), "a call without a result");
-                let mut says_something = false;
-                for part in &reply.parts {
-                    match part {
-                        AssistantPart::ToolCall(call) => open.push(&call.id),
-                        AssistantPart::Text(text) => says_something |= !text.trim().is_empty(),
-                        AssistantPart::Thinking(_) => {}
-                    }
-                }
-                assert!(says_something || !open.is_empty(), "an empty reply");
+                let calls = reply.parts.iter().filter_map(|part| match part {
+                    AssistantPart::ToolCall(call) => Some(call.id.as_str()),
+                    _ => None,
+                });
+                open.extend(calls);
+                assert!(is_kept(reply), "an empty reply");
             }
         }
     }

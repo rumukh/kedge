@@ -144,7 +144,8 @@ function fakeWorld() {
         );
       }
       const start = Date.now() - days * 86_400_000;
-      const all = parse(stringify(fake.costs)).map((cost) => ({ cacheCredits: 0, ...cost }));
+      const missing = { isEstimate: false, cacheCredits: 0 };
+      const all = parse(stringify(fake.costs)).map((cost) => ({ ...missing, ...cost }));
       const costs = all.filter(({ time }) => time >= start);
       return costs.sort((a, b) => b.time - a.time);
     },

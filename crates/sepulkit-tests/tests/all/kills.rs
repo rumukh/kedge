@@ -26,7 +26,7 @@ use ahp_types::state::{MessageKind, ResponsePart, ToolCallState, Turn, TurnState
 use sepulkit_link::{
     client::{HostProgram, Options, Target},
     devices::Rights,
-    extension::{self, CallEnding, CallExtra},
+    extension::{self, CallEnding, CallExtra, UsageExtra},
     remote::reach::Way,
 };
 use sepulkit_supervisor::{start::host_program, state::Version};
@@ -94,6 +94,7 @@ impl Task {
                 say: format!("This is step {step} of task {number}, in a few words."),
                 pieces: 1 + dice.below(5) as usize,
                 pause: dice.below(15),
+                makes_way: dice.percent(80),
                 ..calls(wanted)
             };
             if dice.percent(10) {
@@ -862,6 +863,13 @@ fn check(world: World, seen: &[Witness]) {
             *endings.entry(format!("{count:?}")).or_default() += 1;
         }
         *endings.entry(format!("{:?}", turn.state)).or_default() += 1;
+        // Only then, nobody says what a reply has cost.
+        let usage = turn.usage.as_ref();
+        let usage = usage.and_then(|it| extension::from_meta::<UsageExtra>(it.meta.as_ref()));
+        if usage.is_some_and(|it| it.cost.is_estimate) {
+            assert!(!is_whole, "{} has made way for nothing", task.prompt);
+            *endings.entry("made way".into()).or_default() += 1;
+        }
     }
     assert!(ledger.is_empty(), "nobody has asked for these: {ledger:?}");
     assert!(ends.is_empty(), "these weren't in the background: {ends:?}");

@@ -137,6 +137,22 @@ pub enum StopReason {
     Other(String),
 }
 
+const MADE_WAY: &str = "made_way";
+
+impl StopReason {
+    /// Something new was to come first, so the reply has ended early, between two finished pieces,
+    /// see [`MakeWay`](crate::model::MakeWay). Nobody knows what else the model wanted to say.
+    ///
+    /// It's one of the others, because a version that doesn't know it couldn't read a new variant.
+    pub fn made_way() -> Self {
+        Self::Other(MADE_WAY.into())
+    }
+
+    pub fn is_made_way(&self) -> bool {
+        matches!(self, Self::Other(why) if why == MADE_WAY)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     /// All input tokens, including the cached ones.
@@ -145,7 +161,7 @@ pub struct Usage {
     pub cache_write: u64,
     /// All output tokens, including thinking.
     pub output: u64,
-    /// What the server says the request cost.
+    /// What the server says the request cost. If it doesn't, that may be an estimate.
     pub cost: Option<Cost>,
 }
 
@@ -159,6 +175,7 @@ impl AddAssign for Usage {
             (Some(cost), Some(more)) if cost.unit == more.unit => Some(Cost {
                 nanos: cost.nanos + more.nanos,
                 unit: cost.unit,
+                is_estimate: cost.is_estimate || more.is_estimate,
             }),
             // Different units don't add up, so only the last one counts.
             (cost, more) => more.or(cost),
@@ -171,6 +188,10 @@ pub struct Cost {
     /// Billionths of one `unit`.
     pub nanos: u64,
     pub unit: CostUnit,
+    /// Nobody has said what all of it, or a part of it, really was. A server only does that when a
+    /// reply is complete, and not if it has [made way](StopReason::made_way).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_estimate: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

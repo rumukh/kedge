@@ -57,6 +57,10 @@ pub enum Action {
         /// price for nothing, so give it up.
         until: Timestamp,
     },
+    /// Somebody has something new to say, or has taken it back. So the reply to this request should make
+    /// way for that, or not any more, see [`MakeWay`](crate::model::MakeWay). Its end is reported as
+    /// usual, whatever comes of this.
+    MakeWay { id: RequestId, is_wanted: bool },
     /// Drop the reply stream of this request, or stop consulting. There's nothing to report.
     Abort { id: RequestId },
     /// Ask whoever may have something to say at this moment, such as the hooks of extensions. Report

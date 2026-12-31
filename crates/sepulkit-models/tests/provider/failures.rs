@@ -25,6 +25,12 @@ const EXAMPLES: [(Api, &str, &str); 3] = [
     ),
 ];
 
+/// How the server of this API says in the middle of a stream that something is wrong.
+pub fn problem(api: Api) -> &'static str {
+    let example = EXAMPLES.iter().find(|example| example.0 == api);
+    example.unwrap().2
+}
+
 /// The first half of a recorded stream, up to the end of an event.
 fn half(name: &str) -> &'static str {
     let all = stream(name);
@@ -54,12 +60,18 @@ async fn an_error_in_the_middle_of_a_stream_ends_it() {
     for (api, name, problem) in EXAMPLES {
         let broken = format!("{}data: {problem}\n\n{}", half(name), half(name));
         let server = Server::start([Answer::stream(&broken)]).await;
-        let stream = provider(&server.url).reply(hello(api)).await.unwrap();
+        let stream = provider(&server.url)
+            .reply(hello(api), MakeWay::default())
+            .await
+            .unwrap();
 
         let (events, end) = read(stream).await;
 
         let server = Server::start([Answer::stream(half(name))]).await;
-        let stream = provider(&server.url).reply(hello(api)).await.unwrap();
+        let stream = provider(&server.url)
+            .reply(hello(api), MakeWay::default())
+            .await
+            .unwrap();
         let (expected, _) = read(stream).await;
         assert_eq!(format!("{events:?}"), format!("{expected:?}"), "{name}");
         assert!(!events.is_empty(), "{name}");
@@ -145,7 +157,7 @@ async fn silence_has_an_end() {
 async fn dropping_the_stream_cancels_the_request() {
     let server = Server::start([Answer::stream(half("claude-tools")).then_silence()]).await;
     let mut stream = provider(&server.url)
-        .reply(hello(Api::Messages))
+        .reply(hello(Api::Messages), MakeWay::default())
         .await
         .unwrap();
     stream.next().await.unwrap().unwrap();
@@ -188,7 +200,11 @@ async fn if_the_new_token_is_refused_too_the_user_has_to_sign_in() {
     let access = Arc::new(access);
     let provider = Provider::new(Shared(access.clone()), Arc::new(TestBlobs::default())).unwrap();
 
-    let reason = provider.reply(hello(Api::Messages)).await.err().unwrap();
+    let reason = provider
+        .reply(hello(Api::Messages), MakeWay::default())
+        .await
+        .err()
+        .unwrap();
 
     assert_eq!(reason.kind, ModelErrorKind::SignInNeeded);
     assert_eq!(server.requests().len(), 2);

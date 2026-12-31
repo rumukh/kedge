@@ -1,6 +1,6 @@
 //! Everything a user does with sessions, through the real protocol and a real host.
 
-use std::{fs, path::Path};
+use std::{fs, path::Path, time::Duration};
 
 use ahp_types::{
     actions::{
@@ -606,6 +606,141 @@ async fn steering_changes_what_a_running_agent_does() {
     let ledger = rig.ledger();
     assert_eq!(ledger["first"], (1, 1), "the command came to its end");
     assert_eq!(ledger.len(), 1, "nothing else has begun: {ledger:?}");
+}
+
+/// What there is in a turn: the kind of each part, and its text.
+fn parts_of(turn: &Turn) -> Vec<(String, String)> {
+    let parts = turn.response_parts.iter().map(|part| {
+        let part = json!(part);
+        let text = |name: &str| part[name].as_str().unwrap_or_default().to_owned();
+        (text("kind"), text("content"))
+    });
+    parts.collect()
+}
+
+fn is_estimate(turn: &Turn) -> bool {
+    let usage = turn.usage.as_ref().unwrap();
+    let usage: UsageExtra = extension::from_meta(usage.meta.as_ref()).unwrap();
+    usage.cost.is_estimate
+}
+
+/// A new prompt waits for the end of what the model writes right now, and not for the end of its reply.
+/// What's finished stays, and what hasn't begun by then never comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_makes_way_between_two_finished_pieces() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let new = prompt("New", &[say("Something else, then.")]);
+    let part = |kind: &str, text: &str| (kind.to_owned(), text.to_owned());
+    let goes_on = part(
+        "systemNotification",
+        "The agent goes on with the next message.",
+    );
+    let now = PendingMessageKind::Steering;
+
+    // The model has thought, and doesn't come to an end by itself.
+    let thinks = Step {
+        think: "Let me see.".into(),
+        hang: true,
+        makes_way: true,
+        ..Step::default()
+    };
+    let old = prompt("Think", &[thinks]);
+    client.prompt(&talk, "thinks", &old).await.unwrap();
+    client
+        .until("the thought", |it| {
+            let turn = it.chat(&talk).active_turn.as_ref()?;
+            (!turn.response_parts.is_empty()).then_some(())
+        })
+        .await;
+    let sent = client.pending(&talk, now, "after the thought", &new);
+    sent.await.unwrap();
+    let turn = client.end_of(&talk, "after the thought").await;
+    assert_eq!(text(&turn), "Something else, then.");
+    assert!(!is_estimate(&turn));
+    let thought = client.end_of(&talk, "thinks").await;
+    assert!(is_complete(&thought));
+    assert_eq!(
+        parts_of(&thought),
+        [part("reasoning", "Let me see."), goes_on.clone()]
+    );
+    assert!(
+        is_estimate(&thought),
+        "the server hasn't said what it costs"
+    );
+    client
+        .until("the cost of all", |it| it.extra(&talk).cost)
+        .await;
+    assert!(client.extra(&talk).cost.unwrap().is_estimate);
+
+    // It's in the middle of a text, and wants to run something after that.
+    for is_taken_back in [false, true] {
+        let id = format!("text, taken back: {is_taken_back}");
+        let writes = Step {
+            say: "One, two.".into(),
+            pieces: 2,
+            held: Some("text".into()),
+            makes_way: true,
+            ..call("run", json!({ "id": id }))
+        };
+        rig.hold("text");
+        let old = prompt("Write", &[writes, say("Done.")]);
+        client.prompt(&talk, &id, &old).await.unwrap();
+        let written = |it: &Follower| {
+            let turn = it.chat(&talk).active_turn.as_ref()?;
+            let is_same = turn.id == id && !turn.response_parts.is_empty();
+            is_same.then(|| json!(turn.response_parts[0])["content"].clone())
+        };
+        assert_eq!(client.until("half of it", written).await, "One, ");
+        let after = format!("after the {id}");
+        let sent = client.pending(&talk, now, &after, &new);
+        sent.await.unwrap();
+        // Nothing happens in the middle of it.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let look = client.until("a look at it", written).await;
+        assert_eq!(look, "One, ");
+        if is_taken_back {
+            let action = ChatPendingMessageRemovedAction {
+                kind: now,
+                id: after.clone(),
+            };
+            let action = StateAction::ChatPendingMessageRemoved(action);
+            let removed = client.client.dispatch(&talk.chat, &action);
+            removed.await.unwrap();
+        }
+        rig.release("text");
+
+        let old = client.end_of(&talk, &id).await;
+        assert!(is_complete(&old));
+        assert_eq!(is_estimate(&old), !is_taken_back);
+        if is_taken_back {
+            assert_eq!(text(&old), "One, two.|Done.");
+            assert_eq!(rig.ledger()[&id], (1, 1));
+        } else {
+            assert_eq!(
+                parts_of(&old),
+                [part("markdown", "One, two."), goes_on.clone()]
+            );
+            assert_eq!(
+                text(&client.end_of(&talk, &after).await),
+                "Something else, then."
+            );
+            assert!(!rig.ledger().contains_key(&id), "it hadn't begun");
+        }
+    }
+
+    // Whoever comes later sees the same.
+    let before = client.chat(&talk).turns.clone();
+    rig.kill_host();
+    rig.start_host();
+    let mut client = rig.client().await;
+    client.open(&talk, None).await;
+    assert_eq!(client.chat(&talk).turns, before);
+    let turn = client
+        .ask(&talk, &prompt("Go on", &[say("All right.")]))
+        .await;
+    assert_eq!(text(&turn), "All right.");
 }
 
 /// The user says no, and the host confirms it. Then nothing happens any more that hasn't begun, not even

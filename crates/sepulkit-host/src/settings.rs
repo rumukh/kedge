@@ -428,6 +428,7 @@ mod tests {
         let price = Cost {
             nanos: 400_000,
             unit: CostUnit::CopilotAiCredit,
+            is_estimate: false,
         };
         let model = ModelInfo {
             id: "m".into(),

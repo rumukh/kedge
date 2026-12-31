@@ -7,7 +7,10 @@ use reqwest::{
     Url,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
-use sepulkit_core::model::{ModelError, ModelErrorKind, ModelInfo};
+use sepulkit_core::{
+    message::Cost,
+    model::{ModelError, ModelErrorKind, ModelInfo},
+};
 
 use crate::{api::Api, error::error};
 
@@ -39,6 +42,14 @@ pub struct Model {
     pub can_change_effort: bool,
     /// Whether a GPT can be told how to use its cache. Others refuse a request that tries to.
     pub has_cache_options: bool,
+    /// Whether the model still gets its thoughts when a new prompt follows. If it doesn't, a reply that
+    /// has to [make way](sepulkit_core::model::MakeWay) can't end after a thought alone, because
+    /// nothing would be left of it.
+    pub keeps_thoughts: bool,
+    /// What a token of a request costs if there's nothing [about a cache](ModelInfo::cache_prices), and
+    /// what one of a reply costs. `None` if nobody knows.
+    pub input_price: Option<Cost>,
+    pub output_price: Option<Cost>,
 }
 
 /// Where a model is and what has to be sent with every request, including the credential.

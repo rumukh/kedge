@@ -15,7 +15,7 @@ use sepulkit_core::{
         AssistantMessage, AssistantPart, Author, Message, Part, StopReason, ToolCall, ToolResult,
         UserMessage,
     },
-    model::{Asked, ModelInfo, ModelRequest},
+    model::{Asked, Expected, ModelInfo, ModelRequest},
 };
 use serde_json::{Value, json};
 
@@ -222,6 +222,7 @@ impl Talk {
             history: self.history.clone(),
             cache_key: "a-session".into(),
             max_output_tokens: None,
+            expected: Expected::default(),
         }
     }
 
@@ -282,6 +283,9 @@ fn model(api: Api, id: &str, efforts: &[Option<&str>]) -> Model {
         default_effort: Some(DEFAULT.into()),
         can_change_effort: true,
         has_cache_options: api == Api::Responses,
+        keeps_thoughts: true,
+        input_price: None,
+        output_price: None,
     }
 }
 

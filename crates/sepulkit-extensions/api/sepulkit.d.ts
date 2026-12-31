@@ -172,6 +172,11 @@ declare module "sepulkit" {
     /** AI credits of GitHub Copilot. */
     credits: number;
     /**
+     * Whether `credits` is partly an estimate. If the user writes something while the model is
+     * thinking, its reply ends early, and then Copilot doesn't say what it has cost.
+     */
+    isEstimate: boolean;
+    /**
      * What came on top of `credits` afterwards: while the user was away, Sepulkit has kept the
      * conversation in the model's cache, so that it costs less to go on. Mostly 0.
      */
@@ -597,8 +602,9 @@ declare module "sepulkit" {
       ): void;
       /** What a command such as `git status --short` returns. */
       run(command: string, result: { exitCode?: number; stdout?: string; stderr?: string }): void;
-      /** What `costs` has to choose from. Without `cacheCredits`, that's 0. */
-      costs?: (Omit<Cost, "cacheCredits"> & { cacheCredits?: number })[];
+      /** What `costs` has to choose from. Without `cacheCredits`, that's 0, and `isEstimate` is false. */
+      costs?: (Omit<Cost, "cacheCredits" | "isEstimate"> &
+        Partial<Pick<Cost, "cacheCredits" | "isEstimate">>)[];
       /** What the extension has sent with `prompt`. */
       readonly prompts: readonly string[];
     };

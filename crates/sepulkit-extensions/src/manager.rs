@@ -149,6 +149,8 @@ pub struct Cost {
     pub model: String,
     /// In AI credits.
     pub credits: f64,
+    /// Nobody has said what a part of that really was.
+    pub is_estimate: bool,
     /// What it has cost after that to keep the conversation in the model's cache.
     pub cache_credits: f64,
     /// Its folder.

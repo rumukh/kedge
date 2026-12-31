@@ -580,6 +580,12 @@ impl Open {
                 let asking = work::refresh(&self.host, id, request, left, reports);
                 self.asks.insert(id, asking);
             }
+            // It may just have ended.
+            Action::MakeWay { id, is_wanted } => {
+                if let Some(asking) = self.asks.get(&id) {
+                    asking.make_way(is_wanted);
+                }
+            }
             Action::Abort { id } => {
                 self.asks.remove(&id);
                 self.end_consulting();

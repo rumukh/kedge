@@ -20,8 +20,8 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use sepulkit_core::{
     blob::{BlobId, Blobs},
-    message::{Author, Message, Part, UserMessage},
-    model::{ModelProvider, ModelRequest, ReplyEvent},
+    message::{Author, Message, Part, StopReason, UserMessage},
+    model::{Expected, MakeWay, ModelProvider, ModelRequest, ReplyEvent},
 };
 use sepulkit_models::{Provider, copilot::Copilot};
 
@@ -39,25 +39,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
         author: Author::User,
         parts: vec![Part::Text(arguments.collect::<Vec<_>>().join(" "))],
     };
-    let mut reply = models
-        .reply(ModelRequest {
-            model,
-            effort: None,
-            asked: Vec::new(),
-            system: "Answer briefly.".into(),
-            tools: Arc::new([]),
-            history: vec![Arc::new(Message::User(prompt))],
-            cache_key: "example".into(),
-            max_output_tokens: None,
-        })
-        .await?;
+    let request = ModelRequest {
+        model,
+        effort: None,
+        asked: Vec::new(),
+        system: "Answer briefly.".into(),
+        tools: Arc::new([]),
+        history: vec![Arc::new(Message::User(prompt))],
+        cache_key: "example".into(),
+        max_output_tokens: None,
+        expected: Expected::default(),
+    };
+    let mut reply = models.reply(request, MakeWay::default()).await?;
     while let Some(event) = reply.next().await {
         match event? {
             ReplyEvent::Text(piece) => {
                 print!("{piece}");
                 io::stdout().flush()?;
             }
-            ReplyEvent::Finished(reply) => println!("\n\n{:?}, {:?}", reply.stop, reply.usage),
+            ReplyEvent::Finished(reply) => {
+                // Why a model refuses is only in the whole reply.
+                if reply.stop == StopReason::Refusal {
+                    print!("\n\n{:?}", reply.parts);
+                }
+                println!("\n\n{:?}, {:?}", reply.stop, reply.usage);
+            }
             _ => {}
         }
     }

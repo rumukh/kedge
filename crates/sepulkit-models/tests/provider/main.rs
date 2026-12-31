@@ -11,6 +11,7 @@ mod scenario;
 mod search;
 mod server;
 mod sign_in;
+mod way;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -28,8 +29,8 @@ use sepulkit_core::{
     blob::{BlobId, Blobs},
     message::{AssistantMessage, Author, Cost, CostUnit, Message, Part, UserMessage},
     model::{
-        Asked, CachePrices, ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest,
-        PriceStep, ReplyEvent, ReplyStream,
+        Asked, CachePrices, Expected, MakeWay, ModelError, ModelErrorKind, ModelInfo,
+        ModelProvider, ModelRequest, PriceStep, ReplyEvent, ReplyStream,
     },
     tool::ToolSpec,
 };
@@ -46,6 +47,8 @@ struct TestAccess {
     renewals: AtomicUsize,
     /// Whether the models know nothing of what came with the newer ones.
     is_old: bool,
+    has_prices: bool,
+    price_step: Option<PriceStep>,
 }
 
 impl TestAccess {
@@ -62,7 +65,18 @@ impl TestAccess {
             tokens: Mutex::new(tokens.into_iter().collect()),
             renewals: AtomicUsize::new(0),
             is_old: false,
+            has_prices: false,
+            price_step: None,
         }
+    }
+}
+
+/// The price of a token that costs this many credits for a million of them.
+fn credits(count: u64) -> Cost {
+    Cost {
+        nanos: count * 1_000,
+        unit: CostUnit::CopilotAiCredit,
+        is_estimate: false,
     }
 }
 
@@ -97,18 +111,24 @@ impl Access for TestAccess {
                     max_output_tokens: 64_000,
                     efforts: ["none", "low", "medium", "high"].map(String::from).into(),
                     accepts_images: true,
-                    price_step: None,
+                    price_step: self.price_step,
                     cache_minutes: None,
                     cache_minutes_from_start: None,
                     cache_renews: false,
                     new_effort_price: None,
-                    cache_prices: None,
+                    cache_prices: self.has_prices.then_some(CachePrices {
+                        found: credits(1),
+                        forgotten: credits(20),
+                    }),
                 },
                 endpoint: Endpoint::new(api, &self.url, headers, vec![token.into()]).unwrap(),
                 adaptive_thinking: true,
                 default_effort: Some("medium".into()),
                 can_change_effort: !self.is_old,
                 has_cache_options: api == Api::Responses && !self.is_old,
+                keeps_thoughts: !self.is_old,
+                input_price: None,
+                output_price: self.has_prices.then_some(credits(50)),
             })
         };
         Ok(APIS.map(model).to_vec())
@@ -175,6 +195,7 @@ fn request(api: Api, history: Vec<Arc<Message>>) -> ModelRequest {
         history,
         cache_key: "a-session".into(),
         max_output_tokens: None,
+        expected: Expected::default(),
     }
 }
 
@@ -203,5 +224,7 @@ async fn ask(
     provider: &Provider<TestAccess>,
     request: ModelRequest,
 ) -> Result<AssistantMessage, ModelError> {
-    read(provider.reply(request).await?).await.1
+    read(provider.reply(request, MakeWay::default()).await?)
+        .await
+        .1
 }

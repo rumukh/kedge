@@ -6,7 +6,9 @@ use std::{
 use async_trait::async_trait;
 use sepulkit_core::{
     blob::Blobs,
-    model::{ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, ReplyStream},
+    model::{
+        MakeWay, ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, ReplyStream,
+    },
 };
 use tokio::task::spawn_blocking;
 
@@ -62,12 +64,18 @@ impl<A: Access> Provider<A> {
         &self,
         model: &Arc<Model>,
         request: &Arc<ModelRequest>,
+        way: &MakeWay,
     ) -> Result<ReplyStream, Failure> {
         let id = &model.info.id;
         let plain = self.plain().contains(id);
         let prepared = self.prepare(model, request, plain).await?;
         let is_plain = prepared.plain;
-        let refused = match self.send(model, request, prepared).await {
+        let send = |prepared| {
+            let reader = reader(model, self.strict);
+            let (way, expected) = (way.clone(), request.expected);
+            self.http.ask(model, prepared, reader, way, expected)
+        };
+        let refused = match send(prepared).await {
             Err(Failure::Format(reason)) if !is_plain => reason,
             result => return result,
         };
@@ -75,7 +83,7 @@ impl<A: Access> Provider<A> {
         // go on. This isn't a second attempt at the same request, and one that's refused costs
         // nothing.
         let prepared = self.prepare(model, request, true).await?;
-        let reply = self.send(model, request, prepared).await?;
+        let reply = send(prepared).await?;
         tracing::warn!(model = id, reason = %refused, "the model knows less than expected");
         self.plain().insert(id.clone());
         Ok(reply)
@@ -115,17 +123,6 @@ impl<A: Access> Provider<A> {
             .flatten()
             .map_err(Failure::Other)
     }
-
-    async fn send(
-        &self,
-        model: &Model,
-        request: &ModelRequest,
-        prepared: Prepared,
-    ) -> Result<ReplyStream, Failure> {
-        let endpoint = &model.endpoint;
-        let reader = reader(endpoint.api, request.model.clone(), self.strict);
-        self.http.ask(endpoint, prepared, reader).await
-    }
 }
 
 #[async_trait]
@@ -135,17 +132,17 @@ impl<A: Access> ModelProvider for Provider<A> {
         Ok(models.iter().map(|model| model.info.clone()).collect())
     }
 
-    async fn reply(&self, request: ModelRequest) -> Result<ReplyStream, ModelError> {
+    async fn reply(&self, request: ModelRequest, way: MakeWay) -> Result<ReplyStream, ModelError> {
         let model = self.access.model(&request.model).await?;
         let request = Arc::new(request);
-        match self.ask(&model, &request).await {
+        match self.ask(&model, &request, &way).await {
             Ok(stream) => return Ok(stream),
             Err(Failure::Format(reason) | Failure::Other(reason)) => return Err(reason),
             Err(Failure::Credential(_)) => {}
         }
         tracing::info!("the credential was refused, asking for a new one");
         let model = self.access.renew(&model).await?;
-        self.ask(&model, &request).await.map_err(|failure| {
+        self.ask(&model, &request, &way).await.map_err(|failure| {
             let (Failure::Credential(reason) | Failure::Format(reason) | Failure::Other(reason)) =
                 failure;
             reason

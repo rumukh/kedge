@@ -5,6 +5,7 @@ use std::{sync::Arc, time::Duration};
 use async_trait::async_trait;
 use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use crate::{
     message::{AssistantMessage, Cost, Message},
@@ -20,7 +21,10 @@ pub trait ModelProvider: Send + Sync {
     ///
     /// The provider renews a refused token once by itself. It doesn't retry anything else,
     /// because the agent loop owns the only retry budget.
-    async fn reply(&self, request: ModelRequest) -> Result<ReplyStream, ModelError>;
+    ///
+    /// As long as `way` is wanted, the reply ends early where that's possible. A provider that can't
+    /// do that ignores it.
+    async fn reply(&self, request: ModelRequest, way: MakeWay) -> Result<ReplyStream, ModelError>;
 }
 
 /// Ends with exactly one [`ReplyEvent::Finished`] or with an error.
@@ -34,6 +38,34 @@ pub enum ReplyEvent {
     ToolCallStarted { id: String, name: String },
     ToolCallArguments { id: String, json: String },
     Finished(Box<AssistantMessage>),
+}
+
+/// Whether a reply should make way for something new, such as a prompt. That can change at any time,
+/// also back.
+///
+/// The model then finishes what it's writing: a thought, a text or a call. The reply ends there, with
+/// everything that's finished and with [`StopReason::made_way`]. So nothing is ever cut off in the
+/// middle. Only the provider knows where a reply can end so that the server still takes it back.
+/// Where it can't, it comes to its end as usual.
+///
+/// [`StopReason::made_way`]: crate::message::StopReason::made_way
+#[derive(Clone, Debug, Default)]
+pub struct MakeWay(Arc<watch::Sender<bool>>);
+
+impl MakeWay {
+    pub fn set(&self, is_wanted: bool) {
+        self.0.send_replace(is_wanted);
+    }
+
+    pub fn is_wanted(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Returns when that isn't the same any more.
+    pub async fn changes_from(&self, was_wanted: bool) {
+        // It can't be closed, because this holds it open.
+        _ = self.0.subscribe().wait_for(|it| *it != was_wanted).await;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -55,6 +87,18 @@ pub struct ModelRequest {
     /// The same for all requests of a conversation, so that they reach the same prompt cache.
     pub cache_key: String,
     pub max_output_tokens: Option<u32>,
+    /// Isn't sent.
+    pub expected: Expected,
+}
+
+/// How large a request probably is, in tokens. A server says that at the end of a reply. If the reply
+/// has [made way](MakeWay), that never comes, and then this helps to estimate what it has cost.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Expected {
+    /// All input tokens, including the cached ones.
+    pub input: u64,
+    /// What the server probably finds in its cache.
+    pub cached: u64,
 }
 
 /// See [`ModelRequest::asked`].

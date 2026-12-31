@@ -9,7 +9,11 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::Notify,
+    select,
+    sync::{
+        Notify,
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    },
 };
 
 use super::logs;
@@ -54,6 +58,8 @@ pub struct Answer {
 
 enum Step {
     Send(Vec<u8>),
+    /// Whatever the test says, until its sender is gone. Nothing ends the connection in the middle.
+    Live(UnboundedReceiver<String>),
     /// Says nothing more until the client gives up.
     Silence,
     /// Ends the connection in the middle of the answer.
@@ -76,6 +82,16 @@ impl Answer {
             steps: pieces.map(|piece| Step::Send(piece.to_vec())).collect(),
             ..Self::new(200, "text/event-stream", "")
         }
+    }
+
+    /// A stream that the test sends while somebody reads it. It ends when the sender is gone.
+    pub fn live() -> (UnboundedSender<String>, Self) {
+        let (sender, pieces) = unbounded_channel();
+        let answer = Self {
+            steps: vec![Step::Live(pieces)],
+            ..Self::new(200, "text/event-stream", "")
+        };
+        (sender, answer)
     }
 
     pub fn with_header(mut self, name: &str, value: &str) -> Self {
@@ -127,7 +143,8 @@ impl Server {
         self.shared.requests.lock().unwrap().clone()
     }
 
-    /// Waits until a client has closed its connection during [`Answer::then_silence`].
+    /// Waits until a client has closed its connection during [`Answer::then_silence`] or
+    /// [`Answer::live`].
     pub async fn client_gone(&self) {
         let gone = self.shared.client_gone.notified();
         tokio::time::timeout(Duration::from_secs(20), gone)
@@ -173,20 +190,35 @@ async fn serve(mut client: TcpStream, shared: Arc<Shared>) {
     for step in answer.steps {
         match step {
             Step::Send(bytes) if bytes.is_empty() => {}
+            // Fails if the client has seen enough.
             Step::Send(bytes) => {
-                let mut chunk = format!("{:x}\r\n", bytes.len()).into_bytes();
-                chunk.extend(bytes);
-                chunk.extend(b"\r\n");
-                // Fails if the client has seen enough.
-                if client.write_all(&chunk).await.is_err() {
+                if client.write_all(&chunk(&bytes)).await.is_err() {
                     return;
                 }
             }
+            Step::Live(mut pieces) => loop {
+                let piece = select! {
+                    piece = pieces.recv() => piece,
+                    () = wait_for_end(&mut client, &shared) => return,
+                };
+                let Some(piece) = piece else { break };
+                if piece.is_empty() {
+                    return;
+                }
+                if client.write_all(&chunk(piece.as_bytes())).await.is_err() {
+                    return;
+                }
+            },
             Step::Silence => return wait_for_end(&mut client, &shared).await,
             Step::Break => return,
         }
     }
     let _ = client.write_all(b"0\r\n\r\n").await;
+}
+
+fn chunk(bytes: &[u8]) -> Vec<u8> {
+    let start = format!("{:x}\r\n", bytes.len());
+    [start.as_bytes(), bytes, b"\r\n"].concat()
 }
 
 async fn wait_for_end(client: &mut TcpStream, shared: &Shared) {

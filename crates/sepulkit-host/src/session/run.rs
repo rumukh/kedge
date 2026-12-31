@@ -160,8 +160,24 @@ impl Phase {
     }
 }
 
-fn nanos(usage: &Usage) -> u64 {
-    usage.cost.map_or(0, |cost| cost.nanos)
+impl Cost {
+    /// What this turn has cost until now, in this session.
+    fn new(session: SessionId, turn: PromptId, usage: &Usage) -> Self {
+        Self {
+            session,
+            turn,
+            cost: usage.cost.map_or(0, |cost| cost.nanos),
+            is_estimate: usage.cost.is_some_and(|cost| cost.is_estimate),
+        }
+    }
+
+    fn into_news(self) -> News {
+        News::Cost {
+            turn: self.turn,
+            cost: self.cost,
+            is_estimate: self.is_estimate,
+        }
+    }
 }
 
 /// What an automation has to know about a session, or about the agent that sets it up.
@@ -515,8 +531,8 @@ impl Open {
             let (costs, limit) = self.look_at_limit(work);
             // The automation hears this before anything else. Otherwise, it would think that somebody has
             // raised a limit that it doesn't know to be reached.
-            for Cost { turn, cost, .. } in costs {
-                self.tell(work, News::Cost { turn, cost });
+            for cost in costs {
+                self.tell(work, cost.into_news());
             }
             if let Some(limit) = limit {
                 self.halt(work, limit);
@@ -623,9 +639,7 @@ impl Open {
             Ok(costs) => costs.into_iter(),
             Err(error) => return vec![self.trouble(&error)],
         };
-        let costs: Vec<News> = costs
-            .map(|Cost { turn, cost, .. }| News::Cost { turn, cost })
-            .collect();
+        let costs: Vec<News> = costs.map(Cost::into_news).collect();
         let news = match self.has_prompt(work) && !costs.is_empty() {
             true => self.news_of(work, phase),
             // It has begun in another session, or it was never here.
@@ -851,14 +865,8 @@ impl Open {
         let Some(work) = self.work else { return };
         match event {
             Event::UsageChanged { turn, usage } => {
-                let (turn, cost) = (*turn, nanos(usage));
-                self.tell(work, News::Cost { turn, cost });
-                let session = self.id;
-                let cost = Cost {
-                    session,
-                    turn,
-                    cost,
-                };
+                let cost = Cost::new(self.id, *turn, usage);
+                self.tell(work, cost.clone().into_news());
                 self.new_cost = Some((work, cost));
             }
             // Somebody has taken it up again after a failure.
@@ -979,11 +987,7 @@ pub fn costs_of(
     work: PromptId,
 ) -> Result<Vec<Cost>, StoreError> {
     let turns = turns_of(&store.read(session)?, work)?.into_iter();
-    let costs = turns.map(|head| Cost {
-        session,
-        turn: head.id,
-        cost: nanos(&head.usage),
-    });
+    let costs = turns.map(|head| Cost::new(session, head.id, &head.usage));
     Ok(costs.collect())
 }
 
