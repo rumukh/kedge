@@ -25,7 +25,10 @@ use sepulkit_core::{
         AssistantMessage, AssistantPart, Author, Message, Part, StopReason, ToolCall, ToolResult,
         UserMessage,
     },
-    model::{Asked, ModelError, ModelErrorKind, ModelProvider, ModelRequest, ReplyEvent},
+    model::{
+        Asked, Expected, MakeWay, ModelError, ModelErrorKind, ModelProvider, ModelRequest,
+        ReplyEvent,
+    },
     tool::ToolSpec,
 };
 use sepulkit_models::{
@@ -126,6 +129,8 @@ struct Task {
     /// What the agent loop would say.
     asked: Vec<Asked>,
     replies: Vec<AssistantMessage>,
+    /// Somebody has something new to say, so a reply only comes until the end of its first piece.
+    makes_way: bool,
 }
 
 impl Task {
@@ -145,6 +150,7 @@ impl Task {
             history: vec![says(prompt)],
             asked: Vec::new(),
             replies: Vec::new(),
+            makes_way: false,
         }
     }
 
@@ -160,9 +166,12 @@ impl Task {
             history: serde_json::from_str(&saved).unwrap(),
             cache_key: self.run.clone(),
             max_output_tokens: None,
+            expected: Expected::default(),
         };
         let start = Instant::now();
-        let mut stream = self.provider.reply(request).await?;
+        let way = MakeWay::default();
+        way.set(self.makes_way);
+        let mut stream = self.provider.reply(request, way).await?;
         let mut first = Duration::ZERO;
         loop {
             let event = stream.next().await.unwrap()?;
@@ -296,7 +305,7 @@ async fn every_model_finishes_a_task_with_its_cache() {
     }
 }
 
-/// Models that can do everything that the next two tests need. Not those from before Claude 5.5 and
+/// Models that can do everything that the next three tests need. Not those from before Claude 5.5 and
 /// GPT-6, and neither MAI, Grok nor Gemini.
 fn newer_choices() -> Vec<Choice> {
     let models = env::var("SEPULKIT_LIVE_MODELS");
@@ -371,6 +380,42 @@ async fn another_model_in_between_keeps_the_cache() {
         task.step(&choice).await;
 
         check_cache(&choice.model, &task.replies);
+    }
+}
+
+/// The strict mode notices if the next request loses what the model has thought until then.
+#[tokio::test]
+#[ignore = "costs AI credits"]
+async fn a_reply_makes_way_for_a_new_prompt() {
+    // A short text could be complete before the reply has to end, and then it stays.
+    let question = "Which numbers from 40 to 90 are the product of exactly two different primes? \
+                    Check every number first. Then write 50 words about each of those that are.";
+    for mut choice in newer_choices() {
+        choice.effort.get_or_insert_with(|| "high".into());
+        let mut task = Task::new(question);
+        task.system = "Answer briefly.".into();
+        task.makes_way = true;
+        task.step(&choice).await;
+        let reply = &task.replies[0];
+        println!("{}: {:?}", choice.model, reply.usage);
+        assert!(
+            reply.stop.is_made_way(),
+            "{}: {:?}",
+            choice.model,
+            reply.stop
+        );
+        let is_thought = |part: &AssistantPart| matches!(part, AssistantPart::Thinking(_));
+        assert!(reply.parts.iter().all(is_thought), "{:?}", reply.parts);
+        assert!(reply.usage.unwrap().cost.unwrap().is_estimate);
+
+        task.makes_way = false;
+        let new = "Wait, only the numbers up to 50 matter. Which of those is it?";
+        task.history.push(says(new));
+        let text = task.step(&choice).await.unwrap();
+
+        println!("{}: {text}", choice.model);
+        assert!(text.contains("46"), "{text}");
+        assert_eq!(task.replies[1].stop, StopReason::EndTurn);
     }
 }
 

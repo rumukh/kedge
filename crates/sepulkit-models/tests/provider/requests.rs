@@ -79,7 +79,7 @@ async fn get(
 }
 
 async fn send(provider: &Provider<TestAccess>, request: ModelRequest) {
-    let failed = provider.reply(request).await;
+    let failed = provider.reply(request, MakeWay::default()).await;
     assert_eq!(failed.err().unwrap().kind, ModelErrorKind::Unavailable);
 }
 
@@ -197,7 +197,7 @@ async fn asking_for_a_single_token_changes_nothing_else() {
             max_output_tokens,
             ..request(Api::Messages, conversation())
         };
-        assert!(provider.reply(request).await.is_err());
+        assert!(provider.reply(request, MakeWay::default()).await.is_err());
     }
     let bodies = server.requests().into_iter();
     let bodies: Vec<_> = bodies
@@ -506,7 +506,7 @@ async fn a_picture_that_cannot_be_read_right_now_is_an_error() {
     }))];
     let provider = Provider::new(TestAccess::new("http://127.0.0.1:1"), blobs()).unwrap();
     let reason = provider
-        .reply(request(Api::Messages, history))
+        .reply(request(Api::Messages, history), MakeWay::default())
         .await
         .err()
         .unwrap();

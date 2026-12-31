@@ -1,6 +1,6 @@
 //! Sends requests and reads the streams that come back.
 
-use std::{collections::VecDeque, error::Error, time::Duration};
+use std::{collections::VecDeque, error::Error, future::pending, sync::Arc, time::Duration};
 
 use futures_util::{StreamExt, stream};
 use reqwest::{
@@ -8,13 +8,20 @@ use reqwest::{
     header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue},
     redirect::Policy,
 };
-use sepulkit_core::model::{ModelError, ModelErrorKind, ReplyEvent, ReplyStream};
-use tokio::time::{Instant, timeout_at};
+use sepulkit_core::{
+    message::AssistantMessage,
+    model::{Expected, MakeWay, ModelError, ModelErrorKind, ReplyEvent, ReplyStream},
+};
+use tokio::{
+    select,
+    time::{Instant, sleep_until, timeout_at},
+};
 
 use crate::{
-    access::Endpoint,
+    access::{Endpoint, Model},
     api::{Api, Prepared, Progress, ReadReply},
     error::{Complaint, error, retry_after, shorten},
+    estimate,
     sse::Decoder,
 };
 
@@ -32,6 +39,12 @@ pub struct Limits {
     pub first_byte: Duration,
     /// Between two pieces of a reply. In tests with the highest effort it was up to 4 seconds.
     pub silence: Duration,
+    /// How long to go on reading when a reply that has to [make way](MakeWay) could end.
+    ///
+    /// If that was its last piece, the server says so in this time, and also what the reply has cost. In
+    /// tests, that took up to 0.24 seconds. And Copilot sometimes sends everything at once that a GPT
+    /// has thought, so more of it may already be finished.
+    pub more: Duration,
 }
 
 impl Default for Limits {
@@ -40,6 +53,7 @@ impl Default for Limits {
             connect: Duration::from_secs(20),
             first_byte: Duration::from_secs(300),
             silence: Duration::from_secs(180),
+            more: Duration::from_millis(300),
         }
     }
 }
@@ -92,10 +106,13 @@ impl Http {
     /// Sends a request. `reader` turns the events of the answer into a reply.
     pub async fn ask(
         &self,
-        endpoint: &Endpoint,
+        model: &Arc<Model>,
         prepared: Prepared,
         reader: Box<dyn ReadReply>,
+        way: MakeWay,
+        expected: Expected,
     ) -> Result<ReplyStream, Failure> {
+        let endpoint = &model.endpoint;
         let mut request = self
             .client
             .post(endpoint.url.clone())
@@ -135,12 +152,16 @@ impl Http {
         }
         let reading = Reading {
             response,
-            endpoint: endpoint.clone(),
+            model: model.clone(),
             decoder: Decoder::default(),
             reader: Some(reader),
             ready: VecDeque::new(),
             next_byte: first_byte,
-            silence: self.limits.silence,
+            limits: self.limits,
+            way,
+            ending: None,
+            held: Vec::new(),
+            expected,
         };
         Ok(stream::unfold(reading, |mut reading| async {
             Some((reading.next().await?, reading))
@@ -163,14 +184,28 @@ const CHANGED_EFFORT: &str = "mid-conversation-output-config-2026-07-01";
 /// A reply on its way. Dropping it cancels the request.
 struct Reading {
     response: Response,
-    endpoint: Endpoint,
+    model: Arc<Model>,
     decoder: Decoder,
     /// There's none after the end.
     reader: Option<Box<dyn ReadReply>>,
     ready: VecDeque<Result<ReplyEvent, ModelError>>,
     /// When the next byte has to be here.
     next_byte: Instant,
-    silence: Duration,
+    limits: Limits,
+    way: MakeWay,
+    /// Only there as long as the reply has to make way.
+    ending: Option<Ending>,
+    /// What there is to show of a piece that may be left out.
+    held: Vec<ReplyEvent>,
+    expected: Expected,
+}
+
+/// How a reply ends that has to make way.
+struct Ending {
+    /// So many pieces had begun when somebody wanted that. All of them get finished.
+    pieces: usize,
+    /// They are. The reply ends at this time, with everything that's finished by then.
+    at: Option<Instant>,
 }
 
 impl Reading {
@@ -186,40 +221,67 @@ impl Reading {
 
     /// Reads the next bytes, or finishes the reply.
     async fn go_on(&mut self, mut reader: Box<dyn ReadReply>) {
-        let mut shown = Vec::new();
         let more = match reader.progress() {
             Progress::Ended => Ok(false),
-            Progress::Writing | Progress::Complete => self.read(&mut *reader, &mut shown).await,
+            Progress::Writing | Progress::Complete => self.read(&mut *reader).await,
         };
+        // Maybe the last bytes had both, the end of a piece and what went wrong after that.
+        let ending = self.ending.as_ref();
+        let can_end = ending.is_some_and(|ending| reader.finished() >= ending.pieces);
         let end = match more {
             Ok(true) => {
                 self.reader = Some(reader);
-                None
+                return;
             }
             // Whatever happens after the end of a reply, it has been paid for.
             _ if reader.progress() != Progress::Writing => {
-                let reply = Box::new(reader.finish(&mut shown));
-                Some(Ok(ReplyEvent::Finished(reply)))
+                let reply = Box::new(reader.finish(&mut self.held));
+                Ok(ReplyEvent::Finished(reply))
+            }
+            // The same goes for everything that's finished.
+            _ if can_end => {
+                self.held.clear();
+                Ok(ReplyEvent::Finished(Box::new(self.make_way(reader))))
             }
             Ok(false) => {
                 let reason = "The reply broke off before it was complete.";
-                Some(Err(error(ModelErrorKind::Connection, reason)))
+                Err(error(ModelErrorKind::Connection, reason))
             }
-            Err(reason) => Some(Err(presentable(reason, &self.endpoint))),
+            Err(reason) => Err(presentable(reason, &self.model.endpoint)),
         };
-        self.ready.extend(shown.into_iter().map(Ok));
-        self.ready.extend(end);
+        self.show_held();
+        self.ready.push_back(end);
     }
 
-    /// Reads the next bytes. Returns false if there are no more.
-    async fn read(
-        &mut self,
-        reader: &mut dyn ReadReply,
-        shown: &mut Vec<ReplyEvent>,
-    ) -> Result<bool, ModelError> {
-        let chunk = timeout_at(self.next_byte, self.response.chunk())
-            .await
-            .map_err(|_| silent("fell silent", self.silence))?
+    fn make_way(&self, reader: Box<dyn ReadReply>) -> AssistantMessage {
+        let reply = reader.make_way();
+        tracing::debug!(model = reply.model, "a reply has made way");
+        let told = reply.usage.unwrap_or_default();
+        AssistantMessage {
+            usage: Some(estimate::complete(told, self.expected, &self.model)),
+            ..reply
+        }
+    }
+
+    /// Reads the next bytes, or looks what's wanted now. Returns false if there's nothing more to wait
+    /// for.
+    async fn read(&mut self, reader: &mut dyn ReadReply) -> Result<bool, ModelError> {
+        self.look_at_way(reader);
+        if !self.ready.is_empty() {
+            return Ok(true);
+        }
+        let is_writing = reader.progress() == Progress::Writing;
+        let ending = self.ending.as_ref();
+        let end = ending.and_then(|ending| ending.at).filter(|_| is_writing);
+        let chunk = select! {
+            // Whatever has arrived by then still counts, also if nobody has had the time to look at it.
+            biased;
+            () = self.way.changes_from(ending.is_some()) => return Ok(true),
+            chunk = timeout_at(self.next_byte, self.response.chunk()) => chunk,
+            () = until(end) => return Ok(false),
+        };
+        let chunk = chunk
+            .map_err(|_| silent("fell silent", self.limits.silence))?
             .map_err(|reason| connection(&reason, "The connection to the model broke"))?;
         let Some(chunk) = chunk else {
             return Ok(false);
@@ -232,14 +294,54 @@ impl Reading {
             )
         })?;
         for event in events {
-            reader.event(&event, shown)?;
+            reader.event(&event, &mut self.held)?;
+            if self.stays(reader) {
+                self.show_held();
+            }
         }
         let limit = match reader.progress() {
-            Progress::Writing => self.silence,
+            Progress::Writing => self.limits.silence,
             Progress::Complete | Progress::Ended => REST,
         };
         self.next_byte = Instant::now() + limit;
         Ok(true)
+    }
+
+    /// Somebody may want the reply to make way, or not any more.
+    fn look_at_way(&mut self, reader: &dyn ReadReply) {
+        if !self.way.is_wanted() {
+            self.ending = None;
+            return self.show_held();
+        }
+        let ending = self.ending.get_or_insert_with(|| Ending {
+            pieces: reader.begun().max(1),
+            at: None,
+        });
+        if reader.finished() >= ending.pieces {
+            ending
+                .at
+                .get_or_insert_with(|| Instant::now() + self.limits.more);
+        }
+    }
+
+    /// Whether everything that has arrived will be a part of the reply.
+    fn stays(&self, reader: &dyn ReadReply) -> bool {
+        let Some(ending) = &self.ending else {
+            return true;
+        };
+        let finished = reader.finished();
+        finished < ending.pieces || finished == reader.begun()
+    }
+
+    fn show_held(&mut self) {
+        self.ready.extend(self.held.drain(..).map(Ok));
+    }
+}
+
+async fn until(time: Option<Instant>) {
+    match time {
+        Some(time) => sleep_until(time).await,
+        None => pending().await,
     }
 }
 

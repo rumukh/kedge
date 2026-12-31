@@ -1140,11 +1140,23 @@ pub struct Cost {
     pub nanos: u64,
     /// For example `copilot_ai_credit`.
     pub unit: String,
+    /// Nobody has said what all of it, or a part of it, really was. That's so if a reply had to end
+    /// early for a new message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_estimate: bool,
 }
 
 impl Cost {
-    /// `1.3 credits`
+    /// `1.3 credits`, or `about 1.3 credits` if that's an estimate.
     pub fn words(&self) -> String {
+        let amount = self.amount();
+        match self.is_estimate {
+            true => format!("about {amount}"),
+            false => amount,
+        }
+    }
+
+    fn amount(&self) -> String {
         let (one, many) = match &*self.unit {
             "copilot_ai_credit" => ("credit", "credits"),
             other => (other, other),

@@ -1,6 +1,9 @@
 //! OpenAI Responses (`/responses`).
 
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use sepulkit_core::{
     message::{AssistantMessage, AssistantPart, Cost, NativeReply, StopReason, Usage},
@@ -15,9 +18,11 @@ use serde_json::{
 use super::{
     Api, Bill, Input, Progress, ReadReply, Sorted, Transformation, check_thoughts,
     effort::Efforts,
+    half_known,
     history::{Entry, ImageUrl, Piece, entries, note},
     lenient, parse,
     parts::Parts,
+    sealed_tokens,
 };
 use crate::error::Complaint;
 
@@ -350,11 +355,25 @@ struct Written {
     refusal: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct Sealed<'a> {
+    #[serde(borrow)]
+    encrypted_content: Option<Cow<'a, str>>,
+}
+
 pub(super) struct Reader {
     model: String,
     strict: bool,
+    /// See [`Model::keeps_thoughts`](crate::Model::keeps_thoughts).
+    keeps_thoughts: bool,
+    begun: BTreeSet<u64>,
     /// The complete items as they came.
     items: BTreeMap<u64, Box<RawValue>>,
+    /// Whether one of them is more than a thought.
+    has_content: bool,
+    /// How many there were when all that had begun were complete, and whether one of them was more
+    /// than a thought. That's marked in `parts`.
+    complete: (usize, bool),
     /// The items of which something was shown. For a call, its number among the parts.
     shown: BTreeMap<u64, Option<usize>>,
     parts: Parts,
@@ -365,11 +384,15 @@ pub(super) struct Reader {
 }
 
 impl Reader {
-    pub fn new(model: String, strict: bool) -> Self {
+    pub fn new(model: String, strict: bool, keeps_thoughts: bool) -> Self {
         Self {
             model,
             strict,
+            keeps_thoughts,
+            begun: BTreeSet::new(),
             items: BTreeMap::new(),
+            has_content: false,
+            complete: (0, false),
             shown: BTreeMap::new(),
             parts: Parts::default(),
             refused: false,
@@ -380,11 +403,13 @@ impl Reader {
     }
 
     fn text(&mut self, item: u64, piece: &str, shown: &mut Vec<ReplyEvent>) {
+        self.begun.insert(item);
         self.shown.entry(item).or_default();
         self.parts.text(piece, shown);
     }
 
     fn thinking(&mut self, item: u64, piece: &str, shown: &mut Vec<ReplyEvent>) {
+        self.begun.insert(item);
         self.shown.entry(item).or_default();
         self.parts.thinking(piece, shown);
     }
@@ -399,6 +424,7 @@ impl Reader {
     }
 
     fn started(&mut self, index: u64, item: &RawValue, shown: &mut Vec<ReplyEvent>) {
+        self.begun.insert(index);
         self.parts.new_paragraph();
         if let Ok(known) = serde_json::from_str::<Known>(item.get())
             && known.r#type == "function_call"
@@ -441,7 +467,13 @@ impl Reader {
             "message" | "reasoning" => {}
             other => tracing::debug!(item = other, "unknown item"),
         }
+        self.has_content |= known.r#type != "reasoning";
         self.items.insert(index, item);
+        self.begun.insert(index);
+        if self.items.len() == self.begun.len() {
+            self.complete = (self.items.len(), self.has_content);
+            self.parts.mark();
+        }
         Ok(())
     }
 
@@ -550,15 +582,10 @@ impl ReadReply for Reader {
                 items.entry(index).or_insert(item);
             }
         }
-        let items: Vec<_> = items.into_values().collect();
-        let body = to_raw_value(&items).ok();
         AssistantMessage {
             model: self.model,
             parts,
-            native: body.map(|body| NativeReply {
-                api: Api::Responses.name().into(),
-                body: body.into(),
-            }),
+            native: native(items.into_values()),
             stop: self.stop.unwrap_or(StopReason::EndTurn),
             // Copilot sometimes sends none if the output limit was reached.
             usage: self.usage.map(|usage| {
@@ -573,4 +600,47 @@ impl ReadReply for Reader {
             }),
         }
     }
+
+    fn begun(&self) -> usize {
+        self.begun.len()
+    }
+
+    fn finished(&self) -> usize {
+        match self.complete {
+            (count, has_content) if has_content || self.keeps_thoughts => count,
+            _ => 0,
+        }
+    }
+
+    fn make_way(mut self: Box<Self>) -> AssistantMessage {
+        self.parts.back_to_mark();
+        let items: Vec<_> = self.items.into_values().take(self.complete.0).collect();
+        // Grok adds nothing to a thought.
+        let (more, for_each) = match self.model.starts_with("grok") {
+            true => (0, 3.6),
+            false => (7_200, 19.5),
+        };
+        let thoughts = items.iter().filter_map(|item| {
+            let thought: Sealed = serde_json::from_str(item.get()).ok()?;
+            let characters = thought.encrypted_content?.len();
+            Some(sealed_tokens(characters, more, for_each))
+        });
+        let output = thoughts.sum::<u64>() + self.parts.tokens(3.6);
+        AssistantMessage {
+            model: self.model,
+            parts: self.parts.finish(&mut Vec::new()),
+            native: native(items),
+            stop: StopReason::made_way(),
+            usage: Some(half_known(None, output)),
+        }
+    }
+}
+
+fn native(items: impl IntoIterator<Item = Box<RawValue>>) -> Option<NativeReply> {
+    let items: Vec<_> = items.into_iter().collect();
+    let body = to_raw_value(&items).ok()?;
+    Some(NativeReply {
+        api: Api::Responses.name().into(),
+        body: body.into(),
+    })
 }

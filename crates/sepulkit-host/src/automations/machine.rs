@@ -203,6 +203,9 @@ pub struct Automation {
     /// In billionths of a credit.
     #[serde(default)]
     pub costs: BTreeMap<Date, u64>,
+    /// On these days, a part of that was an estimate.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub estimated: BTreeSet<Date>,
     /// Where its runs come from, if an agent has set it up without a question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain: Option<Chain>,
@@ -313,6 +316,9 @@ pub struct Run {
     /// In billionths of a credit, all of them together.
     #[serde(default)]
     pub cost: u64,
+    /// A part of that is an estimate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_estimate: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub costs: Vec<Cost>,
     /// When to try again what didn't work.
@@ -367,6 +373,8 @@ pub struct Cost {
     pub session: SessionId,
     pub turn: PromptId,
     pub cost: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_estimate: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -580,7 +588,11 @@ pub enum News {
     /// somebody asks again in a while. The text is for the user, if that lasts too long.
     Trouble(String),
     /// What this turn has cost until now, all in all.
-    Cost { turn: PromptId, cost: u64 },
+    Cost {
+        turn: PromptId,
+        cost: u64,
+        is_estimate: bool,
+    },
     /// Whether something still goes on there without the run. It comes right before the end, and once more
     /// if it isn't so any more. From another session than its own, this is all that counts, apart from the
     /// costs. See [`Run::leaves`] and [`Run::helpers`].
@@ -671,10 +683,15 @@ impl Machine {
                         session,
                         turn,
                         cost,
+                        is_estimate,
                     },
                 ) in costs
                 {
-                    let news = News::Cost { turn, cost };
+                    let news = News::Cost {
+                        turn,
+                        cost,
+                        is_estimate,
+                    };
                     self.hear(now, run, Some(session), news, &mut actions);
                 }
                 self.all.iter().for_each(|it| it.go_on(&mut actions));
@@ -777,12 +794,19 @@ impl Machine {
     ) {
         let found = self.all.iter_mut().find(|it| it.run(run).is_some());
         let Some(it) = found else { return };
+        let is_estimate = matches!(
+            news,
+            News::Cost {
+                is_estimate: true,
+                ..
+            }
+        );
         let cost = |it: &Automation| it.run(run).map_or(0, |run| run.cost);
         let before = cost(it);
         it.hear(now, run, from, news, actions);
         let more = cost(it) - before;
         if let Some(payer) = it.payer.clone().filter(|_| more > 0) {
-            self.charge(now, &payer, more);
+            self.charge(now, &payer, more, is_estimate);
         }
     }
 
@@ -865,12 +889,14 @@ impl Machine {
     }
 
     /// Something that this run has set up has cost so much more.
-    fn charge(&mut self, now: Timestamp, payer: &Payer, more: u64) {
+    fn charge(&mut self, now: Timestamp, payer: &Payer, more: u64, is_estimate: bool) {
         if let Some(it) = self.all.iter_mut().find(|it| it.id == payer.automation) {
-            it.pay(now, more);
+            it.pay(now, more, is_estimate);
             let mut runs = it.runs.iter_mut();
-            let run = runs.find(|run| run.id == payer.run);
-            run.into_iter().for_each(|run| run.cost += more);
+            if let Some(run) = runs.find(|run| run.id == payer.run) {
+                run.cost += more;
+                run.is_estimate |= is_estimate;
+            }
         }
     }
 
@@ -947,6 +973,7 @@ impl Machine {
             look: None,
             runs: VecDeque::new(),
             costs: BTreeMap::new(),
+            estimated: BTreeSet::new(),
             chain: new.chain,
             allow_all: InRuns::default(),
             needs_trust: new.needs_trust,
@@ -1439,6 +1466,7 @@ impl Automation {
             printed,
             missing: None,
             cost: 0,
+            is_estimate: false,
             costs: Vec::new(),
             again: None,
             trouble_since: None,
@@ -1651,12 +1679,17 @@ impl Automation {
         let home = run.home();
         let from = from.unwrap_or(home);
         match news {
-            News::Cost { turn, cost } => {
+            News::Cost {
+                turn,
+                cost,
+                is_estimate,
+            } => {
                 let session = from;
                 let cost = Cost {
                     session,
                     turn,
                     cost,
+                    is_estimate,
                 };
                 return self.count(now, id, cost, from == home, actions);
             }
@@ -1851,11 +1884,16 @@ impl Automation {
         let known = known.find(|it| (it.session, it.turn) == (new.session, new.turn));
         let before = known.as_ref().map_or(0, |known| known.cost);
         let more = new.cost.saturating_sub(before);
+        let is_estimate = new.is_estimate;
         match known {
-            Some(known) => known.cost += more,
+            Some(known) => {
+                known.cost += more;
+                known.is_estimate |= is_estimate;
+            }
             None => run.costs.push(new),
         }
         run.cost += more;
+        run.is_estimate |= is_estimate;
         if is_home {
             run.stuck_since = None;
             if more > 0 {
@@ -1868,7 +1906,7 @@ impl Automation {
                 }
             }
         }
-        self.pay(now, more);
+        self.pay(now, more, is_estimate);
         let is_under_way = self.run(id).is_some_and(|run| run.ended.is_none());
         if self.is_at_limit(now) && (more > 0 || is_under_way) {
             self.halt(id, actions);
@@ -1881,14 +1919,19 @@ impl Automation {
         (self.payer, self.rest) = (None, None);
     }
 
-    fn pay(&mut self, now: Timestamp, more: u64) {
+    fn pay(&mut self, now: Timestamp, more: u64, is_estimate: bool) {
         if more > 0
             && let Some(plan) = &self.plan
         {
-            *self.costs.entry(plan.day(now)).or_default() += more;
+            let day = plan.day(now);
+            *self.costs.entry(day).or_default() += more;
+            if is_estimate {
+                self.estimated.insert(day);
+            }
             while self.costs.len() > MOST_DAYS {
                 self.costs.pop_first();
             }
+            self.estimated.retain(|day| self.costs.contains_key(day));
         }
     }
 

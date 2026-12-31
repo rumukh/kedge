@@ -26,6 +26,7 @@ mod access;
 mod api;
 pub mod copilot;
 mod error;
+mod estimate;
 mod http;
 mod provider;
 mod sse;

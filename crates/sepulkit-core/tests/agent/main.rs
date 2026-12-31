@@ -5,6 +5,7 @@ mod background;
 mod context;
 mod keep;
 mod said;
+mod way;
 mod whom;
 
 use std::{sync::Arc, time::Duration};
@@ -21,7 +22,7 @@ use sepulkit_core::{
         AssistantMessage, AssistantPart, Author, InText, Message, NativeReply, Part, Picture,
         StopReason, ToolCall, Usage, UserMessage,
     },
-    model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
+    model::{Expected, ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
     tool::{CallCheck, Instructions, ToolOutcome, ToolSpec},
 };
@@ -488,7 +489,8 @@ const OVERTAKEN: &str = "Result!: Not run: a new prompt came before this had beg
 
 /// Comes before a new prompt.
 const NOT_DONE: &str = "Sepulkit: A new prompt came before you were done. What was left to do still \
-     counts, unless the prompt changes it.";
+     counts, unless the prompt changes it. If it asks about your work so far, tell the user your \
+     results, as you'd do it in an answer, and not your thoughts.";
 
 #[test]
 fn what_is_running_ends_before_a_new_prompt_takes_over() {
@@ -920,6 +922,7 @@ fn stopping_keeps_what_was_said_and_waits_for_what_runs() {
     ] {
         rig.send(Input::Reply { request, event }).unwrap();
     }
+    rig.send(Input::UseModel(model("n"))).unwrap();
     rig.send(Input::Stop { turn: id(1) }).unwrap();
     assert!(
         rig.take(|it| matches!(it, Action::Abort { .. }).then_some(()))
@@ -936,7 +939,12 @@ fn stopping_keeps_what_was_said_and_waits_for_what_runs() {
     rig.send(Input::StartPrompt(id(2))).unwrap();
     assert_eq!(rig.send(Input::StartPrompt(id(2))), Ok(Taken::Already));
 
-    let sent = rig.reply(vec![call("shell", "{}"), call("shell", "{\"a\":1}")]);
+    let (request, sent) = rig.ask();
+    let calls = vec![call("shell", "{}"), call("shell", "{\"a\":1}")];
+    rig.answer(request, calls, StopReason::EndTurn);
+    let is_by_m = |reply: &AssistantMessage| reply.model == "m";
+    assert!(matches!(&*sent.history[1], Message::Assistant(reply) if is_by_m(reply)));
+    let sent = readable(&sent);
     assert_eq!(sent[1], "Model: (hm) Once upon");
     assert!(sent[2].starts_with("Sepulkit: The user stopped you here."));
     assert_eq!(sent[3], "User: and then");
@@ -1819,6 +1827,38 @@ fn what_a_model_has_refused_goes_out_when_it_refuses_again() {
     assert_eq!((*why, *cleared), (StretchReason::Repair, 1));
 }
 
+/// Without their results, the model would think that they had.
+#[test]
+fn calls_that_never_ran_still_say_so_after_a_refusal() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "check it", Delivery::Queue)).unwrap();
+    let push = |number: u8| call("shell", &format!("{{\"push\":{number}}}"));
+    rig.reply(vec![call("read", "{}"), push(1), push(2), push(3)]);
+    let read = rig.check(true, None);
+    rig.ran(read, outcome("an exploit", false));
+    let denied = rig.check(false, Some("It pushes."));
+    let decision = Decision::Deny {
+        message: Some("Not that exploit.".into()),
+    };
+    let call = denied;
+    rig.send(Input::Decide { call, decision }).unwrap();
+    rig.check(false, Some("It pushes."));
+    rig.send(say(2, "not now", Delivery::Steer)).unwrap();
+
+    rig.refuse();
+    rig.send(say(3, "go on", Delivery::Queue)).unwrap();
+    rig.refuse();
+    let sent = rig.reply(vec![text("ok")]);
+    assert!(sent[2].starts_with("Result: [Removed, because you declined"));
+    assert_eq!(sent[3], "Result!: Not run: the user didn't allow it.");
+    assert!(sent[4].starts_with("Result!: Not run: a new prompt came before anybody"));
+    assert_eq!(sent[5], OVERTAKEN);
+    assert!(sent[6].starts_with("Sepulkit: You declined to go on here."));
+    assert_eq!(sent[7..], ["User: go on"]);
+    let items = rig.turn(3).items;
+    assert!(matches!(items[0], Item::FreshStretch { cleared: 1, .. }));
+}
+
 #[test]
 fn a_refusal_only_counts_for_the_model_that_refused() {
     let mut rig = Rig::new();
@@ -1845,6 +1885,76 @@ fn a_refusal_only_counts_for_the_model_that_refused() {
     rig.send(say(6, "sixth", Delivery::Queue)).unwrap();
     assert!(rig.refuse().contains(&"User: fourth".to_owned()));
     assert_eq!(rig.ends().pop(), Some((id(6), TurnEnd::Refused)));
+}
+
+/// It can be the very task that the other one is at.
+#[test]
+fn what_one_model_has_refused_stays_for_another_one() {
+    let taken_over = || {
+        let mut rig = Rig::new();
+        rig.send(say(1, "the task", Delivery::Queue)).unwrap();
+        rig.refuse();
+        rig.send(Input::UseModel(model("n"))).unwrap();
+        rig.send(say(2, "go on", Delivery::Queue)).unwrap();
+        rig.reply(vec![text("sure")]);
+        rig
+    };
+    let task = ["User: the task", "Model: No.", "User: go on", "Model: sure"];
+
+    // It refuses something else, which goes out when it refuses again.
+    let mut rig = taken_over();
+    rig.send(say(3, "an exploit", Delivery::Queue)).unwrap();
+    rig.refuse();
+    assert_eq!(rig.ends().pop(), Some((id(3), TurnEnd::Refused)));
+    rig.send(say(4, "go on", Delivery::Queue)).unwrap();
+    rig.refuse();
+    let sent = rig.reply(vec![text("ok")]);
+    assert_eq!(sent[..4], task);
+    assert!(sent[4].starts_with("Sepulkit: You declined to go on here."));
+    assert_eq!(sent[5..], ["User: go on"]);
+
+    // A fresh stretch begins, because it has other tools now.
+    let mut rig = taken_over();
+    let mut tools = rig.setup.tools.to_vec();
+    tools[0].description = "Does it better.".into();
+    rig.setup.tools = tools.into();
+    rig.crash();
+    rig.send(say(3, "and now?", Delivery::Queue)).unwrap();
+    assert_eq!(rig.reply(vec![text("fine")])[..4], task);
+}
+
+/// The user chooses another model in the very moment when it refuses again. So nobody asks it once more, but it
+/// still minds the same.
+#[test]
+fn what_a_model_minds_is_only_forgotten_when_it_is_gone() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "first", Delivery::Queue)).unwrap();
+    rig.refuse();
+    rig.send(Input::UseModel(model("n"))).unwrap();
+    rig.send(say(2, "second", Delivery::Queue)).unwrap();
+    rig.reply(vec![text("sure")]);
+
+    rig.send(Input::UseModel(model("m"))).unwrap();
+    rig.send(say(3, "third", Delivery::Queue)).unwrap();
+    let (request, _) = rig.ask();
+    rig.send(Input::UseModel(model("n"))).unwrap();
+    let reply = AssistantMessage {
+        model: "m".into(),
+        parts: vec![text("No.")],
+        native: None,
+        stop: StopReason::Refusal,
+        usage: None,
+    };
+    let event = ReplyEvent::Finished(Box::new(reply));
+    rig.send(Input::Reply { request, event }).unwrap();
+    assert_eq!(rig.ends().pop(), Some((id(3), TurnEnd::Refused)));
+
+    rig.send(Input::UseModel(model("m"))).unwrap();
+    rig.send(say(4, "fourth", Delivery::Queue)).unwrap();
+    assert!(rig.refuse().contains(&"User: first".to_owned()));
+    let sent = rig.reply(vec![text("ok")]);
+    assert!(sent[0].starts_with("Sepulkit: You declined to go on here."));
+    assert_eq!(sent[1..3], ["User: second", "Model: sure"]);
 }
 
 #[test]

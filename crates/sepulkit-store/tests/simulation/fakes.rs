@@ -54,6 +54,8 @@ pub struct Kind {
     price_step: Option<u64>,
     /// Its server keeps a conversation for this many minutes, from the first request on.
     promise: Option<u32>,
+    /// Whether its server accepts what was finished of a reply that has made way.
+    takes_back: bool,
 }
 
 /// The models that the user can choose.
@@ -71,13 +73,16 @@ impl Kinds {
         // Often a bit less than the host thinks it is.
         let limit = context * rng.pick(&[70, 100, 150, 1_000]) / 100;
         let bytes_for_ten_tokens = rng.pick(&[12, 30, 30, 50]);
+        let takes_back = rng.percent(80);
         let kind = Kind {
             name: String::new(),
-            // What the model hasn't seen yet never goes out, so some messages have to fit.
-            limit: limit.max(25_000 / bytes_for_ten_tokens),
+            // What the model hasn't seen yet never goes out, so some messages have to fit. One of them may
+            // say what another one was thinking.
+            limit: limit.max(45_000 / bytes_for_ten_tokens),
             bytes_for_ten_tokens,
             price_step: None,
             promise: None,
+            takes_back,
         };
         let kind = |number| Kind {
             name: format!("model-{number}"),
@@ -91,12 +96,14 @@ impl Kinds {
 
     /// As different as real ones, only smaller.
     pub fn known(rng: &mut Rng) -> Self {
+        let refuses = rng.below(6);
         let kind = |name: &str, limit, bytes_for_ten_tokens, price_step, promise| Kind {
             name: name.into(),
             limit,
             bytes_for_ten_tokens,
             price_step,
             promise,
+            takes_back: name.len() as u64 != 10 + refuses,
         };
         let bytes = rng.pick(&[24, 30, 36]);
         Self {
@@ -184,6 +191,8 @@ pub struct Model {
     pub kinds: Kinds,
     /// The one that was asked last.
     kind: Kind,
+    /// The one that the host would ask now.
+    pub chosen: String,
     /// How many of its replies hit the output limit, in percent.
     pub cut_off: u64,
     /// Like Claude, it refuses everything as long as it gets something that it has refused.
@@ -191,6 +200,9 @@ pub struct Model {
     grudges: Vec<Grudge>,
     /// It has refused only because it still gets something that the host knew about.
     pub refuses_again: bool,
+    /// The last request didn't work because of what was finished of a reply that has made way. The host
+    /// can do something about that.
+    pub minds_way: bool,
     /// Fewer calls and no trouble, so that everything comes to an end.
     pub calm: bool,
     calls: u64,
@@ -211,17 +223,21 @@ struct Grudge {
 pub struct Stream {
     pub pieces: Vec<(u64, ReplyEvent)>,
     pub failure: Option<(u64, ModelError)>,
+    /// After how many of them it can end if it has to make way, and what it is then.
+    pub borders: Vec<(usize, AssistantMessage)>,
 }
 
 impl Model {
     pub fn new(mut rng: Rng, kinds: Kinds) -> Self {
         Self {
             kind: kinds.kinds[0].clone(),
+            chosen: String::new(),
             kinds,
             cut_off: rng.pick(&[4, 4, 4, 4, 60]),
             bears_grudges: rng.percent(60),
             grudges: Vec::new(),
             refuses_again: false,
+            minds_way: false,
             rng,
             calm: false,
             calls: 0,
@@ -243,7 +259,7 @@ impl Model {
     /// `choice` is the one that the request is for.
     pub fn answer(&mut self, request: &ModelRequest, choice: &ModelChoice) -> Stream {
         self.kind = self.kind_of(request).clone();
-        self.refuses_again = false;
+        (self.refuses_again, self.minds_way) = (false, false);
         let size = self.tokens(request);
         if size > self.kind.limit {
             let about = format!("{size} of {} tokens", self.kind.limit);
@@ -252,6 +268,20 @@ impl Model {
         }
         if let (Some(step), false) = (self.kind.price_step, choice.long_context == Some(true)) {
             assert!(size <= step, "{size} tokens cost more than the user wants");
+        }
+        let made_way = made_way(&request.history, &self.kind.name);
+        if !made_way.is_empty() && !is_summary(request) {
+            if !self.kind.takes_back {
+                self.minds_way = true;
+                return self.fail(ModelErrorKind::Rejected, 0, None);
+            }
+            // Somebody asks what it has found so far, and it doesn't talk about its thoughts.
+            let is_thought = |part: &AssistantPart| matches!(part, AssistantPart::Thinking(_));
+            let is_silent = |reply: &&AssistantMessage| reply.parts.iter().all(is_thought);
+            if made_way.iter().any(is_silent) && self.rng.percent(60) {
+                self.minds_way = true;
+                return self.refuse(size);
+            }
         }
         if !self.calm && self.rng.percent(18) {
             let kind = self.rng.pick(&[
@@ -269,7 +299,7 @@ impl Model {
             return self.fail(kind, pieces, retry_after);
         }
         let messages: Vec<String> = request.history.iter().map(|it| as_json(it)).collect();
-        let last_answer = request.history.iter().rposition(|it| is_answer(it));
+        let last_answer = last_answer(&request.history);
         let mut grudges = self.grudges.iter_mut().filter_map(|grudge| {
             let place = messages.iter().position(|it| *it == grudge.message)?;
             (grudge.model == self.kind.name).then_some((grudge, place))
@@ -284,13 +314,15 @@ impl Model {
         }
         if !self.calm && self.rng.percent(5) {
             // It's about something new, and something that can be told apart from everything else.
-            let new = request.history.iter().rev().take_while(|it| !is_answer(it));
-            let message = new.map(|it| as_json(it)).find(|it| is_unique(it));
-            if let (true, Some(message)) = (self.bears_grudges, message) {
+            let new = request.history.iter().enumerate().rev();
+            let new = new.take_while(|(_, it)| !is_answer(it));
+            let mut new = new.map(|(place, it)| (place, as_json(it)));
+            let about = new.find(|(_, it)| is_unique(it));
+            if let (true, Some((place, message))) = (self.bears_grudges, about) {
                 self.grudges.push(Grudge {
                     model: self.kind.name.clone(),
                     message,
-                    is_new: true,
+                    is_new: last_answer.is_none_or(|last| place > last),
                     is_known: false,
                 });
             }
@@ -326,6 +358,8 @@ impl Model {
         match self.rng.below(4) {
             0 => parts.clear(),
             1 => parts.push(self.call()),
+            // If this has to make way, nobody hears how it would have ended.
+            2 => parts.insert(0, AssistantPart::Thinking("I won't do that.".into())),
             _ => {}
         }
         self.stream(parts, StopReason::Refusal, size)
@@ -333,9 +367,24 @@ impl Model {
 
     /// The host has saved that this model has refused.
     pub fn refusal_arrived(&mut self, model: &str) {
+        // Nobody asks it once more if the user has chosen another one by then.
+        self.refuses_again &= self.chosen == model;
+        self.others_are_forgotten(model);
         for grudge in &mut self.grudges {
             grudge.is_known |= grudge.is_new && grudge.model == model;
         }
+    }
+
+    /// The host has begun a fresh stretch. The model that's chosen doesn't get what it has refused. But what
+    /// others have refused is still there.
+    pub fn stretch_began(&mut self) {
+        self.others_are_forgotten(&self.chosen.clone());
+    }
+
+    /// The host only remembers the last refusal.
+    fn others_are_forgotten(&mut self, model: &str) {
+        let others = self.grudges.iter_mut().filter(|it| it.model != model);
+        others.for_each(|grudge| grudge.is_known = false);
     }
 
     fn fail(&mut self, kind: ModelErrorKind, pieces: u64, retry_after: Option<u64>) -> Stream {
@@ -359,6 +408,7 @@ impl Model {
         Stream {
             pieces,
             failure: Some((self.rng.below(2_000), error)),
+            borders: Vec::new(),
         }
     }
 
@@ -467,8 +517,12 @@ impl Model {
         let as_it_is = self.rng.percent(90);
         // Some providers send nothing but the end, and some send something else first.
         let streams = self.rng.percent(90);
-        for part in parts.iter().filter(|_| streams) {
-            let mut push = |rng: &mut Rng, event| pieces.push((rng.below(30), event));
+        let can_make_way = self.rng.percent(80);
+        // Some take their time, so that a lot can happen until they're done.
+        let longest = if self.rng.percent(10) { 3_000 } else { 30 };
+        let mut borders = Vec::new();
+        for (number, part) in parts.iter().enumerate().filter(|_| streams) {
+            let mut push = |rng: &mut Rng, event| pieces.push((rng.below(longest), event));
             match part {
                 AssistantPart::Text(text) | AssistantPart::Thinking(text) => {
                     let is_text = matches!(part, AssistantPart::Text(_));
@@ -493,6 +547,9 @@ impl Model {
                         push(&mut self.rng, ReplyEvent::ToolCallArguments { id, json });
                     }
                 }
+            }
+            if can_make_way {
+                borders.push((pieces.len(), self.made_way(&parts[..=number], size)));
             }
         }
         let native = self.rng.percent(70).then(|| {
@@ -525,8 +582,46 @@ impl Model {
         Stream {
             pieces,
             failure: None,
+            borders,
         }
     }
+
+    /// The reply if it ends after these parts.
+    fn made_way(&mut self, parts: &[AssistantPart], size: u64) -> AssistantMessage {
+        let native = self.rng.percent(90).then(|| {
+            let body = format!(r#"[{{"b":1.0,"sealed":{}}}]"#, self.rng.next());
+            NativeReply {
+                api: "fake".into(),
+                body: Arc::from(RawValue::from_string(body).unwrap()),
+            }
+        });
+        AssistantMessage {
+            model: self.kind.name.clone(),
+            parts: parts.to_vec(),
+            native,
+            stop: StopReason::made_way(),
+            // Not even the size of the request is always known.
+            usage: self.rng.percent(80).then(|| Usage {
+                input: size,
+                output: parts.iter().map(part_size).sum(),
+                ..Usage::default()
+            }),
+        }
+    }
+}
+
+/// The replies that have made way since the last complete one, if this model gets them back as they came.
+fn made_way<'a>(history: &'a [Arc<Message>], model: &str) -> Vec<&'a AssistantMessage> {
+    let history = history.iter().rev().take_while(|it| !is_answer(it));
+    let family = |model: &str| model.split('-').next().map(str::to_owned);
+    let replies = history.filter_map(|message| match &**message {
+        Message::Assistant(reply) => Some(reply),
+        _ => None,
+    });
+    let gets_it =
+        |reply: &&AssistantMessage| reply.native.is_some() && family(&reply.model) == family(model);
+    let replies = replies.filter(|reply| reply.stop.is_made_way());
+    replies.filter(gets_it).collect()
 }
 
 pub const HALF_A_SUMMARY: &str = "To begin with,";
@@ -536,10 +631,26 @@ fn as_json(message: &Message) -> String {
 }
 
 fn is_answer(message: &Message) -> bool {
-    let is_complete = |stop: &StopReason| {
-        *stop != StopReason::Refusal && *stop != StopReason::Other("stopped".into())
-    };
     matches!(message, Message::Assistant(reply) if is_complete(&reply.stop))
+}
+
+/// The host only looks for a reason after this one.
+fn last_answer(history: &[Arc<Message>]) -> Option<usize> {
+    history.iter().rposition(|message| match &**message {
+        // Something was finished then, and that never goes out.
+        Message::Assistant(reply) => is_complete(&reply.stop) || reply.stop.is_made_way(),
+        // Neither does a summary.
+        Message::User(message) => matches!(
+            message.parts.first(),
+            Some(Part::Text(text)) if text.starts_with("The conversation became too long")
+        ),
+        Message::ToolResult(_) => false,
+    })
+}
+/// Whether a reply has ended by itself, and not with a refusal.
+pub fn is_complete(stop: &StopReason) -> bool {
+    let is_stopped = *stop == StopReason::Other("stopped".into());
+    *stop != StopReason::Refusal && !is_stopped && !stop.is_made_way()
 }
 
 /// Whether a call has just returned that has left something behind.

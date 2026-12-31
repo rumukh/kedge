@@ -136,6 +136,11 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             unanswered,
             refused,
             refused_again,
+            made_way,
+            for_nothing,
+            without_thought,
+            in_a_row,
+            thoughts_told,
             too_early,
             approvals,
             consulted,
@@ -174,6 +179,11 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             unanswered,
             refused,
             refused_again,
+            made_way,
+            for_nothing,
+            without_thought,
+            in_a_row,
+            thoughts_told,
             too_early,
             approvals,
             consulted,
@@ -216,6 +226,8 @@ fn the_checks_notice_broken_hosts() {
         Sabotage::KeepsOldRules,
         Sabotage::ForgetsEnds,
         Sabotage::SeesGhosts,
+        Sabotage::ForgetsThoughts,
+        Sabotage::WritesOn,
     ] {
         let result = run_many(500, false, || Memory::new(sabotage));
         let (seed, problem) = result.expect_err("nobody noticed");

@@ -46,8 +46,15 @@ fn ended(how: End) -> News {
 
 /// What the only turn of a run has cost.
 fn costs(cost: u64) -> News {
-    let turn = PromptId(Uuid::from_u128(1));
-    News::Cost { turn, cost }
+    turn_costs(PromptId(Uuid::from_u128(1)), cost)
+}
+
+fn turn_costs(turn: PromptId, cost: u64) -> News {
+    News::Cost {
+        turn,
+        cost,
+        is_estimate: false,
+    }
 }
 
 /// When the host dies while it does something.
@@ -114,7 +121,7 @@ impl Helper {
     fn news(&self) -> Vec<News> {
         let (turn, cost) = (self.turn, self.cost);
         let is_at_work = self.ended.is_none();
-        vec![News::Cost { turn, cost }, News::Leaves(is_at_work)]
+        vec![turn_costs(turn, cost), News::Leaves(is_at_work)]
     }
 }
 
@@ -435,7 +442,12 @@ impl World {
             let cost = |event| {
                 let Event::Heard {
                     from,
-                    news: News::Cost { turn, cost },
+                    news:
+                        News::Cost {
+                            turn,
+                            cost,
+                            is_estimate,
+                        },
                     ..
                 } = event
                 else {
@@ -446,6 +458,7 @@ impl World {
                     session,
                     turn,
                     cost,
+                    is_estimate,
                 };
                 Some((run.id, cost))
             };
@@ -673,10 +686,7 @@ impl World {
             Some(talk) if talk.is_queued => vec![News::Given(Some(Waits::Turn))],
             Some(talk) => {
                 let costs = talk.turns.iter();
-                let costs = costs.map(|(turn, cost)| {
-                    let (turn, cost) = (*turn, *cost);
-                    News::Cost { turn, cost }
-                });
+                let costs = costs.map(|(turn, cost)| turn_costs(*turn, *cost));
                 match &talk.ended {
                     None => costs.chain([News::Given(None)]).collect(),
                     Some(_) if talk.is_taken_over => costs
@@ -2559,7 +2569,7 @@ fn who_works_for_a_run_is_not_forgotten_when_it_begins_elsewhere() {
     assert_eq!((it.prompt, &it.helpers[..]), (prompt, &[other][..]));
     let turn = PromptId::new();
     let cost = 30 * CREDIT;
-    let halts = theirs(&mut world, News::Cost { turn, cost });
+    let halts = theirs(&mut world, turn_costs(turn, cost));
     assert_eq!(halts, [Action::Halt("a".into(), run)]);
 }
 
@@ -3475,8 +3485,7 @@ fn everything_counts_that_was_done_for_a_run() {
     let other = SessionId(Uuid::from_u128(7));
     let turn = |number| PromptId(Uuid::from_u128(number));
     let tell = |world: &mut World, from, number, credits| {
-        let (turn, cost) = (turn(number), credits * CREDIT);
-        let news = News::Cost { turn, cost };
+        let news = turn_costs(turn(number), credits * CREDIT);
         let heard = Event::Heard { run, from, news };
         let actions = world.host.step(world.now, heard).unwrap();
         let run = &world.one().runs[0];
@@ -3504,6 +3513,53 @@ fn everything_counts_that_was_done_for_a_run() {
     let heard = Event::Heard { run, from, news };
     world.host.step(world.now, heard).unwrap();
     assert_eq!(world.one().under_way().count(), 0);
+}
+
+/// Nobody knows what a reply has cost that had to end early. So what's shown must not look exact, wherever it
+/// counts. For the limit, that makes no difference.
+#[test]
+fn an_estimate_stays_one() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add_with("a", "every day at 13:00", |extra| extra.limit = Some(10));
+    let a = due(&mut world, "2027-01-04T13:00");
+    hear(&mut world, a, costs(CREDIT));
+    world.set_up("a", "b", "today at 14:00", None);
+    let b = due(&mut world, "2027-01-04T14:00");
+    let state = |world: &World| {
+        ["a", "b"].map(|id| {
+            let it = world.host.find(id).unwrap();
+            let today = it.plan.as_ref().unwrap().day(world.now);
+            let is_estimate = it.estimated.contains(&today);
+            assert_eq!(is_estimate, it.runs[0].is_estimate, "{id}");
+            (it.cost_of_day(world.now) / CREDIT, is_estimate)
+        })
+    };
+    assert_eq!(state(&world), [(1, false), (0, false)]);
+    let estimate = |cost| News::Cost {
+        turn: PromptId(Uuid::from_u128(1)),
+        cost,
+        is_estimate: true,
+    };
+    hear(&mut world, b, estimate(3 * CREDIT));
+    assert_eq!(state(&world), [(4, true), (3, true)]);
+    assert_eq!(
+        hear(&mut world, b, estimate(9 * CREDIT)).len(),
+        2,
+        "both stop"
+    );
+
+    // The next day begins without.
+    hear(&mut world, a, ended(at_limit()));
+    hear(&mut world, b, ended(at_limit()));
+    world.now = world.at("2027-01-05T13:00");
+    let actions = world.host.step(world.now, Event::Tick).unwrap();
+    let Some(&Action::Start(_, next)) = actions.last() else {
+        panic!("{actions:?}");
+    };
+    hear(&mut world, next, costs(CREDIT));
+    let it = world.host.find("a").unwrap();
+    let run = it.run(next).unwrap();
+    assert_eq!((it.estimated.len(), run.is_estimate), (1, false));
 }
 
 /// The agent of a run sets up something for later, and nobody is asked about that. So the automation pays for it,
@@ -4071,6 +4127,7 @@ fn nothing_starts_before_everything_is_counted() {
         session: other,
         turn: PromptId::new(),
         cost: 5 * CREDIT,
+        is_estimate: false,
     };
     let costs = Event::Started(vec![(run, cost)]);
     let actions = world.host.step(world.now, costs).unwrap();

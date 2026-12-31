@@ -294,6 +294,7 @@ mod tests {
         let cost = |credits: f64| Cost {
             nanos: (credits * 1e9) as u64,
             unit: "copilot_ai_credit".into(),
+            is_estimate: false,
         };
         Choices {
             import_all,
