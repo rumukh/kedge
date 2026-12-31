@@ -140,6 +140,31 @@ pub fn is_at_work_in(host: &Host, session: &str) -> bool {
     runs_in(host, session).any(is_at_work)
 }
 
+/// The automation that has made this session for one of its runs, as long as it knows that one.
+fn starter_of<'a>(host: &'a Host, session: &str) -> Option<&'a AutomationEntry> {
+    let is_its = |run: &AutomationRunSummary| run.primary_session.as_deref() == Some(session);
+    let mut all = host.automations.iter().flat_map(|it| &it.entries);
+    all.find(|entry| {
+        let place = DefinitionExtra::of(&entry.definition).session;
+        place.as_deref() != Some(session) && entry.runs.iter().any(is_its)
+    })
+}
+
+/// What the user has to say in a session to have everything allowed there, or not. If it's like that in all of
+/// them, that's nothing, so the switch for all goes on counting there.
+///
+/// Without a word about them, the runs of an automation first go by the session whose agent has set it up. So a no
+/// for these always has to be said, and a yes if they've said no there.
+pub fn own_choice(host: &Host, session: &str, is_on: bool) -> Option<bool> {
+    let says_no = |starter: &AutomationEntry| {
+        let agent = EntryExtra::of(starter).set_up_in;
+        agent.is_some_and(|agent| host.said_in(&agent).allows_all == Some(false))
+    };
+    let is_for_runs = host.said_in(session).for_all_runs;
+    let must_say = is_for_runs && (!is_on || starter_of(host, session).is_some_and(says_no));
+    (must_say || is_on != host.allows_all()).then_some(is_on)
+}
+
 /// The name of the automation that this prompt is for.
 pub fn sender(message: &Message, host: &Host) -> String {
     let extra: MessageExtra = from_meta(message.meta.as_ref()).unwrap_or_default();
@@ -165,6 +190,8 @@ pub struct About {
     pub note: Option<&'static str>,
     /// What it's doing, or why it does nothing. The state is the one that it's about.
     pub now: Option<(State, String)>,
+    /// Only if nothing asks the user in its runs, and not just because that's so in all sessions.
+    pub allowed: Option<Allowed>,
     pub place: Place,
     /// The command that looks first.
     pub look: Option<String>,
@@ -197,8 +224,22 @@ pub enum WayOut {
     GiveLimit,
 }
 
+/// The user has allowed everything where it runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Allowed {
+    /// Says so, and where that is.
+    pub text: String,
+    /// The automation or the session about which they've said that.
+    pub channel: Uri,
+    /// What they have to say about it if they want to be asked again.
+    pub off: Option<bool>,
+}
+
 /// How the host begins if a session is archived in which an automation should go on.
 const ARCHIVED: &str = "Its session is archived.";
+
+/// Of a name in a sentence about something else, in characters.
+const LONGEST_NAME: usize = 48;
 
 const USED_UP: &str = "It has used up what it may use in a day.";
 
@@ -395,6 +436,7 @@ impl About {
             when: describe_when(definition, only_time(entry), now),
             state,
             note,
+            allowed: Allowed::of(entry, &about, &extra, host),
             place: Place::new(
                 definition,
                 &about,
@@ -438,6 +480,59 @@ impl About {
             note: None,
             is_on: true,
             ..self
+        }
+    }
+}
+
+impl Allowed {
+    /// What the user has said about its runs comes before the session of the agent that has set it up. What's only
+    /// so because they've said it about all sessions is something for the settings.
+    fn of(
+        entry: &AutomationEntry,
+        about: &DefinitionExtra,
+        extra: &EntryExtra,
+        host: &Host,
+    ) -> Option<Self> {
+        let is_on = |session: &&Uri| host.said_in(session).allows_all == Some(true);
+        let of_agent = extra.set_up_in.as_ref().filter(is_on);
+        if let Some(session) = &about.session {
+            let session = Some(session).filter(is_on)?;
+            // An agent that works for another one may have set it up there.
+            let other = starter_of(host, session).filter(|_| host.said_in(session).for_all_runs);
+            let place = other.map_or("in the session where it goes on".into(), |other| {
+                let name = safe::title(&other.definition.title);
+                let name = safe::short(&name, LONGEST_NAME);
+                format!("in the runs of “{name}”, where it goes on")
+            });
+            return Some(Self::in_session(session, &place, host));
+        }
+        if about.once {
+            // There's no choice about its runs, because there's only one. It gets the same as that agent has.
+            let session = of_agent?;
+            let title = host.sessions.get(session).map(|it| safe::line(&it.title));
+            let title = title.unwrap_or_default();
+            let title = safe::short(&title, LONGEST_NAME);
+            let place =
+                format!("in its run, as in the session “{title}”, whose agent has set it up");
+            return Some(Self::in_session(session, &place, host));
+        }
+        let is_on = extra.allows_all.unwrap_or(of_agent.is_some());
+        is_on.then(|| Self {
+            text: Self::describe("in its runs"),
+            channel: entry.resource.clone(),
+            off: Some(false),
+        })
+    }
+
+    fn describe(place: &str) -> String {
+        format!("Allow all: nothing asks you {place}.")
+    }
+
+    fn in_session(session: &Uri, place: &str, host: &Host) -> Self {
+        Self {
+            text: Self::describe(place),
+            channel: session.clone(),
+            off: own_choice(host, session, false),
         }
     }
 }
@@ -1247,6 +1342,134 @@ mod tests {
         assert_eq!(way_out(full), Some(WayOut::RaiseLimit));
         let shared = json!({ "isAtLimit": true, "paidBy": "Nightly" });
         assert_eq!(way_out(shared), Some(WayOut::GiveLimit));
+    }
+
+    /// What the user has said in one of the sessions of [`host`], and whether that's for all runs of its automation.
+    fn say(host: &mut Host, session: u32, allows_all: Option<bool>, for_all_runs: bool) {
+        let own = json!({ "allowsAll": allows_all, "forAllRuns": for_all_runs });
+        let changes = json!({ "_meta": { "sepulkit": own } });
+        host.take(Update::SessionChanged {
+            session: format!("ahp-session:/{session}"),
+            changes: serde_json::from_value(changes).unwrap(),
+        });
+    }
+
+    fn say_for_all(host: &mut Host, allows_all: bool) {
+        let about = json!({
+            "instance": "018f0000-0000-7000-8000-000000000000", "version": "1", "process": 1,
+            "signIn": { "state": "unknown" }, "trustedFolders": [], "allowsAll": allows_all,
+        });
+        host.take(Update::About(serde_json::from_value(about).unwrap()));
+    }
+
+    fn change(entry: &mut AutomationEntry, change: impl FnOnce(&mut DefinitionExtra)) {
+        let mut extra = DefinitionExtra::of(&entry.definition);
+        change(&mut extra);
+        extra.put_into(&mut entry.definition);
+    }
+
+    /// First, it's what the user has said about its runs, then the session of the agent that has set it up. If it's
+    /// only so because of all sessions, the settings have that.
+    #[test]
+    fn whoever_has_allowed_everything_in_its_runs_sees_that() {
+        let in_its_runs = "Allow all: nothing asks you in its runs.";
+        for (said, agent, for_all, is_shown) in [
+            (None, None, false, false),
+            (None, None, true, false),
+            (Some(true), None, false, true),
+            (Some(true), None, true, true),
+            (Some(true), Some(false), false, true),
+            (Some(false), Some(true), false, false),
+            (None, Some(true), false, true),
+            (None, Some(false), true, false),
+        ] {
+            let mut here = host(&[READ, READ]);
+            say(&mut here, 1, agent, false);
+            // That's another agent.
+            say(&mut here, 2, Some(true), false);
+            say_for_all(&mut here, for_all);
+            let own = json!({ "allowsAll": said, "setUpIn": "ahp-session:/1" });
+            let entry = entry("every hour", &[], &own);
+            let expected = is_shown.then(|| Allowed {
+                text: in_its_runs.into(),
+                channel: "ahp-automation:/a".into(),
+                off: Some(false),
+            });
+            let found = About::new(&entry, &here, &now()).allowed;
+            assert_eq!(found, expected, "{said:?} {agent:?} {for_all}");
+        }
+    }
+
+    /// Then it's about more than its runs, so the user has to see that.
+    #[test]
+    fn what_is_allowed_in_a_session_is_said_about_that() {
+        let mut here = host(&[READ, READ]);
+        let mut entry = entry("every hour", &[], &json!({ "setUpIn": "ahp-session:/2" }));
+        change(&mut entry, |it| it.session = Some("ahp-session:/1".into()));
+        let allowed = |entry: &AutomationEntry, host: &Host| {
+            let allowed = About::new(entry, host, &now()).allowed;
+            allowed.map(|it| (it.text, it.channel, it.off))
+        };
+        // It doesn't matter there who has set it up.
+        say(&mut here, 2, Some(true), false);
+        assert_eq!(allowed(&entry, &here), None);
+        say(&mut here, 1, Some(true), false);
+        let text = "Allow all: nothing asks you in the session where it goes on.";
+        let session = |number: u32| format!("ahp-session:/{number}");
+        let expected = |text: &str, number, off| Some((text.to_owned(), session(number), off));
+        assert_eq!(allowed(&entry, &here), expected(text, 1, None));
+        // If it's the same in all of them, it has to be said that this one is different.
+        say_for_all(&mut here, true);
+        assert_eq!(allowed(&entry, &here), expected(text, 1, Some(false)));
+        say_for_all(&mut here, false);
+
+        // That's a run of another one, and its agent wants to look at something again later.
+        let runs = [run("completed", Some(1), &json!({ "turn": "" }))];
+        let mut other = self::entry("every day at 9:00", &runs, &json!({ "allowsAll": true }));
+        other.resource = "ahp-automation:/other".into();
+        other.definition.title = "Nightly".into();
+        entry.runs.clone_from(&other.runs);
+        here.take(all(vec![entry.clone(), other]));
+        say(&mut here, 1, Some(true), true);
+        let text = "Allow all: nothing asks you in the runs of “Nightly”, where it goes on.";
+        assert_eq!(allowed(&entry, &here), expected(text, 1, Some(false)));
+
+        // A single run has no choice of its own. It gets the one of the agent.
+        change(&mut entry, |it| (it.session, it.once) = (None, true));
+        let text = "Allow all: nothing asks you in its run, as in the session “Session 2”, whose \
+                    agent has set it up.";
+        assert_eq!(allowed(&entry, &here), expected(text, 2, None));
+        say(&mut here, 2, None, false);
+        assert_eq!(allowed(&entry, &here), None);
+    }
+
+    /// As long as it's like that in all sessions, there's nothing to say about one. But the runs of an automation go by
+    /// the session of the agent before that.
+    #[test]
+    fn a_choice_that_counts_anyway_does_not_have_to_be_made() {
+        for (for_all_runs, agent, for_all, is_on, expected) in [
+            (false, None, false, true, Some(true)),
+            (false, None, false, false, None),
+            (false, None, true, true, None),
+            (false, None, true, false, Some(false)),
+            (true, None, false, true, Some(true)),
+            (true, None, false, false, Some(false)),
+            (true, Some(true), false, false, Some(false)),
+            (true, None, true, true, None),
+            (true, Some(true), true, true, None),
+            (true, Some(false), true, true, Some(true)),
+        ] {
+            let mut here = host(&[READ, READ]);
+            let runs = [run("completed", Some(1), &json!({ "turn": "" }))];
+            let own = json!({ "setUpIn": "ahp-session:/2" });
+            here.take(all(vec![entry("every hour", &runs, &own)]));
+            say(&mut here, 1, Some(!is_on), for_all_runs);
+            say(&mut here, 2, agent, false);
+            say_for_all(&mut here, for_all);
+            let found = own_choice(&here, "ahp-session:/1", is_on);
+            let case = format!("{for_all_runs} {agent:?} {for_all} {is_on}");
+            assert_eq!(found, expected, "{case}");
+        }
     }
 
     #[test]

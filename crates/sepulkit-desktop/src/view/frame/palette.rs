@@ -6,7 +6,7 @@ use sepulkit_panels::{
     Extensions, PanelName,
     keys::{self, Keyed},
 };
-use sepulkit_transcript::safe;
+use sepulkit_transcript::{safe, view::Scope};
 
 use super::{Frame, themes::offered};
 use crate::{
@@ -14,7 +14,8 @@ use crate::{
     view::{
         choices::Choice,
         commands::{
-            AllowAll, COMMANDS, Command, HINTS, SEND_NOW, SendLater, describe, describe_hint,
+            ALLOW_ALL_RUNS, ASK_IN_ALL_RUNS, AllowAll, AskAgain, COMMANDS, Command, HINTS,
+            SEND_NOW, SendLater, describe, describe_hint,
         },
     },
     work::When,
@@ -33,11 +34,13 @@ enum Added {
 
 impl Frame {
     pub(super) fn show_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let sends_later = self
-            .pane()
-            .is_none_or(|pane| pane.read(cx).when_of_enter(cx) == When::Now);
-        let name = |command: &Command| match (command.action)().partial_eq(&SendLater) {
-            true if !sends_later => SEND_NOW,
+        let pane = self.pane().map(|pane| pane.read(cx));
+        let sends_later = pane.is_none_or(|pane| pane.when_of_enter(cx) == When::Now);
+        let is_for_all_runs = pane.is_some_and(|pane| pane.scope(cx) == Scope::AllRuns);
+        let name = |command: &Command| match (command.action)() {
+            it if it.partial_eq(&SendLater) && !sends_later => SEND_NOW,
+            it if it.partial_eq(&AllowAll) && is_for_all_runs => ALLOW_ALL_RUNS,
+            it if it.partial_eq(&AskAgain) && is_for_all_runs => ASK_IN_ALL_RUNS,
             _ => command.name,
         };
         let commands = COMMANDS.iter().map(|command| Choice {

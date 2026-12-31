@@ -36,6 +36,9 @@ use crate::{
     },
 };
 
+#[path = "automations/allowed.rs"]
+pub mod allowed;
+
 pub const ALL: &[Test] = &[
     ("automations_are_on_one_page", || {
         let rig = Rig::with_host();
@@ -67,6 +70,8 @@ pub const ALL: &[Test] = &[
         add(&rig, &["Second", "--when", "every day at 9:00", "Second"]);
         sepulkit(&rig, &["run", "First", "--no-wait"]);
         running(&rig, "First");
+        let allowed = rig.sepulkit(&["allow-all", "on", "First"]).output();
+        assert!(allowed.unwrap().status.success());
         let part = Part::start(&rig, "automations/gone");
         rig.wait_for_file("looks");
         sepulkit(&rig, &["remove", "First"]);
@@ -81,7 +86,7 @@ pub const ALL: &[Test] = &[
         let asks = prompt("May I?", &[asks, say("Thanks.")]);
         add(&rig, &["Careful", "--when", "every weekday at 9:00", &asks]);
         Part::start(&rig, "automations/asks").finish();
-        assert_eq!(rig.ledger()["asks"], (3, 3));
+        assert_eq!(rig.ledger()["asks"], (1, 1));
     }),
     (
         "whoever_does_not_wait_for_a_change_still_hears_what_came_of_it",
@@ -309,7 +314,7 @@ pub fn play(part: &str) {
         "automations/stopped" => play_with(go_on_next_to_it),
         "automations/late" => play_with(send_it_late),
         "automations/there" => play_with(use_it_there),
-        _ => panic!("nobody knows the part {part}"),
+        part => allowed::play(part),
     }
 }
 
@@ -574,10 +579,13 @@ async fn see_one_go(app: &mut Driver) {
         })
     };
     let before = place(app);
+    let ask = button(app, "ask-again", "First");
+    assert!(app.is_there(ask.clone()));
     app.picture("before");
     tell_the_rig("looks");
     app.until_gone(show).await;
     assert_eq!(place(app), before);
+    assert!(!app.is_there(ask), "nothing runs any more");
     until_focus(app, "new-automation".into()).await;
     app.picture("gone");
 }
@@ -675,23 +683,6 @@ async fn answer_it(app: &mut Driver) {
         .await;
     app.answer(true).await;
     until_ran(app, "Careful").await;
-    // Whoever allows all sees that it's only for this run, because the next one asks again.
-    for _ in 0..2 {
-        open_page(app).await;
-        app.click(button(app, "run", "Careful"));
-        let show = button(app, "show", "Careful");
-        app.until_there(show.clone()).await;
-        app.click(show);
-        app.until_pane("the question of the next run", |pane, cx| {
-            pane.is_asking(cx)
-        })
-        .await;
-        app.until_dialog(false).await;
-        app.answer_with("alt-a").await;
-        app.until_turns(1).await;
-        app.until_label("trust", "Allow all in this run").await;
-    }
-    app.picture("allowed");
 }
 
 /// The new command looks once before it's saved, and that can take two minutes.

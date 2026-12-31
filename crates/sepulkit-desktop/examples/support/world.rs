@@ -391,7 +391,7 @@ pub fn automations() -> Vec<Update> {
             every_day,
             "Three new issues, and one of them is urgent.",
         )],
-        json!({ "costOfDay": credits(6), "costOfMonth": credits(94) }),
+        json!({ "costOfDay": credits(6), "costOfMonth": credits(94), "allowsAll": true }),
     );
     issues["definition"]["session"]["model"] =
         json!({ "id": "claude-haiku-5.5", "config": { "thinkingLevel": "low" } });
@@ -503,6 +503,21 @@ pub fn unread_runs() -> Vec<Update> {
     );
     updates.push(all_automations(entries));
     updates
+}
+
+/// The user is looking at the run of an automation, and has allowed everything there.
+pub fn run_without_questions() -> Vec<Update> {
+    let minutes = minutes_since(ISSUES).saturating_sub(4);
+    let mut details = details(true, 21_000);
+    (details["allowsAll"], details["forAllRuns"]) = (true.into(), true.into());
+    vec![
+        session_of(
+            "new-issues",
+            summary("1", "New issues", IDLE | READ, minutes, "website"),
+        ),
+        session("New issues", details),
+        chat(&automatic()),
+    ]
 }
 
 /// These only go on if the user does something about it.

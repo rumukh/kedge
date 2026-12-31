@@ -722,6 +722,22 @@ const SCENES: &[Scene] = &[
         keys: &[],
     },
     Scene {
+        name: "automation-allows-all",
+        updates: || with(host(), world::run_without_questions()),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "automation-allows-all-narrow",
+        updates: || with(host(), world::run_without_questions()),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
         name: "version",
         updates: || {
             let waits = world::about_with(world::signed_in(), world::waiting());

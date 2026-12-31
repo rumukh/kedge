@@ -150,6 +150,17 @@ pub fn init(cx: &mut App) {
 /// Shows the chat as it is now to a function. It doesn't call the function if there's no chat.
 pub type Source = Rc<dyn Fn(&App, &mut dyn FnMut(&ChatState))>;
 
+/// For what it counts if the user allows everything in a question.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scope {
+    #[default]
+    Session,
+    /// An automation has started this session, and it has no other runs, or the next one asks again.
+    Run,
+    /// The same, but it's also for all other runs of that automation, now and later.
+    AllRuns,
+}
+
 pub struct Transcript {
     source: Source,
     document: Document,
@@ -177,8 +188,8 @@ pub struct Transcript {
     /// The user is looking at an image above all of this, and then goes on at the same place. See
     /// [`Self::has_come_back`].
     comes_back: bool,
-    /// See [`Self::set_run`].
-    is_run: bool,
+    /// See [`Self::set_scope`].
+    scope: Scope,
     /// One for each question that waits for an answer.
     guards: HashMap<Key, Guard<Key>>,
     bar: Bar,
@@ -293,7 +304,7 @@ impl Transcript {
             resting: None,
             current: None,
             comes_back: false,
-            is_run: false,
+            scope: Scope::default(),
             guards: HashMap::new(),
             bar: Bar::default(),
             bounds: Bounds::default(),
@@ -790,13 +801,13 @@ impl Transcript {
         self.apply(&changes, cx);
     }
 
-    /// Whether an automation has started this session. Then that button says that it's only for this run.
-    pub fn set_run(&mut self, is_run: bool) {
-        self.is_run = is_run;
+    /// For what that button counts. It says so when the mouse rests on it.
+    pub fn set_scope(&mut self, scope: Scope) {
+        self.scope = scope;
     }
 
-    pub(crate) fn is_run(&self) -> bool {
-        self.is_run
+    pub(crate) fn scope(&self) -> Scope {
+        self.scope
     }
 
     /// Allows what the agent asks for, as a click on the button does, and only if that would

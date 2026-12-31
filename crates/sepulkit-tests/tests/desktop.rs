@@ -111,6 +111,7 @@ fn main() {
                 allow::ALL,
                 finding::ALL,
                 automations::ALL,
+                automations::allowed::ALL,
                 runs::ALL,
                 devices::ALL,
             ],

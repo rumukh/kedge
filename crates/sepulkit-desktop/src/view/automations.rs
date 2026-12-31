@@ -58,10 +58,15 @@ const LONGEST_TITLE: usize = 48;
 
 const TITLE: &str = "Automations";
 
-/// The buttons of a row, from the first to the last.
+/// The buttons next to its name, from the first to the last.
 const BUTTONS: usize = 4;
 const TURN: usize = 1;
+const CHANGE: usize = 2;
 const REMOVE: usize = 3;
+
+/// All buttons of a row that keep the keys. The last one is next to what it takes back.
+const PLACES: usize = BUTTONS + 1;
+const ASK_AGAIN: usize = BUTTONS;
 
 pub struct AutomationsPage {
     hosts: Entity<Hosts>,
@@ -69,7 +74,7 @@ pub struct AutomationsPage {
     /// another one than the user means.
     order: Vec<Key>,
     /// Where the keys are in a row. They stay there when the button gets another meaning.
-    places: HashMap<Key, [FocusHandle; BUTTONS]>,
+    places: HashMap<Key, [FocusHandle; PLACES]>,
     /// The same for the button for a new one.
     new: FocusHandle,
     /// The user has removed this one, so the keys go on to the next one.
@@ -285,6 +290,16 @@ impl AutomationsPage {
         self.ask(key, unarchive, cx);
     }
 
+    /// Nothing asks in its runs, and the user doesn't want that any more.
+    fn ask_again(&mut self, key: Key, cx: &mut Context<Self>) {
+        let Some(allowed) = self.about(&key, cx).and_then(|about| about.allowed) else {
+            return;
+        };
+        let ask =
+            |link: Link| async move { link.allow_all(&allowed.channel, false, allowed.off).await };
+        self.ask(key, ask, cx);
+    }
+
     fn ask_to_remove(&self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
         let Some(about) = self.about(key, cx) else {
             return;
@@ -326,6 +341,7 @@ enum What {
     Resume,
     Change,
     Remove,
+    AskAgain,
 }
 
 impl What {
@@ -341,6 +357,7 @@ impl What {
             Self::Resume => ("resume", "Go on"),
             Self::Change => ("change", "Change…"),
             Self::Remove => ("remove", "Remove…"),
+            Self::AskAgain => ("ask-again", "Ask again"),
         }
     }
 }
@@ -363,6 +380,7 @@ impl AutomationsPage {
             What::Pause => self.turn(key.clone(), false, cx),
             What::Resume => self.turn(key.clone(), true, cx),
             What::Remove => self.ask_to_remove(key, window, cx),
+            What::AskAgain => self.ask_again(key.clone(), cx),
         }
     }
 
@@ -463,7 +481,7 @@ impl AutomationsPage {
             None => self.buttons(key, about, window, cx),
         };
         let mut lines = vec![self.head(key, about, Some(buttons), cx)];
-        lines.extend(Self::lines(key, about, cx));
+        lines.extend(self.lines(key, about, cx));
         let doing = self.busy.get(key).copied().flatten();
         lines.extend(doing.map(|doing| quiet(doing, cx).into_any_element()));
         if let Some(problem) = self.problem.as_ref().filter(|it| it.key == *key) {
@@ -487,7 +505,7 @@ impl AutomationsPage {
         let host = self.hosts.read(cx).get(&key.host);
         let farewell = about.farewell(&key.automation, host);
         let about = about.clone().gone();
-        let mut lines = Self::lines(key, &about, cx);
+        let mut lines = self.lines(key, &about, cx);
         // That was what it was doing, or when it comes next.
         lines[0] = quiet(farewell, cx).into_any_element();
         lines.insert(0, self.head(key, &about, None, cx));
@@ -576,6 +594,10 @@ impl AutomationsPage {
         if turn.is_none() && places[TURN].is_focused(window) {
             window.focus(&places[0], cx);
         }
+        // That button goes once it asks again. If the user presses Enter once more, it does no harm here.
+        if about.allowed.is_none() && places[ASK_AGAIN].is_focused(window) {
+            window.focus(&places[CHANGE], cx);
+        }
         let all: [_; BUTTONS] = [Some(first), turn, Some(What::Change), Some(What::Remove)];
         let all = all.into_iter().zip(places);
         let all = all.filter_map(|(what, place)| {
@@ -597,7 +619,7 @@ impl AutomationsPage {
         key: &Key,
         about: &About,
         what: What,
-        is_main: bool,
+        is_framed: bool,
         place: &FocusHandle,
         cx: &mut Context<Self>,
     ) -> Button {
@@ -620,14 +642,15 @@ impl AutomationsPage {
             .disabled(self.busy.contains_key(key))
             .track_focus(place)
             .on_click(pressed);
-        match is_main {
+        match is_framed {
             true => button.outline(),
             false => button.ghost(),
         }
     }
 
     /// Everything below its name.
-    fn lines(key: &Key, about: &About, cx: &Context<Self>) -> Vec<AnyElement> {
+    fn lines(&self, key: &Key, about: &About, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let allowed = self.allowed(key, about, cx);
         let line = |text: &String| quiet(text.clone(), cx).into_any_element();
         let mut lines = Vec::new();
         lines.extend(about.now.as_ref().map(|(state, text)| match state {
@@ -637,19 +660,62 @@ impl AutomationsPage {
         lines.push(Self::place(key, &about.place, cx));
         lines.extend(about.look.as_ref().map(|look| Self::look(look, cx)));
         lines.extend(about.looked.as_ref().map(line));
+        lines.extend(allowed);
         lines.extend(about.last.as_ref().map(|last| Self::last(key, last, cx)));
         lines.extend(about.left_out.as_ref().map(line));
         lines.extend(Some(&about.costs).filter(|it| !it.is_empty()).map(line));
         lines
     }
 
+    /// That nothing asks in its runs. Whoever may change that finds the way back next to it.
+    fn allowed(&self, key: &Key, about: &About, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let text = SharedString::from(about.allowed.as_ref()?.text.clone());
+        let host = self.hosts.read(cx).get(&key.host);
+        let is_gone = host.automation(&key.automation).is_none();
+        let can_change = !is_gone && host.refusal(Instant::now()).is_none();
+        let color = match is_gone {
+            true => cx.quiet(),
+            false => cx.theme().warning,
+        };
+        let ask = &self.places[key][ASK_AGAIN];
+        let ask = can_change.then(|| self.button(key, about, What::AskAgain, true, ask, cx));
+        let sign = div().flex_none().h(cx.space(1.4)).flex().items_center();
+        let words = div()
+            .id(name("allows-all", key))
+            .test_support()
+            .role(Role::Label)
+            .aria_label(text.clone())
+            .max_w_full()
+            .flex()
+            .gap(cx.space(0.35))
+            .text_color(color)
+            .child(sign.child(Icon::Warning.show(cx.space(1.0), color)))
+            .child(div().min_w_0().child(text));
+        let line = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(cx.space(0.4))
+            .text_size(cx.small())
+            .child(words)
+            .children(ask);
+        Some(line.into_any_element())
+    }
+
     fn link(id: &str, key: &Key, session: &SessionKey, label: &str, cx: &Context<Self>) -> Button {
         let session = session.clone();
+        let pressed = cx.listener(move |this, click: &ClickEvent, _, cx| {
+            // The first click of two may have been for a button that was here.
+            if click.click_count() == 1 {
+                this.show(session.clone(), cx);
+            }
+        });
         Button::new(name(id, key))
             .link()
             .small()
             .label(label.to_owned())
-            .on_click(cx.listener(move |this, _, _, cx| this.show(session.clone(), cx)))
+            .on_click(pressed)
     }
 
     fn place(key: &Key, place: &Place, cx: &Context<Self>) -> AnyElement {

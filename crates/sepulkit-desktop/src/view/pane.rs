@@ -624,6 +624,7 @@ impl Pane {
             News::Opened(chat) if *chat == self.chat => self.chat_opened(cx),
             News::Chat(chat) if *chat == self.chat => self.chat_changed(cx),
             News::Session(session) if *session == self.key.session => {
+                self.tell_scope(cx);
                 self.ask_for_trust(cx);
                 self.look_for_obstacles(cx);
                 self.tell_skills(cx);
@@ -747,13 +748,19 @@ impl Pane {
             .place()
             .map(|place| SharedString::from(place.to_owned()));
         let (can_change, can_allow_all) = (host.can_change(), host.can_allow_all());
-        let is_run = self.is_run(cx);
         transcript.update(cx, |transcript, cx| {
             transcript.set_device(place, cx);
             transcript.set_view_only(!can_change, cx);
             transcript.set_offers_all(can_allow_all, cx);
-            transcript.set_run(is_run);
         });
+        self.tell_scope(cx);
+    }
+
+    fn tell_scope(&self, cx: &mut Context<Self>) {
+        let scope = self.scope(cx);
+        if let Some(transcript) = &self.transcript {
+            transcript.update(cx, |transcript, _| transcript.set_scope(scope));
+        }
     }
 
     fn learn_earlier_prompts(&self, cx: &mut Context<Self>) {

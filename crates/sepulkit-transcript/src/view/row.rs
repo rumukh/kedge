@@ -16,7 +16,7 @@ use jiff::{Timestamp, tz::TimeZone};
 use sepulkit_link::extensions::{Place as Cell, PrivilegeKind};
 
 use super::{
-    Transcript,
+    Scope, Transcript,
     board::Boards,
     find::Ranges,
     icon::Icon,
@@ -121,9 +121,12 @@ const REMARK: f32 = 0.5;
 /// What the button does that allows everything.
 const ABOUT_ALL: &str = "Allows this, and nothing in this session asks any more. You can switch that \
                          off below the prompt.  Alt+A";
-/// The same in a session that an automation has started. Its next run gets another one.
+/// The same in a session that an automation has started.
 const ABOUT_RUN: &str = "Allows this, and nothing asks any more, but only in this run. You can switch \
                          that off below the prompt.  Alt+A";
+const ABOUT_ALL_RUNS: &str = "Allows this, and nothing asks any more in this and all later runs of the \
+                              automation. You can switch that off below the prompt, or on the page \
+                              “Automations”.  Alt+A";
 
 /// How far a row is to the right of what it belongs to.
 const INDENT: f32 = 1.5;
@@ -1140,9 +1143,10 @@ impl RowView {
             let transcript = self.shared.transcript.clone();
             let about = move |window: &mut Window, cx: &mut App| {
                 let transcript = transcript.upgrade();
-                let text = match transcript.is_some_and(|it| it.read(cx).is_run()) {
-                    true => ABOUT_RUN,
-                    false => ABOUT_ALL,
+                let text = match transcript.map(|it| it.read(cx).scope()).unwrap_or_default() {
+                    Scope::Session => ABOUT_ALL,
+                    Scope::Run => ABOUT_RUN,
+                    Scope::AllRuns => ABOUT_ALL_RUNS,
                 };
                 let words = move |_: &mut Window, _: &mut App| div().max_w(widest).child(text);
                 Tooltip::element(words).build(window, cx)
