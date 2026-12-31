@@ -57,7 +57,9 @@ needs for that is in [Sepulkit on a server](server.md).
 - **Your fingerprint** or your PIN is needed before a computer does something, unless the phone was
   unlocked in the last five minutes. That's in the settings, too.
 - **A later version:** the settings can look for one, and only do that when you want it. If a computer
-  has a later version than the app, the list says so.
+  has a later version than the app, the list says so. If an older app gets a 403 from GitHub, open
+  [the latest APK](https://github.com/rumukh/sepulkit/releases/latest/download/sepulkit-android.apk)
+  on the phone and let Android update the app. Don't uninstall it first.
 - **A lost phone** is locked out with `sepulkit devices revoke NAME` on the computer. As soon as the phone
   notices that, it forgets everything that it knows from that computer. It also does that if it can't reach
   a computer for two weeks. If it wasn't locked, read [A lost device](server.md#a-lost-device).
@@ -122,6 +124,8 @@ On Windows, the build folders have to be on the same drive as the code. To have 
   `adb emu virtualscene-image wall code.png`, and walk there with `adb emu automation play` and the file
   `resources/macros/Walk_to_image_room` of the emulator.
 - `./gradlew :app:lintRelease :app:licensee` looks for mistakes, and for licences that aren't allowed.
-- With `-PappReleases=http://10.0.2.2:8000/latest`, the app takes a server on your computer for GitHub.
-  So you can try out an update: build two apps with another `-PappVersion=`, install the older one, and
-  let the server say what GitHub would say about the later one.
+- With `-PappReleases=http://10.0.2.2:8000`, a debug build on the emulator takes a server on your
+  computer for GitHub. Build two apps with different `-PappVersion=` values and install the older one.
+  For a later version `0.8.0`, serve `latest/download/latest.json` with `{"number":"0.8.0"}`. Put
+  `sepulkit-android.apk` and the output of `sha256sum sepulkit-android.apk` as `SHA256SUMS` in
+  `download/v0.8.0/`. The app asks for the size with `HEAD` and only downloads the APK on "Update".
