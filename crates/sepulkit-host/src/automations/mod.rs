@@ -572,12 +572,20 @@ impl Owner {
         wait.or(is_running.then_some(every))
     }
 
-    async fn tick(&mut self) {
+    /// Returns whether everything is saved that has happened.
+    async fn catch_up(&mut self) -> bool {
         while let Some(event) = self.waiting.pop_front() {
             if !self.try_to_take(event).await {
                 self.halt();
-                return;
+                return false;
             }
+        }
+        true
+    }
+
+    async fn tick(&mut self) {
+        if !self.catch_up().await {
+            return;
         }
         self.take(Event::Tick).await;
         // A session that has crashed may have forgotten to say something.
@@ -658,8 +666,9 @@ impl Owner {
                 let lost = self.machine.all.iter().filter(|it| it.needs(grant));
                 let lost = lost.map(|it| it.definition.title.clone()).collect();
                 // It counts from now on, also if it can't be saved: nothing starts without a look at
-                // the right.
+                // the right. But if it can, the next host has to know what the user hears now.
                 self.waiting.push_back(Event::TakeBack(grant));
+                self.catch_up().await;
                 let _ = answer.send(lost);
                 self.ask_agents(self.agents());
             }
