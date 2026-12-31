@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{io::AsyncReadExt, process::Command};
 
+use crate::BLOCKS;
+
 /// What [`run`](Run) does.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -62,6 +64,7 @@ pub fn all(ledger: PathBuf, probe: PathBuf, shell: Arc<dyn Tool>) -> Vec<Arc<dyn
         description: "A tool for tests.".into(),
         parameters: json!({ "type": "object" }),
     };
+    let begins = ledger.with_file_name(BLOCKS);
     vec![
         Arc::new(Run {
             spec: spec("run"),
@@ -79,7 +82,10 @@ pub fn all(ledger: PathBuf, probe: PathBuf, shell: Arc<dyn Tool>) -> Vec<Arc<dyn
         }),
         Arc::new(Print(spec("print"))),
         Arc::new(Crash(spec("crash"))),
-        Arc::new(Block(spec("block"))),
+        Arc::new(Block {
+            spec: spec("block"),
+            begins,
+        }),
     ]
 }
 
@@ -314,12 +320,16 @@ impl Tool for Crash {
 }
 
 /// Keeps its thread busy, which no tool should do.
-struct Block(ToolSpec);
+struct Block {
+    spec: ToolSpec,
+    /// See [`BLOCKS`].
+    begins: PathBuf,
+}
 
 #[async_trait]
 impl Tool for Block {
     fn spec(&self) -> &ToolSpec {
-        &self.0
+        &self.spec
     }
 
     fn check(&self, _: &Value, _: &Workplace) -> Result<CallCheck, String> {
@@ -333,10 +343,7 @@ impl Tool for Block {
 
     async fn run(&self, arguments: Value, _: ToolContext) -> ToolOutcome {
         let ms = arguments["ms"].as_u64().unwrap_or(1_000);
-        // Clients see that a call runs a moment before it does.
-        if let Some(begun) = arguments["begun"].as_str() {
-            std::fs::write(begun, "").unwrap();
-        }
+        std::fs::write(&self.begins, "").expect("it's in a folder of the test");
         std::thread::sleep(Duration::from_millis(ms));
         ToolOutcome::default()
     }

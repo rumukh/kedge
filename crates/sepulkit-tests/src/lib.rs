@@ -56,6 +56,10 @@ pub const RETRIES: &str = "SEPULKIT_TEST_RETRIES";
 /// go.
 pub const CLOCK: &str = "test-clock.txt";
 
+/// The file in the folder for the data that's there once the tool `block` has begun. From then on, nothing stops
+/// it.
+pub const BLOCKS: &str = "test-blocks.txt";
+
 /// How many milliseconds the app's process stays after its end, as if Windows was too busy to clean
 /// up after it.
 pub const STAYS: &str = "SEPULKIT_TEST_STAYS";

@@ -456,10 +456,10 @@ impl Drop for Family {
     }
 }
 
-struct Job(OwnedHandle);
+pub struct Job(OwnedHandle);
 
 impl Job {
-    fn new() -> io::Result<Job> {
+    pub fn new() -> io::Result<Job> {
         // SAFETY: Both arguments may be null: default security, no name.
         let job = Job(own(unsafe { CreateJobObjectW(null(), null()) })?);
         // SAFETY: A plain C struct for which all zeroes means "no limits".
@@ -480,7 +480,7 @@ impl Job {
         Ok(job)
     }
 
-    fn add(&self, process: &OwnedHandle) -> io::Result<()> {
+    pub fn add(&self, process: &OwnedHandle) -> io::Result<()> {
         // SAFETY: Both handles are open.
         check(unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), process.as_raw_handle()) })
     }

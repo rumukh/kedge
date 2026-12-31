@@ -18,7 +18,7 @@ use sepulkit_link::{
     remote::key::DeviceId,
 };
 use sepulkit_tests::{
-    CODE_WAITS, Flavour, LINGER,
+    BLOCKS, CODE_WAITS, Flavour, LINGER,
     script::{call, calls, prompt, say},
 };
 use serde_json::{Value, json};
@@ -102,16 +102,13 @@ impl Scene {
         self.pair.server.start_host();
     }
 
-    /// Waits until the agent runs a command.
-    async fn until_running(&mut self) {
-        let talk = &self.talk;
-        let is_running = |it: &Follower| {
-            let turn = it.chat(talk).active_turn.as_ref()?;
-            let mut calls = tool_calls(&turn.response_parts);
-            let is_running = calls.any(|call| matches!(call, ToolCallState::Running(_)));
-            is_running.then_some(())
-        };
-        self.owner.until("the command", is_running).await;
+    /// Waits until the tool `block` has begun. Clients see it a moment earlier, and a stop still ends it then.
+    async fn until_blocked(&self) {
+        let begins = self.pair.server.place.folder.join(BLOCKS);
+        eventually("the tool that blocks", || async {
+            begins.exists().then_some(())
+        })
+        .await;
     }
 
     /// How often these commands have started and ended.
@@ -180,9 +177,9 @@ async fn what_a_lost_device_has_started_ends_and_the_rest_goes_on() {
         };
         let sent = scene.from_laptop.prompt(&scene.talk, "a", &first);
         sent.await.unwrap();
-        scene.until_running().await;
-        if !dies {
-            scene.pair.server.command("a").await;
+        match dies {
+            true => scene.until_blocked().await,
+            false => scene.pair.server.command("a").await,
         }
         let (laptop, talk) = (&scene.from_laptop, &scene.talk);
         for (client, kind, id) in [
@@ -555,11 +552,10 @@ async fn a_lost_device_doesnt_delete_a_session_that_still_works() {
     let mut scene = Scene::new().await;
     let talk = scene.talk.clone();
     // This one doesn't listen when somebody wants it to stop.
-    let begun = scene.pair.server.project().join("begun");
-    let step = call("block", json!({ "ms": 5_000, "begun": begun }));
+    let step = call("block", json!({ "ms": 5_000 }));
     let own = prompt("Work", &[step, say("Never.")]);
     scene.owner.prompt(&talk, "a", &own).await.unwrap();
-    eventually("the command", async || begun.exists().then_some(())).await;
+    scene.until_blocked().await;
     let ask = |method: &'static str| {
         let laptop = scene.from_laptop.client.clone();
         let about = json!({ "channel": talk.session });
@@ -576,6 +572,7 @@ async fn a_lost_device_doesnt_delete_a_session_that_still_works() {
     assert!(is_complete(&scene.owner.ask(&talk, "Next").await));
     assert_eq!(scene.owner.list().await.len(), 1);
 }
+
 /// Whoever has the code could sign the host in to their own account later.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_device_doesnt_sign_the_host_in() {

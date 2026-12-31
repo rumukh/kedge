@@ -28,9 +28,15 @@ use crate::{
 /// Shells take a lot of time to start if all tests do it at once. Hold the permit while a test
 /// runs.
 async fn turn() -> SemaphorePermit<'static> {
-    static TURNS: Semaphore = Semaphore::const_new(3);
     TURNS.acquire().await.unwrap()
 }
+
+/// How long it may take until something has started, on a computer that's busy with other tests.
+const LONGEST_START: Duration = Duration::from_secs(120);
+
+/// So many tests can start shells at the same time.
+const MOST: u32 = 3;
+static TURNS: Semaphore = Semaphore::const_new(MOST as usize);
 
 fn shells() -> Vec<Shell> {
     shells_with(&OwnPrograms::default())
@@ -1433,6 +1439,8 @@ async fn a_pause_after_the_limit_comes_too_late() {
             ),
             folder: folder.path(),
             variables: &BTreeMap::new(),
+            #[cfg(windows)]
+            fits_both: true,
         };
         let stop = Stop::new().unwrap();
         let watch = Watch {
@@ -1910,7 +1918,13 @@ impl Hearts {
     }
 
     async fn wait_until_all_beat(&self) {
+        let begun = Instant::now();
         while !self.all_beat() {
+            let missing = self.missing();
+            assert!(
+                begun.elapsed() < LONGEST_START,
+                "these don't start: {missing:?}"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -1918,7 +1932,7 @@ impl Hearts {
     fn block_until_all_beat(&self) -> bool {
         let begun = Instant::now();
         while !self.all_beat() {
-            if begun.elapsed() > Duration::from_secs(120) {
+            if begun.elapsed() > LONGEST_START {
                 return false;
             }
             thread::sleep(Duration::from_millis(20));
@@ -2020,6 +2034,82 @@ async fn odd_variables_do_no_harm() {
         // The backtick wants to go on in the next line.
         let outcome = run(&mut session, &shell, "echo 'a' `").await;
         assert_eq!(text(&outcome), "a\nExit code: 0");
+    }
+}
+
+/// Something else has got Windows stuck. Each agent hears that before anything of it runs in a shell that it
+/// doesn't expect.
+#[cfg(windows)]
+#[tokio::test]
+async fn commands_go_on_in_the_other_powershell() {
+    let _turn = turn().await;
+    let Some(new) = Interpreter::new(&variables(&OwnPrograms::default())) else {
+        return;
+    };
+    let shell = Shell::with(new, OwnPrograms::default(), Arc::default());
+    let command = "'ran' > ran.txt; $PSVersionTable.PSVersion.Major";
+    let mut before = Session::new();
+    assert_eq!(
+        text(&run(&mut before, &shell, command).await),
+        "7\nExit code: 0"
+    );
+    // One that's just being created would still work.
+    let begun = Instant::now();
+    while !shell.interpreter.has_all_spares() {
+        assert!(begun.elapsed() < LONGEST_START, "the spares don't start");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    shell.interpreter.get_stuck();
+    shell.interpreter.kill_spares();
+    for mut session in [before, Session::new()] {
+        let file = session.folder().join("ran.txt");
+        let _ = fs::remove_file(&file);
+        let outcome = run(&mut session, &shell, command).await;
+        let said = text(&outcome);
+        assert!(
+            outcome.is_error && said.contains("Windows PowerShell 5.1"),
+            "{said}"
+        );
+        assert!(
+            said.contains("restarted") && said.contains("hasn't run"),
+            "{said}"
+        );
+        assert!(!file.exists());
+        for _ in 0..2 {
+            let outcome = run(&mut session, &shell, command).await;
+            assert_eq!(text(&outcome), "5\nExit code: 0");
+        }
+        assert!(file.exists());
+    }
+    assert!(shell.interpreter.changes_arguments("echo"));
+    assert_eq!(shell.try_out(), Ok(()));
+}
+
+/// Two agents begin their commands at the very moment when the last PowerShell has ended. If that's the one
+/// from the Store, Windows got stuck there, and no agent could do anything any more.
+#[cfg(windows)]
+#[tokio::test]
+async fn two_can_begin_when_the_last_one_has_just_ended() {
+    // Where somebody works, a mistake here would be bad for them, too.
+    if env::var_os("CI").is_none() {
+        return;
+    }
+    let _alone = TURNS.acquire_many(MOST).await.unwrap();
+    for shell in shells() {
+        if !shell.interpreter.is_from_store() {
+            continue;
+        }
+        for _ in 0..30 {
+            let last = shell.interpreter.start_one().unwrap();
+            thread::sleep(Duration::from_millis(500));
+            drop(last);
+            thread::scope(|scope| {
+                let start = || shell.interpreter.start_one();
+                for one in [scope.spawn(start), scope.spawn(start)] {
+                    one.join().unwrap().unwrap();
+                }
+            });
+        }
     }
 }
 
