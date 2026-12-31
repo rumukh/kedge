@@ -94,11 +94,14 @@ pub fn last_run(host: &Host, session: &str) -> Option<RunExtra> {
 /// So many of its last runs an automation knows.
 const KNOWN_RUNS: usize = 20;
 
-/// What the automation is called that has made this session. Somebody may have given the session another name.
+/// The automation that has made this session for one of its runs, if it's still there.
+fn starter<'a>(host: &'a Host, session: &Entry) -> Option<&'a AutomationEntry> {
+    host.automation(session.automation.as_ref()?)
+}
+
+/// What that one is called. Somebody may have given the session another name.
 pub fn name(host: &Host, session: &Entry) -> String {
-    let automation = session.automation.as_ref();
-    let automation = automation.and_then(|automation| host.automation(automation));
-    let name = automation.map(|entry| safe::title(&entry.definition.title));
+    let name = starter(host, session).map(|entry| safe::title(&entry.definition.title));
     name.unwrap_or_else(|| session.title.clone())
 }
 
@@ -150,14 +153,11 @@ pub fn is_at_work_in(host: &Host, session: &str) -> bool {
     runs_in(host, session).any(is_at_work)
 }
 
-/// The automation that has made this session for one of its runs, as long as it knows that one.
-fn starter_of<'a>(host: &'a Host, session: &str) -> Option<&'a AutomationEntry> {
-    let is_its = |run: &AutomationRunSummary| run.primary_session.as_deref() == Some(session);
-    let mut all = host.automations.iter().flat_map(|it| &it.entries);
-    all.find(|entry| {
-        let place = DefinitionExtra::of(&entry.definition).session;
-        place.as_deref() != Some(session) && entry.runs.iter().any(is_its)
-    })
+/// The one whose runs all go by the same choice as this session.
+fn chooser<'a>(host: &'a Host, session: &str) -> Option<&'a AutomationEntry> {
+    let is_for_runs = host.said_in(session).for_all_runs;
+    let session = host.sessions.get(session).filter(|_| is_for_runs)?;
+    starter(host, session)
 }
 
 /// What the user has to say in a session to have everything allowed there, or not. If it's like that in all of
@@ -171,7 +171,7 @@ pub fn own_choice(host: &Host, session: &str, is_on: bool) -> Option<bool> {
         agent.is_some_and(|agent| host.said_in(&agent).allows_all == Some(false))
     };
     let is_for_runs = host.said_in(session).for_all_runs;
-    let must_say = is_for_runs && (!is_on || starter_of(host, session).is_some_and(says_no));
+    let must_say = is_for_runs && (!is_on || chooser(host, session).is_some_and(says_no));
     (must_say || is_on != host.allows_all()).then_some(is_on)
 }
 
@@ -576,12 +576,14 @@ impl Allowed {
         if let Some(session) = &about.session {
             let session = Some(session).filter(is_on)?;
             // An agent that works for another one may have set it up there.
-            let other = starter_of(host, session).filter(|_| host.said_in(session).for_all_runs);
-            let place = other.map_or("in the session where it goes on".into(), |other| {
-                let name = safe::title(&other.definition.title);
-                let name = safe::short(&name, LONGEST_NAME);
-                format!("in the runs of “{name}”, where it goes on")
-            });
+            let place = match chooser(host, session) {
+                Some(other) => {
+                    let name = safe::title(&other.definition.title);
+                    let name = safe::short(&name, LONGEST_NAME);
+                    format!("in the runs of “{name}”, where it goes on")
+                }
+                None => "in the session where it goes on".into(),
+            };
             return Some(Self::in_session(session, &place, host));
         }
         if about.once {
@@ -1550,11 +1552,10 @@ mod tests {
         say_for_all(&mut here, false);
 
         // That's a run of another one, and its agent wants to look at something again later.
-        let runs = [run("completed", Some(1), &json!({ "turn": "" }))];
-        let mut other = self::entry("every day at 9:00", &runs, &json!({ "allowsAll": true }));
-        other.resource = "ahp-automation:/other".into();
+        let mut other = self::entry("every day at 9:00", &[], &json!({ "allowsAll": true }));
         other.definition.title = "Nightly".into();
-        entry.runs.clone_from(&other.runs);
+        entry.resource = "ahp-automation:/later".into();
+        add_run(&mut here, 1, true);
         here.take(all(vec![entry.clone(), other]));
         say(&mut here, 1, Some(true), true);
         let text = "Allow all: nothing asks you in the runs of “Nightly”, where it goes on.";
@@ -1586,9 +1587,9 @@ mod tests {
             (true, Some(false), true, true, Some(true)),
         ] {
             let mut here = host(&[READ, READ]);
-            let runs = [run("completed", Some(1), &json!({ "turn": "" }))];
+            add_run(&mut here, 1, true);
             let own = json!({ "setUpIn": "ahp-session:/2" });
-            here.take(all(vec![entry("every hour", &runs, &own)]));
+            here.take(all(vec![entry("every hour", &[], &own)]));
             say(&mut here, 1, Some(!is_on), for_all_runs);
             say(&mut here, 2, agent, false);
             say_for_all(&mut here, for_all);
