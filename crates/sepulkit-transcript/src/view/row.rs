@@ -781,7 +781,16 @@ impl RowView {
         };
         let beside = |text: &SharedString| width(text, &small, &[small.run(text.len())]);
         let has_room = || {
-            let enough = width(&text, &title, &runs).min(palette.space(ENOUGH_OF_A_TITLE));
+            // Of a path, the name of the file is enough. What stands for the rest is as wide as the slash.
+            let name = text.rfind(['/', '\\']).filter(|_| line.keeps_end);
+            let enough = match name.map(|start| SharedString::from(text[start..].to_owned())) {
+                Some(name) => {
+                    let code = self.look(Class::Code);
+                    width(&name, &code, &[code.run(name.len())])
+                }
+                None => width(&text, &title, &runs),
+            };
+            let enough = enough.min(palette.space(ENOUGH_OF_A_TITLE));
             let others = beside(&note) + time.as_ref().map_or(Pixels::ZERO, beside);
             enough + others + palette.space(AROUND_A_TITLE) <= self.inside()
         };
@@ -789,7 +798,11 @@ impl RowView {
         let can_go = line.what == What::Call(Status::Done);
         let has_note = !note.is_empty() && (!can_go || has_room());
         let passage = Passage::new(text, runs, Place::new(&self.row, 0), &self.shared.texts);
-        let passage = self.marked(passage.in_one_line(title.clone()));
+        let passage = match line.keeps_end {
+            true => passage.in_one_line_to_its_end(title.clone()),
+            false => passage.in_one_line(title.clone()),
+        };
+        let passage = self.marked(passage);
         let chevron = line.is_open.map(|is_open| {
             let icon = if is_open { Icon::Open } else { Icon::Closed };
             self.icon(icon, palette.muted.opacity(0.7))

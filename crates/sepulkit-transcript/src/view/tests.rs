@@ -670,6 +670,36 @@ fn a_note_goes_before_the_command_does(cx: &mut TestAppContext) {
     }
 }
 
+/// The name of a file says the most, and then how much has changed in there.
+#[gpui::test]
+fn a_long_path_loses_its_beginning(cx: &mut TestAppContext) {
+    let path = "crates/sepulkit-desktop/src/view/pane/composer/attachments.rs";
+    let diff = "@@ -1,1 +1,1 @@\n-one\n+two\n";
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        chat.edit_all(&[("b.rs", diff, 1, 1), (path, diff, 1, 1)]);
+        chat.end(10);
+    });
+    let line = user.place("Edit b.rs");
+    user.click(line);
+    for (width, has_start) in [(900.0, true), (360.0, false)] {
+        user.cx.simulate_resize(size(px(width), px(600.0)));
+        user.wait(1000);
+        let left = user.place("Edit b.rs").x;
+        let start = user.find("crates/").filter(|start| start.x > left);
+        assert_eq!(start.is_some(), has_start, "{width}");
+        let (name, note) = (user.place("attachments.rs").x, user.button("note").unwrap());
+        assert!(
+            left < name && name < note.left() && note.right() < px(width),
+            "{width}"
+        );
+    }
+    user.keys("ctrl-a");
+    let expected = format!("* `{path}` (+1 −1)");
+    let copied = user.copied();
+    assert!(copied.contains(&expected), "{copied}");
+}
+
 /// Its title isn't visible any more, and what comes and goes beside the buttons moves nothing.
 #[gpui::test]
 fn the_end_of_a_long_question_says_where_it_is(cx: &mut TestAppContext) {

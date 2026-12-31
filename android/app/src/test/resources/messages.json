@@ -1610,6 +1610,7 @@
                   "text": "4 calls"
                 },
                 "code": null,
+                "keepsEnd": true,
                 "note": "",
                 "took": null,
                 "since": 1798500000000,

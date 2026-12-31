@@ -587,7 +587,11 @@ private fun Line(line: Content.Line, toggle: () -> Unit) {
                         addStyle(look.mono.toSpanStyle(), code, text.length)
                     }
                 }
-            Text(title, style = style, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (line.keepsEnd) {
+                Text(title, style = style, maxLines = 1, overflow = TextOverflow.StartEllipsis)
+            } else {
+                Text(title, style = style, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
             if (line.note.isNotEmpty()) {
                 val small = look.small.copy(color = noteColor)
                 Text(line.note, style = small, maxLines = 2, overflow = TextOverflow.Ellipsis)
