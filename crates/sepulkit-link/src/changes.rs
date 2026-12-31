@@ -1,0 +1,154 @@
+//! What an agent has changed, and what was checked since then.
+//!
+//! [`Summary`] is one line about it. It's in the last note of a turn, as [`NoteExtra::Changes`], and the text of that note
+//! says the same for programs that don't know this. [`Changes`] is everything behind it. That can be long, so a client
+//! only reads it when somebody wants to see it: with AHP's `resourceRead`, from the address in [`Summary::list`].
+//!
+//! The host makes all sentences, so everybody says the same. Names of files and programs in there are in `` ` ``.
+//!
+//! [`NoteExtra::Changes`]: crate::extension::NoteExtra::Changes
+
+use ahp_types::{common::Uri, state::ContentRef};
+use serde::{Deserialize, Serialize};
+
+/// What has come of everything that followed from one prompt, in one line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Summary {
+    /// What has happened to files, such as `2 files changed +31 −6, maybe 1 more`.
+    pub title: String,
+    /// Everything else, such as ``then `cargo test` passed``. If it has several parts, they have ` · ` between them.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// [`Tone::Failed`] if a check or an edit has failed, and nothing has made up for that. Otherwise, it's
+    /// [`Tone::Quiet`].
+    #[serde(default, skip_serializing_if = "Tone::is_quiet")]
+    pub tone: Tone,
+    /// The turn is over, but Sepulkit is still looking at the files. Whoever reads [`Self::list`] gets it as soon as
+    /// that's done, and the right summary with it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_looking: bool,
+    /// If it's about several turns, because the user has steered the agent or something has woken it up: the ID of the
+    /// first one. The summaries of the turns from there on don't count any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Where the [`Changes`] are, as JSON.
+    pub list: Uri,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Tone {
+    /// A check or an edit has failed.
+    Failed,
+    /// Something has changed since a check, or nobody knows how it has ended.
+    Warning,
+    // Also stands for anything a newer version may add, so it has to come last.
+    #[default]
+    #[serde(other)]
+    Quiet,
+}
+
+impl Tone {
+    pub fn is_quiet(&self) -> bool {
+        *self == Self::Quiet
+    }
+}
+
+/// Everything that's behind a [`Summary`]. People see it in this order.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Changes {
+    /// It's only another one than in the turn if that one [was still looking](Summary::is_looking).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Summary>,
+    /// What the agent has changed, or tried to change.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<ChangedFile>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<Check>,
+    /// What Git has brought, what others have changed meanwhile, and where nobody knows who it was.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<ChangedFile>,
+    /// One sentence for each thing that Sepulkit can't know. It also says if there are more files than fit in here.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// The same for the whole session, up to the end of this turn. It's missing if that's nothing else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<WholeSession>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChangedFile {
+    /// Its path from the folder of the session on, with `/`. If it's outside of that, it's the whole path.
+    pub name: String,
+    /// So many lines are new, and so many are gone. They're missing if nobody can count them, because it isn't text or
+    /// it's too large.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed: Option<u64>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub is_new: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub is_gone: bool,
+    /// What there's to say about it, such as ``while `cargo update` ran`` or `an edit failed`. It's empty if there were
+    /// only edits.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(skip_serializing_if = "Tone::is_quiet")]
+    pub tone: Tone,
+    /// What's different. If several have changed the file, each of them can have one of its own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub differences: Vec<Difference>,
+}
+
+/// What's different in a file, in the usual form: with a line that starts with `@@` before each place.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Difference {
+    /// What has done this, such as ``While `cargo fmt` ran``. It's empty if there's only one.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub by: String,
+    /// A long one isn't in here, but somebody can read it from [`Self::content`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<ContentRef>,
+}
+
+/// A test, a lint or a build, as it has run the last time.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Check {
+    /// Such as `cargo test -p core`.
+    pub name: String,
+    /// How it has ended and what has changed since, such as ``passed, but `store.rs` has changed since``.
+    pub note: String,
+    #[serde(skip_serializing_if = "Tone::is_quiet")]
+    pub tone: Tone,
+    /// In milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub took: Option<i64>,
+    /// More about it, one sentence each: how earlier runs have ended, or all files that have changed since.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<String>,
+    /// What the command has printed that it was in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<ContentRef>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WholeSession {
+    pub files: u64,
+    pub added: u64,
+    pub removed: u64,
+    /// Where its [`Changes`] are, as JSON.
+    pub list: Uri,
+}
+
+fn is_false(it: &bool) -> bool {
+    !it
+}
