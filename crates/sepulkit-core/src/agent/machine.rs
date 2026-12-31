@@ -469,6 +469,12 @@ impl Agent {
         &self.state.carried.waiting
     }
 
+    /// Whether this was accepted at some time, and its content is still the same.
+    pub fn knows(&self, id: PromptId, message: &UserMessage) -> bool {
+        let known = self.state.known.get(&id);
+        known.is_some_and(|known| known.hash == KnownPrompt::hash_of(message))
+    }
+
     /// All rights with which somebody has set something going here that isn't over.
     pub fn grants(&self) -> Vec<GrantId> {
         let carried = &self.state.carried;

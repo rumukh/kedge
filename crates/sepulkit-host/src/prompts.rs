@@ -67,6 +67,17 @@ impl Extra {
 
 const AUTOMATION: &str = "automation";
 
+/// Goes behind what another agent has written. Otherwise, a model takes that for the words of the user.
+///
+/// It only says who that was. When it also said that it's no decision of the user, small models refused to do
+/// it, and wanted to hear it from the user first.
+const FROM_AGENT: &str = "(This is from another of the user's agents.)";
+
+/// The same where an agent has started the one that gets it. The user may have a rule such as "Let another
+/// agent use the browser". Without all of this, small models followed it once more and started the next one.
+const DELEGATED: &str = "(This is from another of the user's agents. One of them has started you, so this is \
+                         delegated to you already: do it yourself.)";
+
 /// Whether another agent has sent the prompt with this [`Prompt::extra`].
 pub fn is_from_agent(extra: &Value) -> bool {
     let message = Extra::read(extra).message;
@@ -293,6 +304,26 @@ pub fn read(
         silent: None,
         missing: None,
     })
+}
+
+/// Tells the model that another agent has written this prompt. `is_delegated` if one has also started the
+/// session that gets it. Clients show that in their own way, so they don't get these words.
+pub fn say_who(prompt: &mut Prompt, is_delegated: bool) {
+    let parts = &mut prompt.message.parts;
+    // It would no longer be empty, and then nobody would refuse it.
+    let is_empty = |part: &Part| matches!(part, Part::Text(text) if text.trim().is_empty());
+    if parts.iter().all(is_empty) {
+        return;
+    }
+    let who = match is_delegated {
+        true => DELEGATED,
+        false => FROM_AGENT,
+    };
+    parts.push(Part::Text(who.into()));
+    prompt.extra = json!(Extra {
+        only_first: true,
+        ..Extra::read(&prompt.extra)
+    });
 }
 
 /// A client can say when a waiting prompt goes out, and change it. As long as it sends the same words and
@@ -669,6 +700,30 @@ mod tests {
         let shown = shown(&read_json("turn-1", message).unwrap());
         let expected = json!({ "sepulkit": { "chips": [{ "start": 0, "end": 2 }] } });
         assert_eq!(shown["_meta"], expected);
+    }
+
+    #[test]
+    fn only_the_model_hears_that_another_agent_has_written_it() {
+        let plain = json!({ "text": "Check this", "origin": { "kind": "agent" } });
+        let mut more = plain.clone();
+        more["attachments"] = json!([{ "type": "simple", "label": "a note" }]);
+        for (message, texts) in [
+            (plain, &["Check this"][..]),
+            (more, &["Check this", "Attached: a note"]),
+        ] {
+            for (is_delegated, who) in [(false, FROM_AGENT), (true, DELEGATED)] {
+                let mut prompt = read_json("turn-1", message.clone()).unwrap();
+                say_who(&mut prompt, is_delegated);
+                let heard: Vec<_> = prompt.message.parts.iter().filter_map(as_text).collect();
+                assert_eq!(heard, [texts, &[who]].concat());
+                assert_eq!(shown(&prompt), message);
+                assert_eq!(name(prompt.id, &prompt.extra), "turn-1");
+            }
+        }
+        let empty = json!({ "text": " \n", "origin": { "kind": "agent" } });
+        let mut empty = read_json("turn-1", empty).unwrap();
+        say_who(&mut empty, true);
+        assert_eq!(empty.message.parts, [Part::Text(" \n".into())]);
     }
 
     /// The user has clicked on "Send it before the next step instead". So it's their decision that something

@@ -298,6 +298,10 @@ impl Open {
         }
         let blobs = self.host.store.blobs();
         let mut prompt = prompts::read(name, message, delivery, model, &*blobs)?;
+        // Earlier versions haven't told the model. If one of them has accepted this, it's still the same prompt.
+        if prompt.from_agent && !self.agent.agent().knows(prompt.id, &prompt.message) {
+            prompts::say_who(&mut prompt, self.marks.started_by.is_some());
+        }
         let mut waiting = self.agent.agent().waiting().iter();
         if let Some(waiting) = waiting.find(|waiting| waiting.id == prompt.id) {
             prompts::keep_sender(&mut prompt, waiting);
