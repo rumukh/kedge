@@ -21,8 +21,8 @@ use windows_sys::{
     },
     Win32::{
         Foundation::{
-            ERROR_INVALID_PARAMETER, FILETIME, STATUS_INFO_LENGTH_MISMATCH, STATUS_SUCCESS,
-            WAIT_TIMEOUT,
+            ERROR_INVALID_PARAMETER, FILETIME, STATUS_INFO_LENGTH_MISMATCH, STATUS_PENDING,
+            STATUS_SUCCESS, WAIT_TIMEOUT,
         },
         System::{
             Diagnostics::Debug::ReadProcessMemory,
@@ -116,7 +116,8 @@ fn sleepers(rights: u32) -> io::Result<Vec<Sleeper>> {
             let details = Details::of(process.as_handle()).ok()?;
             // A program that was suspended later has done something before, and may be needed again.
             let has_never_run = details.used == 0 && !has_begun(&process, &details)?;
-            has_never_run.then(|| Sleeper {
+            // Hosts keep one asleep, which ends with them. For a moment, it can still be there.
+            (has_never_run && !details.is_ending).then(|| Sleeper {
                 process,
                 about: About {
                     name,
@@ -196,6 +197,8 @@ struct Details {
     created: u64,
     /// 0 if it's still there.
     ended: u64,
+    /// Whether somebody has ended it, although it may not be gone yet.
+    is_ending: bool,
     /// How much processor time, in the same steps. Windows doesn't count every little bit.
     used: u64,
     /// Where it has what its loader knows.
@@ -231,6 +234,7 @@ impl Details {
             parent: info.InheritedFromUniqueProcessId as u32,
             created,
             ended,
+            is_ending: info.ExitStatus != STATUS_PENDING,
             used: kernel + user,
             block: info.PebBaseAddress as usize,
         })

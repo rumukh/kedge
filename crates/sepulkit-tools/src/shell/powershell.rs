@@ -280,10 +280,7 @@ impl Interpreter {
     }
 
     pub fn is_from_store(&self) -> bool {
-        self.launcher
-            .program
-            .to_string_lossy()
-            .contains("WindowsApps")
+        process::is_from_store(&self.launcher.program)
     }
 
     pub fn kill_spares(&self) {

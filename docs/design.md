@@ -209,6 +209,12 @@ Each stretch begins with a system prompt: how to work, where the agent is, the i
   - *Asleep, and then into the job:* in 500 tries, nothing happened to anybody.
 
   One case is left that nobody can prevent: a command is stopped in the very millisecond in which it creates such a program itself. If it does nothing else, that's one of ten stops. With 40 ms between two of them, it was none of 200.
+- **PowerShell from the Store is created one after another, and one more stays there.** When the last program of such a package has ended, Windows removes the container that they've shared. If two are created at that very moment, a service of Windows runs in circles for ever. Then nobody can start any program of that package until Windows is restarted, and whoever tries it hangs. A small program without anything of ours shows that:
+  - *Two at a time, directly after the last one has ended:* stuck in 18 of 126 rounds. A little later, it was none of 139.
+  - *One at a time:* none of 948.
+  - *Two to four at a time, but one more is always there:* none of 1,645.
+
+  So hosts create them one after another, and keep one asleep. As long as that's there, it also protects the windows and programs of the user. It never runs, and it ends with its host, or after an hour without a new one. Otherwise, the Store could never update PowerShell.
 - **`rg` works everywhere.** Models try it before anything else, but Windows has nothing like it. So Sepulkit brings ripgrep along, in the folder `tools` next to its programs. That comes last in `PATH`, so a user's own one is used first. Sessions don't remember the folder, because the next version of Sepulkit has another one.
 - **Nothing found isn't a failure.** `rg`, `grep`, `git grep` and `findstr` end with 1 then, and `diff` does if there are differences. The result says so, for the model and the user. This only goes for a single command, and only if there can't be another reason. In PowerShell, what a search finds may still be cut or sorted, as in `rg x | Select-Object -First 20`. Everything else that doesn't end with 0 has failed.
 - PowerShell takes about half a second to start, and several seconds on a busy PC. So two of them are kept ready while an agent works, and they go ahead of other programs until their command runs. Each still runs only one command.

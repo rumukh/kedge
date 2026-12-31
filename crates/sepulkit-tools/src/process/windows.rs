@@ -5,7 +5,7 @@ use std::{
     ffi::{OsStr, OsString, c_void},
     io,
     marker::PhantomData,
-    mem::{size_of, size_of_val, zeroed},
+    mem::{size_of, size_of_val},
     os::windows::{
         ffi::OsStrExt,
         io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle},
@@ -39,15 +39,12 @@ use windows_sys::Win32::{
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
         Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS},
         Threading::{
-            ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW,
-            CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW,
-            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-            GetCurrentThread, GetExitCodeProcess, GetPriorityClass, GetThreadPriority,
-            IDLE_PRIORITY_CLASS, INFINITE, InitializeProcThreadAttributeList,
-            NORMAL_PRIORITY_CLASS, PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResetEvent, ResumeThread,
-            STARTF_USECOUNTCHARS, STARTF_USESTDHANDLES, STARTUPINFOEXW, SetEvent, SetPriorityClass,
-            SetThreadPriority, THREAD_PRIORITY_HIGHEST, TerminateProcess,
+            ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, CreateEventW,
+            DeleteProcThreadAttributeList, GetCurrentProcess, GetCurrentThread, GetExitCodeProcess,
+            GetPriorityClass, GetThreadPriority, IDLE_PRIORITY_CLASS, INFINITE,
+            InitializeProcThreadAttributeList, NORMAL_PRIORITY_CLASS,
+            PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            ResetEvent, SetEvent, SetPriorityClass, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
             UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
         },
     },
@@ -58,13 +55,13 @@ use super::{
     PIPE_SIZE, Paused, Variables, Watch, keep, next_measure,
 };
 
+mod create;
+#[cfg(test)]
+pub use create::is_from_store;
+use create::{Order, create};
 mod job;
 pub use job::MARK;
 use job::{Family, is_alive};
-
-/// PowerShell cuts tables off at the width of its console, even if nobody sees that one. The
-/// default of 120 cuts off many paths.
-const CONSOLE_SIZE: (u32, u32) = (200, 9000);
 
 /// How often to look for processes that have left the job of a program. Tests do it more often,
 /// because looking at the wrong moment once kept programs from starting.
@@ -119,28 +116,6 @@ impl Running {
         let (notes, their_notes) = pipe(PIPE_ACCESS_INBOUND, write)?;
         let (output, their_output) = pipe(PIPE_ACCESS_INBOUND, write)?;
 
-        // Without this list the program would also get what other threads happen to have open
-        // for their own programs.
-        let handles = [&input, &their_message, &their_notes, &their_output]
-            .map(|handle| handle.as_raw_handle());
-        let mut attributes = Attributes::new(&handles)?;
-
-        // SAFETY: Plain C structs for which all zeroes is a valid start.
-        let (mut startup, mut started): (STARTUPINFOEXW, PROCESS_INFORMATION) =
-            unsafe { (zeroed(), zeroed()) };
-        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USECOUNTCHARS;
-        let (their_input, their_errors) = match launch.is_plain {
-            true => (&their_message, &their_notes),
-            false => (&input, &their_output),
-        };
-        startup.StartupInfo.hStdInput = their_input.as_raw_handle();
-        startup.StartupInfo.hStdOutput = their_output.as_raw_handle();
-        startup.StartupInfo.hStdError = their_errors.as_raw_handle();
-        startup.StartupInfo.dwXCountChars = CONSOLE_SIZE.0;
-        startup.StartupInfo.dwYCountChars = CONSOLE_SIZE.1;
-        startup.lpAttributeList = attributes.list();
-
         let channels = Channels {
             message: their_message.as_raw_handle() as usize,
             notes: their_notes.as_raw_handle() as usize,
@@ -154,9 +129,6 @@ impl Running {
             ),
         };
         line.push(0);
-        let program = wide(&program);
-        let folder = wide(launch.folder.as_os_str());
-        let variables = block(&variables);
 
         // A command is waiting for it, or will be soon. If it weren't ready by then, that would cost
         // seconds on a busy PC. What it starts itself doesn't inherit this.
@@ -167,33 +139,18 @@ impl Running {
             _ if launch.is_plain => 0,
             _ => ABOVE_NORMAL_PRIORITY_CLASS,
         };
-
-        // SAFETY: All strings end in a zero and outlive the call, and the command line is
-        // writable, as required. So do the attributes.
-        check(unsafe {
-            CreateProcessW(
-                program.as_ptr(),
-                line.as_mut_ptr(),
-                null(),
-                null(),
-                1,
-                EXTENDED_STARTUPINFO_PRESENT
-                    | CREATE_UNICODE_ENVIRONMENT
-                    | CREATE_NO_WINDOW
-                    | CREATE_SUSPENDED
-                    | priority,
-                variables.as_ptr().cast(),
-                folder.as_ptr(),
-                (&raw const startup).cast(),
-                &mut started,
-            )
-        })?;
-        // SAFETY: The call succeeded, so both handles are valid and ours.
-        let (process, thread) = unsafe {
-            (
-                OwnedHandle::from_raw_handle(started.hProcess),
-                OwnedHandle::from_raw_handle(started.hThread),
-            )
+        let order = Order {
+            program: wide(&program),
+            line,
+            folder: wide(launch.folder.as_os_str()),
+            variables: block(&variables),
+            handles: vec![input, their_message, their_notes, their_output],
+            usual: match launch.is_plain {
+                true => [1, 3, 2],
+                false => [0, 3, 3],
+            },
+            priority,
+            keeps_one: !launch.is_plain,
         };
         // It sleeps until it's in the job, so it can't have started anything before. If we're killed in the
         // meantime, whoever has started us ends it, see `sepulkit_contain::sleepers`.
@@ -202,13 +159,9 @@ impl Running {
         // its package, all others that the user starts later get into our job, too, and end with our command.
         // Two more ways are no better. If it's awake at once, or belongs to us as to a debugger, and we're
         // killed at the wrong moment, Windows ends all others from its package.
-        if let Err(error) = family.add(&process) {
-            // SAFETY: The handle is valid.
-            unsafe { TerminateProcess(process.as_raw_handle(), 1) };
-            return Err(error);
-        }
-        // SAFETY: The handle is valid.
-        unsafe { ResumeThread(thread.as_raw_handle()) };
+        let created = create(&program, order)?;
+        family.add(created.process())?;
+        let process = created.wake();
         Ok(Running {
             family,
             process,
