@@ -128,6 +128,9 @@ const ABOUT_ALL_RUNS: &str = "Allows this, and nothing asks any more in this and
                               automation. You can switch that off below the prompt, or on the page \
                               “Automations”.  Alt+A";
 
+/// The text of a prompt has at least this much room next to its author.
+const LEAST_TEXT: f32 = 10.0;
+
 /// How far a row is to the right of what it belongs to.
 const INDENT: f32 = 1.5;
 /// The same for what's in a list.
@@ -453,12 +456,18 @@ impl RowView {
             }
         };
         let text = filled(div().flex_1().min_w_0(), text);
-        let line = div().w_full().flex().gap(palette.space(1.0)).child(text);
-        let line = line.when(has_head, |row| {
-            let head = self.label(head.join(" · "), Class::Small);
-            let line = self.look(Class::Body).line;
-            row.child(head.h(line).flex_none().flex().items_center())
-        });
+        let line = div().w_full().flex().gap_x(palette.space(1.0));
+        let line = match has_head {
+            // In a narrow view, its author would leave no room for the text, so that goes below them.
+            true => {
+                let head = self.label(head.join(" · "), Class::Small);
+                let head = head.line_height(self.look(Class::Body).line);
+                line.flex_wrap_reverse()
+                    .child(text.min_w(palette.space(LEAST_TEXT)))
+                    .child(head.max_w_full().flex_none().self_start())
+            }
+            false => line.child(text),
+        };
         let row = div()
             .w_full()
             .relative()

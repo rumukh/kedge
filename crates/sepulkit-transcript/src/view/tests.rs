@@ -624,6 +624,27 @@ fn the_button_shows_the_whole_name_of_the_device(cx: &mut TestAppContext) {
     }
 }
 
+/// The author can have a long name, too, but nobody could read a text with one letter in each line.
+#[gpui::test]
+fn a_prompt_has_room_next_to_its_author(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.start(json!({
+            "text": "Read the new issues",
+            "origin": { "kind": "automation" },
+            "_meta": { "sepulkit": { "sender": "The new issues of all projects" } },
+        }));
+    });
+    let tops = [800.0, 420.0, 240.0].map(|width| {
+        user.cx.simulate_resize(size(px(width), px(600.0)));
+        user.wait(1000);
+        let [first, last] = ["Read", "issues"].map(|word| user.place(word).y);
+        assert_eq!(first, last, "{width}");
+        first
+    });
+    // If there's too little of it, the text is below them, and they can have more than one line.
+    assert!(tops[0] < tops[1] && tops[1] < tops[2], "{tops:?}");
+}
+
 /// The start of a command says more than that it's in the background. But a failure stays.
 #[gpui::test]
 fn a_note_goes_before_the_command_does(cx: &mut TestAppContext) {
