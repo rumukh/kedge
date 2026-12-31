@@ -44,6 +44,7 @@ impl Follower {
             version: version.into(),
             session: talk.map(|talk| talk.session.clone()),
             at_once,
+            is_way_back: false,
             after: None,
             by: None,
         };

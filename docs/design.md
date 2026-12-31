@@ -600,6 +600,8 @@ versions/
 
 **The way back by hand** is `sepulkit versions back`, or a button in the settings of the window. It works without a window, without a host and without a supervisor, and even if no program of the version starts, because the launcher in `bin` can do it alone. With `--now`, it doesn't wait for anything that's running. If the window doesn't come after a start, the launcher also offers it.
 
+It leads to the version that ran before this one, and the button says which one that is. That's also true for whoever tries a version for the second time: after an update, a way back and the same update again, the next way back ends where the first one did. Whoever goes back several times in a row gets to each earlier version that's still there, and then to the latest one again.
+
 **What agents may do.** `sepulkit handover` doesn't ask, because it can be undone, and Sepulkit undoes it by itself. It refuses code that doesn't have the commit of the version that runs, because the user would lose what's in there. It looks at that again right before the change, because another agent may have been faster. What can't be undone is stopping something of others that can't go on. So only the user can do that (`--now`), or decide about a version that waits. A command that changes something in `versions` or `bin` leads to a question. Agents find all of this in the skill `change-sepulkit`, and only when they need it.
 
 **The window** is a program of the version, too. When the host has changed, the app starts the one of the new version, and both work together for a moment:

@@ -266,6 +266,7 @@ impl World {
             id,
             to: version(name),
             at_once,
+            is_way_back: false,
         };
         self.say(format!("somebody wants {name}, which is {flavour:?}"));
         self.asks.push(request.clone());
@@ -1170,13 +1171,23 @@ fn a_good_version_wins_whatever_happens_to_the_others() {
         };
         play(seed, chaos, |world| {
             wait(world, 3);
+            // An agent can also build the same as somebody before.
+            let is_again = |number: u64| seed % 3 == 0 && number == 1;
+            if is_again(1) {
+                world.want("second", Good, false);
+                world.settle();
+                world.chaos = chaos;
+            }
             let mut good = Vec::new();
             for number in 0..3 {
-                let flavour = match world.random.once_in(3) {
+                let flavour = match world.random.once_in(3) && !is_again(number) {
                     true => world.random.pick(&BAD),
                     false => Good,
                 };
-                let name = format!("number {number}");
+                let name = match is_again(number) {
+                    true => "first".into(),
+                    false => format!("number {number}"),
+                };
                 if world.random.once_in(2) {
                     world.takers.insert(name.clone());
                 }
@@ -1298,6 +1309,62 @@ fn the_user_can_go_back_by_hand() {
     }
 }
 
+/// Something seems wrong, so the user goes back, tries the version once more, and goes back again, at
+/// any moment. That leads to the one that ran last, whatever has counted before. So does the way back
+/// without anybody.
+#[test]
+fn a_second_try_doesnt_hide_the_last_version() {
+    let back = |world: &mut World| {
+        let id = Uuid::from_u128(u128::from(world.random.next()));
+        while !world.disk.has_heard_of(id) {
+            world.go_back(id, None, false);
+            world.tick();
+        }
+    };
+    for seed in worlds(100) {
+        let chaos = Chaos {
+            supervisor: [0, 5 + seed % 40][seed as usize % 2],
+            ..Chaos::default()
+        };
+        play(seed, chaos, |world| {
+            let names = ["first", "second", "third"];
+            for name in &names[1..] {
+                world.want(name, Good, false);
+                world.settle();
+            }
+            for _ in 0..world.random.below(3) {
+                back(world);
+                world.settle();
+            }
+            world.chaos = chaos;
+            let last = world.state().current.clone().unwrap();
+            let others = names.into_iter().filter(|name| *name != last.name);
+            let again = world.random.pick(&others.collect::<Vec<_>>());
+            let flavour = world.random.pick(&[Good, Good, Good, DiesLater]);
+            world.want(again, flavour, false);
+            while world.disk.change.is_none() {
+                world.tick();
+            }
+            if flavour == Good {
+                let pause = world.random.below(25);
+                wait(world, pause);
+                back(world);
+            }
+            wait(world, 60);
+            world.settle();
+            world.check();
+            assert_eq!(world.state().current, Some(last));
+            // And all of them are still there.
+            let mut seen = HashSet::new();
+            while flavour == Good && seen.insert(world.state().current.clone()) {
+                back(world);
+                world.settle();
+            }
+            assert_eq!(seen.len(), if flavour == Good { 3 } else { 0 });
+        });
+    }
+}
+
 /// The user says it twice, and the second time without any patience.
 #[test]
 fn going_back_can_be_hurried() {
@@ -1399,6 +1466,7 @@ fn a_change_waits_for_commands_and_can_be_hurried() {
                     id,
                     to: version("second"),
                     at_once,
+                    is_way_back: false,
                 });
             }
             world.settle();
@@ -1469,11 +1537,17 @@ fn commands_come_back_from_a_version_that_nobody_wants() {
             if is_good {
                 let start = world.now + world.random.time(0..25_000);
                 let at_once = world.random.once_in(4);
+                let to = goes_further.then_some("first");
                 while world.now < start || !world.disk.has_heard_of(back) {
                     world.tick();
                     if world.now >= start {
-                        world.go_back(back, goes_further.then_some("first"), at_once);
+                        world.go_back(back, to, at_once);
                     }
+                }
+                // Whoever says it twice still means the same.
+                let change = world.state().change.as_ref();
+                if change.is_some_and(|change| change.undoes.is_some()) {
+                    world.go_back(Uuid::from_u128(2), to, false);
                 }
             }
             wait(world, 60);

@@ -23,6 +23,7 @@ use std::{
 };
 
 use jiff::Timestamp;
+use semver::Version as Number;
 use sepulkit_link::place;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -345,6 +346,30 @@ impl Versions {
             since: now(),
             before: others.filter(|version| version != own).collect(),
             ..State::default()
+        }
+    }
+
+    /// If the current version had been tried before, supervisors up to 0.7.0 have put the last one at the
+    /// end. But that's the first to go back to. Blocks.
+    pub fn repair_order(&self, state: &mut State) {
+        let Some(current) = &state.current else {
+            return;
+        };
+        let mut ended = state.ended.iter().rev();
+        let came = ended.find(|outcome| outcome.to == *current && outcome.problem.is_none());
+        let last = came.map(|came| &came.from);
+        let about = |version: &Version| self.manifest(version).unwrap_or_default();
+        let is_wrong = last.map(about).is_some_and(|last| {
+            let number = Number::parse(&last.number);
+            // After a way back from a later one, the end is the right place.
+            number.is_ok_and(|it| it <= Number::new(0, 7, 0)) && last.added < about(current).added
+        });
+        let place = state
+            .before
+            .iter()
+            .position(|version| Some(version) == last);
+        if let Some(place) = place.filter(|_| is_wrong) {
+            state.before[..=place].rotate_right(1);
         }
     }
 
@@ -717,6 +742,7 @@ mod tests {
                     id: uuid::Uuid::nil(),
                     to: eighth.clone(),
                     at_once: false,
+                    is_way_back: false,
                 },
                 from: seventh.clone(),
                 stage: Stage::Checking,

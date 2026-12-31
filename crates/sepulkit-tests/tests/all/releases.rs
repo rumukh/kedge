@@ -505,3 +505,29 @@ async fn sepulkit_changes_to_the_latest_release() {
     assert!(last.contains("doesn't like this computer"), "{words}");
     assert_eq!(counts(&rig), "0.2.0");
 }
+
+/// Something seems wrong with the latest release, so the user goes back, gets it once more to be sure,
+/// and goes back again. Nobody expects to land two releases earlier then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_try_leads_back_to_the_same_release() {
+    let rig = Rig::without_versions();
+    works(&install(&rig, &unpacked(&rig, "0.6.4"), &[]));
+    let mut client = rig.client().await;
+    client.settles("0.6.4").await;
+    let releases = Releases::new(&rig).await;
+    releases.publish(&rig, "0.6.5");
+    works(&releases.update(&rig, &[]));
+    client.settles("0.6.5").await;
+    releases.publish(&rig, "0.7.0");
+
+    for back in [&["0.6.5"][..], &["0.6.5", "0.6.4"]] {
+        works(&releases.update(&rig, &[]));
+        client.settles("0.7.0").await;
+        for number in back {
+            let words = works(&sepulkit(&rig, &["versions", "back"]));
+            let expected = format!("the version {number} again");
+            assert!(words.contains(&expected), "{words}");
+            client.settles(number).await;
+        }
+    }
+}

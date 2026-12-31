@@ -502,25 +502,19 @@ impl Machine {
         if state.has_heard_of(id) {
             return Ok(());
         }
-        let is_it = |version: &Version| to.is_none_or(|to| version.name == to);
-        let from = state.change.as_ref().filter(|change| !change.is_open());
-        let from = from.map(|change| change.from.clone());
         // It may be on its way back already, and this time the user is in a hurry.
         let change = state.change.iter_mut();
         let change = change
             .filter(|change| change.is_early())
             .map(|it| &mut it.request);
         let mut on_their_way = change.chain(&mut state.waiting);
-        let same = on_their_way.find(|it| {
-            let leads_back = from.as_ref() == Some(&it.to) || state.before.contains(&it.to);
-            leads_back && is_it(&it.to)
-        });
-        if let Some(same) = same {
+        if let Some(same) = on_their_way.find(|it| it.leads_back(to)) {
             same.at_once |= at_once;
             let of = same.id;
             state.echo(id, of, false);
             return Ok(());
         }
+        let is_it = |version: &Version| to.is_none_or(|to| version.name == to);
         let change = state.change.as_ref();
         let undone = change.filter(|change| is_it(&change.from));
         let to = match undone {
@@ -540,7 +534,12 @@ impl Machine {
                 self.state.echo(id, of, true);
                 self.undo(WANTED_BACK);
             }
-            None => self.state.waiting.push(Request { id, to, at_once }),
+            None => self.state.waiting.push(Request {
+                id,
+                to,
+                at_once,
+                is_way_back: true,
+            }),
         }
         Ok(())
     }
@@ -666,7 +665,7 @@ impl Machine {
     /// Going back has to work whatever happens, so that isn't called off.
     fn may_call_off(&self) -> bool {
         let change = self.state.change.as_ref();
-        change.is_some_and(|it| it.is_open() && !self.state.before.contains(&it.request.to))
+        change.is_some_and(|it| it.is_open() && !it.request.is_way_back)
     }
 
     fn decide(&mut self, now: Duration, wall: u64) -> Vec<Action> {
@@ -789,14 +788,10 @@ impl Machine {
             if change.request.to != *version {
                 return;
             }
-            let to = change.from.clone();
             // Without a host that works, nobody could tell. It may just not have connected yet.
             let works = matches!(change.stage, Stage::TakingOver | Stage::Probation);
             match works && self.candidate.is_some() {
-                true => {
-                    let at_once = false;
-                    self.change_back(Request { id, to, at_once }, problem);
-                }
+                true => _ = self.change_back(id, false, problem),
                 false => self.turn_back(problem),
             }
         } else if self.state.current.as_ref() == Some(version) && !self.state.has_heard_of(id) {
@@ -1027,7 +1022,8 @@ impl Machine {
         let can_give_up =
             role == Role::Candidate && stage != Some(Stage::GoingBack) && host.has_worked;
         if can_give_up && let Some(problem) = failure {
-            return self.give_up(problem);
+            let id = self.new_id();
+            return self.change_back(id, true, problem);
         }
         let is_giving_up = role == Role::Active && is_undoing && failure.is_some();
         let stuck_after = match host.phase {
@@ -1263,33 +1259,34 @@ impl Machine {
 
     /// The new version works, but it has to go all the same, for this reason. It counts until then, so
     /// nothing gets lost that runs in it: this is a change like any other one.
-    fn change_back(&mut self, request: Request, reason: String) -> bool {
-        let Some(Change { request: last, .. }) = self.state.change.take() else {
+    fn change_back(&mut self, id: Uuid, at_once: bool, reason: String) -> bool {
+        let Some(Change {
+            request: new,
+            from: last,
+            ..
+        }) = self.state.change.take()
+        else {
             return false;
         };
         self.state.remember(Outcome {
-            id: last.id,
-            from: request.to.clone(),
-            to: last.to.clone(),
+            id: new.id,
+            from: last.clone(),
+            to: new.to.clone(),
             problem: None,
             was_fine: false,
             has_worked: true,
             is_wanted: false,
             at: self.wall,
         });
-        self.state.count_for_now(&last.to, self.wall);
+        self.state.count_for_now(&new.to, self.wall);
         self.promote();
-        self.begin(request, last.to, Some(reason))
-    }
-
-    /// The new host says that it can't do its work, for this reason.
-    fn give_up(&mut self, problem: String) -> bool {
-        let Some(change) = &self.state.change else {
-            return false;
+        let request = Request {
+            id,
+            to: last,
+            at_once,
+            is_way_back: true,
         };
-        let (to, at_once) = (change.from.clone(), true);
-        let id = self.new_id();
-        self.change_back(Request { id, to, at_once }, problem)
+        self.begin(request, new.to, Some(reason))
     }
 
     /// The new host is the one that has the sessions, or gets them next.
@@ -1538,20 +1535,14 @@ impl Machine {
             return self.enter(Stage::TakingOver);
         };
         if let (Some(change), Some(next)) = (&self.state.change, self.state.waiting.first()) {
-            let last = change.from.clone();
-            if next.to == last {
+            if next.to == change.from {
                 let request = self.state.waiting.remove(0);
-                return self.change_back(request, WANTED_BACK.into());
+                return self.change_back(request.id, request.at_once, WANTED_BACK.into());
             }
-            if self.state.before.contains(&next.to) {
+            if next.is_way_back && next.to != change.request.to {
                 // That one still has to show that it works. So first back to the one that does.
                 let (at_once, id) = (next.at_once, self.new_id());
-                let request = Request {
-                    id,
-                    to: last,
-                    at_once,
-                };
-                return self.change_back(request, WANTED_BACK.into());
+                return self.change_back(id, at_once, WANTED_BACK.into());
             }
         }
         // Time alone isn't enough. If it hasn't been free since then, it may be stuck.

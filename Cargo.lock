@@ -7159,6 +7159,7 @@ dependencies = [
  "jiff 0.2.46",
  "rustix",
  "same-file",
+ "semver",
  "sepulkit-link",
  "serde",
  "serde_json",
