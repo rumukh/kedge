@@ -196,6 +196,7 @@ Each stretch begins with a system prompt: how to work, where the agent is, the i
 `shell`, `read`, `edit` and `write`, plus `ext`, a fixed entry point for tools that extensions add. Changing the tool list during a session would throw away the prompt cache on some models, so the list never changes.
 
 - `edit` replaces text that must match exactly once. `edit` and `write` replace the file in one step.
+- **`read` cuts lines after 2,000 bytes,** because longer ones are mostly data or generated code. The note there says how to see more. A line that's read alone has all the room of a call, which is 50 KB, and what comes after that is for `shell`.
 - **A test after a change that failed says so.** Agents write both in one reply, and all of it runs, because what a test says after an error helps, too. But if it passes on the old file, it looks like a proof. So if an `edit` or `write` has failed or wasn't allowed, the results of later commands in the same reply begin with the changes that are missing.
 - **Paths start in the session's folder,** also while the shell is in another one. An agent can forget that. So as long as the two differ, `read`, `edit` and `write` answer a relative path with the whole one.
 - `shell` runs each command in a new process: PowerShell on Windows, bash everywhere else. The folder and the environment variables carry over to the next command. The model gets a limited part of the output, and a file gets all of it.
