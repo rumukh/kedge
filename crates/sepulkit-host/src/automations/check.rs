@@ -17,10 +17,14 @@ use sepulkit_link::{
     automations::{self, Arguments, DefinitionExtra, Details, EntryExtra, Wish, describe_fully},
     files, when,
 };
-use sepulkit_tools::{AutomationCall, AutomationEffect, Automations};
+use sepulkit_tools::{AutomationCall, AutomationEffect, Automations, WorkCall};
 use tokio::sync::oneshot;
 
-use crate::{host::Host, names, session::Job};
+use crate::{
+    host::Host,
+    names,
+    session::{Job, allow_all::There, giving::quote},
+};
 
 pub struct Check(Weak<Host>);
 
@@ -46,15 +50,23 @@ impl Automations for Check {
                 sepulkit_paths::other_computer(folder, &[call.session_folder]).is_none()
                     && files::real_path(folder).is_ok_and(|it| host.remembered.is_trusted(&it))
             },
-            allows_all: &|place| match place {
-                Place::Session(name) => host.allows_all_in(name),
+            counts: &|place| match place {
+                Place::Session(name) => host.find_called(name).there,
                 Place::Runs(automation) => {
                     let id = names::automation_id(automation);
-                    id.is_some_and(|id| host.allows_all_in_next(id))
+                    id.map_or(There::Unclear, |id| host.in_next_run(id))
                 }
+                Place::Device => There::Unclear,
             },
         };
         world.effect(call)
+    }
+
+    fn why_ask_for_work(&self, call: &WorkCall) -> Option<String> {
+        match self.0.upgrade() {
+            Some(host) => host.why_ask_for_work(call),
+            None => Some("Sepulkit is about to end, so it can't check this.".into()),
+        }
     }
 }
 
@@ -73,8 +85,8 @@ struct World<'a> {
     /// In the time zone of the user.
     now: Zoned,
     is_trusted: &'a dyn Fn(&Path) -> bool,
-    /// Whether nothing asks the user there.
-    allows_all: &'a dyn Fn(&Place) -> bool,
+    /// Whether anything asks the user there.
+    counts: &'a dyn Fn(&Place) -> There,
 }
 
 /// Where an agent works.
@@ -83,6 +95,16 @@ enum Place {
     Session(String),
     /// In a new session for each run of the automation with this URI.
     Runs(String),
+    /// On another device, wherever that is there.
+    Device,
+}
+
+/// Where an automation works, if that can't be checked from here.
+enum Elsewhere {
+    /// On this device, in words.
+    Device(String),
+    /// There's no such automation yet.
+    Unknown,
 }
 
 /// Where the command looks that comes first.
@@ -96,8 +118,6 @@ const UNCLEAR: &str = "This sets up an automation, and a part of it is only know
                        Sepulkit can't tell what it does.";
 
 const NOT_THERE: &str = "There's none with this name yet, so Sepulkit can't tell what that means.";
-
-const ALLOWS_ALL: &str = "You've allowed everything there, so nothing asks you while it works.";
 
 fn ask(reason: String) -> AutomationEffect {
     AutomationEffect {
@@ -115,11 +135,6 @@ fn is_own(call: &AutomationCall, session: &str) -> bool {
     call.session == Some(names::session_id(name))
 }
 
-/// Only what Sepulkit says itself has no marks.
-fn quote(text: &str) -> String {
-    format!("`{}`", text.replace('`', "'"))
-}
-
 impl World<'_> {
     fn effect(&self, call: &AutomationCall) -> AutomationEffect {
         let Arguments { on, wish } = match Arguments::read(call.arguments) {
@@ -134,10 +149,9 @@ impl World<'_> {
         match (wish, there) {
             (Wish::Other, _) => AutomationEffect::default(),
             (Wish::Add(details), there) => {
-                let place = there.map(|there| format!("on {there}"));
-                let on = place.as_ref().map(|place| format!(" {place}"));
+                let on = there.as_ref().map(|there| format!(" on {there}"));
                 let start = format!("This starts an agent{} by itself", on.unwrap_or_default());
-                self.of_new(call, &start, &details, None, place)
+                self.of_new(call, &start, &details, None, there.map(Elsewhere::Device))
             }
             // What it has now may go on for ever.
             (Wish::Change(_, details), Some(there)) if details.when.is_none() => {
@@ -148,8 +162,7 @@ impl World<'_> {
                     "This changes an automation on {there}. From then on, it starts an agent by \
                      itself"
                 );
-                let place = Some(format!("on {there}"));
-                self.of_new(call, &start, &details, None, place)
+                self.of_new(call, &start, &details, None, Some(Elsewhere::Device(there)))
             }
             (Wish::Resume(_), Some(there)) => {
                 ask(format!("This lets an automation on {there} go on."))
@@ -164,8 +177,7 @@ impl World<'_> {
                     return ask(format!("{start} {NOT_THERE}"));
                 }
                 let start = format!("{start} From then on, it starts an agent by itself");
-                let place = Some("in a folder that isn't known yet".to_owned());
-                self.of_new(call, &start, &details, None, place)
+                self.of_new(call, &start, &details, None, Some(Elsewhere::Unknown))
             }
             (Wish::Resume(name), None) if self.find(&name).is_none() => {
                 let name = quote(&name);
@@ -248,15 +260,14 @@ impl World<'_> {
             .map_or_else(AutomationEffect::default, effect)
     }
 
-    /// `known` is how it was before, if it's there already and if that's here. `elsewhere` says where
-    /// it works, if that can't be checked from here.
+    /// `known` is how it was before, if it's there already and if that's here.
     fn of_new(
         &self,
         call: &AutomationCall,
         start: &str,
         details: &Details,
         known: Option<&AutomationEntry>,
-        elsewhere: Option<String>,
+        elsewhere: Option<Elsewhere>,
     ) -> AutomationEffect {
         if details.is_unclear() {
             return ask(UNCLEAR.into());
@@ -264,7 +275,10 @@ impl World<'_> {
         // One that has stopped by itself goes on after this. Maybe that was because the user doesn't
         // trust its folder any more.
         let goes_on = known.is_some_and(|it| EntryExtra::of(it).problem.is_some());
-        let place = self.place(call, details, known);
+        let place = match elsewhere {
+            Some(Elsewhere::Device(_)) => Some(Place::Device),
+            _ => self.place(call, details, known),
+        };
         let known = known.map(|it| &it.definition);
         let zone = details.zone.as_deref().map(when::zone);
         let zone = zone.unwrap_or_else(|| Ok(self.now.time_zone().clone()));
@@ -286,7 +300,10 @@ impl World<'_> {
             return effect;
         }
         let folder = match elsewhere {
-            Some(place) => Folder::Elsewhere(place),
+            Some(Elsewhere::Device(there)) => Folder::Elsewhere(format!("on {there}")),
+            Some(Elsewhere::Unknown) => {
+                Folder::Elsewhere("in a folder that isn't known yet".into())
+            }
             None => {
                 let is_here = known.is_none() && call.session.is_some() && details.is_here(&new);
                 self.folder(call, details, is_here, known)
@@ -325,10 +342,12 @@ impl World<'_> {
         place: Option<Place>,
     ) -> AutomationEffect {
         let own = call.session.map(|own| Place::Session(own.to_string()));
-        let asks_here = own.is_none_or(|own| !(self.allows_all)(&own));
-        match place.is_some_and(|place| (self.allows_all)(&place)) && asks_here {
-            true => ask(format!("{start}. {ALLOWS_ALL}")),
-            false => AutomationEffect::default(),
+        if own.is_some_and(|own| (self.counts)(&own) == There::AllowsAll) {
+            return AutomationEffect::default();
+        }
+        match place.and_then(|place| (self.counts)(&place).warning()) {
+            Some(warning) => ask(format!("{start}. {warning}")),
+            None => AutomationEffect::default(),
         }
     }
 
@@ -355,10 +374,10 @@ impl World<'_> {
         let when = describe_fully(definition);
         let text = format!("{start} {when}, until somebody ends it.{look} {limit}");
         // Otherwise, they'd agree to something for an agent that doesn't have to ask them any more.
-        let allows_all = place.is_some_and(|place| (self.allows_all)(&place));
-        ask(match allows_all {
-            true => format!("{text} {ALLOWS_ALL}"),
-            false => text,
+        let warning = place.and_then(|place| (self.counts)(&place).warning());
+        ask(match warning {
+            Some(warning) => format!("{text} {warning}"),
+            None => text,
         })
     }
 
@@ -445,11 +464,18 @@ mod tests {
             known: known.to_vec(),
             now: "2026-12-29T18:53:36+01:00[Europe/Berlin]".parse().unwrap(),
             is_trusted: &|folder| folder.starts_with(PROJECT),
-            allows_all: &|place| match place {
-                Place::Session(name) => name.ends_with(FREE),
-                Place::Runs(automation) => {
-                    let mut known = known.iter().filter(|it| it.resource == *automation);
-                    known.any(|it| EntryExtra::of(it).allows_all == Some(true))
+            counts: &|place| {
+                let allows_all = match place {
+                    Place::Session(name) => name.ends_with(FREE),
+                    Place::Runs(automation) => {
+                        let mut known = known.iter().filter(|it| it.resource == *automation);
+                        known.any(|it| EntryExtra::of(it).allows_all == Some(true))
+                    }
+                    Place::Device => return There::Unclear,
+                };
+                match allows_all {
+                    true => There::AllowsAll,
+                    false => There::Asks,
                 }
             },
         };
@@ -549,10 +575,20 @@ mod tests {
                 "--on|server|automation|add|CI|--when|every hour|--if|gh x|x",
                 "This starts an agent on `server` by itself every hour, until somebody ends it. It \
                  only does so if the command that looks first prints something new. It can use up to \
-                 200 credits a day. The command that looks first would run on `server`, so Sepulkit \
-                 can't check it from here.",
+                 200 credits a day. Sepulkit can't tell whether anything asks you while it works. The \
+                 command that looks first would run on `server`, so Sepulkit can't check it from here.",
             ),
-            ("--on|server|automation|add|CI|--when|in 5 minutes|x", ""),
+            // Only the host there knows what's allowed.
+            (
+                "--on|server|automation|add|CI|--when|in 5 minutes|x",
+                "This starts an agent on `server` by itself. Sepulkit can't tell whether anything asks \
+                 you while it works.",
+            ),
+            (
+                "--on|server|automation|change|CI|--when|in 5 minutes|x",
+                "This changes an automation on `server`. From then on, it starts an agent by itself. \
+                 Sepulkit can't tell whether anything asks you while it works.",
+            ),
             (
                 "--on|server|automation|remove|CI",
                 "This removes an automation on `server`.",
@@ -668,29 +704,27 @@ mod tests {
             entry("Asks", "every hour", |_| {}),
         ];
         let (own, free) = (SessionId::new(), names::session_id(FREE));
+        let allows_all = There::AllowsAll.warning();
         for (line, expected) in [
-            ("automation|change|News|Delete it", Some(ALLOWS_ALL)),
-            ("automation|resume|News", Some(ALLOWS_ALL)),
-            (
-                "automation|change|News|--when|in 1 minute|x",
-                Some(ALLOWS_ALL),
-            ),
-            ("automation|change|Later|Delete it", Some(ALLOWS_ALL)),
-            ("automation|change|There|Delete it", Some(ALLOWS_ALL)),
+            ("automation|change|News|Delete it", allows_all),
+            ("automation|resume|News", allows_all),
+            ("automation|change|News|--when|in 1 minute|x", allows_all),
+            ("automation|change|Later|Delete it", allows_all),
+            ("automation|change|There|Delete it", allows_all),
             ("automation|change|There|Delete it|--here", None),
             ("automation|change|There|Delete it|--folder|x", None),
             ("automation|change|Asks|--when|in 1 minute|x", None),
             (
                 "automation|change|Asks|--when|in 1 minute|--session|FREE|x",
-                Some(ALLOWS_ALL),
+                allows_all,
             ),
             (
                 "automation|add|New|--when|in 1 minute|--session|ahp-session:/FREE|x",
-                Some(ALLOWS_ALL),
+                allows_all,
             ),
             (
                 "automation|add|New|--when|every hour|--session|FREE|x",
-                Some(ALLOWS_ALL),
+                allows_all,
             ),
             (
                 "automation|add|New|--when|in 1 minute|--session|asks|x",
@@ -706,8 +740,12 @@ mod tests {
             }
         }
         // Nothing asks where this agent works either.
-        let line = "automation|change|Later|Delete it";
-        assert_eq!(effect(free, &known, line), "");
+        for line in [
+            "automation|change|Later|Delete it",
+            "--on|server|automation|add|CI|--when|in 5 minutes|x",
+        ] {
+            assert_eq!(effect(free, &known, line), "", "{line}");
+        }
     }
 
     /// It has stopped because the user doesn't trust its folder any more. If a change lets it go on,

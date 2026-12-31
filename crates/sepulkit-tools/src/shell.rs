@@ -28,8 +28,8 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::{
-    AGENT_MARK, AutomationCall, CALL_MARK, KnownAutomations, SESSION_MARK, WORK_MARK, ZONE_MARK,
-    arguments, call_check, failure,
+    AGENT_MARK, AutomationCall, CALL_MARK, KnownAutomations, SESSION_MARK, WORK_MARK, WorkCall,
+    ZONE_MARK, arguments, call_check, failure,
     irreversible::{Found, Situation, Start, in_time, project, read_settings, why_ask},
     paths,
     process::{self, End, Finished, Limit, Paused, Stop, Variables, Watch},
@@ -312,12 +312,13 @@ impl Tool for Shell {
         if lines.next().is_some() {
             title.push_str(" ...");
         }
-        let is_about_automations = call.command.contains("automation");
+        let words = ["sepulkit", "automation"];
+        let starts_agents = words.iter().any(|word| call.command.contains(word));
         let (check, place) = (Check::new(self), place.clone());
         let why_ask = match place.trusted {
             true => in_time(move || check.trusted(&call, &place))?,
-            // Whoever allows this has to know what goes on after it.
-            false if is_about_automations => {
+            // Whoever allows this has to know what goes on after it, or where nothing asks them.
+            false if starts_agents => {
                 let more = in_time(move || check.untrusted(&call, &place))?;
                 let more = more.map(|more| format!("\n{more}"));
                 Some(format!("{UNTRUSTED}{}", more.unwrap_or_default()))
@@ -555,6 +556,14 @@ impl Check {
                         |command: &str, folder: &Path| self.why_ask_look(command, folder, at);
                     let asks = self.automations.why_ask(&call, look);
                     asks.or_else(|| self.why_unclear(command, arguments))
+                },
+                work: &|is_remote, arguments, input| {
+                    self.automations.why_ask_for_work(&WorkCall {
+                        session: Some(at.session),
+                        is_remote,
+                        arguments,
+                        input,
+                    })
                 },
             },
         )

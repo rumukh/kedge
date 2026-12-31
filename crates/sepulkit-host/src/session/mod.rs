@@ -8,6 +8,7 @@ mod background;
 mod carry_out;
 pub mod chain;
 mod coming;
+pub mod giving;
 mod open;
 mod pictures;
 pub mod run;

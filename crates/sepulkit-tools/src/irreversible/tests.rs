@@ -91,6 +91,7 @@ fn with_situation<T>(look: &Look, language: Language, action: impl FnOnce(&Situa
             let number = before.len() + 1;
             Some(format!("{number}. {place}: {}", arguments.join("|")))
         },
+        work: &|_, _, _| None,
     })
 }
 
@@ -1543,6 +1544,7 @@ fn changing_automations() {
         cd sub; sepulkit --json automation                         ## ~/project/sub: --json|automation
         cargo run -q -p sepulkit-cli -- automation resume News     ## ~/project: automation|resume|News
         ssh server 'sepulkit automation add News Look'             ## far away: automation|add|News|Look
+        wsl sepulkit automation add News Look                      ## far away: automation|add|News|Look
     "#;
     for language in [Language::Bash, Language::PowerShell] {
         must_ask(language, commands);
@@ -1577,6 +1579,104 @@ fn changing_automations() {
             "2. ~/project/sub: automation|run|B",
         ]
     );
+}
+
+/// Whether an agent may give work to another one depends on what the user has allowed there, so only the
+/// host can say it. It gets everything that may do so, and everything else is still checked.
+#[test]
+fn giving_work_to_other_agents() {
+    fn asked(language: Language, command: &str) -> String {
+        let reasons = with_situation(&everything_exists, language, |situation| {
+            let work = |is_remote: bool, arguments: &[String], input: &[String]| {
+                let place = if is_remote { "far away" } else { "here" };
+                let (arguments, input) = (arguments.join("|"), input.join("|"));
+                Some(format!("{place}: {arguments} < {input}").trim_end().into())
+            };
+            let situation = Situation {
+                work: &work,
+                ..*situation
+            };
+            why_ask(command, &situation)
+        });
+        reasons.unwrap_or_default()
+    }
+    for (command, expected) in [
+        ("sepulkit new 'Fix it'", "here: new|Fix it <"),
+        (
+            "cd sub; ./sepulkit --json prompt abc 'Go on'",
+            "here: --json|prompt|abc|Go on <",
+        ),
+        (
+            "sepulkit --on server new 'Fix it'",
+            "here: --on|server|new|Fix it <",
+        ),
+        (
+            "ssh server 'sepulkit prompt last Go'",
+            "far away: prompt|last|Go <",
+        ),
+        (
+            "wsl -d x -- bash -lc 'sepulkit prompt last Go'",
+            "far away: prompt|last|Go <",
+        ),
+        ("wsl sepulkit.exe prompt last Go", "here: prompt|last|Go <"),
+        ("echo Go | sepulkit open abc", "here: open|abc < Go"),
+        ("echo Go | sepulkit", "here:  < Go"),
+        (
+            "cargo run -q -p sepulkit-cli -- prompt abc Go",
+            "here: prompt|abc|Go <",
+        ),
+        // There's more to say about this one.
+        (
+            "sepulkit prompt abc --yes Go; git push --force",
+            "here: prompt|abc|--yes|Go <\n\
+             `sepulkit prompt --yes` lets agents do more without asking.\n\
+             `git push --force` can remove commits from the server.",
+        ),
+        (
+            "sepulkit; sepulkit open abc; sepulkit list; sepulkit show new",
+            "",
+        ),
+        (
+            "sepulkit resume abc; sepulkit queue abc start 1; sepulkit wait abc",
+            "",
+        ),
+        (
+            "sepulkit automation run News; sepulkit web prompt",
+            "1. ~/project: automation|run|News",
+        ),
+    ] {
+        for language in [Language::Bash, Language::PowerShell] {
+            assert_eq!(
+                asked(language, command),
+                expected,
+                "{language:?}: {command}"
+            );
+        }
+    }
+    for (language, command, expected) in [
+        (
+            Language::Bash,
+            "sepulkit open abc < prompt.txt",
+            "here: open|abc < …",
+        ),
+        (
+            Language::Bash,
+            "for s in a b; do sepulkit prompt $s \"$(cat x)\"; done",
+            "here: prompt|a|… <\nhere: prompt|b|… <",
+        ),
+        (
+            Language::PowerShell,
+            "$s = sepulkit new; sepulkit prompt $s Go",
+            "here: new <\nhere: prompt|…|Go <",
+        ),
+        (
+            Language::PowerShell,
+            "Start-Process sepulkit -ArgumentList 'prompt', 'abc', 'Go'",
+            "here: prompt|abc|Go <",
+        ),
+    ] {
+        assert_eq!(asked(language, command), expected, "{command}");
+    }
 }
 
 #[test]

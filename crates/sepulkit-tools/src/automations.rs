@@ -4,6 +4,9 @@
 //! themselves, and of a command that runs again and again for them. The check of commands finds
 //! `sepulkit automation` in a script, but only the host knows what's there already and which folders
 //! the user trusts.
+//!
+//! The same goes for [work](WorkCall) that an agent gives to another one at once. Whether anything asks the
+//! user there is something that only the host knows.
 
 use std::{
     path::{Path, PathBuf},
@@ -50,6 +53,19 @@ impl AutomationEffect {
     }
 }
 
+/// `sepulkit` with arguments that may give work to an agent, such as `prompt`. A NUL stands for what only
+/// running it would tell.
+pub struct WorkCall<'a> {
+    /// The session of the agent that does this. An extension has none.
+    pub session: Option<SessionId>,
+    /// Whether it runs on another computer.
+    pub is_remote: bool,
+    /// Everything after `sepulkit`.
+    pub arguments: &'a [String],
+    /// What it gets through the pipe.
+    pub input: &'a [String],
+}
+
 const STARTS_AGENTS: &str = "It runs again and again and uses Sepulkit itself. So it could start agents each time, \
                              and nobody would count that.";
 
@@ -65,6 +81,9 @@ fn may_start_agents(command: &str) -> bool {
 pub trait Automations: Send + Sync {
     /// May block for a moment.
     fn look_at(&self, call: &AutomationCall) -> AutomationEffect;
+
+    /// Why the user has to agree that somebody gets this work. May block for a moment.
+    fn why_ask_for_work(&self, call: &WorkCall) -> Option<String>;
 }
 
 /// Whoever knows them. Empty until there's a host.
@@ -75,6 +94,14 @@ impl KnownAutomations {
     /// Only the first one counts.
     pub fn set(&self, automations: Arc<dyn Automations>) {
         let _ = self.0.set(automations);
+    }
+
+    /// See [`Automations::why_ask_for_work`].
+    pub fn why_ask_for_work(&self, call: &WorkCall) -> Option<String> {
+        match self.0.get() {
+            Some(automations) => automations.why_ask_for_work(call),
+            None => Some("This is about other agents, and Sepulkit can't check it.".into()),
+        }
     }
 
     /// Why the user has to agree to this call. A command that would look first is checked as if somebody

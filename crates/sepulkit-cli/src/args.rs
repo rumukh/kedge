@@ -1036,7 +1036,8 @@ pub struct PanelAction {
     pub select: Option<String>,
 }
 
-/// How to send a prompt.
+/// How to send a prompt. `sepulkit_link::work` reads the same for the check of commands, so whatever is added here, to
+/// `new`, `prompt` or `open`, has to be there, too.
 #[derive(Clone, Debug, Default, clap::Args)]
 pub struct How {
     /// Use this model from now on, for example `name` or `name:high`. `sepulkit model --help` says
@@ -1061,11 +1062,103 @@ pub struct How {
 
 #[cfg(test)]
 mod tests {
+    use clap::error::ErrorKind;
+    use sepulkit_link::work::{Whom, Work};
+
     use super::*;
 
     #[test]
     fn the_arguments_make_sense() {
         Arguments::command().debug_assert();
+    }
+
+    /// The check of an agent's commands reads by itself who would get a prompt. If it understood that differently, an
+    /// agent could get around the questions with somebody who doesn't ask any.
+    #[test]
+    fn the_check_of_commands_finds_the_same_agent() {
+        const NAMES: [&[&str]; 6] = [
+            &["new"],
+            &["prompt"],
+            &["prompt"],
+            &["open"],
+            &["resume"],
+            &[],
+        ];
+        const PARTS: [&[&str]; 29] = [
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &["abc"],
+            &["abc", "Go"],
+            &["Go", "on"],
+            &["-"],
+            &["--"],
+            &["--on", "server"],
+            &["--on=server"],
+            &["--id", "1"],
+            &["--id=1"],
+            &["-m", "gpt"],
+            &["-mgpt"],
+            &["-m=gpt"],
+            &["--model=gpt:high"],
+            &["-sm", "gpt"],
+            &["-sy"],
+            &["--steer"],
+            &["-f", "x"],
+            &["--folder=x"],
+            &["--json"],
+            &["--no-wait"],
+            &["--allow-all"],
+            &["--yolo"],
+            &["--help"],
+            &["-V"],
+        ];
+        crate::with_large_stack(|| {
+            let mut counts = [0; 5];
+            let mut command = Arguments::command();
+            // Every so-and-so-many-th way to put four of these around a command.
+            for way in (0..NAMES.len() * PARTS.len().pow(4)).step_by(127) {
+                let mut rest = way;
+                let mut choose = |count: usize| {
+                    let chosen = rest % count;
+                    rest /= count;
+                    chosen
+                };
+                let name = NAMES[choose(NAMES.len())];
+                let [before, first, second, third] = [(); 4].map(|()| PARTS[choose(PARTS.len())]);
+                let line = [before, name, first, second, third].concat();
+                let line: Vec<String> = line.into_iter().map(str::to_owned).collect();
+                let read = Work::read(&line, &["Go".to_owned()]);
+                let program = ["sepulkit".to_owned()].into_iter();
+                let given = match command.try_get_matches_from_mut(program.chain(line.clone())) {
+                    Ok(given) => Arguments::from_arg_matches(&given).unwrap(),
+                    Err(help)
+                        if [ErrorKind::DisplayHelp, ErrorKind::DisplayVersion]
+                            .contains(&help.kind()) =>
+                    {
+                        assert_eq!(read, None, "{line:?}");
+                        continue;
+                    }
+                    // Then `sepulkit` does nothing.
+                    Err(_) => continue,
+                };
+                let (kind, whom) = match given.command {
+                    Some(Command::New { how, prompt, .. }) if !prompt.is_empty() => {
+                        (0, Some(Whom::New(how.id)))
+                    }
+                    Some(Command::Prompt { session, .. }) => (1, Some(Whom::Of(session))),
+                    Some(Command::Open { session }) => (2, Some(Whom::Of(session))),
+                    None => (3, Some(Whom::Of("last".into()))),
+                    Some(_) => (4, None),
+                };
+                counts[kind] += 1;
+                let expected = whom.map(|whom| Work { on: given.on, whom });
+                assert_eq!(read, expected, "{line:?}");
+            }
+            assert!(counts.iter().all(|count| *count > 20), "{counts:?}");
+        });
     }
 
     /// The command at the start of this text, word by word. What it does comes behind a gap, or on the

@@ -1237,6 +1237,17 @@ pub fn is_about_automations(arguments: &[String]) -> bool {
     names.any(|name| words.first() == Some(&name))
 }
 
+/// Whether `sepulkit` may give work to an agent. Who gets it, and what the user has allowed there, only the
+/// host can say.
+pub fn may_give_work(arguments: &[String], input: &[String]) -> bool {
+    match words("sepulkit", arguments).first() {
+        Some(&("new" | "prompt")) => true,
+        // A conversation gets its prompts through the pipe.
+        Some(&"open") | None => !input.is_empty(),
+        _ => false,
+    }
+}
+
 /// Finds what only the user should decide in the lines that a conversation with an agent gets.
 fn decision(said: &[String]) -> Option<(String, &'static str)> {
     const DECISIONS: [(&str, &str); 10] = [
