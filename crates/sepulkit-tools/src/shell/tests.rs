@@ -1026,6 +1026,7 @@ async fn a_command_says_what_was_stopped_with_it() {
     let cmd = start("cmd", "-ArgumentList '/c ping -n 100 127.0.0.1'")
         + "; while (!(Get-Content a)) { Start-Sleep -Milliseconds 10 }";
     let is_told_to_end = format!("$it = {ping} -PassThru; Stop-Process $it");
+    let after_cut = format!("$null = ping -n 100 127.0.0.1 | Select-Object -First 1; {ping}");
     for shell in shells() {
         for (command, expected) in [
             (
@@ -1037,6 +1038,18 @@ async fn a_command_says_what_was_stopped_with_it() {
                 on("`cmd`, `PING`", "`process "),
             ),
             (on(&is_told_to_end, "sleep 100 & kill $!"), ""),
+            // Whoever is at the front of the pipe may go on, but nobody wants that.
+            (
+                on(
+                    "ping -n 100 127.0.0.1 | Select-Object -First 1; 'done'",
+                    "yes | head -1; echo done",
+                ),
+                "",
+            ),
+            (
+                on(&after_cut, "yes | head -1 > b; sleep 100 > a &"),
+                on("`PING`", "`sleep 100 > a`"),
+            ),
             // A compiler starts its server like this, and nobody waits for that one.
             (
                 on(

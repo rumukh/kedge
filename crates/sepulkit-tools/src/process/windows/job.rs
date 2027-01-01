@@ -12,6 +12,7 @@
 //! of a program inherit. To see it, we have to read a little of another process's memory. Virus
 //! scanners keep an eye on that, so it only happens to the strays themselves, and to new processes
 //! outside of the job that have lost their parent. If a scanner forbids it, only those can get away.
+//! For what's still there at the end of a command, it tells whether somebody has wanted that.
 //!
 //! When a command is over, [servers of build tools](super::left) can stay in there.
 
@@ -29,6 +30,7 @@ use std::{
     sync::{
         OnceLock,
         atomic::{AtomicU64, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -36,16 +38,23 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use windows_sys::{
-    Wdk::System::Threading::{
-        NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
+    Wdk::{
+        Storage::FileSystem::{
+            FILE_PIPE_CLOSING_STATE, FILE_PIPE_LOCAL_INFORMATION, FilePipeLocalInformation,
+            NtQueryInformationFile,
+        },
+        System::Threading::{
+            NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
+        },
     },
     Win32::{
         Foundation::{
-            FILETIME, HANDLE, NTSTATUS, STATUS_PENDING, STATUS_SUCCESS, UNICODE_STRING,
-            WAIT_TIMEOUT,
+            DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, HANDLE, NTSTATUS, STATUS_PENDING,
+            STATUS_SUCCESS, UNICODE_STRING, WAIT_TIMEOUT,
         },
         System::{
             Diagnostics::Debug::ReadProcessMemory,
+            IO::IO_STATUS_BLOCK,
             JobObjects::{
                 AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
                 JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -56,10 +65,10 @@ use windows_sys::{
                 SetInformationJobObject, TerminateJobObject,
             },
             Threading::{
-                GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE,
-                PROCESS_TERMINATE, PROCESS_VM_READ, QueryFullProcessImageNameW, TerminateProcess,
-                WaitForSingleObject,
+                GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION,
+                PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+                PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ,
+                QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
             },
         },
     },
@@ -376,7 +385,7 @@ impl Family {
     }
 
     /// The names of what this process has started and left running, and of what that has started. Without the
-    /// servers of build tools if those stay.
+    /// servers of build tools if those stay, and without what was in a pipe until somebody there had seen enough.
     ///
     /// Others can still be there, too. But they were started by something that has ended, and nobody waits for
     /// them.
@@ -392,7 +401,7 @@ impl Family {
         }
     }
 
-    fn names_below(&self, process: usize, servers_stay: bool) -> Vec<String> {
+    fn names_below(&self, shell: usize, servers_stay: bool) -> Vec<String> {
         let mut all: Vec<_> = self
             .processes()
             .filter(is_alive)
@@ -403,16 +412,18 @@ impl Family {
             .collect();
         // Parents come before their children.
         all.sort_by_key(|(created, ..)| *created);
-        let mut parents = vec![process];
+        let mut parents = vec![shell];
         let mut names = Vec::new();
         for (_, info, process) in &all {
+            let (id, parent) = (info.UniqueProcessId, info.InheritedFromUniqueProcessId);
             // Every console has one of these.
             let name = name(process).filter(|name| name != "conhost");
             if let Some(name) = name
-                && parents.contains(&info.InheritedFromUniqueProcessId)
+                && parents.contains(&parent)
                 && !(servers_stay && is_server(process))
+                && !(parent == shell && is_unheard(id))
             {
-                parents.push(info.UniqueProcessId);
+                parents.push(id);
                 if !names.contains(&name) {
                     names.push(name);
                 }
@@ -968,6 +979,66 @@ pub fn folder_of(id: usize) -> Option<PathBuf> {
     (!text.is_empty()).then(|| text.into())
 }
 
+/// Whether nobody reads any more what a process prints. When somebody behind it in a pipe has seen enough, such as
+/// `Select-Object -First`, PowerShell only closes the pipe since version 7.7, and leaves the process alone.
+fn is_unheard(id: usize) -> bool {
+    /// Usually, it takes a few microseconds.
+    const LONGEST: Duration = Duration::from_millis(50);
+    let Some(output) = output_of(id) else {
+        return false;
+    };
+    // As long as the process waits for somebody to take what it has written, Windows lets everybody wait who asks
+    // about that pipe. So another thread does it, which goes on once the process has ended.
+    let (sender, answer) = mpsc::channel();
+    let ask = move || _ = sender.send(has_no_reader(&output));
+    let asked = thread::Builder::new().name("pipe".into()).spawn(ask);
+    asked.is_ok() && answer.recv_timeout(LONGEST) == Ok(true)
+}
+
+/// The standard output of another process.
+fn output_of(id: usize) -> Option<OwnedHandle> {
+    const OUTPUT: usize = 0x28;
+    let process = open(id, READING | PROCESS_DUP_HANDLE)?;
+    let at = parameters_of(&process, &basic_information(&process)?)? + OUTPUT;
+    let theirs = number(&process, at)? as HANDLE;
+    let mut ours = null_mut();
+    // SAFETY: Both processes are open, and there's a place for our handle. Theirs is only a number for us, and
+    // Windows checks it.
+    check(unsafe {
+        DuplicateHandle(
+            process.as_raw_handle(),
+            theirs,
+            GetCurrentProcess(),
+            &mut ours,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    })
+    .ok()?;
+    own(ours).ok()
+}
+
+/// Whether this is the end of a pipe, and nobody has the other one any more.
+fn has_no_reader(output: &OwnedHandle) -> bool {
+    // SAFETY: Plain C structs of numbers.
+    let mut status: IO_STATUS_BLOCK = unsafe { zeroed() };
+    // SAFETY: The same.
+    let mut pipe: FILE_PIPE_LOCAL_INFORMATION = unsafe { zeroed() };
+    // SAFETY: The handle is open. Pointer and size describe `pipe`. The call only returns when it's done, so both
+    // places are there for long enough.
+    let answer = unsafe {
+        NtQueryInformationFile(
+            output.as_raw_handle(),
+            &mut status,
+            (&raw mut pipe).cast(),
+            size_of::<FILE_PIPE_LOCAL_INFORMATION>() as u32,
+            FilePipeLocalInformation,
+        )
+    };
+    answer == STATUS_SUCCESS && pipe.NamedPipeState == FILE_PIPE_CLOSING_STATE
+}
+
 /// The environment variables of another process.
 pub fn variables_of(process: &OwnedHandle, info: &PROCESS_BASIC_INFORMATION) -> Option<Vec<u8>> {
     const VARIABLES: usize = 0x80;
@@ -1052,6 +1123,38 @@ mod tests {
             batch,
             [&[r"C:\x\CMD.EXE", "/d", "/c"][..], &behind].concat()
         );
+    }
+
+    #[test]
+    fn it_knows_whom_nobody_hears() {
+        let start = |command: &mut Command| {
+            command
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null());
+            command.stdout(Stdio::piped()).stderr(Stdio::null());
+            command.spawn().unwrap()
+        };
+        let mut talks = start(Command::new("ping").args(["-n", "60", "127.0.0.1"]));
+        let id = talks.id() as usize;
+        assert!(!is_unheard(id));
+        drop(talks.stdout.take());
+        assert!(is_unheard(id));
+
+        // Nobody takes what this one writes, so it soon waits for that. Then there's no answer.
+        let mut waits = start(Command::new("cmd").raw_arg("/d /c for /l %i in (1,0,2) do @echo x"));
+        let begun = Instant::now();
+        loop {
+            let asked = Instant::now();
+            assert!(!is_unheard(waits.id() as usize));
+            if asked.elapsed() >= Duration::from_millis(50) {
+                break;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(60), "it never waits");
+        }
+        for child in [&mut talks, &mut waits] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
     }
 
     /// It has ended, and has left another one behind.

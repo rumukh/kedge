@@ -26,6 +26,7 @@ tokio-util.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = [
+    "Wdk_Storage_FileSystem",
     "Wdk_System_Threading",
     "Win32_Foundation",
     "Win32_Security",
