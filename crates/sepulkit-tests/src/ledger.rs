@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{self, Write},
     path::Path,
     thread,
@@ -30,6 +30,24 @@ pub fn write(ledger: &Path, id: &str, act: Act) -> io::Result<()> {
         }
         tries += 1;
     }
+}
+
+/// All commands from the shell hold this file, next to the ledger.
+const ALIVE: &str = "alive";
+
+/// Such a command is alive for as long as it has this, and the system takes it away from a killed one.
+pub fn live(ledger: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    let options = options.read(true).append(true).create(true);
+    let file = options.open(ledger.with_file_name(ALIVE))?;
+    file.lock_shared()?;
+    Ok(file)
+}
+
+/// Whether any of them still is.
+pub fn is_any_alive(ledger: &Path) -> bool {
+    let file = File::open(ledger.with_file_name(ALIVE));
+    file.is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
 }
 
 /// How often each command has started and ended.

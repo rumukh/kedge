@@ -13,7 +13,8 @@ use std::{
     time::Duration,
 };
 
-use sepulkit_tests::ledger::{Act, write};
+use sepulkit_link::CALL_MARK;
+use sepulkit_tests::ledger::{Act, live, write};
 
 fn main() -> io::Result<()> {
     let mut arguments = env::args_os().skip(1);
@@ -28,6 +29,9 @@ fn main() -> io::Result<()> {
     let time = Duration::from_millis(text().parse().expect("a number"));
     let lines: u32 = text().parse().expect("a number");
 
+    // Only the shell makes sure that it ends with its host.
+    let is_in_shell = env::var_os(CALL_MARK).is_some();
+    let _alive = is_in_shell.then(|| live(&ledger)).transpose()?;
     write(&ledger, &id, Act::Started)?;
     for line in 0..lines {
         println!("line {line} of {id}");

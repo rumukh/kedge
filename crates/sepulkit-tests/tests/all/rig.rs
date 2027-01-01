@@ -449,12 +449,15 @@ impl Rig {
         assert!(before.is_none(), "there's already a host");
     }
 
-    /// Ends it without a warning, like a crash or a power failure.
+    /// Ends it without a warning, like a crash or a power failure. All commands from its shell end with it, but somebody has
+    /// to notice first, so this waits for that.
     pub fn kill_host(&self) {
         let mut host = self.host().take().expect("a host");
         host.kill().unwrap();
         host.wait().unwrap();
         hosts::tidy_up_after(&host);
+        let ledger = self.ledger_file();
+        wait_until("the end of its commands", || !ledger::is_any_alive(&ledger));
     }
 
     /// Whether its host still runs.
@@ -524,7 +527,11 @@ impl Rig {
 
     /// What commands have really done.
     pub fn ledger(&self) -> BTreeMap<String, (u32, u32)> {
-        ledger::read(&self.place.folder.join("ledger.txt"))
+        ledger::read(&self.ledger_file())
+    }
+
+    fn ledger_file(&self) -> PathBuf {
+        self.place.folder.join("ledger.txt")
     }
 
     /// Waits until this command runs.
