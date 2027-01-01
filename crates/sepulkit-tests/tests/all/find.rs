@@ -357,6 +357,8 @@ async fn nobody_gets_the_words_of_another_session_after_a_damage() {
     // The newest one is read first, and that's another one the next time.
     client.ask(&talks[0].0, "Clean it.").await;
     assert_eq!(rig.find("clean").await.sessions.len(), 1);
+    // It would open them again in the next host.
+    drop(client);
     rig.kill_host();
     rig.start_host();
     assert_eq!(rig.find("pearl").await.sessions.len(), 3);
