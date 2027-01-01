@@ -250,16 +250,14 @@ fn folders(rig: &Rig) -> Vec<PathBuf> {
 /// Returns what stays.
 fn what_is_left(rig: &Rig) -> Option<String> {
     let start = Instant::now();
-    loop {
-        let left = (folders(rig), programs(rig));
-        if left.0.is_empty() && left.1.is_empty() {
-            return None;
-        }
+    // The list of all programs is a lot of work, so it only comes once the folders are gone.
+    while !(folders(rig).is_empty() && programs(rig).is_empty()) {
         if start.elapsed() > PATIENCE {
-            return Some(format!("{left:#?}"));
+            return Some(format!("{:#?}", (folders(rig), programs(rig))));
         }
         thread::sleep(Duration::from_millis(100));
     }
+    None
 }
 
 #[test]

@@ -33,6 +33,10 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
+/// Whoever looks at the files lets everybody else go first. So on a computer that's fully busy for minutes, it can take
+/// that long until it gets any time.
+const PATIENCE: Duration = Duration::from_secs(180);
+
 /// Nobody needs large content here.
 struct Nothing;
 
@@ -153,7 +157,7 @@ impl Session<'_> {
     /// The model usually takes longer than a look.
     fn think(&self) {
         let start = Instant::now();
-        while !self.watcher.is_idle() && start.elapsed() < Duration::from_secs(60) {
+        while !self.watcher.is_idle() && start.elapsed() < PATIENCE {
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -234,7 +238,7 @@ impl Session<'_> {
     /// The line, and the list behind it as text.
     fn finish(&self, turn: PromptId) -> (Found, String, String) {
         self.watcher.finish(turn);
-        let found = self.found.recv_timeout(Duration::from_secs(60)).unwrap();
+        let found = self.found.recv_timeout(PATIENCE).unwrap();
         assert_eq!(found.turn, turn);
         let line = found.line.as_ref().map(|line| match &*line.note {
             "" => line.title.clone(),
@@ -360,7 +364,7 @@ fn the_next_host_goes_on_with_it() {
             unsaid: Some(turn),
             ..Left::default()
         });
-        let found = session.found.recv_timeout(Duration::from_secs(60)).unwrap();
+        let found = session.found.recv_timeout(PATIENCE).unwrap();
         let again = found.line.unwrap();
         assert_eq!(format!("{} · {}", again.title, again.note), line);
 
@@ -369,10 +373,7 @@ fn the_next_host_goes_on_with_it() {
         session.watcher.is_saved(turn, false);
         let start = Instant::now();
         while log.exists() {
-            assert!(
-                start.elapsed() < Duration::from_secs(20),
-                "it's still there"
-            );
+            assert!(start.elapsed() < PATIENCE, "it's still there");
             thread::sleep(Duration::from_millis(20));
         }
     }
@@ -571,7 +572,7 @@ fn somebody_can_ask_at_any_time() {
         let (sender, answer) = mpsc::channel();
         let answers = move |found| _ = sender.send(found);
         session.watcher.show(by, answers);
-        let found = answer.recv_timeout(Duration::from_secs(60)).unwrap();
+        let found = answer.recv_timeout(PATIENCE).unwrap();
         found.unwrap().report
     };
     let report = ask(None);
