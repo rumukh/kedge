@@ -9,6 +9,8 @@ mod messages;
 mod parts;
 mod responses;
 #[cfg(test)]
+mod same_bytes;
+#[cfg(test)]
 mod simulation;
 mod thoughts;
 

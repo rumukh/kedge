@@ -44,7 +44,7 @@ fn whatever_was_sent_before_is_found_in_the_cache() {
 /// One conversation of three models, of which one can't change its effort. At any time, the user may
 /// choose another model or effort. Requests may fail, or the user stops them before there's a reply.
 fn converse(api: Api, seed: u64) {
-    let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut dice = Dice::new(seed);
     let mut efforts = vec![None, Some("low"), Some("medium"), Some("high")];
     if api == Api::Responses {
         efforts.push(Some("none"));
@@ -125,17 +125,21 @@ fn converse(api: Api, seed: u64) {
     }
 }
 
-struct Dice(u64);
+pub(super) struct Dice(u64);
 
 impl Dice {
-    fn roll(&mut self, sides: usize) -> usize {
+    pub fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    }
+
+    pub fn roll(&mut self, sides: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 >> 16) as usize % sides
     }
 
-    fn chance(&mut self, percent: usize) -> bool {
+    pub fn chance(&mut self, percent: usize) -> bool {
         self.roll(100) < percent
     }
 }
