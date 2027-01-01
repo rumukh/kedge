@@ -12,6 +12,8 @@ use std::{
     mem::{size_of, zeroed},
     os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     ptr::null_mut,
+    thread,
+    time::{Duration, Instant},
 };
 
 use windows_sys::{
@@ -38,6 +40,10 @@ use windows_sys::{
 
 /// How long to wait until one of them has ended, in milliseconds. It has nothing to clean up.
 const PATIENCE: u32 = 5000;
+
+/// How long a new process may wait for its first turn. Even if everything else is more urgent, Windows gives it one
+/// within a few seconds.
+const LONGEST_TURN: Duration = Duration::from_secs(20);
 
 /// A process that has never run. Whoever has created it is gone, so nobody will wake it up.
 #[derive(Debug)]
@@ -78,6 +84,9 @@ impl Sleeper {
 /// While its handle is open, Windows gives its number to nobody else, not even after its end. So whoever was
 /// created in its lifetime and has this number as its parent does come from there. Without such a handle, that
 /// would be a guess.
+///
+/// Blocks for some milliseconds. If the computer is busy, a new process may still be waiting for its first turn.
+/// Until then, nobody can tell whether it goes to sleep.
 pub fn left_by(process: BorrowedHandle) -> io::Result<Vec<Sleeper>> {
     // SAFETY: The handle is open. Without a time to wait, this returns at once.
     if unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_TIMEOUT {
@@ -88,8 +97,17 @@ pub fn left_by(process: BorrowedHandle) -> io::Result<Vec<Sleeper>> {
         let lifetime = parent.created..=parent.ended;
         it.about.parent == parent.number && lifetime.contains(&it.about.created)
     };
-    let sleepers = sleepers(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE)?.into_iter();
-    Ok(sleepers.filter(is_its_child).collect())
+    let begun = Instant::now();
+    loop {
+        let all = untouched(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE)?.into_iter();
+        let (asleep, undecided): (Vec<_>, Vec<_>) = all
+            .filter(|(it, _)| is_its_child(it))
+            .partition(|(_, is_asleep)| *is_asleep);
+        if undecided.is_empty() || begun.elapsed() > LONGEST_TURN {
+            return Ok(asleep.into_iter().map(|(it, _)| it).collect());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// All whose parents are gone. That's for tests, which only look at them: nobody knows where they come from, so
@@ -102,36 +120,39 @@ pub fn orphans() -> io::Result<Vec<About>> {
         // Whatever else is wrong, somebody has this number.
         Err(error) => error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32),
     };
-    let all = sleepers(0)?.into_iter().map(|it| it.about);
-    Ok(all.filter(has_no_parent).collect())
+    let all = untouched(0)?.into_iter();
+    let asleep = all.filter_map(|(it, is_asleep)| is_asleep.then_some(it.about));
+    Ok(asleep.filter(has_no_parent).collect())
 }
 
-/// All processes that have never run, and that we may open with these rights besides looking.
-fn sleepers(rights: u32) -> io::Result<Vec<Sleeper>> {
-    let suspended = suspended()?.into_iter();
-    Ok(suspended
-        .filter_map(|(number, name)| {
+/// All processes that have never run, and that we may open with these rights besides looking. Also says whether
+/// they sleep. The others have only just been created, and wait for their first turn.
+fn untouched(rights: u32) -> io::Result<Vec<(Sleeper, bool)>> {
+    let candidates = candidates()?.into_iter();
+    Ok(candidates
+        .filter_map(|(number, name, is_suspended)| {
             let looking = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ;
             let process = open(number, looking | rights).ok()?;
             let details = Details::of(process.as_handle()).ok()?;
             // A program that was suspended later has done something before, and may be needed again.
             let has_never_run = details.used == 0 && !has_begun(&process, &details)?;
             // Hosts keep one asleep, which ends with them. For a moment, it can still be there.
-            (has_never_run && !details.is_ending).then(|| Sleeper {
-                process,
-                about: About {
+            (has_never_run && !details.is_ending).then(|| {
+                let about = About {
                     name,
                     number,
                     created: details.created,
                     parent: details.parent,
-                },
+                };
+                (Sleeper { process, about }, is_suspended)
             })
         })
         .collect())
 }
 
-/// The numbers and names of processes with only one thread, if that's suspended.
-fn suspended() -> io::Result<Vec<(u32, String)>> {
+/// The numbers and names of processes with only one thread, if that's suspended or doesn't wait for anything but the
+/// processor. Also says which of the two it is.
+fn candidates() -> io::Result<Vec<(u32, String, bool)>> {
     const WAITING: u32 = 5;
     const SUSPENDED: u32 = 5;
     let list = list()?;
@@ -146,7 +167,12 @@ fn suspended() -> io::Result<Vec<(u32, String)>> {
             let has_one = (*entry).NumberOfThreads == 1;
             (entry.read(), has_one.then(|| thread.read()))
         };
-        if thread.is_some_and(|it| (it.ThreadState, it.WaitReason) == (WAITING, SUSPENDED)) {
+        let is_suspended = thread.and_then(|it| match (it.ThreadState, it.WaitReason) {
+            (WAITING, SUSPENDED) => Some(true),
+            (WAITING, _) => None,
+            _ => Some(false),
+        });
+        if let Some(is_suspended) = is_suspended {
             let (name, length) = (entry.ImageName.Buffer, entry.ImageName.Length / 2);
             let name = match name.is_null() {
                 true => String::new(),
@@ -155,7 +181,7 @@ fn suspended() -> io::Result<Vec<(u32, String)>> {
                     String::from_utf16_lossy(std::slice::from_raw_parts(name, length.into()))
                 },
             };
-            found.push((entry.UniqueProcessId as usize as u32, name));
+            found.push((entry.UniqueProcessId as usize as u32, name, is_suspended));
         }
         match entry.NextEntryOffset {
             0 => return Ok(found),
@@ -282,14 +308,21 @@ mod tests {
     use std::{
         os::windows::process::CommandExt,
         process::{Child, Command, Stdio},
+        sync::atomic::{AtomicBool, Ordering},
     };
 
-    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, GetCurrentThread,
+        IDLE_PRIORITY_CLASS, SetProcessAffinityMask, SetThreadAffinityMask, SetThreadPriority,
+        THREAD_PRIORITY_BELOW_NORMAL,
+    };
 
     use super::*;
 
     /// How this test program is asked to create two others, one of them asleep.
     const CREATE_TWO: &str = "SEPULKIT_CREATE_TWO";
+    /// The one that sleeps may only use the first processor, and only when nobody else wants to.
+    const LAST_IN_LINE: &str = "last in line";
 
     fn ping(flags: u32) -> Child {
         let mut command = Command::new("ping");
@@ -312,10 +345,18 @@ mod tests {
     #[test]
     #[ignore = "only does something when another test starts it"]
     fn a_role_for_another_test() {
-        if std::env::var_os(CREATE_TWO).is_none() {
+        let Some(how) = std::env::var_os(CREATE_TWO) else {
             return;
-        }
-        let children = [ping(CREATE_SUSPENDED), ping(0)];
+        };
+        let asleep = match how == LAST_IN_LINE {
+            true => {
+                // SAFETY: This is always open. Its children get the same.
+                check(unsafe { SetProcessAffinityMask(GetCurrentProcess(), 1) }).unwrap();
+                ping(CREATE_SUSPENDED | IDLE_PRIORITY_CLASS)
+            }
+            false => ping(CREATE_SUSPENDED),
+        };
+        let children = [asleep, ping(0)];
         let about = children.each_ref().map(|it| {
             let created = Details::of(it.as_handle()).unwrap().created;
             format!("{} {created}", it.id())
@@ -324,15 +365,14 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
 
-    #[test]
-    fn only_what_nobody_can_wake_up_is_ended() {
-        // One that sleeps as well, but it's ours.
-        let mut own = ping(CREATE_SUSPENDED);
+    /// Starts one that creates two others. Returns their numbers and when they were created, beginning with the one
+    /// that sleeps.
+    fn with_two(how: &str) -> (Child, [(u32, u64); 2]) {
         let mut parent = Command::new(std::env::current_exe().unwrap());
         parent.args(["--ignored", "--exact", "--nocapture"]);
         let mut parent = parent
             .arg("sleepers::tests::a_role_for_another_test")
-            .env(CREATE_TWO, "1")
+            .env(CREATE_TWO, how)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -348,7 +388,54 @@ mod tests {
         let [asleep, asleep_since, awake, awake_since] = numbers[..] else {
             panic!("{line}");
         };
-        let (asleep, awake) = (asleep as u32, awake as u32);
+        let two = [(asleep as u32, asleep_since), (awake as u32, awake_since)];
+        (parent, two)
+    }
+
+    fn end(number: u32, created: u64) {
+        let process = find(number, created).expect("it's there");
+        // SAFETY: The handle is open and may do this.
+        check(unsafe { TerminateProcess(process.as_raw_handle(), 1) }).unwrap();
+    }
+
+    /// Whoever has just been created only falls asleep when it's its turn, and on a busy computer, that can take a
+    /// while. Before that, it looked as if it wasn't there.
+    #[test]
+    fn nobody_is_overlooked_before_they_fall_asleep() {
+        let is_over = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                // SAFETY: This always means the thread that calls it, and nothing else changes.
+                unsafe {
+                    let me = GetCurrentThread();
+                    assert_ne!(SetThreadAffinityMask(me, 1), 0);
+                    check(SetThreadPriority(me, THREAD_PRIORITY_BELOW_NORMAL)).unwrap();
+                }
+                let begun = Instant::now();
+                while !is_over.load(Ordering::Relaxed) && begun.elapsed() < LONGEST_TURN {
+                    std::hint::spin_loop();
+                }
+            });
+            let (mut parent, [asleep, awake]) = with_two(LAST_IN_LINE);
+            parent.kill().unwrap();
+            parent.wait().unwrap();
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(300));
+                is_over.store(true, Ordering::Relaxed);
+            });
+            let left = left_by(parent.as_handle()).unwrap();
+            let numbers: Vec<u32> = left.iter().map(|it| it.about.number).collect();
+            end(asleep.0, asleep.1);
+            end(awake.0, awake.1);
+            assert_eq!(numbers, [asleep.0]);
+        });
+    }
+
+    #[test]
+    fn only_what_nobody_can_wake_up_is_ended() {
+        // One that sleeps as well, but it's ours.
+        let mut own = ping(CREATE_SUSPENDED);
+        let (mut parent, [(asleep, asleep_since), (awake, awake_since)]) = with_two("1");
 
         assert!(left_by(parent.as_handle()).unwrap().is_empty(), "it lives");
         let is_orphan = |number| {
@@ -376,10 +463,8 @@ mod tests {
         assert!(find(asleep, asleep_since).is_none());
 
         // The one that runs is still there, and so is ours.
-        let awake = find(awake, awake_since).unwrap();
+        end(awake, awake_since);
         assert!(own.try_wait().unwrap().is_none());
-        // SAFETY: The handle is open and may do this.
-        check(unsafe { TerminateProcess(awake.as_raw_handle(), 1) }).unwrap();
         own.kill().unwrap();
         own.wait().unwrap();
     }
