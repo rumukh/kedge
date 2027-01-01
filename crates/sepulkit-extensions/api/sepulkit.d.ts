@@ -283,7 +283,10 @@ declare module "sepulkit" {
   export interface Call {
     /** `shell`, `read`, `edit`, `write`, or one of an extension, such as `todo.add`. */
     tool: string;
-    /** For `shell`, that's `{ command }`. The others have a `path`. */
+    /**
+     * For `shell`, that's `{ command }`. The others have a `path`. An `edit` also has `old_text` and
+     * `new_text`. If it has many changes, hooks hear about each of them like this.
+     */
     input: Record<string, any>;
   }
 

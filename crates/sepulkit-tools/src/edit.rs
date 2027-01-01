@@ -599,6 +599,9 @@ fn hash(file: &[u8]) -> String {
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+const WAS_THERE: &str =
+    "`old_text` isn't in {file} any more, because a change before this one has changed it.";
+
 /// Makes the changes in memory, one after the other. `about` says which file each of them is about.
 ///
 /// If one doesn't fit, the others are tried all the same. So the model hears of everything at once, and doesn't have to
@@ -639,11 +642,7 @@ fn make(
         let needed = sources.find(|it| problems.iter().any(|(earlier, _)| earlier == it));
         let problem = match needed {
             Some(needed) if is_missing => format!("It needs change {}.", changes[needed].number),
-            None if is_missing && was_there => {
-                "`old_text` isn't in {file} any more, because a change \
-                                                before this one has changed it."
-                    .into()
-            }
+            None if is_missing && was_there => WAS_THERE.into(),
             _ => problem,
         };
         // What comes after the name can be text from the file.
