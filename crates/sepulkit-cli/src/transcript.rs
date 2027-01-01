@@ -520,6 +520,24 @@ fn describe_input(input: &str, lines: &mut Vec<String>) {
     describe_fields(&arguments, "  ", lines);
 }
 
+/// What a call was, as far as its title doesn't say it. The one of a command only has its first line.
+pub fn describe_rest(title: &str, input: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    match serde_json::from_str::<Map<String, Value>>(input) {
+        Ok(mut arguments) => {
+            let is_said = |name: &str, value: &Value| {
+                let text = value.as_str().filter(|_| [COMMAND, "path"].contains(&name));
+                text.is_some_and(|text| title.contains(text.trim()))
+            };
+            arguments.retain(|name, value| !is_said(name, value));
+            describe_fields(&arguments, "", &mut lines);
+        }
+        // It never ran, and this is why.
+        Err(_) => lines.extend(safe::code(input).lines().map(str::to_owned)),
+    }
+    lines
+}
+
 /// All names and values, also those of the objects in a list.
 fn collect_texts<'a>(fields: &'a Map<String, Value>, texts: &mut Vec<Cow<'a, str>>) {
     for (name, value) in fields {

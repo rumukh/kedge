@@ -1042,7 +1042,7 @@ fn newest_call_heads(
     newest: usize,
 ) -> Result<Vec<CallHead>, StoreError> {
     let mut statement = db.prepare_cached(
-        "SELECT at, kind, body FROM log
+        "SELECT at, kind, body, (SELECT id FROM turns WHERE number = log.turn) FROM log
          WHERE seq < ?1 AND kind IN ('call_ended', 'call_started', 'approval_wanted', 'replied')
          ORDER BY seq DESC",
     )?;
@@ -1076,6 +1076,7 @@ fn newest_call_heads(
                 untitled.insert(id, heads.len());
                 heads.push(CallHead {
                     id,
+                    turn: self::id(row, 3).ok().map(PromptId),
                     title: String::new(),
                     ended: timestamp(row, 0)?,
                 });

@@ -980,14 +980,18 @@ fn long_outputs_are_complete() {
     let last = fine(&rig, &["output", &session]);
     assert_eq!(
         last,
-        format!("Print something\n\n{}\n", "0123456789".repeat(3))
+        format!(
+            "Print something\n\nbytes: 30\n\n{}\n",
+            "0123456789".repeat(3)
+        )
     );
     let shown = json(&rig, &["show", &session]);
     let call = &shown["turns"][0]["responseParts"][0]["toolCall"]["toolCallId"];
     let first = fine(&rig, &["output", &session, call.as_str().unwrap()]);
+    let output = "0123456789".repeat(30_000);
     assert_eq!(
         first,
-        format!("Print something\n\n{}\n", "0123456789".repeat(30_000))
+        format!("Print something\n\nbytes: 300000\n\n{output}\n")
     );
 }
 
@@ -1046,6 +1050,9 @@ fn an_agent_sees_again_what_a_call_has_returned() {
     let seen = format!("Read a.txt\n\n{old}");
     let again = agent(&["output", id]);
     assert_eq!((&*again.out, &*again.err), (&*seen, ""));
+    let only_call = agent(&["output", id, "--call"]);
+    let expected = "{\n  \"path\": \"a.txt\"\n}\n";
+    assert_eq!((&*only_call.out, &*only_call.err), (expected, ""));
     // What isn't text can be saved.
     let image = agent(&["output", cat]);
     let name = image.out.strip_prefix("Read cat.png\n\n[image ").unwrap();
@@ -1123,7 +1130,7 @@ fn an_agent_sees_again_what_a_call_has_returned() {
     let steps = [call("print", json!({ "bytes": 5 })), say("Done.")];
     fine(&rig, &["prompt", &other, &prompt("Print", &steps)]);
     let last = agent(&["output", &other[28..]]);
-    assert_eq!(last.out, "Print something\n\n01234\n");
+    assert_eq!(last.out, "Print something\n\nbytes: 5\n\n01234\n");
     let note = format!("This is the last one of the session {other}.");
     assert!(last.err.contains(&note), "{last:?}");
 }

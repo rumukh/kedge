@@ -94,7 +94,7 @@ const WORK: [&str; 16] = [
     // waiting in a command", small models took the scheduler of Windows for that.
     "With `sepulkit` in your shell, you can search the web (`sepulkit web 'QUESTION'`), read its pages as \
      text (`sepulkit web ADDRESS`), use a page or an app in a real browser (`sepulkit browser`), see \
-     again what your calls have returned, also from before a summary (`sepulkit output`), see what has \
+     again your calls and what they have returned, also from before a summary (`sepulkit output`), see what has \
      changed since the last prompt and how each test has ended (`sepulkit changes`), ask a model about \
      images and recordings (`sepulkit ask`), do something later or regularly (`sepulkit automation`), and \
      have another agent check your finished work with fresh eyes. `sepulkit --help` says how.",

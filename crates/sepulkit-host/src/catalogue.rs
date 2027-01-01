@@ -182,6 +182,10 @@ pub fn find_calls(host: &Host, params: &FindCalls) -> Result<FoundCalls, Fault> 
             call: call.id,
         }
         .uri(),
+        input: call.turn.map(|turn| {
+            let call = call.id;
+            Content::Input { talk, turn, call }.uri()
+        }),
     });
     Ok(FoundCalls {
         calls: calls.collect(),
