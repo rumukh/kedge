@@ -19,8 +19,8 @@ type Tree = BTreeMap<Name, String>;
 pub struct Fake {
     now: u64,
     files: BTreeMap<Name, OnFakeDisk>,
-    /// When something has come or gone in each folder.
-    folders: BTreeMap<Name, u64>,
+    /// When each folder was made, and when something has come or gone in there.
+    folders: BTreeMap<Name, (u64, u64)>,
     commits: Vec<Tree>,
     head: Option<usize>,
     stash: Vec<BTreeMap<Name, Option<String>>>,
@@ -36,7 +36,12 @@ struct OnFakeDisk {
 }
 
 fn is_ignored(name: &str) -> bool {
-    name.starts_with("target/")
+    name.starts_with("target/") || is_compiled(name)
+}
+
+/// The repository doesn't say anything about these.
+pub fn is_compiled(name: &str) -> bool {
+    name.contains("__pycache__/")
 }
 
 impl Fake {
@@ -44,7 +49,7 @@ impl Fake {
         Self {
             now: 1_000_000_000,
             files: BTreeMap::new(),
-            folders: BTreeMap::from([("".into(), 0)]),
+            folders: BTreeMap::from([("".into(), (0, 0))]),
             commits: Vec::new(),
             head: None,
             stash: Vec::new(),
@@ -98,14 +103,13 @@ impl Fake {
 
     fn touch_folder(&mut self, name: &str) {
         let now = self.on_disk_now();
-        for (at, folder) in Self::folders_of(name).into_iter().enumerate() {
-            let is_new = !self.folders.contains_key(&folder);
-            if at == 0 || is_new {
-                self.folders.insert(folder, now);
-            }
-            if at > 0 && !is_new {
+        for folder in Self::folders_of(name) {
+            if let Some((_, written)) = self.folders.get_mut(&folder) {
+                *written = now;
                 break;
             }
+            // A new one has come into the next one.
+            self.folders.insert(folder, (now, now));
         }
     }
 
@@ -195,6 +199,14 @@ impl World for Fake {
         if self.files.remove(name).is_some() {
             self.touch_folder(name);
         }
+    }
+
+    fn delete_folder(&mut self, name: &str) {
+        let inside = format!("{name}/");
+        self.files.retain(|file, _| !file.starts_with(&inside));
+        self.folders
+            .retain(|folder, _| !format!("{folder}/").starts_with(&inside));
+        self.touch_folder(name);
     }
 
     fn git(&mut self, what: Git) {
@@ -296,9 +308,9 @@ impl Project for Fake {
     fn times(&mut self, name: &str, is_gone: bool) -> Times {
         if is_gone {
             let folders = Self::folders_of(name);
-            let time = folders.iter().find_map(|folder| self.folders.get(folder));
+            let about = folders.iter().find_map(|folder| self.folders.get(folder));
             return Times {
-                changed: time.copied().map(Timestamp),
+                changed: about.map(|(_, written)| Timestamp(*written)),
                 born: None,
             };
         }
@@ -321,14 +333,20 @@ impl Project for Fake {
             .keys()
             .chain(self.files.keys().filter(|name| !is_ignored(name)));
         let known: BTreeSet<Name> = names.flat_map(|name| Self::folders_of(name)).collect();
-        let folders = self.folders.iter().filter(|(_, at)| **at >= since.0);
+        let folders = self.folders.iter().filter(|(_, (_, at))| *at >= since.0);
         let folders = folders.filter(|(folder, _)| known.contains(*folder));
+        let is_compiled = |folder: &str, at: u64| {
+            let inside = format!("{folder}/__pycache__");
+            let made = self.folders.get(inside.trim_start_matches('/'));
+            made.is_some_and(|(made, _)| *made >= at)
+        };
+        let folders = folders.filter(|(folder, (_, at))| !is_compiled(folder, *at));
         Ok(Written {
             files: files
                 .map(|(name, file)| (name.clone(), Timestamp(file.written)))
                 .collect(),
             folders: folders
-                .map(|(folder, at)| (folder.clone(), Timestamp(*at)))
+                .map(|(folder, (_, at))| (folder.clone(), Timestamp(*at)))
                 .collect(),
         })
     }

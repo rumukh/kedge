@@ -164,6 +164,10 @@ impl World for Real {
         let _ = fs::remove_file(self.path(name));
     }
 
+    fn delete_folder(&mut self, name: &str) {
+        fs::remove_dir_all(self.path(name)).unwrap();
+    }
+
     fn git(&mut self, what: Git) {
         match what {
             Git::Commit => {

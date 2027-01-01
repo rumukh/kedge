@@ -146,7 +146,8 @@ pub type Commit = Option<Box<str>>;
 pub struct Status {
     /// The last one.
     pub commit: Commit,
-    /// All files that are different from that, and all new ones that Git doesn't ignore.
+    /// All files that are different from that, and all new ones that Git doesn't ignore. What programs leave behind for
+    /// themselves isn't there either.
     pub files: Vec<Name>,
 }
 
