@@ -658,6 +658,8 @@ async fn the_user_decides_about_what_goes_on_in_the_background() {
     );
     assert_eq!(rig.ledger()["film"], (1, 0));
     assert_eq!(client.version(), "second");
+    // The first host ends at once, so its answer can get lost. Then the app asks the second one.
+    client.decide(id, Decision::Interrupt).await;
 }
 
 /// Whoever knows it already doesn't have to wait for the question.

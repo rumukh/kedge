@@ -456,7 +456,16 @@ impl Handover {
         let change = change.or_else(|| self.next_wish(host));
         let change = change.filter(|change| change.id == id);
         let (Some(link), Some(change)) = (&self.link, change) else {
-            return Err(Fault::invalid("This change isn't to come any more."));
+            // The last host may have ended before its answer arrived, and then clients ask again.
+            let is_over = |wish: &Wish| wish.request.id == id && !self.is_open(wish);
+            return match decision {
+                Decision::Wait | Decision::Interrupt
+                    if host.remembered.get().wishes.iter().any(is_over) =>
+                {
+                    Ok(())
+                }
+                _ => Err(Fault::invalid("This change isn't to come any more.")),
+            };
         };
         tracing::info!(version = change.to.name, ?decision, "the user has decided");
         self.lock().decision = Some((id, decision));
