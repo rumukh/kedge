@@ -431,6 +431,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         Command::Status => status(link, json).await?,
         // These are handled before this.
         Command::Autostart { .. }
+        | Command::Browser { .. }
         | Command::Open { .. }
         | Command::Pair { .. }
         | Command::Service { .. }

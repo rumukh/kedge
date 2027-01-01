@@ -26,7 +26,7 @@ use crate::{
     safe, sentence, words,
 };
 
-mod files;
+pub(crate) mod files;
 mod input;
 mod privileges;
 
@@ -184,6 +184,10 @@ pub enum Section {
     Diff,
     /// One of several files that were changed: its line, and what's different in there.
     File(u32),
+    /// A line in the list of what has come of a turn, and what's behind that.
+    Entry(u32),
+    /// The same in the list of everything that has changed in the session.
+    EntryOfSession(u32),
     Start,
     Fold,
     End,
@@ -685,7 +689,10 @@ impl Call {
                         before = Some(edit.path);
                     }
                     if edit.is_everywhere {
-                        body.add(Section::Input, note("Everywhere in this file:"));
+                        body.add(
+                            Section::Input,
+                            note("Everywhere in this file, but only as a whole word:"),
+                        );
                     }
                     let language = details.and_then(|_| Language::of_file(edit.path));
                     body.add_edit(edit.old, edit.new, language);
@@ -730,19 +737,10 @@ impl Call {
                         others.push(note(&describe(kind, size)));
                         continue;
                     }
-                    match contents.get(&part.uri, part.nonce.as_deref(), part.size_hint) {
-                        Content::Coming => others.push(note(LOADING)),
-                        Content::Text(start, None) => add(&self.without_addresses(start)),
-                        Content::Text(start, Some((missing, end))) => {
-                            let (start, end) =
-                                (self.without_addresses(start), self.without_addresses(end));
-                            let size = words::size(*missing);
-                            add(&format!("{start}\n[{size} aren't shown here]\n{end}"));
-                        }
-                        Content::Other(what) => others.push(note(what)),
-                        Content::Failed(why) => {
-                            others.push(problem(&format!("The output couldn't be loaded: {why}")));
-                        }
+                    let content = contents.get(&part.uri, part.nonce.as_deref(), part.size_hint);
+                    match loaded(content, "The output") {
+                        Ok(text) => add(&self.without_addresses(&text)),
+                        Err(instead) => others.push(*instead),
                     }
                 }
                 ToolResultContent::EmbeddedResource(part) => {
@@ -942,6 +940,20 @@ impl Body {
     }
 }
 
+/// The text of something that was loaded, or what there's to say instead. `what` is its name.
+pub(crate) fn loaded<'a>(content: &'a Content, what: &str) -> Result<Cow<'a, str>, Box<Detail>> {
+    match content {
+        Content::Coming => Err(note(LOADING).into()),
+        Content::Text(text, None) => Ok(Cow::Borrowed(text)),
+        Content::Text(start, Some((missing, end))) => {
+            let size = words::size(*missing);
+            Ok(format!("{start}\n[{size} aren't shown here]\n{end}").into())
+        }
+        Content::Other(kind) => Err(note(kind).into()),
+        Content::Failed(why) => Err(problem(&format!("{what} couldn't be loaded: {why}")).into()),
+    }
+}
+
 /// The output of something that isn't a call.
 pub(crate) fn output(text: &str, is_open: impl Fn(Section) -> bool) -> Details {
     let mut body = Body::default();
@@ -967,7 +979,7 @@ fn nth_line(text: &str, number: usize) -> usize {
     ends.take(number).last().unwrap_or_default()
 }
 
-fn note(text: &str) -> Detail {
+pub(crate) fn note(text: &str) -> Detail {
     Detail::Note(Rich::literal(&safe::message(text)))
 }
 

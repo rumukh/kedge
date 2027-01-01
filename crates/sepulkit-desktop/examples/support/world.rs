@@ -888,6 +888,13 @@ pub fn asking_for_edits() -> Chat {
     chat
 }
 
+/// A conversation in which turns have changed something, filled by `sample::outcome`.
+pub fn with_outcomes(fill: fn(&mut Chat)) -> Chat {
+    let mut chat = Chat::starting(Timestamp::now() - Duration::from_secs(52 * 60));
+    fill(&mut chat);
+    chat
+}
+
 /// A run of an automation.
 pub fn automatic() -> Chat {
     let start = Timestamp::now() - Duration::from_secs(60 * minutes_since(ISSUES));

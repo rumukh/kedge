@@ -1624,6 +1624,7 @@
                 "code": null,
                 "keepsEnd": true,
                 "note": "",
+                "keepsWords": true,
                 "took": null,
                 "since": 1798500000000,
                 "isOpen": null
@@ -2315,7 +2316,11 @@
           "rows": []
         }
       ],
-      "place": null
+      "place": null,
+      "opened": {
+        "row": 5,
+        "last": 8
+      }
     },
     {
       "show": "draft",

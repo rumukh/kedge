@@ -344,6 +344,9 @@ pub enum Show {
         /// Where the user should be then. Without it, the view stays where it is, or at the end if
         /// it's new.
         place: Option<Place>,
+        /// What the user has opened, or what has just been loaded for that. It should be on the screen.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opened: Option<Opened>,
     },
     /// Whether the buttons of a question count.
     Ready {
@@ -943,6 +946,14 @@ pub struct Change {
 pub struct Place {
     pub row: u32,
     pub share: f32,
+}
+
+/// A row that's open, and the last one of those that are only there because of that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Opened {
+    pub row: u32,
+    pub last: u32,
 }
 
 /// Whether the user can answer a question.

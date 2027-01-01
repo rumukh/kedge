@@ -111,6 +111,7 @@ impl Screen {
                 is_new,
                 changes,
                 place,
+                ..
             } => {
                 let talk = self.talks.entry(name(&session)).or_default();
                 if is_new {
@@ -1979,6 +1980,8 @@ async fn whoever_wants_no_connection_in_the_background_has_none() {
         let is_silent = host.connection != Connection::There && host.alerts == Alerts::Off;
         (is_silent && !screen.is_awake).then_some(())
     });
+    // The goodbye of the last connection is still on its way.
+    std::thread::sleep(Duration::from_millis(500));
     let before = line.passed();
     there.ask(&talk, &prompt("Missed", &[say("One.")])).await;
     std::thread::sleep(Duration::from_secs(3));

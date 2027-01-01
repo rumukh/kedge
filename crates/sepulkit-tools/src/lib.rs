@@ -173,6 +173,13 @@ pub const WORK_MARK: &str = "SEPULKIT_WORK";
 /// The call that has started this command. The same in `sepulkit-link`.
 pub const CALL_MARK: &str = "SEPULKIT_CALL";
 
+/// The folder of a command that stays in the background as a server. The same in `sepulkit-link`, which says
+/// more.
+pub const SERVER_MARK: &str = "SEPULKIT_SERVER";
+
+/// The file for images that a command wants to show. The same in `sepulkit-link`, which says more.
+pub const IMAGES_MARK: &str = "SEPULKIT_IMAGES";
+
 /// Says that an agent runs this command. The same in `sepulkit-link`.
 pub const AGENT_MARK: &str = "SEPULKIT_AGENT";
 

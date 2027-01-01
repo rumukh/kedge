@@ -347,6 +347,7 @@ private fun Jumps(conversation: Conversation, about: About) {
     } else if (!conversation.follows && list.canScrollForward) {
         val go = {
             conversation.follows = true
+            conversation.hasMoved = true
             conversation.goToEnd()
         }
         SmallFloatingActionButton(go) { Picture(Icon.Down, "To the end", color = look.text) }
@@ -379,16 +380,15 @@ private fun Follow(conversation: Conversation) {
             }
     }
     LaunchedEffect(conversation) {
-        var hasMoved = false
         snapshotFlow {
-                if (list.isScrollInProgress) hasMoved = true
+                if (list.isScrollInProgress) conversation.hasMoved = true
                 if (conversation.place == null) conversation.whereIsIt() else null
             }
             .conflate()
             .collect { place ->
                 if (place != null) {
-                    conversation.see(place.copy(isMoved = hasMoved))
-                    hasMoved = list.isScrollInProgress
+                    conversation.see(place.copy(isMoved = conversation.hasMoved))
+                    conversation.hasMoved = list.isScrollInProgress
                 }
                 delay(PAUSE)
             }

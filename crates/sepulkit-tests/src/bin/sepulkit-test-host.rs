@@ -106,7 +106,6 @@ fn main() -> ExitCode {
         let real = Tools::with_programs(Vec::new(), &[], Some(place.saved()))?;
         let real = Arc::new(real);
         let ongoing = real.ongoing().clone();
-        ongoing.look_after(Duration::from_millis(300));
         let shell = real.all().iter().find(|it| it.spec().name == "shell");
         let shell = shell.cloned().expect("there's always one");
         let mut tools = tools::all(place.folder.join("ledger.txt"), probe, shell);
@@ -116,6 +115,8 @@ fn main() -> ExitCode {
             let is_real = |name: &str| real.all().iter().any(|it| it.spec().name == name);
             tools.retain(|tool| !is_real(&tool.spec().name));
             tools.extend(real.all().iter().cloned());
+        } else {
+            ongoing.look_after(Duration::from_millis(300));
         }
         // Tests that need them say where they are.
         let find =

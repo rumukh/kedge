@@ -125,6 +125,11 @@ Look something up on the web:
   sepulkit web https://doc.rust-lang.org/stable/releases.html
   This prints a page as Markdown. All of it, so for a long one, add `| rg -C 5 'WORD'`.
 
+Use a page or an app in a real browser, above all what you've just built:
+  sepulkit browser
+  This prints a short guide. You click and type there, and take pictures. Nothing else shows what a
+  user would see.
+
 See again what one of your calls has returned, also if it isn't in your conversation any more:
   sepulkit output                   lists your calls and their IDs, one per line, the latest first
   sepulkit output | rg 'npm test'   lists only those with this in their title
@@ -527,6 +532,25 @@ pub enum Command {
         all: bool,
         /// An address that starts with `https://` or `http://`. Everything else is a question.
         #[arg(required = true)]
+        what: Vec<String>,
+    },
+    /// Use a page or an app in a real browser that has no window. That's for agents, above all for what they've
+    /// just built.
+    ///
+    /// Without anything else, this prints a short guide. The browser is the Chrome or Edge of this computer, but
+    /// it starts empty each time: nobody is signed in anywhere. Playwright controls it. The first time, Sepulkit
+    /// downloads that (4 MB), and it needs Node.js.
+    ///
+    /// For a site where you have to sign in, a window of its own opens for you. To do that in advance, for all agents
+    /// on this computer: `sign-in ADDRESS --keep NAME`. `forget NAME` deletes it again.
+    #[command(disable_help_flag = true)]
+    Browser {
+        /// A command such as `open http://localhost:3000/`, `click e12`, `look NAME` or `close`. `help` lists all.
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "COMMAND"
+        )]
         what: Vec<String>,
     },
     /// Copy all sessions of the GitHub Copilot app and the Copilot CLI into Sepulkit now. Copilot's own
@@ -1231,6 +1255,7 @@ mod tests {
             [
                 "web",
                 "web",
+                "browser",
                 "output",
                 "output",
                 "output",

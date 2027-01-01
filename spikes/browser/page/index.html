@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tidewater Coffee</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --ink: #22303a;
+    --soft: #60717d;
+    --paper: #ffffff;
+    --ground: #eef2f1;
+    --line: #dbe3e1;
+    --accent: #0c6b5e;
+    --on-accent: #ffffff;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0;
+    background: var(--ground);
+    color: var(--ink);
+    font: 16px/1.5 "Segoe UI", system-ui, sans-serif;
+  }
+  header {
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+    max-width: 1040px;
+    margin: 0 auto;
+    padding: 30px 24px 18px;
+  }
+  h1 { margin: 0; font-size: 26px; letter-spacing: -.01em; }
+  header p { margin: 0; color: var(--soft); }
+  main {
+    display: grid;
+    grid-template-columns: 1fr 320px;
+    gap: 20px;
+    align-items: start;
+    max-width: 1040px;
+    margin: 0 auto;
+    padding: 0 24px 40px;
+  }
+  .card {
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+  }
+  .shelf { display: grid; gap: 14px; }
+  .coffee {
+    display: grid;
+    grid-template-columns: 64px 1fr auto auto;
+    gap: 18px;
+    align-items: center;
+    padding: 16px 18px;
+  }
+  .coffee h2 { margin: 0; font-size: 18px; }
+  .coffee p { margin: 0; color: var(--soft); font-size: 14px; }
+  .bag { width: 64px; height: 72px; }
+  .price { font-variant-numeric: tabular-nums; font-weight: 600; }
+  button {
+    border: 0;
+    border-radius: 9px;
+    padding: 10px 16px;
+    background: var(--accent);
+    color: var(--on-accent);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button:hover { filter: brightness(1.12); }
+  button:disabled { background: #b9c6c3; cursor: default; filter: none; }
+  .basket { padding: 18px; }
+  .basket h2 { margin: 0 0 10px; font-size: 18px; }
+  .basket ul { margin: 0; padding: 0; list-style: none; }
+  .basket li {
+    display: flex;
+    justify-content: space-between;
+    padding: 7px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .empty { margin: 0 0 16px; color: var(--soft); }
+  .total {
+    display: flex;
+    justify-content: space-between;
+    margin: 12px 0 16px;
+    font-size: 18px;
+    font-weight: 600;
+  }
+  .basket button { width: 100%; }
+  .done {
+    margin-top: 14px;
+    border-radius: 9px;
+    padding: 14px 16px;
+    background: var(--accent-deep);
+    color: var(--on-accent);
+  }
+  .done strong { display: block; }
+  @media (max-width: 760px) {
+    header { display: block; }
+    main { grid-template-columns: 1fr; }
+    .coffee { grid-template-columns: 48px 1fr auto; gap: 10px 14px; }
+    .bag { width: 48px; height: 54px; }
+    .coffee button { grid-column: 2 / 4; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Tidewater Coffee</h1>
+  <p>Roasted on Mondays, at your door by Thursday</p>
+</header>
+<main>
+  <section class="shelf" aria-label="Coffee"></section>
+  <aside class="card basket" aria-label="Basket">
+    <h2>Basket</h2>
+    <p class="empty">Nothing in here yet.</p>
+    <ul></ul>
+    <div class="total" hidden><span>Total</span><output></output></div>
+    <button id="order" disabled>Order</button>
+    <div class="done" role="status" hidden></div>
+  </aside>
+</main>
+<script>
+  const coffees = [
+    { name: "Harbour", taste: "Dark, with cocoa and walnut", price: "8.40", bag: "#7a4a32" },
+    { name: "Lighthouse", taste: "Bright, with orange and honey", price: "9.20", bag: "#d9822b" },
+    { name: "Low Tide", taste: "Mild, without caffeine", price: "7.90", bag: "#3f7f95" },
+  ];
+  const find = (what) => document.querySelector(what);
+  const euros = (amount) => "€ " + amount.toFixed(2);
+  const basket = new Map();
+  let total = 0;
+
+  for (const coffee of coffees) {
+    const card = document.createElement("article");
+    card.className = "card coffee";
+    card.innerHTML = `
+      <svg class="bag" viewBox="0 0 64 72" aria-hidden="true">
+        <path d="M12 14h40l5 50a6 6 0 0 1-6 6H13a6 6 0 0 1-6-6z" fill="${coffee.bag}"/>
+        <path d="M12 14 16 3h32l4 11z" fill="${coffee.bag}" opacity=".7"/>
+        <rect x="17" y="29" width="30" height="22" rx="4" fill="#fff" opacity=".92"/>
+        <path d="M32 33c-6 3-6 11 0 14 6-3 6-11 0-14z" fill="${coffee.bag}"/>
+      </svg>
+      <div><h2>${coffee.name}</h2><p>${coffee.taste}</p></div>
+      <span class="price">€ ${coffee.price}</span>
+      <button aria-label="Add ${coffee.name}">Add</button>`;
+    card.querySelector("button").onclick = () => add(coffee);
+    find(".shelf").append(card);
+  }
+
+  function add(coffee) {
+    basket.set(coffee.name, (basket.get(coffee.name) ?? 0) + 1);
+    total += Number(coffee.price);
+    show();
+  }
+
+  function show() {
+    find(".empty").hidden = basket.size > 0;
+    find(".total").hidden = basket.size === 0;
+    find("#order").disabled = basket.size === 0;
+    find(".total output").textContent = euros(total);
+    find(".basket ul").innerHTML = [...basket]
+      .map(([name, count]) => `<li><span>${name}</span><span>× ${count}</span></li>`)
+      .join("");
+  }
+
+  find("#order").onclick = () => {
+    find(".done").innerHTML =
+      "<strong>Thank you!</strong> Your order number is 1042. We've sent the bill to your address.";
+    find(".done").hidden = false;
+    basket.clear();
+    total = 0;
+    show();
+  };
+</script>
+</body>
+</html>

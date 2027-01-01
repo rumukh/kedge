@@ -9,13 +9,14 @@ use crate::{
     drawings::{Painter, Painters},
     gallery::Image,
     markdown::Kind,
-    random::{Random, Talk},
+    random::{Random, Talk, any_list},
     sample::{Chat, question},
     spot::{Spot, spots},
 };
 
 mod drawings;
 mod images;
+mod outcome;
 
 /// All rows, in a form that's easy to read: the space above, how far it's indented, what it is.
 fn show(document: &Document) -> Vec<String> {
@@ -100,6 +101,10 @@ fn show_content(content: &Content) -> String {
                     let problem = if has_problem { " problem" } else { "" };
                     format!("group{live}{problem}")
                 }
+                What::Outcome {
+                    is_known: false, ..
+                } => "looking".to_owned(),
+                What::Outcome { tone, .. } => format!("{tone:?}").to_lowercase(),
             };
             let time = match line.time {
                 Some(Time::Took(took)) => format!(" {took} ms"),
@@ -1168,6 +1173,17 @@ fn things_can_be_opened_at_any_time() {
                 // What's closed again may be only a part of its group from then on.
                 let is_open = follower.document.is_open(key);
                 assert!(follower.document.find(key).is_some() || !is_open);
+            }
+            let reads = follower.document.take_wanted();
+            for read in reads.iter().filter(|read| read.uri.starts_with("x:/list")) {
+                let result = ResourceReadResult {
+                    data: any_list(&mut random).to_string(),
+                    encoding: ContentEncoding::Utf8,
+                    content_type: None,
+                    size: None,
+                };
+                let changes = follower.document.loaded(read, Ok(result));
+                follower.apply(changes);
             }
         }
     }

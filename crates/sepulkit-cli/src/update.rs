@@ -6,15 +6,11 @@
 use std::{
     collections::BTreeMap,
     env,
-    fs::File,
-    io::{self, Write},
     path::{Path, PathBuf},
     pin::pin,
-    time::Duration,
 };
 
-use flate2::read::GzDecoder;
-use reqwest::{Client, Response, StatusCode};
+use reqwest::Client;
 use sepulkit_link::{
     client::Event,
     extension::HOST,
@@ -23,15 +19,16 @@ use sepulkit_link::{
 };
 use sepulkit_supervisor::{
     by_hand,
-    version::{Manifest, hash, program},
+    version::{Manifest, program},
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio::{process::Command, task::spawn_blocking, time::sleep};
+use tokio::{process::Command, task::spawn_blocking};
 use uuid::Uuid;
 
 use crate::{
     args::Update,
+    download::{self, Archive},
     install::{allow, is_later},
     link::{Link, Result, program},
     once::{line, print_json},
@@ -49,9 +46,6 @@ const OTHER_PLACE: &str = "SEPULKIT_RELEASES";
 /// What's in the latest release. Each one has a file with this name.
 const LIST: &str = "latest.json";
 
-/// So often, a download is tried.
-const TRIES: u32 = 3;
-
 /// What somebody has published. Earlier versions of Sepulkit read this, so it may only grow.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,15 +54,6 @@ struct Release {
     about: Option<String>,
     /// For each system, such as `linux-x86_64`.
     archives: BTreeMap<String, Archive>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Archive {
-    name: String,
-    /// In bytes.
-    size: u64,
-    sha256: String,
 }
 
 pub async fn run(on: Option<&str>, wish: Update, json: bool) -> Result<()> {
@@ -256,13 +241,8 @@ struct Source {
 
 impl Source {
     fn new() -> Result<Self> {
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(20))
-            .read_timeout(Duration::from_secs(60))
-            .user_agent(concat!("sepulkit/", env!("CARGO_PKG_VERSION")))
-            .build();
         Ok(Self {
-            client: client.map_err(|error| error.to_string())?,
+            client: download::client()?,
             other: env::var(OTHER_PLACE).ok().filter(|it| !it.is_empty()),
         })
     }
@@ -273,7 +253,10 @@ impl Source {
             None => format!("{RELEASES}/latest/download/{LIST}"),
         };
         let problem = |problem: String| format!("Can't look for a new version: {problem}");
-        let list = async { self.ask(&url).await?.bytes().await.map_err(describe) };
+        let list = async {
+            let list = download::ask(&self.client, &url).await?;
+            list.bytes().await.map_err(download::describe)
+        };
         let list = list.await.map_err(problem)?;
         serde_json::from_slice(&list).map_err(|error| problem(format!("{url}: {error}.")))
     }
@@ -285,79 +268,7 @@ impl Source {
             Some(other) => format!("{other}/{name}"),
             None => format!("{RELEASES}/download/v{number}/{name}"),
         };
-        let file = to.join("archive");
-        let mut tries = 1;
-        while let Err(problem) = self.download(&url, archive, &file).await {
-            if tries == TRIES {
-                return Err(format!("Can't download Sepulkit {number}: {problem}"));
-            }
-            note(&format!("That didn't work, so it's tried again: {problem}"));
-            sleep(Duration::from_secs(2 * u64::from(tries))).await;
-            tries += 1;
-        }
-        let expected = archive.sha256.clone();
-        let to = to.join("sepulkit");
-        let unpacked = spawn_blocking(move || {
-            if hash(&file)? != expected {
-                return Err(io::Error::other("it isn't what was published"));
-            }
-            unpack(&file, &to)
-        });
-        let unpacked = unpacked.await.map_err(|error| error.to_string())?;
-        unpacked.map_err(|error| format!("Sepulkit {number} can't be unpacked: {error}."))
+        let what = format!("Sepulkit {number}");
+        download::get(&self.client, &what, &url, archive, to).await
     }
-
-    async fn download(&self, url: &str, archive: &Archive, to: &Path) -> Result<()> {
-        let mut response = self.ask(url).await?;
-        let failed = |error: io::Error| format!("{}: {error}.", to.display());
-        let mut file = File::create(to).map_err(failed)?;
-        let mut size = 0;
-        while let Some(piece) = response.chunk().await.map_err(describe)? {
-            size += piece.len() as u64;
-            if size > archive.size {
-                return Err(format!("{url} is larger than it should be."));
-            }
-            file.write_all(&piece).map_err(failed)?;
-        }
-        match size == archive.size {
-            true => Ok(()),
-            false => Err(format!("{url} isn't complete.")),
-        }
-    }
-
-    async fn ask(&self, url: &str) -> Result<Response> {
-        let response = self.client.get(url).send().await.map_err(describe)?;
-        match response.status() {
-            StatusCode::OK => Ok(response),
-            StatusCode::NOT_FOUND => Err(format!("There's nothing at {url}.")),
-            other => Err(format!("{url} says {other}.")),
-        }
-    }
-}
-
-/// In the words of the innermost error, because the others only say that something is wrong.
-fn describe(error: reqwest::Error) -> String {
-    let mut deepest: &dyn std::error::Error = &error;
-    while let Some(source) = deepest.source() {
-        deepest = source;
-    }
-    let url = error.url().map(|url| format!("{url}: "));
-    format!("{}{deepest}.", url.unwrap_or_default())
-}
-
-/// Everything is in one folder in the archive. Returns that.
-fn unpack(archive: &Path, to: &Path) -> io::Result<PathBuf> {
-    let mut archive = tar::Archive::new(GzDecoder::new(File::open(archive)?));
-    std::fs::create_dir(to)?;
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let kind = entry.header().entry_type();
-        // There are no links in there, so one could only be meant to lead somewhere else.
-        if kind.is_file() || kind.is_dir() {
-            entry.unpack_in(to)?;
-        }
-    }
-    let folder = std::fs::read_dir(to)?.next();
-    let folder = folder.ok_or_else(|| io::Error::other("there's nothing in it"))??;
-    Ok(folder.path())
 }

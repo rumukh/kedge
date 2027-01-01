@@ -66,7 +66,9 @@ impl Copy {
             item: None,
             drawn: Vec::new(),
         };
-        let items = items.iter().filter(|item| !item.is_invisible());
+        // What has come of a turn only counts what's in the turn already.
+        let is_worth_it = |item: &&Item| !item.is_invisible() && item.outcome().is_none();
+        let items = items.iter().filter(is_worth_it);
         let items = items.map(|item| {
             let drawn: Vec<Row> = item.drawn().cloned().collect();
             Piece {
@@ -107,6 +109,7 @@ impl Piece {
             contents,
             drawings: &Drawings::off(),
             failure: None,
+            is_last: false,
             device: None,
             is_view_only: true,
             offers_all: false,

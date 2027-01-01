@@ -333,7 +333,7 @@ fn a_failed_edit_only_shows_changes_that_are_still_there() {
     let wanted = [
         "Place 0 caption: a.rs",
         "Diff 0 diff: one\ntwo",
-        "Input 0 note: Everywhere in this file:",
+        "Input 0 note: Everywhere in this file, but only as a whole word:",
         "Diff 1 diff: x\ny",
         "Place 1 caption: b.rs",
         "Input 1 note: The old and the new text are the same.",
@@ -351,7 +351,10 @@ fn a_failed_edit_only_shows_changes_that_are_still_there() {
 fn a_question_shows_every_change() {
     let rows = question("edit", &several_changes(json!([])));
     assert_eq!(rows.len(), 6);
-    assert_eq!(rows[2], "Input 0 note: Everywhere in this file:");
+    assert_eq!(
+        rows[2],
+        "Input 0 note: Everywhere in this file, but only as a whole word:"
+    );
     // Nobody knows what that means, so all of it is there as it is.
     let unknown = json!([{ "path": "c.rs", "old_text": "a", "new_text": "b", "mode": "all" }]);
     let rows = question("edit", &several_changes(unknown));

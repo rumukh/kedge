@@ -7,6 +7,7 @@
 //! - [`extension`]: what Sepulkit adds to the Agent Host Protocol.
 //! - [`extensions`]: the same for the extensions that agents and users write.
 //! - [`client`]: what every client needs. It starts a host, reconnects and never loses a prompt.
+//! - [`changes`]: what an agent has changed, and what was checked since then.
 //! - [`choices`]: what a host only does by itself if the user wants to pay for it.
 //! - [`devices`]: what a host says about the devices that may connect to it.
 //! - [`files`]: names of files.
@@ -28,6 +29,7 @@
 
 pub mod attention;
 pub mod automations;
+pub mod changes;
 pub mod choices;
 pub mod client;
 pub mod devices;
@@ -74,6 +76,16 @@ pub const WORK_MARK: &str = "SEPULKIT_WORK";
 /// The ID of the call that has started this command. If the command wants something of the host, that has the
 /// right of whoever has set the call going. The same in `sepulkit-tools`.
 pub const CALL_MARK: &str = "SEPULKIT_CALL";
+
+/// Set for a command that stays in the background as a server. It's the path of a folder that this command can
+/// make for itself, and that goes with it. As long as there's a file `starting` in it, the call of the agent waits:
+/// a minute at most, or as many seconds as the file says. The same in `sepulkit-tools`.
+pub const SERVER_MARK: &str = "SEPULKIT_SERVER";
+
+/// Set for all commands of agents. It's the path of a file, and in each line, a command can write the path of an
+/// image there. The agent sees these together with the result of its call. The folder of the file may not be there
+/// yet. The same in `sepulkit-tools`.
+pub const IMAGES_MARK: &str = "SEPULKIT_IMAGES";
 
 /// Set for `sepulkit update` if the host runs it for another device, see [`versions::Asked`].
 pub const UPDATE_MARK: &str = "SEPULKIT_UPDATE";
