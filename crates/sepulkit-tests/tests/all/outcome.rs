@@ -1,0 +1,174 @@
+//! What has come of a turn, for people and agents in a terminal. Everything is real except the model: the host, the
+//! tools, the shell, Git and the checks.
+
+use std::{fs, thread, time::Duration};
+
+use sepulkit_tests::script::{Step, call, prompt, say};
+use serde_json::{Value, json};
+
+use crate::{real::Real, rig::wait_until};
+
+const CHECK: &str = "rustfmt --check main.rs";
+
+/// A project with a commit, which the user trusts.
+fn project() -> Real {
+    let real = Real::new().and_sepulkit();
+    real.rig.file("main.rs", "fn main() {}\n");
+    real.rig.file("notes.txt", "one\n");
+    real.rig.commit_project();
+    real.fine(&["trust"]);
+    real
+}
+
+fn write(text: &str) -> Step {
+    call("write", json!({ "path": "main.rs", "content": text }))
+}
+
+fn shell(command: &str) -> Step {
+    call("shell", json!({ "command": command }))
+}
+
+/// A model needs some time to think. Meanwhile, somebody looks at the files.
+fn slowly(steps: Vec<Step>) -> Vec<Step> {
+    let slow = |step| Step { pause: 700, ..step };
+    steps.into_iter().map(slow).collect()
+}
+
+/// What a person sees in front of the exit code: the note at the end.
+fn last_line(notes: &str) -> &str {
+    notes.lines().last().unwrap_or_default()
+}
+
+#[test]
+fn an_agent_sees_what_it_has_changed_and_checked() {
+    let real = project();
+    let steps = [
+        write("fn main() { new() }\n"),
+        shell(CHECK),
+        shell("sepulkit changes"),
+        shell("rustfmt main.rs"),
+        shell(CHECK),
+        shell("sepulkit changes --diff"),
+        say("Done."),
+    ];
+    let text = prompt("Write it", &steps);
+    let (code, answer, notes) = real.sepulkit(&["new", "--id", "agent", &text]);
+    assert_eq!((code, &*answer), (0, "Done.\n\n"), "{notes}");
+    let line = "1 file changed +3 −1 · then `rustfmt --check main.rs` passed";
+    assert_eq!(last_line(&notes), line);
+
+    let results = real.results();
+    let [_, _, first, _, _, last] = &results[..] else {
+        panic!("{results:#?}");
+    };
+    let failed = "1 file changed +1 −1 · then `rustfmt --check main.rs` failed\n  \
+                  main.rs +1 −1\n\
+                  Checks:\n  \
+                  rustfmt --check main.rs: failed, with the files as they are now\n";
+    assert!(first.starts_with(failed), "{first}");
+    // Both steps are one difference.
+    let expected = format!(
+        "{line}\n  main.rs +3 −1  (edited, then while `rustfmt main.rs` ran)\n\
+         @@ -1 +1,3 @@\n-fn main() {{}}\n+fn main() {{\n+    new()\n+}}\n\
+         Checks:\n  \
+         rustfmt --check main.rs: passed, with the files as they are now\n    \
+         It had failed 1 time before.\n"
+    );
+    assert!(last.starts_with(&expected), "{last}");
+
+    // Whoever checks the work sees the same.
+    let seen = real.fine(&["changes", "agent", "--diff"]);
+    assert!(last.starts_with(seen.trim_end()), "{seen}\n{last}");
+    let list: Value = serde_json::from_str(&real.fine(&["changes", "agent", "--json"])).unwrap();
+    assert_eq!(list["files"][0]["name"], "main.rs");
+    assert_eq!(list["checks"][0]["name"], CHECK);
+}
+
+#[test]
+fn a_list_of_the_whole_session_knows_what_came_in_between() {
+    let real = project();
+    let edit = |new: &str| write(&format!("fn main() {{\n    {new}();\n}}\n"));
+    let steps = [edit("one"), shell(CHECK), say("Done.")];
+    real.fine(&["new", "--id", "whole", &prompt("One", &steps)]);
+    let steps = [say("Because.")];
+    let (_, _, notes) = real.sepulkit(&["prompt", "whole", &prompt("Why?", &steps)]);
+    assert_eq!(notes, "", "the agent has only talked");
+    let nothing = "Nothing changed\n";
+    assert_eq!(real.fine(&["changes", "whole"]), nothing);
+
+    real.rig.file("notes.txt", "one\ntwo\n");
+    let steps = slowly(vec![shell("echo three > new.txt"), say("Done.")]);
+    let (_, _, notes) = real.sepulkit(&["prompt", "whole", &prompt("Two", &steps)]);
+    assert_eq!(last_line(&notes), "1 file changed +1 −0 · no check seen");
+    let whole = real.fine(&["changes", "whole", "--all"]);
+    let expected = "2 files changed +4 −1 · `rustfmt --check main.rs` passed, but 2 files have changed since\n  \
+                    main.rs +3 −1\n  \
+                    new.txt +1  (new, while `echo three > new.txt` ran)\n\
+                    Checks:\n  \
+                    rustfmt --check main.rs: passed, but 2 files have changed since\n    \
+                    Changed since: new.txt, notes.txt\n";
+    assert_eq!(whole, expected);
+    let steps = slowly(vec![shell("echo four > new.txt"), say("Done.")]);
+    let script = real.fine(&["prompt", "whole", "--json", &prompt("Three", &steps)]);
+    let script: Value = serde_json::from_str(&script).unwrap();
+    assert_eq!(script["changes"]["title"], "1 file changed +1 −1");
+}
+
+#[test]
+fn nobody_claims_to_know_what_nobody_has_seen() {
+    let real = project();
+    real.fine(&["new", "--id", "empty"]);
+    let (code, _, why) = real.sepulkit(&["changes", "empty"]);
+    assert_eq!(
+        (code, &*why),
+        (1, "sepulkit: This session has no turn yet.\n")
+    );
+    let (code, _, why) = real.sepulkit(&["changes"]);
+    assert!(code == 1 && why.contains("Which session?"), "{why}");
+}
+
+/// The host dies while a command runs, and then another one goes on with the turn.
+#[test]
+fn a_turn_knows_what_it_has_changed_before_a_crash() {
+    let real = project();
+    let wait = match cfg!(windows) {
+        true => "echo two > new.txt; Start-Sleep 60",
+        false => "echo two > new.txt; sleep 60",
+    };
+    let go = real.rig.project().with_file_name("go");
+    let steps = [
+        write("fn main() {\n    one();\n}\n"),
+        shell(CHECK),
+        Step {
+            held: Some(go.display().to_string()),
+            ..shell(wait)
+        },
+        say("Done."),
+    ];
+    let text = prompt("Write it", &steps);
+    let id = real.fine(&["new", "--id", "crash", "--no-wait", &text]);
+    let looks = real.rig.place.folder.join("looks");
+    wait_until("a look after the check", || {
+        let logs = fs::read_dir(&looks).into_iter().flatten().flatten();
+        let mut logs = logs.filter_map(|log| fs::read_to_string(log.path()).ok());
+        logs.any(|log| {
+            let check = log.rfind("\"checks\":[{");
+            check.is_some_and(|check| log[check..].contains("\n{\"look\":"))
+        })
+    });
+    fs::write(go, "").unwrap();
+    wait_until("the command", || {
+        real.rig.project().join("new.txt").exists()
+    });
+    // It has to get to the disk, too, that the command has begun.
+    thread::sleep(Duration::from_millis(500));
+    real.kill_host();
+    fs::write(real.rig.project().join("notes.txt"), "by somebody else\n").unwrap();
+    // Only now, there's another host.
+    real.fine(&["wait", "crash", id.trim()]);
+    let list = real.fine(&["changes", "crash"]);
+    let line = "1 file changed +3 −1, maybe 2 more · `rustfmt --check main.rs` passed, but 2 files have changed since\n";
+    assert!(list.starts_with(line), "{list}");
+    let gap = "Sepulkit has ended in the middle of this, so what happened right before that may be missing.\n";
+    assert!(list.ends_with(gap), "{list}");
+}

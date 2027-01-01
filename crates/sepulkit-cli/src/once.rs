@@ -29,7 +29,7 @@ use crate::{
     args::{Allow, Command, ExtensionCommand, How, Origin, QueueChange, Switch},
     automations,
     calls::{self, Output},
-    choices, devices, editor,
+    changes, choices, devices, editor,
     extensions::{self, asked_by},
     images::{self, Image},
     link::{Link, NOT_ALL, Result, Sessions, Talk, is_quotable, is_word},
@@ -213,6 +213,26 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                         show_output(link, &talk, &output, json);
                     }
                 }
+            }
+        }
+        Command::Changes { session, all, diff } => {
+            let own = work::own_session().filter(|_| link.there().is_none());
+            let (talk, call) = match (session, own) {
+                // Otherwise, everybody would wait for the end of this call.
+                (None, Some(own)) => (Talk::new(&own), work::own_call()),
+                (session, _) => {
+                    let session = session.unwrap_or_default();
+                    (work::find_session(link, &session).await?, None)
+                }
+            };
+            let call = call.map(|call| call.to_string());
+            let mut list = changes::list(link, &talk, all, call.as_deref()).await?;
+            if diff {
+                changes::add_differences(link, &mut list).await?;
+            }
+            match json {
+                true => print_json(&list),
+                false => print(&list.to_text(diff)),
             }
         }
         Command::Image { session, image, to } => {
@@ -935,7 +955,21 @@ pub async fn follow(
         let end = work::wait(link, talk, turn, approve_all, &mut progress, screen).await?;
         let (code, mut result) = match &end {
             End::Turn(turn) => {
-                let result = json!({ "turn": turn, "answer": last_words(turn) });
+                let changes = match changes::summary(turn) {
+                    Some(summary) => Some(changes::settled(link, summary).await),
+                    None => None,
+                };
+                if progress.take_looking().is_some()
+                    && let Some(changes) = &changes
+                {
+                    let (program, session) = (link.program(), calls::in_command(talk));
+                    progress.add(&changes.text(), screen);
+                    if changes.is_looking {
+                        screen.note(&format!("`{program} changes {session}` shows it later."));
+                    }
+                }
+                let answer = last_words(turn);
+                let result = json!({ "turn": turn, "answer": answer, "changes": changes });
                 (code_of(turn), result)
             }
             End::Question(question) => {

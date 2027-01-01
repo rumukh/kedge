@@ -6,11 +6,15 @@ use ahp_types::state::{
     ChatState, Message, MessageKind, ResponsePart, ToolCallCancellationReason, ToolCallState,
     ToolInput, ToolResultContent, Turn, TurnState,
 };
-use sepulkit_link::extension::{self, CallEnding, CallExtra, NoteExtra};
+use sepulkit_link::{
+    changes::Summary,
+    extension::{self, CallEnding, CallExtra, NoteExtra},
+};
 use sepulkit_text::{safe, tricks};
 use serde_json::{Map, Value};
 
 use crate::{
+    changes,
     images::{self, Image},
     link::{is_word, program},
     work::short_id,
@@ -74,6 +78,8 @@ pub struct Progress {
     last_call: Option<String>,
     /// The call that the last question was about.
     asked: Option<String>,
+    /// The last turn has ended, but the host is still looking at what has changed in it.
+    looking: Option<Summary>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +129,19 @@ impl Progress {
         self.saw_start = chat.turns.is_empty() && chat.active_turn.is_none();
         self.follow(chat, &mut Nowhere);
         self.asked = None;
+        self.looking = None;
+    }
+
+    /// Whoever takes this has to [say](Progress::add) what the host finds out.
+    pub fn take_looking(&mut self) -> Option<Summary> {
+        self.looking.take()
+    }
+
+    /// Shows something that belongs to an earlier turn, or to the last one.
+    pub fn add(&mut self, note: &str, screen: &mut dyn Screen) {
+        self.end_text(screen);
+        self.last_call = None;
+        screen.note(note);
     }
 
     /// The turn that was shown last wasn't complete, but now it is. What was missing isn't shown
@@ -282,6 +301,11 @@ impl Progress {
                 1
             }
             ResponsePart::SystemNotification(note) if before == 0 => {
+                let looking = changes::summary_in(part).filter(|summary| summary.is_looking);
+                if looking.is_some() {
+                    self.looking = looking;
+                    return 1;
+                }
                 self.end_text(screen);
                 self.last_call = None;
                 // It's long, and only the model needs it.
@@ -367,7 +391,11 @@ pub fn show_turn(turn: &Turn, screen: &mut dyn Screen) {
         chat.turns = turns;
         chat
     };
-    Progress::default().follow(&chat(vec![turn.clone()]), screen);
+    let mut progress = Progress::default();
+    progress.follow(&chat(vec![turn.clone()]), screen);
+    if let Some(looking) = progress.take_looking() {
+        progress.add(&looking.text(), screen);
+    }
 }
 
 fn part_id((index, part): (usize, &ResponsePart)) -> String {

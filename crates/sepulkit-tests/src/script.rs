@@ -52,7 +52,7 @@ pub struct Step {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub makes_way: bool,
     /// Like a command with this name, it doesn't end before the test wants it. If it can make way, it
-    /// stops in the middle of its text until then.
+    /// stops in the middle of its text until then. With everything real, that's a file that it waits for.
     pub held: Option<String>,
     pub crash: bool,
     /// The model declines to go on.

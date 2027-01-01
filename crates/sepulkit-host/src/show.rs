@@ -195,11 +195,7 @@ fn tool_call(tool_call: ToolCallState) -> ResponsePart {
 /// One line about what has changed in a turn. Whoever doesn't know that kind sees it like any other note.
 fn changes(talk: Talk, changed: &Changed) -> Option<ResponsePart> {
     let summary = changes::summary(talk, changed)?;
-    let text = match &*summary.note {
-        "" => summary.title.clone(),
-        note => format!("{} · {note}", summary.title),
-    };
-    Some(notification(text, NoteExtra::Changes(summary)))
+    Some(notification(summary.text(), NoteExtra::Changes(summary)))
 }
 
 /// Everything but texts and calls. `None` if nobody needs to see it.

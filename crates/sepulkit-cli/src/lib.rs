@@ -9,6 +9,7 @@ mod args;
 mod automations;
 mod autostart;
 mod calls;
+mod changes;
 mod choices;
 #[cfg(windows)]
 mod console;

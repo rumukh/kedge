@@ -11,6 +11,8 @@
 use ahp_types::{common::Uri, state::ContentRef};
 use serde::{Deserialize, Serialize};
 
+use crate::names::id_of;
+
 /// What has come of everything that followed from one prompt, in one line.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +38,16 @@ pub struct Summary {
     pub list: Uri,
 }
 
+impl Summary {
+    /// All of it in one line.
+    pub fn text(&self) -> String {
+        match &*self.note {
+            "" => self.title.clone(),
+            note => format!("{} · {note}", self.title),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Tone {
@@ -57,8 +69,9 @@ impl Tone {
 
 /// The address of the [`Changes`] in the last turn of a session, or of all of them up to now. If that turn is still
 /// running, somebody looks at the files before they answer. That's only possible while no call runs. So if an agent
-/// wants to know it, `call` says which one of its calls that is.
+/// wants to know it, `call` says which one of its calls that is. `session` is the name of the session, as in its channel.
 pub fn latest(session: &str, is_whole: bool, call: Option<&str>) -> Uri {
+    let session = id_of(session);
     let what = if is_whole { "session" } else { "turn" };
     let call = call.map(|call| format!("/{call}")).unwrap_or_default();
     format!("x-sepulkit-content:/latest-changes/{session}/{what}{call}")
@@ -161,10 +174,7 @@ impl Changes {
     pub fn to_text(&self, diff: bool) -> String {
         let mut text = String::new();
         let own = match &self.summary {
-            Some(summary) => match &*summary.note {
-                "" => summary.title.clone(),
-                note => format!("{} · {note}", summary.title),
-            },
+            Some(summary) => summary.text(),
             None if self.files.is_empty() => "Nothing changed".into(),
             None => "Changed".into(),
         };

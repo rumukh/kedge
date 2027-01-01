@@ -145,6 +145,7 @@ impl Changes {
         if !self.watcher.has_activity() {
             // Nobody has to see that, but the list of the session doesn't have to say that this turn is missing.
             return Some(without_list(Shown {
+                title: nothing().title,
                 is_silent: true,
                 ..Shown::default()
             }));
