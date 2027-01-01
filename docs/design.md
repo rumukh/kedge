@@ -423,7 +423,21 @@ Agents work for hours, and in the end, people want to know what has come of it. 
 - **Some things stay invisible:** files that Git ignores, unless an edit has changed them, submodules, and other folders, apart from a hint that a command was at work there. If two change the same file between two looks, the last one gets all of it. And nobody knows whether a test looks at a file at all.
 - **`sepulkit changes` prints the same,** for people and agents, also in the middle of a turn. `sepulkit prompt` has the line below the answer. So an agent that has given work to another one sees at once whether "all tests pass" is true.
 - **Random worlds test the rules.** In each of them, an agent, another one, the user and Git change the same few files at any moment, also while somebody looks. Sepulkit crashes in between, and somebody sets the clock. Then a test compares what the rules claim with what has really happened. In 300,000 worlds with 1.4 million changed files, they never blamed the wrong one. Of 540,000 checks, 37 said that nothing had changed since, and that was wrong. Mostly, a file had been there for the test and was gone later, and nobody had looked in between. Sometimes, somebody else had made a new file while the test ran, and that looks like a report of the test.
+- **What an agent has changed can be taken back,** see [below](#taking-something-back).
 - **It costs next to nothing.** In a test with 500 calls on Windows, a turn took 202.5 s with Git and 200 s without it. On Linux, there was no difference. All looks together took the host 1.4 s of processor time on Windows, and half a second on Linux. One look takes 0.06 s in Sepulkit's own repository, and 0.7 s in one with 196,000 files. The record of a turn has 2 KB most of the time. If a command makes 40,000 new files at once, looking at them takes some seconds, and the record has 8 MB. An agent pays about 25 tokens for the words in its system prompt, and 140 to 210 for a list.
+
+### Taking something back
+
+"Take back" is for a file, or for a single change in it. What was there before the turn stays, and so does what others have changed meanwhile or since. If that doesn't fit together, nothing happens, and people see where.
+
+- **Only what the agent has done goes out.** Sepulkit turns around exactly the difference that it has saved, and follows its lines through everything that somebody else has changed during the turn, and through what has changed since. So it never compares only the beginning with the end, because then, a copy could be taken for the original.
+- **If somebody has touched the same lines, or those next to them, it stops.** It also stops if lines repeat, and nobody can tell which ones were meant. And what has changed since the turn could be many things at once. So there, the place has to be the only one that looks like this, together with three lines on each side.
+- **It's certain for an edit, and a question for a command.** A file that has changed while `cargo fmt` ran can also have been changed by the user in that moment. So for this, Sepulkit asks first. For what Git has brought, and for what may be from somebody else, it isn't offered at all.
+- **Both contents have to be known.** Mostly, the file is as the turn has left it, and then the saved differences lead back. If it has changed since, Sepulkit needs its content at the end of the turn. That comes from the last commit before the turn and the differences after it. Only if no commit has it, the turn saves the content that the file had before. Each step has to have the right hash, or it stops.
+- **A new file goes to the [safety net](#agent-tools), and a deleted one comes back:** from there, from Git, or from the difference. A file that isn't text comes back as a whole, and only if nobody has changed it since.
+- **Everything can be put back.** Before Sepulkit changes a file, it goes to the safety net as it is. "Put back" works like "Take back", so what others have done in the meantime stays there as well. And `sepulkit saved --restore` has the whole file, for 14 days.
+- **The agent hears of it** with the next prompt, or it would go on with something that isn't there any more. The line of the turn says it, too, and a check that had passed before is out of date then.
+- **Only files come back.** A commit, a push or a message stays.
 
 ## Context
 
