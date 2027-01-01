@@ -71,7 +71,7 @@ pub const PROGRAMS: [Own; 14] = [
 ];
 
 /// What belongs to the user: everything they've done, wanted and allowed.
-pub const DATA: [Own; 22] = [
+pub const DATA: [Own; 23] = [
     Own::Content("automations.json"),
     Own::Folder("blobs"),
     Own::Folder("branches"),
@@ -87,6 +87,7 @@ pub const DATA: [Own; 22] = [
     Own::Folder("import"),
     Own::Content("index.db"),
     Own::Content("remote-hosts.json"),
+    Own::Content("said.db"),
     Own::Folder(SAVED),
     Own::Folder("scratch"),
     Own::Folder("sessions"),

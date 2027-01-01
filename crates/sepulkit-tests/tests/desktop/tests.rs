@@ -94,7 +94,7 @@ pub const ALL: &[Test] = &[
         let part = Process::start(&rig, "locked/after");
         rig.wait_for_file("seen");
         drop(lock.unwrap());
-        std::fs::write(rig.place.folder.join("unlocked"), "").unwrap();
+        rig.tell("unlocked");
         part.finish();
     }),
     ("a_host_can_come_late", || {
@@ -157,20 +157,19 @@ pub const ALL: &[Test] = &[
     ("a_switch_makes_sepulkit_start_with_windows", || {
         let rig = Rig::with_host();
         let command = add_launcher(&rig.place.folder);
-        let say = |file: &str| std::fs::write(rig.place.folder.join(file), "").unwrap();
         let part = Process::start(&rig, "settings/autostart");
         rig.wait_for_file("on");
         assert_eq!(rig.lists.command(), Some(command));
         // As the Task Manager does it.
         rig.lists.mark(3);
-        say("switched-off");
+        rig.tell("switched-off");
         rig.wait_for_file("on-again");
         assert!(rig.lists.command().is_some() && !rig.lists.has_mark());
-        say("seen");
+        rig.tell("seen");
         rig.wait_for_file("off");
         assert_eq!(rig.lists.command(), None);
         rig.lists.forbid();
-        say("forbidden");
+        rig.tell("forbidden");
         part.finish();
     }),
     // For other systems, releases don't have the app.
@@ -259,7 +258,7 @@ pub const ALL: &[Test] = &[
         let rig = Rig::with_host();
         let part = Process::start(&rig, "gone/before");
         rig.wait_for_file("session.txt");
-        let session = std::fs::read_to_string(rig.place.folder.join("session.txt")).unwrap();
+        let session = std::fs::read_to_string(rig.marks().join("session.txt")).unwrap();
         let end = rig.sepulkit(&["delete", &session]).status().unwrap();
         assert!(end.success());
         part.finish();
@@ -408,8 +407,13 @@ fn one_part(name: &str) {
 impl Rig {
     /// A part of the test leaves this file when it has come so far.
     pub fn wait_for_file(&self, name: &str) {
-        let file = self.place.folder.join(name);
+        let file = self.marks().join(name);
         crate::rig::wait_until(name, || file.exists());
+    }
+
+    /// Leaves one for the part.
+    pub fn tell(&self, name: &str) {
+        std::fs::write(self.marks().join(name), "").unwrap();
     }
 }
 
@@ -502,20 +506,25 @@ pub fn project() -> String {
     project.to_str().unwrap().to_owned()
 }
 
+/// The same as [`Rig::marks`].
+pub fn marks() -> PathBuf {
+    data().parent().unwrap().to_owned()
+}
+
 pub fn tell_the_rig(name: &str) {
-    std::fs::write(data().join(name), "").unwrap();
+    std::fs::write(marks().join(name), "").unwrap();
 }
 
 /// Waits until the rig has left this file.
 pub async fn until_told(app: &mut Driver, name: &str) {
-    while !data().join(name).exists() {
+    while !marks().join(name).exists() {
         app.wait(Duration::from_millis(5)).await;
     }
 }
 
 /// This command won't end before [`release`].
 pub fn hold(id: &str) {
-    tell_the_rig(&format!("{id}.hold"));
+    std::fs::write(data().join(format!("{id}.hold")), "").unwrap();
 }
 
 pub fn release(id: &str) {
@@ -2371,8 +2380,8 @@ async fn outlive_a_session(app: &mut Driver) {
     app.until_turns(1).await;
     app.write(&prompt("Take me along", &[say("Thanks")]));
     let id = app.look(|pane, _| pane.key.id().to_owned());
-    std::fs::write(data().join("session.new"), id).unwrap();
-    std::fs::rename(data().join("session.new"), data().join("session.txt")).unwrap();
+    std::fs::write(marks().join("session.new"), id).unwrap();
+    std::fs::rename(marks().join("session.new"), marks().join("session.txt")).unwrap();
     app.until_there("start-over").await;
     app.picture("gone");
     app.press("enter");

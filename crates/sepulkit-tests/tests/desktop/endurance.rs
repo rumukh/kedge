@@ -250,7 +250,7 @@ fn start_host(rig: &Rig, temp: &Path) {
     let places = places
         .iter()
         .map(|(name, at)| (*name, at.to_str().unwrap()));
-    let (log, allocated) = (env::var("SEPULKIT_LOG"), rig.place.folder.join(HOST_MEMORY));
+    let (log, allocated) = (env::var("SEPULKIT_LOG"), rig.marks().join(HOST_MEMORY));
     // If there's a leak at all, it's a slow one, so that everything else still works for hours.
     let every = match env::var(LEAK).is_ok_and(|kind| kind == "memory") {
         true => "100",
@@ -297,7 +297,7 @@ impl World {
         };
         let viewer = Some(install(&laptop).await);
         let (seed_of_person, places) = (seed.to_string(), places(&temp));
-        let allocated = laptop.place.folder.join(APP_MEMORY);
+        let allocated = laptop.marks().join(APP_MEMORY);
         let mut variables: Vec<(&str, &OsStr)> = vec![
             (SEED, seed_of_person.as_ref()),
             (ALLOCATED, allocated.as_ref()),
@@ -659,9 +659,9 @@ impl World {
     async fn allocated_by(&self, process: u32) -> Option<(f64, f64)> {
         let Pair { laptop, server, .. } = &self.pair;
         let file = match process {
-            it if it == laptop.host_id() => laptop.place.folder.join(HOST_MEMORY),
-            it if it == server.host_id() => server.place.folder.join(HOST_MEMORY),
-            it if it == self.app.id() => laptop.place.folder.join(APP_MEMORY),
+            it if it == laptop.host_id() => laptop.marks().join(HOST_MEMORY),
+            it if it == server.host_id() => server.marks().join(HOST_MEMORY),
+            it if it == self.app.id() => laptop.marks().join(APP_MEMORY),
             _ => return None,
         };
         eventually("the end of the last count", || {
@@ -811,7 +811,7 @@ impl World {
 
     /// Tells the person at the window what comes next.
     fn tell(&self, stage: &str) {
-        let file = self.pair.laptop.place.folder.join(STAGE);
+        let file = self.pair.laptop.marks().join(STAGE);
         fs::write(file.with_extension("new"), stage).unwrap();
         fs::rename(file.with_extension("new"), file).unwrap();
     }
@@ -947,7 +947,7 @@ async fn go_on(site: &Site<'_>, marathon: Option<Record>, dice: Dice) -> Record 
 
 /// Waits until the person at the window is done with this.
 async fn report_of(laptop: &Rig, app: &mut Part, stage: &str) -> Report {
-    let file = laptop.place.folder.join(REPORT);
+    let file = laptop.marks().join(REPORT);
     loop {
         let report = fs::read(&file).ok();
         let report = report.and_then(|it| serde_json::from_slice::<Report>(&it).ok());

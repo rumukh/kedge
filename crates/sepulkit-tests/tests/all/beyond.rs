@@ -452,7 +452,7 @@ async fn trust_can_end_at_the_last_moment() {
         }
     };
     trust(true).await;
-    let look = rig.place.folder.join("look");
+    let look = rig.marks().join("look");
     fs::write(&look, "").unwrap();
     let write = json!({ "path": "a.txt", "content": "x", "look": look });
     let script = [call("write", write), say("ok")];
@@ -860,7 +860,7 @@ async fn a_command_that_waits_for_the_disk_never_starts_after_a_stop() {
     let rig = Rig::with_host();
     let mut client = rig.client().await;
     let talk = client.new_session(&rig).await;
-    let look = rig.place.folder.join("look");
+    let look = rig.marks().join("look");
     fs::write(&look, "").unwrap();
     let script = [call("run", json!({ "id": "late", "look": look }))];
     client
