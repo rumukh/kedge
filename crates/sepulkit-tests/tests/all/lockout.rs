@@ -283,11 +283,11 @@ async fn what_a_lost_device_has_left_in_the_background_ends() {
         let mut expected = ended_in(&talk, "Mine", false, 0, 0);
         expected["sessions"][0]["background"] = json!(2);
         assert_eq!(ended, expected);
+        // Whatever has to end does so although nobody lets it go on.
         if dies {
             scene.restart();
-        }
-        for id in ["mine", "server", "task"] {
-            scene.pair.server.release(id);
+        } else {
+            scene.pair.server.release("mine");
         }
         let is_over = |it: &Follower| {
             let running = it.extra(&talk).background;

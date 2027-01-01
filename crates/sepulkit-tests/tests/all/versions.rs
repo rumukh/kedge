@@ -13,7 +13,7 @@ use std::{
 use ahp_types::state::Turn;
 use sepulkit_link::{
     AGENT_MARK, SESSION_MARK,
-    extension::{BackgroundEnd, BackgroundKind, NoteExtra},
+    extension::{BUILD_SERVERS, BackgroundEnd, BackgroundKind, BuildServers, NoteExtra},
     versions::Decision,
 };
 use sepulkit_supervisor::{state::Version, version::program};
@@ -448,6 +448,39 @@ async fn what_a_command_has_started_goes_on_with_it() {
         helpers.iter().all(|id| ledger[*id] == (1, 1))
     });
     assert_eq!(rig.ledger()["main"], (1, 0));
+}
+
+/// Otherwise, each change would make the next builds slow, and those that are just running would fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn build_servers_go_on_in_the_next_version() {
+    let rig = Rig::supervised();
+    let variables = [(REAL_TOOLS, "1")];
+    let listed = rig.sepulkit(&["list"]).envs(variables).output().unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let mut client = rig.client().await;
+    client.until("the host", |it| it.mirror.host.clone()).await;
+    let talk = client.new_session(&rig).await;
+    let build = json!({ "command": rig.start_build_server("server") });
+    let steps = prompt("Build it", &[call("shell", build), say("It's built.")]);
+    client.prompt(&talk, "build", &steps).await.unwrap();
+    let question = client.question(&talk).await;
+    client.answer(&talk, &question, true, None).await.unwrap();
+    client.end_of(&talk, "build").await;
+    rig.command("server").await;
+
+    let ask = json!({ "channel": talk.session });
+    let found = client.client.request::<BuildServers>(BUILD_SERVERS, &ask);
+    let before = found.await.unwrap();
+    assert_eq!(before.servers.len(), 1);
+    assert_eq!(before.servers[0].name, "VBCSCompiler");
+    for name in ["second", "third"] {
+        rig.add_version(name, Flavour::Good);
+        let id = client.want(name, None).await;
+        assert_eq!(client.end(id).await.problem, None);
+        client.settles(name).await;
+        let found = client.client.request::<BuildServers>(BUILD_SERVERS, &ask);
+        assert_eq!(found.await.unwrap(), before, "the same one is still there");
+    }
 }
 
 /// The disk is busy, or a backup has the file of the session for a moment. What has run in there for hours

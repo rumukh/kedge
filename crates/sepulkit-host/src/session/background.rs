@@ -138,8 +138,12 @@ impl Quiet {
     /// Counts looks and not hours, because a computer that sleeps leaves nobody the time to do
     /// anything. Returns whether that was long enough.
     fn look(&mut self, look: &Look, pause: Duration, is_needed: bool) -> bool {
-        // The first measurement only comes after a while. What it has used until then was for its start.
-        self.used = self.used.or(look.used);
+        // The first measurement only comes after a while. What it has used until then was for its start. Later ones
+        // can be less than that, see `Look::used`.
+        self.used = match (self.used, look.used) {
+            (Some(before), Some(now)) => Some(before.min(now)),
+            (before, now) => before.or(now),
+        };
         let used = look.used.zip(self.used);
         let computes = used.is_some_and(|(now, before)| now.saturating_sub(before) >= pause);
         if is_needed || look.silence < pause || computes {
@@ -246,8 +250,11 @@ impl Open {
         let awaited = agent.waits_for().filter(|it| !it.is_silent);
         let awaited: Vec<ExecutionId> = awaited.map(|it| it.call).collect();
         let is_archived = SessionStatus(self.state.status).contains(SessionStatus::IsArchived);
-        if is_archived && !is_working && (!all.is_empty() || self.has_running()) {
-            let _ = self.stop_background(None, Stopped::Archived);
+        if is_archived && !is_working {
+            if !all.is_empty() || self.has_running() {
+                let _ = self.stop_background(None, Stopped::Archived);
+            }
+            self.host.ongoing.release_build_servers(self.id);
         }
 
         let (host, news) = (self.host.clone(), self.watch.news);
@@ -442,6 +449,9 @@ mod tests {
             _ => (look(long, Some(HOUR * 11 / 10)), false),
         };
         assert_eq!(after(&mut |hour| starts(hour)), Some(27));
+        // The next host begins to count again.
+        let moves = |hour| look(long, Some(HOUR * (hour % 30)));
+        assert_eq!(after(&mut |hour| (moves(hour), false)), None);
         // If nobody knows what it computes, only its silence counts.
         assert_eq!(after(&mut |_| (look(long, None), false)), Some(24));
         let talks = |hour: u32| look(if hour % 20 == 0 { HOUR / 2 } else { long }, Some(HOUR / 2));

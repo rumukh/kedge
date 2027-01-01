@@ -9,9 +9,7 @@
 
 use std::{
     collections::HashMap,
-    ffi::c_void,
     io,
-    mem::size_of,
     os::windows::io::{AsRawHandle, OwnedHandle},
     ptr::null_mut,
     sync::{
@@ -23,26 +21,23 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use windows_sys::{
-    Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation},
-    Win32::{
-        Foundation::{INVALID_HANDLE_VALUE, STATUS_SUCCESS, UNICODE_STRING},
-        System::{
-            IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, PostQueuedCompletionStatus},
-            SystemServices::{
-                JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS, JOB_OBJECT_MSG_EXIT_PROCESS,
-                JOB_OBJECT_MSG_NEW_PROCESS,
-            },
-            Threading::{GetExitCodeProcess, INFINITE},
+use windows_sys::Win32::{
+    Foundation::INVALID_HANDLE_VALUE,
+    System::{
+        IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, PostQueuedCompletionStatus},
+        SystemServices::{
+            JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS, JOB_OBJECT_MSG_EXIT_PROCESS,
+            JOB_OBJECT_MSG_NEW_PROCESS,
         },
+        Threading::{GetExitCodeProcess, INFINITE},
     },
 };
 
 use super::{
     super::{Interest, Interests, Program, Programs},
     Ahead,
-    job::{self, Job, LOOKING, basic_information, created, folder_of, is_alive, when},
-    own, words,
+    job::{self, Job, LOOKING, basic_information, created, folder_of, is_alive, line_of, when},
+    own,
 };
 
 /// Comes back to whoever wants to know that everything before it was looked at. Windows doesn't use this one.
@@ -222,20 +217,22 @@ impl State {
             && let Some(line) = line_of(&process)
             && let Some(interest) = self.interests.and_then(|interests| interests(&line))
         {
-            alive.own = Some(self.seen.len());
-            alive.is_enough = interest == Interest::Itself;
-            self.seen.push(Seen {
-                program: Program {
-                    line,
-                    folder: folder_of(id),
-                    interest,
-                    within: alive.within,
-                    begun: when(created),
-                    ended: None,
-                },
-                process: Some(process),
-            });
-            alive.within = alive.own;
+            alive.is_enough = interest != Interest::Both;
+            if interest != Interest::Neither {
+                alive.own = Some(self.seen.len());
+                self.seen.push(Seen {
+                    program: Program {
+                        line,
+                        folder: folder_of(id),
+                        interest,
+                        within: alive.within,
+                        begun: when(created),
+                        ended: None,
+                    },
+                    process: Some(process),
+                });
+                alive.within = alive.own;
+            }
         }
         self.alive.insert(id, alive);
     }
@@ -446,49 +443,38 @@ impl Drop for Watched {
     }
 }
 
-/// The program and its arguments, as it was started. Everybody may ask for that.
-fn line_of(process: &OwnedHandle) -> Option<Vec<String>> {
-    // The longest line that Windows allows, with its head.
-    let mut buffer = vec![0u64; (2 * 32_768 + size_of::<UNICODE_STRING>()).div_ceil(8)];
-    let mut length = 0;
-    // SAFETY: The handle is open. Pointer and size describe `buffer`.
-    let status = unsafe {
-        NtQueryInformationProcess(
-            process.as_raw_handle(),
-            ProcessCommandLineInformation,
-            buffer.as_mut_ptr().cast::<c_void>(),
-            (buffer.len() * 8) as u32,
-            &mut length,
-        )
+#[cfg(test)]
+mod tests {
+    use std::{
+        os::windows::{io::AsHandle, process::CommandExt},
+        process::Command,
     };
-    if status != STATUS_SUCCESS {
-        return None;
-    }
-    // SAFETY: Windows has written one of these to the start, and there's room for it.
-    let head = unsafe { buffer.as_ptr().cast::<UNICODE_STRING>().read() };
-    let units = usize::from(head.Length) / 2;
-    let start = (head.Buffer as usize).checked_sub(buffer.as_ptr() as usize)?;
-    let units = (start + 2 * units <= buffer.len() * 8 && start % 2 == 0).then_some(units)?;
-    // SAFETY: It's behind the head, in the same buffer, as the line before this has made sure.
-    let line = unsafe { std::slice::from_raw_parts(head.Buffer.cast_const(), units) };
-    Some(take_apart(&String::from_utf16_lossy(line)))
-}
 
-/// `cmd` has rules of its own. Behind `/c`, there's a whole line in quotes, and those within it aren't masked.
-fn take_apart(line: &str) -> Vec<String> {
-    let all = words(line);
-    let is_cmd = all.first().is_some_and(|program| {
-        let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
-        ["cmd", "cmd.exe"]
-            .iter()
-            .any(|cmd| name.eq_ignore_ascii_case(cmd))
-    });
-    let behind = line.to_ascii_lowercase().find(" /c ").filter(|_| is_cmd);
-    let Some(at) = behind.map(|at| at + 4) else {
-        return all;
-    };
-    let given = line[at..].trim();
-    let inside = given.strip_prefix('"').and_then(|it| it.strip_suffix('"'));
-    let inside = inside.filter(|it| it.contains('"')).unwrap_or(given);
-    [words(&line[..at]), words(inside)].concat()
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+
+    use super::{super::left::Left, *};
+
+    /// Servers of build tools stay in there, and they can start thousands of programs.
+    #[test]
+    fn nobody_hears_of_a_job_whose_command_is_over() {
+        let job = Job::new().unwrap();
+        let watched = Watched::new(&job, |_| None).unwrap();
+        // It never runs.
+        let run_one = || {
+            let mut child = Command::new("cmd");
+            child.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+            let mut child = child.spawn().unwrap();
+            job.add(&child.as_handle().try_clone_to_owned().unwrap())
+                .unwrap();
+            child.kill().unwrap();
+            child.wait().unwrap();
+            watched.catch_up();
+            watched.about.state().count
+        };
+        assert_eq!(run_one(), 1);
+        let same = Job(job.0.try_clone().unwrap());
+        let left = Left::new(vec![same]);
+        assert_eq!(run_one(), 1);
+        drop(left);
+    }
 }

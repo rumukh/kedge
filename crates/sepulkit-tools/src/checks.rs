@@ -3,14 +3,14 @@
 //! What counts is a list of programs, by the words that they start with. Nobody knows all of them. So whoever uses
 //! this can say that a check has run, but never that there was none.
 
-use std::{slice, time::SystemTime};
+use std::{path::Path, slice, time::SystemTime};
 
 use sepulkit_core::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     irreversible::{Language, find_option, inner, name, words},
-    process::{Interest, Programs},
+    process::{self, Interest, Programs},
 };
 
 mod count;
@@ -337,6 +337,11 @@ const LONGEST_NAME: usize = 100;
 
 /// Whether a program should be followed while a command runs.
 pub(crate) fn interest(line: &[String]) -> Option<Interest> {
+    // A build server is there already when the next command comes, and then nobody sees what it starts. So only
+    // whoever asks it counts. Otherwise, the same check would have two names.
+    if process::server(Path::new(line.first()?), || Some(line.to_vec())).is_some() {
+        return Some(Interest::Neither);
+    }
     check(line).map(|check| match check.is_runner {
         true => Interest::Both,
         false => Interest::Itself,
@@ -673,6 +678,27 @@ mod tests {
         assert_eq!(about(&quoted).unwrap(), "!jest -t \"a 'b' c\" \"\"");
         let long = check(&line(&format!("pytest {}", "a".repeat(500)))).unwrap();
         assert_eq!(long.name.chars().count(), LONGEST_NAME + 1);
+    }
+
+    /// They work for whoever asks them, also later. So only that one counts.
+    #[test]
+    fn what_works_for_others_is_no_check() {
+        for (text, expected) in [
+            (
+                "/sdk/MSBuild.exe /nologo /nodemode:8",
+                Some(Interest::Neither),
+            ),
+            (
+                "/usr/bin/dotnet /sdk/MSBuild.dll /nologo /nodemode:1 /nodeReuse:true",
+                Some(Interest::Neither),
+            ),
+            ("MSBuild.exe a.sln -m", Some(Interest::Itself)),
+            ("dotnet build", Some(Interest::Itself)),
+            ("gradlew test", Some(Interest::Both)),
+            ("dotnet run", None),
+        ] {
+            assert_eq!(interest(&line(text)), expected, "{text}");
+        }
     }
 
     /// They only say something about themselves, they change what they find, or they go on for ever.

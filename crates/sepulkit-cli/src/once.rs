@@ -315,17 +315,21 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             };
             let all = running::list(link, only.as_ref()).await?;
             if let Some(name) = stop {
-                let lines = running::stop(link, &all, &name, own.as_ref()).await?;
+                let (only, own) = (only.as_ref(), own.as_ref());
+                let lines = running::stop(link, &all, &name, only, own).await?;
                 lines.iter().for_each(|it| line(it));
             } else if let Some(name) = wait {
                 line(&running::wait(link, &all, &name).await?);
             } else if json {
                 print_json(&running::as_json(link, &all));
-            } else if all.is_empty() {
-                Script.note(running::NOTHING);
             } else {
                 let lines = running::describe(link, &all, only.is_none());
                 lines.iter().for_each(|it| line(it));
+                if all.is_empty() {
+                    Script.note(running::NOTHING);
+                }
+                let servers = running::build_servers(link, only.as_ref(), false).await?;
+                servers.iter().for_each(|it| Script.note(it));
             }
         }
         Command::Resume { session } => {

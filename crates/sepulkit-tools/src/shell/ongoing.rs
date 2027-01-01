@@ -8,14 +8,17 @@
 //! look after it. That one [has a look](Offered), and says whether it can. Only then, this host decides
 //! who has it from now on, because somebody may have stopped it in the meantime. The command doesn't
 //! notice. At most, it has to wait for a moment until somebody reads what it writes.
+//!
+//! When a command is over, the [servers of build tools](servers) can stay.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     future, io, mem,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicU64, Ordering},
+        mpsc::Sender,
     },
     time::{Duration, Instant},
 };
@@ -34,13 +37,17 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
+    Trouble, Went,
     folders::{self, STARTING},
     output::{self, Collected, Output, RECENT},
 };
 use crate::{
     checks,
-    process::{Limit, Packed, Paused, Stop, Thing, ThingRef, Watch},
+    process::{Call, End, Limit, Packed, Paused, Stays, Stop, Thing, ThingRef, Watch},
 };
+
+mod servers;
+use servers::Servers;
 
 /// How many of them a session can have. The user sees all of them, and each one takes memory.
 const MOST: usize = 10;
@@ -70,6 +77,13 @@ pub struct Ongoing(Arc<All>);
 
 struct All {
     commands: Mutex<BTreeMap<ExecutionId, Arc<Watched>>>,
+    servers: Mutex<Servers>,
+    /// Makes the thread that looks at the servers do it at once. `None` if there's nothing to look at.
+    wake: Mutex<Option<Sender<()>>>,
+    /// Those that another host has now. Servers that are still here may be at work for them.
+    moved: Mutex<BTreeSet<String>>,
+    /// Those whose commands are over, as long as a server could still have something of them.
+    over: Mutex<BTreeSet<String>>,
     /// See [`FIRST_LOOK`]. In milliseconds.
     first_look: AtomicU64,
     /// Where commands can have folders of their own.
@@ -80,6 +94,10 @@ impl Default for All {
     fn default() -> Self {
         Self {
             commands: Mutex::default(),
+            servers: Mutex::default(),
+            wake: Mutex::default(),
+            moved: Mutex::default(),
+            over: Mutex::default(),
             first_look: AtomicU64::new(FIRST_LOOK.as_millis() as u64),
             folders: OnceLock::new(),
         }
@@ -105,8 +123,9 @@ pub struct Look {
     pub output: String,
     /// How long it hasn't written anything.
     pub silence: Duration,
-    /// How much processor time it has used, together with everything that it has started. `None` if
-    /// nobody can say that.
+    /// How much processor time it has used, together with everything that it has started, and with all
+    /// servers of build tools, because they work for it. So this can also be less after a while. `None`
+    /// if nobody can say that.
     pub used: Option<Duration>,
 }
 
@@ -148,6 +167,7 @@ impl Ongoing {
     }
 
     pub(super) fn add(&self, command: Arc<Watched>) {
+        *command.belongs_to() = Arc::downgrade(&self.0);
         self.all().insert(command.call, command);
     }
 
@@ -158,6 +178,35 @@ impl Ongoing {
     /// Whether the command of this call hasn't ended yet, also if its call still waits for it.
     pub(crate) fn has(&self, call: &str) -> bool {
         self.all().keys().any(|it| it.to_string() == call)
+    }
+
+    /// For servers that have started something for a call. Another Sepulkit can have such calls, too.
+    fn about(&self, call: &str) -> Call {
+        let has = |calls: &Mutex<BTreeSet<String>>| {
+            let calls = calls.lock().unwrap_or_else(PoisonError::into_inner);
+            calls.contains(call)
+        };
+        if has(&self.0.over) {
+            Call::IsOver
+        } else if has(&self.0.moved) || self.has(call) {
+            Call::Runs
+        } else {
+            Call::IsUnknown
+        }
+    }
+
+    fn over(&self) -> MutexGuard<'_, BTreeSet<String>> {
+        self.0.over.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// There's no server that could have something of the calls that are over. Unless a command is running that
+    /// brings one.
+    fn forget_calls(&self) {
+        let is_over = |call: &ExecutionId| self.over().contains(&call.to_string());
+        let are_all_over = self.all().keys().all(is_over);
+        if are_all_over {
+            self.over().clear();
+        }
     }
 
     /// Those of a session that go on without their calls, also if one has just ended.
@@ -214,7 +263,7 @@ impl Ongoing {
             file: output.file().to_owned(),
             output: output.latest(RECENT),
             silence: output.silence(),
-            used: command.used(),
+            used: command.used().map(|used| used + self.used_by_servers()),
         })
     }
 
@@ -295,7 +344,8 @@ impl Ongoing {
     /// Has everything from now on that's in the other one.
     pub fn join(&self, other: &Ongoing) {
         let others = mem::take(&mut *other.all());
-        self.all().extend(others);
+        others.into_values().for_each(|command| self.add(command));
+        self.join_servers(other);
     }
 
     /// Why this session can't have another one.
@@ -383,6 +433,11 @@ impl Held {
 
     /// The other host knows that it has it.
     pub fn has_moved(mut self) {
+        if let Some(all) = self.command.all() {
+            let moved = all.0.moved.lock();
+            let mut moved = moved.unwrap_or_else(PoisonError::into_inner);
+            moved.insert(self.command.call.to_string());
+        }
         if let Some(paused) = self.paused.take() {
             paused.let_go();
         }
@@ -455,10 +510,15 @@ struct Package {
     /// See [`Ongoing::give_folders`].
     #[serde(default)]
     folder: Option<PathBuf>,
+    /// See [`Watched::is_server`].
+    #[serde(default)]
+    is_server: bool,
 }
 
 /// A command, from its start to its end.
 pub(super) struct Watched {
+    /// Where it is, together with all others.
+    belongs_to: Mutex<Weak<All>>,
     pub call: ExecutionId,
     session: SessionId,
     text: String,
@@ -483,6 +543,8 @@ pub(super) struct Watched {
     place: Option<PathBuf>,
     /// See [`Ongoing::give_folders`]. It's only there if the command has made it.
     folder: Option<PathBuf>,
+    /// Whether it stays until somebody stops it.
+    pub is_server: bool,
 }
 
 const UNKNOWN: u64 = u64::MAX;
@@ -511,6 +573,7 @@ impl Watched {
         folder: Option<PathBuf>,
     ) -> io::Result<Self> {
         Ok(Self {
+            belongs_to: Mutex::default(),
             call,
             session,
             text,
@@ -527,6 +590,7 @@ impl Watched {
             remembered: Mutex::default(),
             place: None,
             folder,
+            is_server: false,
         })
     }
 
@@ -552,6 +616,7 @@ impl Watched {
             remembered: self.remembered().clone(),
             place: self.place.clone(),
             folder: self.folder.clone(),
+            is_server: self.is_server,
         }
     }
 
@@ -569,6 +634,7 @@ impl Watched {
             remembered,
             place,
             folder,
+            is_server,
         } = package;
         let now = Instant::now();
         let output = Output::unpack(output);
@@ -577,6 +643,7 @@ impl Watched {
             phase: Mutex::new(Phase::LetGo),
             has_begun: watch::Sender::new(true),
             remembered: Mutex::new(remembered),
+            is_server,
             place,
             ..Self::new(call, session, command, limit, output, programs, folder)?
         };
@@ -596,6 +663,17 @@ impl Watched {
 
     pub fn output(&self) -> MutexGuard<'_, Output> {
         self.output.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn belongs_to(&self) -> MutexGuard<'_, Weak<All>> {
+        self.belongs_to
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `None` if nobody needs any of them any more.
+    fn all(&self) -> Option<Ongoing> {
+        self.belongs_to().upgrade().map(Ongoing)
     }
 
     fn phase(&self) -> MutexGuard<'_, Phase> {
@@ -634,19 +712,50 @@ impl Watched {
     }
 
     /// For whoever looks after its program.
-    pub fn watch<T>(&self, work: impl FnOnce(Watch) -> T) -> T {
+    pub fn watch(
+        &self,
+        work: impl FnOnce(Watch) -> Result<Went, Trouble>,
+    ) -> Result<Went, Trouble> {
         let mut output = |bytes: Option<&[u8]>| match bytes {
             Some(bytes) => self.output().push(bytes),
             None => self.output().show(),
         };
-        work(Watch {
+        let own = self.call.to_string();
+        let about = |call: &str| match self.all() {
+            _ if call == own => Call::IsOver,
+            Some(all) => all.about(call),
+            None => Call::IsUnknown,
+        };
+        let mut went = work(Watch {
             limit: &self.limit,
             stop: &self.stop,
             output: &mut output,
             used: &|time| self.has_used(time),
             interests: Some(checks::interest),
             talk: None,
-        })
+            stays: Some(Stays {
+                about: &about,
+                if_stopped: self.is_server,
+            }),
+        });
+        if let Ok(Went::Ended(ran)) = &mut went
+            && let Some(all) = self.all()
+        {
+            if let Some(left) = ran.left.take() {
+                all.keep_servers(self.session, left);
+            }
+            all.end_work_of_servers(self, ran.end);
+        }
+        went
+    }
+
+    /// Whether somebody had to end it although it wasn't done. For a server, there's no other end.
+    fn was_stopped(&self, end: End) -> bool {
+        match end {
+            End::Exited(_) => false,
+            End::Stopped => !self.is_server,
+            End::TimedOut => true,
+        }
     }
 
     /// Gives it to whoever wants to hold it. If nobody does any more, it comes back.

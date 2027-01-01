@@ -42,7 +42,7 @@ use edit::{Edit, Write};
 pub use edit::{file_at, paths_in};
 use files::{Journal, Permit};
 use keeping::Keeping;
-pub use process::{Thing, ThingRef};
+pub use process::{Server, Thing, ThingRef};
 use read::Read;
 pub use shell::{Commands, Held, Look, Offered, Ongoing, folder as shell_folder};
 use shell::{OwnPrograms, Shell};

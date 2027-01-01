@@ -798,6 +798,56 @@ fn an_agent_that_waits_in_a_call_hears_the_end_once() {
     assert_eq!(listed(&rig, &session).background, []);
 }
 
+/// The next build is faster with it. But nobody has to look after it, and it doesn't outlive its session.
+#[test]
+fn a_build_server_stays_until_its_session_is_over() {
+    let rig = Rig::new();
+    rig.start_host_with(&[(REAL_TOOLS, "1")]);
+    fine(&rig, &["allow-all", "on"]);
+    let sessions = ["stopped", "archived", "deleted"].map(|id| {
+        let session = new_session(&rig);
+        // Windows wouldn't delete that folder with the session as long as the server has it open.
+        let folder = rig.place.folder.join("scratch").join(&session);
+        let command = format!("cd '{}'\n{}", folder.display(), rig.start_build_server(id));
+        let build = json!({ "command": command });
+        let steps = prompt("Build it", &[call("shell", build), say("It's built.")]);
+        fine(&rig, &["prompt", &session, &steps]);
+        wait_for(&rig, id);
+        let shown = json(&rig, &["show", &session, "--all"]).to_string();
+        assert!(
+            shown.contains("Exit code: 0") && !shown.contains("Stopped"),
+            "{shown}"
+        );
+        session
+    });
+    let [stopped, archived, deleted] = sessions.each_ref().map(String::as_str);
+    let running = |more: &[&str]| {
+        let found = sepulkit(&rig, &[&["running"], more].concat());
+        assert_eq!((found.code, &*found.out), (0, ""), "{found:?}");
+        found.err
+    };
+    let found = running(&[stopped]);
+    assert!(
+        found.starts_with("Nothing goes on in the background.\nThese wait for"),
+        "{found}"
+    );
+    assert!(found.contains(": VBCSCompiler\n"), "{found}");
+    assert!(running(&[]).contains(": VBCSCompiler (3 processes)\n"));
+    assert_eq!(json(&rig, &["running"]), json!([]));
+    assert_eq!(listed(&rig, stopped).background, []);
+
+    // Whoever wants to can stop them.
+    let stop = ["running", stopped, "--stop", "build-servers"];
+    assert_eq!(fine(&rig, &stop), "Stopped: VBCSCompiler\n");
+    assert_eq!(fine(&rig, &stop), "There are no build servers.\n");
+    assert_eq!(running(&[stopped]), "Nothing goes on in the background.\n");
+    assert!(running(&[]).contains(": VBCSCompiler (2 processes)\n"));
+
+    fine(&rig, &["archive", archived]);
+    fine(&rig, &["delete", deleted]);
+    wait_until("their end", || !running(&[]).contains("VBCSCompiler"));
+}
+
 /// Somebody who stops the agent sees at once what goes on, and can stop that, too.
 #[test]
 fn a_talk_says_what_goes_on() {
