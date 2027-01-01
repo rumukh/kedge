@@ -76,8 +76,8 @@ pub const WORK_MARK: &str = "SEPULKIT_WORK";
 pub const CALL_MARK: &str = "SEPULKIT_CALL";
 
 /// Set for a command that stays in the background as a server. It's the path of a folder that this command can
-/// make for itself, and that goes with it. As long as there's a file `starting` in it, the call of the agent waits.
-/// The same in `sepulkit-tools`.
+/// make for itself, and that goes with it. As long as there's a file `starting` in it, the call of the agent waits:
+/// a minute at most, or as many seconds as the file says. The same in `sepulkit-tools`.
 pub const SERVER_MARK: &str = "SEPULKIT_SERVER";
 
 /// Set for all commands of agents. It's the path of a file, and in each line, a command can write the path of an

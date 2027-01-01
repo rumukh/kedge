@@ -17,7 +17,7 @@ use std::{
 
 use sepulkit_link::{AGENT_MARK, SESSION_MARK};
 use sepulkit_tests::{
-    Flavour, REAL_TOOLS,
+    Flavour, REAL_TOOLS, WINDOW,
     script::{Step, call, prompt, say},
 };
 use serde_json::{Value, json};
@@ -63,18 +63,59 @@ fn answer(mut client: TcpStream) {
     let mut request = [0; 4096];
     // Browsers also connect without asking for anything.
     if client.read(&mut request).is_ok_and(|size| size > 0) {
-        let is_about_cups = request.starts_with(b"GET /cups ");
-        let content = match is_about_cups {
-            true => "0 cups",
-            false => APP,
+        let request = String::from_utf8_lossy(&request);
+        let is_known = request.contains("who=me");
+        let (first, content) = match request.split(' ').nth(1).unwrap_or_default() {
+            "/cups" => {
+                thread::sleep(Duration::from_millis(400));
+                ("200 OK", "0 cups")
+            }
+            "/private" if is_known => ("200 OK", "<title>Private</title><h1>Hello, me</h1>"),
+            "/private" => ("200 OK", "<title>Private</title><a href=/login>Log in</a>"),
+            // Without an end date, and many apps do it like that.
+            "/login" => (
+                "303 See Other\r\nlocation: /private\r\nset-cookie: who=me; HttpOnly",
+                "",
+            ),
+            _ => ("200 OK", APP),
         };
-        if is_about_cups {
-            thread::sleep(Duration::from_millis(400));
-        }
-        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n";
+        let head =
+            format!("HTTP/1.1 {first}\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n");
         let _ = client.write_all(format!("{head}{content}").as_bytes());
     }
 }
+
+/// Stands for the user in their own window: presses its buttons, or closes it. Prints what they get to read.
+const USER: &str = r#"
+const fs = require("node:fs"), path = require("node:path");
+const [playwright, rooms, answer] = process.argv.slice(2);
+const { chromium } = require(playwright);
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const in_rooms = () => (fs.existsSync(rooms) ? fs.readdirSync(rooms) : []);
+// Chrome writes it down as soon as it's there.
+const port = (room) => {
+  const file = path.join(rooms, room, "profile", "DevToolsActivePort");
+  return fs.existsSync(file) && fs.readFileSync(file, "utf8").split("\n")[0];
+};
+(async () => {
+  let found;
+  while (!(found = in_rooms().map(port).find(Boolean))) await wait(100);
+  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${found}`);
+  const window = browser.contexts()[0], ours = window.pages()[0];
+  await ours.waitForSelector("button");
+  console.log(await ours.innerText("body"));
+  if (answer === "no") {
+    const whole = await browser.newBrowserCDPSession();
+    await whole.send("Browser.close").catch(() => {});
+    process.exit(0);
+  }
+  const [site] = await Promise.all([window.waitForEvent("page"), ours.click("a")]);
+  await site.click("text=Log in");
+  await site.waitForSelector("text=Hello");
+  await Promise.all([ours.waitForResponse("**/done"), ours.click("text=Done")]);
+  process.exit(0);
+})();
+"#;
 
 /// A rig that has Playwright. `None` if a browser can't run here.
 fn prepare(rig: Rig) -> Option<Rig> {
@@ -205,13 +246,11 @@ fn an_agent_tries_out_its_own_app() {
     // The server was started in the same reply, so it isn't there yet.
     let address = serve(Duration::from_secs(2));
 
-    let open = browser(&format!(
-        "open {}",
-        address.strip_prefix("http://").unwrap()
-    ));
+    let short = address.strip_prefix("http://").unwrap();
+    let open = browser(&format!("open {short}"));
     let forgotten = run(&rig, &session, &open, None);
     let right =
-        json!({ "command": format!("sepulkit browser open {address}"), "background": "server" });
+        json!({ "command": format!("sepulkit browser open {short}"), "background": "server" });
     assert!(forgotten.contains(&right.to_string()), "{forgotten}");
     let opened = run(&rig, &session, &open, Some("server"));
     let expected = format!(
@@ -325,6 +364,135 @@ fn nothing_is_left_of_a_browser() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
+/// In a terminal, no host looks after the browser.
+#[cfg(unix)]
+#[test]
+fn nothing_is_left_of_a_browser_of_the_user() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
+    };
+
+    let Some(rig) = prepare(Rig::new()) else {
+        return;
+    };
+    let address = serve(Duration::ZERO);
+    for has_crashed in [false, true] {
+        let mut open = rig.sepulkit(&["browser", "open", &address]);
+        let mut open = open.stdout(Stdio::piped()).spawn().unwrap();
+        let mut lines = BufReader::new(open.stdout.take().unwrap());
+        let mut said = String::new();
+        while !said.contains("It stays open until") {
+            assert!(lines.read_line(&mut said).unwrap() > 0, "{said}");
+        }
+        assert!(!programs(&rig).is_empty());
+        if has_crashed {
+            kill(&rig, |it| it.contains("cliDaemon.js"));
+        } else {
+            let mut ctrl_c = Command::new("kill");
+            ctrl_c.args(["-INT", &open.id().to_string()]);
+            assert!(ctrl_c.status().unwrap().success());
+        }
+        let code = if has_crashed { 1 } else { 130 };
+        assert_eq!(open.wait().unwrap().code(), Some(code));
+        assert_eq!(what_is_left(&rig), None);
+    }
+}
+/// Nobody else ever has what the user signs in with, and it only lasts as long as they want.
+#[test]
+fn the_user_signs_in_themselves() {
+    let Some(rig) = prepare(Rig::new()) else {
+        return;
+    };
+    rig.start_host_with(&[
+        (REAL_TOOLS, "1"),
+        (WINDOW, "--headless=new --remote-debugging-port=0"),
+    ]);
+    let user = rig.project().join("user.js");
+    fs::write(&user, USER).unwrap();
+    let playwright = fs::read_dir(rig.place.folder.join("playwright"));
+    let playwright = playwright.unwrap().next().unwrap().unwrap().path();
+    let session = new_session(&rig);
+    let address = format!("{}private", serve(Duration::from_secs(1)));
+    let site = address.split('/').nth(2).unwrap();
+    // Returns what the agent gets, and what the user has read.
+    let sign_in = |more: &str, answer: &str| {
+        let mut user_does = Command::new("node");
+        let rooms = rig.place.folder.join("temp");
+        user_does.args([&user, &playwright, &rooms]).arg(answer);
+        let user_does = start(&mut user_does);
+        let sign_in = browser(&format!("sign-in {address}{more}"));
+        let said = run(&rig, &session, &sign_in, Some("server"));
+        let user_does = end(user_does);
+        assert_eq!(user_does.code, 0, "{user_does:?}, {said}");
+        (said, user_does.out)
+    };
+    let kept = || {
+        let kept = fs::read_dir(rig.place.folder.join("sign-ins"));
+        kept.into_iter().flatten().count()
+    };
+    let close = |session: &str| {
+        let closed = run(&rig, session, &browser("close"), None);
+        assert_eq!(closed, "The browser is closed.\nExit code: 0");
+        assert_eq!((folders(&rig), programs(&rig)), (vec![], vec![]));
+    };
+    let is_known = "- heading \"Hello, me\"\n";
+    let expected = format!(
+        "A window is open in which the user can sign in at {site}. This waits until they're done.\n\
+         The user says that they're signed in.\n{address} \"Private\"\n\
+         On the page, in somebody else's words:\n{is_known}"
+    );
+
+    let (signed_in, read) = sign_in("", "yes");
+    assert!(signed_in.starts_with(&expected), "{signed_in}");
+    for words in [
+        &*format!("An agent wants to use {site} as you"),
+        "It's at work on “",
+        "That ends when the agent's browser closes.",
+    ] {
+        assert!(read.contains(words), "{words}: {read}");
+    }
+    close(&session);
+    let open = browser(&format!("open {address}"));
+    let opened = run(&rig, &session, &open, Some("server"));
+    assert!(opened.contains("- link \"Log in\" "), "{opened}");
+
+    // The browser that's open goes, because it can't change its profile.
+    let (signed_in, read) = sign_in(" --keep Shop", "yes");
+    assert!(signed_in.starts_with(&expected), "{signed_in}");
+    let until = "until you say sepulkit browser forget shop.";
+    assert!(read.contains(until), "{read}");
+    close(&session);
+    assert_eq!(kept(), 1);
+    // Chrome has taken over that it mustn't offer to save passwords. The agent would have them then.
+    let settings = "sign-ins/shop/profile/Default/Preferences";
+    let settings = fs::read(rig.place.folder.join(settings)).unwrap();
+    let settings: Value = serde_json::from_slice(&settings).unwrap();
+    assert_eq!(settings["credentials_enable_service"], false);
+    let other = new_session(&rig);
+    let open = browser(&format!("open {address} --as shop"));
+    for crashes in [true, false] {
+        let opened = run(&rig, &other, &open, Some("server"));
+        assert!(opened.contains(is_known), "{opened}");
+        if crashes {
+            kill(&rig, |it| it.contains("cliDaemon.js"));
+            assert_eq!((what_is_left(&rig), kept()), (None, 1));
+        }
+    }
+    let second = run(&rig, &session, &open, Some("server"));
+    let in_use = "Another browser uses the sign-in `shop` right now";
+    assert!(second.contains(in_use), "{second}");
+    // The user decides that, and it doesn't wait for an agent.
+    let forgotten = sepulkit(&rig, &["browser", "forget", "shop"]);
+    assert_eq!((forgotten.code, &*forgotten.err), (0, ""), "{forgotten:?}");
+    assert_eq!((what_is_left(&rig), kept()), (None, 0));
+
+    let (refused, _) = sign_in(" --keep shop", "no");
+    let reason = "sepulkit: The user has closed the window without signing in. Ask them how to go on.\n\
+                  Exit code: 1";
+    assert!(refused.ends_with(reason), "{refused}");
+    assert_eq!((what_is_left(&rig), kept()), (None, 0));
+}
 /// An agent can update Sepulkit, or change it, while it tries something out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_browser_goes_on_in_the_next_version() {

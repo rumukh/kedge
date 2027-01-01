@@ -49,6 +49,9 @@ const FIRST_LOOK: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 })
 /// The same for a server that says when it's ready. A browser needs its time on a computer that's busy.
 const LONGEST_FIRST_LOOK: Duration = Duration::from_secs(60);
 
+/// The same if it says itself that it needs longer, for example because it waits for the user.
+const LONGEST_WAIT: Duration = Duration::from_secs(30 * 60);
+
 /// How long it waits for any other command when nobody can wait any longer. Most commands end by
 /// themselves in that time.
 const LAST_CHANCE: Duration = Duration::from_secs(1);
@@ -669,15 +672,20 @@ impl Watched {
         let starting = self.folder.as_ref().map(|folder| folder.join(STARTING));
         let mut was_starting = false;
         loop {
-            let is_starting = match &starting {
-                Some(starting) => tokio::fs::try_exists(starting).await.unwrap_or(false),
-                None => false,
+            let says = match &starting {
+                Some(starting) => match tokio::fs::read_to_string(starting).await {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    // Otherwise, somebody is just writing or deleting it.
+                    says => Some(says.unwrap_or_default()),
+                },
+                None => None,
             };
+            let is_starting = says.is_some();
             let is_ready = was_starting && !is_starting;
-            let longest = match is_starting {
-                true => LONGEST_FIRST_LOOK,
-                false => first_look,
-            };
+            let longest = says.map_or(first_look, |says| match says.trim().parse() {
+                Ok(seconds) => Duration::from_secs(seconds).min(LONGEST_WAIT),
+                Err(_) => LONGEST_FIRST_LOOK,
+            });
             if is_ready {
                 // What it has printed just before that may still be on its way.
                 return sleep(4 * PAUSE).await;
@@ -741,11 +749,11 @@ mod tests {
         );
         let command = command.unwrap();
         let usual = Duration::from_secs(5);
-        let look = async |starts_at: Option<u64>, ready_at: Option<u64>| {
+        let look = async |starts_at: Option<u64>, ready_at: Option<u64>, says: &str| {
             let change = async {
                 if let Some(at) = starts_at {
                     sleep(Duration::from_secs(at)).await;
-                    fs::write(&starting, "").unwrap();
+                    fs::write(&starting, says).unwrap();
                 }
                 if let Some(at) = ready_at {
                     sleep(Duration::from_secs(at)).await;
@@ -761,10 +769,13 @@ mod tests {
             let _ = fs::remove_file(&starting);
             looked
         };
-        assert_eq!(look(None, None).await, 5);
-        assert_eq!(look(Some(1), Some(1)).await, 2);
-        assert_eq!(look(Some(2), Some(30)).await, 32);
-        assert_eq!(look(Some(0), None).await, 60);
+        assert_eq!(look(None, None, "").await, 5);
+        assert_eq!(look(Some(1), Some(1), "").await, 2);
+        assert_eq!(look(Some(2), Some(30), "").await, 32);
+        assert_eq!(look(Some(0), None, "").await, 60);
+        assert_eq!(look(Some(0), Some(400), "600\n").await, 400);
+        assert_eq!(look(Some(0), None, "600").await, 600);
+        assert_eq!(look(Some(0), None, "999999").await, 1800);
     }
 
     /// This is how the first version packs a command that could do it. All later ones have to

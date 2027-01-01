@@ -60,6 +60,9 @@ pub const CLOCK: &str = "test-clock.txt";
 /// it.
 pub const BLOCKS: &str = "test-blocks.txt";
 
+/// Arguments for the window in which the user signs in for an agent, see `sepulkit_cli::WINDOW_FOR_TESTS`.
+pub const WINDOW: &str = "SEPULKIT_TEST_WINDOW";
+
 /// How many milliseconds the app's process stays after its end, as if Windows was too busy to clean
 /// up after it.
 pub const STAYS: &str = "SEPULKIT_TEST_STAYS";

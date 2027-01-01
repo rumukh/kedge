@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Sepulkit: sign in at {site}</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { max-width: 34rem; margin: 12vh auto; padding: 0 1.5rem; font: 1rem/1.55 system-ui, sans-serif; }
+  h1 { margin-top: .2rem; font-size: 1.5rem; line-height: 1.3; }
+  header { opacity: .65; font-weight: 600; }
+  li { margin: .6rem 0; }
+  ul { padding-left: 1.2rem; opacity: .85; }
+  a, button { display: inline-block; margin: 0 .4rem .2rem 0; padding: .45rem 1rem; border: 1px solid transparent; border-radius: .5rem; font: inherit; font-weight: 600; text-decoration: none; cursor: pointer; }
+  a { background: #1f6feb; color: #fff; }
+  button { background: transparent; border-color: currentColor; color: inherit; }
+  button:disabled { opacity: .4; cursor: default; }
+  :focus-visible { outline: 3px solid #1f6feb; outline-offset: 2px; }
+</style>
+<header>Sepulkit</header>
+<h1>{title}</h1>
+{task}
+<ol>
+  <li><a href="/go" target="_blank">Sign in at {site}</a> This opens a new tab. {check}
+  <li>Then come back to this one: <button disabled>Done</button>
+</ol>
+<ul>
+  <li>No agent is connected to this window, so none sees your password.
+  <li>Afterwards, {who} can do everything there that you can, without asking you: read, write, delete, buy. That goes for every account that you sign in to in this window.
+  <li>{end}
+</ul>
+<p>If you don't want that, close this window.
+<script>
+  // As long as this is open, the tab is there.
+  fetch("/here");
+  const [link, done] = document.querySelectorAll("a, button");
+  link.addEventListener("click", () => (done.disabled = false));
+  done.addEventListener("click", () => {
+    // Chrome writes its cookies to the disk after 512 changes, or after 30 seconds.
+    for (let at = 0; at < 600; at++) document.cookie = `c${at}=; path=/sepulkit-makes-changes`;
+    document.body.innerHTML = "<h1>Thank you</h1><p>This window closes by itself in a few seconds.";
+    fetch("/done", { method: "POST" });
+  });
+</script>
