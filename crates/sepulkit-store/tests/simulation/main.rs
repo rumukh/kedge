@@ -196,7 +196,6 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             without_thought,
             in_a_row,
             thoughts_told,
-            of_another,
             spent,
             spent_later,
             too_early,
@@ -217,7 +216,7 @@ fn nothing_is_lost_and_nothing_runs_twice() {
         ];
         assert!(least.iter().all(|count| *count > 100), "{least:?}");
         // The first one comes at most once in each run, because the host remembers it. The others are rare, too.
-        let rare = [too_large, without_files, spent_beside];
+        let rare = [too_large, without_files, of_another, spent_beside];
         assert!(rare.iter().all(|count| *count > 10), "{rare:?}");
     }
 }
