@@ -6,9 +6,15 @@
 
 use std::{
     ffi::OsStr,
-    path::PathBuf,
-    process::Command,
-    thread::sleep,
+    io::{self, Write as _},
+    panic::Location,
+    path::{Path, PathBuf},
+    process::{Command, Stdio, exit},
+    sync::{
+        Mutex, PoisonError,
+        mpsc::{RecvTimeoutError, Sender, channel},
+    },
+    thread::{self, sleep},
     time::{Duration, Instant},
 };
 
@@ -24,7 +30,7 @@ use crate::{
     cli::sepulkit,
     pair::{self, Line, Weather},
     phone::server_with_kit,
-    rig::{Follower, Rig, Talk, hide_window},
+    rig::{Follower, Rig, Talk, hide_window, output_of},
 };
 
 /// What Android calls the app.
@@ -35,6 +41,66 @@ const COMPUTER: &str = "10.0.2.2";
 
 /// An emulator in CI can take its time.
 const PATIENCE: Duration = Duration::from_secs(90);
+
+/// Whoever tidies up or writes a report may have a phone that doesn't answer any more.
+const LITTLE_PATIENCE: Duration = Duration::from_secs(30);
+
+/// Most tours take a minute.
+const LONGEST_TOUR: Duration = Duration::from_secs(600);
+
+/// What has happened in this tour until now, and when. There's only one phone, so there's only one tour at a
+/// time.
+static STEPS: Mutex<Vec<(Instant, String)>> = Mutex::new(Vec::new());
+
+fn note(step: impl Into<String>) {
+    let (now, step) = (Instant::now(), step.into());
+    let mut steps = STEPS.lock().unwrap_or_else(PoisonError::into_inner);
+    match steps.last_mut() {
+        // Whoever waits for something looks for it again and again.
+        Some((at, last)) if *last == step => *at = now,
+        _ => steps.push((now, step)),
+    }
+}
+
+/// The last steps, one in each line.
+fn steps() -> String {
+    let steps = STEPS.lock().unwrap_or_else(PoisonError::into_inner);
+    let start = steps.first().map_or_else(Instant::now, |(at, _)| *at);
+    let line = |at: Instant, step: &str| format!("{:6.1} s  {step}\n", (at - start).as_secs_f32());
+    let last = steps[steps.len().saturating_sub(30)..].iter();
+    let last: String = last.map(|(at, step)| line(*at, step)).collect();
+    last + &line(Instant::now(), "now")
+}
+
+/// No tour goes on for longer. Everything in there has a limit of its own. But if something is missing one,
+/// the whole job would be cancelled after an hour, and nobody would learn why.
+///
+/// Has to be the first thing in a tour, so that it's the last one that goes.
+struct Limit {
+    /// When this is gone, the tour is over.
+    _tour: Sender<()>,
+}
+
+impl Limit {
+    #[track_caller]
+    fn new() -> Self {
+        let place = Location::caller();
+        STEPS.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        note("the tour begins");
+        let (tour, end) = channel::<()>();
+        thread::spawn(move || {
+            if end.recv_timeout(LONGEST_TOUR) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+            // What a test prints with `eprintln!` only comes out when it ends.
+            let mut out = io::stderr();
+            let _ = write!(out, "\n{place}: this tour hangs.\n{}", steps());
+            let _ = writeln!(out, "{}", Phone::from_env().report());
+            exit(1);
+        });
+        Self { _tour: tour }
+    }
+}
 
 struct Phone {
     name: String,
@@ -50,12 +116,16 @@ struct Node {
 }
 
 impl Phone {
-    /// With an app that nobody has used yet.
-    fn with_new_app() -> Self {
+    fn from_env() -> Self {
         let name = std::env::var("SEPULKIT_PHONE").expect("SEPULKIT_PHONE says which emulator");
         // Somebody's own phone may be connected to this computer, too.
         assert!(name.starts_with("emulator-"), "{name} isn't an emulator");
-        let phone = Self { name };
+        Self { name }
+    }
+
+    /// With an app that nobody has used yet.
+    fn with_new_app(_: &Limit) -> Self {
+        let phone = Self::from_env();
         // The last test may have ended in the middle of something.
         phone.shell(["cmd", "statusbar", "collapse"]);
         phone.shell(["pm", "clear", APP]);
@@ -64,19 +134,48 @@ impl Phone {
     }
 
     fn adb<S: AsRef<OsStr>>(&self, arguments: impl IntoIterator<Item = S>) -> String {
+        let answer = self.try_adb(PATIENCE, arguments);
+        answer.unwrap_or_else(|problem| panic!("{problem}"))
+    }
+
+    /// Some commands wait for something that may never happen. The error says which one that was.
+    fn try_adb<S: AsRef<OsStr>>(
+        &self,
+        time: Duration,
+        arguments: impl IntoIterator<Item = S>,
+    ) -> Result<String, String> {
+        let name = format!("adb{}", std::env::consts::EXE_SUFFIX);
         let folder = std::env::var_os("ANDROID_HOME").map(PathBuf::from);
-        let program = folder.map(|folder| folder.join("platform-tools").join("adb"));
-        let mut command = Command::new(program.unwrap_or_else(|| "adb".into()));
+        let program = folder.map(|folder| folder.join("platform-tools").join(&name));
+        let mut command = Command::new(program.unwrap_or_else(|| (&name).into()));
         command.args(["-s", &self.name]).args(arguments);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         hide_window(&mut command);
-        let output = command
-            .output()
-            .expect("adb, which is a part of Android's SDK");
-        String::from_utf8_lossy(&output.stdout).into_owned()
+        let words = command.get_args().skip(2).map(OsStr::to_string_lossy);
+        let words = words.collect::<Vec<_>>().join(" ");
+        // What somebody types can be a code for pairing.
+        let words = words.split_inclusive(" text ").next().unwrap_or_default();
+        note(words);
+        let adb = command.spawn();
+        let adb =
+            adb.map_err(|error| format!("no adb, which is a part of Android's SDK: {error}"))?;
+        let output = output_of(Path::new(&name), adb, time);
+        let output = output.map_err(|problem| format!("`adb {words}` doesn't end: {problem}"))?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     fn shell<const N: usize>(&self, arguments: [&str; N]) -> String {
         self.adb(["shell"].into_iter().chain(arguments))
+    }
+
+    /// The same for whoever tidies up. A test that has failed can't fail once more.
+    fn try_shell<const N: usize>(&self, arguments: [&str; N]) -> String {
+        let arguments = ["shell"].into_iter().chain(arguments);
+        let answer = self.try_adb(LITTLE_PATIENCE, arguments);
+        answer.unwrap_or_else(|problem| problem)
     }
 
     fn start(&self) {
@@ -170,11 +269,52 @@ impl Phone {
     }
 
     fn nodes(&self) -> Vec<Node> {
-        let screen = self.adb(["exec-out", "uiautomator", "dump", "/dev/tty"]);
-        screen.split("<node ").skip(1).filter_map(read).collect()
+        nodes_in(&self.adb(SCREEN))
+    }
+
+    /// What the phone knows about it, for whoever wants to find out why a tour has failed.
+    fn report(&self) -> String {
+        let screen = self.try_adb(LITTLE_PATIENCE, SCREEN);
+        let screen = screen.unwrap_or_else(|problem| problem);
+        let words: Vec<_> = nodes_in(&screen)
+            .into_iter()
+            .map(|node| node.text)
+            .collect();
+        // Without any words, it says why there are none.
+        let screen = match words.is_empty() {
+            true => screen,
+            false => format!("{words:?}"),
+        };
+        let last = |lines: Vec<&str>, count: usize| {
+            let from = lines.len().saturating_sub(count);
+            lines[from..].join("\n")
+        };
+        let log = self.try_shell(["logcat", "-d", "-v", "time", "phone:V", "*:S"]);
+        let log = last(log.lines().collect(), 100);
+        // When the app was started and ended, what Android has opened, and which notification somebody has
+        // tapped on.
+        let events = self.try_shell(["logcat", "-b", "events", "-d", "-v", "time"]);
+        let kinds = [
+            "am_proc_start",
+            "am_proc_died",
+            "am_kill",
+            "am_crash",
+            "am_anr",
+            "notification_clicked",
+            "create_activity",
+            "new_intent",
+        ];
+        let is_ours =
+            |line: &&str| line.contains(APP) && kinds.iter().any(|kind| line.contains(kind));
+        let events = last(events.lines().filter(is_ours).collect(), 30);
+        format!(
+            "----- on the screen: {screen}\n----- the end of the app's log -----\n{log}\n\
+             ----- what has happened to the app -----\n{events}"
+        )
     }
 
     fn until<T>(&self, what: &str, look: impl Fn(&[Node]) -> Option<T>) -> T {
+        note(format!("waits for {what}"));
         let start = Instant::now();
         loop {
             let nodes = self.nodes();
@@ -283,35 +423,18 @@ impl<'a> Asleep<'a> {
 
 impl Drop for Asleep<'_> {
     fn drop(&mut self) {
-        self.0.shell(["dumpsys", "deviceidle", "unforce"]);
-        self.0.shell(["dumpsys", "battery", "reset"]);
-        self.0.shell(["input", "keyevent", "KEYCODE_WAKEUP"]);
-        self.0.shell(["wm", "dismiss-keyguard"]);
+        self.0.try_shell(["dumpsys", "deviceidle", "unforce"]);
+        self.0.try_shell(["dumpsys", "battery", "reset"]);
+        self.0.try_shell(["input", "keyevent", "KEYCODE_WAKEUP"]);
+        self.0.try_shell(["wm", "dismiss-keyguard"]);
     }
 }
 
-/// If a test fails, this says what the phone knows about it.
+/// If a tour fails, this says where it was, and what the phone knows about it.
 impl Drop for Phone {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            let words = self.nodes().into_iter().map(|node| node.text);
-            eprintln!("----- on the screen: {:?}", words.collect::<Vec<_>>());
-            let log = self.shell(["logcat", "-d", "-v", "time", "phone:V", "*:S"]);
-            let lines: Vec<_> = log.lines().collect();
-            let last = &lines[lines.len().saturating_sub(100)..];
-            eprintln!("----- the end of the app's log -----\n{}", last.join("\n"));
-            // What Android has opened, and which notification somebody has tapped on.
-            let events = self.shell(["logcat", "-b", "events", "-d", "-v", "time"]);
-            let kinds = [
-                "notification_clicked",
-                "wm_create_activity",
-                "wm_new_intent",
-            ];
-            let is_ours =
-                |line: &&str| line.contains(APP) && kinds.iter().any(|kind| line.contains(kind));
-            let lines: Vec<_> = events.lines().filter(is_ours).collect();
-            let last = &lines[lines.len().saturating_sub(20)..];
-            eprintln!("----- what was tapped -----\n{}", last.join("\n"));
+        if thread::panicking() {
+            eprintln!("----- the tour -----\n{}{}", steps(), self.report());
         }
     }
 }
@@ -338,8 +461,9 @@ impl Networks<'_> {
 
 impl Drop for Networks<'_> {
     fn drop(&mut self) {
-        self.turn("wifi", true);
-        self.turn("data", true);
+        for name in ["wifi", "data"] {
+            self.0.try_shell(["svc", name, "enable"]);
+        }
     }
 }
 
@@ -362,6 +486,14 @@ fn texts_of(all: &str, app: &str) -> Vec<String> {
 
 fn at_the_emulator(address: &Address) -> String {
     format!("{COMPUTER}:{}", address.port)
+}
+
+/// Asks for everything on the screen.
+const SCREEN: [&str; 4] = ["exec-out", "uiautomator", "dump", "/dev/tty"];
+
+/// What the answer to [`SCREEN`] has in it.
+fn nodes_in(screen: &str) -> Vec<Node> {
+    screen.split("<node ").skip(1).filter_map(read).collect()
 }
 
 /// Reads one node from the XML of `uiautomator`. `None` if it has no words.
@@ -399,6 +531,7 @@ async fn server() -> (Rig, Line, Follower) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "it needs an emulator with the app"]
 async fn somebody_pairs_and_answers_and_asks() {
+    let limit = Limit::new();
     let (server, line, mut there) = server().await;
     let talk = there.new_session(&server).await;
     let write = call(
@@ -409,7 +542,7 @@ async fn somebody_pairs_and_answers_and_asks() {
     there.prompt(&talk, "first", &text).await.unwrap();
     there.question(&talk).await;
 
-    let phone = Phone::with_new_app();
+    let phone = Phone::with_new_app(&limit);
     phone.pair(&there, &line, "Not at all").await;
     phone.find("Needs you");
     phone.tap("Write it down");
@@ -448,10 +581,11 @@ async fn somebody_pairs_and_answers_and_asks() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "it needs an emulator with the app"]
 async fn somebody_starts_a_session() {
+    let limit = Limit::new();
     let (server, line, mut there) = server().await;
     let known = there.new_session(&server).await;
     there.ask(&known, &prompt("Known", &[say("Hi.")])).await;
-    let phone = Phone::with_new_app();
+    let phone = Phone::with_new_app(&limit);
     phone.allow_everything();
     phone.pair(&there, &line, "At once").await;
     phone.tap("Settings");
@@ -491,10 +625,11 @@ async fn somebody_starts_a_session() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "it needs an emulator with the app"]
 async fn nothing_gets_lost_if_android_ends_the_app() {
+    let limit = Limit::new();
     let (server, line, mut there) = server().await;
     let talk = there.new_session(&server).await;
     there.ask(&talk, &prompt("Hello", &[say("Hi.")])).await;
-    let phone = Phone::with_new_app();
+    let phone = Phone::with_new_app(&limit);
     phone.pair(&there, &line, "Not at all").await;
     phone.tap("Hello");
     phone.find("Hi.");
@@ -532,10 +667,11 @@ async fn nothing_gets_lost_if_android_ends_the_app() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "it needs an emulator with the app"]
 async fn somebody_goes_out_and_comes_back() {
+    let limit = Limit::new();
     let (server, line, mut there) = server().await;
     let talk = there.new_session(&server).await;
     there.ask(&talk, &prompt("Hello", &[say("Hi.")])).await;
-    let phone = Phone::with_new_app();
+    let phone = Phone::with_new_app(&limit);
     phone.pair(&there, &line, "Not at all").await;
     phone.tap("Hello");
     phone.find("Hi.");
@@ -573,8 +709,9 @@ async fn somebody_goes_out_and_comes_back() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "it needs an emulator with the app"]
 async fn somebody_uses_a_panel() {
+    let limit = Limit::new();
     let (_server, line, there, _) = server_with_kit().await;
-    let phone = Phone::with_new_app();
+    let phone = Phone::with_new_app(&limit);
     phone.pair(&there, &line, "Not at all").await;
     phone.tap("Make a kit");
     phone.find("It's live.");
@@ -642,8 +779,9 @@ async fn somebody_uses_a_panel() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "it needs an emulator with the app"]
 async fn a_phone_in_a_pocket_rings() {
+    let limit = Limit::new();
     let (server, line, mut there) = server().await;
-    let phone = Phone::with_new_app();
+    let phone = Phone::with_new_app(&limit);
     phone.allow_everything();
     phone.pair(&there, &line, "At once").await;
     phone.shell(["input", "keyevent", "KEYCODE_HOME"]);
@@ -715,6 +853,7 @@ fn question(name: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "it needs an emulator with the app"]
 async fn somebody_allows_everything_in_all_runs() {
+    let limit = Limit::new();
     let (server, line, there) = server().await;
     let automation = |arguments: &[&str]| {
         let done = sepulkit(&server, &[&["automation"], arguments].concat());
@@ -725,7 +864,7 @@ async fn somebody_allows_everything_in_all_runs() {
     let when = "every day at 9:00";
     let added = automation(&["add", "Build", "--when", when, &risky("build")]);
     assert_eq!(added, is_done);
-    let phone = Phone::with_new_app();
+    let phone = Phone::with_new_app(&limit);
     phone.allow_everything();
     phone.pair(&there, &line, "At once").await;
     phone.shell(["input", "keyevent", "KEYCODE_HOME"]);
@@ -762,8 +901,9 @@ async fn somebody_allows_everything_in_all_runs() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "it needs an emulator with the app"]
 async fn a_phone_listens_again_after_an_update() {
+    let limit = Limit::new();
     let (_server, line, there) = server().await;
-    let phone = Phone::with_new_app();
+    let phone = Phone::with_new_app(&limit);
     phone.allow_everything();
     phone.pair(&there, &line, "At once").await;
     phone.save_battery();
