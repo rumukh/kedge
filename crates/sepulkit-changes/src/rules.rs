@@ -445,18 +445,26 @@ pub fn evidence(seen: &Seen) -> Evidence {
         was_changed_later: was_changed_later(edit),
     });
     let failed = failed.collect();
-    let checks = seen.commands.iter().flat_map(|command| {
-        let checks = command.checks.iter();
-        checks.map(move |check| Checked {
-            since: seen.since(command, check),
-            check: check.clone(),
-        })
-    });
-    let mut checks: Vec<Checked> = checks.collect();
+    let runs = seen.commands.iter();
+    let runs = runs.flat_map(|command| command.checks.iter().map(move |check| (command, check)));
+    let mut runs: Vec<(&Command, &Check)> = runs.collect();
     // They also get their times from the computer.
     if !seen.clock_was_set_back {
-        checks.sort_by_key(|it| it.check.begun);
+        runs.sort_by_key(|(_, check)| check.begun);
     }
+    let mut known = BTreeSet::new();
+    let checks = runs.into_iter().rev().map(|(command, check)| {
+        let mut since = seen.since(command, check);
+        if !known.insert((&check.name, &check.place)) {
+            shorten(&mut since);
+        }
+        Checked {
+            since,
+            check: check.clone(),
+        }
+    });
+    let mut checks: Vec<Checked> = checks.collect();
+    checks.reverse();
     // If the first look came too late, nobody can see what they've done.
     let first = seen.looks.first().filter(|look| !look.is_old);
     let is_before = |it: &&Command| {
@@ -491,6 +499,15 @@ pub fn evidence(seen: &Seen) -> Evidence {
     }
 }
 
+/// People only see what has changed since the last run of a check. Of all others, it only matters whether there was
+/// something. Otherwise, a long turn would have all of its files many times.
+fn shorten(since: &mut Since) {
+    if let Some(since) = since {
+        let first = since.pop_first();
+        *since = first.into_iter().collect();
+    }
+}
+
 /// The same for several turns, one after the other.
 pub fn together(turns: Vec<Evidence>) -> Evidence {
     let blind = turns.iter().filter(|turn| turn.blind.is_some()).count();
@@ -512,11 +529,25 @@ pub fn together(turns: Vec<Evidence>) -> Evidence {
         });
         let later: BTreeMap<Name, bool> = later.collect();
         let mut checks = turn.checks;
-        for Checked { since, .. } in &mut checks {
+        for Checked { check, since } in &mut checks {
             let Some(known) = since else { continue };
-            known.extend(later.iter().map(|(name, it)| (name.clone(), *it)));
+            let is_same =
+                |it: &Checked| (&it.check.name, &it.check.place) == (&check.name, &check.place);
+            let most = match all.checks.iter().any(is_same) {
+                true => 1,
+                false => usize::MAX,
+            };
+            known.extend(
+                later
+                    .iter()
+                    .take(most)
+                    .map(|(name, it)| (name.clone(), *it)),
+            );
             if known.is_empty() && !knows_all {
                 *since = None;
+            }
+            if most == 1 {
+                shorten(since);
             }
         }
         checks.append(&mut all.checks);

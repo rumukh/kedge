@@ -489,8 +489,9 @@ impl<W: World> Random<W> {
         self.wait();
         self.meddle(20);
         self.wait();
+        // Only the last run of each has all of its files.
         let check = Check {
-            name: "cargo test".into(),
+            name: format!("cargo test {}", self.calls).into(),
             is_test: true,
             begun,
             ended: self.world.now(),

@@ -803,6 +803,26 @@ pub fn tell<W: World>(new: &(dyn Fn(bool) -> W + Sync), with_restarts: bool) -> 
         "1 file changed +1 −0 · `cargo test` failed, and how its last run ended isn't known",
     );
     told.with(
+        "It runs three times, and two files change after each of them",
+        move || {
+            let mut story = start();
+            for _ in 0..3 {
+                story.edit(LIB, &["a"]).test(TEST, 0);
+                story.edit(PARSE, &["b"]).edit("README.md", &["c"]);
+            }
+            let evidence = story.end();
+            let since = evidence
+                .checks
+                .iter()
+                .map(|it| it.since.as_ref().unwrap().len());
+            assert_eq!(since.collect::<Vec<_>>(), [1, 1, 2]);
+            evidence
+        },
+        "3 files changed +9 −0 · `cargo test` passed, but 2 files have changed since",
+        &["Changed since: README.md, parse.rs"],
+        &[],
+    );
+    told.with(
         "It fails, passes, fails and passes",
         move || {
             start()
