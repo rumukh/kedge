@@ -1618,6 +1618,7 @@ async fn a_pause_after_the_limit_comes_too_late() {
                 }
             },
             used: &|_| {},
+            talk: None,
         };
         let Ok(Went::Ended(ran)) = shell.interpreter.run(&command, watch, &|| {}) else {
             panic!("it doesn't end");

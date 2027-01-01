@@ -139,6 +139,8 @@ pub enum Job {
     },
     /// What this has printed in the background.
     ReadBackground(ExecutionId, Reply),
+    /// An extension has started a program for this session that keeps running, or one has ended.
+    RunningChanged,
     /// Something that needs all of the session on the disk. It mustn't block.
     Then(Box<dyn FnOnce() + Send>),
     /// The same for something that has to know where the session works.
@@ -719,6 +721,13 @@ impl Actor {
             Job::ReadBackground(call, reply) => {
                 reply.send(self.open().and_then(|open| open.read_background(call)));
             }
+            // If it's open, that comes after every job.
+            Job::RunningChanged => {
+                let is_running = || !self.host.extensions.all.running(self.id).is_empty();
+                if self.open.is_none() && self.coming.is_none() && is_running() {
+                    let _ = self.open();
+                }
+            }
             Job::Then(work) => work(),
             Job::Where(work) => {
                 let open = self.open();
@@ -1108,7 +1117,10 @@ impl Actor {
 
     fn go_on_ending(&mut self) {
         let is_at_rest = match (&self.open, &self.ending) {
-            (Some(open), Some((Ending::Stop, _))) => open.is_at_rest() && open.is_saved(),
+            // Programs of extensions have a moment to clean up.
+            (Some(open), Some((Ending::Stop, _))) => {
+                open.is_at_rest() && open.is_saved() && !open.has_running()
+            }
             (Some(open), _) => open.is_at_rest(),
             (None, _) => true,
         };

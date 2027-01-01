@@ -10,7 +10,7 @@ use std::{fs, io, path::Path, time::SystemTime};
 use image::ImageFormat;
 
 pub use self::named::{Finder, Named};
-pub use crate::image::{Smaller, shrink};
+pub use crate::image::{Picture, Smaller, shrink};
 use crate::{image as format, paths};
 
 /// No image that's larger is read.
@@ -59,6 +59,12 @@ pub fn find(path: &Path, read: impl FnOnce(&Path) -> io::Result<Vec<u8>>) -> Opt
         size,
         modified: about.modified().ok(),
     })
+}
+
+/// Makes an image fit for every model. The error says what's wrong with it. Blocks.
+pub fn for_models(content: Vec<u8>) -> Result<Picture, String> {
+    let known = format::format(&content).ok_or("this isn't an image")?;
+    format::prepare(content, known)
 }
 
 /// How large an image is when it's the right way up, in pixels. Nobody looks at more than its start.

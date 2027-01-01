@@ -26,7 +26,7 @@ function needsOf({ network, secrets, programs, folders, conversation, costs } = 
   const reasons = (record) => entries(record).map(([name, why]) => ({ name, why }));
   return {
     network: reasons(network),
-    secrets: entries(secrets).map(([name, { server, why }]) => ({ name, server, why })),
+    secrets: entries(secrets).map(([name, { server, program, why }]) => ({ name, server, program, why })),
     programs: reasons(programs),
     folders: entries(folders).map(([path, { access, why }]) => ({ path, access, why })),
     conversation,

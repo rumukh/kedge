@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use crate::{is_false, keys::is_key, words::is_hidden};
+use crate::{command_line, is_false, keys::is_key, words::is_hidden};
 
 /// In characters. The user reads these.
 const LONGEST_TITLE: usize = 80;
@@ -68,16 +68,28 @@ pub struct Needs {
 /// A server or a program.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Need {
+    /// For a program, this can also be a whole [command line](crate::command_line).
     pub name: String,
     pub why: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretNeed {
     pub name: String,
-    /// It's only sent to this one.
+    /// It's only sent to this one. Empty if it's for a program.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub server: String,
+    /// It gets the secret as an environment variable. In the same words as in [`Needs::programs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
     pub why: String,
+}
+
+impl SecretNeed {
+    /// The server or the program that gets it.
+    pub fn receiver(&self) -> &str {
+        self.program.as_deref().unwrap_or(&self.server)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,15 +250,6 @@ fn is_inner_name(name: &str) -> bool {
         && name.chars().all(is_fine)
 }
 
-/// `git`, but nothing that could look like a sentence.
-fn is_program(name: &str) -> bool {
-    let is_fine =
-        |char: char| char.is_ascii_alphanumeric() || matches!(char, '-' | '_' | '.' | '+');
-    name.starts_with(|char: char| char.is_ascii_alphanumeric())
-        && name.len() <= 60
-        && name.chars().all(is_fine)
-}
-
 /// `api.github.com`, `localhost:8080` or `*.example.com`.
 fn is_server(name: &str) -> bool {
     let name = name.strip_prefix("*.").unwrap_or(name);
@@ -346,7 +349,7 @@ impl Check {
                 needs
                     .programs
                     .iter()
-                    .map(|need| (format!("needs.programs.{}", need.name), &need.why)),
+                    .map(|need| (format!("needs.programs[\"{}\"]", need.name), &need.why)),
             )
             .chain(
                 needs
@@ -383,28 +386,49 @@ impl Check {
                 )
             });
         }
-        for SecretNeed { name, server, .. } in &needs.secrets {
+        for SecretNeed {
+            name,
+            server,
+            program,
+            ..
+        } in &needs.secrets
+        {
             let is_fine =
                 |char: char| char.is_ascii_uppercase() || char.is_ascii_digit() || char == '_';
+            // Those of Sepulkit tell its programs who asks them for something.
             let is_name = name.starts_with(|char: char| char.is_ascii_uppercase())
+                && !name.starts_with("SEPULKIT_")
                 && name.len() <= 60
                 && name.chars().all(is_fine);
             self.that(is_name, || {
                 format!("The secret `{name}` needs a name such as `GITHUB_TOKEN`.")
             });
-            let is_known = needs.network.iter().any(|need| need.name == *server);
-            self.that(is_known, || {
-                format!("The secret `{name}` is for {server}. Add that to `needs.network`, too.")
-            });
+            match program {
+                None => {
+                    let is_known = needs.network.iter().any(|need| need.name == *server);
+                    self.that(is_known, || {
+                        format!(
+                            "The secret `{name}` is for {server}. Add that to `needs.network`, too."
+                        )
+                    });
+                }
+                Some(program) => {
+                    self.that(server.is_empty(), || {
+                        format!("The secret `{name}` can't be for a server and for a program.")
+                    });
+                    let is_known = needs.programs.iter().any(|need| need.name == *program);
+                    self.that(is_known, || {
+                        format!(
+                            "The secret `{name}` is for `{program}`. Add that to `needs.programs`, \
+                             too, in the same words."
+                        )
+                    });
+                }
+            }
         }
-        for Need { name, .. } in &needs.programs {
-            self.that(is_program(name), || {
-                format!(
-                    "`{name}` in `needs.programs` isn't the name of a program. Write only that, \
-                     such as `git`, without a path and without arguments."
-                )
-            });
-        }
+        let programs = needs.programs.iter();
+        self.0
+            .extend(programs.filter_map(|need| command_line::problem(&need.name)));
         for FolderNeed { path, .. } in &needs.folders {
             self.that(is_folder(path), || {
                 format!(
@@ -581,10 +605,23 @@ mod tests {
                 name: "api.github.com".into(),
                 why: "Reads the checks".into(),
             }],
-            secrets: vec![SecretNeed {
-                name: "GITHUB_TOKEN".into(),
-                server: "api.github.com".into(),
-                why: "For private repositories".into(),
+            secrets: vec![
+                SecretNeed {
+                    name: "GITHUB_TOKEN".into(),
+                    server: "api.github.com".into(),
+                    why: "For private repositories".into(),
+                    ..SecretNeed::default()
+                },
+                SecretNeed {
+                    name: "DATABASE_KEY".into(),
+                    program: Some("node server.js".into()),
+                    why: "Opens the database".into(),
+                    ..SecretNeed::default()
+                },
+            ],
+            programs: vec![Need {
+                name: "node server.js".into(),
+                why: "Starts the server".into(),
             }],
             folders: vec![FolderNeed {
                 path: "~/notes".into(),
@@ -611,6 +648,16 @@ mod tests {
             name: "https://example.com/a".into(),
             why: String::new(),
         });
+        manifest.needs.programs.push(Need {
+            name: "./server".into(),
+            why: "Starts it".into(),
+        });
+        manifest.needs.secrets.push(SecretNeed {
+            name: "SEPULKIT_KEY".into(),
+            program: Some("server".into()),
+            why: "Opens it".into(),
+            ..SecretNeed::default()
+        });
         let problems = manifest.problems().join("\n");
         for expected in [
             "`Todo list` can't be the name of an extension",
@@ -619,10 +666,13 @@ mod tests {
             "Hooks hear from all sessions, and what they say reaches the agents there",
             "`https://example.com/a` in `needs.network` isn't the name of a server",
             "The reason in `needs.network[\"https://example.com/a\"]` is empty",
+            "`./server` in `needs.programs` isn't the name of a program",
+            "The secret `SEPULKIT_KEY` needs a name such as",
+            "The secret `SEPULKIT_KEY` is for `server`. Add that to `needs.programs`",
         ] {
             assert!(problems.contains(expected), "{expected}\n---\n{problems}");
         }
-        assert_eq!(problems.lines().count(), 6, "{problems}");
+        assert_eq!(problems.lines().count(), 9, "{problems}");
     }
 
     #[test]

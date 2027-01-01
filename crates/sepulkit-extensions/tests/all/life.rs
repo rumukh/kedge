@@ -127,6 +127,7 @@ async fn every_example_passes_its_own_tests() {
         ("decisions", include_str!("../../api/examples/decisions.ts")),
         ("dots", include_str!("../../api/examples/dots.ts")),
         ("night", include_str!("../../api/examples/night.ts")),
+        ("repl", include_str!("../../api/examples/repl.ts")),
         ("todo", include_str!("../../api/examples/todo.ts")),
     ] {
         world.publish(source).await;

@@ -65,7 +65,7 @@ function responseOf({ status, headers, text, base64 }) {
   };
 }
 
-globalThis.fetch = async (url, { method = "GET", headers = {}, body } = {}) => {
+globalThis.fetch = async (url, { method = "GET", headers = {}, body, seconds } = {}) => {
   const texts = Object.entries(headers).map(([name, value]) => [name, clean(value)]);
   const want = {
     want: "fetch",
@@ -73,6 +73,7 @@ globalThis.fetch = async (url, { method = "GET", headers = {}, body } = {}) => {
     method: String(method).toUpperCase(),
     headers: Object.fromEntries(texts),
     body: body === undefined || body === null ? undefined : clean(body),
+    seconds,
   };
   return responseOf(await wish(want));
 };

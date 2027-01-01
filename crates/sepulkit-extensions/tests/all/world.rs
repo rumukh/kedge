@@ -40,6 +40,8 @@ pub struct Noted {
     /// Those of some sessions. For all others, it's the folder in which they work.
     pub projects: Mutex<HashMap<SessionId, PathBuf>>,
     pub costs: Mutex<Vec<Cost>>,
+    /// How often a program has come or gone.
+    pub running_changes: Mutex<usize>,
 }
 
 impl Host for Noted {
@@ -87,8 +89,13 @@ impl Host for Noted {
         costs.retain(|cost| cost.time >= since.0);
         Ok(costs)
     }
+
+    fn running_changed(&self, _: SessionId) {
+        *self.running_changes.lock().unwrap() += 1;
+    }
 }
 
+/// Nobody looks at them.
 struct NoBlobs;
 
 impl Blobs for NoBlobs {
@@ -96,8 +103,8 @@ impl Blobs for NoBlobs {
         Err(io::ErrorKind::NotFound.into())
     }
 
-    fn write(&self, _: &[u8]) -> io::Result<BlobId> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn write(&self, content: &[u8]) -> io::Result<BlobId> {
+        Ok(BlobId(format!("{} bytes", content.len())))
     }
 }
 

@@ -263,7 +263,11 @@ impl Open {
                 .map(|turn| show::active_turn(id.into(), turn)),
             steering_message: steering.next().cloned(),
             queued_messages: Some(waiting).filter(|waiting| !waiting.is_empty()),
-            background_work: Some(background::in_ahp(agent.agent())).filter(|it| !it.is_empty()),
+            background_work: Some(background::in_ahp(
+                agent.agent(),
+                &host.extensions.all.running(id),
+            ))
+            .filter(|it| !it.is_empty()),
             draft: marks.draft.clone(),
             ..summary::chat(chat_uri, CHAT_TITLE, status, names::time(changed))
         };
@@ -803,7 +807,12 @@ impl Open {
         let is_done = self.is_at_rest() && !self.agent.agent().is_unfinished();
         // The agent may still want to keep the conversation in the server's cache.
         let has_plans = self.wake.is_some() || !self.asks.is_empty();
-        is_saved && is_done && !has_plans
+        is_saved && is_done && !has_plans && !self.has_running()
+    }
+
+    /// Whether an extension keeps a program running for it.
+    pub fn has_running(&self) -> bool {
+        !self.host.extensions.all.running(self.id).is_empty()
     }
 
     pub fn is_watched(&self) -> bool {

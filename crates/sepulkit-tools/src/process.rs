@@ -8,10 +8,11 @@
 //! [open](Thing) and belongs to the program, and looks after it from then on. See [`Paused`].
 
 use std::{
+    collections::VecDeque,
     ffi::{OsStr, OsString},
-    io,
+    io, mem,
     path::Path,
-    sync::{Mutex, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -23,18 +24,18 @@ pub use variables::Variables;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-use windows::Parts;
+use windows::{Bell, Parts};
 #[cfg(windows)]
-pub use windows::{MARK, Progress, Running, Stop, no_error_dialogs};
+pub use windows::{MARK, Progress, Running, no_error_dialogs};
 #[cfg(all(windows, test))]
 pub use windows::{is_from_store, settle, stuck};
 
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-use unix::Parts;
+use unix::{Bell, Parts};
 #[cfg(unix)]
-pub use unix::{Running, Stop, no_error_dialogs};
+pub use unix::{Running, no_error_dialogs};
 
 /// How to start a program. It gets no input, and its output and errors go into the same pipe.
 ///
@@ -67,6 +68,118 @@ pub struct Watch<'a> {
     /// Hears now and then how much processor time all of it has used until then. Not on macOS, because
     /// nobody knows there what belongs to a program.
     pub used: &'a dyn Fn(Duration),
+    /// If somebody talks to it while it runs. Only for a [plain](Launch) one.
+    pub talk: Option<Talk<'a>>,
+}
+
+pub struct Talk<'a> {
+    pub input: &'a Input,
+    /// Gets its errors as they come. Then they aren't in [`Finished::notes`].
+    pub errors: &'a mut dyn FnMut(&[u8]),
+}
+
+/// What a program gets to read while it runs. Others can add to it at any time.
+pub struct Input {
+    state: Mutex<InputState>,
+    /// Something in here has changed.
+    bell: Bell,
+}
+
+#[derive(Default)]
+struct InputState {
+    texts: VecDeque<Vec<u8>>,
+    /// Nothing more comes after these.
+    is_complete: bool,
+    /// Nobody has room for more output at the moment.
+    is_full: bool,
+}
+
+/// What a program should get next.
+enum Next {
+    Text(Vec<u8>),
+    /// Nothing at the moment.
+    Nothing,
+    /// It can know that there's no more.
+    End,
+}
+
+impl Input {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            state: Mutex::default(),
+            bell: Bell::new()?,
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, InputState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many bytes still wait until the program reads what came before them.
+    pub fn waiting(&self) -> usize {
+        self.state().texts.iter().map(Vec::len).sum()
+    }
+
+    pub fn send(&self, text: Vec<u8>) {
+        // Many programs on Windows would take an empty one for the end.
+        if !text.is_empty() {
+            self.state().texts.push_back(text);
+            self.bell.ring();
+        }
+    }
+
+    /// Nothing more comes. Many programs end because of that.
+    pub fn complete(&self) {
+        self.state().is_complete = true;
+        self.bell.ring();
+    }
+
+    /// As long as there's no room for its output, nobody takes more of it. If its pipe is full, too, the
+    /// program has to wait.
+    pub fn hold_output(&self, is_full: bool) {
+        let was_full = mem::replace(&mut self.state().is_full, is_full);
+        if was_full && !is_full {
+            self.bell.ring();
+        }
+    }
+
+    fn next(&self) -> Next {
+        let mut state = self.state();
+        match state.texts.pop_front() {
+            Some(text) => Next::Text(text),
+            None if state.is_complete => Next::End,
+            None => Next::Nothing,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.state().is_full
+    }
+}
+
+/// Interrupts [`Running::finish`] from another thread.
+pub struct Stop {
+    now: Bell,
+    pause: Bell,
+}
+
+impl Stop {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            now: Bell::new()?,
+            pause: Bell::new()?,
+        })
+    }
+
+    pub fn fire(&self) {
+        self.now.ring();
+    }
+
+    /// The program goes on, but nobody looks after it any more. That only happens once its command
+    /// runs, and not if it's just ending.
+    pub fn pause(&self) {
+        self.pause.ring();
+    }
 }
 
 /// How long a program may run. That can change in the meantime.
@@ -82,7 +195,12 @@ impl Limit {
     }
 
     pub fn lift(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.set(None);
+    }
+
+    /// For a program that [listens](Input), this only counts once it has been told something.
+    pub fn set(&self, limit: Option<Duration>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = limit;
     }
 
     /// When a program that has begun then has to end. Without a limit, it's worth looking again at that

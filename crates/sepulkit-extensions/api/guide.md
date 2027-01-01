@@ -42,4 +42,4 @@ What isn't declared below doesn't exist: no DOM, no Node, no packages, no timers
 
 Limits: 2 s of computing without a break, and `await sleep(0)` is one. That's enough for 40 million simple steps, or to make a sudoku that has exactly one solution, which takes 0.05 to 0.4 s. A whole test has 10 s. Also 64 MB of memory, 1 MB for a state, 10 s for a hook, 10 minutes for a tool, 1 minute for a click or a command. If a version breaks one of them or crashes, Sepulkit goes back to the last one that worked and tells you why.
 
-`sepulkit.guide` with `{"example": "checks"}` shows an extension that uses programs, the network and a secret, and `{"example": "night"}` one with a theme and a hook that asks before a call.
+`sepulkit.guide` with `{"example": "checks"}` shows an extension that uses programs, the network and a secret, `{"example": "repl"}` one that keeps a program running and returns pictures, and `{"example": "night"}` one with a theme and a hook that asks before a call.

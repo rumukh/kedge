@@ -35,6 +35,8 @@ pub async fn take_back(host: &Arc<Host>, grant: GrantId) -> TakenBack {
         change: host.handover.take_back(host, grant),
         ..TakenBack::default()
     };
+    // Nobody knows what the device has asked of these. If an extension still needs one, it starts it again.
+    host.extensions.all.stop_running(None);
     // They hear of it before any session says that a run has ended. But the disk may be slow, and nothing that runs waits
     // for that.
     let automations = host.automations.take_back(grant);

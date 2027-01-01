@@ -14,10 +14,9 @@ use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue, LOCATION},
     redirect::Policy,
 };
-use sepulkit_extension_messages::Needs;
+use sepulkit_extension_messages::{Needs, SecretNeed};
 use serde_json::{Map, Value, json};
 
-const LONGEST: Duration = Duration::from_secs(30);
 const LARGEST: usize = 10 << 20;
 const MOST_REDIRECTS: usize = 5;
 
@@ -47,14 +46,15 @@ pub struct Request {
     pub method: String,
     pub headers: BTreeMap<String, String>,
     pub body: Option<String>,
+    /// How long it may take.
+    pub limit: Duration,
 }
 
 /// Who asks, and what it may do.
 pub struct Asker<'a> {
     pub extension: &'a str,
     pub needs: &'a Needs,
-    /// The value of a secret by its name and its server.
-    pub secret: &'a (dyn Fn(&str, &str) -> Result<String, String> + Sync),
+    pub secret: &'a (dyn Fn(&SecretNeed) -> Result<String, String> + Sync),
 }
 
 pub fn client() -> Client {
@@ -97,14 +97,14 @@ fn is_near(url: &Url) -> bool {
 
 /// The answer for the engine: `status`, `headers`, and `text` or `base64`.
 pub async fn fetch(client: &Client, request: Request, asker: &Asker<'_>) -> Result<Value, String> {
-    let name = shown(&request.url).to_owned();
+    let (name, limit) = (shown(&request.url).to_owned(), request.limit);
     let mut used = Secrets::of(asker);
-    let answer = tokio::time::timeout(LONGEST, follow(client, request, asker, &mut used)).await;
+    let answer = tokio::time::timeout(limit, follow(client, request, asker, &mut used)).await;
     match answer {
         Ok(answer) => answer.map_err(|problem| format!("{name}: {}", used.hide_in(&problem))),
         Err(_) => Err(format!(
             "{name}: the server didn't answer within {} s.",
-            LONGEST.as_secs()
+            limit.as_secs_f64()
         )),
     }
 }
@@ -232,10 +232,51 @@ fn check(url: &str, asker: &Asker) -> Result<Url, String> {
     }
 }
 
+/// The values of secrets that an extension must not see, with their names.
+#[derive(Clone, Default)]
+pub struct Hidden(Vec<(String, String)>);
+
+impl Hidden {
+    /// All that it has. The user may not have entered each of them.
+    pub fn of(asker: &Asker) -> Self {
+        let needs = asker.needs.secrets.iter();
+        let known = needs.filter_map(|need| {
+            let value = (asker.secret)(need).ok()?;
+            Some((need.name.clone(), value))
+        });
+        Self(known.collect())
+    }
+
+    /// Takes them out of something that came back, also if they're written as in an address or in JSON.
+    pub fn hide(&self, mut bytes: Vec<u8>) -> Vec<u8> {
+        // Something this short isn't a secret, but could be anywhere.
+        let all = self.0.iter().filter(|(_, value)| value.len() >= 6);
+        let mut all: Vec<_> = all.collect();
+        // One can be a part of another one.
+        all.sort_by_key(|(_, value)| Reverse(value.len()));
+        for (name, value) in all {
+            let hidden = format!("{START}{name}{END}");
+            let json = serde_json::to_string(value).unwrap_or_default();
+            let json = json.strip_prefix('"').and_then(|it| it.strip_suffix('"'));
+            let json = json.unwrap_or(value);
+            for written in [value.as_str(), &encode(value), json] {
+                bytes = replace_bytes(bytes, written.as_bytes(), hidden.as_bytes());
+            }
+        }
+        bytes
+    }
+
+    pub fn hide_in(&self, text: String) -> String {
+        match self.0.is_empty() {
+            true => text,
+            false => String::from_utf8_lossy(&self.hide(text.into_bytes())).into_owned(),
+        }
+    }
+}
+
 struct Secrets {
-    /// All that the extension has, with their names. An answer can also have one that an earlier request
-    /// has left there.
-    known: Vec<(String, String)>,
+    /// All that the extension has. An answer can also have one that an earlier request has left there.
+    known: Hidden,
     /// Those of this request.
     used: Vec<Used>,
     problem: Option<String>,
@@ -250,14 +291,8 @@ struct Used {
 
 impl Secrets {
     fn of(asker: &Asker) -> Self {
-        let needs = asker.needs.secrets.iter();
-        // The user may not have entered all of them.
-        let known = needs.filter_map(|need| {
-            let value = (asker.secret)(&need.name, &need.server).ok()?;
-            Some((need.name.clone(), value))
-        });
         Self {
-            known: known.collect(),
+            known: Hidden::of(asker),
             used: Vec::new(),
             problem: None,
         }
@@ -267,17 +302,21 @@ impl Secrets {
         let need = asker.needs.secrets.iter().find(|need| need.name == name);
         let value = match need {
             None => Err(format!("`needs.secrets` doesn't have {name}")),
-            Some(need) if !is_server(server, &need.server) => Err(format!(
-                "the secret {name} is for {}, so {server} can't get it",
-                need.server
-            )),
-            Some(need) => {
-                let value = (asker.secret)(name, &need.server);
-                value.map(|value| (value, need.server.clone()))
+            Some(need) if need.program.is_some() || !is_server(server, &need.server) => {
+                let receiver = need.receiver();
+                Err(format!(
+                    "the secret {name} is for {receiver}, so {server} can't get it"
+                ))
             }
+            Some(need) => (asker.secret)(need).map(|value| (value, need.server.clone())),
         };
         match value {
             Ok((value, server)) => {
+                let known = (name.to_owned(), value.clone());
+                // The user may have entered it just now.
+                if !self.known.0.contains(&known) {
+                    self.known.0.push(known);
+                }
                 self.used.push(Used {
                     name: name.to_owned(),
                     server,
@@ -304,30 +343,12 @@ impl Secrets {
         Some(&given_away.name)
     }
 
-    /// Takes them out of something that a server has sent, also if they're written as in an address
-    /// or in JSON.
-    fn hide(&self, mut bytes: Vec<u8>) -> Vec<u8> {
-        let known = self.known.iter().map(|(name, value)| (name, value));
-        let used = self.used.iter().map(|it| (&it.name, &it.value));
-        // Something this short isn't a secret, but could be anywhere.
-        let all = known.chain(used).filter(|(_, value)| value.len() >= 6);
-        let mut all: Vec<_> = all.collect();
-        // One can be a part of another one.
-        all.sort_by_key(|(_, value)| Reverse(value.len()));
-        for (name, value) in all {
-            let hidden = format!("{START}{name}{END}");
-            let json = serde_json::to_string(value).unwrap_or_default();
-            let json = json.strip_prefix('"').and_then(|it| it.strip_suffix('"'));
-            let json = json.unwrap_or(value);
-            for written in [value.as_str(), &encode(value), json] {
-                bytes = replace_bytes(bytes, written.as_bytes(), hidden.as_bytes());
-            }
-        }
-        bytes
+    fn hide(&self, bytes: Vec<u8>) -> Vec<u8> {
+        self.known.hide(bytes)
     }
 
     fn hide_in(&self, text: &str) -> String {
-        String::from_utf8_lossy(&self.hide(text.into())).into_owned()
+        self.known.hide_in(text.to_owned())
     }
 }
 
@@ -522,23 +543,34 @@ mod tests {
                 name: "KEY".into(),
                 server: secret_for.into(),
                 why: why.clone(),
+                ..SecretNeed::default()
             }],
             ..Needs::default()
         }
     }
 
     async fn ask(url: &str, headers: &[(&str, &str)], needs: &Needs) -> Result<Value, String> {
+        ask_within(url, headers, needs, Duration::from_secs(30)).await
+    }
+
+    async fn ask_within(
+        url: &str,
+        headers: &[(&str, &str)],
+        needs: &Needs,
+        limit: Duration,
+    ) -> Result<Value, String> {
         let pair = |(name, value): &(&str, &str)| (name.to_string(), value.to_string());
         let request = Request {
             url: url.into(),
             method: "GET".into(),
             headers: headers.iter().map(pair).collect(),
             body: None,
+            limit,
         };
         let asker = Asker {
             extension: "example",
             needs,
-            secret: &|name, _| match name {
+            secret: &|need| match need.name.as_str() {
                 // This could also be the name of a server.
                 "HEX" => Ok("0a1b2c3d4e5f".into()),
                 name => Ok(format!("value/of {name}")),
@@ -574,6 +606,20 @@ mod tests {
         let problem = ask(&format!("http://{}/", other.name), &headers, &needs).await;
         assert!(problem.unwrap_err().contains("the secret KEY is for"));
         assert_eq!(other.asked(), "");
+    }
+
+    #[tokio::test]
+    async fn a_server_gets_as_much_time_as_somebody_wants() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let name = listener.local_addr().unwrap().to_string();
+        let needs = needs(&[&name], &name);
+        let url = format!("http://{name}/");
+        let limit = Duration::from_millis(300);
+        let problem = ask_within(&url, &[], &needs, limit).await.unwrap_err();
+        assert!(
+            problem.ends_with("didn't answer within 0.3 s."),
+            "{problem}"
+        );
     }
 
     /// It can also be there because of an earlier request.
@@ -675,11 +721,12 @@ mod tests {
                 method: "POST".into(),
                 headers: BTreeMap::new(),
                 body: Some("next={{secret:KEY}}".into()),
+                limit: Duration::from_secs(30),
             };
             let asker = Asker {
                 extension: "example",
                 needs: &both(&first),
-                secret: &|_, _| Ok("value/of KEY".into()),
+                secret: &|_| Ok("value/of KEY".into()),
             };
             refused(fetch(&client(), request, &asker).await);
         }

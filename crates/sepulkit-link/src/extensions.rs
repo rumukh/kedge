@@ -358,8 +358,8 @@ pub struct SetSecret {
     pub channel: Uri,
     pub extension: String,
     pub secret: String,
-    /// The server that the user wants to give it to. If the extension uses it for another one by now,
-    /// the host doesn't take it.
+    /// The server or the program that the user wants to give it to, in the words of the extension. If it uses
+    /// it for another one by now, the host doesn't take it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
     /// Without one, the host forgets it.

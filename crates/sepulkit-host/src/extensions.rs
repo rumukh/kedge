@@ -244,6 +244,15 @@ impl sepulkit_extensions::Host for Outlet {
         let costs = self.costs.since(&host.store, since);
         costs.map_err(|error| format!("Sepulkit can't find out what agents have cost: {error}"))
     }
+
+    fn running_changed(&self, session: SessionId) {
+        let Some(host) = self.host() else { return };
+        let is_told = host.sessions.tell(session, Job::RunningChanged);
+        // The user has to see what runs, also if nobody has opened the session yet.
+        if !is_told && !host.extensions.all.running(session).is_empty() {
+            host.sessions.send(&host, session, Job::RunningChanged);
+        }
+    }
 }
 
 /// A panel, and a client that has come back to it.

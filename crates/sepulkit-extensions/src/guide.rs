@@ -17,11 +17,15 @@ const GUIDE: &str = include_str!("../api/guide.md");
 /// What somebody can want to write.
 pub const KINDS: [&str; 4] = ["tool", "panel", "theme", "hook"];
 
-const EXAMPLES: [(&str, &str); 6] = [
+/// Somebody can ask for these by name. The others are only in the parts that need them.
+const NAMED: usize = 5;
+
+const EXAMPLES: [(&str, &str); 7] = [
     ("todo", include_str!("../api/examples/todo.ts")),
     ("dots", include_str!("../api/examples/dots.ts")),
     ("checks", include_str!("../api/examples/checks.ts")),
     ("night", include_str!("../api/examples/night.ts")),
+    ("repl", include_str!("../api/examples/repl.ts")),
     ("decisions", include_str!("../api/examples/decisions.ts")),
     ("dusk", include_str!("../api/examples/dusk.ts")),
 ];
@@ -125,9 +129,9 @@ pub fn example(name: &str) -> Option<String> {
     Some(example.replace("\r\n", "\n"))
 }
 
-/// Those that somebody can ask for by name. The others are only in the parts that need them.
+/// Those that somebody can ask for by name.
 pub fn examples() -> Vec<&'static str> {
-    EXAMPLES[..4].iter().map(|(name, _)| *name).collect()
+    EXAMPLES[..NAMED].iter().map(|(name, _)| *name).collect()
 }
 
 #[cfg(test)]

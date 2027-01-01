@@ -20,7 +20,7 @@ use std::{
 use futures_util::future::{BoxFuture, join_all};
 use sepulkit_contain::be_silent_if_ending;
 use sepulkit_core::{
-    id::{GrantId, SessionId},
+    id::{ExecutionId, GrantId, SessionId},
     time::Timestamp,
 };
 use sepulkit_extension_messages::{
@@ -28,7 +28,7 @@ use sepulkit_extension_messages::{
     ListedVersion, Manifest, Needs, PanelSpec, PanelState, Setback, Task, parts::Part, quoted,
 };
 use sepulkit_store::extensions::{Care, Extensions as Store, Installed, SavedState, VersionInfo};
-use sepulkit_tools::Access;
+use sepulkit_tools::{Access, Kept};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use tokio::{runtime::Handle, sync::oneshot};
@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     changes::describe_changes,
-    fetch,
+    fetch::{self, Hidden},
     process::Process,
     publish::{Prepared, Unfit},
     runner::{
@@ -44,7 +44,7 @@ use crate::{
         Trouble, Version,
     },
     secrets::Secrets,
-    wishes::{Asking, Outside},
+    wishes::{self, Asking, Outside},
 };
 
 /// For this long after a version was published, a single failure is enough to go back. Afterwards
@@ -138,6 +138,44 @@ pub trait Host: Send + Sync {
     fn project(&self, session: SessionId) -> Option<PathBuf>;
     /// What agents have cost since then, the newest first. This asks the disk.
     fn costs(&self, since: Timestamp) -> Result<Vec<Cost>, String>;
+    /// Something has come or gone that extensions [keep running](Extensions::running) for this session.
+    fn running_changed(&self, session: SessionId);
+}
+
+/// A program that an extension keeps running for a session, until it has really ended.
+#[derive(Clone)]
+pub struct Running {
+    pub id: ExecutionId,
+    pub session: SessionId,
+    pub extension: Arc<str>,
+    pub since: Timestamp,
+    pub(crate) command: wishes::Command,
+    pub(crate) folder: PathBuf,
+    pub(crate) program: Arc<Kept>,
+    pub(crate) hidden: Hidden,
+}
+
+impl Running {
+    /// How it was started.
+    pub fn line(&self) -> String {
+        self.command.line()
+    }
+    /// The end of what it has written.
+    pub fn recent(&self) -> String {
+        self.hidden.hide_in(self.program.recent())
+    }
+
+    /// It ends in a moment, with everything that it has started. The extension hears that when it uses it
+    /// the next time.
+    pub fn stop(&self) {
+        self.program.stop();
+    }
+
+    pub(crate) async fn wait_for_end(&self) {
+        while self.program.end().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 }
 
 /// What a prompt has cost, as extensions get it.
@@ -212,6 +250,7 @@ pub struct Inner {
     pub unfit: Mutex<Option<(String, Unfit)>>,
     /// Whether some agent has been told something about extensions, also about earlier ones.
     pub is_known: AtomicBool,
+    running: Mutex<BTreeMap<ExecutionId, Running>>,
 }
 
 #[derive(Default)]
@@ -334,6 +373,7 @@ impl Extensions {
                 access,
                 client: fetch::client(),
                 secrets,
+                folders: folder.join("extension-folders"),
             },
             host,
             runtime,
@@ -347,6 +387,7 @@ impl Extensions {
             prepared: Mutex::default(),
             unfit: Mutex::default(),
             is_known: is_known.into(),
+            running: Mutex::default(),
         };
         Self(Arc::new(inner), User::default())
     }
@@ -466,26 +507,44 @@ impl Extensions {
         let need = need
             .ok_or_else(|| format!("{name} doesn't need a secret called {secret}."))?
             .clone();
-        if let Some(server) = server.filter(|server| *server != need.server) {
-            let now = &need.server;
+        let now = need.receiver();
+        if let Some(server) = server.filter(|server| *server != now) {
             return Err(format!(
                 "{name} uses {secret} for {now} by now, and not for {server}. So nothing was saved."
             ));
         }
-        let (secrets, name) = (self.0.outside.secrets.clone(), name.to_owned());
+        let (secrets, owner) = (self.0.outside.secrets.clone(), name.to_owned());
         let saved = self
             .0
-            .block(move || secrets.set(&name, &need.name, &need.server, value.as_deref()));
+            .block(move || secrets.set(&owner, &need, value.as_deref()));
         saved
             .await
             .map_err(|error| format!("The secret couldn't be saved: {error}"))?;
+        // They still have the old one.
+        self.0.stop_running(|it| *it.extension == *name);
         self.0.host.changed();
         Ok(())
+    }
+
+    // --- Programs that keep running
+
+    /// Those of a session, in the order in which they were started.
+    pub fn running(&self, session: SessionId) -> Vec<Running> {
+        let running = self.0.running();
+        let of_session = running.values().filter(|it| it.session == session);
+        of_session.cloned().collect()
+    }
+
+    /// Ends those of a session, or of all of them. If an extension needs one again, it starts it again.
+    pub fn stop_running(&self, session: Option<SessionId>) {
+        self.0
+            .stop_running(|it| session.is_none_or(|session| it.session == session));
     }
 
     /// The session has been deleted. Blocks for some milliseconds.
     pub fn forget_session(&self, session: SessionId) {
         self.0.close_panels(session);
+        self.stop_running(Some(session));
         if let Err(error) = self.0.store.forget_session(session) {
             tracing::warn!(%session, %error, "extensions couldn't forget a session");
         }
@@ -856,6 +915,52 @@ impl Inner {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn running(&self) -> MutexGuard<'_, BTreeMap<ExecutionId, Running>> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Shows the user that this runs, until it [has ended](Self::has_ended).
+    pub fn list_running(&self, running: Running) {
+        let (id, session, program) = (running.id, running.session, running.program.clone());
+        self.running().insert(id, running);
+        self.host.running_changed(session);
+        // Nobody could take it out again before it was there.
+        if program.end().is_some() {
+            self.has_ended(id);
+        }
+    }
+
+    pub fn has_ended(&self, id: ExecutionId) {
+        let gone = self.running().remove(&id);
+        if let Some(gone) = gone {
+            self.host.running_changed(gone.session);
+        }
+    }
+
+    /// The same program for the same session, if it was told to end and hasn't yet.
+    pub fn ending(
+        &self,
+        asking: &Asking,
+        command: &wishes::Command,
+        folder: &Path,
+    ) -> Option<Running> {
+        let running = self.running();
+        let is_it = |it: &&Running| {
+            (&it.extension, it.session) == (&asking.extension, asking.session)
+                && (&it.command, &*it.folder) == (command, folder)
+                && !it.program.is_going()
+        };
+        running.values().find(is_it).cloned()
+    }
+
+    fn stop_running(&self, is_it: impl Fn(&Running) -> bool) {
+        let running = self.running();
+        running
+            .values()
+            .filter(|it| is_it(it))
+            .for_each(Running::stop);
+    }
+
     /// Runs something that waits for the disk or for a program.
     pub async fn block<T: Send + 'static>(&self, act: impl FnOnce() -> T + Send + 'static) -> T {
         match self.runtime.spawn_blocking(act).await {
@@ -877,10 +982,7 @@ impl Inner {
     fn list(&self) -> Vec<Listed> {
         let state = self.state();
         let listed = state.entries.iter().map(|(name, entry)| {
-            let known = self.outside.secrets.names(name);
-            let is_missing = |secret: &(String, String)| !known.contains(secret);
-            let secrets = entry.version.manifest.needs.secrets.iter();
-            let secrets = secrets.map(|need| (need.name.clone(), need.server.clone()));
+            let secrets = &entry.version.manifest.needs.secrets;
             Listed {
                 manifest: Manifest::clone(&entry.version.manifest),
                 version: entry.version.number,
@@ -893,7 +995,7 @@ impl Inner {
                 created: entry.created.0,
                 author: entry.author.clone(),
                 setback: entry.setback.clone(),
-                missing_secrets: secrets.filter(is_missing).map(|(name, _)| name).collect(),
+                missing_secrets: self.outside.secrets.missing(name, secrets),
             }
         });
         listed.collect()
@@ -1517,6 +1619,12 @@ impl Inner {
         });
         removed.await.map_err(|error| error.to_string())?;
         self.reload(name).await;
+        // Its programs may still be in there for a moment.
+        self.stop_running(|it| *it.extension == *name);
+        let (inner, gone) = (self.clone(), name.to_owned());
+        self.runtime.spawn_blocking(move || {
+            inner.outside.remove_folder(&gone);
+        });
         Ok(())
     }
 
@@ -1779,6 +1887,7 @@ fn show_command(key: &PanelKey, watched: &Watched, version: &Version) -> Command
 fn asking(version: &Version, place: &Place, may_change: bool) -> Asking {
     Asking {
         extension: version.name.clone(),
+        session: place.session,
         needs: Arc::new(Needs::clone(&version.manifest.needs)),
         folder: place.folder.clone(),
         is_far: place.is_far,

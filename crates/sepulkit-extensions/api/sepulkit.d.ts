@@ -112,8 +112,55 @@ declare module "sepulkit" {
     run(
       program: string,
       args?: readonly string[],
-      options?: { input?: string; seconds?: number },
+      options?: { input?: string; seconds?: number; env?: Record<string, string> },
     ): Promise<{ exitCode: number; stdout: string; stderr: string }>;
+    /**
+     * The same for one that keeps running, such as a language server or the shell of a database. If this
+     * session already has it with the same arguments, you get that one. So just call this wherever you
+     * need it.
+     *
+     * One tool, click or `refresh` uses it at a time, from its first `write` or read until its own end,
+     * and the others wait. If the user stops that one, the program ends, too. It also ends when nobody
+     * has used it for `minutes`, 10 if you leave it out, with the session, and with a new version.
+     */
+    start(
+      program: string,
+      args?: readonly string[],
+      options?: {
+        /** Runs each time that it was really started, for example for a handshake. */
+        begin?: (program: Program) => unknown;
+        minutes?: number;
+        env?: Record<string, string>;
+        /**
+         * Starts it in a folder of this extension instead of the session's. For `npx` and the like, which
+         * would rather run what they find in the project.
+         */
+        ownFolder?: boolean;
+      },
+    ): Promise<Program>;
+  }
+
+  /** A program that keeps running. */
+  export interface Program {
+    /** Most programs wait for the end of the line, which is `\n`. */
+    write(text: string): Promise<void>;
+    /**
+     * The next line that it writes. Fails if it has ended. If there's none for `seconds`, it's stopped,
+     * and this fails. That's 60 if you leave it out, and 600 at most.
+     */
+    readLine(options?: { seconds?: number }): Promise<string>;
+    /**
+     * All that it has written since, which may end in the middle of a line. If that's nothing, this waits
+     * for `seconds`, 0 if you leave it out.
+     */
+    read(options?: { seconds?: number }): Promise<string>;
+    stop(): Promise<void>;
+    /** Only once it has ended and you've read everything. -1 if it was stopped. */
+    readonly exitCode: number | undefined;
+    /** The end of what it has written there. */
+    readonly stderr: string;
+    /** Where it was started. */
+    readonly folder: string;
   }
 
   //# panel hook
@@ -137,9 +184,16 @@ declare module "sepulkit" {
   export interface Needs {
     /** Servers for `fetch`: `{ "api.github.com": "Reads the state of the checks" }`. */
     network?: Record<string, string>;
-    /** Keys and passwords, see `secret`. The user enters them. Each is only for one server. */
-    secrets?: Record<string, { server: string; why: string }>;
-    /** Programs for `session.run`: `{ git: "Finds out what has changed" }`. */
+    /**
+     * Keys and passwords. The user enters them. Each is only for one server, see `secret`, or for one of
+     * the `programs`, which has it as an environment variable.
+     */
+    secrets?: Record<string, { server: string; why: string } | { program: string; why: string }>;
+    /**
+     * For `session.run` and `start`: `{ git: "Finds out what has changed" }` allows any arguments, and
+     * `{ "git log -20": "..." }` only these, which is easier to agree to. What's in `env` comes first, as
+     * in `DEBUG=1 node server.js`.
+     */
     programs?: Record<string, string>;
     /** Folders such as `~/notes`. `.` is the one of the session. */
     folders?: Record<string, { access: "read" | "write"; why: string }>;
@@ -209,9 +263,10 @@ declare module "sepulkit" {
   /**
    * `view` is what the user sees of it, also later, for example a chart. Only links in there can be
    * clicked, and a list has its first 100 rows. If the agent calls the tool again in the same turn,
-   * only the newest `view` is open. The agent just gets the text.
+   * only the newest `view` is open. The agent just gets the text and the `images`, which the user sees,
+   * too. They're in Base64, and there can be four.
    */
-  export type Result = string | { text: string; view?: Node };
+  export type Result = string | { text: string; view?: Node; images?: readonly string[] };
 
   export interface Progress {
     /** Tells the user how far it is. */
@@ -603,8 +658,16 @@ declare module "sepulkit" {
         url: string,
         answer: Answer | ((request: { method: string; body?: string }) => Answer),
       ): void;
-      /** What a command such as `git status --short` returns. */
+      /**
+       * What a command such as `git status --short` returns. The name of a program stands for all of
+       * its other commands.
+       */
       run(command: string, result: { exitCode?: number; stdout?: string; stderr?: string }): void;
+      /**
+       * The same for `session.start`: what it answers to each text that's written to it. Or a text that
+       * it writes before it ends.
+       */
+      start(command: string, answer: string | ((text: string) => string | void)): void;
       /** What `costs` has to choose from. Without `cacheCredits`, that's 0, and `isEstimate` is false. */
       costs?: (Omit<Cost, "cacheCredits" | "isEstimate"> &
         Partial<Pick<Cost, "cacheCredits" | "isEstimate">>)[];
@@ -706,10 +769,13 @@ declare module "sepulkit" {
 }
 
 //# tool panel hook
-/** Only reaches the servers in `needs.network`. Has 30 seconds and up to 10 MB for the answer. */
+/**
+ * Only reaches the servers in `needs.network`. The answer has up to 10 MB and `seconds` of time, 30 if
+ * you leave it out, and 600 at most.
+ */
 declare function fetch(
   url: string,
-  options?: { method?: string; headers?: Record<string, string>; body?: string },
+  options?: { method?: string; headers?: Record<string, string>; body?: string; seconds?: number },
 ): Promise<{
   /** Whether the status is from 200 to 299. */
   readonly ok: boolean;

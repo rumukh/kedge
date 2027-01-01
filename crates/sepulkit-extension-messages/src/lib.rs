@@ -16,6 +16,7 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 
+pub mod command_line;
 pub mod keys;
 mod listed;
 mod manifest;
@@ -94,6 +95,8 @@ pub struct Problem {
 pub type WorkId = u64;
 /// Names something that an extension wants from the host. The engine chooses them.
 pub type WishId = u64;
+/// Names a program that keeps running. The host chooses them.
+pub type ProgramId = u64;
 
 /// To the engine. It has its own way to read them.
 #[derive(Debug, Serialize)]
@@ -237,6 +240,9 @@ pub struct Outcome {
     /// A tree to draw.
     #[serde(default)]
     pub view: Option<Box<RawValue>>,
+    /// For the agent, each in Base64.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 /// Something that the user did in a panel. It names a part of the panel by its ID. If that's gone
@@ -398,6 +404,7 @@ pub enum Want {
         method: String,
         headers: BTreeMap<String, String>,
         body: Option<String>,
+        seconds: Option<f64>,
     },
     ReadFile {
         path: String,
@@ -413,8 +420,34 @@ pub enum Want {
     Run {
         program: String,
         args: Vec<String>,
+        env: BTreeMap<String, String>,
         input: Option<String>,
         seconds: Option<f64>,
+    },
+    /// A program that keeps running. If it does already for this session, it's that one. The answer has
+    /// its `id`, whether it `isNew`, and its `folder`.
+    Start {
+        program: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+        /// It starts in the folder that the extension has for that, and not in the one of the session.
+        own_folder: bool,
+        /// It ends when nobody has used it for so long.
+        minutes: Option<f64>,
+    },
+    /// Gives it something to read.
+    Write {
+        id: ProgramId,
+        text: String,
+    },
+    /// The next line that it writes, or all that it has written since. The answer is [`Heard`].
+    Read {
+        id: ProgramId,
+        line: bool,
+        seconds: Option<f64>,
+    },
+    Stop {
+        id: ProgramId,
     },
     /// What agents have cost in the last days. The answer is a list with `time`, `model`, `credits`,
     /// `project` and `session`, the newest first.
@@ -428,6 +461,21 @@ pub enum Want {
     Prompt {
         text: String,
     },
+}
+
+/// What comes of [`Want::Read`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Heard {
+    pub text: String,
+    /// Only once it has ended and everything was read. -1 if it was stopped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// The end of its errors.
+    pub stderr: String,
+    /// Somebody wants a line, and there won't be one any more. This says why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 impl Want {

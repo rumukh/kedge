@@ -845,11 +845,12 @@ impl SessionExtra {
     }
 }
 
-/// A command that goes on although its call has returned.
+/// A command that goes on although its call has returned, or a program that an [extension](Self::extension)
+/// keeps running.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InBackground {
-    /// The one of its call.
+    /// The one of its call, if it's from one.
     pub id: String,
     pub kind: BackgroundKind,
     /// Its first line, or as much of it as fits.
@@ -872,6 +873,10 @@ pub struct InBackground {
     /// Missing as long as it's running. After that, it's only here until the agent knows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<BackgroundEnd>,
+    /// The one that has started it. It goes on with it when somebody uses it the next time, and then it starts
+    /// it again if somebody has stopped it. The agent doesn't hear of its end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

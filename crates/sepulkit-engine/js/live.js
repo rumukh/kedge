@@ -278,6 +278,19 @@ const isIn = (path, [folder, { access }], isWrite) => {
   return folder === "." ? !isAbsolute : path.replaceAll("\\", "/").startsWith(folder.replaceAll("\\", "/"));
 };
 
+/** The words of a command, with its variables first. */
+const wordsOf = ({ program, args, env = {} }) => {
+  const names = Object.keys(env).sort();
+  return [...names.map((name) => `${name}=${env[name]}`), program, ...args];
+};
+
+/** A command as it's written in `needs.programs`. The host does the same, see `command_line.rs`. */
+export const commandLine = (want) =>
+  wordsOf(want).map((word) => (word === "" || word.includes(" ") ? `"${word}"` : word)).join(" ");
+
+/** Whether somebody could read it there. */
+export const isReadable = (want) => !wordsOf(want).some((word) => /["`\p{Cc}]/u.test(word));
+
 /**
  * Says what's missing in `needs`. The host checks it again, but tests run without a host, and
  * that's when the author should hear about it.
@@ -300,12 +313,18 @@ function checkNeeds(want) {
         const example = `{ ${name}: { server: ${stringify(server)}, why: "..." } }`;
         fail(`\`needs.secrets\` doesn't have ${name}.`, example);
       }
-      if (!isServer(server, known.server)) {
-        throw new Error(`The secret ${name} is for ${known.server}, so ${server} can't get it.`);
+      if (!isServer(server, known.server ?? "")) {
+        const receiver = known.server ?? known.program;
+        throw new Error(`The secret ${name} is for ${receiver}, so ${server} can't get it.`);
       }
     }
-  } else if (want.want === "run" && !(program in programs)) {
-    fail(`\`needs.programs\` doesn't have ${program}.`, `{ ${stringify(program)}: "..." }`);
+  } else if (want.want === "run" || want.want === "start") {
+    const line = commandLine(want);
+    if (Object.hasOwn(programs, program) || Object.hasOwn(programs, line)) return;
+    const isWhole = line !== program && isReadable(want);
+    const only = isWhole ? `{ ${stringify(line)}: "..." } for only this, or ` : "";
+    const example = `${only}{ ${stringify(program)}: "..." } for any arguments`;
+    fail(`\`needs.programs\` doesn't have ${program}.`, example);
   } else if (want.want === "writeFile" && !Object.entries(folders).some((it) => isIn(path, it, true))) {
     fail(
       `\`needs.folders\` has no folder where ${path} could be written.`,
@@ -383,6 +402,62 @@ export const costs = async ({ days } = {}) => {
 /** The host recognises this and puts in the real one. */
 export const secret = (name) => `{{secret:${name}}}`;
 
+const textsOf = (record = {}) =>
+  Object.fromEntries(Object.entries(record).map(([name, value]) => [name, clean(value)]));
+
+/** A program that keeps running. The host makes sure that only one piece of work uses it at a time. */
+function programFor({ id, folder }) {
+  let heard = { stderr: "" };
+  const read = async (line, { seconds } = {}) => {
+    const { stack } = new Error();
+    heard = await wish({ want: "read", id, line, seconds });
+    if (heard.problem === undefined) return heard.text;
+    const error = new Error(heard.problem);
+    error.stack = stack;
+    error.isFromSepulkit = true;
+    throw error;
+  };
+  return {
+    folder,
+    write: async (text) => {
+      await wish({ want: "write", id, text: clean(text) });
+    },
+    readLine: (options) => read(true, options),
+    read: (options) => read(false, options),
+    stop: async () => {
+      await wish({ want: "stop", id });
+      heard = { ...heard, exitCode: heard.exitCode ?? -1 };
+    },
+    get exitCode() {
+      return heard.exitCode;
+    },
+    get stderr() {
+      return heard.stderr;
+    },
+  };
+}
+
+async function startProgram(program, args, { begin, minutes, env, ownFolder } = {}) {
+  const started = await wish({
+    want: "start",
+    program: String(program),
+    args: args.map(String),
+    env: textsOf(env),
+    ownFolder: Boolean(ownFolder),
+    minutes,
+  });
+  const running = programFor(started);
+  if (!started.isNew || !begin) return running;
+  try {
+    await begin(running);
+  } catch (error) {
+    // The next one shouldn't get a program that isn't ready.
+    await running.stop().catch(() => {});
+    throw error;
+  }
+  return running;
+}
+
 const sessionFor = ({ id, folder }) => ({
   id,
   folder,
@@ -391,8 +466,16 @@ const sessionFor = ({ id, folder }) => ({
     await wish({ want: "writeFile", path: String(path), text: clean(text) });
   },
   findFiles: async (pattern) => wish({ want: "findFiles", pattern: String(pattern) }),
-  run: async (program, args = [], { input, seconds } = {}) =>
-    wish({ want: "run", program: String(program), args: args.map(String), input, seconds }),
+  run: async (program, args = [], { input, seconds, env } = {}) =>
+    wish({
+      want: "run",
+      program: String(program),
+      args: args.map(String),
+      env: textsOf(env),
+      input,
+      seconds,
+    }),
+  start: async (program, args = [], options) => startProgram(program, args, options),
 });
 
 const prompt = (text) => tell({ want: "prompt", text: clean(text) });
@@ -474,10 +557,14 @@ export function outcomeOf(result) {
   if (typeof result?.text !== "string") {
     throw new TypeError(
       `The tool has returned ${asText(result)?.slice(0, 200)}. The agent needs a text, or ` +
-        `{ text, view }.`,
+        `{ text, view, images }.`,
     );
   }
-  return { text: clean(result.text), view: drawOnce(result.view) };
+  const { text, view, images = [] } = result;
+  if (!Array.isArray(images) || images.some((image) => typeof image !== "string")) {
+    throw new TypeError("`images` of a result is an array of texts, each an image in Base64.");
+  }
+  return { text: clean(text), view: drawOnce(view), images: images.length > 0 ? images : undefined };
 }
 
 const textOrNothing = (value) => {
@@ -655,7 +742,11 @@ export function finish() {
 }
 
 /** An error that no code has caught. */
-export const noteLost = (error) => void lost.push(error);
+export function noteLost(error) {
+  // Something is missing in here then, and nobody knows what.
+  if (isOutOfMemory(error)) fatal = { error };
+  lost.push(error);
+}
 
 export const takeLost = () => {
   const errors = lost;
