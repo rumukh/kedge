@@ -459,9 +459,10 @@ fn append(
                 used: Used::default(),
             });
         }
-        // What a command of an earlier turn has used counts for that one.
+        // What a command of an earlier turn has used counts for that one. And a request that was sent once more
+        // during a turn may have ended after it.
         let mut earlier = match record {
-            Record::Spent { turn: Some(id), .. } => {
+            Record::Spent { turn: Some(id), .. } | Record::Refreshed { turn: Some(id), .. } => {
                 let newest = turn.as_ref().map(|turn| turn.number);
                 let found = turn_row(db, "WHERE turns.id = ?1", [id.to_string()])?;
                 found.filter(|it| Some(it.number) != newest)
@@ -482,7 +483,8 @@ fn append(
         if let (Some(turn), Some(_)) = (turn.as_mut(), number) {
             note_turn(db, turn, *at, seq, record)?;
         }
-        if let (Some(turn), Record::Refreshed { usage, .. }) = (turn.as_mut(), record) {
+        if let (Some(turn), Record::Refreshed { usage, .. }, None) = (turn.as_mut(), record, number)
+        {
             note_kept(db, turn, usage.as_ref())?;
         }
     }
@@ -518,7 +520,8 @@ fn belongs_to_turn(record: &Record) -> bool {
             | Record::PromptRemoved { .. }
             | Record::PromptsOrdered { .. }
             | Record::BackgroundEnded { .. }
-            | Record::Refreshed { .. }
+            | Record::Refreshing { .. }
+            | Record::Refreshed { turn: None, .. }
     )
 }
 
@@ -582,7 +585,7 @@ fn note_turn(
             return Ok(());
         }
         Record::Replied { reply, .. } => reply.usage,
-        Record::RequestFailed { usage, .. } => *usage,
+        Record::RequestFailed { usage, .. } | Record::Refreshed { usage, .. } => *usage,
         Record::Spent { usage, .. } => Some(*usage),
         Record::StretchStarted(stretch) => stretch.summary,
         _ => None,

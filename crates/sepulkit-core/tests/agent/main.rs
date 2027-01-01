@@ -1294,7 +1294,7 @@ fn failed_requests_wait_longer_each_time_until_the_budget_is_used_up() {
         rig.crash();
         assert!(rig.asks_nothing());
         let at = rig.take(|action| match action {
-            Action::Wake { at } => Some(*at),
+            Action::Wake { at } => *at,
             _ => None,
         });
         let wait = at.unwrap().since(rig.now);

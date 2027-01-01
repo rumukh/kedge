@@ -49,6 +49,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         cache_key: "example".into(),
         max_output_tokens: None,
         once: false,
+        short_cache: false,
         expected: Expected::default(),
     };
     let mut reply = models.reply(request, MakeWay::default()).await?;

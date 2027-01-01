@@ -21,7 +21,7 @@ use sepulkit_link::{
 };
 use sepulkit_tests::{
     LINGER, REAL_TOOLS,
-    script::{Step, call, prompt, say},
+    script::{SHORT_CACHE, Step, call, prompt, say},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -29,7 +29,8 @@ use uuid::Uuid;
 use crate::{
     cli::{Done, end, fine, json, new_session, start},
     pair::Pair,
-    rig::{Follower, Rig, Talk, text},
+    rig::{Follower, Rig, Talk, eventually, text},
+    sessions::refreshed,
 };
 
 /// As if the agent of this session did it.
@@ -114,6 +115,55 @@ fn an_agent_hears_what_is_from_others_and_who_has_started_it() {
     // Earlier versions have saved the prompts of agents in the same way. If one comes again, it's still the same.
     let again = agent(&rig, &own, &users);
     assert_eq!(again.out, heard("Go on", ""), "{again:?}");
+}
+
+/// Nobody comes back to what another agent has started. So its server only keeps it for a short time, which costs
+/// less. But a reply can take longer than that.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_agent_has_started_is_only_kept_while_it_works() {
+    let rig = Rig::new();
+    rig.set(&json!({ "keep_cache": true }));
+    fs::write(rig.place.folder.join(SHORT_CACHE), "").unwrap();
+    rig.start_host();
+    let own = new_session(&rig);
+    let long = |title, step: Step| {
+        let tokens = 60_000;
+        prompt(title, &[Step { tokens, ..step }])
+    };
+    fine(&rig, &["prompt", &own, &prompt("Mine", &[say("Yes.")])]);
+    rig.hold("thought");
+    let thinks = Step {
+        held: Some("thought".into()),
+        ..say("It's fine.")
+    };
+    let mut new = rig.sepulkit(&["new", "--id", "helper", &long("Helper", thinks)]);
+    let new = start(new.env(AGENT_MARK, "1").env(SESSION_MARK, &own));
+    let is_kept = async || (refreshed(&rig) == ["Helper"]).then_some(());
+    eventually("the same request once more", is_kept).await;
+    rig.release("thought");
+    assert_eq!(end(new).out, "It's fine.\n\n");
+
+    // Afterwards, nobody keeps it, also if the user goes on there. Theirs would be sent again at once.
+    fine(&rig, &["prompt", "helper", &long("Later", say("Yes."))]);
+    let requests = rig.requests().into_iter();
+    let requests: Vec<_> = requests.map(|it| (it.title, it.short_cache)).collect();
+    let expected = [
+        ("Mine", false),
+        ("Helper", true),
+        ("Helper", true),
+        ("Later", true),
+    ];
+    assert_eq!(
+        requests,
+        expected.map(|(title, is_short)| (title.to_owned(), is_short))
+    );
+    // It's a part of what the turn has cost.
+    let mut client = rig.client().await;
+    let helper = Talk::named("helper");
+    client.open(&helper, None).await;
+    let extra = client.extra(&helper);
+    assert_eq!(extra.cost.unwrap().nanos, 60_000_000);
+    assert_eq!(extra.cost_of_keeping, None);
 }
 
 /// An agent of the Sepulkit that somebody works with tries out this one here.

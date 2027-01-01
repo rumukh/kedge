@@ -148,6 +148,8 @@ fn read_stretch(json: &str) -> Result<Stretch> {
         summary_at: Option<usize>,
         #[serde(default)]
         against: Vec<usize>,
+        #[serde(default)]
+        short_cache: bool,
         #[serde(borrow)]
         carried: &'a RawValue,
     }
@@ -171,6 +173,7 @@ fn read_stretch(json: &str) -> Result<Stretch> {
         },
         summary_at: raw.summary_at,
         against: raw.against,
+        short_cache: raw.short_cache,
         carried: strict_or_soft::<Carried>(raw.carried.get())?,
     })
 }

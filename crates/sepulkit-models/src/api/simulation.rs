@@ -223,6 +223,7 @@ impl Talk {
             cache_key: "a-session".into(),
             max_output_tokens: None,
             once: false,
+            short_cache: false,
             expected: Expected::default(),
         }
     }
@@ -278,6 +279,7 @@ fn model(api: Api, id: &str, efforts: &[Option<&str>]) -> Model {
             cache_minutes: None,
             cache_minutes_from_start: None,
             cache_renews: false,
+            short_cache_minutes: None,
             new_effort_price: None,
             cache_prices: None,
         },
@@ -289,6 +291,7 @@ fn model(api: Api, id: &str, efforts: &[Option<&str>]) -> Model {
         keeps_thoughts: true,
         input_price: None,
         output_price: None,
+        short_cache_price: None,
     }
 }
 

@@ -5,63 +5,118 @@
 //! another hour. That costs a fortieth as much, so it pays off even if the user often doesn't come
 //! back in time.
 //!
+//! The user hardly ever comes back to what another agent or an automation has started. So there, the server
+//! only has to keep it for [five minutes](super::Stretch::short_cache), and writing costs less. But a
+//! command, or a single reply, can take longer than that. So as long as the agent is at work, the last request
+//! comes once more shortly before, also if the model is still replying to it, or if the agent waits for a task in
+//! the background and goes on by itself after that. Once it's done, nobody keeps it any more. In the real
+//! conversations of a few months, that was a tenth cheaper than an hour.
+//!
 //! It's the same request to the last byte, except that it asks for only one token. So it finds
 //! everything in the cache and writes nothing. If the user has chosen another effort since then, it
 //! still has the old one, and the next real request begins with it, too.
 //!
 //! Whether it's time for that follows from the records and from the clock. An agent that was
 //! restored, or a computer that has slept, comes to the same conclusion: if it's too late, it isn't
-//! sent, because then it would pay for everything itself.
+//! sent, because then it would pay for everything itself. And it's saved before it's sent, so that after a
+//! crash or a change of hosts, it isn't sent a second time.
 
 use std::time::Duration;
 
 use super::{
     Setup, Trust,
     context::{self, Plan},
-    state::State,
+    state::{Answered, State, sent_at},
 };
-use crate::{blob::SizeOf, time::Timestamp};
+use crate::{blob::SizeOf, id::RequestId, time::Timestamp};
 
-/// After so many in a row, the user probably doesn't come back that soon.
-const MOST: u32 = 4;
-/// How many minutes before the end it's time.
-const EARLY: u32 = 3;
-/// With less than this left, in minutes, it may arrive too late.
-const RESERVE: u32 = 1;
+/// How a server keeps a conversation.
+struct Way {
+    lasts: Duration,
+    /// So long before the end, it's time.
+    early: Duration,
+    /// With less than this left, it may arrive too late.
+    reserve: Duration,
+    /// So many in a row at most.
+    most: u32,
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+impl Way {
+    fn of(state: &State) -> Option<Self> {
+        let model = &state.carried.model;
+        let times = |minutes: Option<u32>| Some(MINUTE * minutes?);
+        Some(match state.stretch.as_ref()?.short_cache {
+            true => Self {
+                lasts: times(model.short_cache_minutes)?,
+                early: MINUTE / 2,
+                reserve: MINUTE / 6,
+                // After that, it costs more than it saves.
+                most: 3,
+            },
+            false => Self {
+                lasts: times(model.cache_minutes.filter(|_| model.cache_renews))?,
+                early: MINUTE * 3,
+                reserve: MINUTE,
+                // By then, the user probably doesn't come back that soon.
+                most: 4,
+            },
+        })
+    }
+}
 
 pub(super) struct Due {
-    /// When to send the last request once more. That may be now.
+    /// When to send it once more. That may be now.
     pub at: Timestamp,
     /// When the server forgets it.
     pub end: Timestamp,
+    pub last: Answered,
 }
 
-/// `None` if it doesn't pay off, or if it's too late. For the rest, see [`context::plan`].
+/// `running` is the request that a model is replying to. `None` if it doesn't pay off, or if it's too late. For
+/// the rest, see [`context::plan`].
 pub(super) fn due(
     state: &State,
     setup: &Setup,
     trust: &Trust,
     size_of: &SizeOf,
+    running: Option<RequestId>,
     now: Timestamp,
 ) -> Option<Due> {
+    let way = Way::of(state)?;
     let carried = &state.carried;
-    let (model, keeping) = (&carried.model, &carried.keeping);
-    let minutes = model.cache_minutes.filter(|_| model.cache_renews)?;
-    let (asked, answered) = (carried.asked?, state.answered.as_ref()?);
-    let after = |minutes: u32| asked + Duration::from_secs(60 * u64::from(minutes));
-    let last = state.whom[..answered.asked].last()?;
-    let is_too_late = now > after(minutes.saturating_sub(RESERVE));
-    let has_trouble = carried.trouble.failures > 0;
-    let is_over = keeping.is_over || keeping.times >= MOST;
-    if last.model != model.model || is_too_late || has_trouble || is_over {
+    let (last, asked) = match running {
+        Some(request) => {
+            let last = Answered {
+                messages: state.history.len(),
+                asked: state.whom.len(),
+                request,
+            };
+            (last, carried.asked.max(Some(sent_at(request, now)))?)
+        }
+        None => (state.answered.clone()?, carried.asked?),
+    };
+    let before = |time| asked + way.lasts.saturating_sub(time);
+    let (at, end) = (before(way.early), asked + way.lasts);
+    let keeping = &carried.keeping;
+    let is_it = keeping.again.is_none_or(|again| again == last.request);
+    let is_over = keeping.is_over || is_it && (keeping.open.is_some() || keeping.times >= way.most);
+    let is_too_late = now > before(way.reserve);
+    // Once a request runs again, an earlier failure is over.
+    let has_trouble = running.is_none() && carried.trouble.failures > 0;
+    let model = &state.whom[..last.asked].last()?.model;
+    if *model != carried.model.model || is_too_late || has_trouble || is_over {
         return None;
     }
-    let is_long = context::size(state) >= setup.limits.kept_from;
+    let due = Due { at, end, last };
+    // This comes with each word of a reply, so it mustn't take long.
+    if running.is_some() && at > now {
+        return Some(due);
+    }
+    let is_short = state.stretch.as_ref()?.short_cache;
+    let is_long = is_short || context::size(state) >= setup.limits.kept_from;
     // Otherwise, the next request has another beginning.
     let plans = || context::plan(state, setup, trust, size_of, now);
-    let is_useful = is_long && matches!(plans(), Plan::Ask);
-    is_useful.then(|| Due {
-        at: after(minutes.saturating_sub(EARLY)),
-        end: after(minutes),
-    })
+    (is_long && matches!(plans(), Plan::Ask)).then_some(due)
 }

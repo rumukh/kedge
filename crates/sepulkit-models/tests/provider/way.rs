@@ -426,9 +426,10 @@ async fn what_it_has_cost_is_an_estimate() {
         (Api::Responses, gpt, (9_000, 8_000, 0), 1_000),
         (Api::ChatCompletions, gemini, (9_000, 8_000, 0), 1_055),
     ] {
-        for is_large in [false, true] {
+        for (is_large, short_cache) in [(false, false), (true, false), (false, true)] {
             let request = ModelRequest {
                 expected,
+                short_cache,
                 ..hello(api)
             };
             let live = Live::with(request, MORE, |access| {
@@ -444,7 +445,7 @@ async fn what_it_has_cost_is_an_estimate() {
             let events: Vec<String> = events.iter().map(|it| format!("data: {it}\n\n")).collect();
             live.send(&[&events.concat()]);
             let usage = live.ends().await.1.usage.unwrap();
-            let read = cached + 20 * (input - cached);
+            let read = cached + if short_cache { 12 } else { 20 } * (input - cached);
             let micros = match is_large {
                 false => read + 50 * output,
                 true => 2 * read + 75 * output,

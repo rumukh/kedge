@@ -228,6 +228,7 @@ impl Open {
             StateAction::ChatIsArchivedChanged(change) => {
                 self.marks.chat_archived = change.is_archived;
                 self.marks_have_changed();
+                self.look_at_keeping();
             }
             _ => return Err(unsupported().into()),
         }

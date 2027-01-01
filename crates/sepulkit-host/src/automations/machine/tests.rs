@@ -54,6 +54,7 @@ fn turn_costs(turn: PromptId, cost: u64) -> News {
         turn,
         cost,
         is_estimate: false,
+        is_late: false,
     }
 }
 
@@ -449,6 +450,7 @@ impl World {
                             turn,
                             cost,
                             is_estimate,
+                            ..
                         },
                     ..
                 } = event
@@ -3241,6 +3243,28 @@ fn the_next_host_asks_what_has_come_of_the_last_failure() {
     assert_eq!(world.one().cost_of_day(world.now), 2 * CREDIT);
 }
 
+/// Something may cost more after the turn, while the run waits or when it's over. That changes nothing about it.
+#[test]
+fn what_comes_late_only_costs_something() {
+    let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+    world.add("every hour");
+    let run = due(&mut world, "2027-01-04T13:00");
+    let late = |cost| News::Cost {
+        turn: PromptId(Uuid::from_u128(1)),
+        cost,
+        is_estimate: false,
+        is_late: true,
+    };
+    hear(&mut world, run, costs(CREDIT));
+    hear(&mut world, run, News::Given(Some(Waits::Command)));
+    hear(&mut world, run, late(2 * CREDIT));
+    assert_eq!(world.one().runs[0].waits, Some(Waits::Command));
+    hear(&mut world, run, ended(End::Completed));
+    hear(&mut world, run, late(3 * CREDIT));
+    assert_eq!(world.one().under_way().count(), 0);
+    assert_eq!(world.one().cost_of_day(world.now), 3 * CREDIT);
+}
+
 /// Two automations could start each other for ever, each time in a new session. So a run that an agent
 /// starts by hand goes back to where that one comes from, also if the user has said yes to all others.
 #[test]
@@ -3548,6 +3572,7 @@ fn an_estimate_stays_one() {
         turn: PromptId(Uuid::from_u128(1)),
         cost,
         is_estimate: true,
+        is_late: false,
     };
     hear(&mut world, b, estimate(3 * CREDIT));
     assert_eq!(state(&world), [(4, true), (3, true)]);

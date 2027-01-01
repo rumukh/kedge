@@ -119,6 +119,8 @@ pub(crate) struct Prepared {
     pub changes_effort: bool,
     /// Whether every model knows everything that's in it.
     pub plain: bool,
+    /// See [`ModelRequest::short_cache`].
+    pub short_cache: bool,
 }
 
 /// Writes a request.
@@ -158,6 +160,7 @@ pub(crate) fn prepare(input: &Input) -> Result<Prepared, ModelError> {
         strict: input.strict,
         changes_effort,
         plain: !changes_effort && !input.has_cache_options(),
+        short_cache: input.request.short_cache,
     })
 }
 

@@ -419,6 +419,9 @@ fn stretch(
         // It has just been made small, so the last break doesn't matter any more.
         carried.asked = None;
     }
+    // An hour is better than a few minutes if nobody knows how many those are.
+    let has_choice = carried.model.short_cache_minutes.is_some();
+    let is_short = carried.is_delegated == Some(true) && has_choice;
     Stretch {
         why,
         system: setup.system.clone(),
@@ -431,6 +434,7 @@ fn stretch(
         cleared_recordings: material.others.recordings,
         summary,
         summary_at: material.summary,
+        short_cache: is_short,
         carried,
     }
 }
@@ -567,8 +571,15 @@ fn limit_at(state: &State, setup: &Setup, now: Timestamp) -> u64 {
 /// cache any more. One that has just been made small doesn't count, and neither does an adopted one,
 /// which is small from the start.
 fn is_after_break(state: &State, now: Timestamp) -> bool {
-    let minutes = state.carried.model.cache_minutes.unwrap_or(HOUR);
-    is_forgotten(state, now, minutes.max(HOUR))
+    is_forgotten(state, now, cache_minutes(state).max(HOUR))
+}
+
+/// How long the server keeps this conversation after a request.
+fn cache_minutes(state: &State) -> u32 {
+    let model = &state.carried.model;
+    let is_short = state.stretch.as_ref().is_some_and(|head| head.short_cache);
+    let short = model.short_cache_minutes.filter(|_| is_short);
+    short.or(model.cache_minutes).unwrap_or(HOUR)
 }
 
 /// See [`Agent::is_cached`](super::Agent::is_cached).
@@ -577,7 +588,7 @@ pub(super) fn is_cached(state: &State, now: Timestamp) -> bool {
     let answered = state.answered.as_ref().map_or(0, |it| it.asked);
     let mut whom = state.whom[..answered].iter();
     let has_replied = whom.any(|it| it.model == model.model && it.effort == model.effort);
-    has_replied && !is_forgotten(state, now, model.cache_minutes.unwrap_or(HOUR))
+    has_replied && !is_forgotten(state, now, cache_minutes(state))
 }
 
 /// Whether the last request was sent this many minutes ago, or earlier, and the server hasn't
@@ -846,7 +857,7 @@ fn to_summarise(
     let (model, trouble) = (&state.carried.model, &state.carried.trouble);
     let was_too_much = trouble.too_long > 0 || trouble.too_large > 0;
     let is_accepted = !was_too_much && state.refused().is_none();
-    let is_cached = !is_forgotten(state, now, model.cache_minutes.unwrap_or(HOUR));
+    let is_cached = !is_forgotten(state, now, cache_minutes(state));
     let last = state.measured.as_ref();
     let last = last.filter(|_| is_accepted && is_cached);
     if let Some(last) = last.filter(|last| model.can_repeat(last)) {
