@@ -645,8 +645,9 @@ impl Seen {
             let mut edits = edits.iter();
             !edits.any(|it| it.begun <= look.ended && it.ended >= look.begun)
         };
-        // The first one only says something new if there was an edit before it.
-        let is_late = edits.first().is_some_and(|it| it.ended < first.begun);
+        // The first one only says something new if there was an edit before it. Nobody looks while an edit is at work, so
+        // it was also before it if both are in the same millisecond.
+        let is_late = edits.first().is_some_and(|it| it.ended <= first.begun);
         let seen = self.looks.iter().enumerate().skip(usize::from(!is_late));
         let seen = seen.filter(|(_, look)| is_clear(look));
         let mut events: Vec<(Timestamp, Event)> = edits

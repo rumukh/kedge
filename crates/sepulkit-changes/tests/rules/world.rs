@@ -226,9 +226,23 @@ impl<W: World> Story<W> {
     // What the agent does, or another one.
 
     pub fn edit(&mut self, name: &str, lines: &[&str]) -> &mut Self {
-        self.edit_by(None, name, |story| {
+        self.edit_at_once(name, lines).wait()
+    }
+
+    /// Whatever follows comes in the same millisecond.
+    pub fn edit_at_once(&mut self, name: &str, lines: &[&str]) -> &mut Self {
+        self.edit_at_once_by(None, name, |story| {
             lines.iter().for_each(|line| story.add(name, line));
         })
+    }
+
+    pub fn edit_by(
+        &mut self,
+        by: Option<&str>,
+        name: &str,
+        change: impl FnOnce(&mut Self),
+    ) -> &mut Self {
+        self.edit_at_once_by(by, name, change).wait()
     }
 
     pub fn failing_edit(&mut self, name: &str) -> &mut Self {
@@ -248,7 +262,7 @@ impl<W: World> Story<W> {
         self.restart();
     }
 
-    pub fn edit_by(
+    fn edit_at_once_by(
         &mut self,
         by: Option<&str>,
         name: &str,
@@ -287,7 +301,7 @@ impl<W: World> Story<W> {
             Some(_) => self.span().others(vec![edit], Vec::new()),
             None => self.add_edit(edit),
         }
-        self.wait()
+        self
     }
 
     /// Runs a command and looks after it.

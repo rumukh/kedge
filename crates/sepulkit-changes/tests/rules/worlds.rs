@@ -228,7 +228,7 @@ impl<W: World> Random<W> {
         self.world.wait(STEP);
     }
 
-    /// Between two things that the agent does, or its commands. Some follow each other at once.
+    /// Between two things that a command does. No program is faster than this.
     fn step(&mut self) {
         let millis = match self.dice.chance(40) {
             true => 1 + self.dice.below(3) as u64,
@@ -618,7 +618,7 @@ impl<W: World> Random<W> {
             };
             if self.dice.chance(40) {
                 // The next one is from the same reply, so there's no time to look.
-                self.world.wait(1 + self.dice.below(3) as u64);
+                self.world.wait(self.dice.below(4) as u64);
                 continue;
             }
             if is_command {

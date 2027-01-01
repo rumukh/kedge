@@ -152,6 +152,14 @@ pub fn tell<W: World>(new: &(dyn Fn(bool) -> W + Sync), with_restarts: bool) -> 
         "1 file changed +1 −0 · then `cargo test` passed",
     );
     told.story(
+        "An edit stops the first look, and the next one begins in the same millisecond",
+        move || {
+            let mut story = in_a_hurry();
+            story.edit_at_once(LIB, &["a"]).look().end()
+        },
+        "1 file changed +1 −0 · no check seen",
+    );
+    told.story(
         "Somebody changes a file after such a test",
         move || {
             let mut story = in_a_hurry();
