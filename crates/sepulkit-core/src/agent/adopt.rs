@@ -236,8 +236,8 @@ impl<'a> Adoption<'a> {
             } => {
                 // More than this never has room, and people paste megabytes.
                 let longest = usize::try_from(self.whole / 5 * 7 / 3).unwrap_or(usize::MAX);
-                let command = words::get_said(turn, turn);
-                cut_parts(&mut message.parts, longest, Some(&command));
+                let how = words::read_prompt(turn);
+                cut_parts(&mut message.parts, longest, Some(&how));
                 let message = Arc::new(Message::User(message));
                 self.older.push(message.clone());
                 self.hear(message, turn, at);

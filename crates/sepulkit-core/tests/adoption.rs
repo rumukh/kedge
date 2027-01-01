@@ -358,20 +358,23 @@ fn everything_fits_in_the_budget() {
             .position(|line| line.contains("began in Theirs"));
         let about = about.unwrap();
         assert!(sent[about].contains("too long"));
-        // There are too many, so only the first ones and the last ones are there.
-        assert!(sent[0].starts_with("User: Prompt 0."));
         let (prompts, notes): (Vec<_>, Vec<_>) = sent[..about]
             .iter()
             .partition(|line| line.starts_with("User: Prompt"));
+        assert!(prompts[0].starts_with("User: Prompt 0."));
         assert!(prompts.len() > 40, "{}", prompts.len());
-        // A large model has at least the beginning of each one.
+        // There are too many, so only the first ones and the last ones are there. But a large model has at least
+        // the beginning of each one.
         let there = sent.iter().filter(|line| line.starts_with("User: Prompt"));
-        let missing = format!(" {} others are missing.", 1_000 - there.count());
-        let is_it = match max_input_tokens {
-            1_000_000 => notes.is_empty(),
-            _ => notes.len() == 1 && notes[0].contains(&missing),
+        let expected = match 1_000 - there.count() {
+            0 => "Some of the user's next prompts are cut.".to_owned(),
+            missing => format!(" {missing} others are missing."),
         };
-        assert!(is_it, "{notes:?}{missing}");
+        assert!(
+            notes.len() == 1 && notes[0].contains(&expected),
+            "{notes:?}{expected}"
+        );
+        assert_eq!(expected.contains("cut"), max_input_tokens == 1_000_000);
         // What's in between only has the titles of the calls.
         let old = "Sepulkit: What the tools of Theirs did next:\n\n- Read a.txt";
         assert!(sent.iter().any(|line| line == old));
@@ -471,7 +474,8 @@ fn old_pastes_leave_the_last_steps_alone() {
         assert!(stretch.size() <= 240_000, "{}", stretch.size());
         let sent = readable(&stretch.history);
         assert!(sent.last().unwrap().len() > 34 * 8_000);
-        let is_shorter = |line: &&String| line.contains(" left out. To see it: sepulkit said ");
+        let is_shorter =
+            |line: &&String| line.contains(" left out. To read it, run `sepulkit said ");
         let shorter = sent.iter().filter(is_shorter);
         assert_eq!(shorter.count(), 2, "only what was pasted");
     }
@@ -694,7 +698,8 @@ fn prompts_that_say_a_lot_get_more_room() {
     let older = &sent[..about(&sent).unwrap()];
     assert!((100..150).contains(&older.len()), "{}", older.len());
     assert_eq!(whole(older), 0);
-    let shortest = older.iter().map(String::len).min();
+    let prompts = older.iter().filter(|line| line.starts_with("User: "));
+    let shortest = prompts.map(String::len).min();
     assert!(shortest > Some(600), "{shortest:?}");
 }
 

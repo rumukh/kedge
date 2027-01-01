@@ -19,8 +19,8 @@ fn newest_stretch(rig: &Rig, session: &str) -> String {
 
 /// What the command prints that's in this text, if an agent of the session runs it.
 fn run(rig: &Rig, session: &str, text: &str) -> Done {
-    let (_, command) = text.split_once("To see it: sepulkit ").unwrap();
-    let (command, _) = command.split_once(" …]").unwrap();
+    let (_, command) = text.split_once("To read it, run `sepulkit ").unwrap();
+    let (command, _) = command.split_once("` in your shell …]").unwrap();
     let words: Vec<&str> = command.split(' ').collect();
     let done = as_agent(rig, session, &words);
     assert_eq!((done.code, &*done.err), (0, ""), "{command}");
@@ -57,7 +57,7 @@ fn an_agent_reads_again_what_the_user_has_said() {
     let stretch = newest_stretch(&rig, &session);
     assert_eq!(
         stretch
-            .matches(" left out. To see it: sepulkit said ")
+            .matches(" left out. To read it, run `sepulkit said ")
             .count(),
         5
     );
@@ -69,7 +69,8 @@ fn an_agent_reads_again_what_the_user_has_said() {
 
     // There's a line for each. All of them together are too long for one answer of the host.
     let list = own(&["said"]);
-    assert_eq!((list.code, &*list.err), (0, ""));
+    let hint = format!("`sepulkit said {session} ID` prints all of one.\n");
+    assert!(list.code == 0 && list.err.ends_with(&hint), "{}", list.err);
     let lines = list.out.lines().map(|line| {
         let [id, moment, text] = line.splitn(3, "  ").collect::<Vec<_>>()[..] else {
             panic!("{line}");

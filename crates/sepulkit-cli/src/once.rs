@@ -912,22 +912,27 @@ async fn print_prompts(
     turns: Option<&Turns>,
     json: bool,
 ) -> Result<()> {
-    let (mut all, mut next, mut are_any) = (Vec::new(), None, false);
+    let (mut all, mut next) = (Vec::new(), None);
+    let (mut are_any, mut are_whole) = (false, true);
     loop {
         let found = said::page(link, talk, turns, next).await?;
         are_any |= !found.prompts.is_empty();
         match turns {
             _ if json => all.extend(found.prompts),
             Some(_) => print(&said::whole(&found.prompts)),
-            None => print(&said::list(&found.prompts)),
+            None => {
+                let (list, is_all) = said::list(&found.prompts);
+                are_whole &= is_all;
+                print(&list);
+            }
         }
         next = found.next;
         if next.is_none() {
             break;
         }
     }
+    let (program, session) = (link.program(), calls::in_command(talk));
     if let (Some(turns), false) = (turns, are_any) {
-        let (program, session) = (link.program(), calls::in_command(talk));
         return Err(format!(
             "This session has no turn \"{turns}\". `{program} said {session}` lists everything that somebody \
              has said."
@@ -937,6 +942,10 @@ async fn print_prompts(
         print_json(&all);
     } else if !are_any {
         Script.note("Nobody has told the agent of this session anything yet.");
+    } else if !are_whole {
+        Script.note(&format!(
+            "Long ones only have their start here. `{program} said {session} ID` prints all of one."
+        ));
     }
     Ok(())
 }

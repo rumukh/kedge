@@ -1121,7 +1121,8 @@ impl Checks {
     /// Everything that the user has said is still there, or something says how to see it.
     fn leads_to_prompts(&mut self, lines: &[String]) {
         let missing = lines.iter().find_map(|line| {
-            let (_, command) = line.split_once("run `sepulkit said ")?;
+            let (_, note) = line.split_once("[Before the user's next prompt")?;
+            let (_, command) = note.split_once("run `sepulkit said ")?;
             let turns = command.split('`').next()?;
             let (first, last) = turns.split_once("..").unwrap_or((turns, turns));
             let first = self.said.iter().position(|said| said.is_in(first));
@@ -1375,8 +1376,8 @@ impl Said {
     }
 
     fn is_cut_in(&self, line: &str) -> bool {
-        let command = line.split_once(" left out. To see it: sepulkit said ");
-        let turn = command.and_then(|(_, command)| command.split(' ').next());
+        let command = line.split_once(" left out. To read it, run `sepulkit said ");
+        let turn = command.and_then(|(_, command)| command.split('`').next());
         line.contains(self.start()) && turn.is_some_and(|turn| self.is_in(turn))
     }
 }

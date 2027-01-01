@@ -590,7 +590,7 @@ pub struct Saying {
     /// The message that has them, or the note.
     pub place: usize,
     pub origin: Origin,
-    /// It's a note: these are missing, and so are others after them.
+    /// It's a note: between this one and another one, not everything is there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing: Option<Missing>,
 }
@@ -607,8 +607,7 @@ pub struct Origin {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Missing {
-    /// How many are missing, from the first one to the last one. Between those, there may be others that
-    /// aren't.
+    /// How many are missing. Others in that time are only cut, or still whole.
     pub count: u32,
     pub last: Origin,
 }

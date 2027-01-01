@@ -456,26 +456,33 @@ pub(super) fn output_cleared(bytes: usize, others: Others, id: Option<&str>) -> 
 /// The command with which an agent finds what a call has returned.
 const OUTPUT: &str = "sepulkit output";
 
-/// The same with the ID of the call, or its end.
-pub(super) fn get_output(call: &str) -> String {
-    format!("{OUTPUT} {call}")
+/// The same for the middle of an output, with the ID of the call, or its end.
+pub(super) fn see_output(call: &str) -> String {
+    format!("To see it: {OUTPUT} {call}")
 }
 
-/// The command with which an agent finds what the user has said in a turn, or in all of them from one to another.
-/// Among thousands of turns, no two have the same end in practice.
-pub(super) fn get_said(from: PromptId, to: PromptId) -> String {
+/// How an agent gets to read again what the user has said in a turn, or in all of them from one to another. Among
+/// thousands of turns, no two have the same end in practice.
+fn read_again(from: PromptId, to: PromptId) -> String {
     let end = |turn: PromptId| turn.to_string().split_off(36 - 8);
-    match from == to {
-        true => format!("sepulkit said {}", end(from)),
-        false => format!("sepulkit said {}..{}", end(from), end(to)),
-    }
+    let turns = match from == to {
+        true => end(from),
+        false => format!("{}..{}", end(from), end(to)),
+    };
+    format!("run `sepulkit said {turns}` in your shell")
 }
 
-/// In the middle of a text. `command` shows all of it.
-pub(super) fn left_out(bytes: usize, command: Option<&str>) -> String {
+/// The same for the middle of a prompt. With the words that do for an output, GPT-6 Luna didn't see that this is
+/// where the rest of it is.
+pub(super) fn read_prompt(turn: PromptId) -> String {
+    format!("To read it, {}", read_again(turn, turn))
+}
+
+/// In the middle of a text. `how` says how to see all of it.
+pub(super) fn left_out(bytes: usize, how: Option<&str>) -> String {
     let size = size(bytes);
-    match command {
-        Some(command) => format!("\n[… {size} left out. To see it: {command} …]\n"),
+    match how {
+        Some(how) => format!("\n[… {size} left out. {how} …]\n"),
         None => format!("\n[… {size} left out to save space …]\n"),
     }
 }
@@ -512,12 +519,12 @@ pub(super) fn prompts_missing(gap: Option<&Saying>) -> String {
         return SOME_MISSING.into();
     };
     let what = told_missing(gap);
-    let command = get_said(first.turn, missing.last.turn);
-    let them = match missing.count {
-        1 => "it",
-        _ => "everything that the user has said in that time",
+    let them = match first.turn == missing.last.turn {
+        true => "it",
+        false => "everything that the user has said in that time",
     };
-    format!("[{what} To see {them}, run `{command}` in your shell.]")
+    let how = read_again(first.turn, missing.last.turn);
+    format!("[{what} To read {them}, {how}.]")
 }
 
 /// The same for somebody who can't look.
@@ -525,13 +532,17 @@ pub(super) fn told_missing(gap: Option<&Saying>) -> String {
     let Some((first, missing)) = gap.and_then(|gap| Some((gap.origin, gap.missing?))) else {
         return PROMPTS_MISSING.trim_matches(['[', ']']).into();
     };
-    let (from, to) = (first.at.minute(), missing.last.at.minute());
-    match missing.count {
-        1 => format!("Before the user's next prompt, one is missing. It's from {from} UTC."),
+    let what = match missing.count {
+        0 => "Some of the user's next prompts are cut. They were".to_owned(),
+        1 => "Before the user's next prompt, one is missing. It was".to_owned(),
         count => format!(
-            "Before the user's next prompts and between them, {count} others are missing. They're from {from} to \
-             {to} UTC."
+            "Before the user's next prompts and between them, {count} others are missing. They were"
         ),
+    };
+    let (from, to) = (first.at.minute(), missing.last.at.minute());
+    match from == to {
+        true => format!("{what} written at {from} UTC."),
+        false => format!("{what} written between {from} and {to} UTC."),
     }
 }
 
@@ -539,16 +550,18 @@ pub(super) fn told_missing(gap: Option<&Saying>) -> String {
 const PROMPTS_MISSING: &str =
     "[Some of the user's prompts are missing here, because there were too many of them.]";
 
-const SOME_MISSING: &str = "[Some of the user's prompts are missing here, because there were too many of them. To \
-     read everything that they've said, run `sepulkit said` in your shell.]";
+const SOME_MISSING: &str = "[Some of the user's prompts are missing or cut here, because there were too many of \
+     them. To read everything that they've said, run `sepulkit said` in your shell.]";
 
-/// Whether this says that prompts are missing. Which ones they are is only known if it was saved, too, and earlier
-/// versions don't do that.
+/// Whether this says that prompts are missing or cut. Which ones they are is only known if it was saved, too, and
+/// earlier versions don't do that.
 pub(super) fn says_some_are_missing(note: &UserMessage) -> bool {
-    let is_it = |text: &str| {
-        [PROMPTS_MISSING, SOME_MISSING].contains(&text)
-            || text.starts_with("[Before the user's next prompt")
-    };
+    const STARTS: [&str; 3] = [
+        "[Some of the user's prompts are missing",
+        "[Some of the user's next prompts are cut",
+        "[Before the user's next prompt",
+    ];
+    let is_it = |text: &str| STARTS.iter().any(|start| text.starts_with(start));
     note.author == Author::Sepulkit && matches!(&note.parts[..], [Part::Text(text)] if is_it(text))
 }
 
@@ -842,7 +855,7 @@ mod tests {
                 last: origin(count),
             }),
         };
-        for gap in [None, Some(gap(1)), Some(gap(2))] {
+        for gap in [None, Some(gap(0)), Some(gap(1)), Some(gap(2))] {
             let text = prompts_missing(gap.as_ref());
             assert!(says_some_are_missing(&note(text.clone())), "{text}");
         }

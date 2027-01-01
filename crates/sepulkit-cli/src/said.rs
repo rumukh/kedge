@@ -77,11 +77,14 @@ fn with_short_names(text: &str) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
-/// A line for each: the end of the ID of its turn, when it was, and how it begins.
-pub fn list(prompts: &[FoundPrompt]) -> String {
+/// A line for each: the end of the ID of its turn, when it was, and how it begins. Also says whether that's all of
+/// each one.
+pub fn list(prompts: &[FoundPrompt]) -> (String, bool) {
+    let mut are_whole = true;
     let lines = prompts.iter().map(|prompt| {
         let words: Vec<&str> = prompt.text.split_whitespace().collect();
         let text = words.join(" ");
+        are_whole &= text.chars().count() <= LONGEST;
         let text = safe::short(&text, LONGEST);
         let about = match (prompt.by, &prompt.call) {
             (SaidBy::User, None) => String::new(),
@@ -89,7 +92,7 @@ pub fn list(prompts: &[FoundPrompt]) -> String {
         };
         format!("{}  {about}{text}\n", when(prompt))
     });
-    lines.collect()
+    (lines.collect(), are_whole)
 }
 
 /// All of each one, with a line above it and an empty one below.
@@ -166,7 +169,9 @@ mod tests {
             prompt(SaidBy::User, call, "Never do that."),
             prompt(SaidBy::User, None, &"é".repeat(300)),
         ];
-        let list = list(&prompts);
+        assert!(list(&prompts[..3]).1);
+        let (list, are_whole) = list(&prompts);
+        assert!(!are_whole);
         let lines: Vec<&str> = list.lines().collect();
         assert_eq!(
             lines[..3],

@@ -947,7 +947,7 @@ pub(super) fn cut(
     // Even if there's no room at all, for example because the system prompt is huge, this helps.
     let mut longest = longest.max(SHORTEST_CUT);
     let ends = Ends::of_calls(&history);
-    let of_user: Vec<_> = history.iter().map(|it| sayings.command(it)).collect();
+    let of_user: Vec<_> = history.iter().map(|it| sayings.how_to_read(it)).collect();
     while tokens(&history) > room && longest >= SHORTEST_CUT {
         for (message, of_user) in history.iter_mut().zip(&of_user) {
             let parts = match &**message {
@@ -959,15 +959,15 @@ pub(super) fn cut(
             if !parts.iter().any(too_long) {
                 continue;
             }
-            let command = match &**message {
+            let how = match &**message {
                 Message::ToolResult(result) => {
                     let id = result.execution.map(|id| ends.of(id));
-                    id.map(|id| words::get_output(&id))
+                    id.map(|id| words::see_output(&id))
                 }
                 _ => of_user.clone(),
             };
             if let Some(parts) = Arc::make_mut(message).parts_mut() {
-                cut_parts(parts, longest, command.as_deref());
+                cut_parts(parts, longest, how.as_deref());
             }
         }
         longest /= 2;
@@ -975,12 +975,12 @@ pub(super) fn cut(
     history
 }
 
-/// `command` shows all of it.
-pub(super) fn cut_parts(parts: &mut [Part], longest: usize, command: Option<&str>) {
+/// `how` says how to see all of it.
+pub(super) fn cut_parts(parts: &mut [Part], longest: usize, how: Option<&str>) {
     for part in parts {
         let Part::Text(text) = part else { continue };
         if text.len() > longest {
-            *text = without_middle(text, longest / 2, longest / 2, command);
+            *text = without_middle(text, longest / 2, longest / 2, how);
         }
     }
 }
@@ -993,19 +993,14 @@ pub(super) fn shorten(text: &str, longest: usize) -> String {
     }
 }
 
-/// Leaves so many bytes at the start of a text and at its end. `command` shows all of it.
-pub(super) fn without_middle(
-    text: &str,
-    start: usize,
-    end: usize,
-    command: Option<&str>,
-) -> String {
+/// Leaves so many bytes at the start of a text and at its end. `how` says how to see all of it.
+pub(super) fn without_middle(text: &str, start: usize, end: usize, how: Option<&str>) -> String {
     let start = text.floor_char_boundary(start);
     let end = text.ceil_char_boundary(text.len() - end);
     // It may have been cut before.
     let known = words::find_left_out(&text[start..end]);
     let known = known.map_or(0, |(note, bytes)| bytes.saturating_sub(note.len()));
-    let note = words::left_out(end - start + known, command);
+    let note = words::left_out(end - start + known, how);
     format!("{}{note}{}", &text[..start], &text[end..])
 }
 

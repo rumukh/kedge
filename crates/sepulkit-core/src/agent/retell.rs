@@ -162,7 +162,7 @@ impl Story<'_> {
     /// What the user has said in this part of it.
     fn said(&self, places: Range<usize>) -> Said {
         let said = Said::in_history(self.history, self.against, self.sayings, words::told);
-        said.only(places).without_commands()
+        said.only(places).only_told()
     }
 }
 

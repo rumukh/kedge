@@ -476,17 +476,19 @@ fn end_of(number: u128) -> String {
     format!("{number:08x}")
 }
 
-/// How many prompts are missing if this line says that, and from which one to which one.
+/// How many prompts are missing if this line says that, and from which one to which one not all of them are whole.
 fn gap(line: &str) -> Option<(usize, RangeInclusive<u128>)> {
-    let note = line.strip_prefix("Sepulkit: [Before the user's next prompt")?;
-    let count = match note.strip_prefix("s and between them, ") {
+    let note = line.strip_prefix("Sepulkit: [")?;
+    let missing = note.strip_prefix("Before the user's next prompt");
+    let count = match missing.and_then(|note| note.strip_prefix("s and between them, ")) {
         Some(note) => note.split_once(" others are missing.")?.0.parse().unwrap(),
-        None => note.strip_prefix(", one is missing.").map(|_| 1)?,
+        None if note.starts_with("Some of the user's next prompts are cut.") => 0,
+        None => missing?.strip_prefix(", one is missing.").map(|_| 1)?,
     };
     let (_, command) = note.split_once(", run `sepulkit said ").unwrap();
     let (turns, _) = command.split_once('`').unwrap();
     let (from, to) = turns.split_once("..").unwrap_or((turns, turns));
-    assert_eq!(from == to, count == 1, "{note}");
+    assert!(from != to || count < 2, "{note}");
     let number = |end: &str| u128::from_str_radix(end, 16).unwrap();
     Some((count, number(from)..=number(to)))
 }
@@ -495,12 +497,17 @@ fn gap(line: &str) -> Option<(usize, RangeInclusive<u128>)> {
 fn trace(sent: &[String], number: u128, prompt: &str) -> Trace {
     let whole = format!("User: {prompt}");
     let start = &whole[..whole.len().min(40)];
-    let command = format!(" left out. To see it: sepulkit said {} …]", end_of(number));
+    let end = end_of(number);
+    let command = format!(" left out. To read it, run `sepulkit said {end}` in your shell …]");
     let is_cut = |line: &String| line.starts_with(start) && line.contains(&command);
     let mut gaps = sent.iter().filter_map(|line| gap(line));
     match (sent.contains(&whole), sent.iter().any(is_cut)) {
         (true, false) => Trace::Whole,
-        (false, true) => Trace::Cut,
+        (false, true) => {
+            // There's also a single command for everything that isn't whole.
+            assert!(gaps.any(|(_, turns)| turns.contains(&number)), "{number}");
+            Trace::Cut
+        }
         (false, false) if gaps.any(|(_, turns)| turns.contains(&number)) => Trace::Missing,
         traces => panic!("{traces:?} for {number}: {prompt}"),
     }
@@ -715,6 +722,34 @@ fn what_is_cut_twice_still_leads_to_all_of_it() {
     assert!(sizes[0] > 2 * sizes[1], "{sizes:?}");
 }
 
+/// What there is if nobody knows which prompts aren't whole.
+const SOME: &str = "Sepulkit: [Some of the user's prompts are missing or cut here, because there were too many of \
+    them. To read everything that they've said, run `sepulkit said` in your shell.]";
+
+/// Turns the last stretch into one that an earlier version would have written.
+fn make_old(rig: &mut Rig, note: &str) {
+    let is_stretch = |line: &&mut String| line.contains("\"stretch_started\":");
+    let line = rig.log.iter_mut().rfind(is_stretch).unwrap();
+    let mut entry: serde_json::Value = serde_json::from_str(line).unwrap();
+    let stretch = &mut entry["record"]["stretch_started"];
+    stretch.as_object_mut().unwrap().remove("sayings").unwrap();
+    for message in stretch["history"].as_array_mut().unwrap() {
+        let Some(text) = message.pointer_mut("/user/parts/0/text") else {
+            continue;
+        };
+        let mut old = text.as_str().unwrap().to_owned();
+        if old.starts_with('[') && old.contains("run `sepulkit said ") {
+            old = note.into();
+        }
+        while let Some((start, end)) = old.split_once(" left out. To read it, run ") {
+            let (_, end) = end.split_once(" …]").unwrap();
+            old = format!("{start} left out to save space …]{end}");
+        }
+        *text = old.into();
+    }
+    *line = entry.to_string();
+}
+
 /// A stretch of an earlier version doesn't say where the prompts in it come from. So nobody can say which ones
 /// are missing later, but there's still a command that shows all of them.
 #[test]
@@ -741,29 +776,39 @@ fn old_conversations_have_a_trace_too() {
     let sent = talk(&mut rig);
     assert!(missing(&sent) > 0);
 
-    // What an earlier version would have written.
-    for line in &mut rig.log {
-        let mut entry: serde_json::Value = serde_json::from_str(line).unwrap();
-        let Some(stretch) = entry["record"].get_mut("stretch_started") else {
-            continue;
-        };
-        stretch.as_object_mut().unwrap().remove("sayings");
-        for message in stretch["history"].as_array_mut().unwrap() {
-            let Some(text) = message.pointer_mut("/user/parts/0/text") else {
-                continue;
-            };
-            let is_gap = |text: &str| text.contains("run `sepulkit said");
-            if text.as_str().is_some_and(is_gap) {
-                *text = old.into();
-            }
-        }
-        *line = entry.to_string();
-    }
+    make_old(&mut rig, old);
     rig.crash();
     let sent = talk(&mut rig);
-    let some = "Sepulkit: [Some of the user's prompts are missing here, because there were too many of them. \
-                To read everything that they've said, run `sepulkit said` in your shell.]";
-    assert!(sent.iter().any(|line| line == some), "{sent:#?}");
+    assert!(sent.iter().any(|line| line == SOME), "{sent:#?}");
+}
+
+/// The same if it had only cut them, and didn't say anything about that.
+#[test]
+fn what_was_cut_long_ago_has_a_trace_now() {
+    let mut rig = Rig::long_talk();
+    let long = format!("Look at this: {}", "1.5 ".repeat(100_000));
+    rig.work(1, &long, Long::Replies);
+    for number in 2..=50 {
+        rig.work(number, &prompt(number), Long::Replies);
+    }
+    rig.send(Input::UseModel(tiny_model())).unwrap();
+    rig.send(say(51, "And now?", Delivery::Queue)).unwrap();
+    rig.summaries();
+    assert_eq!(trace(&readable(&rig.asking().1), 1, &long), Trace::Cut);
+    rig.says(vec![text("Good.")], StopReason::EndTurn);
+    make_old(&mut rig, "Good morning.");
+    rig.crash();
+    // A large model has room for everything that's left, so nothing has to be cut now.
+    let large = model("claude-opus-5.6");
+    rig.send(Input::UseModel(large)).unwrap();
+    for number in 52..=200 {
+        rig.work(number, &prompt(number), Long::Replies);
+    }
+    let sent = rig.next_morning(201, "And now?").sent;
+    let place = |start: &str| sent.iter().position(|line| line.starts_with(start));
+    let (note, cut) = (place(SOME), place("User: Look at this"));
+    assert!(note.is_some() && note < cut, "{note:?} {cut:?}");
+    assert!(sent[cut.unwrap()].contains(" left out to save space …]"));
 }
 
 /// Nobody waits for it forever. If that's not enough, some are missing in the last request, and it says so.

@@ -45,8 +45,8 @@ const SHORT: usize = 200;
 /// No longer text gets shorter than this. It's enough to see what it's about.
 const SHORTEST: usize = 60;
 /// More than enough for the note in the place of what's left out of a text.
-const NOTE: usize = 66;
-/// The same for the one about prompts that are missing, in tokens.
+const NOTE: usize = 88;
+/// The same for the one about everything that isn't whole, in tokens.
 const GAP: u64 = 130;
 /// A prompt of up to this many bytes may be no more than an answer.
 const LONGEST_ANSWER: usize = 200;
@@ -90,10 +90,10 @@ impl Sayings {
         }
     }
 
-    /// How to see all of this message. `None` if it isn't from the user, or if nobody knows.
-    pub fn command(&self, message: &Arc<Message>) -> Option<String> {
+    /// How to read all of this message. `None` if it isn't from the user, or if nobody knows.
+    pub fn how_to_read(&self, message: &Arc<Message>) -> Option<String> {
         let saying = self.of(message).filter(|it| it.missing.is_none());
-        saying.map(|it| words::get_said(it.origin.turn, it.origin.turn))
+        saying.map(|it| words::read_prompt(it.origin.turn))
     }
 
     /// Those that are in this history, with their places there.
@@ -117,10 +117,13 @@ impl Sayings {
 pub(super) struct Said {
     /// In their order.
     all: Vec<Item>,
+    /// It's for somebody who can't look at anything.
+    only_told: bool,
 }
 
 pub(super) enum Item {
     Said(Statement),
+    /// There's only one of these.
     Missing(Gap),
 }
 
@@ -140,15 +143,13 @@ pub(super) struct Statement {
     pub message: UserMessage,
     /// `None` if an earlier version didn't save it.
     saying: Option<Saying>,
-    /// How to see all of it, for what's cut.
-    command: Option<String>,
     /// What it answers, and the place of that.
     pub question: Option<(usize, String)>,
     /// If the user has stopped the agent after this, the place of the note about it.
     pub stopped: Option<usize>,
 }
 
-/// Words of the user that are missing.
+/// Words of the user that aren't there, or not as a whole.
 #[derive(Clone, Copy)]
 pub(super) struct Gap {
     /// The place in the history where the first ones were.
@@ -158,10 +159,11 @@ pub(super) struct Gap {
 }
 
 impl Gap {
-    fn of(statement: &Statement) -> Self {
+    /// A cut one doesn't count as missing.
+    fn of(statement: &Statement, is_missing: bool) -> Self {
         let only = |saying: Saying| Saying {
             missing: Some(Missing {
-                count: 1,
+                count: is_missing.into(),
                 last: saying.origin,
             }),
             ..saying
@@ -205,12 +207,10 @@ impl Gap {
 impl Statement {
     fn new(at: usize, parts: Vec<Part>, saying: Option<Saying>) -> Self {
         let author = Author::User;
-        let turn = saying.map(|it| it.origin.turn);
         Self {
             at,
             message: UserMessage { author, parts },
             saying,
-            command: turn.map(|turn| words::get_said(turn, turn)),
             question: None,
             stopped: None,
         }
@@ -244,10 +244,19 @@ impl Statement {
         texts.next().is_none_or(is_whole)
     }
 
-    fn shorten(&mut self, longest: usize) {
+    /// Whether something of it is left out, now or since an earlier stretch.
+    fn is_cut(&self) -> bool {
+        let is_cut =
+            |part: &Part| matches!(part, Part::Text(text) if words::find_left_out(text).is_some());
+        self.message.parts.iter().any(is_cut)
+    }
+
+    fn shorten(&mut self, longest: usize, only_told: bool) {
+        let saying = self.saying.filter(|_| !only_told);
+        let how = saying.map(|it| words::read_prompt(it.origin.turn));
         for part in &mut self.message.parts {
             if let Part::Text(text) = part {
-                cut(text, longest, self.command.as_deref());
+                cut(text, longest, how.as_deref());
             }
         }
         if let Some((_, text)) = &mut self.question {
@@ -275,8 +284,8 @@ fn left_of(length: usize, longest: usize) -> usize {
     }
 }
 
-/// Cuts a long text to this many bytes. `command` shows all of it.
-fn cut(text: &mut String, longest: usize, command: Option<&str>) {
+/// Cuts a long text to this many bytes. `how` says how to read all of it.
+fn cut(text: &mut String, longest: usize, how: Option<&str>) {
     if text.len() == left_of(text.len(), longest) {
         return;
     }
@@ -284,7 +293,7 @@ fn cut(text: &mut String, longest: usize, command: Option<&str>) {
         0..SHORT => (longest, 0),
         _ => (longest / 2, longest / 2),
     };
-    *text = without_middle(text, start, end, command);
+    *text = without_middle(text, start, end, how);
 }
 
 impl Said {
@@ -343,10 +352,12 @@ impl Said {
         self
     }
 
-    /// For somebody who can't look at anything.
-    pub fn without_commands(mut self) -> Self {
-        self.statements_mut().for_each(|it| it.command = None);
-        self
+    /// The same for somebody who can't look at anything, so nothing says how to do that.
+    pub fn only_told(self) -> Self {
+        Self {
+            only_told: true,
+            ..self
+        }
     }
 
     fn forget_automation(&mut self, id: &str) {
@@ -412,27 +423,67 @@ impl Said {
     pub fn fit(mut self, room: u64) -> Self {
         let lengths = self.statements().flat_map(Statement::lengths);
         let (mut fits, mut too_long) = (SHORTEST, lengths.max().unwrap_or(0));
-        if self.size(too_long) <= room {
+        // An earlier version has cut some without it.
+        let needs_note = self.cut().next().is_some() && self.note().is_none();
+        if self.size(too_long) + if needs_note { GAP } else { 0 } <= room {
+            self.note_what_is_cut();
             return self;
         }
+        let room = room.saturating_sub(GAP);
         self.forget_questions(room);
-        if self.size(fits) > room {
+        if self.size_of_statements(fits) > room {
             self.leave_out(room);
         }
         while fits + 1 < too_long {
             let middle = usize::midpoint(fits, too_long);
-            match self.size(middle) <= room {
+            match self.size_of_statements(middle) <= room {
                 true => fits = middle,
                 false => too_long = middle,
             }
         }
-        self.statements_mut().for_each(|it| it.shorten(fits));
+        let only_told = self.only_told;
+        self.statements_mut()
+            .for_each(|it| it.shorten(fits, only_told));
+        self.note_what_is_cut();
         self
+    }
+
+    fn size_of_statements(&self, longest: usize) -> u64 {
+        self.statements().map(|it| it.size(longest)).sum()
+    }
+
+    /// The one command in the note shows everything that isn't whole here, also what's only cut. Small models
+    /// take that one, and overlook those in the middle of old prompts. Without it, GPT-6 Luna mostly said that it
+    /// had never heard of something.
+    fn note_what_is_cut(&mut self) {
+        let cut = self.cut().map(|it| Gap::of(it, false)).reduce(Gap::with);
+        let Some(cut) = cut.filter(|_| !self.only_told) else {
+            return;
+        };
+        match self.note() {
+            Some(gap) => *gap = gap.with(cut),
+            None => {
+                let first = self.all.iter().position(|it| it.at() == cut.at);
+                self.all.insert(first.unwrap_or(0), Item::Missing(cut));
+            }
+        }
+    }
+
+    /// Those that aren't whole.
+    fn cut(&self) -> impl Iterator<Item = &Statement> {
+        self.statements().filter(|it| it.is_cut())
+    }
+
+    fn note(&mut self) -> Option<&mut Gap> {
+        self.all.iter_mut().find_map(|it| match it {
+            Item::Missing(gap) => Some(gap),
+            Item::Said(_) => None,
+        })
     }
 
     /// The user's own words are more important, so these go first, beginning with the oldest.
     fn forget_questions(&mut self, room: u64) {
-        let mut too_much = self.size(SHORTEST).saturating_sub(room);
+        let mut too_much = self.size_of_statements(SHORTEST).saturating_sub(room);
         for statement in self.statements_mut() {
             if too_much == 0 {
                 break;
@@ -456,7 +507,7 @@ impl Said {
             from_both_ends(those.map(|(place, _)| *place).collect())
         };
         let mut stays = vec![false; self.all.len()];
-        let mut size = GAP;
+        let mut size = 0;
         // Whether there's so much room for this one as well.
         let mut keeps = |place: usize, room: u64| {
             if let (Item::Said(statement), false) = (&self.all[place], stays[place]) {
@@ -478,7 +529,7 @@ impl Said {
         let (mut all, mut gap) = (Vec::with_capacity(self.all.len()), None::<(usize, Gap)>);
         for (item, stays) in mem::take(&mut self.all).into_iter().zip(stays) {
             let more = match item {
-                Item::Said(statement) if !stays => Gap::of(&statement),
+                Item::Said(statement) if !stays => Gap::of(&statement, true),
                 Item::Missing(gap) => gap,
                 said => {
                     all.push(said);
