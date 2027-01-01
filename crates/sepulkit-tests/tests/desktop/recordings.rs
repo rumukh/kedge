@@ -110,6 +110,7 @@ fn listen(app: &mut Driver, trouble: Option<Trouble>) -> Played {
     let nowhere = Nowhere {
         trouble,
         played: played.0.clone(),
+        ..Nowhere::default()
     };
     app.window(|_, cx| cx.set_global(nowhere));
     played

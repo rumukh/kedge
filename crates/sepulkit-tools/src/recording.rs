@@ -143,7 +143,10 @@ fn sound(kind: Kind, bytes: &[u8]) -> Option<Sound> {
 /// For a person, it doesn't matter what models take. `None` for a film, or if it's something else.
 pub fn for_people(bytes: &[u8]) -> Option<(&'static str, Option<u64>)> {
     let kind = kind(bytes)?;
-    let media_type = kind.media_type()?;
+    let media_type = match kind {
+        Kind::Other("FLAC") => "audio/flac",
+        _ => kind.media_type()?,
+    };
     let sound = sound(kind, bytes).filter(|sound| !sound.has_pictures)?;
     Some((media_type, sound.length.map(|it| it.as_millis() as u64)))
 }
@@ -814,6 +817,15 @@ mod tests {
         let mut open = wav(&format(1, 1, 8_000, 16), b"", 16_000);
         open[40..44].copy_from_slice(&[0xff; 4]);
         assert!(note(&open).1.starts_with("Recording, 1.0 s, "));
+    }
+
+    #[test]
+    fn people_hear_more_than_models() {
+        let flac = b"fLaC\0\0\0\x22";
+        assert!(check(flac).is_err());
+        assert_eq!(for_people(flac), Some(("audio/flac", None)));
+        let film = FILES.iter().find(|(name, _)| *name == "film.mp4");
+        assert_eq!(for_people(film.unwrap().1), None);
     }
 
     #[test]

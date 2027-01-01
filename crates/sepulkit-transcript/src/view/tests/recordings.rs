@@ -132,8 +132,9 @@ fn everything_works_with_the_keyboard(cx: &mut TestAppContext) {
         }
     };
     say(&mut user, &one.source, plays(0));
-    user.wait(2_000);
-    for (key, expected) in [("right", 7), ("left", 0)] {
+    // Before that, the next press could be the same one. Nobody lets go of a key here.
+    user.wait(3_000);
+    for (key, expected) in [("right", 8), ("left", 0)] {
         user.keys(key);
         assert_eq!(play(&mut user), (one.clone(), seconds(expected)), "{key}");
     }
@@ -192,6 +193,87 @@ fn only_one_that_plays_needs_new_pictures(cx: &mut TestAppContext) {
     assert_eq!(user.count_pictures(3), 60);
     say(&mut user, &one.source, |_| State::Paused(seconds(3)));
     assert_eq!(user.count_pictures(3), 0);
+
+    // Whoever goes to another conversation pauses it, too. Nobody draws this one then.
+    say(&mut user, &one.source, |since| State::Plays {
+        at: seconds(3),
+        since,
+    });
+    let goes_on = |user: &mut User| {
+        let transcript = user.transcript.clone();
+        user.cx.update(|_, cx| transcript.read(cx).step.is_some())
+    };
+    assert!(goes_on(&mut user));
+    user.around(|frame| frame.is_hidden = true);
+    say(&mut user, &one.source, |_| State::Paused(seconds(4)));
+    assert!(!goes_on(&mut user));
+}
+
+/// The window can be narrow and the text large.
+#[gpui::test]
+fn nothing_sticks_out_of_a_narrow_line(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Make a sound");
+        chat.say("![The end of the second level](end.ogg)");
+        chat.find_recording("end.ogg", "x:/end", Some(3_756_000));
+        chat.end(10);
+    });
+    user.press("Play 0");
+    let (end, _) = play(&mut user);
+    for is_slow in [false, true] {
+        let at = seconds(97);
+        say(&mut user, &end.source, |_| match is_slow {
+            true => State::Coming { at, is_slow },
+            false => State::Paused(at),
+        });
+        let button = if is_slow { "Pause 0" } else { "Play 0" };
+        for text in [14.0, 19.0] {
+            let change = |_: &mut Window, cx: &mut App| Theme::global_mut(cx).font_size = px(text);
+            user.cx.update(change);
+            for width in [800.0, 360.0, 240.0] {
+                user.cx.simulate_resize(size(px(width), px(600.0)));
+                user.wait(20);
+                let parts = ["recording 0", button, "track 0", "time 0"];
+                let [line, button, track, time] = parts.map(|part| user.button(part).unwrap());
+                let is_right = button.right() < track.left()
+                    && track.size.width >= px(text * 2.0)
+                    && track.right() < time.left()
+                    && time.right() < line.right()
+                    && line.right() < px(width);
+                assert!(is_right, "{text} {width}: {line:?} {track:?} {time:?}");
+            }
+        }
+    }
+}
+
+/// While the agent works, others can come, and only the newest ones are there.
+#[gpui::test]
+fn a_key_never_starts_another_one_by_accident(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Compare them");
+        for number in 0..3 {
+            chat.hear(&format!("{number}.ogg"), &format!("x:/{number}"));
+        }
+    });
+    user.keys("home tab tab");
+    user.wait(100);
+    let spot = |user: &mut User| user.current().map(|(_, spot)| spot);
+    assert_eq!(spot(&mut user), Some(Spot::Recording(0)));
+    user.keys("space");
+    let (first, _) = play(&mut user);
+    assert_eq!(first.name, "0.ogg");
+    say(&mut user, &first.source, |since| State::Plays {
+        at: Duration::ZERO,
+        since,
+    });
+    user.change(|chat| _ = chat.hear("3.ogg", "x:/3"));
+    assert_eq!(spot(&mut user), Some(Spot::Toggle));
+    user.keys("space");
+    assert_eq!(user.wants(), []);
+    // It's in a row of its own now, and can be paused there.
+    user.keys("tab");
+    user.press("Pause 0");
+    assert_eq!(user.wants(), [Want::Pause]);
 }
 
 /// In a closed group of steps, only the newest ones are there.

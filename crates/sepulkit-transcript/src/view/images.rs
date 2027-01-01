@@ -43,8 +43,8 @@ pub struct Queue {
     has_any: bool,
 }
 
-/// How wide the images of a row can be.
-fn space(row: &Row, width: Pixels, palette: &Palette) -> Pixels {
+/// How wide the images and recordings of a row can be.
+pub fn space(row: &Row, width: Pixels, palette: &Palette) -> Pixels {
     let inside = inside(row, width, palette);
     match &*row.content {
         Content::Prompt(_) => inside - palette.space(BUBBLE) * 2.0,

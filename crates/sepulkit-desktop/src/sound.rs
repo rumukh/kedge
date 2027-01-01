@@ -20,6 +20,8 @@ pub struct Sound {
 /// For example `audio/ogg`, and how such a file ends.
 type Kind = (&'static str, &'static str);
 
+const MP3: Kind = ("audio/mpeg", "mp3");
+
 /// What it really is. Its name and whoever has sent it can say something else. `None` if it isn't a recording.
 fn kind(content: &[u8]) -> Option<Kind> {
     Some(match content {
@@ -42,14 +44,17 @@ fn kind(content: &[u8]) -> Option<Kind> {
         [b'f', b'L', b'a', b'C', ..] => ("audio/flac", "flac"),
         [_, _, _, _, b'f', b't', b'y', b'p', ..] => ("audio/mp4", "m4a"),
         [0x1a, 0x45, 0xdf, 0xa3, ..] => ("audio/webm", "webm"),
-        [b'I', b'D', b'3', ..] | [0xff, 0xe0..=0xff, ..] => ("audio/mpeg", "mp3"),
+        [b'I', b'D', b'3', ..] | [0xff, 0xe0..=0xff, ..] => MP3,
         _ => return None,
     })
 }
 
 impl Sound {
-    pub fn new(content: Vec<u8>) -> Option<Self> {
-        let kind = kind(&content)?;
+    /// `known` is its type if the host has looked into it. An MP3 can begin with anything, and only the host looks for
+    /// its first piece.
+    pub fn new(content: Vec<u8>, known: Option<&str>) -> Option<Self> {
+        let known = known.filter(|known| *known == MP3.0).map(|_| MP3);
+        let kind = kind(&content).or(known)?;
         let content = content.into();
         Some(Self { content, kind })
     }
@@ -126,17 +131,33 @@ mod tests {
             ("tone.mka", "webm"),
         ] {
             let content = fs::read(recordings.join(name)).unwrap();
-            assert_eq!(Sound::new(content).unwrap().ending(), ending, "{name}");
+            assert_eq!(
+                Sound::new(content, None).unwrap().ending(),
+                ending,
+                "{name}"
+            );
         }
         let wav = b"RIFF\x24\0\0\0WAVEfmt ".to_vec();
-        assert_eq!(Sound::new(wav).unwrap().ending(), "wav");
+        let other = Some("audio/mpeg");
+        assert_eq!(Sound::new(wav, other).unwrap().ending(), "wav");
         for other in [
             &b""[..],
             b"MZ\x90\0",
             b"#EXTM3U\nhttps://example.com/a.ts",
             b"<ASX>",
         ] {
-            assert!(Sound::new(other.to_vec()).is_none(), "{other:?}");
+            assert!(Sound::new(other.to_vec(), None).is_none(), "{other:?}");
+            assert!(
+                Sound::new(other.to_vec(), Some("audio/ogg")).is_none(),
+                "{other:?}"
+            );
         }
+        // Somebody has cut it out of a longer one.
+        let piece = || b"\0\0\xff\xfb".to_vec();
+        let ending = |known| Sound::new(piece(), known).map(|sound| sound.ending());
+        assert_eq!(
+            [ending(Some("audio/mpeg")), ending(None)],
+            [Some("mp3"), None]
+        );
     }
 }

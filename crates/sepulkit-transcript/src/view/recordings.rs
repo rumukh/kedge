@@ -15,6 +15,7 @@ use gpui_kit::{
 use super::{
     Transcript,
     icon::Icon,
+    images::space,
     palette::{Class, Palette},
     row::{RowView, sized},
 };
@@ -26,13 +27,21 @@ use crate::{
     words,
 };
 
-/// The button and the line beside it, the space around them, and how wide that gets, as multiples of the font's
-/// size.
+/// The button and the line beside it, the space around them and between them, and how wide that gets, as multiples of
+/// the font's size.
 const LINE: f32 = 1.7;
 const AROUND: f32 = 0.3;
+const RIGHT: f32 = 0.7;
+const BESIDE: f32 = 0.6;
+const BETWEEN: f32 = 0.8;
 const WIDEST: f32 = 32.0;
 
-/// The space between two of them.
+/// What the name and the track need together. With less than the first, the line only says where somebody is and not
+/// how long it is, and with less than the second, it has no name. Whoever has started it has seen both.
+const ENOUGH: f32 = 8.0;
+const TIGHT: f32 = 5.0;
+
+/// The space between two recordings.
 const GAP: f32 = 0.3;
 
 /// What stands for those that came before the ones that are shown.
@@ -60,6 +69,10 @@ impl Transcript {
             return;
         }
         let before = std::mem::replace(&mut self.heard, heard);
+        if !self.heard.as_ref().is_some_and(Heard::plays) {
+            // The user may be with another conversation, and then nothing else would end this.
+            self.step = None;
+        }
         let is_about = |row: &Row| {
             let mut all = before.iter().chain(&self.heard);
             all.any(|heard| heard.is_in(row.content.recordings()))
@@ -213,19 +226,22 @@ impl RowView {
             let share = at.as_secs_f32() / length.as_secs_f32();
             self.track(spot, number, share.min(1.0))
         });
+        let (times, room) = self.time(number, at, length, state, window);
         let line = div()
             .w_full()
             .h(palette.space(LINE))
             .flex()
             .items_center()
-            .gap(palette.space(0.8))
-            // Where somebody is in there says more than the end of a long name.
-            .child(name.when(track.is_some(), |name| name.max_w(relative(0.5))))
+            .gap(palette.space(BETWEEN))
             .map(|line| match track {
+                // Where somebody is in there says more than the end of a long name.
+                Some(track) if room >= palette.space(TIGHT) => {
+                    line.child(name.max_w(relative(0.5))).child(track)
+                }
                 Some(track) => line.child(track),
-                None => line.child(div().flex_1()),
+                None => line.child(name.flex_1()),
             })
-            .children(self.time(at, length, state, window));
+            .children(times);
         let small = palette.look(Class::Small);
         let said = said.map(|(words, is_problem)| {
             let words = sized(&small)
@@ -249,9 +265,9 @@ impl RowView {
             .w_full()
             .max_w(palette.space(WIDEST))
             .flex()
-            .gap(palette.space(0.6))
+            .gap(palette.space(BESIDE))
             .pl(palette.space(AROUND))
-            .pr(palette.space(0.7))
+            .pr(palette.space(RIGHT))
             .py(palette.space(AROUND))
             .rounded(palette.radius)
             .border_1()
@@ -274,19 +290,18 @@ impl RowView {
             .into_any_element()
     }
 
-    /// Where somebody is, and how long it is. That always has the same place, so nothing moves while it plays.
+    /// Where somebody is, and how long it is. That always has the same place, so nothing moves while it plays. Also
+    /// returns how much room there is for the name and the track.
     fn time(
         &self,
+        number: usize,
         at: Option<Duration>,
         length: Option<Duration>,
         state: Option<&State>,
         window: &Window,
-    ) -> Option<Div> {
-        let text = match state {
-            Some(State::Coming { is_slow: true, .. }) => "Loading…".to_owned(),
-            _ => progress(at, length),
-        };
-        let look = self.palette().look(Class::Small);
+    ) -> (Option<Div>, Pixels) {
+        let palette = self.palette();
+        let look = palette.look(Class::Small);
         let width = |text: String| {
             let run = [look.run(text.len())];
             let line = window
@@ -294,9 +309,28 @@ impl RowView {
                 .shape_line(text.into(), look.size, &run, None);
             line.width
         };
-        let longest = width(progress(length, length)).max(width(text.clone()));
-        let label = sized(&look).flex_none().w(longest.ceil());
-        (!text.is_empty()).then(|| label.flex().justify_end().child(text))
+        let show = |is_tight| {
+            let text = match state {
+                Some(State::Coming { is_slow: true, .. }) => "Loading…".to_owned(),
+                _ => progress(at, length, is_tight),
+            };
+            let end = at.and(length);
+            let longest = width(progress(end, length, is_tight)).max(width(text.clone()));
+            (text, longest)
+        };
+        let all = space(self.row(), self.width(), palette).min(palette.space(WIDEST));
+        let others = [AROUND, LINE, BESIDE, BETWEEN, BETWEEN, RIGHT].map(|it| palette.space(it));
+        let all = others.into_iter().fold(all - px(2.0), |all, it| all - it);
+        let (mut text, mut longest) = show(false);
+        if all - longest < palette.space(ENOUGH) {
+            (text, longest) = show(true);
+        }
+        let label = sized(&look)
+            .debug_selector(|| format!("time {number}"))
+            .flex_none()
+            .w(longest.ceil());
+        let label = (!text.is_empty()).then(|| label.flex().justify_end().child(text));
+        (label, all - longest)
     }
 
     /// A line from the start to the end. `share` is where somebody is in there.
@@ -326,7 +360,7 @@ impl RowView {
             .debug_selector(|| format!("track {number}"))
             .relative()
             .flex_1()
-            .min_w(palette.space(4.0))
+            .min_w(palette.space(2.0))
             .h_full()
             .flex()
             .items_center()

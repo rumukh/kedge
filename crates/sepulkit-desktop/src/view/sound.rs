@@ -6,13 +6,13 @@ use std::{
     time::Duration,
 };
 
-use futures_util::future::{Either, select};
 use gpui_kit::{
     App, AppContext as _, AsyncApp, Entity, EntityId, Global, Subscription, Task, WeakEntity,
 };
 use sepulkit_link::files::name_of_recording;
 use sepulkit_transcript::{
-    recording::{Heard, Recording, State},
+    recording::{Heard, Recording, Source, State},
+    safe,
     view::Transcript,
 };
 use tokio::sync::mpsc;
@@ -57,6 +57,7 @@ struct Current {
     playing: Option<Playing>,
     /// What comes next by itself.
     work: Task<()>,
+    _slow: Task<()>,
     _gone: Subscription,
 }
 
@@ -75,6 +76,9 @@ pub fn play(
     only_in(Some(transcript.entity_id()), cx);
     let before = cx.default_global::<Ears>().0.take().filter(is_it);
     let was_on = before.as_ref().is_some_and(|it| it.heard.is_on());
+    // An agent may have just changed it, and whoever hears it from its start wants to hear that.
+    let can_be_new = matches!(recording.source, Source::File(_)) && from.is_zero() && !was_on;
+    let before = before.filter(|_| !can_be_new);
     let (sound, length) = before.map_or((None, None), |it| (it.sound, it.heard.length));
     let length = length.or(recording.length);
     let last = length.map(|length| length.saturating_sub(LEAST));
@@ -84,30 +88,35 @@ pub fn play(
         state: State::Coming { at, is_slow: false },
         length,
     };
-    let known = sound.clone();
+    let loaded = sound.clone();
+    let kind = matches!(recording.source, Source::Kept(_)).then(|| recording.kind.clone());
+    let counted = recording.length;
     let work = cx.spawn(async move |cx| {
-        if let Some(sound) = known {
+        if let Some(sound) = loaded {
             if was_on {
                 cx.background_executor().timer(SETTLE).await;
             }
-            return follow(sound, at, cx).await;
+            return follow(sound, at, counted, cx).await;
         }
         let load = cx.background_spawn(async move {
             let content = load.await?;
-            Sound::new(content).ok_or_else(|| "This isn't a recording.".to_owned())
+            let sound = Sound::new(content, kind.as_deref());
+            sound.ok_or_else(|| "This isn't a recording.".to_owned())
         });
-        let is_slow = cx.background_executor().timer(SLOW);
-        let loaded = match select(load, is_slow).await {
-            Either::Left((loaded, _)) => loaded,
-            Either::Right(((), load)) => {
-                cx.update(|cx| say(State::Coming { at, is_slow: true }, cx));
-                load.await
-            }
-        };
-        match loaded {
-            Ok(sound) => follow(sound, at, cx).await,
+        match load.await {
+            Ok(sound) => follow(sound, at, counted, cx).await,
             Err(words) => cx.update(|cx| complain(words, cx)),
         }
+    });
+    // It may come from far away. And for the first one of a day, Windows itself can take a second or two.
+    let slow = cx.spawn(async move |cx| {
+        cx.background_executor().timer(SLOW).await;
+        cx.update(|cx| {
+            let state = current(cx).map(|current| &current.heard.state);
+            if let Some(&State::Coming { at, .. }) = state {
+                say(State::Coming { at, is_slow: true }, cx);
+            }
+        });
     });
     let gone = cx.observe_release(transcript, |_, cx| cx.default_global::<Ears>().0 = None);
     cx.default_global::<Ears>().0 = Some(Current {
@@ -117,13 +126,15 @@ pub fn play(
         sound,
         playing: None,
         work,
+        _slow: slow,
         _gone: gone,
     });
     tell(cx);
 }
 
-/// Makes it heard, until it's over. After that, it's still there for a moment.
-async fn follow(sound: Sound, from: Duration, cx: &mut AsyncApp) {
+/// Makes it heard, until it's over. After that, it's still there for a moment. `counted` is how long it is if the
+/// host knows that. It has looked at all of it, and Windows only guesses the length of some files.
+async fn follow(sound: Sound, from: Duration, counted: Option<Duration>, cx: &mut AsyncApp) {
     let (sender, mut news) = mpsc::unbounded_channel();
     let hear: Tell = Arc::new(move |it| _ = sender.send(it));
     cx.update(|cx| {
@@ -138,7 +149,7 @@ async fn follow(sound: Sound, from: Duration, cx: &mut AsyncApp) {
         match it {
             News::Plays { at, length } => cx.update(|cx| {
                 if let Some(current) = current(cx) {
-                    current.heard.length = length.or(current.heard.length);
+                    current.heard.length = counted.or(length).or(current.heard.length);
                 }
                 say(State::Plays { at, since: now }, cx);
             }),
@@ -247,7 +258,8 @@ fn say(state: State, cx: &mut App) {
 }
 
 fn complain(words: String, cx: &mut App) {
-    let is_problem = true;
+    // Some of them come from other programs and computers.
+    let (words, is_problem) = (safe::message(&words).into_owned(), true);
     rest(Some(State::Said { words, is_problem }), cx);
 }
 
@@ -278,6 +290,8 @@ fn tell(cx: &mut App) {
 pub struct Nowhere {
     /// Why nobody would.
     pub trouble: Option<Trouble>,
+    /// How long the system takes it for.
+    pub length: Option<Duration>,
     /// What was played: how many bytes it has, and where it began.
     pub played: Arc<Mutex<Vec<(usize, Duration)>>>,
 }
@@ -288,14 +302,15 @@ fn start(sound: Sound, from: Duration, length: Option<Duration>, tell: Tell, cx:
     if !cx.global::<IsTest>().0 {
         return sound::play(sound, from, tell);
     }
-    let Nowhere { trouble, played } = cx.try_global().cloned().unwrap_or_default();
-    if let Ok(mut played) = played.lock() {
+    let nowhere: Nowhere = cx.try_global().cloned().unwrap_or_default();
+    if let Ok(mut played) = nowhere.played.lock() {
         played.push((sound.content.len(), from));
     }
     let length = length.unwrap_or(Duration::from_secs(5));
     let end = cx.background_executor().timer(length.saturating_sub(from));
+    let length = nowhere.length.unwrap_or(length);
     Playing::new(cx.background_spawn(async move {
-        if let Some(trouble) = trouble {
+        if let Some(trouble) = nowhere.trouble {
             return tell(News::Failed(trouble));
         }
         let length = Some(length);
@@ -313,7 +328,7 @@ mod tests {
     };
 
     use gpui_kit::TestAppContext;
-    use sepulkit_transcript::{document::Document, recording::Source};
+    use sepulkit_transcript::{contents::Read, document::Document};
     use tokio::sync::oneshot;
 
     use super::*;
@@ -468,6 +483,40 @@ mod tests {
         assert!(!user.cx.update(|cx| is_on(cx)));
         user.wait(KEEP);
         assert!(!has_content(&mut user));
+    }
+
+    /// The agent works on it, and the user hears how it is now.
+    #[gpui_kit::test]
+    fn a_file_can_be_another_one_the_next_time(cx: &mut TestAppContext) {
+        let mut user = Listener::new(cx);
+        let kept = Source::Kept(Read::whole("x-sepulkit-content:/blob/ab", None));
+        for (source, loads) in [(Source::File("end.wav".into()), 2), (kept, 3)] {
+            user.recording.source = source;
+            for _ in 0..2 {
+                user.play(Duration::ZERO);
+                user.wait(LENGTH);
+            }
+            assert_eq!(user.loads(), loads);
+        }
+    }
+
+    /// Windows takes some MP3s for a lot shorter than they are.
+    #[gpui_kit::test]
+    fn the_host_knows_best_how_long_it_is(cx: &mut TestAppContext) {
+        let mut user = Listener::new(cx);
+        let guess = Nowhere {
+            length: Some(seconds(20)),
+            ..user.nowhere.clone()
+        };
+        user.cx.update(|cx| cx.set_global(guess));
+        for (counted, expected) in [(Some(LENGTH), LENGTH), (None, seconds(20))] {
+            user.recording.source = Source::File(format!("{counted:?}.mp3"));
+            user.recording.length = counted;
+            user.play(Duration::ZERO);
+            user.wait(seconds(1));
+            let length = |cx: &mut App| current(cx).and_then(|it| it.heard.length);
+            assert_eq!(user.cx.update(length), Some(expected));
+        }
     }
 
     /// For example because the session was deleted. Nobody could stop it then.

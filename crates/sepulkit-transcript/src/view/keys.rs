@@ -263,6 +263,10 @@ impl Transcript {
         if spots.contains(&spot) {
             return Some((key, spot));
         }
+        if matches!(spot, Spot::Recording(_)) && spots.contains(&Spot::Toggle) {
+            // It's behind that now. The key that pauses it must not start another one.
+            return Some((key, Spot::Toggle));
+        }
         if let Spot::Image(_) | Spot::Recording(_) = spot {
             // There's another one at the end.
             let kind = discriminant(&spot);

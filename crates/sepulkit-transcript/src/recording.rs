@@ -203,14 +203,14 @@ fn clock(time: Duration) -> String {
     }
 }
 
-/// Where somebody is in a recording, such as `0:41 / 2:36`. Of a short one, only its length is worth a word. It's
-/// empty if there's nothing to say.
-pub fn progress(at: Option<Duration>, length: Option<Duration>) -> String {
+/// Where somebody is in a recording, such as `0:41 / 2:36`, or only `0:41` if the place for it `is_tight`. Of a short
+/// one, only its length is worth a word. It's empty if there's nothing to say.
+pub fn progress(at: Option<Duration>, length: Option<Duration>, is_tight: bool) -> String {
     match (at, length) {
         (_, Some(length)) if length < SHORT => time(length),
         (None, Some(length)) => clock(length),
-        (Some(at), Some(length)) => format!("{} / {}", clock(at), clock(length)),
-        (Some(at), None) => clock(at),
+        (Some(at), Some(length)) if !is_tight => format!("{} / {}", clock(at), clock(length)),
+        (Some(at), _) => clock(at),
         (None, None) => String::new(),
     }
 }
@@ -273,8 +273,11 @@ mod tests {
             (seconds(3_725.0), None, "1:02:05"),
             (None, None, ""),
         ] {
-            assert_eq!(progress(at, length), expected);
+            assert_eq!(progress(at, length, false), expected);
         }
+        let tight = |at, length| progress(at, length, true);
+        assert_eq!(tight(seconds(41.2), seconds(156.9)), "0:41");
+        assert_eq!(tight(seconds(0.2), seconds(0.4)), "0.4 s");
     }
 
     #[test]

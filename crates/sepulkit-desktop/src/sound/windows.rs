@@ -22,7 +22,7 @@ use super::{News, Playing, Sound, Tell, Trouble};
 /// If a file doesn't say how long it is, Windows takes this or something larger for it.
 const ENDLESS: Duration = Duration::from_secs(30 * 24 * 3_600);
 
-/// It's quiet at once, but Windows needs a moment to let go of everything. If this thread is gone by then, some
+/// It's quiet at once, but Windows needs a moment to let go of everything. If its player is gone by then, older
 /// versions never do.
 const GOODBYE: Duration = Duration::from_millis(300);
 
@@ -38,11 +38,7 @@ pub fn play(sound: Sound, from: Duration, tell: Tell) -> Playing {
         let player = Player::new(&sound, from, &heard);
         drop(sound);
         match player {
-            Ok(player) => {
-                let _ = is_over.recv();
-                drop(player);
-                thread::sleep(GOODBYE);
-            }
+            Ok(_player) => _ = is_over.recv(),
             Err(error) => heard(News::Failed(trouble(error.code(), error.message()))),
         }
     };
@@ -137,6 +133,7 @@ impl Drop for Player {
         let _ = self.player.Close();
         let _ = self.source.Close();
         let _ = self.stream.Close();
+        thread::sleep(GOODBYE);
     }
 }
 

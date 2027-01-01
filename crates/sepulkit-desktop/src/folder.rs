@@ -342,6 +342,24 @@ mod tests {
         );
     }
 
+    /// On another device, it has nothing to do with the paths of this one.
+    #[test]
+    fn a_path_can_begin_in_the_folder() {
+        for (folder, path, expected) in [
+            (
+                r"C:\work",
+                "sounds/a b.wav",
+                "file:///C:/work/sounds/a%20b.wav",
+            ),
+            (r"C:\work", r"D:\a.wav", "file:///D:/a.wav"),
+            ("/srv/game", "sounds/a.wav", "file:///srv/game/sounds/a.wav"),
+            ("/srv/game", "/tmp/a.wav", "file:///tmp/a.wav"),
+        ] {
+            let uri = Folder::new(folder).uri_of(path);
+            assert_eq!(uri.as_deref(), Some(expected), "{path}");
+        }
+    }
+
     #[test]
     fn a_user_goes_from_folder_to_folder() {
         let windows = paths(PathStyle::Windows, r"C:\Users\me");

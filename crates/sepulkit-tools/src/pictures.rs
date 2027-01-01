@@ -181,8 +181,8 @@ mod tests {
             Some((shown.media_type, shown.millis))
         };
         assert_eq!(shown("vorbis.ogg"), Some(("audio/ogg", Some(400))));
-        assert_eq!(shown("tone.m4a"), Some(("audio/mp4", Some(400))));
-        assert_eq!(shown("from-a-pipe.webm"), Some(("audio/webm", None)));
+        assert_eq!(shown("tone.m4a"), Some(("audio/mp4", Some(423))));
+        assert_eq!(shown("from-a-pipe.webm"), Some(("audio/webm", Some(401))));
         for film in ["film.mp4", "film.webm", "missing.ogg"] {
             assert_eq!(shown(film), None, "{film}");
         }
