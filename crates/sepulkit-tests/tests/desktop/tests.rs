@@ -1961,9 +1961,20 @@ async fn change_settings(app: &mut Driver) {
     for list in ["ctrl-m", "f1"] {
         app.press(list);
         app.until_there(first).await;
+        // It stays open if the user only goes to another window. But something else can take the keys meanwhile, such as
+        // a click on a notification.
+        #[cfg(windows)]
+        if list == "f1" {
+            app.leave().await;
+            assert!(app.is_there(first));
+        }
         app.press("ctrl-,");
         app.until_dialog(true).await;
         app.until_gone(first).await;
+        #[cfg(windows)]
+        if list == "f1" {
+            app.come_back().await;
+        }
         let middle = app.window(|window, _| window.viewport_size().width) * 0.5;
         app.click_at(point(middle, px(45.0)), MouseButton::Left, 1);
         app.press("escape");

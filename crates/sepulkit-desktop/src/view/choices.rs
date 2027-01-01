@@ -1,6 +1,6 @@
 //! A list to choose from, with a search. Everything in it works with the keyboard.
 
-use std::ops::Range;
+use std::{mem, ops::Range};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -63,7 +63,9 @@ pub struct Choices {
     selected: usize,
     search: Entity<InputState>,
     scroll: UniformListScrollHandle,
-    _heard: [Subscription; 2],
+    /// Whether it had the keys in the last picture.
+    had_focus: bool,
+    _heard: Subscription,
 }
 
 impl EventEmitter<Event> for Choices {}
@@ -90,20 +92,14 @@ impl Choices {
             InputEvent::PressEnter { .. } => this.choose(cx),
             _ => {}
         });
-        // The keys go somewhere else now, for example to a dialog. If only the window isn't in front
-        // any more, that's something else.
-        let left = cx.on_focus_out(&search.focus_handle(cx), window, |this, _, window, cx| {
-            if !this.has_focus(window, cx) {
-                cx.emit(Event::Left);
-            }
-        });
         let mut choices = Self {
             all,
             rows: Vec::new(),
             selected: 0,
             search,
             scroll: UniformListScrollHandle::new(),
-            _heard: [heard, left],
+            had_focus: false,
+            _heard: heard,
         };
         choices.find(cx);
         choices
@@ -263,7 +259,13 @@ fn find(all: &[Choice], search: &str) -> Vec<Row> {
 }
 
 impl Render for Choices {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The keys go somewhere else now, for example to a dialog. GPUI only says that if the window is in front. If
+        // it isn't, that alone is no reason to close this.
+        let has_focus = self.has_focus(window, cx);
+        if mem::replace(&mut self.had_focus, has_focus) && !has_focus {
+            cx.emit(Event::Left);
+        }
         let theme = cx.theme();
         let height = cx.space(ROW) * self.rows.len().clamp(1, VISIBLE) as f32;
         let margin = cx.space(0.4);
