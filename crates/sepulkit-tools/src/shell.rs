@@ -35,7 +35,7 @@ use tokio::sync::oneshot;
 use crate::{
     AGENT_MARK, AutomationCall, CALL_MARK, IMAGES_MARK, KnownAutomations, SERVER_MARK,
     SESSION_MARK, WORK_MARK, WorkCall, ZONE_MARK, arguments, call_check,
-    checks::{self, About, Run},
+    checks::{self, About, Run, Seen},
     failure,
     irreversible::{
         Found, Situation, Start, in_time, project, read_settings, takes, why_ask, within,
@@ -981,8 +981,9 @@ impl Call {
         }
         notes += ran.about_shell.unwrap_or_default();
         let meaning = ran.meaning(&self.command, &collected.text);
-        notes += &ran.how_it_ended(meaning, command.limit.get());
-        let mut details = ran.details(meaning, took, &collected, command);
+        let inside = ran.inside(meaning, took, &collected, command);
+        notes += &ran.how_it_ended(meaning, inside.but, command.limit.get());
+        let mut details = ran.details(meaning, took, &collected, &inside.checks);
         let folder = state.folder.as_ref().unwrap_or(&self.session_folder);
         details["folder"] = json!(folder.to_string_lossy());
         add_to(&mut details, news.details);
@@ -1066,11 +1067,14 @@ fn end_of(command: &Watched, over: Over) -> ToolOutcome {
         }
     };
     let meaning = ran.meaning(command.text(), &rest.text);
+    let inside = ran.inside(meaning, took, &rest, command);
     let after = in_words(took);
     let how = match ran.end {
         End::Exited(code) => {
             let code = exit_code(code, meaning);
-            format!("has ended after {after} with exit code {code}")
+            let but = inside.but.map(|but| format!(", but {but}"));
+            let but = but.unwrap_or_default();
+            format!("has ended after {after} with exit code {code}{but}")
         }
         End::TimedOut => {
             let limit = command.limit.get().unwrap_or(took);
@@ -1080,7 +1084,7 @@ fn end_of(command: &Watched, over: Over) -> ToolOutcome {
         End::Stopped => format!("was stopped after {after}"),
     };
     let more = ran.what_else().map(|more| format!("{more}\n"));
-    let mut details = ran.details(meaning, took, &rest, command);
+    let mut details = ran.details(meaning, took, &rest, &inside.checks);
     add_to(&mut details, news.details);
     let text = format!(
         "This {how}: {name}\n{}{}{}{}",
@@ -1141,6 +1145,14 @@ fn in_words(time: Duration) -> String {
     }
 }
 
+/// What's known about single programs of a command.
+struct Inside {
+    /// The tests, lints and builds in there, and how they have gone.
+    checks: Vec<Run>,
+    /// What has failed in there, if the command hasn't.
+    but: Option<String>,
+}
+
 impl Ran {
     fn unchanged(finished: Finished) -> Self {
         Self {
@@ -1172,10 +1184,18 @@ impl Ran {
         self.end != End::Exited(0) && meaning.is_none()
     }
 
-    /// The last lines of a result.
-    fn how_it_ended(&self, meaning: Option<&str>, limit: Option<Duration>) -> String {
+    /// The last lines of a result. For `but`, see [`Inside`].
+    fn how_it_ended(
+        &self,
+        meaning: Option<&str>,
+        but: Option<String>,
+        limit: Option<Duration>,
+    ) -> String {
         let how = match self.end {
-            End::Exited(code) => format!("Exit code: {}", exit_code(code, meaning)),
+            End::Exited(code) => {
+                let but = but.map(|but| format!(". But {but}.")).unwrap_or_default();
+                format!("Exit code: {}{but}", exit_code(code, meaning))
+            }
             End::TimedOut => {
                 let limit = limit.unwrap_or_default().as_secs_f64();
                 format!("The command was stopped after its limit of {limit} s.")
@@ -1206,7 +1226,7 @@ impl Ran {
         meaning: Option<&str>,
         took: Duration,
         output: &Collected,
-        command: &Watched,
+        checks: &[Run],
     ) -> Value {
         let mut details = json!({
             "ended": match self.end {
@@ -1223,7 +1243,6 @@ impl Ran {
             "seconds": took.as_secs_f64(),
             "full_output": output.file.as_ref().map(|file| file.to_string_lossy()),
         });
-        let checks = self.checks(took, output, command);
         if !checks.is_empty() {
             details["checks"] = json!(checks);
         }
@@ -1234,8 +1253,13 @@ impl Ran {
         details
     }
 
-    /// The tests, lints and builds in there, and how they have gone.
-    fn checks(&self, took: Duration, output: &Collected, command: &Watched) -> Vec<Run> {
+    fn inside(
+        &self,
+        meaning: Option<&str>,
+        took: Duration,
+        output: &Collected,
+        command: &Watched,
+    ) -> Inside {
         let now = SystemTime::now();
         let begun = now.checked_sub(took).unwrap_or(now);
         let end = checks::End {
@@ -1251,19 +1275,30 @@ impl Ran {
         };
         let about = About::new(command.text());
         let named = || about.runs(&end, command.place(), begun.into(), now.into());
-        let mut runs = match &self.programs {
-            Some(programs) => checks::runs(programs, &about, named),
-            None => named(),
+        let Seen {
+            mut checks,
+            scripts,
+        } = match &self.programs {
+            Some(programs) => {
+                let was_cut = about.was_cut(|| output.whole());
+                checks::seen(programs, &about, was_cut, named)
+            }
+            None => Seen {
+                checks: named(),
+                scripts: about.scripts(&end),
+            },
         };
         // If there are several, nobody can tell whose they are.
-        let mut tests = runs
+        let mut tests = checks
             .iter_mut()
             .filter(|run| run.is_test && !run.was_stopped);
         if let (Some(only), None) = (tests.next(), tests.next()) {
             let whole = output.whole().filter(|output| about.shows_all(output));
             only.tests = whole.and_then(|output| checks::count_tests(&only.name, &output));
         }
-        runs
+        let but = || checks::what_has_failed(&checks, &scripts, |code| exit_code(code, None));
+        let but = (!self.is_error(meaning)).then(but).flatten();
+        Inside { checks, but }
     }
 }
 

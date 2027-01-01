@@ -105,6 +105,8 @@ pub enum Interest {
     Itself,
     /// It may only be there to start others. So both can count.
     Both,
+    /// The same, but it only counts if the shell itself has started it.
+    OfShell,
     /// Neither of them does.
     Neither,
 }

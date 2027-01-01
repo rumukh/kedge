@@ -1770,6 +1770,137 @@ async fn a_call_says_how_its_checks_have_ended() {
     }
 }
 
+/// Shells go on after a failure, so the exit code of a command says nothing about what has failed in there before.
+/// bash only knows that for the last pipe.
+#[tokio::test]
+async fn a_command_that_has_worked_names_what_has_failed_in_there() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        let folder = session.folder().to_owned();
+        write_checks(&folder);
+        let inner = on("cmd /c pytest.cmd %2& exit /b %3", "./pytest $2; exit $3");
+        let nested = on(
+            "cmd /c python.cmd x.py 3& exit /b 0",
+            "./python x.py 3; exit 0",
+        );
+        for (name, line) in [
+            ("python", on("exit /b %2", "exit $2")),
+            ("node", inner),
+            ("build", nested),
+            ("rg", on("exit /b 1", "exit 1")),
+            ("kill-port", on("exit /b 0", "exit 0")),
+        ] {
+            write_program(&folder, name, line);
+        }
+        for (powershell, bash, expected) in [
+            (
+                "./pytest 1; echo done",
+                "./pytest 1 2>&1 | tail -40",
+                "0. But `pytest 1` in there ended with 1.",
+            ),
+            (
+                "./python x.py 3; echo done",
+                "echo a; ./python x.py 3 | tail -40",
+                "0. But `python x.py 3` in there ended with 3.",
+            ),
+            (
+                "./python x.py 3; ./pytest 1; ./pytest 0",
+                "./python x.py 3 | cat | ./pytest 0 | cat",
+                on(
+                    "0. But `pytest 1` in there ended with 1, and `python x.py 3` with 3.",
+                    "0",
+                ),
+            ),
+            // What it has started itself says it all.
+            (
+                "./node run.js 5 6; echo done",
+                "./node run.js 5 6 | cat",
+                on(
+                    "0. But `pytest 5` in there ended with 5.",
+                    "0. But `node run.js 5 6` in there ended with 6.",
+                ),
+            ),
+            (
+                "./node run.js 0 6; echo done",
+                "./node run.js 0 6 | cat",
+                "0. But `node run.js 0 6` in there ended with 6.",
+            ),
+            (
+                "./python x.py 0; ./pytest 0",
+                "./python x.py 0 | ./pytest 0 | cat",
+                "0",
+            ),
+            // If somebody stops reading, a program can fail because of that.
+            (
+                "./pytest 4 | Select-Object -First 40; echo done",
+                "./pytest 4 | tail -40",
+                "0. But `pytest 4` in there ended with 4.",
+            ),
+            (
+                "./pytest 4 | Select-Object -First 1; ./python x.py 3; echo done",
+                "./pytest 4 | head -1",
+                "0",
+            ),
+            // That can be an answer.
+            ("./rg a; echo done", "./rg a | cat", "0"),
+            (
+                "./python -m pip 1; echo done",
+                "./python -m pip 1 | cat",
+                "0",
+            ),
+            // That's up to whoever has started it, or somebody has ended it.
+            ("./build; echo done", "./build | cat", "0"),
+            (
+                "./python x.py 1; ./kill-port 80",
+                "./kill-port 80; ./python x.py 1 | cat",
+                "0",
+            ),
+            (
+                "./python x.py -1; echo done",
+                "./python x.py 143 | cat",
+                "0",
+            ),
+            // Everybody sees that something is wrong there.
+            (
+                "./pytest 1; ./python x.py 3",
+                "./pytest 1; ./python x.py 3",
+                "3",
+            ),
+        ] {
+            let command = on(powershell, bash);
+            let outcome = run(&mut session, &shell, command).await;
+            let text = text(&outcome);
+            let end = text.rsplit_once("Exit code: ").unwrap().1;
+            assert_eq!(end, expected, "{command}");
+            assert_eq!(outcome.is_error, expected == "3", "{command}");
+        }
+
+        // The same for one that goes on after its call, and moves to another host.
+        let command = on(
+            "Start-Sleep 4; ./python x.py 3; echo done",
+            "sleep 4; ./python x.py 3 | cat",
+        );
+        shell.ongoing().look_after(Duration::ZERO);
+        let arguments = json!({ "command": command, "background": "task" });
+        let (call, _) = start(&shell, &session, arguments).await;
+        let next = Ongoing::default();
+        move_over(shell.ongoing(), &next, call).await;
+        let end = tokio::time::timeout(Duration::from_secs(120), next.end_of(call)).await;
+        let end = text(&end.expect("it goes on for too long").unwrap());
+        let expected =
+            format!(" s with exit code 0, but `python x.py 3` in there ended with 3: `{command}`");
+        assert_eq!(
+            end.lines()
+                .next()
+                .unwrap()
+                .split_once(" s ")
+                .map(|(_, end)| format!(" s {end}")),
+            Some(expected)
+        );
+    }
+}
+
 /// SplitMix64. The same seed always gives the same numbers.
 #[cfg(unix)]
 struct Dice(u64);
@@ -1890,18 +2021,28 @@ async fn a_check_that_is_stopped_has_no_exit_code() {
         let session = Session::new();
         let folder = session.folder().to_owned();
         write_checks(&folder);
-        for (arguments, expected) in [
+        for (command, limit, expected) in [
+            ("./ava 0", Some(2), &["ava 0: stopped"][..]),
             (
-                json!({ "command": "./ava 0", "timeout": 2 }),
-                "ava 0: stopped",
+                on("./ava 0 | Select-Object -First 1", "./ava 0 | head -1"),
+                None,
+                &[on("ava 0: stopped", "ava 0: ?")],
             ),
+            // It may be through before anybody can end it. But if it writes more, it can fail because of that.
             (
-                json!({ "command": on("./ava 0 | Select-Object -First 1", "./ava 0 | head -1") }),
-                on("ava 0: stopped", "ava 0: ?"),
+                on(
+                    "./pytest 5 | Select-Object -First 1",
+                    "./pytest 5 | head -1",
+                ),
+                None,
+                &["pytest 5: ?", "pytest 5: stopped"],
             ),
         ] {
+            let arguments = json!({ "command": command, "timeout": limit });
             let outcome = start(&shell, &session, arguments).await.1;
-            assert_eq!(checks_in(&outcome, &folder), [expected]);
+            let found = checks_in(&outcome, &folder);
+            let is_it = found.len() == 1 && expected.contains(&&*found[0]);
+            assert!(is_it, "{command}: {found:?}");
         }
     }
 }

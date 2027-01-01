@@ -2,13 +2,20 @@
 //! is for what nobody else knows: what to call it, and on systems that don't tell about single programs, which
 //! checks were in it and how they have ended.
 
-use std::path::{Component, Path, PathBuf};
+use std::{
+    borrow::Cow,
+    path::{Component, Path, PathBuf},
+};
 
 use sepulkit_core::time::Timestamp;
 
-use super::{Check, Run, check, shown};
+use super::{
+    Check, Run, check,
+    failed::{Script, is_from_outside, script},
+    parts, shown,
+};
 use crate::{
-    irreversible::{Language, Pipe, changes_nothing, inner, name, pipes, words},
+    irreversible::{Language, Pipe, changes_nothing, find_option, inner, name, pipes, words},
     shell::LANGUAGE,
 };
 
@@ -22,8 +29,14 @@ pub struct About {
     /// Nothing in it changes a file, except for what checks leave behind.
     pub changes_nothing: bool,
     checks: Vec<InText>,
+    /// By their names.
+    scripts: Vec<(String, Source)>,
+    /// Something in it ends other programs.
+    ends_others: bool,
     /// See [`most_lines`].
     most_lines: Option<usize>,
+    /// See [`cut_after`].
+    cut_after: Option<usize>,
 }
 
 /// A check that a command names. Maybe it doesn't even run.
@@ -32,7 +45,6 @@ struct InText {
     check: Check,
     /// See [`Pipe::folder`].
     folder: Option<Vec<String>>,
-    may_be_cut: bool,
     source: Source,
 }
 
@@ -97,20 +109,32 @@ impl About {
 
     fn with(command: &str, language: Language) -> Self {
         let pipes = pipes(command, language);
-        let (mut checks, mut limits) = (Vec::new(), Vec::new());
+        let (mut checks, mut limits, mut cuts) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut scripts, mut ends_others) = (Vec::new(), false);
         // With whether it's a command of Git.
         let mut changing = Vec::new();
         for pipe in &pipes {
             for (at, line) in pipe.programs.iter().enumerate() {
                 if let Some(check) = check(line) {
                     limits.extend(most_lines(pipe, at));
+                    cuts.extend(cut_after(pipe, at, false));
                     checks.push(InText {
                         check,
                         folder: pipe.folder.clone(),
-                        may_be_cut: may_be_cut(pipe, at),
                         source: Source::Nowhere,
                     });
+                    continue;
+                }
+                match script(line) {
+                    Some(name) => scripts.push((name, Source::Nowhere)),
+                    None => ends_others |= self::ends_others(line, pipe.language),
+                }
+                if has_others(line, pipe.language) {
+                    cuts.extend(cut_after(pipe, at, true));
                 } else if !is_harmless(line, pipe.language) {
+                    cuts.extend(cut_after(pipe, at, false));
+                }
+                if !is_harmless(line, pipe.language) {
                     changing.push((in_short(line, &[]), brings(line)));
                 }
             }
@@ -123,13 +147,19 @@ impl About {
                 changing.push((in_short(last, &files), false));
             }
         }
-        if language == Language::Bash
-            && let Some(sources) = simple::sources(command)
+        if language == Language::Bash {
+            let is_script = |line: &[String]| check(line).is_none() && script(line).is_some();
+            let of_checks = simple::sources(command, |line| check(line).is_some());
+            let of_scripts = simple::sources(command, is_script);
             // Otherwise, the two don't see the same.
-            && sources.len() == checks.len()
-        {
-            let pairs = checks.iter_mut().zip(sources);
-            pairs.for_each(|(check, source)| check.source = source);
+            if let Some(sources) = of_checks.filter(|it| it.len() == checks.len()) {
+                let pairs = checks.iter_mut().zip(sources);
+                pairs.for_each(|(check, source)| check.source = source);
+            }
+            if let Some(sources) = of_scripts.filter(|it| it.len() == scripts.len()) {
+                let pairs = scripts.iter_mut().zip(sources);
+                pairs.for_each(|((_, own), source)| *own = source);
+            }
         }
         if checks.is_empty() {
             // If there are some all the same, a script has started them, and nobody knows what it shows.
@@ -153,27 +183,43 @@ impl About {
             brings: all_bring && !changing.is_empty(),
             changes_nothing: changing.is_empty() && !pipes.is_empty(),
             checks,
+            scripts,
+            ends_others,
             most_lines: limits.into_iter().min(),
+            cut_after: cuts
+                .into_iter()
+                .min()
+                .map(|limit| match hides_some(command) {
+                    // Then the output doesn't tell how much it was.
+                    true => 0,
+                    false => limit,
+                }),
         }
     }
 
     /// Whether this has everything that the checks have printed. With `| tail -5`, they may have said more.
     pub fn shows_all(&self, output: &str) -> bool {
-        // Empty lines at its end may be gone already.
-        const EMPTY: usize = 3;
-        let lines = output.lines().count() + EMPTY;
-        self.most_lines.is_none_or(|most| lines < most)
+        self.most_lines.is_none_or(|most| lines(output) < most)
+    }
+
+    /// Whether somebody may have stopped reading what a program in there has printed. `output` is everything that
+    /// the command has printed, if that's known.
+    pub(crate) fn was_cut<'a>(&self, output: impl FnOnce() -> Option<Cow<'a, str>>) -> bool {
+        let is_reached = |limit| output().is_none_or(|output| lines(&output) >= limit);
+        self.cut_after.is_some_and(is_reached)
     }
 
     /// Whether to ask the shell for the exit code of each part of the last pipe.
     pub fn wants_pipe(&self) -> bool {
-        let is_in_pipe = |it: &InText| matches!(it.source, Source::InPipe { .. });
-        self.checks.iter().any(is_in_pipe)
+        let checks = self.checks.iter().map(|it| it.source);
+        let scripts = self.scripts.iter().map(|(_, source)| *source);
+        let mut all = checks.chain(scripts);
+        all.any(|it| matches!(it, Source::InPipe { .. }))
     }
 
-    /// Whether something in there stops a program as soon as it has seen enough of its output.
-    pub fn may_cut(&self) -> bool {
-        self.checks.iter().any(|it| it.may_be_cut)
+    /// Whether something in there ends other programs, so that their exit codes say nothing.
+    pub(crate) fn ends_others(&self) -> bool {
+        self.ends_others
     }
 
     /// What to call the checks that it names.
@@ -211,6 +257,27 @@ impl About {
         });
         checks.collect()
     }
+
+    /// The scripts that it names.
+    pub(crate) fn scripts(&self, end: &End) -> Vec<Script> {
+        let counts = |code: &i32| !self.ends_others && !is_from_outside(*code);
+        let scripts = self.scripts.iter().map(|(name, source)| Script {
+            name: name.clone(),
+            code: source.code(end).filter(counts),
+        });
+        scripts.collect()
+    }
+}
+
+/// Whether a program ends others, such as `taskkill` or `npx kill-port`.
+fn ends_others(line: &[String], language: Language) -> bool {
+    const ENDING: [&str; 5] = ["kill", "pkill", "killall", "taskkill", "fkill"];
+    let (program, arguments) = (&line[0], &line[1..]);
+    let name = name(program, language);
+    match inner(&name, arguments) {
+        Some(next) if !next.is_empty() => ends_others(&next, language),
+        _ => parts(&name).iter().any(|part| ENDING.contains(part)),
+    }
 }
 
 /// The same place, without any `..` in it.
@@ -225,45 +292,119 @@ fn without_dots(path: &Path) -> PathBuf {
     }
     plain
 }
-/// Whether something behind this program in the pipe ends it as soon as it has seen enough. Only PowerShell does
-/// that. In bash, such a program fails when it writes the next time.
-fn may_be_cut(pipe: &Pipe, at: usize) -> bool {
-    pipe.programs[at + 1..].iter().any(|line| {
-        let is_it = |it: &String| {
-            ["-first", "-index"]
-                .iter()
-                .any(|all| it.eq_ignore_ascii_case(all))
-        };
-        pipe.language == Language::PowerShell
-            && name(&line[0], pipe.language) == "select-object"
-            && line.iter().any(is_it)
+
+/// Whether a command throws away some of its output, other than errors.
+fn hides_some(command: &str) -> bool {
+    let command = command.to_lowercase();
+    command.match_indices('>').any(|(at, _)| {
+        let to = command[at + 1..].trim_start_matches(['>', ' ']);
+        let is_nowhere = ["$null", "/dev/null", "nul"]
+            .iter()
+            .any(|it| to.starts_with(it));
+        is_nowhere && !command[..at].ends_with('2')
     })
 }
 
-/// How many lines get through everything that comes behind this program in its pipe. `None` is all of them. With 0,
-/// nobody knows, because something in there chooses, or because they go into a file.
-fn most_lines(pipe: &Pipe, at: usize) -> Option<usize> {
-    const WRITTEN: &[&str] = &["-n", "--lines", "-last", "-first"];
-    let limit = |arguments: &[String]| {
-        let number = match arguments {
-            [both] => both
-                .strip_prefix("--lines=")
-                .or(both.strip_prefix("-n"))
-                .or(both.strip_prefix('-'))?,
-            [option, number] if WRITTEN.contains(&&*option.to_lowercase()) => number,
-            _ => return None,
-        };
-        let is_number = number.bytes().all(|byte| byte.is_ascii_digit());
-        number.parse().ok().filter(|_| is_number)
+/// Empty lines at its end may be gone already, so these are as many as there may have been.
+fn lines(output: &str) -> usize {
+    const EMPTY: usize = 3;
+    output.lines().count() + EMPTY
+}
+
+/// How much of its input a program reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reads {
+    All,
+    /// It ends as soon as it has seen enough.
+    Enough,
+    Unknown,
+}
+
+fn reads(line: &[String], language: Language) -> Reads {
+    const ALL: &str = "tail cat tac tee grep egrep fgrep rg findstr sort uniq wc nl sed awk cut tr column fold rev";
+    /// PowerShell's own programs for that begin with one of these.
+    const VERBS: &str = "out where foreach select sort group measure tee format set add write convertfrom \
+         convertto compare export";
+    let (name, arguments) = (name(&line[0], language), &line[1..]);
+    let has = |option| find_option(arguments, option).is_some();
+    let may_end = match &*name {
+        "head" => true,
+        // Everybody may shorten these: `-f 5`.
+        "select-object" => arguments.iter().any(|it| {
+            let it = it.to_lowercase();
+            it.len() > 1 && "-first".starts_with(&it) || it.len() > 3 && "-index".starts_with(&it)
+        }),
+        "grep" | "egrep" | "fgrep" | "rg" => {
+            let options = ["-q", "--quiet", "--silent", "-m", "--max-count", "-l", "-L"];
+            options.into_iter().any(has)
+        }
+        "sed" | "awk" => arguments
+            .iter()
+            .any(|it| it.contains(['q', 'Q']) || it.contains("exit")),
+        _ => false,
     };
+    let is_cmdlet = || {
+        let verb = name.split_once('-').map(|(verb, _)| verb);
+        language == Language::PowerShell
+            && verb.is_some_and(|verb| VERBS.split(' ').any(|it| it == verb))
+    };
+    match may_end {
+        true => Reads::Enough,
+        false if ALL.split(' ').any(|it| it == name) || is_cmdlet() => Reads::All,
+        false => Reads::Unknown,
+    }
+}
+
+/// Whether there can be other programs in this one that aren't a part of its pipe: `& { a; b }` or `(a)`.
+fn has_others(line: &[String], language: Language) -> bool {
+    line.iter().any(|it| it.contains('…'))
+        || ["&", ".", "foreach-object", "invoke-command"].contains(&&*name(&line[0], language))
+}
+
+/// After how many lines somebody behind this program in its pipe stops reading. Then PowerShell ends the program, or
+/// it only closes its output, as bash does and PowerShell since version 7.7. So it fails when it writes the next time,
+/// and its exit code says nothing. `None` if everybody reads all of it, and 0 if nobody knows. `only_known`: whoever
+/// isn't known may just as well read all of it.
+fn cut_after(pipe: &Pipe, at: usize, only_known: bool) -> Option<usize> {
+    let behind = pipe.programs.iter().enumerate().skip(at + 1);
+    let limits = behind.filter_map(|(at, line)| match reads(line, pipe.language) {
+        Reads::All => None,
+        Reads::Unknown => (!only_known).then_some(0),
+        // If others choose from that, or if nobody sees it, the output doesn't tell how much it was.
+        Reads::Enough if !pipe.is_shown || most_lines(pipe, at).is_some() => Some(0),
+        Reads::Enough => Some(limit(line, pipe.language).unwrap_or(0)),
+    });
+    limits.min()
+}
+
+/// How many lines get through everything that comes behind this program in its pipe. `None` is all of them. With 0,
+/// nobody knows, because something in there chooses, or because nobody sees them.
+fn most_lines(pipe: &Pipe, at: usize) -> Option<usize> {
     let passes = |line: &Vec<String>| match &*name(&line[0], pipe.language) {
         "cat" | "tee" | "tee-object" | "out-string" | "out-host" | "out-default" => None,
-        "tail" | "head" | "select-object" => Some(limit(&line[1..]).unwrap_or(0)),
-        _ => Some(0),
+        _ => Some(limit(line, pipe.language).unwrap_or(0)),
     };
-    let goes_away = pipe.files.iter().any(|file| !file.starts_with("2>"));
+    let goes_away = !pipe.is_shown || !pipe.files.is_empty();
     let behind = pipe.programs[at + 1..].iter().filter_map(passes);
     behind.chain(goes_away.then_some(0)).min()
+}
+
+/// How many lines a program lets through that only counts them.
+fn limit(line: &[String], language: Language) -> Option<usize> {
+    const WRITTEN: &[&str] = &["-n", "--lines", "-last", "-first"];
+    if !["tail", "head", "select-object"].contains(&&*name(&line[0], language)) {
+        return None;
+    }
+    let number = match &line[1..] {
+        [both] => both
+            .strip_prefix("--lines=")
+            .or(both.strip_prefix("-n"))
+            .or(both.strip_prefix('-'))?,
+        [option, number] if WRITTEN.contains(&&*option.to_lowercase()) => number,
+        _ => return None,
+    };
+    let is_number = number.bytes().all(|byte| byte.is_ascii_digit());
+    number.parse().ok().filter(|_| is_number)
 }
 
 /// Whether it's a command of Git that gets files from a commit, a stash or a patch.
@@ -362,8 +503,8 @@ fn in_short(line: &[String], more: &[&str]) -> String {
 /// Commands for bash that have no structure. Most are like that, and only there it's clear what an exit code
 /// belongs to.
 mod simple {
-    use super::{Language, Source, check, name};
-    use crate::{irreversible::find_option, shell::meaning::bash_word};
+    use super::{Language, Reads, Source, name, reads};
+    use crate::shell::meaning::bash_word;
 
     /// Programs that are joined by `|`.
     struct Item {
@@ -384,8 +525,9 @@ mod simple {
         Then,
     }
 
-    /// For each check in there, in the order of the text. `None` if there's anything in it that isn't simple.
-    pub fn sources(command: &str) -> Option<Vec<Source>> {
+    /// For each program in there that's `wanted`, in the order of the text. `None` if there's anything in it that
+    /// isn't simple.
+    pub fn sources(command: &str, wanted: impl Fn(&[String]) -> bool) -> Option<Vec<Source>> {
         let items = items(command)?;
         let last = items.len().checked_sub(1)?;
         // The chain of `&&` at the end. `a && b || c` isn't one.
@@ -409,7 +551,7 @@ mod simple {
         for (at, item) in items.iter().enumerate() {
             let of = item.programs.len();
             for (place, line) in item.programs.iter().enumerate() {
-                if check(line).is_none() {
+                if !wanted(line) {
                     continue;
                 }
                 sources.push(match at {
@@ -418,7 +560,9 @@ mod simple {
                         at: place,
                         of,
                         is_only: before.iter().all(|it| it.programs.len() != of),
-                        may_break: !item.programs[place + 1..].iter().all(|it| reads_all(it)),
+                        may_break: item.programs[place + 1..]
+                            .iter()
+                            .any(|it| reads(it, Language::Bash) != Reads::All),
                     },
                     _ if at == last && only_goes => Source::Same {
                         goes: !before.is_empty(),
@@ -430,25 +574,6 @@ mod simple {
             }
         }
         Some(sources)
-    }
-
-    /// Whether a program reads all of its input before it ends.
-    fn reads_all(line: &[String]) -> bool {
-        const READING: &str =
-            "tail cat tac tee grep egrep fgrep rg sort uniq wc nl sed awk cut tr column fold rev";
-        let (name, arguments) = (name(&line[0], Language::Bash), &line[1..]);
-        let has = |option| find_option(arguments, option).is_some();
-        match &*name {
-            "grep" | "egrep" | "fgrep" | "rg" => {
-                let options = ["-q", "--quiet", "--silent", "-m", "--max-count", "-l", "-L"];
-                !options.into_iter().any(has)
-            }
-            "sed" | "awk" => {
-                let may_end = |it: &String| it.contains(['q', 'Q']) || it.contains("exit");
-                !arguments.iter().any(may_end)
-            }
-            _ => READING.split(' ').any(|it| it == name),
-        }
     }
 
     fn items(text: &str) -> Option<Vec<Item>> {
@@ -705,6 +830,7 @@ mod tests {
             ("cargo test 2>&1 | grep result", false),
             ("cargo test 2>&1 | tail -40 | grep result", false),
             ("cargo test > log.txt 2>&1; tail -5 log.txt", false),
+            ("x=$(cargo test); echo \"$x\" | tail -5", false),
             ("./ci.sh", false),
         ] {
             assert_eq!(shown(command, Language::Bash), expected, "{command}");
@@ -716,8 +842,53 @@ mod tests {
             ("cargo test 2>&1 | Select-Object -Skip 5", false),
             ("cargo test 2>&1 | Select-String result", false),
             ("cargo test *> log.txt; Get-Content log.txt -Tail 5", false),
+            ("$x = cargo test 2>&1; $x | Select-Object -Last 5", false),
         ] {
             assert_eq!(shown(command, Language::PowerShell), expected, "{command}");
+        }
+    }
+
+    /// 12 lines of output. If somebody stops after 40, a program has printed all it wanted to.
+    #[test]
+    fn whoever_stops_reading_ends_a_program() {
+        let output = "a\n".repeat(12);
+        let was_cut = |command, language| {
+            let about = About::with(command, language);
+            assert_eq!(about.was_cut(|| None), about.cut_after.is_some());
+            about.was_cut(|| Some(Cow::Borrowed(&output)))
+        };
+        for (command, expected) in [
+            ("pytest", false),
+            ("pytest 2>&1 | Select-Object -Last 5", false),
+            ("pytest | Select-String FAILED | Tee-Object a.txt", false),
+            ("pytest | rg FAILED", false),
+            ("git diff | Select-Object -First 5; pytest", false),
+            ("@'\n1\n'@ | python -", false),
+            ("pytest | Select-Object -First 40", false),
+            ("pytest 2>$null | select -First 40 | Out-String", false),
+            ("pytest | Select-Object -First 5", true),
+            ("pytest | Select-Object -First 13", true),
+            ("pytest | select -f 40", true),
+            ("pytest | Select-Object -First 40 Name", true),
+            ("pytest | Select-Object -Index 3", true),
+            ("python x.py | head -5", true),
+            ("./build.ps1 | Select-Object -First 5", true),
+            ("& { pytest; ruff check } | Select-Object -First 5", true),
+            ("(pytest) | Select-Object -First 5", true),
+            ("1..3 | % { pytest } | Select-Object -First 5", true),
+            ("pytest | rg -m 1 FAILED", true),
+            ("pytest | python count.py", true),
+            // The output says nothing about how much it was.
+            ("$x = pytest | Select-Object -First 40", true),
+            ("pytest | Select-Object -First 40 > $null", true),
+            ("pytest | Select-Object -First 40 | Select-String a", true),
+            ("pytest | Select-Object -First 40 | Set-Content a", true),
+        ] {
+            assert_eq!(
+                was_cut(command, Language::PowerShell),
+                expected,
+                "{command}"
+            );
         }
     }
 
@@ -847,10 +1018,54 @@ mod tests {
     }
 
     #[test]
+    fn the_exit_code_of_a_script_is_known_like_that_of_a_check() {
+        for (command, pipe, expected) in [
+            ("python3 x.py 2>&1 | tail -5", &[1, 0][..], "python x.py: 1"),
+            ("cd web && node a.js | grep -v b", &[1, 0], "node a.js: 1"),
+            ("pytest | python -c a | cat", &[1, 2, 0], "python -c: 2"),
+            ("node a.js | cat", &[0, 0], "node a.js: 0"),
+            ("python x.py; ls", &[], "python x.py: ?"),
+            ("python x.py | head -5", &[1, 0], "python x.py: ?"),
+            ("python - <<'EOF' | cat\n1/0\nEOF", &[1, 0], "python -: ?"),
+            ("timeout 5 node a.js | cat", &[124, 0], "node a.js: ?"),
+            ("pkill b; node a.js | cat", &[1, 0], "node a.js: ?"),
+            (
+                "cat skills.py; python skills.py | cat",
+                &[1, 0],
+                "python skills.py: 1",
+            ),
+        ] {
+            let end = End {
+                code: Some(0),
+                pipe,
+                has_moved: false,
+            };
+            let about = About::with(command, Language::Bash);
+            let show = |it: Script| match it.code {
+                Some(code) => format!("{}: {code}", it.name),
+                None => format!("{}: ?", it.name),
+            };
+            let found: Vec<_> = about.scripts(&end).into_iter().map(show).collect();
+            assert_eq!(found, [expected], "{command}");
+        }
+        for (command, language) in [
+            ("rg a | cat", Language::Bash),
+            ("python -m pip show a | cat", Language::Bash),
+        ] {
+            assert!(About::with(command, language).scripts.is_empty());
+        }
+        let ends_others = |command| About::with(command, Language::PowerShell).ends_others;
+        assert!(ends_others("node a.js; taskkill /F /IM node.exe"));
+        assert!(ends_others("npx -y kill-port 80"));
+        assert!(!ends_others("python skills.py; Get-Content skills.json"));
+    }
+
+    #[test]
     fn the_shell_is_only_asked_if_it_knows_more() {
         let asks = |command| About::with(command, Language::Bash).wants_pipe();
         assert!(asks("cargo test 2>&1 | tail -5"));
         assert!(asks("cd web && npm test | cat"));
+        assert!(asks("python x.py | cat"));
         for command in [
             "cargo test",
             "ls | tail",
