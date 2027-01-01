@@ -109,6 +109,7 @@ async fn answer(host: &Arc<Host>, wanted: Ask) -> Result<Answered, Fault> {
         cache_key: Uuid::new_v4().to_string(),
         max_output_tokens: None,
         once: true,
+        short_cache: false,
         expected: Expected::default(),
     };
     (host.warm_up)();
@@ -319,6 +320,7 @@ mod tests {
             cache_minutes: None,
             cache_minutes_from_start: None,
             cache_renews: false,
+            short_cache_minutes: None,
             new_effort_price: None,
             cache_prices: None,
         }

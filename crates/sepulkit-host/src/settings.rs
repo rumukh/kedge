@@ -408,6 +408,8 @@ mod models {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cache_renews: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        short_cache_minutes: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         new_effort_price: Option<Cost>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_prices: Option<CachePrices>,
@@ -460,6 +462,7 @@ mod tests {
             cache_minutes: Some(60),
             cache_minutes_from_start: None,
             cache_renews: true,
+            short_cache_minutes: Some(5),
             new_effort_price: Some(price),
             cache_prices: Some(CachePrices {
                 found: price,
@@ -505,6 +508,7 @@ mod tests {
             cache_minutes: Some(30),
             cache_minutes_from_start: Some(12 * 60),
             cache_renews: false,
+            short_cache_minutes: None,
             new_effort_price: None,
             cache_prices: None,
         };

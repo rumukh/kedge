@@ -370,6 +370,13 @@ impl Open {
         self.host.choices.keeps_cache() && !is_archived && !is_for_run
     }
 
+    /// The user has decided something that [this](Self::keeps_cache) depends on. With any input, the agent looks
+    /// again what there's to do, and when.
+    pub fn look_at_keeping(&mut self) {
+        self.wake = None;
+        self.report(Input::Wake);
+    }
+
     /// The same for something that nobody waits for.
     pub fn report(&mut self, mut input: Input) {
         self.lift_old_limits();
@@ -403,20 +410,26 @@ impl Open {
             }
             _ => {}
         }
-        // Clients don't hear any more what a turn costs that's over, so they only see it in the total.
+        // Clients don't hear any more what a turn costs that's over, so they only see it in the total. And this
+        // is the work that it was for.
+        let agent = self.agent.agent();
         let spent_later = match &input {
             Input::Spent { call, .. } => {
-                let agent = self.agent.agent();
                 let is_over = agent.turn().is_none() || agent.earlier_turn_of(*call).is_some();
-                is_over.then_some(*call)
+                let left = agent.background().iter().find(|it| Some(it.call) == *call);
+                is_over.then(|| left.and_then(|it| it.work))
+            }
+            Input::Refreshed { request, .. } => {
+                let earlier = agent.earlier_turn_kept_by(*request);
+                earlier.map(|(_, work)| work)
             }
             _ => None,
         };
         let given = self.give(input);
-        if let Some(call) = spent_later {
+        if let Some(work) = spent_later {
             self.gauges.is_old = true;
             self.host.extensions.costs_grow(self.id);
-            self.has_spent_later(call);
+            self.has_spent_later(work);
         }
         if let Some(call) = ended {
             // The agent has it now, also if it can't save it at the moment.
@@ -665,7 +678,7 @@ impl Open {
             // Somebody has been waiting for its end since its call has returned.
             // If it has moved, the agent hears that next.
             Action::EndBackground { call } => _ = self.host.ongoing.stop(call),
-            Action::Wake { at } => self.wake = Some(Wake { at, since: now() }),
+            Action::Wake { at } => self.wake = at.map(|at| Wake { at, since: now() }),
         }
     }
 

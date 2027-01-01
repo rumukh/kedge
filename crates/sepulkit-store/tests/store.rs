@@ -354,6 +354,62 @@ fn what_a_command_has_asked_counts_for_its_turn() {
     assert_eq!(turn.head, head);
 }
 
+/// The server keeps another agent's conversation while a command runs. That's a part of its turn, even if it only
+/// ends after that.
+#[test]
+fn what_keeps_a_helper_in_the_cache_counts_for_its_turn() {
+    let folder = temporary_folder();
+    let store = open(folder.path());
+    let new = NewSession {
+        model: ModelChoice {
+            short_cache_minutes: Some(5),
+            ..ModelChoice::unknown("m")
+        },
+        ..new_session(1)
+    };
+    let mut session = store.create(new, setup(), NOW).unwrap();
+    session.handle(NOW, Input::Release).unwrap();
+    let Input::Prompt(mut first) = prompt(1, "Build it.") else {
+        unreachable!();
+    };
+    first.from_agent = true;
+    let output = session.handle(NOW, Input::Prompt(first)).unwrap();
+    let (request, _) = the_request(&output);
+    let output = answer(&mut session, request, vec![shell("{}")]);
+    let work = start(&mut session, &output);
+    let late = NOW + Duration::from_secs(270);
+    let output = session.handle(late, Input::Wake).unwrap();
+    let [Action::Refresh { id: request, .. }] = output.actions[..] else {
+        panic!("{:?}", output.actions);
+    };
+    let output = end(&mut session, &work, "It's built.");
+    let (last, _) = the_request(&output);
+    answer(&mut session, last, say("Done."));
+
+    let info = session.info().clone();
+    let cost = Cost {
+        nanos: 7,
+        unit: CostUnit::CopilotAiCredit,
+        is_estimate: false,
+    };
+    let result = Ok(Usage {
+        input: 100,
+        cache_read: 100,
+        output: 1,
+        cost: Some(cost),
+        ..Usage::default()
+    });
+    let output = session.handle(late, Input::Refreshed { request, result });
+    assert_eq!(output.unwrap().events, []);
+    assert_eq!(*session.info(), info);
+    let reader = store.read(session_id(1)).unwrap();
+    let all = reader.cost().unwrap().unwrap();
+    assert_eq!((all.all, all.kept), (cost, None));
+    let turn = reader.turn(prompt_id(1)).unwrap().unwrap();
+    assert_eq!((turn.head.usage.input, turn.head.usage.output), (300, 21));
+    assert_eq!(reader.heads(None, 1).unwrap(), [turn.head]);
+}
+
 /// Only the disk knows how large an image is, also for whoever opens the session later.
 #[test]
 fn a_request_never_has_more_bytes_than_its_server_takes() {

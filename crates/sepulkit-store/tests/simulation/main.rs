@@ -129,6 +129,9 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             too_large,
             breaks,
             kept,
+            kept_while_writing,
+            kept_at_work,
+            kept_while_waiting,
             changed,
             failed_requests,
             stopped,
@@ -216,7 +219,15 @@ fn nothing_is_lost_and_nothing_runs_twice() {
         ];
         assert!(least.iter().all(|count| *count > 100), "{least:?}");
         // The first one comes at most once in each run, because the host remembers it. The others are rare, too.
-        let rare = [too_large, without_files, of_another, spent_beside];
+        let rare = [
+            too_large,
+            without_files,
+            of_another,
+            spent_beside,
+            kept_while_writing,
+            kept_at_work,
+            kept_while_waiting,
+        ];
         assert!(rare.iter().all(|count| *count > 10), "{rare:?}");
     }
 }

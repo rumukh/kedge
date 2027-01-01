@@ -150,6 +150,7 @@ pub(super) struct Candidate {
     has_hour: bool,
     input_price: Option<Cost>,
     output_price: Option<Cost>,
+    short_cache_price: Option<Cost>,
 }
 
 /// The list doesn't say it, so this is what Anthropic and OpenAI promise. If a model refuses it
@@ -229,6 +230,9 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
             has_hour: prices.cache_write_1h_price.is_some(),
             input_price: prices.input_price.and_then(|price| prices.of_token(price)),
             output_price: prices.output_price.and_then(|price| prices.of_token(price)),
+            short_cache_price: prices
+                .cache_write_price
+                .and_then(|price| prices.of_token(price)),
             info: ModelInfo {
                 price_step: prices.step(),
                 // These depend on the API.
@@ -236,6 +240,7 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
                 cache_minutes: None,
                 cache_minutes_from_start: None,
                 cache_renews: false,
+                short_cache_minutes: None,
                 new_effort_price: cache_prices.filter(|_| forgets).map(of_forgetting),
                 cache_prices,
                 accepts_audio: hears(&entry.id),
@@ -298,6 +303,8 @@ impl Candidate {
             keeps_thoughts: keeps_thoughts(&self.info.id),
             input_price: self.input_price,
             output_price: self.output_price,
+            // Others have the same price for everything, and the list may say zero for this one.
+            short_cache_price: self.short_cache_price.filter(|_| api == Api::Messages),
             default_effort: self.default_effort,
             info: ModelInfo {
                 max_request_bytes: Some(api.max_request_bytes()),
@@ -308,6 +315,7 @@ impl Candidate {
                 // Reading costs a fortieth of writing. More often than once an hour, it wouldn't
                 // pay off any more.
                 cache_renews: api == Api::Messages && self.has_hour,
+                short_cache_minutes: (api == Api::Messages).then_some(5),
                 ..self.info
             },
         })

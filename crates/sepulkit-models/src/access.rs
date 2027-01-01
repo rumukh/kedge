@@ -50,6 +50,9 @@ pub struct Model {
     /// what one of a reply costs. `None` if nobody knows.
     pub input_price: Option<Cost>,
     pub output_price: Option<Cost>,
+    /// What a token costs that the server has to put into its cache, but only
+    /// [for a short time](ModelInfo::short_cache_minutes).
+    pub short_cache_price: Option<Cost>,
 }
 
 /// Where a model is and what has to be sent with every request, including the credential.
