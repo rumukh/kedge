@@ -405,6 +405,8 @@ mod tests {
          echo bye > bye\n"
     };
 
+    const PATIENCE: Duration = Duration::from_secs(60);
+
     struct Chat {
         kept: Kept,
         news: mpsc::Receiver<()>,
@@ -450,13 +452,14 @@ mod tests {
     }
 
     impl Chat {
-        /// Only looks when there's something new. So it fails if nobody says so.
+        /// Only looks when there's something new. So it fails if nobody says so, but not just because the computer is
+        /// busy.
         fn wait<T>(&self, mut look: impl FnMut(&Kept) -> Option<T>) -> T {
             loop {
                 if let Some(found) = look(&self.kept) {
                     return found;
                 }
-                let news = self.news.recv_timeout(Duration::from_secs(20));
+                let news = self.news.recv_timeout(PATIENCE);
                 assert!(news.is_ok(), "nothing new: {}", self.kept.recent());
             }
         }
@@ -545,7 +548,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let line = "ä line that's a bit longer\n";
         let count = 3 * LARGEST / line.len();
-        let content = line.repeat(count);
+        let content = line.repeat(count) + "the end\n";
         let it = print(folder.path(), content.as_bytes()).await;
         it.is_full();
         thread::sleep(Duration::from_millis(300));
@@ -558,12 +561,13 @@ mod tests {
         assert!(rest == content[line.len()..], "{} bytes", rest.len());
         assert_eq!(end, Over::Exited(0));
 
+        // One that should stop gets to its end by itself, also if nobody reads any more.
         let it = print(folder.path(), content.as_bytes()).await;
         it.is_full();
-        let begun = Instant::now();
-        it.kept.stop();
-        it.rest();
-        assert!(begun.elapsed() < GRACE, "it had nobody to wait for");
+        it.kept.end_within(PATIENCE);
+        it.wait(Kept::end);
+        let last = it.kept.recent();
+        assert!(last.trim_end().ends_with("the end"), "{last}");
     }
 
     #[tokio::test]

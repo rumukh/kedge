@@ -30,6 +30,7 @@ use crate::{
     copilot::Copilot,
     extensions::publish,
     imports::{ONLY_WHEN_OPENED, new_log, talk_of, write_a_lot},
+    kills::is_unreachable,
     pair::{self, Pair},
     raw::Raw,
     remote::{as_json, fine},
@@ -239,7 +240,7 @@ async fn a_host_that_dies_during_the_lockout_doesnt_forget_what_to_end() {
         sleep(Duration::from_millis(60 * round)).await;
         scene.restart();
         let mut done = end(revoking);
-        if done.err.contains("Can't reach server.") {
+        if is_unreachable(&done.err) {
             // It had no connection yet, and on a busy computer, the next host takes its time.
             scene.owner.list().await;
             done = end(start(&mut scene.phone.sepulkit(&revoke)));
