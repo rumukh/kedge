@@ -209,13 +209,20 @@ impl Player {
         native: Option<&str>,
         stop: StopReason,
     ) {
+        let model = self.session.agent().model().model.clone();
+        // That's another company, which takes dollars.
+        let is_elsewhere = model.starts_with("elsewhere/");
+        let api = match is_elsewhere {
+            true => "openai-responses@elsewhere",
+            false => "anthropic-messages",
+        };
         let native = native.map(|body| NativeReply {
-            api: "anthropic-messages".into(),
+            api: api.into(),
             body: Arc::from(RawValue::from_string(body.into()).unwrap()),
         });
         let is_estimate = stop.is_made_way();
         let reply = AssistantMessage {
-            model: self.session.agent().model().model.clone(),
+            model,
             parts,
             native,
             stop,
@@ -225,6 +232,7 @@ impl Player {
                 cache_write: 50,
                 output: 70,
                 cost: Some(Cost {
+                    in_dollars: if is_elsewhere { 5 } else { 0 },
                     is_estimate,
                     ..Cost::credits(5)
                 }),
@@ -523,7 +531,7 @@ fn write_everything(folder: &Path) -> Vec<String> {
         max_input_tokens: 1_000_000,
         // Otherwise, the words that stand for a recording could never change any more.
         accepts_audio: true,
-        ..ModelChoice::unknown("gpt-6-luna")
+        ..ModelChoice::unknown("elsewhere/gpt-6-luna")
     }));
 
     // The user moves the session, and comes back when no server has it in its cache any more. Here,
