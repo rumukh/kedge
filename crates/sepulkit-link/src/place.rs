@@ -53,12 +53,13 @@ pub enum Own {
 }
 
 /// What the programs need. If all of it is gone, the next installation brings it back.
-pub const PROGRAMS: [Own; 14] = [
+pub const PROGRAMS: [Own; 15] = [
     Own::Folder("bin"),
     Own::Folder(CHANGES),
     Own::Folder("copilot/runtime"),
     Own::Folder(HOST_FOLDER),
     Own::File("host.sock"),
+    Own::File("host.sock-desktop"),
     Own::File("host.sock-next"),
     Own::File("host.sock-supervisor"),
     Own::File(LOCK),
