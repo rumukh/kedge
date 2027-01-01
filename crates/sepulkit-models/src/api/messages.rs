@@ -1,10 +1,11 @@
 //! Anthropic Messages (`/v1/messages`).
 
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use sepulkit_core::{
     message::{AssistantMessage, Cost, NativeReply, StopReason, Usage},
     model::{ModelError, ReplyEvent},
+    tool::ToolSpec,
 };
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::{
@@ -17,7 +18,9 @@ use super::{
     effort::{Change, Efforts},
     half_known,
     history::{Entry, Image, Piece, entries, note},
-    lenient, object, parse,
+    lenient,
+    mend::mend,
+    object, parse,
     parts::Parts,
     sealed_tokens,
 };
@@ -361,6 +364,7 @@ struct Counters {
 
 pub(super) struct Reader {
     model: String,
+    tools: Arc<[ToolSpec]>,
     strict: bool,
     /// See [`Model::keeps_thoughts`](crate::Model::keeps_thoughts).
     keeps_thoughts: bool,
@@ -396,9 +400,10 @@ impl OpenBlock {
 }
 
 impl Reader {
-    pub fn new(model: String, strict: bool, keeps_thoughts: bool) -> Self {
+    pub fn new(model: String, tools: Arc<[ToolSpec]>, strict: bool, keeps_thoughts: bool) -> Self {
         Self {
             model,
+            tools,
             strict,
             keeps_thoughts,
             blocks: BTreeMap::new(),
@@ -438,6 +443,13 @@ impl Reader {
     fn end(&mut self, index: usize) {
         if let Some(block) = self.blocks.get_mut(&index) {
             block.is_complete = true;
+            if let Some((call, arguments)) = &mut block.call
+                && let Some(mended) = mend(arguments, &self.tools)
+            {
+                tracing::info!(model = self.model, "a call had too few backslashes");
+                arguments.clone_from(&mended);
+                self.parts.mend_arguments(*call, mended);
+            }
         }
         if self.blocks.values().all(|block| block.is_complete) {
             self.complete = self.blocks.len();
@@ -635,7 +647,7 @@ impl Serialize for OpenBlock {
         let mut map = serializer.serialize_map(Some(self.fields.len()))?;
         for (name, value) in &self.fields {
             match &self.call {
-                // Exactly as the model wrote it.
+                // Exactly as the model wrote it, or as it meant it.
                 Some((_, arguments)) if name == "input" => {
                     map.serialize_entry(name, object(arguments))?;
                 }

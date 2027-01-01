@@ -1402,6 +1402,43 @@ fn a_reply_that_breaks_off_is_taken_back() {
     assert_eq!(late, Ok(Taken::TooLate));
 }
 
+/// If a model forgets something in the arguments, that's only put in at the end. It's still the same call, and nothing
+/// has to be shown again.
+#[test]
+fn the_arguments_of_a_call_can_change_at_the_end() {
+    let mut rig = Rig::new();
+    rig.send(say(1, "go", Delivery::Queue)).unwrap();
+    let (request, _) = rig.ask();
+    for event in [
+        ReplyEvent::Text("I'll look.".into()),
+        ReplyEvent::ToolCallStarted {
+            id: "call_0".into(),
+            name: "shell".into(),
+        },
+        ReplyEvent::ToolCallArguments {
+            id: "call_0".into(),
+            json: "{\"n\":\"\"1\"}".into(),
+        },
+    ] {
+        rig.send(Input::Reply { request, event }).unwrap();
+    }
+    let Some(Item::Call(before)) = rig.agent.unsaved_items().pop() else {
+        panic!("there's no call");
+    };
+    rig.events.clear();
+    let meant = "{\"n\":\"\\\"1\"}";
+    let parts = vec![text("I'll look."), call("shell", meant)];
+    rig.answer(request, parts, StopReason::ToolCalls);
+    let is_dropped = |event: &Event| matches!(event, Event::ItemsDropped { .. });
+    assert!(!rig.events.iter().any(is_dropped));
+    let after = rig.events.iter().find_map(|event| match event {
+        Event::CallChanged { call, .. } => Some(call),
+        _ => None,
+    });
+    let after = after.expect("the call is complete");
+    assert_eq!((after.id, after.arguments.as_str()), (before.id, meant));
+}
+
 /// The host finds what a text names. Whoever reads the log later sees it at the same place.
 #[test]
 fn a_picture_has_its_place_in_the_text() {

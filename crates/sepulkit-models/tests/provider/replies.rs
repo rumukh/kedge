@@ -181,6 +181,22 @@ async fn cached_tokens_are_part_of_the_input() {
     );
 }
 
+/// In a list, Claude has to write JSON itself, and sometimes it forgets a backslash. The next request has the call as
+/// it was meant.
+#[tokio::test]
+async fn a_call_with_too_few_backslashes_is_mended() {
+    let broken = stream("claude-tools").replace(r#": \"a.tx"#, r#": \"a \"b\".tx"#);
+    let server = Server::start([Answer::stream(&broken)]).await;
+    let stream = provider(&server.url)
+        .reply(hello(Messages), MakeWay::default())
+        .await
+        .unwrap();
+    let reply = read(stream).await.1.unwrap();
+    let meant = r#"{"path": "a \"b\".txt"}"#;
+    assert_eq!(reply.parts[1], call("toolu_2", "read", meant));
+    assert!(native(&reply).contains(&format!(r#""input":{meant}"#)));
+}
+
 /// The original goes back to the server, so nothing may be missing or changed.
 #[tokio::test]
 async fn the_original_is_kept() {
