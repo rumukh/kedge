@@ -198,7 +198,9 @@ pub enum Gap {
     Before(Box<str>),
     /// What has happened after what.
     Clock,
-    /// What has happened after the last call.
+    /// What has changed in the first part of the turn, because nobody was watching yet.
+    Start,
+    /// What the last commands have changed, because nobody could look after them.
     End,
     /// What has happened right before Sepulkit had ended in the middle of it.
     Restart,
@@ -317,6 +319,7 @@ mod saved {
     enum Missing {
         Before,
         Clock,
+        Start,
         End,
         Restart,
         Programs,
@@ -334,6 +337,7 @@ mod saved {
             match gap {
                 Missing::Before => Self::Before(name()),
                 Missing::Clock => Self::Clock,
+                Missing::Start => Self::Start,
                 Missing::End => Self::End,
                 Missing::Restart => Self::Restart,
                 Missing::Programs => Self::Programs,

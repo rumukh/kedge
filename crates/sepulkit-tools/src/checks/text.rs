@@ -298,7 +298,17 @@ fn is_elsewhere(file: &str) -> bool {
 fn in_short(line: &[String], more: &[&str]) -> String {
     const LONGEST: usize = 60;
     let program = line.first().map(|it| crate::irreversible::shown(it));
-    let arguments = line.iter().skip(1).map(String::as_str);
+    let mut arguments = line.get(1..).unwrap_or_default();
+    // Agents often say who they are first, as in `git -c user.name=Me commit`.
+    while program == Some("git")
+        && let [option, rest @ ..] = arguments
+    {
+        arguments = match (&**option, rest) {
+            ("-c", [_, rest @ ..]) | ("--no-pager" | "-P", rest) => rest,
+            _ => break,
+        };
+    }
+    let arguments = arguments.iter().map(String::as_str);
     let all: Vec<&str> = program.into_iter().chain(arguments).collect();
     let end = more.join(" ");
     let name = super::cut(&super::in_one_line(&all.join(" ")), LONGEST);
@@ -553,6 +563,10 @@ mod tests {
                 "<git -C web checkout -- a.rs",
             ),
             ("git merge next && cargo fmt", "git merge next; cargo fmt"),
+            (
+                "git -c user.name=T -c user.email=t@example.com --no-pager merge -q other",
+                "<git merge -q other",
+            ),
             ("git add -A && git commit -m 'a\nb'", "git commit -m a b"),
             (
                 "sed -i 's/a/b/' src/a.rs src/b.rs",

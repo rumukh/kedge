@@ -142,6 +142,7 @@ impl Changes {
             is_late: false,
             all: "".into(),
         };
+        self.unsaved = Some((turn, matches!(end, TurnEnd::Failed(_))));
         if !self.watcher.has_activity() {
             // Nobody has to see that, but the list of the session doesn't have to say that this turn is missing.
             return Some(without_list(Shown {
@@ -150,7 +151,6 @@ impl Changes {
                 ..Shown::default()
             }));
         }
-        self.unsaved = Some((turn, matches!(end, TurnEnd::Failed(_))));
         if let Some(found) = self.found.take_if(|found| found.turn == turn) {
             return Some(self.as_record(found, false));
         }

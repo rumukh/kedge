@@ -377,6 +377,64 @@ fn the_next_host_goes_on_with_it() {
     }
 }
 
+/// When a turn began, an earlier version was at work. Or this one, and then the host ended before the agent did anything.
+#[test]
+fn nobody_hides_that_the_beginning_is_missing() {
+    for has_begun_here in [false, true] {
+        let world = World::new(true);
+        let mut session = world.session("A");
+        let log = world.root.join("A.log");
+        let turn = PromptId::new();
+        if has_begun_here {
+            session.watcher.turn_begins(session.as_turn(turn, false));
+            session.think();
+            session.watcher.close();
+            (session.watcher, session.found) = world.watcher("A", Arc::new(git));
+        }
+        assert_eq!(log.exists(), has_begun_here);
+        session.watcher.go_on(Left {
+            turn: Some(session.as_turn(turn, true)),
+            ..Left::default()
+        });
+        session.think();
+        session.write("b.rs", "fn b() {}\n");
+        let (_, line, list) = session.finish(turn);
+        let more = if has_begun_here {
+            ""
+        } else {
+            " · some changes may be missing"
+        };
+        assert_eq!(line, format!("1 file changed +1 −0 · no check seen{more}"));
+        assert_eq!(
+            list.contains("when this turn began"),
+            !has_begun_here,
+            "{list}"
+        );
+        assert!(!list.contains("in the middle"), "{list}");
+
+        // All of that is saved. Then another agent wakes this one up, and the host crashes.
+        session.watcher.is_saved(turn, false);
+        session.think();
+        assert!(!log.exists());
+        let turn = session.turn(true);
+        session.write("c.rs", "fn c() {}\n");
+        assert!(log.exists());
+        (session.watcher, session.found) = world.watcher("A", Arc::new(git));
+        session.watcher.go_on(Left {
+            turn: Some(session.as_turn(turn, true)),
+            ..Left::default()
+        });
+        session.think();
+        let (_, line, _) = session.finish(turn);
+        assert_eq!(line, format!("2 files changed +2 −0 · no check seen{more}"));
+
+        // If nobody needs it, it's also not there after the host has ended.
+        session.watcher.is_saved(turn, false);
+        session.watcher.close();
+        assert!(!log.exists());
+    }
+}
+
 #[test]
 fn agents_in_the_same_project_know_of_each_other() {
     let world = World::new(true);

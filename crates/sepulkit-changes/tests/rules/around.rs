@@ -33,6 +33,7 @@ fn begun(at: u64) -> Begun {
         top: None,
         blind: Blind::NoRepository,
         after_gap: false,
+        came_late: false,
     }
 }
 

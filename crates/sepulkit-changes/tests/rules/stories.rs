@@ -648,6 +648,61 @@ pub fn tell<W: World>(new: &(dyn Fn(bool) -> W + Sync), with_restarts: bool) -> 
         move || after_the_user().edit(PARSE, &["a"]).test(TEST, 0).end(),
         "1 file changed +1 −0 · then `cargo test` passed",
     );
+    let many = &|s: &mut Story<W>| {
+        (0..120).for_each(|n| s.world.write(&format!("out{n}.txt"), "x\n"));
+    };
+    told.with(
+        "A command writes many files, and the next turn begins at once",
+        move || {
+            start()
+                .run_without_a_look("python make.py", |run| run.does(many))
+                .end_at_once()
+        },
+        "Nobody could look at what has changed",
+        &["Nobody could look at the files at the end"],
+        &[],
+    );
+    told.story(
+        "The same after an edit and a test",
+        move || {
+            start()
+                .edit(LIB, &["a"])
+                .test(TEST, 0)
+                .run_without_a_look("python make.py", |run| run.does(many))
+                .end_at_once()
+        },
+        "1 file changed +1 −0 · then `cargo test` passed · some changes may be missing",
+    );
+    told.with(
+        "The last thing was an edit, and that's known",
+        move || start().edit(LIB, &["a"]).end_at_once(),
+        "1 file changed +1 −0 · no check seen",
+        &[],
+        &["at the end"],
+    );
+    told.with(
+        "The last thing was a test",
+        move || {
+            start()
+                .edit(LIB, &["a"])
+                .run_without_a_look(TEST, |run| run.check(TEST, Some(0)))
+                .end_at_once()
+        },
+        "1 file changed +1 −0 · `cargo test` passed, but nobody knows what has changed since",
+        &[],
+        &["at the end"],
+    );
+    told.with(
+        "A command comes before the first look",
+        move || {
+            in_a_hurry()
+                .run("python make.py", |run| run.does(many))
+                .end()
+        },
+        "Nobody could look at what has changed",
+        &["Nobody had looked at the files before `python make.py` ran"],
+        &[],
+    );
     told.story(
         "A server from an earlier turn still runs",
         move || {

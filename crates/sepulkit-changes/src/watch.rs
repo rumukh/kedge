@@ -588,7 +588,7 @@ impl Desk {
 
     fn take(&mut self, shared: &Shared, job: Job) {
         match job {
-            Job::Turn(turn) => self.begin(shared, turn),
+            Job::Turn(turn) => self.begin(shared, turn, false),
             Job::Begins { command, is_shell } => self.command(match is_shell {
                 true => Command {
                     begun: command.begun,
@@ -632,9 +632,10 @@ impl Desk {
         }
     }
 
-    fn begin(&mut self, shared: &Shared, turn: Turn) {
+    /// `came_late`: see [`Begun`].
+    fn begin(&mut self, shared: &Shared, turn: Turn, came_late: bool) {
         if let Some(span) = self.span.as_mut().filter(|_| turn.goes_on) {
-            span.last = turn.id;
+            span.goes_on(turn.id);
             self.has_news = true;
             return;
         }
@@ -651,6 +652,7 @@ impl Desk {
             top,
             blind,
             after_gap: false,
+            came_late,
         };
         self.neighbour.forget();
         let log = Some(&*shared.around.log);
@@ -673,9 +675,7 @@ impl Desk {
         if let Some(turn) = left.turn {
             let id = turn.id;
             if self.span.is_none() {
-                self.begin(shared, turn);
-                // Something may have happened before that.
-                self.span.iter_mut().for_each(Span::has_lost_something);
+                self.begin(shared, turn, true);
             }
             self.span.iter_mut().for_each(|span| span.last = id);
             (self.has_news, self.is_urgent) = (true, true);

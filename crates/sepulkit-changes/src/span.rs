@@ -12,7 +12,7 @@ use sepulkit_core::{id::PromptId, time::Timestamp};
 
 use crate::{
     compare::compare,
-    log::{Begun, Entry, Log},
+    log::{self, Begun, Entry, Log},
     look::{Learned, Look, Name, Observer, name_of, path_of},
     rules::{Blind, Command, Edit, Evidence, Gap, Piece, Seen, Who, evidence},
     state::{File, State},
@@ -31,10 +31,13 @@ pub struct Span {
 
 /// What a restart would know.
 enum Remembered {
-    /// It will be there as soon as the agent does something. Before that, there's nothing to say.
-    Later(PathBuf),
-    There(Log),
-    /// It couldn't be written, or nobody needs it. Then a restart knows nothing.
+    /// Nothing, because everything is saved with the session.
+    Nothing(PathBuf),
+    /// Only when it has begun. The rest follows as soon as the agent does something, because before that, there's nothing
+    /// to say.
+    Begin(PathBuf),
+    All(Log),
+    /// It couldn't be written.
     Never,
 }
 
@@ -83,7 +86,8 @@ impl Span {
         log: Option<&Path>,
     ) -> Self {
         let mut span = Self::blank(begun);
-        span.remembered = log.map_or(Remembered::Never, |it| Remembered::Later(it.into()));
+        span.remembered = log.map_or(Remembered::Never, |it| Remembered::Nothing(it.into()));
+        span.leave_a_mark();
         if let Some(last) = observer.last_look() {
             // Until there's a newer one.
             let old = Look {
@@ -94,6 +98,23 @@ impl Span {
         }
         running.into_iter().for_each(|it| span.command(it));
         span
+    }
+
+    /// The next turn is about the same prompt.
+    pub fn goes_on(&mut self, turn: PromptId) {
+        self.last = turn;
+        self.leave_a_mark();
+    }
+
+    /// Without this, the next host would think that an earlier version was at work when the turn began.
+    fn leave_a_mark(&mut self) {
+        let Remembered::Nothing(path) = &self.remembered else {
+            return;
+        };
+        let begun = Entry::Begun(self.begun.clone());
+        let left = Log::new(path).and_then(|mut log| log.write(&begun));
+        left.unwrap_or_else(|problem| complain(&problem));
+        self.remembered = Remembered::Begin(path.clone());
     }
 
     fn blank(begun: Begun) -> Self {
@@ -154,13 +175,20 @@ impl Span {
                 } => span.reopen(since, at, has_crashed),
             }
         }
-        span.remembered = Remembered::There(log);
+        span.remembered = Remembered::All(log);
         let has_crashed = is_cut || !is_closed;
         span.write(|| Entry::Opened {
             at: now,
             since,
             has_crashed,
         });
+        // Otherwise, a power cut could take it back to where the last one has closed it. And then it would look as if
+        // nothing was missing.
+        if let Remembered::All(log) = &span.remembered
+            && let Err(problem) = log.sync()
+        {
+            complain(&problem);
+        }
         span.reopen(since, now, has_crashed);
         let is_lost = |it: &&Command| it.ended.is_none() && !it.call.as_deref().is_some_and(lives);
         let lost: Vec<Command> = span.seen.commands.iter().filter(is_lost).cloned().collect();
@@ -186,15 +214,27 @@ impl Span {
 
     /// A place for everything that somebody has seen until now.
     fn remember(&mut self) {
-        let Remembered::Later(path) = &self.remembered else {
+        let (Remembered::Nothing(path) | Remembered::Begin(path)) = &self.remembered else {
             return;
         };
         let new = Log::new(path);
         self.remembered = match new.inspect_err(complain) {
-            Ok(log) => Remembered::There(log),
+            Ok(log) => Remembered::All(log),
             Err(_) => Remembered::Never,
         };
         let mut entries = vec![Entry::Begun(self.begun.clone())];
+        // If it was forgotten before, there's more than looks.
+        entries.extend(self.seen.commands.iter().cloned().map(Entry::Command));
+        entries.extend(self.seen.edits.iter().cloned().map(|edit| Entry::Edits {
+            call: Box::default(),
+            edits: vec![edit],
+        }));
+        let absences = self.seen.absences.iter();
+        entries.extend(absences.map(|&(since, at)| Entry::Opened {
+            at,
+            since,
+            has_crashed: true,
+        }));
         // Only the last one of them has to say what the project was like.
         let looks = self.seen.looks.iter().cloned();
         entries.extend(looks.map(|look| Entry::Look(look, Learned::default())));
@@ -211,13 +251,14 @@ impl Span {
     }
 
     fn write(&mut self, entry: impl FnOnce() -> Entry) {
-        let Remembered::There(log) = &mut self.remembered else {
+        let Remembered::All(log) = &mut self.remembered else {
             return;
         };
         if let Err(problem) = log.write(&entry()) {
             complain(&problem);
             // Half of it would be worse than nothing.
             self.forget();
+            self.remembered = Remembered::Never;
         }
     }
 
@@ -291,15 +332,10 @@ impl Span {
         is_news
     }
 
-    /// Something from before this was lost, although nobody knows what.
-    pub fn has_lost_something(&mut self) {
-        self.has_crashed = true;
-    }
-
     /// Somebody has looked, and `observer` knows what the project is like now.
     pub fn look(&mut self, look: Look, observer: Observer) {
         let learned = match self.remembered {
-            Remembered::There(_) => observer.learned(&self.observer),
+            Remembered::All(_) => observer.learned(&self.observer),
             _ => Learned::default(),
         };
         self.write(|| Entry::Look(look.clone(), learned));
@@ -309,7 +345,7 @@ impl Span {
     fn add_look(&mut self, look: Look, observer: Observer) {
         self.observer = observer;
         let has_begun = !self.seen.edits.is_empty() || self.foreground().next().is_some();
-        if has_begun || look.is_old || self.has_crashed {
+        if has_begun || look.is_old || self.has_crashed || self.begun.came_late {
             self.seen.looks.push(look);
             return;
         }
@@ -359,17 +395,12 @@ impl Span {
         !self.seen.edits.is_empty() || self.seen.commands.iter().any(is_new)
     }
 
-    /// Whether somebody has looked since the last thing that the agent has done.
-    pub fn is_up_to_date(&self) -> bool {
-        let edits = self.seen.edits.iter().map(|it| it.ended);
-        let commands = self.seen.commands.iter().filter_map(|it| it.ended);
-        let Some(last) = edits.chain(commands).max() else {
-            return true;
-        };
-        let looks = &self.seen.looks;
-        looks
-            .last()
-            .is_some_and(|look| look.begun >= last && !look.is_old)
+    /// Whether nobody has looked since a command that may have changed something. What an edit has done is known anyway.
+    fn misses_the_end(&self) -> bool {
+        let last = self.seen.looks.last().filter(|look| !look.is_old);
+        let is_unseen = |ended: Timestamp| last.is_none_or(|last| last.begun < ended);
+        let commands = self.seen.commands.iter().filter(|it| !it.changes_nothing);
+        commands.filter_map(|it| it.ended).any(is_unseen)
     }
 
     /// Those that go on after their calls, and haven't ended.
@@ -390,10 +421,11 @@ impl Span {
         let mut evidence = evidence(&self.seen);
         evidence.between = evidence.between.filter(|_| !self.begun.after_gap);
         compare(&mut evidence, &self.seen);
-        let is_late = evidence.blind.is_none() && !self.is_up_to_date();
+        let misses_the_end = evidence.blind.is_none() && self.misses_the_end();
         let gaps = [
+            self.begun.came_late.then_some(Gap::Start),
             self.has_crashed.then_some(Gap::Restart),
-            is_late.then_some(Gap::End),
+            misses_the_end.then_some(Gap::End),
         ];
         evidence.gaps.extend(gaps.into_iter().flatten());
         evidence
@@ -401,14 +433,22 @@ impl Span {
 
     /// Somebody else goes on with it later, and nothing is missing.
     pub fn close(mut self, now: Timestamp) {
+        if let Remembered::Begin(_) = self.remembered {
+            self.remember();
+        }
         self.write(|| Entry::Closed(now));
     }
 
-    /// Nobody will need it after a restart.
+    /// Nobody will need it after a restart, because all of it is saved with the session. If the agent goes on with it after
+    /// all, it comes back.
     pub fn forget(&mut self) {
-        if let Remembered::There(log) = std::mem::replace(&mut self.remembered, Remembered::Never) {
-            log.remove();
-        }
+        let path = match &self.remembered {
+            Remembered::Begin(path) => path.clone(),
+            Remembered::All(log) => log.path().to_owned(),
+            Remembered::Nothing(_) | Remembered::Never => return,
+        };
+        self.remembered = Remembered::Nothing(path.clone());
+        log::remove(&path);
     }
 
     /// For tests.

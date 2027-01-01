@@ -107,6 +107,7 @@ impl<W: World> Story<W> {
             top: Some("/project".into()),
             blind: Blind::NoRepository,
             after_gap: false,
+            came_late: false,
         };
         let log = self.log();
         self.span = Some(match self.span.take() {
@@ -367,6 +368,11 @@ impl<W: World> Story<W> {
     pub fn end(&mut self) -> Evidence {
         self.wait();
         self.look();
+        self.end_at_once()
+    }
+
+    /// The first call of the next turn has stopped the last look.
+    pub fn end_at_once(&mut self) -> Evidence {
         let evidence = self.span().evidence();
         // It's saved in between.
         let saved = serde_json::to_string(&evidence).unwrap();

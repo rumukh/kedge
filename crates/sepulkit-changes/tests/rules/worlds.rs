@@ -85,6 +85,8 @@ pub struct Random<W> {
     span: Span,
     /// What it's remembered in, if Sepulkit ends now and then.
     remembered: Option<TempDir>,
+    /// So much of that survives a power cut.
+    safe: usize,
     restarts: usize,
     /// What was found out about the turns before this one.
     turns: Vec<Evidence>,
@@ -123,6 +125,7 @@ impl<W: World> Random<W> {
             top: Some("/project".into()),
             blind: Blind::NoRepository,
             after_gap: false,
+            came_late: false,
         };
         let mut this = Self {
             world,
@@ -133,6 +136,7 @@ impl<W: World> Random<W> {
             seen: Seen::default(),
             span: Span::new(begun, Observer::default(), Vec::new(), log.as_deref()),
             remembered,
+            safe: 0,
             restarts: 0,
             turns: Vec::new(),
             looks: Vec::new(),
@@ -195,12 +199,14 @@ impl<W: World> Random<W> {
             // The power was cut, and the last entries never got to the disk. At the end, there can be half of one.
             let bytes = fs::read(&log).unwrap();
             let first = bytes.iter().position(|byte| *byte == b'\n').unwrap() + 1;
-            let some = bytes.len() - self.dice.below(3_000).min(bytes.len() - first);
+            let most = bytes.len() - first.max(self.safe);
+            let some = bytes.len() - self.dice.below(3_000).min(most);
             fs::write(&log, &bytes[..some]).unwrap();
         }
         self.wait();
         let now = self.now();
         self.span = Span::restore(&log, &|_| false, now).unwrap();
+        self.safe = fs::metadata(&log).unwrap().len() as usize;
         self.restarts += 1;
     }
 

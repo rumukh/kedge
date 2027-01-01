@@ -102,6 +102,9 @@ pub struct Begun {
     /// this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub after_gap: bool,
+    /// The turn has begun before that, and nobody has watched it then, because an earlier version was at work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub came_late: bool,
 }
 
 impl Begun {
@@ -188,13 +191,17 @@ impl Log {
         Ok(())
     }
 
-    /// Without it, a restart knows that it knows nothing.
-    pub fn remove(self) {
-        drop(self.file);
-        remove(&self.path);
+    /// Whatever is in there by now survives a power cut.
+    pub fn sync(&self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }
 
+/// Without it, a restart knows that it knows nothing.
 pub fn remove(path: &Path) {
     if let Err(problem) = fs::remove_file(path)
         && problem.kind() != io::ErrorKind::NotFound

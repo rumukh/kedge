@@ -77,12 +77,14 @@ pub fn line(evidence: &Evidence) -> Option<Line> {
     let failed = evidence.failed.iter().filter(|it| !it.was_changed_later);
     let failed: Vec<&str> = failed.map(|it| &*it.name).collect();
     let latest = latest(evidence);
+    let mut misses_some = evidence.blind.is_none() && evidence.gaps.iter().any(Gap::hides_changes);
     if parts.is_empty() {
         let has_checks = !evidence.checks.is_empty() || !unfinished(evidence).is_empty();
-        if failed.is_empty() && !has_checks {
+        if failed.is_empty() && !has_checks && !misses_some {
             return None;
         }
         let nothing = match (evidence.blind, evidence.files.is_empty()) {
+            _ if std::mem::take(&mut misses_some) => "Nobody could look at what has changed",
             (Some(_), _) => "Nothing edited",
             (None, true) => "Nothing changed",
             (None, false) => "Nothing changed by this turn",
@@ -121,6 +123,9 @@ pub fn line(evidence: &Evidence) -> Option<Line> {
     }
     if evidence.blind.is_some() {
         parts.push("without Git, nobody sees other changes".into());
+    }
+    if misses_some {
+        parts.push("some changes may be missing".into());
     }
     Some(Line {
         title: parts.remove(0),
@@ -368,6 +373,9 @@ fn gaps(all: &[Gap]) -> Vec<String> {
             Gap::Clock => {
                 "Somebody has set the clock back, so nobody knows what has changed since a check.".into()
             }
+            Gap::Start => {
+                "Nobody was watching when this turn began, so its first changes may be missing.".into()
+            }
             Gap::End => {
                 "Nobody could look at the files at the end, so the last changes may be missing.".into()
             }
@@ -484,6 +492,16 @@ impl Surroundings<'_> {
             Some(rest) => rest.into(),
             None => format!("{}/{name}", self.top.trim_end_matches('/')),
         }
+    }
+}
+
+impl Gap {
+    /// Whether this turn may have changed something that's in no list because of that.
+    fn hides_changes(&self) -> bool {
+        matches!(
+            self,
+            Self::Before(_) | Self::Start | Self::End | Self::Turns(_) | Self::Unseen(_)
+        )
     }
 }
 
