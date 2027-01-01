@@ -1,6 +1,6 @@
 //! Asks Git about a checkout in such a way that nothing in there changes, and nothing from there runs.
 
-use std::{fs, path::Path, process::Command};
+use std::{env, fs, path::Path, process::Command};
 
 use super::{away_from, real, repository};
 
@@ -14,10 +14,32 @@ const PLACES: [&str; 6] = [
     "GIT_PREFIX",
 ];
 
+/// Whether it's the real one. Every Mac has a `/usr/bin/git`. But as long as nobody has installed the tools for
+/// developers, that only opens a window and asks for them.
+pub fn is_real(git: &Command) -> bool {
+    const TOOLS: [&str; 3] = [
+        "/Library/Developer/CommandLineTools/usr/bin/git",
+        "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+        "/var/db/xcode_select_link",
+    ];
+    if !cfg!(target_os = "macos") || TOOLS.iter().any(|it| Path::new(it).exists()) {
+        return true;
+    }
+    let mut own = git.get_envs().filter(|(name, _)| *name == "PATH");
+    let path = match own.next() {
+        Some((_, path)) => path.map(Into::into),
+        None => env::var_os("PATH"),
+    };
+    let path = path.unwrap_or_default();
+    let mut all = env::split_paths(&path).map(|folder| folder.join(git.get_program()));
+    all.find(|it| it.is_file())
+        .is_some_and(|first| first != *"/usr/bin/git")
+}
+
 /// Turns the bare program into one that only reads what's in this checkout. It takes no lock, asks nobody, and
-/// contacts no other computer. `None` if that can't be promised for this repository.
+/// contacts no other computer. `None` if that can't be promised for this repository, or if it isn't [real](is_real).
 pub fn reading(mut git: Command, top: &Path) -> Option<Command> {
-    if !can_be_asked(top) {
+    if !is_real(&git) || !can_be_asked(top) {
         return None;
     }
     for name in PLACES {
@@ -126,15 +148,17 @@ mod tests {
     fn variables_of_the_host_lead_nowhere_else() {
         let folder = repository_with("");
         let top = real(folder.path()).unwrap();
+        // One of its own is always real.
+        fs::write(folder.path().join("git"), "").unwrap();
         let mut git = Command::new("git");
-        git.env("GIT_DIR", "/elsewhere").env("PATH", "/bin");
+        git.env("GIT_DIR", "/elsewhere").env("PATH", folder.path());
         let git = reading(git, &top).unwrap();
         let value = |name: &str| {
             let mut all = git.get_envs();
             all.find(|(it, _)| *it == name).and_then(|(_, value)| value)
         };
         assert_eq!(value("GIT_DIR"), None);
-        assert_eq!(value("PATH"), Some("/bin".as_ref()));
+        assert_eq!(value("PATH"), Some(folder.path().as_ref()));
         assert_eq!(value("GIT_OPTIONAL_LOCKS"), Some("0".as_ref()));
     }
 }

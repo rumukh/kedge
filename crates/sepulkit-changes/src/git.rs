@@ -110,8 +110,11 @@ impl Checkout {
             return Err(Blind::FarAway);
         }
         let top = paths::checkout(&folder).ok_or(Blind::NoRepository)?;
-        let top = top.to_owned();
-        git::reading(git(), &top).ok_or(Blind::Settings)?;
+        let (top, program) = (top.to_owned(), git());
+        if !git::is_real(&program) {
+            return Err(Blind::Failed);
+        }
+        git::reading(program, &top).ok_or(Blind::Settings)?;
         Ok(Self {
             top,
             git,
