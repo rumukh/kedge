@@ -7,10 +7,14 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use tokio::{process::Child, task::spawn_blocking, time::sleep};
+use tokio::{
+    process::Child,
+    task::spawn_blocking,
+    time::{Instant, sleep},
+};
 
 use super::{IN_USE, Problem, START_PROBLEM};
 use crate::{
@@ -85,6 +89,13 @@ pub async fn reach(
         match pipe::connect(pipe).await {
             Ok(stream) => return Ok((stream, starting)),
             Err(error) if is_nobody_there(&error) => {}
+            // If somebody has killed it, Windows only takes its pipe away when the disk has done what it still wanted. On
+            // a slow one, that can take a while, and the next host comes right after that.
+            Err(error)
+                if error.kind() == io::ErrorKind::TimedOut && start.elapsed() < LONGEST_START =>
+            {
+                continue;
+            }
             Err(error) => {
                 let problem = format!("Can't connect to the Sepulkit host: {error}.");
                 return Err(Problem::unclear(problem));
@@ -268,6 +279,28 @@ fn from_cargo(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// For example because somebody has killed it, and Windows isn't done with it yet.
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_lets_nobody_in_gets_more_time() {
+        let folder = tempfile::tempdir().unwrap();
+        let place = Place::new(folder.path()).unwrap();
+        let mut listener = pipe::Listener::bind(&place.pipe).await.unwrap();
+        let _first = pipe::connect(&place.pipe).await.unwrap();
+        let later = async {
+            sleep(LONGEST_START / 2).await;
+            listener.accept().await.unwrap()
+        };
+        let (_accepted, second) = tokio::join!(later, reach(&place, None));
+        assert!(second.is_ok());
+
+        // Now it's the same again, and that doesn't change any more.
+        let third = reach(&place, None).await;
+        let text = third.map(drop).map_err(|problem| problem.text);
+        let problem = "Can't connect to the Sepulkit host: it lets nobody in.";
+        assert_eq!(text, Err(problem.into()));
+    }
 
     #[test]
     fn a_host_doesnt_know_that_cargo_has_started_it() {
