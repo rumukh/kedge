@@ -1328,9 +1328,10 @@ impl Agent {
         let trouble = &self.state.carried.trouble;
         let is_too_long = error.kind == ModelErrorKind::InputTooLong;
         let is_too_large = error.kind == ModelErrorKind::TooManyBytes;
-        // The new one may have nothing against it. The state can't say that: it doesn't know who was only
-        // told what to summarise.
-        let asks_another = asking.model != self.state.carried.model.model;
+        // The user has chosen another one in the meantime, and that one may have nothing against it. The state
+        // can't say that: it doesn't know who was only told what to summarise.
+        let may_be_better = asking.model != self.state.carried.model.model
+            && (is_rejected || error.kind == ModelErrorKind::NoModel);
         if error.kind.is_temporary() && trouble.failures < self.setup.limits.retries {
             let at = fx.now + self.pause(self.state.carried.trouble.failures, error.retry_after);
             let failure = Failure::from(error);
@@ -1353,7 +1354,7 @@ impl Agent {
             self.try_without_files(fx, turn, error.into());
         } else if (is_too_long || is_too_large)
             && trouble.too_long.max(trouble.too_large) < MOST_SQUEEZES
-            || is_rejected && asks_another
+            || may_be_better
         {
             let size_of = &*self.live.sizes.0;
             let bytes = is_too_large.then(|| bytes::of_request(&self.state, size_of));

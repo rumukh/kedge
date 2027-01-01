@@ -365,6 +365,8 @@ impl Model {
                 ModelErrorKind::Connection,
                 ModelErrorKind::SignInNeeded,
                 ModelErrorKind::Rejected,
+                ModelErrorKind::NotAllowed,
+                ModelErrorKind::NoModel,
                 ModelErrorKind::Protocol,
             ]);
             let retry_after = self.rng.percent(30).then(|| 1 + self.rng.below(90));

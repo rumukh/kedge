@@ -227,7 +227,7 @@ async fn if_there_is_no_new_token_its_reason_counts() {
 async fn nothing_else_is_tried_again() {
     let named = |code: &str| format!(r#"{{"error":{{"code":"{code}"}}}}"#);
     for (status, code, kind) in [
-        (400, "model_not_supported", ModelErrorKind::NotAllowed),
+        (400, "model_not_supported", ModelErrorKind::NoModel),
         (403, "cyber_policy", ModelErrorKind::NotAllowed),
         (413, "", ModelErrorKind::TooManyBytes),
         (429, "", ModelErrorKind::RateLimited),

@@ -75,6 +75,8 @@ pub struct Checks {
     whole: HashSet<String>,
     /// It thinks so of this one.
     suspected: Option<String>,
+    /// Something was wrong with the last request, or its model has refused again.
+    was_rejected: bool,
     /// The replies that have made way since the last complete one.
     finished: Vec<Finished>,
     /// Images and recordings that a server has rejected.
@@ -169,6 +171,7 @@ pub struct Counts {
     /// Stopped by a limit of what they may cost.
     pub halted: usize,
     pub failed_turns: usize,
+    pub repairs: usize,
     pub steered: usize,
     /// Calls that didn't run because a new prompt came first.
     pub overtaken: usize,
@@ -265,6 +268,7 @@ impl Counts {
         self.stopped += more.stopped;
         self.halted += more.halted;
         self.failed_turns += more.failed_turns;
+        self.repairs += more.repairs;
         self.steered += more.steered;
         self.overtaken += more.overtaken;
         self.unanswered += more.unanswered;
@@ -447,6 +451,7 @@ impl Checks {
                 self.writing = None;
                 if matches!(end, TurnEnd::Failed(it) if it.kind == FailureKind::Rejected) {
                     self.suspected = None;
+                    self.was_rejected = true;
                 }
                 self.all_calls_have_ended();
                 let is_stop = matches!(end, TurnEnd::Stopped | TurnEnd::TakenBack);
@@ -503,6 +508,12 @@ impl Checks {
                     assert!(is_real, "there was no long break");
                     self.counts.breaks += 1;
                 }
+                if stretch.why == StretchReason::Repair {
+                    assert!(self.was_rejected, "nothing was wrong with the last request");
+                    self.counts.repairs += 1;
+                }
+                // If the session has only moved, the turn hasn't gone on yet.
+                self.was_rejected &= self.turn.is_none();
                 self.counts.new_trust += usize::from(stretch.why == StretchReason::NewTrust);
                 self.stretches += 1;
                 self.began = now;
@@ -532,6 +543,7 @@ impl Checks {
             } => {
                 self.has_answered(*request, reply);
                 self.all_calls_have_ended();
+                self.was_rejected = false;
                 let made_way = reply.stop.is_made_way();
                 self.is_ending = calls.is_empty() && !made_way;
                 self.refused = reply.stop == StopReason::Refusal;
@@ -609,6 +621,7 @@ impl Checks {
                         self.counts.without_thought += 1;
                         self.lose_originals();
                     } else if failure.message != "Rejected" {
+                        self.was_rejected = true;
                         self.counts.refused_again += 1;
                     }
                 }

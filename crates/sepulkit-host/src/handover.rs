@@ -662,10 +662,12 @@ impl Handover {
 /// Whether the version could be the reason. Everything else happens to all versions now and then. Without
 /// a network or a sign-in, for example, none would work.
 fn is_real(error: &ModelError) -> bool {
-    matches!(
-        error.kind,
-        ModelErrorKind::Rejected | ModelErrorKind::Protocol
-    )
+    use ModelErrorKind::*;
+    match error.kind {
+        Rejected | NoModel | Protocol => true,
+        SignInNeeded | NotAllowed | RateLimited | Unavailable | Connection => false,
+        InputTooLong | TooManyBytes => false,
+    }
 }
 
 /// For several notes about one change.

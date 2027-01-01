@@ -381,6 +381,7 @@ fn error(failure: &Failure) -> ErrorResponsePart {
         FailureKind::TooManyBytes => "tooManyBytes",
         FailureKind::Rejected => "rejected",
         FailureKind::NotAllowed => "notAllowed",
+        FailureKind::NoModel => "noModel",
         FailureKind::Protocol => "protocol",
         FailureKind::OutputLimit => "outputLimit",
         FailureKind::Repeating => "repeating",

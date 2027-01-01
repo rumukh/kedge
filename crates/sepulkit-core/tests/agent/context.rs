@@ -1059,26 +1059,37 @@ fn a_model_that_takes_over_is_told_what_has_happened() {
 /// For example because nobody may use it any more. Each try would be rejected, and there'd be no end to it.
 #[test]
 fn a_model_that_rejects_what_it_was_told_isnt_asked_again() {
-    let mut rig = Rig::at_work(claude());
-    let asked = rig.asked();
-    let long = text(&"z".repeat(1_000_000));
-    rig.reply_to(&asked, vec![long, call("shell", "{\"n\":0}")]);
-    rig.runs_with(outcome("ok", false));
-    let asked = rig.asked();
-    let next = ModelChoice {
-        max_input_tokens: 272_000,
-        ..ModelChoice::unknown("gpt-5.3-codex")
-    };
-    rig.send(Input::UseModel(next)).unwrap();
-    rig.reply_to(&asked, vec![text("Wait."), call("shell", "{}")]);
-    rig.runs_with(outcome("ok", false));
+    for goes_back in [false, true] {
+        let mut rig = Rig::at_work(claude());
+        let asked = rig.asked();
+        let long = text(&"z".repeat(1_000_000));
+        rig.reply_to(&asked, vec![long, call("shell", "{\"n\":0}")]);
+        rig.runs_with(outcome("ok", false));
+        let asked = rig.asked();
+        let next = ModelChoice {
+            max_input_tokens: 272_000,
+            ..ModelChoice::unknown("gpt-5.3-codex")
+        };
+        rig.send(Input::UseModel(next)).unwrap();
+        rig.reply_to(&asked, vec![text("Wait."), call("shell", "{}")]);
+        rig.runs_with(outcome("ok", false));
 
-    let asked = rig.asked();
-    assert!(wants_summary(&asked.request));
-    assert_eq!(asked.request.history.len(), 1);
-    fail(&mut rig, &asked, ModelErrorKind::Rejected);
-    assert!(rig.asks_nothing());
-    assert!(matches!(rig.ends()[..], [(_, TurnEnd::Failed(_))]));
+        let asked = rig.asked();
+        assert!(wants_summary(&asked.request));
+        assert_eq!(asked.request.history.len(), 1);
+        if goes_back {
+            rig.send(Input::UseModel(claude())).unwrap();
+        }
+        fail(&mut rig, &asked, ModelErrorKind::Rejected);
+        if goes_back {
+            // The first one has never rejected anything, so it gets everything as it was.
+            assert_eq!(rig.asked().request.history.len(), 5);
+            assert_eq!(rig.stretches(), []);
+            continue;
+        }
+        assert!(rig.asks_nothing());
+        assert!(matches!(rig.ends()[..], [(_, TurnEnd::Failed(_))]));
+    }
 }
 
 #[test]

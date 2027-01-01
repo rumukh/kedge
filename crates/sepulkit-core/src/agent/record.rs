@@ -380,6 +380,7 @@ pub enum FailureKind {
     TooManyBytes,
     Rejected,
     NotAllowed,
+    NoModel,
     Protocol,
     /// The replies kept ending too early, mostly because of the output limit.
     OutputLimit,
@@ -415,6 +416,7 @@ impl From<ModelErrorKind> for FailureKind {
             ModelErrorKind::TooManyBytes => Self::TooManyBytes,
             ModelErrorKind::Rejected => Self::Rejected,
             ModelErrorKind::NotAllowed => Self::NotAllowed,
+            ModelErrorKind::NoModel => Self::NoModel,
             ModelErrorKind::Protocol => Self::Protocol,
         }
     }

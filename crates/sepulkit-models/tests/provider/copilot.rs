@@ -200,7 +200,7 @@ async fn models_that_cannot_be_called_are_left_out() {
     assert_eq!(computer.starts().len(), 1);
     assert_eq!(computer.log().last().unwrap()["end"], true);
     let unknown = copilot.model("auto").await.err().unwrap();
-    assert_eq!(unknown.kind, ModelErrorKind::NotAllowed);
+    assert_eq!(unknown.kind, ModelErrorKind::NoModel);
 }
 
 #[tokio::test]

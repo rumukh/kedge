@@ -149,11 +149,12 @@ impl Complaint {
             "api_error",
             "internal_error",
         ];
-        // Nothing is wrong with a request for a model that isn't there any more.
-        const NOT_ALLOWED: [&str; 3] = ["policy", "permission", "model_not"];
+        const NOT_ALLOWED: [&str; 2] = ["policy", "permission"];
         const REFUSED: [&str; 2] = ["invalid", "not_found"];
         if self.is_about_quota() || self.is_named(&NOT_ALLOWED) {
             ModelErrorKind::NotAllowed
+        } else if self.is_named(&["model_not"]) {
+            ModelErrorKind::NoModel
         } else if self.is_about_bytes() {
             ModelErrorKind::TooManyBytes
         } else if self.is_about_length() {
@@ -166,7 +167,7 @@ impl Complaint {
             match self.status {
                 Some(400 | 401) if self.is_about_credentials() => ModelErrorKind::SignInNeeded,
                 Some(429) => ModelErrorKind::RateLimited,
-                Some(404) => ModelErrorKind::NotAllowed,
+                Some(404) => ModelErrorKind::NoModel,
                 Some(408 | 500..) => ModelErrorKind::Unavailable,
                 Some(_) => ModelErrorKind::Rejected,
                 None if self.is_named(&REFUSED) => ModelErrorKind::Rejected,
@@ -253,7 +254,7 @@ mod tests {
         for (status, body, kind) in [
             (401, "unauthorized: token authentication failed\n".into(), SignInNeeded),
             (400, "bad request: Authorization header is badly formatted\n".into(), SignInNeeded),
-            (400, github("model_not_supported", "The requested model is not supported."), NotAllowed),
+            (400, github("model_not_supported", "The requested model is not supported."), NoModel),
             (400, github("invalid_request_body", "No tool output found."), Rejected),
             (400, github("model_max_prompt_tokens_exceeded", "prompt token count of 9 exceeds the limit of 8"), InputTooLong),
             (400, github("context_length_exceeded", ""), InputTooLong),
@@ -267,7 +268,7 @@ mod tests {
             (403, github("cyber_policy", "Not allowed."), NotAllowed),
             (403, claude("permission_error", "Not for you."), NotAllowed),
             (403, "forbidden\n".into(), Rejected),
-            (404, claude("not_found_error", "model: x"), NotAllowed),
+            (404, claude("not_found_error", "model: x"), NoModel),
             (408, String::new(), Unavailable),
             (429, String::new(), RateLimited),
             (429, github("user_weekly_rate_limited", "x"), RateLimited),

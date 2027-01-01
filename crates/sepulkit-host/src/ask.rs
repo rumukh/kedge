@@ -114,7 +114,7 @@ async fn answer(host: &Arc<Host>, wanted: Ask) -> Result<Answered, Fault> {
     (host.warm_up)();
     let reply = patiently(&*host.models, &request).await;
     let reply = reply.map_err(|error| {
-        if let ModelErrorKind::Rejected | ModelErrorKind::NotAllowed = error.kind {
+        if let ModelErrorKind::Rejected | ModelErrorKind::NoModel = error.kind {
             // Maybe it can't hear after all, or it's gone. Clients should know that, too.
             host.look_for_models();
         }

@@ -747,7 +747,7 @@ impl State {
                 let size = context::size(self);
                 let may_mind_way = self.may_mind_way();
                 let has_content = bytes::has_content(self);
-                let asks_another = self.asks_another();
+                let refuses_again = self.refused().is_some() && !self.asks_another();
                 let trouble = &mut self.carried.trouble;
                 trouble.failures += 1;
                 trouble.wait = retry_at.map(|until| Wait { since: at, until });
@@ -771,10 +771,8 @@ impl State {
                     FailureKind::Rejected if *without_files => self.lose_new_files(),
                     // It may only be about what the model has thought last.
                     FailureKind::Rejected if may_mind_way => lose_originals(&mut self.history),
-                    // The new one may have nothing against it.
-                    FailureKind::Rejected if asks_another => {}
-                    // The same request would only be rejected again.
-                    FailureKind::Rejected | FailureKind::NotAllowed => trouble.repair = true,
+                    FailureKind::Rejected if refuses_again => trouble.repair = true,
+                    // Another model comes next, and it may have nothing against it.
                     _ => {}
                 }
                 self.carried.usage += usage.unwrap_or_default();
@@ -969,10 +967,10 @@ impl State {
             .take()
             .filter(|failed| failed.id == turn);
         self.carried.trouble = Trouble {
-            // The same request would only be rejected again.
+            // The same request would only be rejected again. But if the user had used up their allowance, for
+            // example, nothing was wrong with it.
             repair: failed.as_ref().is_some_and(|failed| {
-                let kind = failed.failure.kind;
-                matches!(kind, FailureKind::Rejected | FailureKind::NotAllowed)
+                failed.failure.kind == FailureKind::Rejected
                     && failed.model == self.carried.model.model
             }),
             ..Trouble::default()

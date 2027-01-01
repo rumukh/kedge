@@ -224,9 +224,11 @@ pub enum ModelErrorKind {
     TooManyBytes,
     /// The server rejected the request, and sending it again won't help.
     Rejected,
-    /// The same, but nothing is wrong with the request. The user has used up their allowance, somebody
-    /// doesn't allow it, or there's no such model for them.
+    /// The same, but nothing is wrong with the request. The user has used up their allowance, or
+    /// somebody doesn't allow it.
     NotAllowed,
+    /// Here, nothing is wrong with it either: there's no such model, or not for this user.
+    NoModel,
     /// The server sent something we don't understand.
     Protocol,
 }

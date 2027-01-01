@@ -158,15 +158,18 @@ fn another_server_may_mind_what_is_old() {
 /// Before the first one has said that, the user has chosen another model. That one gets its chance.
 #[test]
 fn what_a_model_rejects_says_nothing_about_the_next_one() {
-    let mut rig = Rig::new();
-    rig.send(say(1, "Look.", Delivery::Queue)).unwrap();
-    rig.step("{}", with("new", vec![image("01")]));
-    rig.send(Input::UseModel(model("other"))).unwrap();
-    let sent = rig.fail(ModelErrorKind::Rejected);
-    assert_eq!(rig.ends(), []);
-    let (_, again) = rig.ask();
-    assert_eq!((again.model.as_str(), readable(&again)), ("other", sent));
+    for kind in [ModelErrorKind::Rejected, ModelErrorKind::NoModel] {
+        let mut rig = Rig::new();
+        rig.send(say(1, "Look.", Delivery::Queue)).unwrap();
+        rig.step("{}", with("new", vec![image("01")]));
+        rig.send(Input::UseModel(model("other"))).unwrap();
+        let sent = rig.fail(kind);
+        assert_eq!(rig.ends(), []);
+        let (_, again) = rig.ask();
+        assert_eq!((again.model.as_str(), readable(&again)), ("other", sent));
+    }
 }
+
 #[test]
 fn a_message_without_anything_else_still_says_something() {
     let mut rig = Rig::new();
