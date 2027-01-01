@@ -51,6 +51,7 @@ mod service;
 mod sessions;
 #[path = "../../../sepulkit-cli/src/web/page/tests/site.rs"]
 mod site;
+mod sources;
 mod speed;
 mod terminal;
 mod updates;

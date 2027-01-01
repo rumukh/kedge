@@ -8,7 +8,7 @@
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -128,6 +128,31 @@ pub const COUNTS: &str = "model-counts";
 /// are asked whether they want that.
 pub const CACHE_PRICES: &str = "cache-prices";
 
+/// With this variable, there's another source of models beside Copilot. It has the same ones, but they can't
+/// hear, and it takes dollars.
+pub const OTHER_SOURCE: &str = "SEPULKIT_TEST_OTHER_SOURCE";
+
+/// What the IDs of its models start with, and its name.
+pub const OTHER: (&str, &str) = ("other", "Another company");
+
+/// As long as there's a file with this name, that source only says what's in there. If that's about a key, it
+/// doesn't accept the user's.
+pub const OTHER_FAILS: &str = "other-fails";
+
+/// With [`OTHER_SOURCE`], whoever wants to know something from GitHub leaves a line in this one.
+pub const ASKED_GITHUB: &str = "asked-github";
+
+/// Somebody wants to know something from GitHub. `log` is in the same folder as [`ASKED_GITHUB`].
+pub fn asks_github(log: &Path, what: &str) {
+    if std::env::var_os(OTHER_SOURCE).is_none() {
+        return;
+    }
+    let log = log.with_file_name(ASKED_GITHUB);
+    let log = OpenOptions::new().create(true).append(true).open(log);
+    let written = log.and_then(|mut log| log.write_all(format!("{what}\n").as_bytes()));
+    written.expect("it can be written down");
+}
+
 const START: &str = "```script\n";
 const END: &str = "\n```";
 
@@ -143,6 +168,8 @@ pub struct ScriptedModel {
     /// The host has made a mistake in how it talks to models.
     pub is_misunderstood: bool,
     pub leak: Option<Arc<Leak>>,
+    /// Whether it's the [other source](OTHER_SOURCE).
+    pub is_other: bool,
 }
 
 /// A line in the log of requests.
@@ -173,6 +200,7 @@ impl ScriptedModel {
             count: Mutex::default(),
             is_misunderstood: false,
             leak: None,
+            is_other: false,
         }
     }
 
@@ -200,7 +228,19 @@ impl ScriptedModel {
 #[async_trait]
 impl ModelProvider for ScriptedModel {
     async fn models(&self) -> Result<Vec<ModelInfo>, ModelError> {
-        let is_refused = std::env::var_os(SIGN_IN_FIRST).is_some() && !is_signed_in();
+        if self.is_other {
+            if let Ok(problem) = fs::read_to_string(self.log.with_file_name(OTHER_FAILS)) {
+                let kind = match problem.contains("key") {
+                    true => ModelErrorKind::SignInNeeded,
+                    false => ModelErrorKind::Connection,
+                };
+                return Err(error(kind, problem));
+            }
+        } else {
+            asks_github(&self.log, "models");
+        }
+        let is_refused =
+            !self.is_other && std::env::var_os(SIGN_IN_FIRST).is_some() && !is_signed_in();
         // By the time the answer arrives, it may be out of date.
         if let Ok(delay) = std::env::var(DELAY) {
             sleep(Duration::from_millis(delay.parse().expect("a number"))).await;
@@ -221,12 +261,16 @@ impl ModelProvider for ScriptedModel {
         };
         let forgets = self.log.with_file_name(SHORT_CACHE).exists();
         let has_prices = self.log.with_file_name(CACHE_PRICES).exists();
+        let price = |nanos| price(nanos, self.is_other);
         let cache_prices = has_prices.then_some(CachePrices {
-            found: Cost::credits(20_000),
-            forgotten: Cost::credits(800_000),
+            found: price(20_000),
+            forgotten: price(800_000),
         });
         let model = |id: &str, name: &str, efforts: &[&str], price_step| ModelInfo {
-            id: id.into(),
+            id: match self.is_other {
+                true => format!("{}/{id}", OTHER.0),
+                false => id.into(),
+            },
             name: name.into(),
             vendor: "Sepulkit's tests".into(),
             max_input_tokens: 200_000,
@@ -235,13 +279,13 @@ impl ModelProvider for ScriptedModel {
             efforts: efforts.iter().map(ToString::to_string).collect(),
             accepts_images: true,
             // Only one of them, like among the real ones.
-            accepts_audio: id == "scripted-large",
+            accepts_audio: id == "scripted-large" && !self.is_other,
             price_step,
             cache_minutes: Some(if forgets { 3 } else { 60 }),
             cache_minutes_from_start: None,
             cache_renews: true,
             short_cache_minutes: Some(if forgets { 1 } else { 5 }),
-            new_effort_price: (!efforts.is_empty()).then_some(Cost::credits(1_000)),
+            new_effort_price: (!efforts.is_empty()).then_some(price(1_000)),
             cache_prices,
         };
         let mut models = vec![
@@ -324,6 +368,19 @@ impl ModelProvider for ScriptedModel {
     }
 }
 
+/// So many billionths of a credit, or what the other source takes for that.
+fn price(nanos: u64, is_other: bool) -> Cost {
+    Cost {
+        in_dollars: if is_other { nanos } else { 0 },
+        ..Cost::credits(nanos)
+    }
+}
+
+/// The same for a model.
+fn price_of(model: &str, nanos: u64) -> Cost {
+    price(nanos, model.starts_with(OTHER.0))
+}
+
 fn parts_of(step: &Step, name: &str) -> Vec<AssistantPart> {
     let mut parts = Vec::new();
     if !step.think.is_empty() {
@@ -365,7 +422,7 @@ fn make_way(
                 output: 5,
                 cost: Some(Cost {
                     is_estimate: true,
-                    ..Cost::credits(10_000_000)
+                    ..price_of(&model, 10_000_000)
                 }),
                 ..Usage::default()
             }),
@@ -467,8 +524,11 @@ fn write(
             true => StopReason::EndTurn,
             false => StopReason::ToolCalls,
         };
+        let nanos = match step.credits {
+            0 => 20_000_000,
+            credits => credits * 1_000_000_000,
+        };
         end.push(Ok(ReplyEvent::Finished(Box::new(AssistantMessage {
-            model,
             parts,
             native: None,
             stop,
@@ -476,12 +536,10 @@ fn write(
                 input: step.tokens,
                 cache_read: step.tokens - 100,
                 output: 10,
-                cost: Some(Cost::credits(match step.credits {
-                    0 => 20_000_000,
-                    credits => credits * 1_000_000_000,
-                })),
+                cost: Some(price_of(&model, nanos)),
                 ..Usage::default()
             }),
+            model,
         }))));
     }
     let rest = events.split_off(last_text.map_or(events.len(), |at| at.min(events.len())));

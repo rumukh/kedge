@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Silence, for half a second.
-fn wav() -> Vec<u8> {
+pub fn wav() -> Vec<u8> {
     let mut wav =
         b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data"
             .to_vec();

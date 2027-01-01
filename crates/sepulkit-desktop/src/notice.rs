@@ -147,6 +147,8 @@ impl Notice {
         }
         match &about.sign_in {
             SignIn::Unknown | SignIn::SignedIn { .. } => None,
+            // Whoever has other models doesn't need GitHub's.
+            SignIn::SignedOut { problem: None } if !about.sources.is_empty() => None,
             SignIn::SignedOut { problem } => Some(Self::SignedOut(problem.clone())),
             SignIn::Waiting { address, code } => Some(Self::EnterCode {
                 address: address.clone(),
@@ -369,6 +371,29 @@ mod tests {
             ..device
         });
         assert_eq!(after(&host, 0), Some(Notice::NotPaired));
+    }
+
+    #[test]
+    fn whoever_has_other_models_does_not_have_to_sign_in() {
+        let mut host = Host::new(HostId::here(), Link::to_nowhere());
+        host.take(Update::Connection(Connection::Connected {
+            restarted: false,
+        }));
+        let other = json!([{ "id": "other", "name": "Another company" }]);
+        for (sources, problem, is_in_the_way) in [
+            (json!([]), None, true),
+            (other.clone(), None, false),
+            // They do want it, and it has worked before.
+            (other, Some("It has run out."), true),
+        ] {
+            let about = json!({
+                "instance": Uuid::nil(), "version": "1", "process": 1, "trustedFolders": [],
+                "signIn": { "state": "signedOut", "problem": problem }, "sources": sources,
+            });
+            host.take(Update::About(serde_json::from_value(about).unwrap()));
+            let expected = is_in_the_way.then(|| Notice::SignedOut(problem.map(str::to_owned)));
+            assert_eq!(after(&host, 3), expected);
+        }
     }
 
     /// Another version is there, or it's still being checked.

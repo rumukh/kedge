@@ -59,6 +59,7 @@ mod shared;
 #[doc(hidden)]
 pub mod show;
 mod sign_in;
+mod sources;
 mod start;
 mod take_back;
 mod updates;
@@ -75,13 +76,18 @@ use sepulkit_tools::{Access, Commands, Ongoing};
 pub use self::{
     program::main,
     sign_in::{Account, SignedIn, User},
+    sources::Source,
     start::{main_with, main_with_check},
     web::Search,
 };
 
 /// What a host works with. Tests use others.
 pub struct Parts {
+    /// Those of GitHub Copilot.
     pub models: Arc<dyn ModelProvider>,
+    /// Where else models come from.
+    pub sources: Vec<Source>,
+    /// The user's account at GitHub.
     pub account: Arc<dyn Account>,
     pub search: Arc<dyn Search>,
     /// What users should know while they wait for the first list of models.

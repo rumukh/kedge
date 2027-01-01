@@ -178,7 +178,7 @@ fn keeping(memory: &Memory) -> Option<Keeping> {
     /// That's a long one, but not an unusual one.
     const TOKENS: u64 = 200_000;
     let next = memory.next_model().map(|next| next.model);
-    let models = memory.models.iter().filter(|info| info.cache_renews);
+    let models = memory.all_models().filter(|info| info.cache_renews);
     let models = models.filter_map(|info| Some((info, info.cache_prices?)));
     let (info, prices) = models.min_by_key(|(info, _)| Some(&info.id) != next.as_ref())?;
     let longest = ModelChoice::new(info, None, None).context_limit();

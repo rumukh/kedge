@@ -1,6 +1,7 @@
 //! What the host remembers besides the sessions, and what the user can set.
 
 use std::{
+    collections::BTreeMap,
     fs, io,
     io::Write,
     net::IpAddr,
@@ -19,7 +20,7 @@ use sepulkit_link::{choices::What, files::real_path, place::SETTINGS, remote::ad
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use crate::{handover::Wish, session::allow_all::AllowAll};
+use crate::{handover::Wish, session::allow_all::AllowAll, sources::origin};
 
 /// A virus scanner or a backup may keep a file busy for a moment.
 const LONGEST_BUSY: Duration = Duration::from_secs(5);
@@ -124,9 +125,21 @@ pub struct Memory {
     pub long_context: Option<bool>,
     /// The same for Copilot. It counts until the user has chosen in Sepulkit.
     pub copilot_long_context: Option<bool>,
-    /// The last known models, so that everything works at once after a start, even offline.
+    /// The last known models of Copilot, so that everything works at once after a start, even offline.
     #[serde(with = "models")]
     pub models: Vec<ModelInfo>,
+    /// The same for [other sources](crate::sources). They're apart from Copilot's, because earlier versions
+    /// only know that one.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    more_models: BTreeMap<String, Models>,
+    /// The names of the other sources that there are. The host says it when it starts, so that's not in the
+    /// file.
+    #[serde(skip)]
+    pub sources: Vec<String>,
+    /// Whether the user has signed in to GitHub with Sepulkit. Who has another source and has never done
+    /// that doesn't need Copilot.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wants_copilot: bool,
     /// Whether everything that other programs had was imported once. Since then, hardly anything is
     /// missing in the store.
     pub has_imported: bool,
@@ -143,6 +156,10 @@ pub struct Memory {
     #[serde(flatten)]
     pub more: Map<String, Value>,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+struct Models(#[serde(with = "models")] Vec<ModelInfo>);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -244,15 +261,20 @@ impl Remembered {
         Ok(())
     }
 
+    /// See [`Memory::sources`].
+    pub fn set_sources(&self, sources: Vec<String>) {
+        self.lock().sources = sources;
+    }
+
     pub fn allow_all(&self) -> Option<AllowAll> {
         self.lock().allow_all
     }
 
-    /// Whether there's still a model with this name. `None` if nobody knows any models yet.
+    /// Whether there's still a model with this name. `None` if nobody knows any of its source yet.
     pub fn has_model(&self, id: &str) -> Option<bool> {
         let memory = self.lock();
-        let mut models = memory.models.iter();
-        (!memory.models.is_empty()).then(|| models.any(|info| info.id == id))
+        let is_known = !memory.models_beside(id).is_empty();
+        is_known.then(|| memory.find_model(id).is_some())
     }
 
     /// See [`Memory::choose_again`].
@@ -262,9 +284,7 @@ impl Remembered {
 
     /// See [`ModelInfo::cost_of_new_effort`].
     pub fn cost_of_new_effort(&self, model: &str, tokens: u64) -> Option<Cost> {
-        let memory = self.lock();
-        let info = memory.models.iter().find(|info| info.id == model)?;
-        info.cost_of_new_effort(tokens)
+        self.lock().find_model(model)?.cost_of_new_effort(tokens)
     }
 
     /// Whether the user trusts this folder or one above it. It has to be written like the ones
@@ -290,10 +310,41 @@ impl Memory {
         self.long_context.or(self.copilot_long_context)
     }
 
+    /// What's known about the models of Copilot, or of another source.
+    pub fn models_of(&self, source: Option<&str>) -> &[ModelInfo] {
+        match source {
+            None => &self.models,
+            Some(source) => self.more_models.get(source).map_or(&[], |known| &known.0),
+        }
+    }
+
+    pub fn set_models(&mut self, source: Option<&str>, models: Vec<ModelInfo>) {
+        match source {
+            None => self.models = models,
+            Some(source) => drop(self.more_models.insert(source.into(), Models(models))),
+        }
+    }
+
+    /// Those from the same source as this one.
+    pub fn models_beside(&self, id: &str) -> &[ModelInfo] {
+        let is_there = |origin: &&str| self.sources.iter().any(|it| it == origin);
+        self.models_of(origin(id).filter(is_there))
+    }
+
+    pub fn find_model(&self, id: &str) -> Option<&ModelInfo> {
+        self.models_beside(id).iter().find(|info| info.id == id)
+    }
+
+    /// Copilot's come first.
+    pub fn all_models(&self) -> impl Iterator<Item = &ModelInfo> {
+        let others = self.sources.iter();
+        let others = others.flat_map(|source| self.models_of(Some(source)));
+        self.models.iter().chain(others)
+    }
+
     /// The same choice with what's known about the model now. `None` if there's no such model.
     pub fn choose_again(&self, choice: &ModelChoice) -> Option<ModelChoice> {
-        let mut models = self.models.iter();
-        let info = models.find(|info| info.id == choice.model)?;
+        let info = self.find_model(&choice.model)?;
         let effort = choice.effort.clone();
         let effort = effort.filter(|effort| info.efforts.contains(effort));
         let mut choice = ModelChoice::new(info, effort, choice.long_context);
@@ -303,20 +354,22 @@ impl Memory {
         Some(choice)
     }
 
-    /// The model for the next new session. If the last one doesn't exist any more, it's the first of
-    /// the list.
+    /// The model for the next new session. If the last one doesn't exist any more, it's the first one of the
+    /// same source. Another source is another company and has another price, so only the user goes there.
     pub fn next_model(&self) -> Option<ModelChoice> {
-        let last = self.model.clone().map(|last| ModelChoice {
+        let again = |info| self.choose_again(&ModelChoice::new(info, None, None));
+        let Some(last) = &self.model else {
+            return self.all_models().next().and_then(again);
+        };
+        let last = ModelChoice {
             long_context: None,
-            ..last
-        });
-        if self.models.is_empty() {
+            ..last.clone()
+        };
+        match self.models_beside(&last.model).first() {
             // Nobody knows yet whether it still exists.
-            return last;
+            None => Some(last),
+            Some(first) => self.choose_again(&last).or_else(|| again(first)),
         }
-        let first = || Some(ModelChoice::new(self.models.first()?, None, None));
-        let again = |choice: ModelChoice| self.choose_again(&choice);
-        last.and_then(again).or_else(|| again(first()?))
     }
 
     /// The folder because of which the user trusts this one. If there are several, the topmost.
@@ -551,6 +604,83 @@ mod tests {
         memory.long_context = Some(true);
         let next = memory.next_model().unwrap();
         assert_eq!((next.model.as_str(), next.long_context), ("claude", None));
+    }
+
+    #[test]
+    fn each_source_has_its_own_models() {
+        let info = |id: &str| ModelInfo {
+            id: id.into(),
+            name: id.into(),
+            vendor: "v".into(),
+            max_input_tokens: 1_000,
+            max_output_tokens: 1_000,
+            max_request_bytes: None,
+            efforts: Vec::new(),
+            accepts_images: true,
+            accepts_audio: false,
+            price_step: None,
+            cache_minutes: None,
+            cache_minutes_from_start: None,
+            cache_renews: false,
+            short_cache_minutes: None,
+            new_effort_price: Some(Cost::dollars(0.01)),
+            cache_prices: None,
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let open = |sources: &[&str]| {
+            let remembered = Remembered::open(folder.path()).unwrap();
+            remembered.set_sources(sources.iter().map(ToString::to_string).collect());
+            remembered
+        };
+        let next = |it: &Remembered| it.get().next_model().map(|next| next.model);
+        let choose = |it: &Remembered, id: &str| {
+            let choice = ModelChoice::unknown(id);
+            it.change(|memory| memory.model = Some(choice)).unwrap();
+            next(it)
+        };
+        let remembered = open(&["one", "two"]);
+        assert_eq!(
+            (remembered.has_model("one/a"), next(&remembered)),
+            (None, None)
+        );
+        let models = ["one/a", "one/b"].map(info).to_vec();
+        remembered
+            .change(|memory| memory.set_models(Some("one"), models))
+            .unwrap();
+        // Nobody has chosen anything, so it's whatever there is.
+        assert_eq!(next(&remembered).as_deref(), Some("one/a"));
+        let change = |memory: &mut Memory| memory.set_models(None, vec![info("gpt")]);
+        remembered.change(change).unwrap();
+        assert_eq!(next(&remembered).as_deref(), Some("gpt"));
+
+        for (id, is_there, and_then) in [
+            ("one/b", Some(true), "one/b"),
+            ("one/gone", Some(false), "one/a"),
+            ("two/a", None, "two/a"),
+            ("gone", Some(false), "gpt"),
+            // That's no source, so it can only be a name.
+            ("three/a", Some(false), "gpt"),
+        ] {
+            assert_eq!(remembered.has_model(id), is_there, "{id}");
+            assert_eq!(choose(&remembered, id).as_deref(), Some(and_then), "{id}");
+        }
+
+        let again = open(&["one", "two"]);
+        assert_eq!(again.get(), remembered.get());
+        let ids = |it: &Remembered| -> Vec<String> {
+            let memory = it.get();
+            memory.all_models().map(|info| info.id.clone()).collect()
+        };
+        assert_eq!(ids(&again), ["gpt", "one/a", "one/b"]);
+        assert_eq!(
+            again.cost_of_new_effort("one/a", 100),
+            Some(Cost::dollars(1.0))
+        );
+        // An earlier version only finds what it knows, and keeps the rest.
+        let path = folder.path().join("host.json");
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["models"].as_array().unwrap().len(), 1);
+        assert_eq!(ids(&open(&["two"])), ["gpt"]);
     }
 
     #[test]

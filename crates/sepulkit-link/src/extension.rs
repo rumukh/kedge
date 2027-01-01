@@ -668,6 +668,10 @@ pub struct HostState {
     #[serde(flatten)]
     pub identity: Identity,
     pub sign_in: SignIn,
+    /// Where models come from beside GitHub Copilot. If there's anything, people can work without having
+    /// signed in. Missing if there isn't, or if the host is from before that.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<ModelSource>,
     /// The agent works in these and everything below them without asking, except for commands
     /// that can't be undone.
     pub trusted_folders: Vec<String>,
@@ -731,7 +735,21 @@ impl HostState {
     }
 }
 
-/// Whether the host can use models.
+/// A company or a server with models of its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSource {
+    /// What the IDs of its models start with, before a slash.
+    pub id: String,
+    /// For people.
+    pub name: String,
+    /// Why it couldn't say which models it has, the last time that the host has asked. Those from before
+    /// are still in the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// Whether the host can use the models of GitHub Copilot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "state",
@@ -739,7 +757,8 @@ impl HostState {
     rename_all_fields = "camelCase"
 )]
 pub enum SignIn {
-    /// The host hasn't found out yet.
+    /// The host hasn't found out yet. If there are [other sources](HostState::sources), it only does that
+    /// once the user wants Copilot.
     Unknown,
     SignedOut {
         /// Why the last attempt didn't work, or why the sign-in ended.
@@ -1721,6 +1740,11 @@ mod tests {
                 address: "https://example.com/device".into(),
                 code: "ABCD-1234".into(),
             },
+            sources: vec![ModelSource {
+                id: "anthropic".into(),
+                name: "Anthropic".into(),
+                problem: Some("It's closed.".into()),
+            }],
             trusted_folders: vec!["/work".into()],
             model: None,
             preparing: None,

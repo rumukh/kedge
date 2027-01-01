@@ -86,13 +86,30 @@ async fn answer(host: &Arc<Host>, wanted: Ask) -> Result<Answered, Fault> {
     let own = agent.as_ref().and_then(|agent| agent.model.clone());
     // If nobody knows any models yet, this waits for them.
     let usual = on_disk(host, Host::default_model).await?;
+    let first = own.as_ref().unwrap_or(&usual);
+    let first = chosen.as_ref().map_or(&first.model, |it| &it.id);
+    let source = host.sources.of(first);
     // Unlike the list that clients have, this one knows at once if a model turns out not to hear.
-    let known = match host.models.models().await {
-        Ok(known) if !known.is_empty() => known,
-        _ => host.remembered.get().models.clone(),
+    let fresh = source.models.models().await.unwrap_or_default();
+    let (known, elsewhere) = {
+        let mut memory = host.remembered.get();
+        if !fresh.is_empty() {
+            memory.set_models(source.id.as_deref(), fresh);
+        }
+        let is_known = |info: &ModelInfo| host.sources.of(&info.id).id == source.id;
+        let all = memory.all_models().cloned();
+        all.partition::<Vec<_>, _>(is_known)
     };
     let chosen = chosen.map(|it| models::choose(&it, &known, None));
-    let choice = choose(&parts, chosen.transpose()?, [own, Some(usual)], &known)?;
+    let usual = [own, Some(usual)];
+    let (from, elsewhere) = (&source.name, &elsewhere[..]);
+    let choice = choose(
+        &parts,
+        chosen.transpose()?,
+        usual,
+        &known,
+        (from, elsewhere),
+    )?;
     let info = known.into_iter().find(|info| info.id == choice.model);
     let name = info.map_or_else(|| choice.model.clone(), |info| info.name);
     let question = Message::User(UserMessage {
@@ -114,11 +131,11 @@ async fn answer(host: &Arc<Host>, wanted: Ask) -> Result<Answered, Fault> {
         expected: Expected::default(),
     };
     (host.warm_up)();
-    let reply = patiently(&*host.models, &request).await;
+    let reply = patiently(&*source.models, &request).await;
     let reply = reply.map_err(|error| {
         if let ModelErrorKind::Rejected | ModelErrorKind::NoModel = error.kind {
             // Maybe it can't hear after all, or it's gone. Clients should know that, too.
-            host.look_for_models();
+            host.look_at_model(&choice.model);
         }
         Fault::internal(format!("{name}: {}", error.message))
     })?;
@@ -193,16 +210,26 @@ async fn on_disk<T: Send + 'static>(
         .flatten()
 }
 
-/// `usual` are those that answer if nobody has chosen one, as far as they can take all of it.
+/// `usual` are those that answer if nobody has chosen one, as far as they can take all of it. If they can't,
+/// it's another one of the `known` ones, which are all `from` the same source. Nobody else gets the files unless
+/// somebody wants that.
 fn choose(
     parts: &[Part],
     chosen: Option<ModelChoice>,
     usual: [Option<ModelChoice>; 2],
     known: &[ModelInfo],
+    (from, elsewhere): (&str, &[ModelInfo]),
 ) -> Result<ModelChoice, Fault> {
     let takes_all = |choice: &ModelChoice| parts.iter().all(|part| choice.takes(part));
-    let all = known.iter().map(|info| ModelChoice::new(info, None, None));
-    let mut fitting = all.filter(takes_all);
+    let fitting = |models: &[ModelInfo]| -> Vec<ModelChoice> {
+        let all = models.iter().map(|info| ModelChoice::new(info, None, None));
+        all.filter(takes_all).collect()
+    };
+    let (mut fitting, others) = (fitting(known), fitting(elsewhere));
+    let these = |models: &[ModelChoice]| {
+        let ids = models.iter().take(5).map(|it| it.model.as_str());
+        ids.collect::<Vec<_>>().join(", ")
+    };
     let Some(chosen) = chosen else {
         // What they can do may have changed since somebody has chosen them.
         let as_known = |usual: ModelChoice| {
@@ -212,16 +239,25 @@ fn choose(
         };
         let mut usual = usual.into_iter().flatten().filter_map(as_known);
         let usual = usual.find(takes_all);
-        let nobody = || Fault::invalid(format!("None of your models can {}.", needs(parts)));
-        return usual.or_else(|| fitting.next()).ok_or_else(nobody);
+        let usual = usual.or_else(|| (!fitting.is_empty()).then(|| fitting.remove(0)));
+        let what = needs(parts);
+        return usual.ok_or_else(|| {
+            Fault::invalid(match others[..] {
+                [] => format!("None of your models can {what}."),
+                _ => format!(
+                    "None of the models from {from} can {what}. From elsewhere, these can: {}.",
+                    these(&others)
+                ),
+            })
+        });
     };
     if takes_all(&chosen) {
         return Ok(chosen);
     }
-    let others: Vec<_> = fitting.take(5).map(|it| it.model).collect();
-    let others = match others[..] {
+    fitting.extend(others);
+    let others = match fitting[..] {
         [] => "None of your models can.".into(),
-        _ => format!("These can: {}.", others.join(", ")),
+        _ => format!("These can: {}.", these(&fitting)),
     };
     let what = needs(parts);
     Err(Fault::invalid(format!(
@@ -351,7 +387,7 @@ mod tests {
         };
         let ask = |parts: &[Part], chosen: Option<&str>, usual: [Option<&str>; 2]| {
             let usual = usual.map(|id| id.map(choice));
-            let answer = choose(parts, chosen.map(choice), usual, &known);
+            let answer = choose(parts, chosen.map(choice), usual, &known, ("here", &[]));
             answer.map(|it| it.model).map_err(|fault| fault.message)
         };
         let usual = [Some("own"), Some("blind")];
@@ -379,12 +415,28 @@ mod tests {
             let expected = expected.map(str::to_owned).map_err(str::to_owned);
             assert_eq!(ask(parts, chosen, usual), expected);
         }
-        let deaf = &known[..2];
-        let fault = choose(&all[1..], None, [None, None], deaf).unwrap_err();
-        assert_eq!(fault.message, "None of your models can hear recordings.");
-        let fault = choose(&all, Some(choice("own")), [None, None], deaf).unwrap_err();
-        let expected = "own can't see images and hear recordings. None of your models can.";
-        assert_eq!(fault.message, expected);
+        // If nobody here can take them, they don't go to somebody else by themselves.
+        let (deaf, ear) = known.split_at(2);
+        for (elsewhere, nobody, not_own) in [
+            (
+                &[][..],
+                "None of your models can hear recordings.",
+                "own can't see images and hear recordings. None of your models can.",
+            ),
+            (
+                ear,
+                "None of the models from here can hear recordings. From elsewhere, these can: ear.",
+                "own can't see images and hear recordings. These can: ear.",
+            ),
+        ] {
+            let elsewhere = ("here", elsewhere);
+            let usual = [Some(choice("own")), Some(choice("ear"))];
+            let fault = choose(&all[1..], None, usual, deaf, elsewhere).unwrap_err();
+            assert_eq!(fault.message, nobody);
+            let own = Some(choice("own"));
+            let fault = choose(&all, own, [None, None], deaf, elsewhere).unwrap_err();
+            assert_eq!(fault.message, not_own);
+        }
     }
 
     #[test]
