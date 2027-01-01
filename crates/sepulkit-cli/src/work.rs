@@ -339,6 +339,11 @@ fn describe_starter(starter: &Starter) -> String {
     }
 }
 
+/// Which other program a session is from, if it is.
+pub fn describe_import_of(summary: &SessionSummary) -> Option<&'static str> {
+    extra(summary).import.as_ref().map(describe_origin)
+}
+
 fn describe_origin(import: &ImportExtra) -> &'static str {
     match import.client {
         ImportClient::Desktop => "from the Copilot app",
@@ -454,11 +459,13 @@ pub fn describe_agents(agents: &[ChatSummary]) -> Vec<String> {
         .collect()
 }
 
-/// Finds one by its number in the list or a unique part of its title.
+/// Finds one by its number in the list, the end of its ID or a unique part of its title.
 pub fn find_agent(link: &Link, talk: &Talk, name: &str) -> Result<Talk> {
     let agents = agents(link, talk)?;
     let number = name.parse::<usize>().ok();
     let by_number = number.and_then(|number| agents.get(number.checked_sub(1)?));
+    let has_id = |agent: &&ChatSummary| name.len() >= SHORT_ID && agent.resource.ends_with(name);
+    let by_number = by_number.or_else(|| agents.iter().find(has_id));
     let lower = name.to_lowercase();
     let found = agents
         .iter()
@@ -476,6 +483,23 @@ pub fn find_agent(link: &Link, talk: &Talk, name: &str) -> Result<Talk> {
         _ => Err(format!(
             "\"{name}\" fits several sub-agents. Give the number of one."
         )),
+    }
+}
+
+/// Finds a turn of an open chat by its ID or the end of it, however old it is.
+pub async fn find_turn(link: &mut Link, talk: &Talk, name: &str) -> Result<Turn> {
+    let is_it = |id: &str| id == name || name.len() >= SHORTEST_PART && id.ends_with(name);
+    loop {
+        let chat = link.chat(talk)?;
+        if let Some(turn) = chat.turns.iter().rev().find(|turn| is_it(&turn.id)) {
+            return Ok(turn.clone());
+        }
+        if chat.active_turn.as_ref().is_some_and(|it| is_it(&it.id)) {
+            return Err("The agent is still working on this turn. `sepulkit show` has it.".into());
+        }
+        if !link.load_more(talk).await? {
+            return Err(format!("There's no turn \"{name}\" in this session."));
+        }
     }
 }
 

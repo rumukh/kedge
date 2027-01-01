@@ -12,6 +12,7 @@
 //! | [`Resume`] in the parameters of `reconnect` | A restarted host doesn't know how much of a chat its client wanted. It would send thousands of turns |
 //! | [`DISPATCH`] | `dispatchAction` has no answer. After a lost connection, nobody knows whether a prompt arrived |
 //! | [`FIND_FILES`] | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
+//! | [`FIND_TEXT`] | What was said in all conversations. AHP only has the list of sessions, and a client would have to load all of them |
 //! | [`ADD_FILE`] | A file from the client's device for the agent. With AHP's `resourceWrite`, a client would have to know a good place for it |
 //! | [`FIND_CALLS`] | A chat only has the calls of the turns that a client has loaded. This finds each one in a session, also by the end of its ID |
 //! | [`READ_IMAGE`] | An image in the size that a client needs. `resourceRead` always has all of it, and a screenshot can take seconds on a slow line |
@@ -254,6 +255,85 @@ pub struct FoundFile {
     /// From the folder on, with `/`.
     pub path: String,
     pub is_folder: bool,
+}
+
+/// A request with [`FindText`], answered with [`FoundText`]. It's for what was said in all conversations, also
+/// in those of other programs that nobody has imported: prompts, answers, and what the user has said to a
+/// call. What an agent thinks and what its calls return isn't there.
+///
+/// The host looks for what's new each time, and the first time, it has to read everything. So the answer has
+/// what's known after a moment. If that isn't complete, ask the same again. With another question, the last
+/// one gets an empty answer at once, because nobody needs it any more.
+pub const FIND_TEXT: &str = "x-sepulkit/findText";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindText {
+    /// A session, or [`HOST`] for all of them.
+    pub channel: Uri,
+    /// Some words. All of them have to be in the same prompt or answer, in any order, and each can be a part
+    /// of a longer one. Those `"in quotes"` have to follow each other.
+    pub text: String,
+    /// How many sessions to return at most.
+    pub most: u32,
+    /// The same for the places in each of them.
+    pub places: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundText {
+    /// The one where somebody has said it last comes first. Those where only a sub-agent has said it come
+    /// after all others.
+    pub sessions: Vec<FoundSession>,
+    /// How many others there are.
+    pub more: u32,
+    /// If not, something may be missing.
+    pub is_complete: bool,
+    /// How many sessions the host still has to read, as far as it knows that.
+    pub left: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundSession {
+    pub session: Uri,
+    /// The newest ones first, and those of sub-agents last. If the user has said it, one of their places is
+    /// always among these.
+    pub places: Vec<FoundPlace>,
+    /// How many places there are, also those that aren't among these.
+    pub count: u32,
+}
+
+/// A prompt or a text of an answer that has all of the words.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundPlace {
+    pub chat: Uri,
+    /// The ID of the turn.
+    pub turn: String,
+    /// The ID of the part of the answer, or of the call to which the user has said it. Missing if it's the
+    /// prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    pub at: String,
+    pub by: SaidBy,
+    /// The words and what's around them, in one line.
+    pub text: String,
+    /// Where the words start and end in there, in bytes of UTF-8.
+    pub hits: Vec<(u32, u32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SaidBy {
+    User,
+    /// Whoever else has written a prompt, such as another agent or an automation.
+    Other,
+    /// The agent of the chat.
+    // Also stands for anything a newer version may add, so it has to come last.
+    #[serde(other)]
+    Agent,
 }
 
 /// A request with [`FindCalls`], answered with [`FoundCalls`]. It's for calls that have ended, also those

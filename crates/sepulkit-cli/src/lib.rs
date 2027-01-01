@@ -17,6 +17,7 @@ mod devices;
 mod download;
 mod editor;
 mod extensions;
+mod find;
 mod handover;
 mod images;
 mod install;

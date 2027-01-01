@@ -171,6 +171,11 @@ Have another agent check your work with fresh eyes, once it's done:
   several agents. Each has to read everything again, so it costs several times as much and is rarely
   faster.
 
+Look up how something was done or decided before. This finds it in all sessions of the user, also in
+those of GitHub Copilot:
+  sepulkit find 'release notes'     lists where somebody has said both words in the same prompt or
+                                    answer, with the command that shows more there
+
 Look at other sessions, and talk to their agents:
   sepulkit list -n 20               lists the latest 20. Without `-n`, it's all of them
   sepulkit show SESSION             shows its last turns. SESSION is its ID or a part of its title
@@ -277,6 +282,25 @@ pub enum Command {
         /// Show what this sub-agent did: its number in `sepulkit agents`, or a part of its title.
         #[arg(long)]
         agent: Option<String>,
+        /// Only show this turn, however old it is: its ID, or the end of it. `sepulkit find` has them.
+        #[arg(long, conflicts_with_all = ["turns", "all"])]
+        turn: Option<String>,
+    },
+    /// Find what was said in any session, also in those of GitHub Copilot.
+    ///
+    /// It looks through the titles of all sessions, what you've written and what agents have answered, but
+    /// not through their calls. The session where somebody has said it last comes first. Each place has the
+    /// command that shows more there.
+    Find {
+        /// Some words, in any order. All of them have to be in the same prompt or answer, and each can be a
+        /// part of a longer one. Words in double quotes have to follow each other: `'"release notes" draft'`.
+        #[arg(required = true)]
+        words: Vec<String>,
+        /// How many sessions to show. With `--in`, it's how many places.
+        #[arg(short = 'n', long, default_value_t = 8)]
+        limit: usize,
+        #[arg(long = "in", value_name = "SESSION", help = session_help!("Show all places in this one. "))]
+        within: Option<String>,
     },
     /// List what else is in an imported session: the chats of its sub-agents, and what you've left
     /// behind by going back to an earlier prompt. `sepulkit show --agent` shows one of them.
@@ -1271,6 +1295,7 @@ mod tests {
                 "automation",
                 "automation",
                 "new",
+                "find",
                 "list",
                 "show",
                 "prompt",

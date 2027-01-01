@@ -64,6 +64,7 @@ use serde::{Deserialize, Serialize};
 
 pub use self::{
     background::{Background, News},
+    calls::{answered, is_question},
     copilot::{Client, Stamp, home},
     importer::Importer,
     log::{Log, LogPlace},

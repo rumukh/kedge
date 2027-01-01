@@ -20,6 +20,7 @@ mod copilot;
 mod extension_commands;
 mod extension_kills;
 mod extensions;
+mod find;
 mod imports;
 mod kills;
 mod leaks;

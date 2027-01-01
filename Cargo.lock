@@ -6971,6 +6971,7 @@ dependencies = [
  "sepulkit-paths",
  "sepulkit-store",
  "sepulkit-supervisor",
+ "sepulkit-text",
  "sepulkit-tools",
  "serde",
  "serde_json",

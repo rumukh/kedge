@@ -31,6 +31,7 @@ use crate::{
     calls::{self, Output},
     choices, devices, editor,
     extensions::{self, asked_by},
+    find,
     images::{self, Image},
     link::{Link, NOT_ALL, Result, Sessions, Talk, is_quotable, is_word},
     running,
@@ -166,11 +167,17 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             progress.skip(link.chat(&talk)?);
             return follow(link, &talk, prompt.as_deref(), yes, progress, json).await;
         }
+        Command::Find {
+            words,
+            limit,
+            within,
+        } => find::run(link, &words.join(" "), limit, within.as_deref(), json).await?,
         Command::Show {
             session,
             turns,
             all,
             agent,
+            turn,
         } => {
             let mut talk = work::find_session(link, &session).await?;
             let count = u32::try_from(turns).unwrap_or(u32::MAX).max(1);
@@ -179,6 +186,10 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             if let Some(agent) = agent {
                 talk = work::find_agent(link, &talk, &agent)?;
                 link.open_chat(&talk, count).await?;
+            }
+            if let Some(turn) = turn {
+                let turn = work::find_turn(link, &talk, &turn).await?;
+                return show_one(&turn, json);
             }
             while (all || link.chat(&talk)?.turns.len() < turns) && link.load_more(&talk).await? {}
             show(link, &talk, if all { usize::MAX } else { turns }, json)?;
@@ -1195,6 +1206,15 @@ async fn decide(
     Ok(DONE)
 }
 
+/// A single turn, with all that was said.
+fn show_one(turn: &Turn, json: bool) -> Result<u8> {
+    match json {
+        true => print_json(turn),
+        false => show_turn(turn, &mut Page::whole()),
+    }
+    Ok(DONE)
+}
+
 fn show(link: &Link, talk: &Talk, most: usize, json: bool) -> Result<()> {
     let chat = link.chat(talk)?;
     let turns = &chat.turns[chat.turns.len().saturating_sub(most)..];
@@ -1212,7 +1232,7 @@ fn show(link: &Link, talk: &Talk, most: usize, json: bool) -> Result<()> {
         print_json(&state);
         return Ok(());
     }
-    let mut page = Page;
+    let mut page = Page::default();
     if let Some(problem) = import.and_then(|import| import.problem) {
         page.note(&problem);
     }
@@ -1336,7 +1356,7 @@ async fn allow_all(
 }
 
 async fn sign_in(link: &mut Link, plain_text: bool) -> Result<()> {
-    if work::sign_in(link, &mut Page, plain_text.then_some(true)).await? {
+    if work::sign_in(link, &mut Page::default(), plain_text.then_some(true)).await? {
         return Ok(());
     }
     if !has_user() {
@@ -1344,7 +1364,7 @@ async fn sign_in(link: &mut Link, plain_text: bool) -> Result<()> {
         return Err(format!("{NO_KEYRING} `--plain-text` allows that."));
     }
     let is_fine = confirm(&format!("{NO_KEYRING} Is that fine?")).await?;
-    work::sign_in(link, &mut Page, Some(is_fine))
+    work::sign_in(link, &mut Page::default(), Some(is_fine))
         .await
         .map(drop)
 }

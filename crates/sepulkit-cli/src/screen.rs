@@ -146,7 +146,30 @@ impl Screen for Script {
 }
 
 /// Everything goes to the standard output, to be read from top to bottom.
-pub struct Page;
+pub struct Page {
+    /// How many lines of a prompt are shown.
+    of_prompts: usize,
+}
+
+impl Default for Page {
+    /// Long prompts are the user's own, so their start is enough.
+    fn default() -> Self {
+        Self {
+            of_prompts: START_OF_PROMPT,
+        }
+    }
+}
+
+impl Page {
+    /// For somebody who wants to read all of it.
+    pub fn whole() -> Self {
+        Self {
+            of_prompts: usize::MAX,
+        }
+    }
+}
+
+const START_OF_PROMPT: usize = 12;
 
 impl Screen for Page {
     fn say(&mut self, piece: &str) {
@@ -158,7 +181,8 @@ impl Screen for Page {
     }
 
     fn prompt(&mut self, _: &str, text: &str, images: &[Image]) {
-        write_out(&format!("{BOLD}{}{PLAIN}\n", clean(&quoted(text))));
+        let prompt = quoted(text, self.of_prompts);
+        write_out(&format!("{BOLD}{}{PLAIN}\n", clean(&prompt)));
         images.iter().for_each(|image| self.note(&image.describe()));
         write_out("\n");
     }
@@ -235,7 +259,7 @@ impl Screen for Console {
     fn prompt(&mut self, turn: &str, text: &str, images: &[Image]) {
         self.end_line();
         if self.just_written.take().as_deref() != Some(turn) {
-            self.print(BOLD, &quoted(text));
+            self.print(BOLD, &quoted(text, START_OF_PROMPT));
             for image in images {
                 self.print(DIM, &image.describe());
             }
@@ -371,17 +395,16 @@ pub fn read_hidden(prompt: &str) -> io::Result<Option<String>> {
     editor::read(&mut editor, prompt)
 }
 
-/// Long prompts are the user's own, so their start is enough.
-fn quoted(text: &str) -> String {
-    const MOST: usize = 12;
+/// The first lines of a prompt, as a quotation.
+fn quoted(text: &str, most: usize) -> String {
     let count = text.lines().count();
     let mut lines: Vec<String> = text
         .lines()
-        .take(MOST)
+        .take(most)
         .map(|it| format!("> {it}"))
         .collect();
-    if count > MOST {
-        lines.push(format!("> ({} more lines)", count - MOST));
+    if count > most {
+        lines.push(format!("> ({} more lines)", count - most));
     }
     lines.join("\n")
 }

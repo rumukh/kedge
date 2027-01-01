@@ -15,6 +15,7 @@
 //!   [`take_back`]: what ends when one of them loses its rights.
 //! - [`handover`]: how it goes on in another version of Sepulkit. [`updates`]: how another device gets
 //!   this one to the latest release.
+//! - [`said`]: finds what was said in all conversations.
 //! - [`web`]: what agents and users look up.
 //!
 //! [`show`] and [`prompts`] translate between Sepulkit's agent and AHP.
@@ -49,6 +50,7 @@ mod once;
 mod program;
 mod prompts;
 mod rpc;
+mod said;
 mod session;
 mod sessions;
 mod settings;
