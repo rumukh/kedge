@@ -176,6 +176,27 @@ impl World {
         self.restart_with(change, (version, old_source)).await
     }
 
+    /// As if this was an older Sepulkit, which doesn't know something that all versions need.
+    pub async fn go_back(self) -> Self {
+        let change = "UPDATE versions SET checked = 'another',
+                      source = replace(source, 'sleep, text', 'slumber, sleep, text')";
+        self.restart_with(change, []).await
+    }
+
+    /// The other way round.
+    pub async fn come_back(self) -> Self {
+        let change = "UPDATE versions SET
+                      source = replace(source, 'slumber, sleep, text', 'sleep, text')";
+        self.restart_with(change, []).await
+    }
+
+    /// As if it was another Sepulkit that has found out what's broken. `changes` says what it does
+    /// differently when it writes that down.
+    pub async fn was_another(self, changes: &Value) -> Self {
+        let change = "UPDATE versions SET broken = json_patch(broken, ?1)";
+        self.restart_with(change, [changes.to_string()]).await
+    }
+
     async fn restart_with(self, change: &str, params: impl rusqlite::Params) -> Self {
         let folder = self.close().await;
         let db = rusqlite::Connection::open(folder.path().join("extensions.db")).unwrap();

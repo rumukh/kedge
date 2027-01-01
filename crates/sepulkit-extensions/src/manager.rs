@@ -67,6 +67,13 @@ const FIRST_ROWS: u32 = 100;
 /// How many rows of a list can be described at once.
 const MOST_ROWS: usize = 500;
 
+const NOT_WITH_THIS: &str = "It doesn't work with this version of Sepulkit: ";
+/// What 0.8.0 and earlier ones say if they don't know what a version needs.
+const OF_ANOTHER: [&str; 2] = [
+    "It doesn't work with the new version of Sepulkit",
+    "Could not find export",
+];
+
 /// Sepulkit's own programs for extensions.
 #[derive(Clone, Debug)]
 pub struct Programs {
@@ -251,6 +258,8 @@ pub struct Inner {
     /// Whether some agent has been told something about extensions, also about earlier ones.
     pub is_known: AtomicBool,
     running: Mutex<BTreeMap<ExecutionId, Running>>,
+    /// See [`Parts::are_off`].
+    are_off: bool,
 }
 
 #[derive(Default)]
@@ -388,15 +397,16 @@ impl Extensions {
             unfit: Mutex::default(),
             is_known: is_known.into(),
             running: Mutex::default(),
+            are_off,
         };
         Self(Arc::new(inner), User::default())
     }
 
-    /// Checks everything that's on once more if Sepulkit was updated since the last time. Whatever
-    /// doesn't work any more goes back to a version that does, or is off. That takes a while, and
-    /// the host doesn't have to wait for it.
+    /// Checks everything that's on once more if this is another Sepulkit than the last time. Whatever
+    /// doesn't work any more goes back to a version that does, or is off. What only didn't work with
+    /// another one counts again. That takes a while, and the host doesn't have to wait for it.
     pub async fn check_again(&self) {
-        if !self.are_there() {
+        if self.0.are_off || !self.are_there() {
             return;
         }
         let fingerprint = match self.0.programs.fingerprint() {
@@ -406,6 +416,7 @@ impl Extensions {
                 return;
             }
         };
+        self.0.try_broken_again(&fingerprint).await;
         for name in self.0.names() {
             // Going back leads to another version that may have the same problem.
             while self.0.check_one_again(&name, &fingerprint).await {}
@@ -867,7 +878,7 @@ impl Entry {
         let name = &self.version.name;
         Some(match self.off.as_deref()? {
             "" => format!("The extension {name} is off."),
-            why => format!("The extension {name} is off, because it doesn't work. {why}"),
+            why => format!("The extension {name} is off. {}", read::<Setback>(why).why),
         })
     }
 
@@ -1437,16 +1448,8 @@ impl Inner {
             return false;
         };
         let number = version.number;
-        let Ok(source) = self.source(name, number).await else {
-            return false;
-        };
-        let file = format!("{name}.ts");
-        let checked = match self.prepare(&source, &file).await {
-            Err(unfit) if unfit.is_only_in_tests => Ok(()),
-            checked => checked.map(drop),
-        };
-        let unfit = match checked {
-            Ok(()) => {
+        let why = match self.fits(name, number).await {
+            Some(Ok(())) => {
                 let (inner, name) = (self.clone(), name.to_owned());
                 let checked = fingerprint.to_owned();
                 let saved = self.block(move || inner.store.set_checked(&name, number, &checked));
@@ -1455,21 +1458,101 @@ impl Inner {
                 }
                 return false;
             }
-            Err(unfit) if unfit.is_wrong => unfit,
-            Err(unfit) => {
-                let problems = unfit.problems;
-                tracing::warn!(name, ?problems, "couldn't check an extension again");
-                return false;
-            }
+            Some(Err(why)) => why,
+            None => return false,
         };
-        let why = format!(
-            "It doesn't work with the new version of Sepulkit:\n{}",
-            unfit.problems.join("\n")
-        );
         tracing::warn!(name, number, why, "an extension is broken since an update");
         // It has worked for a while, so nothing that it has done is wrong.
         self.go_back(&version, &why, false).await;
         self.current(name).is_ok_and(|now| now.number != number)
+    }
+
+    /// Whether a version works with this Sepulkit, or why not. `None` if nobody can tell at the moment.
+    async fn fits(self: &Arc<Self>, name: &str, number: u32) -> Option<Result<(), String>> {
+        let source = self.source(name, number).await.ok()?;
+        let unfit = match self.prepare(&source, &format!("{name}.ts")).await {
+            Ok(_) => return Some(Ok(())),
+            Err(unfit) if unfit.is_only_in_tests => return Some(Ok(())),
+            Err(unfit) => unfit,
+        };
+        let problems = unfit.problems.join("\n");
+        if !unfit.is_wrong {
+            tracing::warn!(name, problems, "couldn't check an extension again");
+            return None;
+        }
+        Some(Err(format!("{NOT_WITH_THIS}{problems}")))
+    }
+
+    /// Tries everything again that only didn't work with another Sepulkit. Somebody may have gone back to
+    /// an older one for a while, and that didn't know yet what these versions need.
+    async fn try_broken_again(self: &Arc<Self>, fingerprint: &str) {
+        let inner = self.clone();
+        let broken = match self.block(move || inner.store.broken()).await {
+            Ok(broken) => broken,
+            Err(error) => {
+                tracing::error!(%error, "can't read which extensions are broken");
+                return;
+            }
+        };
+        let mut mended: BTreeMap<String, Vec<Setback>> = BTreeMap::new();
+        for (name, number, setback) in broken {
+            let setback = read::<Setback>(&setback);
+            if !is_about_another(&setback, fingerprint) {
+                continue;
+            }
+            let Some(fits) = self.fits(&name, number).await else {
+                continue;
+            };
+            let why = fits.err().map(|why| Setback {
+                why,
+                with: Some(fingerprint.to_owned()),
+                ..setback.clone()
+            });
+            let (inner, of, checked) = (self.clone(), name.clone(), fingerprint.to_owned());
+            let works = why.is_none();
+            let saved = self.block(move || match why {
+                Some(why) => inner.store.set_broken(&of, number, &json(&why)),
+                None => inner.store.mend(&of, number, &checked),
+            });
+            match saved.await {
+                Ok(()) if works => mended.entry(name).or_default().push(setback),
+                Ok(()) => {}
+                Err(error) => tracing::warn!(name, %error, "couldn't note how a broken version is"),
+            }
+        }
+        for (name, mended) in mended {
+            self.bring_back(&name, &mended).await;
+        }
+    }
+
+    /// Goes on with what counted before another Sepulkit went back, unless somebody has decided
+    /// something since then.
+    async fn bring_back(self: &Arc<Self>, name: &str, mended: &[Setback]) {
+        let _changing = self.changing.lock().await;
+        let Some(last) = self.setback(name) else {
+            return;
+        };
+        let Some(mut version) = mended.iter().find(|it| it.version == last.version) else {
+            return;
+        };
+        // It went back from one to the next until one worked. Each of them is older than the one before.
+        loop {
+            let before = mended.iter().filter(|it| it.now == Some(version.version));
+            match before.max_by_key(|it| it.at) {
+                Some(before) => version = before,
+                None => break,
+            }
+        }
+        let number = version.version;
+        let (inner, wanted) = (self.clone(), name.to_owned());
+        let switched = self.block(move || inner.store.switch(&wanted, number, None, now()));
+        match switched.await {
+            Ok(()) => {
+                tracing::info!(name, number, "works with this Sepulkit, so it counts again");
+                self.reload(name).await;
+            }
+            Err(error) => tracing::error!(name, %error, "couldn't go on with a version"),
+        }
     }
 
     /// Goes from a version that doesn't work to the last one that did. Returns what has happened, in
@@ -1519,12 +1602,15 @@ impl Inner {
     ) -> Result<Option<Setback>, String> {
         let words = |error: sepulkit_store::StoreError| error.to_string();
         let versions = self.store.versions(name).map_err(words)?;
+        let version = versions.iter().find(|it| it.number == broken);
+        let this = self.programs.fingerprint().ok();
         let mut setback = Setback {
             version: broken,
             why,
             now: last_good_before(&versions, broken),
             at: now().0,
             lost: None,
+            with: this.filter(|this| version.is_some_and(|it| it.checked != *this)),
         };
         let lost = self
             .store
@@ -1845,13 +1931,16 @@ impl Watched {
     /// Says what there is to say before a version draws this panel. Returns whether one can do that.
     fn announce(&mut self, entry: Option<&Entry>, key: &PanelKey) -> bool {
         let name = &key.extension;
+        let panel = entry.and_then(|entry| entry.panel(&key.panel));
+        if let Some(panel) = panel {
+            self.state.title.clone_from(&panel.title);
+        }
         let why = match entry {
             None => format!("There's no extension called {name} any more."),
-            Some(entry) => match (entry.why_off(), entry.panel(&key.panel)) {
+            Some(entry) => match (entry.why_off(), panel) {
                 (Some(why), _) => why,
                 (None, None) => format!("{name} doesn't have this panel any more."),
                 (None, Some(panel)) => {
-                    self.state.title.clone_from(&panel.title);
                     self.state.keys = panel.keys;
                     return true;
                 }
@@ -1921,6 +2010,15 @@ fn last_good_before(versions: &[VersionInfo], number: u32) -> Option<u32> {
         version = before;
     }
     None
+}
+
+/// Whether it says nothing about this Sepulkit, because another one is to blame.
+fn is_about_another(setback: &Setback, fingerprint: &str) -> bool {
+    match &setback.with {
+        Some(with) => with != fingerprint,
+        // Up to 0.8.0, only the words say so.
+        None => OF_ANOTHER.iter().any(|words| setback.why.contains(words)),
+    }
 }
 
 /// Why a version has failed, for its author.

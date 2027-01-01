@@ -598,6 +598,7 @@ Extensions can add agent tools, MCP servers, loop hooks, commands with keys, pan
 
 - **An error in a handler** isn't a failure. Whoever has clicked or called the tool gets to see it, and everything the handler had started ends.
 - **After an update of Sepulkit,** all of them are checked again in the background. One that doesn't work any more goes back or is switched off. It never keeps the host or the app from starting, and neither does a damaged file with all of them.
+- **After a while with an older Sepulkit,** everything is as it was. The older one can't run what needs something newer, so it goes back to other versions or switches extensions off. The next one tries again what only didn't work with another Sepulkit, and goes on with what works. What somebody has decided in the meantime stays.
 - **Safe mode.** With `{ "extensions": false }` in `settings.json`, all of them start switched off. The desktop app has a safe mode of its own, see [below](#in-the-window).
 
 **Nobody's work gets lost.** Every version stays, with its author and what has changed. Agents work on any extension, whoever has written it. If somebody else has published one in the meantime, the agent gets the difference first and puts both together. If the user removes an extension, only its last number stays. An agent has to ask before it brings that extension back, and its versions go on from there, so nobody mistakes them for the old ones.
@@ -623,7 +624,9 @@ Extensions can add agent tools, MCP servers, loop hooks, commands with keys, pan
 - **The user is asked before an agent uses a tool of a server for the first time,** and each time if the server says that it can destroy something. Nobody but the server knows what a tool does, so its own words only ever lead to more questions.
 - **A program starts in the folder of its extension,** see above. A package needs its version, or somebody else would decide every day what runs.
 - **Whatever a server says begins with whose words they are,** because some of them could be meant for the agent.
-- **Both ways to talk to one work,** for programs and for addresses: since 2026, each request stands for itself, and before, a handshake came first. If a server wants to know something, the agent asks the user and calls again. Signing in with OAuth is missing. Servers that also take a key work without it.
+- **Both ways to talk to one work,** for programs and for addresses: since 2026, each request stands for itself, and before, a handshake came first. If a server wants to know something, the agent asks the user and calls again.
+
+**Signing in to a server with OAuth** is designed, but not built, because nobody has missed it yet. GitHub and Linear also take a key, and Sentry has a program of its own that signs in. Only Notion has no other good way. It would be a key that nobody types: with `signIn: true` in `mcp`, there's a button instead of a field, and only the user can press it, also with "Allow all". Their own browser opens the page of the service, on the device where they are. The host keeps the token with the other keys, renews it, and tells the service when they sign out. At most services, Sepulkit can register itself. GitHub wants an app that somebody has registered by hand, with a secret, and that would be in our public source. And there's a trap: a server can name any sign-in page as its own, for example the real one of Linear, and would then get what the user allows there. So if the two have different names, the user reads both of them before the page opens.
 
 **Speed,** measured through the protocol with release builds on a busy PC, see `sepulkit-tests/tests/all/speed.rs`:
 
