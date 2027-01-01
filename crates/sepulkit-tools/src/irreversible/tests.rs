@@ -7,6 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use sepulkit_contain::thread_cpu_time;
+
 use super::{Found, Kind, Language, Situation, Start, in_time, may_change, why_ask, within};
 use crate::trust::OwnSettings;
 
@@ -94,6 +96,13 @@ fn with_situation<T>(look: &Look, language: Language, action: impl FnOnce(&Situa
         },
         work: &|_, _, _| None,
     })
+}
+
+/// Also returns how long this thread has worked for it. That doesn't depend on what else the computer is doing.
+fn with_work<T>(action: impl FnOnce() -> T) -> (T, Duration) {
+    let before = thread_cpu_time();
+    let result = action();
+    (result, thread_cpu_time() - before)
 }
 
 /// Nobody has looked at such a command, so the user decides.
@@ -2092,12 +2101,9 @@ fn odd_input_does_no_harm() {
         .spawn(move || {
             for script in scripts {
                 for language in [Language::Bash, Language::PowerShell] {
-                    let begun = std::time::Instant::now();
-                    ask(language, &script);
-                    let took = begun.elapsed();
+                    let (_, work) = with_work(|| ask(language, &script));
                     let start: String = script.chars().take(20).collect();
-                    // It's usually less than a second, but the computer may be busy.
-                    assert!(took.as_secs() < 60, "{language:?} {start:?}: {took:?}");
+                    assert!(work.as_secs() < 60, "{language:?} {start:?}: {work:?}");
                 }
             }
         });
