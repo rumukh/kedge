@@ -296,7 +296,7 @@ fn an_agent_tries_out_its_own_app() {
 
     let closed = run(&rig, &session, &browser("close"), None);
     assert_eq!(closed, "The browser is closed.\nExit code: 0");
-    assert_eq!((folders(&rig), programs(&rig)), (vec![], vec![]));
+    assert_eq!(what_is_left(&rig), None);
     let running = sepulkit(&rig, &["running"]);
     assert_eq!(running.err, "Nothing goes on in the background.\n");
     assert!(picture.exists(), "the user may still want to see it");
@@ -420,6 +420,10 @@ fn the_user_signs_in_themselves() {
         let mut user_does = Command::new("node");
         let rooms = rig.place.folder.join("temp");
         user_does.args([&user, &playwright, &rooms]).arg(answer);
+        // It leaves a folder behind that goes with the rig.
+        for name in ["TEMP", "TMP", "TMPDIR"] {
+            user_does.env(name, rig.project());
+        }
         let user_does = start(&mut user_does);
         let sign_in = browser(&format!("sign-in {address}{more}"));
         let said = run(&rig, &session, &sign_in, Some("server"));
@@ -434,7 +438,7 @@ fn the_user_signs_in_themselves() {
     let close = |session: &str| {
         let closed = run(&rig, session, &browser("close"), None);
         assert_eq!(closed, "The browser is closed.\nExit code: 0");
-        assert_eq!((folders(&rig), programs(&rig)), (vec![], vec![]));
+        assert_eq!(what_is_left(&rig), None);
     };
     let is_known = "- heading \"Hello, me\"\n";
     let expected = format!(
@@ -527,7 +531,7 @@ async fn a_browser_goes_on_in_the_next_version() {
     assert!(clicked.out.contains("\n+ - status: 1 cup\n"), "{clicked:?}");
     let closed = by_agent(&["close"]);
     assert_eq!(closed.out, "The browser is closed.\n", "{closed:?}");
-    assert_eq!((folders(&rig), programs(&rig)), (vec![], vec![]));
+    assert_eq!(what_is_left(&rig), None);
     // The agent wanted that, so nobody takes it for a failure.
     client.background(&talk, &[]).await;
 }
