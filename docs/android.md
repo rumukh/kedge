@@ -36,6 +36,8 @@ needs for that is in [Sepulkit on a server](server.md).
 - **Without a connection,** you can still read the last ten conversations that you've opened, write, add
   pictures and start sessions. What you've sent goes out as soon as a computer is there again, and only
   once.
+- **While an automation is at work** in a session, what you send waits until that's done. "Stop the
+  automation and send" doesn't.
 - **After a restart of a PC,** the phone only reaches it once Sepulkit is open there. With "Start with
   Windows" in its settings, signing in is enough.
 - **Share a link, a text or a screenshot** from another app with Sepulkit, and choose the session it's

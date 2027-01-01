@@ -443,11 +443,16 @@ impl Host {
     }
 
     fn marks_of(&self, session: &str) -> Option<Marks> {
+        self.info_of(session).map(|info| Marks::of(&info))
+    }
+
+    /// `None` if there's no such session here, or if it can't be read. Blocks.
+    pub fn info_of(&self, session: &str) -> Option<SessionInfo> {
         let Some(names::Channel::Session(name)) = names::Channel::parse(session) else {
             return None;
         };
         let reader = self.store.read(names::session_id(name)).ok()?;
-        Some(Marks::of(&reader.info().ok()?))
+        reader.info().ok()
     }
 
     /// What a new session gets that the agent of this one wants. `by` is the right with which it's created. Blocks.

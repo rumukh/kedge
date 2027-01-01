@@ -251,12 +251,31 @@ fn git_folder(checkout: &Path) -> Option<PathBuf> {
     (!is_away(&own)).then_some(own)
 }
 
+/// The checkout that a folder is in: the closest one with a `.git`, whatever that is.
+pub fn checkout(folder: &Path) -> Option<&Path> {
+    let has_git = |it: &&Path| fs::symlink_metadata(it.join(".git")).is_ok();
+    folder.ancestors().find(has_git)
+}
+
+/// Whether a folder is in the project of another one: in the same repository, with its worktrees and
+/// submodules, or if there's none, below that folder. Both have to be real.
+pub fn is_in_project(folder: &Path, other: &Path) -> bool {
+    if away_from(folder, other).is_some() {
+        return false;
+    }
+    match checkout(folder) {
+        Some(it) => checkout(other).is_some_and(|own| it == own || belongs_to(it, own)),
+        // Nobody knows where else such a project ends.
+        None => folder.starts_with(other),
+    }
+}
+
 /// Whether a checkout belongs to the repository of another one: it's the main one, a worktree, or a
 /// submodule.
 ///
 /// Its `.git` alone is no proof. An archive can bring one along that leads into somebody else's repository.
 /// So that one has to say the same about this folder.
-pub fn belongs_to(checkout: &Path, other: &Path) -> bool {
+fn belongs_to(checkout: &Path, other: &Path) -> bool {
     let compare = || {
         let theirs = real(&repository(other)?.common).ok()?;
         let own = real(&git_folder(checkout)?).ok()?;
@@ -601,11 +620,29 @@ mod tests {
             ("missing", false),
         ] {
             for other in ["shop", "fix"] {
-                let found = belongs_to(&root.join(checkout), &root.join(other));
+                let folder = root.join(checkout).join("src");
+                let found = is_in_project(&folder, &root.join(other).join("web"));
                 assert_eq!(found, expected, "{checkout} to {other}");
             }
         }
-        assert!(!belongs_to(&root.join("shop"), &root.join("shop/my part")));
+        assert!(!is_in_project(
+            &root.join("shop"),
+            &root.join("shop/my part")
+        ));
+
+        // Without a repository, a project is a folder and nothing else.
+        write(root.join("notes/clone/.git/HEAD"), "ref: refs/heads/main\n");
+        for (folder, expected) in [
+            ("notes", true),
+            ("notes/part", true),
+            ("notes/clone", false),
+            ("notes-2", false),
+            ("shop", false),
+            ("", false),
+        ] {
+            let found = is_in_project(&root.join(folder), &root.join("notes"));
+            assert_eq!(found, expected, "{folder}");
+        }
     }
 
     #[test]

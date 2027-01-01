@@ -12,6 +12,7 @@ pub mod giving;
 mod open;
 mod pictures;
 pub mod run;
+pub mod sent;
 pub mod summary;
 mod work;
 
@@ -55,11 +56,12 @@ use self::{
     coming::{Arrival, Coming},
     open::Open,
     run::{About, RunJob},
+    sent::SentFrom,
     summary::{Marks, RunOf},
 };
 pub use self::{carry_out::Part, open::now};
 use crate::{
-    automations::Whereabouts,
+    automations::{Lost, Whereabouts},
     handover::Business,
     history::{self, Limit},
     host::Host,
@@ -347,9 +349,11 @@ struct Create {
     run: Option<RunOf>,
     /// See [`Marks::zone`].
     zone: Option<String>,
-    /// See [`Marks`] for these two.
+    /// See [`Marks`] for these three. The last one is from the automation if this is for a run. For an agent,
+    /// [`Actor::create`] finds it out.
     started_by: Option<Starter>,
     chain: Option<Chain>,
+    sent_from: Option<SentFrom>,
     /// What the user has said about "Allow all" in the session of the agent that wants this one.
     like: Like,
     /// All that it has to do is to say that something is missing, and that may be its folder.
@@ -368,6 +372,7 @@ impl Create {
             zone: None,
             started_by: None,
             chain: None,
+            sent_from: None,
             like: Like::default(),
             may_lack_folder: false,
         }
@@ -950,6 +955,7 @@ impl Actor {
             zone,
             started_by,
             chain,
+            sent_from,
             like,
             may_lack_folder,
         } = new;
@@ -978,10 +984,10 @@ impl Actor {
             model: model.map_or_else(|| host.default_model(), Ok)?,
         };
         let created = host.store.create(new, host.setup(None), now());
-        if matches!(created, Err(StoreError::AlreadyExists)) {
-            self.name_again(&name)?;
-        }
-        let mut agent = created?;
+        let sent_from = match &started_by {
+            Some(agent) => host.sent_from(agent.session.as_deref(), &folder),
+            None => sent_from,
+        };
         let marks = Marks {
             name: Some(name).filter(|name| names::is_special(name)),
             project: Some(summary::project_of(&folder)),
@@ -992,10 +998,16 @@ impl Actor {
             zone,
             started_by,
             chain,
+            sent_from,
             allow_all: like.said,
             allow_all_in_run: like.in_run,
             ..Marks::default()
         };
+        if matches!(created, Err(StoreError::AlreadyExists)) {
+            self.mark_again(marks)?;
+            return Err(StoreError::AlreadyExists.into());
+        }
+        let mut agent = created?;
         agent.set_extra(Marks::KEY, Some(marks.to_json()))?;
         let mut open = Open::new(host.clone(), agent, self.reports.clone())?;
         open.look_at_allow_all();
@@ -1015,11 +1027,17 @@ impl Actor {
         Ok(())
     }
 
-    /// If a host dies right after it has saved a new session, the special name is missing.
-    fn name_again(&mut self, name: &str) -> Result<(), Fault> {
+    /// If a host dies right after it has saved a new session, its special name is missing, and who has started
+    /// it.
+    fn mark_again(&mut self, new: Marks) -> Result<(), Fault> {
         let open = self.open()?;
-        if names::is_special(name) && open.marks.name.is_none() {
-            open.marks.name = Some(name.to_owned());
+        let has_no_name = new.name.is_some() && open.marks.name.is_none();
+        let has_no_starter = new.started_by.is_some() && open.marks.started_by.is_none();
+        if has_no_name || has_no_starter {
+            open.marks.name = new.name;
+            open.marks.started_by = new.started_by;
+            open.marks.chain = new.chain;
+            open.marks.sent_from = new.sent_from;
             let marks = open.marks.to_json();
             let saved = open.agent.set_extra(Marks::KEY, Some(marks));
             // All names in there are made from this one. And if it isn't saved, whoever tries again
@@ -1106,8 +1124,10 @@ impl Actor {
             return;
         };
         let info = self.host.store.read(self.id).and_then(|it| it.info());
-        let folder = info.map(|info| info.folder).ok();
-        let folder = folder.filter(|folder| !folder.as_os_str().is_empty());
+        let lost = info.map(|info| Lost {
+            sent_from: Marks::of(&info).sent_from,
+            folder: Some(info.folder).filter(|folder| !folder.as_os_str().is_empty()),
+        });
         let deleted = self.delete_now();
         if let Some(coming) = self.coming.take() {
             for job in coming.end(deleted.is_ok()) {
@@ -1115,7 +1135,7 @@ impl Actor {
             }
         }
         if deleted.is_ok() {
-            self.tell_deleted(&name, folder);
+            self.tell_deleted(&name, lost.unwrap_or_default());
             self.host.extensions.forget_session(&self.host.hub, &name);
         }
         for reply in replies {
@@ -1143,12 +1163,12 @@ impl Actor {
         }
     }
 
-    /// `folder` is where it was, for whatever has to go on somewhere else.
-    fn tell_deleted(&self, name: &str, folder: Option<PathBuf>) {
+    /// `lost` is where it was, for whatever has to go on somewhere else.
+    fn tell_deleted(&self, name: &str, lost: Lost) {
         let host = &self.host;
         host.sessions.forget(self.id);
         host.notices.set(host, self.id, None);
-        let to = Whereabouts::Nowhere(folder);
+        let to = Whereabouts::Nowhere(lost);
         host.automations.has_moved(name, to);
         let (session, chat) = (names::session_uri(name), names::chat_uri(name));
         let gone = StateAction::SessionChatRemoved(SessionChatRemovedAction { chat: chat.clone() });

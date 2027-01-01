@@ -1,11 +1,30 @@
-//! What a prompt waits for that its host already has, in words.
+//! When the agent gets a prompt, and what one waits for that its host already has, in words.
 
 use ahp_types::state::{
     ChatState, Message, MessageKind, PendingMessage, ResponsePart, ToolCallState,
 };
 use sepulkit_link::extension::{MessageExtra, SessionExtra, from_meta};
 
-use crate::work::When;
+use crate::{
+    automations,
+    host::{self, Host},
+    work::When,
+};
+
+/// When the agent gets a prompt if the user just sends it. The host decides that in the same way once it's
+/// there, see [`Timing`](sepulkit_link::extension::Timing). If something else goes on by then, so does this.
+pub fn usual(host: &Host, session: &str, chat: Option<&ChatState>) -> When {
+    let turn = chat.and_then(|chat| chat.active_turn.as_ref());
+    let is_run = turn.is_some_and(|turn| {
+        // The end of a command wakes the agent, and only the automation knows whose that was.
+        let is_note = turn.message.origin.kind == MessageKind::SystemNotification;
+        is_for_run(&turn.message) || is_note && automations::is_at_work_in(host, session)
+    });
+    match is_run && !chat.is_some_and(host::is_asking) {
+        true => When::Later,
+        false => When::Now,
+    }
+}
 
 /// Whether this is for the run of an automation, and not for the user.
 pub fn is_for_run(message: &Message) -> bool {

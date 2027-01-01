@@ -221,9 +221,10 @@ sealed interface Order {
     @SerialName("moveDraft")
     data class MoveDraft(val from: SessionKey, val to: SessionKey) : Order
 
+    /** If the user hasn't said when, that's up to the computer. Mostly, it's [About.usual]. */
     @Serializable
     @SerialName("send")
-    data class Send(val session: SessionKey, val text: String, val `when`: When) : Order
+    data class Send(val session: SessionKey, val text: String, val `when`: When? = null) : Order
 
     @Serializable
     @SerialName("takeBack")
@@ -688,6 +689,8 @@ data class About(
     val turn: String? = null,
     val isAsking: Boolean = false,
     val isStopping: Boolean = false,
+    /** When the agent gets a prompt that the user just sends. */
+    val usual: When = When.Now,
     val isThere: Boolean = false,
     val onlyWatched: String? = null,
     val trouble: String? = null,

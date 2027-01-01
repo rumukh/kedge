@@ -1241,17 +1241,18 @@ fn show(link: &Link, talk: &Talk, most: usize, json: bool) -> Result<()> {
 
 async fn trust(link: &mut Link, folder: Option<PathBuf>, trusted: bool, json: bool) -> Result<()> {
     let folder = work::folder_to_trust(link, folder.as_deref(), trusted).await?;
-    work::trust(link, &folder, trusted).await?;
+    let still = work::trust(link, &folder, trusted).await?;
     if json {
-        print_json(&json!({ "folder": folder, "trusted": trusted }));
+        let trusted = trusted || still.is_some();
+        let because_of = still.map(|still| still.because_of);
+        print_json(&json!({ "folder": folder, "trusted": trusted, "becauseOf": because_of }));
         return Ok(());
     }
-    let now = if trusted {
-        "Trusted"
-    } else {
-        "Not trusted any more"
-    };
-    line(&format!("{now}: {folder}"));
+    line(&match (still, trusted) {
+        (Some(still), _) => still.words(),
+        (None, true) => format!("Trusted: {folder}"),
+        (None, false) => format!("Not trusted any more: {folder}"),
+    });
     Ok(())
 }
 

@@ -420,6 +420,38 @@ fn questions_are_answered_from_anywhere() {
     assert_eq!(["b.txt", "c.txt", "d.txt"].map(exists), [true, true, false]);
 }
 
+/// If the user also trusts a folder above it, they have to know that agents still don't ask there.
+#[test]
+fn trust_in_exactly_one_folder_can_be_taken_back() {
+    let rig = Rig::with_host();
+    let (project, below) = (rig.project(), rig.project().join("below"));
+    fs::create_dir(&below).unwrap();
+    let project = project.to_str().unwrap();
+    let below = below.to_str().unwrap();
+    let trusted = || json(&rig, &["status"])["host"]["trustedFolders"].take();
+    fine(&rig, &["trust"]);
+    fine(&rig, &["trust", below]);
+    assert_eq!(trusted(), json!([project, below]));
+    let still = format!(
+        "You don't trust {below} itself any more, but you still trust it because you trust \
+         {project}.\n"
+    );
+    assert_eq!(fine(&rig, &["untrust", below]), still);
+    assert_eq!(trusted(), json!([project]));
+
+    // By now, its name may be written in another way, or lead elsewhere.
+    fine(&rig, &["trust", below]);
+    let name = if cfg!(windows) { "Below" } else { "moved" };
+    fs::rename(below, rig.project().join(name)).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(name, below).unwrap();
+    assert_eq!(
+        json(&rig, &["untrust", below]),
+        json!({ "folder": below, "trusted": true, "becauseOf": project })
+    );
+    assert_eq!(trusted(), json!([project]));
+}
+
 fn asked(rig: &Rig, session: &str) -> Value {
     let waited = sepulkit(rig, &["wait", session, "--json"]);
     assert_eq!(waited.code, 3, "{waited:?}");

@@ -50,6 +50,7 @@ mod beside;
 mod gone;
 mod later;
 mod others;
+mod sent;
 
 use crate::{
     cli::{end, start},

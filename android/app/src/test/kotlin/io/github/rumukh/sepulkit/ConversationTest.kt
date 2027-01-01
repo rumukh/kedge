@@ -15,6 +15,7 @@ import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -246,6 +247,23 @@ class ConversationTest {
         all.performClick()
         val answers = orders.filterIsInstance<Order.Answer>()
         assertEquals(listOf(Order.Answer(session, choice, 3, Answer.AllowAll)), answers)
+    }
+
+    /** What they write next to an automation is mostly about something else. */
+    @Test
+    fun `an automation only stops if the user says so`() {
+        val orders = mutableListOf<Order>()
+        val told = scene("work")
+        val (session, about) = told.first() as Show.Talk
+        val phone = phone(told + Show.Talk(session, about.copy(usual = When.Later)), orders)
+        val conversation = phone.conversation(session)
+        compose.setContent { Theme { ConversationScreen(phone, session, null, {}, {}, {}, {}) } }
+        compose.runOnIdle { conversation.add("And this") }
+        compose.onNodeWithContentDescription("Send after this turn").performClick()
+        compose.runOnIdle { conversation.add("At once") }
+        compose.onNodeWithText("Stop the automation and send").performClick()
+        val sent = orders.filterIsInstance<Order.Send>()
+        assertEquals(listOf(null, When.Now), sent.map { it.`when` })
     }
 
     /** The next run may come at night. So nobody should think that it asks them if it doesn't. */

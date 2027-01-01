@@ -57,7 +57,7 @@ pub use sepulkit_link::automations::DELETED;
 
 pub use self::{
     check::Check,
-    machine::{Cost, End, News, Reached, Whereabouts, Why},
+    machine::{Cost, End, Lost, News, Reached, Whereabouts, Why},
     show::subscribe,
     wish::{Agent, change, run_now},
 };
@@ -935,16 +935,17 @@ impl Owner {
             Err(_) if run.missing.is_some() => None,
             Err(fault) => return reporter.send(News::Refused(fault.message)),
         };
-        let folder = match &plan.place {
-            Place::New(folder) => folder.as_ref(),
+        let (folder, sent_from) = match (&plan.place, &it.lost) {
+            (Place::New(folder), _) => (folder.clone(), it.sent_from.clone()),
             // That one is gone, so the run has one of its own.
-            Place::Session(_) => it.lost.as_ref().and_then(|lost| lost.folder.as_ref()),
+            (Place::Session(_), Some(lost)) => (lost.folder.clone(), lost.sent_from.clone()),
+            (Place::Session(_), None) => (None, None),
         };
         let new = run.is_own.then(|| {
             Box::new(NewSession {
                 name: run.session.clone(),
                 title: plan.name.clone(),
-                folder: folder.cloned(),
+                folder,
                 model,
                 run: run.id,
                 automation: it.id.clone(),
@@ -955,6 +956,7 @@ impl Owner {
                 was_in: run.was_in.clone(),
                 zone: when::name_of(&plan.zone).to_owned(),
                 chain: run.chain,
+                sent_from,
             })
         });
         let what = What::Start {
@@ -1095,7 +1097,7 @@ fn whereabouts(host: &Host, session: &str) -> Option<Whereabouts> {
                 Whereabouts::InList
             })
         }
-        Err(StoreError::NotFound) => Some(Whereabouts::Nowhere(None)),
+        Err(StoreError::NotFound) => Some(Whereabouts::Nowhere(Lost::default())),
         Err(error) => {
             tracing::warn!(session, %error, "couldn't find out whether a session is archived");
             None

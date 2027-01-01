@@ -22,8 +22,8 @@ use sepulkit_link::{
     extension::{
         self, CONTEXT_TIER, Chain, DEFAULT_CONTEXT, FromAgent, GIVE_WORK, GiveWork, HOST,
         ImportClient, ImportExtra, ImportReport, ImportSessions, InBackground, LONG_CONTEXT,
-        MessageExtra, MoveSession, SessionExtra, SignIn, StartSignIn, Starter, THINKING_LEVEL,
-        TrustFolder, UseModel, select_model, with_context,
+        MessageExtra, MoveSession, SessionExtra, SignIn, StartSignIn, Starter, StillTrusted,
+        THINKING_LEVEL, TrustFolder, UseModel, select_model, with_context,
     },
     files,
     mirror::Mirror,
@@ -1096,7 +1096,7 @@ pub async fn folder_to_trust(
     Ok(link.path(&found?))
 }
 
-pub async fn trust(link: &mut Link, folder: &str, trusted: bool) -> Result<()> {
+pub async fn trust(link: &mut Link, folder: &str, trusted: bool) -> Result<Option<StillTrusted>> {
     if trusted {
         only_for_users()?;
     }
@@ -1105,15 +1105,11 @@ pub async fn trust(link: &mut Link, folder: &str, trusted: bool) -> Result<()> {
         folder: folder.to_owned(),
         trusted,
     };
-    let done = match trusted {
+    match trusted {
         // Like "Allow all", it only counts now.
-        true => {
-            link.request_now::<Value>(extension::TRUST_FOLDER, params)
-                .await
-        }
+        true => link.request_now(extension::TRUST_FOLDER, params).await,
         false => link.request(extension::TRUST_FOLDER, params).await,
-    };
-    done.map(drop)
+    }
 }
 
 /// What the user should know before the agent works in this folder. `None` if it's trusted.

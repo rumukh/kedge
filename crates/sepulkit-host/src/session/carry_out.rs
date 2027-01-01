@@ -4,8 +4,9 @@ use std::path::Path;
 
 use ahp_types::{
     actions::{
-        ActionOrigin, ChatPendingMessageRemovedAction, ChatToolCallConfirmedAction,
-        SessionActiveClientRemovedAction, SessionActiveClientSetAction, StateAction,
+        ActionOrigin, ChatPendingMessageRemovedAction, ChatPendingMessageSetAction,
+        ChatToolCallConfirmedAction, SessionActiveClientRemovedAction,
+        SessionActiveClientSetAction, StateAction,
     },
     state::{
         Message, ModelSelection, PendingMessageKind, ResponsePart, SessionActiveClient,
@@ -13,10 +14,13 @@ use ahp_types::{
     },
 };
 use sepulkit_core::{
-    agent::{Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Taken},
+    agent::{Call, Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Taken},
     id::{ExecutionId, GrantId, PromptId},
 };
-use sepulkit_link::files;
+use sepulkit_link::{
+    extension::{self, Timing},
+    files,
+};
 use sepulkit_store::StoreError;
 use uuid::Uuid;
 
@@ -188,7 +192,7 @@ impl Open {
                 return self.pass_on(Input::Prompt(prompt));
             }
             StateAction::ChatPendingMessageSet(new) => {
-                let delivery = prompts::delivery(new.kind);
+                let delivery = self.delivery(new);
                 let prompt = self.read_prompt(&new.id, &new.message, delivery)?;
                 self.has_heard_from(&new.message.origin.kind);
                 return self.pass_on(Input::Prompt(prompt));
@@ -277,6 +281,22 @@ impl Open {
         let taken = self.pass_on(Input::Prompt(prompt));
         self.by = None;
         taken
+    }
+
+    /// When the agent gets this. If the user hasn't said that, it's decided here, because nothing can happen
+    /// any more between this and the prompt.
+    fn delivery(&self, new: &ChatPendingMessageSetAction) -> Delivery {
+        let timing: Option<Timing> = extension::from_meta(new.message.meta.as_ref());
+        let Some(timing) = timing.filter(|timing| timing.undecided) else {
+            return prompts::delivery(new.kind);
+        };
+        let agent = self.agent.agent();
+        let is_for_run = agent.work_of_turn().flatten().is_some();
+        let is_answered = |call: &Call| timing.asked == Some(call.id.to_string());
+        match is_for_run && !agent.questions().iter().any(is_answered) {
+            true => Delivery::Queue,
+            false => Delivery::Steer,
+        }
     }
 
     fn read_prompt(
