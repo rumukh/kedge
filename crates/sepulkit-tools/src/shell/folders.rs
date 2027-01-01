@@ -121,6 +121,11 @@ mod tests {
         remove(&left);
         assert!(!left.exists());
         drop(lock);
+        // On Unix, another test that's just starting a program has all of our files for a moment, also with their locks.
+        let start = Instant::now();
+        while left_in(all, &known).is_empty() && start.elapsed() < PATIENCE {
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(left_in(all, &known) == [held]);
     }
 }
