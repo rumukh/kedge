@@ -44,6 +44,7 @@ pub enum Entry {
     OtherEdit(Edit),
     /// Like one of this agent, it can come more than once.
     OtherCommand(Command),
+    /// Since then, the times of files say nothing any more.
     ClockWasSetBack,
     /// There's Git by now, and this is the top of its project.
     Found(PathBuf),
@@ -58,6 +59,30 @@ pub enum Entry {
         #[serde(default)]
         has_crashed: bool,
     },
+}
+
+impl Entry {
+    /// When all of that has happened. Not the times of files.
+    pub(crate) fn times(&mut self) -> Vec<&mut Timestamp> {
+        fn of_edit(edit: &mut Edit) -> [&mut Timestamp; 2] {
+            [&mut edit.begun, &mut edit.ended]
+        }
+        match self {
+            Self::Begun(it) => vec![&mut it.at],
+            Self::Command(it) | Self::OtherCommand(it) => {
+                let checks = it.checks.iter_mut();
+                let checks = checks.flat_map(|it| [&mut it.begun, &mut it.ended]);
+                let own = [Some(&mut it.begun), it.ended.as_mut()];
+                own.into_iter().flatten().chain(checks).collect()
+            }
+            Self::Edits { edits, .. } => edits.iter_mut().flat_map(of_edit).collect(),
+            Self::OtherEdit(edit) => of_edit(edit).into(),
+            Self::Look(look, _) => vec![&mut look.begun, &mut look.ended],
+            Self::Opened { at, since, .. } => vec![at, since],
+            Self::Closed(at) => vec![at],
+            Self::ClockWasSetBack | Self::Found(_) | Self::Blind(_) => Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

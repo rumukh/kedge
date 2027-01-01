@@ -8,8 +8,9 @@ use std::{
 };
 
 use sepulkit_changes::{
+    clock::Clock,
     log::Begun,
-    look::{BLUR, Commit, Name, Observer, OnDisk, Project, Status, Times, Written},
+    look::{BLUR, Commit, Look, Name, Observer, OnDisk, Project, Status, Times, Written},
     rules::{Blind, Check, Command, Edit, Evidence, Piece, Seen, Who, evidence, together},
     span::{Span, Wanted},
     state::{File, State},
@@ -72,6 +73,10 @@ type Files = BTreeMap<Name, String>;
 
 pub struct Random<W> {
     world: W,
+    /// All times are from this one, apart from those of files and checks.
+    clock: Clock,
+    /// Somebody may set the one of the computer.
+    may_be_set: bool,
     dice: Dice,
     log: Vec<Happened>,
     /// What agents have really done.
@@ -121,6 +126,8 @@ impl<W: World> Random<W> {
         };
         let mut this = Self {
             world,
+            clock: Clock::default(),
+            may_be_set: !crashes,
             dice: Dice::new(seed),
             log: Vec::new(),
             seen: Seen::default(),
@@ -203,8 +210,12 @@ impl<W: World> Random<W> {
         std::mem::replace(&mut self.span, nobody)
     }
 
-    fn now(&self) -> Timestamp {
-        self.world.now()
+    fn now(&mut self) -> Timestamp {
+        let now = self.clock.at(self.world.now());
+        if self.clock.was_set_back() {
+            self.span.clock_was_set_back();
+        }
+        now
     }
 
     fn wait(&mut self) {
@@ -300,6 +311,10 @@ impl<W: World> Random<W> {
             return;
         }
         self.wait();
+        if self.may_be_set && self.dice.chance(2) {
+            let millis = [3_000, 60_000, 3_600_000][self.dice.below(3)];
+            self.world.set_back(millis);
+        }
         match self.dice.below(100) {
             0..55 => {
                 let name = self.any(15);
@@ -463,7 +478,7 @@ impl<W: World> Random<W> {
             self.wait();
             self.wait();
         }
-        let begun = self.now();
+        let begun = self.world.now();
         self.at_check.push((begun, self.files()));
         self.wait();
         self.meddle(20);
@@ -472,7 +487,7 @@ impl<W: World> Random<W> {
             name: "cargo test".into(),
             is_test: true,
             begun,
-            ended: self.now(),
+            ended: self.world.now(),
             code: Some([0, 0, 0, 101][self.dice.below(4)]),
             ..Check::default()
         };
@@ -498,12 +513,19 @@ impl<W: World> Random<W> {
     fn look_while(&mut self, chance: usize) {
         let Wanted { edited, since } = self.span.wanted();
         let (mut observer, restarts) = (self.span.observer.clone(), self.restarts);
+        let begun = self.now();
         let busy = &mut Busy(self, chance);
         let look = observer.look(busy, &edited, since).unwrap();
         // If Sepulkit has ended in the middle of it, nobody knows what it has seen.
         if self.restarts == restarts {
-            self.looks.push(look.ended);
-            self.span.look(look, observer);
+            let ended = self.now();
+            self.looks.push(ended);
+            let times = Look {
+                begun,
+                ended,
+                ..look
+            };
+            self.span.look(times, observer);
         }
     }
 
@@ -529,6 +551,8 @@ impl<W: World> Random<W> {
     /// which the agent only says something.
     fn next_turn(&mut self, tally: &mut Tally) -> Vec<String> {
         let wrong = self.end_turn(tally);
+        // There are stories about that.
+        self.may_be_set = false;
         let end = self.now();
         loop {
             for _ in 0..self.dice.below(3) {
@@ -548,6 +572,7 @@ impl<W: World> Random<W> {
                 break;
             }
         }
+        self.may_be_set = true;
         let first = &self.span.seen().looks[0];
         self.first_look = match first.is_old {
             // Nobody has seen what was there when the turn began.
@@ -561,7 +586,8 @@ impl<W: World> Random<W> {
     pub fn play(mut self, tally: &mut Tally) -> Vec<String> {
         let (start, mut wrong) = (self.first_look, Vec::new());
         for _ in 0..3 + self.dice.below(10) {
-            if self.remembered.is_none() && self.dice.chance(8) {
+            let is_right = !self.clock.was_set_back();
+            if self.remembered.is_none() && is_right && self.dice.chance(8) {
                 wrong.extend(self.next_turn(tally));
             }
             let is_command = match self.dice.below(25) {
@@ -669,7 +695,11 @@ impl<W: World> Random<W> {
                 ));
             }
             for piece in pieces {
-                count(format!("pieces: {}", kind(&piece.who)));
+                let has_time = piece.who != Who::Unknown || !self.clock.was_set_back();
+                count(match has_time {
+                    true => format!("pieces: {}", kind(&piece.who)),
+                    false => "pieces: with a clock that was set back".into(),
+                });
                 // Everything that has really happened between the two states. If the same has happened more than once,
                 // any of it will do.
                 let is_start = |at: &usize| is_it(&piece.before, mine[*at].before.as_ref());
@@ -718,7 +748,10 @@ impl<W: World> Random<W> {
             count("checks".into());
             let check = &checked.check;
             let Some(since) = &checked.since else {
-                count("checks: not known".into());
+                count(match self.clock.was_set_back() {
+                    true => "checks: with a clock that was set back".into(),
+                    false => "checks: not known".into(),
+                });
                 continue;
             };
             let (_, then) = self

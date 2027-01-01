@@ -3,14 +3,14 @@
 use std::{fmt::Debug, path::PathBuf};
 
 use sepulkit_changes::{
+    clock::Clock,
     log::Begun,
-    look::{Name, Observer, Project},
+    look::{Look, Name, Observer, Project},
     rules::{Blind, Check, Command, Edit, Evidence, Place},
     span::{Span, Wanted},
     state::File,
 };
 use sepulkit_core::{id::PromptId, time::Timestamp};
-use sepulkit_tools::checks::About;
 use tempfile::TempDir;
 
 /// Long enough for every clock.
@@ -21,6 +21,8 @@ pub trait World: Project<Error: Debug> {
     fn wait(&mut self, millis: u64);
     /// Nobody does anything for a long time.
     fn rest(&mut self);
+    /// Somebody sets the clock, if that's possible.
+    fn set_back(&mut self, _millis: u64) {}
     fn text(&self, name: &str) -> Option<String>;
     fn names(&self) -> Vec<Name>;
     /// Writes into the file that's there.
@@ -50,6 +52,7 @@ pub enum Git<'a> {
 /// A turn, step by step.
 pub struct Story<W> {
     pub world: W,
+    clock: Clock,
     /// `None` until somebody has sent a prompt.
     span: Option<Span>,
     /// What it's remembered in, if Sepulkit is restarted after each step.
@@ -63,6 +66,7 @@ impl<W: World> Story<W> {
     pub fn new(world: W, end_of_line: &'static str) -> Self {
         Self {
             world,
+            clock: Clock::default(),
             span: None,
             log: None,
             has_git: true,
@@ -89,7 +93,8 @@ impl<W: World> Story<W> {
         if let Some(log) = self.log().filter(|log| log.exists()) {
             let now = self.now();
             self.span.take().unwrap().close(now);
-            self.span = Some(Span::restore(&log, &|_| true, now).unwrap());
+            self.clock = Clock::default();
+            self.span = Some(Span::restore(&log, &|_| true, self.world.now()).unwrap());
         }
     }
 
@@ -108,8 +113,10 @@ impl<W: World> Story<W> {
             Some(before) => before.next(begun, log.as_deref()),
             None => Span::new(begun, Observer::default(), Vec::new(), log.as_deref()),
         });
+        self.clock = Clock::default();
         self.restart();
     }
+
     /// With some files and two commits, the second one of which is on the side.
     pub fn with_commits(mut self) -> Self {
         let end_of_line = self.end_of_line;
@@ -152,15 +159,25 @@ impl<W: World> Story<W> {
         self
     }
 
-    pub fn now(&self) -> Timestamp {
-        self.world.now()
+    pub fn now(&mut self) -> Timestamp {
+        let now = self.clock.at(self.world.now());
+        if let Some(span) = self.span.as_mut().filter(|_| self.clock.was_set_back()) {
+            span.clock_was_set_back();
+        }
+        now
     }
 
     pub fn look(&mut self) -> &mut Self {
         if self.has_git {
             let Wanted { edited, since } = self.span().wanted();
-            let mut observer = self.span().observer.clone();
+            let (mut observer, begun) = (self.span().observer.clone(), self.now());
             let look = observer.look(&mut self.world, &edited, since).unwrap();
+            let ended = self.now();
+            let look = Look {
+                begun,
+                ended,
+                ..look
+            };
             self.span().look(look, observer);
             self.wait();
             self.restart();
@@ -169,13 +186,18 @@ impl<W: World> Story<W> {
     }
 
     pub fn begin(mut self) -> Self {
-        self.wait();
-        self.prompt();
-        self.look();
+        self.begin_again();
         self
     }
 
-    /// The next prompt. Its first look is stopped, so the last one takes its place.
+    /// The next prompt.
+    pub fn begin_again(&mut self) -> &mut Self {
+        self.wait();
+        self.prompt();
+        self.look()
+    }
+
+    /// The same, but the first look is stopped. So the last one takes its place.
     pub fn begin_without_a_look(&mut self) -> &mut Self {
         self.prompt();
         self.wait()
@@ -279,15 +301,10 @@ impl<W: World> Story<W> {
         text: &str,
         what: impl FnOnce(&mut Running<W>),
     ) -> &mut Self {
-        let about = About::new(text);
         let command = Command {
-            name: about.name.into(),
-            text: text.into(),
             begun: self.now(),
-            brings: about.brings,
-            changes_nothing: about.changes_nothing,
             call: Some(self.call()),
-            ..Command::default()
+            ..Command::of_shell(text)
         };
         self.span().command(command.clone());
         self.restart();
@@ -303,6 +320,38 @@ impl<W: World> Story<W> {
         self.span().command(command);
         self.restart();
         self
+    }
+
+    /// A command that runs on and on in the background.
+    pub fn serve(&mut self, text: &str) -> &mut Self {
+        let command = Command {
+            begun: self.now(),
+            goes_on: true,
+            call: Some(self.call()),
+            ..Command::of_shell(text)
+        };
+        self.span().command(command);
+        self.wait();
+        self.look()
+    }
+
+    /// The last one that still runs in the background has ended.
+    pub fn end_of(&mut self, text: &str, code: i32) -> &mut Self {
+        let running = self.span().running();
+        let mut command = running.into_iter().rfind(|it| *it.text == *text).unwrap();
+        let ended = self.now();
+        command.ended = Some(ended);
+        command.checks.push(Check {
+            name: text.into(),
+            is_test: true,
+            begun: command.begun,
+            ended,
+            code: Some(code),
+            ..Check::default()
+        });
+        self.span().command(command);
+        self.wait();
+        self.look()
     }
 
     pub fn test(&mut self, name: &str, code: i32) -> &mut Self {
@@ -347,7 +396,8 @@ impl<W: World> Running<'_, W> {
         code: Option<i32>,
         meanwhile: impl FnOnce(&mut Story<W>),
     ) {
-        let begun = self.story.now();
+        // Whoever writes that down only knows the clock of the computer.
+        let begun = self.story.world.now();
         self.story.wait();
         meanwhile(self.story);
         self.story.wait();
@@ -356,7 +406,7 @@ impl<W: World> Running<'_, W> {
             is_test: ["test", "pytest"].iter().any(|it| name.contains(it)),
             place: Place::Here,
             begun,
-            ended: self.story.now(),
+            ended: self.story.world.now(),
             code,
             was_stopped: false,
             tests: None,

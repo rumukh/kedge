@@ -160,6 +160,11 @@ impl About {
         self.checks.iter().any(|it| it.may_be_cut)
     }
 
+    /// What to call the checks that it names.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.checks.iter().map(|it| &*it.check.name)
+    }
+
     /// The checks that it names. All of them may have run at any time while the command did.
     pub fn runs(
         &self,

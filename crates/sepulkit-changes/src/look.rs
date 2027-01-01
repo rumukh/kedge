@@ -334,6 +334,10 @@ impl Observer {
             look.written.extend(written);
         }
         look.ended = project.now();
+        // Some archives bring times from the future, and the clock can have been ahead before. Nobody has written that now.
+        let is_over = |at: &Timestamp| at.0 <= look.ended.0 + BLUR;
+        look.written.retain(|_, at| is_over(at));
+        look.folders.retain(|_, at| is_over(at));
         self.last = Some(Last {
             begun: look.begun,
             ended: look.ended,

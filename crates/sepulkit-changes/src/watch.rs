@@ -20,18 +20,16 @@ use sepulkit_core::{
     agent::Work,
     id::{ExecutionId, PromptId},
     time::Timestamp,
-    tool::{ToolOutcome, Workplace},
+    tool::{Background, ToolOutcome, Workplace},
 };
 use sepulkit_paths as paths;
-use sepulkit_tools::{
-    checks::{About, Run},
-    file_at, paths_in,
-};
+use sepulkit_tools::{checks::Run, file_at, paths_in};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
 use crate::{
+    clock::Clock,
     git::{Checkout, Git, Problem, Stop},
     log::{self, Begun},
     look::{Look, Observer, name_of},
@@ -124,7 +122,9 @@ struct Shared {
 
 #[derive(Default)]
 struct State {
-    jobs: VecDeque<Job>,
+    /// What's still to do, and whether the clock was set back in this turn until then.
+    jobs: VecDeque<(Job, bool)>,
+    clock: Clock,
     /// Whoever does the jobs has it. `None` as long as somebody does some.
     desk: Option<Box<Desk>>,
     /// Calls that run. Nobody looks at the files meanwhile.
@@ -132,6 +132,18 @@ struct State {
     looking: Option<Looking>,
     /// The agent has done something since the last prompt.
     has_activity: bool,
+}
+
+impl State {
+    fn now(&mut self) -> Timestamp {
+        self.clock.at(SystemTime::now().into())
+    }
+
+    fn add(&mut self, job: Job) {
+        self.now();
+        let was_set_back = self.clock.was_set_back();
+        self.jobs.push_back((job, was_set_back));
+    }
 }
 
 struct Looking {
@@ -159,13 +171,19 @@ enum Job {
         by: Option<ExecutionId>,
         answer: Box<dyn FnOnce(Option<UntilNow>) + Send>,
     },
-    GoOn(Left),
+    GoOn {
+        left: Left,
+        at: Timestamp,
+    },
     /// Everything about this turn is saved with the session by now.
     Saved {
         turn: PromptId,
         may_go_on: bool,
     },
-    Close(mpsc::Sender<()>),
+    Close {
+        at: Timestamp,
+        is_closed: mpsc::Sender<()>,
+    },
 }
 
 impl Shared {
@@ -173,12 +191,21 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whoever asks later gets a later time. They may still come to the desk in another order.
+    fn now(&self) -> Timestamp {
+        self.state().now()
+    }
+
     fn push(self: &Arc<Self>, job: Job) {
         self.push_with(self.state(), job);
     }
 
     fn push_with(self: &Arc<Self>, mut state: MutexGuard<State>, job: Job) {
-        state.jobs.push_back(job);
+        state.add(job);
+        self.wake(state);
+    }
+
+    fn wake(self: &Arc<Self>, mut state: MutexGuard<State>) {
         // Otherwise, somebody is at it already.
         let Some(desk) = state.desk.take() else {
             return;
@@ -199,7 +226,10 @@ impl Shared {
             }
             drop(state);
             let done = catch_unwind(AssertUnwindSafe(|| match job {
-                Some(job) => desk.take(&self, job),
+                Some((job, was_set_back)) => {
+                    desk.check_clock(was_set_back);
+                    desk.take(&self, job);
+                }
                 None => desk.look(&self, None),
             }));
             if done.is_err() {
@@ -227,14 +257,21 @@ impl Watcher {
     pub fn turn_begins(&self, turn: Turn) {
         let mut state = self.0.state();
         state.has_activity &= turn.goes_on;
-        self.0.push_with(state, Job::Turn(turn));
+        let goes_on = turn.goes_on;
+        state.add(Job::Turn(turn));
+        if !goes_on {
+            // What it was before doesn't matter any more.
+            state.clock = Clock::default();
+        }
+        self.0.wake(state);
     }
 
     /// The last host has ended, and this one goes on with the session.
     pub fn go_on(&self, left: Left) {
         let mut state = self.0.state();
         state.has_activity = left.turn.is_some();
-        self.0.push_with(state, Job::GoOn(left));
+        let at = state.now();
+        self.0.push_with(state, Job::GoOn { left, at });
     }
 
     /// For a call that's about to run. `None` if it changes nothing. `by` is the name of the session, for others.
@@ -243,6 +280,7 @@ impl Watcher {
             return None;
         }
         let mut state = self.0.state();
+        let now = state.now();
         state.busy.insert(work.call);
         state.has_activity = true;
         let (stop, has_let_go) = match &mut state.looking {
@@ -263,8 +301,8 @@ impl Watcher {
                 is_edit: paths_in(&work.tool, &work.arguments).is_some(),
                 name: work.title.clone().into(),
                 by: by.into(),
-                begun: now(),
-                ended: now(),
+                begun: now,
+                ended: now,
                 before: BTreeMap::new(),
                 after: BTreeMap::new(),
                 scratch: None,
@@ -275,11 +313,13 @@ impl Watcher {
 
     /// Something has ended that a call has left in the background.
     pub fn background_ended(&self, call: ExecutionId, outcome: &ToolOutcome) {
-        self.0.push(Job::BackgroundEnded {
+        let mut state = self.0.state();
+        let job = Job::BackgroundEnded {
             call,
-            at: now(),
+            at: state.now(),
             details: outcome.details.clone(),
-        });
+        };
+        self.0.push_with(state, job);
     }
 
     /// Whether the agent has done something since the last prompt.
@@ -313,11 +353,16 @@ impl Watcher {
     /// The host ends in an orderly way, and the next one goes on with everything. Blocks for a moment.
     pub fn close(&self) {
         let (sender, is_closed) = mpsc::channel();
-        let state = self.0.state();
+        let mut state = self.0.state();
         if let Some(looking) = &state.looking {
             looking.stop.stop();
         }
-        self.0.push_with(state, Job::Close(sender));
+        let at = state.now();
+        let is_over = Job::Close {
+            at,
+            is_closed: sender,
+        };
+        self.0.push_with(state, is_over);
         // If it takes longer, that's as good as a crash.
         let _ = is_closed.recv_timeout(LONGEST_WAIT);
     }
@@ -372,8 +417,8 @@ struct Ended {
     after: BTreeMap<PathBuf, Known>,
     /// What's in there has nothing to do with the project.
     scratch: Option<PathBuf>,
-    /// What it says about itself, and whether something of it goes on in the background. `None` if nobody knows it.
-    outcome: Option<(Value, bool)>,
+    /// What it says about itself, and what goes on in the background. `None` if nobody knows it.
+    outcome: Option<(Value, Option<Background>)>,
 }
 
 /// What somebody has seen of a file right before an edit, or right after it. The next command may change it at once, and then
@@ -442,7 +487,7 @@ impl Call {
         }
         let before = ready.ok().and_then(Result::ok).unwrap_or_default();
         let Some(ended) = &mut self.ended else { return };
-        ended.begun = now();
+        ended.begun = self.shared.now();
         (ended.before, ended.scratch) = (before.files, before.scratch);
         let shell = work.arguments["command"].as_str();
         let shell = shell.filter(|_| work.tool == "shell");
@@ -464,10 +509,9 @@ impl Call {
 
     /// Nobody should tell the agent about it before this is done.
     pub async fn ends(mut self, outcome: &ToolOutcome) {
-        let goes_on = outcome.background.is_some();
         let details = outcome.details.clone();
         if let Some(ended) = &mut self.ended {
-            ended.ended = now();
+            ended.ended = self.shared.now();
             let changed = changed_in(&details).into_iter().map(|file| file.path);
             let paths: Vec<PathBuf> = changed.filter(|_| ended.is_edit).collect();
             if !paths.is_empty() {
@@ -478,18 +522,18 @@ impl Call {
                 ended.after = files.ok().and_then(Result::ok).unwrap_or_default();
             }
         }
-        self.is_over(Some((details, goes_on)));
+        self.is_over(Some((details, outcome.background)));
     }
 
-    fn is_over(&mut self, outcome: Option<(Value, bool)>) {
+    fn is_over(&mut self, outcome: Option<(Value, Option<Background>)>) {
         let Some(mut ended) = self.ended.take() else {
             return;
         };
+        let mut state = self.shared.state();
         if outcome.is_none() {
-            ended.ended = now();
+            ended.ended = state.now();
         }
         ended.outcome = outcome;
-        let mut state = self.shared.state();
         state.busy.remove(&ended.call);
         self.shared.push_with(state, Job::Ended(ended));
     }
@@ -545,18 +589,15 @@ impl Desk {
     fn take(&mut self, shared: &Shared, job: Job) {
         match job {
             Job::Turn(turn) => self.begin(shared, turn),
-            Job::Begins { command, is_shell } => {
-                let about = is_shell.then(|| About::new(&command.text));
-                self.command(match about {
-                    Some(about) => Command {
-                        name: about.name.into(),
-                        brings: about.brings,
-                        changes_nothing: about.changes_nothing,
-                        ..command
-                    },
-                    None => command,
-                });
-            }
+            Job::Begins { command, is_shell } => self.command(match is_shell {
+                true => Command {
+                    begun: command.begun,
+                    call: command.call,
+                    by: command.by,
+                    ..Command::of_shell(&command.text)
+                },
+                false => command,
+            }),
             Job::Ended(ended) => self.end(&ended),
             Job::BackgroundEnded { call, at, details } => self.end_background(call, at, &details),
             Job::Finish(turn) => self.finish(shared, turn),
@@ -567,7 +608,7 @@ impl Desk {
                     report: Report::of(span),
                 }));
             }
-            Job::GoOn(left) => self.go_on(shared, left),
+            Job::GoOn { left, at } => self.go_on(shared, left, at),
             Job::Saved { turn, may_go_on } => {
                 let is_over = |span: &&mut Span| span.last == turn && span.running().is_empty();
                 if let Some(span) = self.span.as_mut().filter(is_over)
@@ -576,12 +617,18 @@ impl Desk {
                     span.forget();
                 }
             }
-            Job::Close(is_closed) => {
+            Job::Close { at, is_closed } => {
                 if let Some(span) = self.span.take() {
-                    span.close(now());
+                    span.close(at);
                 }
                 let _ = is_closed.send(());
             }
+        }
+    }
+
+    fn check_clock(&mut self, was_set_back: bool) {
+        if let Some(span) = self.span.as_mut().filter(|_| was_set_back) {
+            span.clock_was_set_back();
         }
     }
 
@@ -614,11 +661,11 @@ impl Desk {
         (self.has_news, self.is_urgent) = (true, true);
     }
 
-    fn go_on(&mut self, shared: &Shared, left: Left) {
+    fn go_on(&mut self, shared: &Shared, left: Left, at: Timestamp) {
         let log = &shared.around.log;
         let alive: BTreeSet<String> = left.alive.iter().map(ToString::to_string).collect();
         if log.exists() {
-            self.span = Span::restore(log, &|call| alive.contains(call), now());
+            self.span = Span::restore(log, &|call| alive.contains(call), at);
             if self.span.is_none() {
                 log::remove(log);
             }
@@ -692,11 +739,15 @@ impl Desk {
             edits.for_each(|edit| self.tell_others(Did::Edit(edit)));
             return;
         }
-        if let Some((details, goes_on)) = &ended.outcome {
+        if let Some((details, background)) = &ended.outcome {
             let scratch = ended.scratch.as_deref();
             say_more(&mut command, details, &span.begun, scratch);
-            command.goes_on = *goes_on;
-            command.ended = command.ended.filter(|_| !goes_on);
+            command.goes_on = background.is_some();
+            command.ended = command.ended.filter(|_| background.is_none());
+            if *background == Some(Background::Server) {
+                // Nobody waits for its end.
+                command.unfinished.clear();
+            }
         }
         self.command(command);
     }
@@ -736,7 +787,7 @@ impl Desk {
         self.hear_others();
         let Some(span) = &mut self.span else { return };
         let (stop, start) = (Stop::default(), Instant::now());
-        {
+        let begun = {
             let mut state = shared.state();
             if state.busy.iter().any(|call| Some(*call) != by) {
                 return;
@@ -746,19 +797,35 @@ impl Desk {
                 until: start + LONGEST_LOOK,
                 waiting: Vec::new(),
             });
-        }
+            state.now()
+        };
         let git = shared.around.git.clone();
         let looked = system::quietly(|| look(span, git, stop));
-        // Whoever waits for this can go on now. The rest has nothing to do with the files.
-        shared.state().looking = None;
+        let (ended, was_set_back) = {
+            let mut state = shared.state();
+            // Whoever waits for this can go on now. The rest has nothing to do with the files.
+            state.looking = None;
+            (state.now(), state.clock.was_set_back())
+        };
+        if was_set_back {
+            span.clock_was_set_back();
+        }
         match looked {
-            Ok(Ok((look, observer))) => span.look(look, observer),
-            Ok(Err(why)) => span.is_blind(why),
+            Ok(Ok((look, observer))) => {
+                let times = Look {
+                    begun,
+                    ended,
+                    ..look
+                };
+                span.look(times, observer);
+            }
+            Ok(Err(why)) => _ = span.is_blind(why),
             // There's still something to find out.
             Err(Problem::Stopped) => return,
             Err(Problem::Failed(problem)) => {
-                tracing::warn!(problem, "couldn't look at what has changed");
-                span.is_blind(Blind::Failed);
+                if span.is_blind(Blind::Failed) {
+                    tracing::warn!(problem, "couldn't look at what has changed");
+                }
             }
         }
         (self.has_news, self.is_urgent) = (false, false);
@@ -912,8 +979,4 @@ fn place_of(folder: Option<&str>, begun: &Begun) -> Place {
             .into(),
         false => name_of(&folder, base),
     })
-}
-
-fn now() -> Timestamp {
-    SystemTime::now().into()
 }

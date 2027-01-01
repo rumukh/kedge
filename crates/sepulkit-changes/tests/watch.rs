@@ -25,7 +25,8 @@ use sepulkit_core::{
     agent::Work,
     blob::{BlobId, Blobs},
     id::{ExecutionId, PromptId, SessionId},
-    tool::{ToolContext, ToolOutcome, Workplace},
+    time::Timestamp,
+    tool::{Background, Tool, ToolContext, ToolOutcome, Workplace},
 };
 use sepulkit_tools::Tools;
 use serde_json::{Value, json};
@@ -165,20 +166,28 @@ impl Session<'_> {
         }
     }
 
-    fn call(&self, tool: &str, arguments: Value) -> (ExecutionId, ToolOutcome) {
+    fn tool(&self, name: &str) -> &Arc<dyn Tool> {
         let mut all = self.world.tools.all().iter();
-        let tool = all.find(|it| it.spec().name == tool).unwrap();
+        all.find(|it| it.spec().name == name).unwrap()
+    }
+
+    fn work(&self, tool: &str, arguments: Value) -> Work {
+        let tool = self.tool(tool);
         let check = tool.check(&arguments, &self.place).unwrap();
-        let call = ExecutionId::new();
-        let work = Arc::new(Work {
-            call,
+        Work {
+            call: ExecutionId::new(),
             tool: tool.spec().name.clone(),
-            arguments: arguments.clone(),
+            arguments,
             state: None,
             approved: None,
             title: check.title,
             read_only: check.read_only,
-        });
+        }
+    }
+
+    fn call(&self, tool: &str, arguments: Value) -> (ExecutionId, ToolOutcome) {
+        let work = Arc::new(self.work(tool, arguments.clone()));
+        let (tool, call) = (self.tool(tool), work.call);
         let context = ToolContext {
             execution: call,
             approved: None,
@@ -410,6 +419,42 @@ fn several_turns_can_be_about_one_prompt() {
     assert_eq!(found.from, Some(first));
 }
 
+/// It ends while a slow look keeps everybody waiting. So the next look has begun by the time that somebody hears of it.
+#[test]
+fn nobody_takes_late_news_for_a_wrong_clock() {
+    let world = World::new(true);
+    let session = world.session("A");
+    let turn = session.turn(false);
+    session.write("main.rs", "fn main() {\n    run();\n}\n");
+    let work = Arc::new(session.work("shell", json!({ "command": CHECK })));
+    let goes_on = ToolOutcome {
+        background: Some(Background::Task),
+        ..ToolOutcome::default()
+    };
+    let mut watched = session.watcher.call(&work, "A").unwrap();
+    world.runtime.block_on(async {
+        watched.begins(&work, &session.place).await;
+        watched.ends(&goes_on).await;
+    });
+    session.think();
+    let slowly = |_| thread::sleep(Duration::from_secs(3));
+    session.watcher.show(None, slowly);
+    session.watcher.show(None, drop);
+    let now: Timestamp = SystemTime::now().into();
+    let check = json!({ "name": CHECK, "begun": now, "ended": now, "code": 0 });
+    let ended = ToolOutcome {
+        details: json!({ "checks": [check] }),
+        ..ToolOutcome::default()
+    };
+    session.watcher.background_ended(work.call, &ended);
+    let (_, line, list) = session.finish(turn);
+    assert_eq!(
+        line,
+        format!("1 file changed +3 −1 · then `{CHECK}` passed"),
+        "{list}"
+    );
+}
+
 /// It doesn't even wait for a Git that never ends.
 #[test]
 fn a_call_doesnt_wait_for_whoever_looks() {
@@ -463,12 +508,14 @@ fn somebody_can_ask_at_any_time() {
     let session = world.session("A");
     session.turn(false);
     session.write("main.rs", "fn main() {\n    run();\n}\n");
-    let (sender, answer) = mpsc::channel();
-    session
-        .watcher
-        .show(None, move |found| _ = sender.send(found));
-    let found = answer.recv_timeout(Duration::from_secs(60)).unwrap();
-    let report = found.unwrap().report;
+    let ask = |by| {
+        let (sender, answer) = mpsc::channel();
+        let answers = move |found| _ = sender.send(found);
+        session.watcher.show(by, answers);
+        let found = answer.recv_timeout(Duration::from_secs(60)).unwrap();
+        found.unwrap().report
+    };
+    let report = ask(None);
     let list = as_text(&report);
     assert!(list.contains("main.rs +3 −1"), "{list}");
     assert!(
@@ -476,4 +523,14 @@ fn somebody_can_ask_at_any_time() {
         "{}",
         report.top
     );
+
+    // Nobody knows yet how the test in there has ended. So it mustn't look as if there was none.
+    let command = "cargo test; sepulkit changes";
+    let work = Arc::new(session.work("shell", json!({ "command": command })));
+    let mut watched = session.watcher.call(&work, "A").unwrap();
+    world
+        .runtime
+        .block_on(watched.begins(&work, &session.place));
+    let list = as_text(&ask(Some(work.call)));
+    assert!(list.contains("cargo test: no result yet"), "{list}");
 }

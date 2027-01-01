@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sepulkit_core::time::Timestamp;
+use sepulkit_tools::checks::About;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -63,6 +64,8 @@ pub struct Command {
     /// Its call has returned before its end.
     pub goes_on: bool,
     pub checks: Vec<Check>,
+    /// Checks that are in its text. As long as it runs, nobody knows more about them.
+    pub unfinished: Vec<Box<str>>,
     /// The system hasn't told about all programs in there.
     pub has_gaps: bool,
     /// The folder that it has worked in at last, if that's outside of the project.
@@ -118,7 +121,7 @@ impl Place {
 /// Everything that somebody has seen or written down.
 #[derive(Clone, Debug, Default)]
 pub struct Seen {
-    /// Somebody has set the clock back, so nobody knows any more what has happened after what.
+    /// Somebody has set the clock back, so the times of files say nothing. All others are still in order.
     pub clock_was_set_back: bool,
     /// From when until when Sepulkit wasn't there after a crash. What it knew right before that may be missing, too.
     pub absences: Vec<(Timestamp, Timestamp)>,
@@ -201,6 +204,8 @@ pub enum Gap {
     Restart,
     /// Whether there were other checks, because the system hasn't told about all programs.
     Programs,
+    /// How this check ends, because its command still runs.
+    Unfinished(Box<str>),
     /// What a command has changed in this folder, which isn't in the project.
     Elsewhere(Box<str>),
     /// What commands have changed in so many turns, because nobody could look.
@@ -315,6 +320,7 @@ mod saved {
         End,
         Restart,
         Programs,
+        Unfinished,
         Elsewhere,
         Turns,
         Unseen,
@@ -331,6 +337,7 @@ mod saved {
                 Missing::End => Self::End,
                 Missing::Restart => Self::Restart,
                 Missing::Programs => Self::Programs,
+                Missing::Unfinished => Self::Unfinished(name()),
                 Missing::Elsewhere => Self::Elsewhere(name()),
                 Missing::Turns => Self::Turns(about.as_u64().unwrap_or_default()),
                 Missing::Unseen => Self::Unseen(about.as_u64().unwrap_or_default()),
@@ -374,6 +381,19 @@ pub struct Failed {
 }
 
 impl Command {
+    /// What the text of a command for the shell says about it.
+    pub fn of_shell(text: &str) -> Self {
+        let about = About::new(text);
+        Self {
+            unfinished: about.names().map(Into::into).collect(),
+            name: about.name.into(),
+            text: text.into(),
+            brings: about.brings,
+            changes_nothing: about.changes_nothing,
+            ..Self::default()
+        }
+    }
+
     /// Whether it ran when a file has got this time. That one is never ahead of the clock.
     fn ran_at(&self, at: Timestamp) -> bool {
         self.begun.0 <= at.0 + BLUR && self.ended.is_none_or(|ended| at <= ended)
@@ -429,7 +449,10 @@ pub fn evidence(seen: &Seen) -> Evidence {
         })
     });
     let mut checks: Vec<Checked> = checks.collect();
-    checks.sort_by_key(|it| it.check.begun);
+    // They also get their times from the computer.
+    if !seen.clock_was_set_back {
+        checks.sort_by_key(|it| it.check.begun);
+    }
     // If the first look came too late, nobody can see what they've done.
     let first = seen.looks.first().filter(|look| !look.is_old);
     let is_before = |it: &&Command| {
@@ -442,6 +465,9 @@ pub fn evidence(seen: &Seen) -> Evidence {
     gaps.extend(seen.clock_was_set_back.then_some(Gap::Clock));
     let has_gaps = seen.commands.iter().any(|it| it.has_gaps);
     gaps.extend(has_gaps.then_some(Gap::Programs));
+    let running = seen.commands.iter().filter(|it| it.ended.is_none());
+    let unfinished: BTreeSet<&Box<str>> = running.flat_map(|it| &it.unfinished).collect();
+    gaps.extend(unfinished.into_iter().cloned().map(Gap::Unfinished));
     let elsewhere = seen.commands.iter().filter_map(|it| it.elsewhere.clone());
     let elsewhere: BTreeSet<Box<str>> = elsewhere.collect();
     gaps.extend(elsewhere.into_iter().map(Gap::Elsewhere));
@@ -501,6 +527,8 @@ pub fn together(turns: Vec<Evidence>) -> Evidence {
         all.failed = failed;
         put_before(&mut all.files, turn.files);
         let mut gaps = turn.gaps;
+        // What still runs is in the last one, too.
+        gaps.retain(|gap| at == 0 || !matches!(gap, Gap::Unfinished(_)));
         gaps.append(&mut all.gaps);
         all.gaps = gaps;
         // What was there before all of them doesn't matter.
@@ -596,6 +624,7 @@ impl Seen {
         let found = edits.first().filter(|it| it.before.is_some());
         let mut known = looks.state(0, name).filter(|_| !is_late).cloned();
         if !known.as_ref().is_some_and(Option::is_some)
+            && !self.clock_was_set_back
             && let Some(edit) = found
             && edit.found_at.is_some_and(|at| at.0 + BLUR < first.begun.0)
         {
@@ -609,7 +638,7 @@ impl Seen {
         let (mut before, mut pieces) = (None, Vec::new());
         for (time, event) in events {
             let mut born = None;
-            let (state, mut at, until) = match &event {
+            let (state, at, until) = match &event {
                 Event::Edit(edit) => (&edit.before, edit.found_at, edit.begun),
                 Event::Look(index, look) => {
                     let change = look.changes.get(name);
@@ -624,6 +653,7 @@ impl Seen {
             };
             if !is_same(state, &known) {
                 let is_look = matches!(event, Event::Look(..));
+                let mut at = at.filter(|_| !self.clock_was_set_back);
                 if is_look && state.is_none() && at.is_some_and(|at| at.0 + BLUR < since.0) {
                     at = None;
                 }
@@ -636,7 +666,6 @@ impl Seen {
                 };
                 // What has happened before this turn isn't a part of it. If somebody has looked since then, it can't be that
                 // old. It only seems so if the disk is behind the clock.
-                let is_look = matches!(event, Event::Look(..));
                 let is_before = |at: Timestamp| at.0 + BLUR < self.begun.0;
                 if (is_old || !is_look) && at.is_some_and(is_before) {
                     before = Some(piece(Who::Between));
@@ -680,7 +709,7 @@ impl Seen {
         if let Some(edit) = self.other_edits.iter().find(is_it) {
             return Who::Agent(edit.by.clone().unwrap_or_default());
         }
-        let Some(at) = at.filter(|_| !self.clock_was_set_back) else {
+        let Some(at) = at else {
             return Who::Unknown;
         };
         // What the agent has done then, or right before that, may be missing here.
@@ -769,6 +798,9 @@ impl Seen {
     /// What counts is the first look after it, also if others have begun in between, because a look makes way for the
     /// next call.
     fn since(&self, command: &Command, check: &Check) -> Since {
+        if self.clock_was_set_back {
+            return None;
+        }
         let looks = Looks(&self.looks);
         // The agent does one thing after the other. So whatever has happened before the end of the last one has happened
         // before this one, even if the disk is a bit behind the clock.
@@ -786,9 +818,6 @@ impl Seen {
         if self.looks.is_empty() {
             since.extend(later.iter().map(|it| (it.name.clone(), true)));
             return Some(since);
-        }
-        if self.clock_was_set_back {
-            return None;
         }
         let after = self.looks.iter().position(|it| it.begun >= check.ended)?;
         // If there was no time for one, only what was written since then is known, and when something has happened in

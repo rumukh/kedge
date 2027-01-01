@@ -8,6 +8,7 @@
 //! They never judge, and they never say more than they know. So each of them has a case in the tests in which
 //! something else would have been a wrong claim.
 
+pub mod clock;
 pub mod compare;
 pub mod git;
 pub mod log;

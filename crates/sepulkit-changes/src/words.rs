@@ -78,7 +78,8 @@ pub fn line(evidence: &Evidence) -> Option<Line> {
     let failed: Vec<&str> = failed.map(|it| &*it.name).collect();
     let latest = latest(evidence);
     if parts.is_empty() {
-        if failed.is_empty() && evidence.checks.is_empty() {
+        let has_checks = !evidence.checks.is_empty() || !unfinished(evidence).is_empty();
+        if failed.is_empty() && !has_checks {
             return None;
         }
         let nothing = match (evidence.blind, evidence.files.is_empty()) {
@@ -103,6 +104,21 @@ pub fn line(evidence: &Evidence) -> Option<Line> {
     }
     let (about_checks, one_has_failed) = about_checks(evidence, &latest, &names, !own.is_empty());
     parts.extend(about_checks);
+    let is_new = |name: &&&str| {
+        !latest
+            .iter()
+            .any(|it| it.runs_again && it.has_failed() && *it.check.name == ***name)
+    };
+    let unfinished = unfinished(evidence);
+    let unfinished: Vec<String> = unfinished
+        .iter()
+        .filter(is_new)
+        .map(|name| code(name))
+        .collect();
+    if !unfinished.is_empty() {
+        let shown = &unfinished[..unfinished.len().min(MOST_NAMES)];
+        parts.push(format!("no result of {} yet", and(shown)));
+    }
     if evidence.blind.is_some() {
         parts.push("without Git, nobody sees other changes".into());
     }
@@ -133,22 +149,25 @@ fn about_checks(
     // A larger one that has passed after that settles a smaller one.
     let is_settled = |it: &Latest| good.iter().any(|good| is_larger(good.check, it.check));
     let open = old.iter().filter(has_failed).filter(|it| !is_settled(it));
-    let open: Vec<&Latest> = open.copied().collect();
+    let (again, open): (Vec<&Latest>, Vec<&Latest>) = open.copied().partition(|it| it.runs_again);
     let lost = latest.iter().find(|it| it.is_open);
     let mut parts = Vec::new();
     if !bad.is_empty() {
         parts.push(format!("then {} failed", called(&bad)));
     }
-    if !open.is_empty() {
-        let they = if open.len() == 1 {
-            "it hasn't"
-        } else {
-            "they haven't"
-        };
-        let open = called(&open);
+    if !again.is_empty() {
         parts.push(format!(
-            "{open} failed, and {they} run since the last change"
+            "{} failed, and there's no result of the next run yet",
+            called(&again)
         ));
+    }
+    if !open.is_empty() {
+        let since = match open.len() {
+            _ if open.iter().any(|it| it.since.is_none()) => "nobody knows what has changed since",
+            1 => "it hasn't run since the last change",
+            _ => "they haven't run since the last change",
+        };
+        parts.push(format!("{} failed, and {since}", called(&open)));
     }
     if let Some(lost) = lost {
         parts.push(format!("{} {}", lost.called(), lost.ended()));
@@ -190,7 +209,7 @@ fn about_checks(
         let text = format!("{} {}, but {since}", old.called(), old.ended());
         return (Some(text), false);
     }
-    if !has_changes {
+    if !has_changes || !unfinished(evidence).is_empty() {
         return (None, false);
     }
     let away = evidence
@@ -269,6 +288,13 @@ pub fn list(evidence: &Evidence, around: &Surroundings) -> Changes {
             number(MOST_FILES as u64)
         ));
     }
+    let unfinished = unfinished(evidence).into_iter();
+    list.checks.extend(unfinished.map(|name| changes::Check {
+        name: in_one_line(name),
+        note: "no result yet".into(),
+        tone: Tone::Warning,
+        ..changes::Check::default()
+    }));
     for it in latest(evidence) {
         list.checks
             .push(it.shown(&names, evidence.blind.is_some(), around));
@@ -338,7 +364,7 @@ fn gaps(all: &[Gap]) -> Vec<String> {
     }
     notes.extend(all.iter().filter_map(|gap| {
         Some(match gap {
-            Gap::Before(_) => return None,
+            Gap::Before(_) | Gap::Unfinished(_) => return None,
             Gap::Clock => {
                 "Somebody has set the clock back, so nobody knows what has changed since a check.".into()
             }
@@ -511,11 +537,23 @@ struct Latest<'a> {
     failures: u64,
     /// It has failed, and nobody knows how the last run would have ended.
     is_open: bool,
+    /// There's another run of it that hasn't ended yet.
+    runs_again: bool,
+}
+
+/// Checks that haven't ended yet.
+fn unfinished(evidence: &Evidence) -> Vec<&str> {
+    let all = evidence.gaps.iter().filter_map(|gap| match gap {
+        Gap::Unfinished(name) => Some(&**name),
+        _ => None,
+    });
+    all.collect()
 }
 
 /// The newest first. What ran in another project says nothing about this one.
 fn latest(evidence: &Evidence) -> Vec<Latest<'_>> {
-    let mut latest: BTreeMap<(&str, &Place), Latest> = BTreeMap::new();
+    let mut latest: Vec<Latest> = Vec::new();
+    let unfinished = unfinished(evidence);
     for Checked { check, since } in &evidence.checks {
         if check.place == Place::Elsewhere {
             continue;
@@ -526,19 +564,20 @@ fn latest(evidence: &Evidence) -> Vec<Latest<'_>> {
             tries: 1,
             failures: 0,
             is_open: false,
+            runs_again: unfinished.contains(&&*check.name),
         };
-        let key = (&*check.name, &check.place);
-        if let Some(old) = latest.get(&key) {
+        let is_same = |it: &Latest| it.check.name == check.name && it.check.place == check.place;
+        if let Some(at) = latest.iter().position(is_same) {
+            let old = latest.remove(at);
             new.failures = old.failures + u64::from(old.has_failed());
             if old.has_failed() && old.nothing_has_changed() && new.nothing_has_changed() {
                 new.tries = old.tries + 1;
             }
             new.is_open = check.code.is_none() && (old.has_failed() || old.is_open);
         }
-        latest.insert(key, new);
+        latest.push(new);
     }
-    let mut latest: Vec<Latest> = latest.into_values().collect();
-    latest.sort_by_key(|it| std::cmp::Reverse(it.check.begun));
+    latest.reverse();
     latest
 }
 

@@ -42,7 +42,7 @@ fn is_ignored(name: &str) -> bool {
 impl Fake {
     pub fn new(on_windows: bool) -> Self {
         Self {
-            now: 1_000_000,
+            now: 1_000_000_000,
             files: BTreeMap::new(),
             folders: BTreeMap::from([("".into(), 0)]),
             commits: Vec::new(),
@@ -50,6 +50,12 @@ impl Fake {
             stash: Vec::new(),
             on_windows,
         }
+    }
+
+    /// From an archive that was made in another time zone.
+    pub fn unpack(&mut self, name: &str, text: &str) {
+        self.replace(name, text);
+        self.files.get_mut(name).unwrap().written += 7_200_000;
     }
 
     fn tree(&self) -> Tree {
@@ -149,6 +155,10 @@ impl World for Fake {
 
     fn rest(&mut self) {
         self.now += 3_600_000;
+    }
+
+    fn set_back(&mut self, millis: u64) {
+        self.now -= millis;
     }
 
     fn text(&self, name: &str) -> Option<String> {

@@ -14,7 +14,10 @@ use sepulkit_changes::{
     words::{self, Surroundings},
 };
 
-use crate::world::{Git, Story, World};
+use crate::{
+    fake::Fake,
+    world::{Git, Story, World},
+};
 
 const TEST: &str = "cargo test";
 const LIB: &str = "src/lib.rs";
@@ -646,6 +649,55 @@ pub fn tell<W: World>(new: &(dyn Fn(bool) -> W + Sync), with_restarts: bool) -> 
         "1 file changed +1 −0 · then `cargo test` passed",
     );
     told.story(
+        "A server from an earlier turn still runs",
+        move || {
+            let mut story = start();
+            story.serve("npm run dev").rest().begin_again();
+            story.edit(PARSE, &["a"]).test(TEST, 0).end()
+        },
+        "1 file changed +1 −0 · then `cargo test` passed",
+    );
+    told.with(
+        "A test still runs in the background when the turn ends",
+        move || start().edit(LIB, &["a"]).serve(TEST).end(),
+        "1 file changed +1 −0 · no result of `cargo test` yet",
+        &["cargo test: no result yet"],
+        &[],
+    );
+    told.story(
+        "It also runs on in the next turn",
+        move || {
+            let mut story = start();
+            story.edit(LIB, &["a"]).serve(TEST).end();
+            story.begin_again().edit(PARSE, &["b"]).end()
+        },
+        "1 file changed +1 −0 · no result of `cargo test` yet",
+    );
+    told.with(
+        "It ends before the turn does",
+        move || {
+            let mut story = start();
+            story.edit(LIB, &["a"]).serve(TEST).end_of(TEST, 0).end()
+        },
+        "1 file changed +1 −0 · then `cargo test` passed",
+        &[],
+        &["no result"],
+    );
+    told.story(
+        "It has failed before, and the next one still runs",
+        move || {
+            let mut story = start();
+            story.edit(LIB, &["a"]).test(TEST, 101);
+            story.edit(LIB, &["b"]).serve(TEST).end()
+        },
+        "1 file changed +2 −0 · `cargo test` failed, and there's no result of the next run yet",
+    );
+    told.story(
+        "The agent has done nothing else",
+        move || start().serve(TEST).end(),
+        "Nothing changed · no result of `cargo test` yet",
+    );
+    told.story(
         "A change only for the test, and `git restore`, before Sepulkit could look",
         move || {
             start()
@@ -763,10 +815,11 @@ pub fn tell<W: World>(new: &(dyn Fn(bool) -> W + Sync), with_restarts: bool) -> 
                 .world
                 .text(LIB)
                 .map(|text| File::on_disk(text.as_bytes()));
+            let now = story.now();
             story.add_edit(Edit {
                 name: LIB.into(),
-                begun: story.now(),
-                ended: story.now(),
+                begun: now,
+                ended: now,
                 has_worked: true,
                 before: state.clone(),
                 after: state,
@@ -858,4 +911,106 @@ pub fn tell<W: World>(new: &(dyn Fn(bool) -> W + Sync), with_restarts: bool) -> 
     );
 
     told.run()
+}
+
+/// Somebody sets the clock back by an hour in the middle of it. After that, the times of files say nothing any more. Or
+/// only one of them is wrong.
+pub fn tell_of_the_clock(with_restarts: bool) {
+    const HOUR: u64 = 3_600_000;
+    let start = &|| {
+        let story = Story::new(Fake::new(false), "\n").with_commits();
+        match with_restarts {
+            true => story.with_restarts().begin(),
+            false => story.begin(),
+        }
+    };
+    let set_back = &|story: &mut Story<Fake>| story.world.set_back(HOUR);
+    let mut told = Told(Vec::new());
+    told.with(
+        "Another file changes after the test",
+        move || {
+            let mut story = start();
+            set_back(story.edit(LIB, &["a"]).test(TEST, 0));
+            story.edit(PARSE, &["b"]).end()
+        },
+        "2 files changed +2 −0 · `cargo test` passed, but nobody knows what has changed since",
+        &["Somebody has set the clock back"],
+        &[],
+    );
+    told.story(
+        "A file is from the future",
+        move || {
+            let mut story = Story::new(Fake::new(false), "\n");
+            story.world.unpack("logo.svg", "<svg/>");
+            let mut story = story.with_commits().begin();
+            story.edit(LIB, &["a"]).test(TEST, 0).end()
+        },
+        "1 file changed +1 −0 · then `cargo test` passed",
+    );
+    told.story(
+        "The same file changes once more",
+        move || {
+            let mut story = start();
+            set_back(story.edit(LIB, &["a"]));
+            story.edit(LIB, &["b"]).end()
+        },
+        "1 file changed +2 −0 · no check seen",
+    );
+    told.story(
+        "A command changes another file, and the user does, too",
+        move || {
+            let mut story = start();
+            set_back(story.edit(LIB, &["a"]));
+            story.run("python x.py", |run| run.does(|s| s.add(PARSE, "x")));
+            story.user(|s| s.add("README.md", "u")).end()
+        },
+        "1 file changed +1 −0, maybe 2 more · no check seen",
+    );
+    told.story(
+        "It fails before that, and passes after it",
+        move || {
+            let mut story = start();
+            set_back(story.edit(LIB, &["a"]).test(TEST, 101));
+            story.test(TEST, 0).end()
+        },
+        "1 file changed +1 −0 · `cargo test` passed, but nobody knows what has changed since",
+    );
+    told.story(
+        "It passes before that, and fails after it",
+        move || {
+            let mut story = start();
+            set_back(story.edit(LIB, &["a"]).test(TEST, 0));
+            story.test(TEST, 101).end()
+        },
+        "1 file changed +1 −0 · `cargo test` failed, and nobody knows what has changed since",
+    );
+    told.story(
+        "Without Git",
+        move || {
+            let mut story = start().without_git();
+            set_back(story.edit(LIB, &["a"]).test(TEST, 0));
+            story.edit(PARSE, &["b"]).end()
+        },
+        "2 files changed +2 −0 · `cargo test` passed, but nobody knows what has changed since",
+    );
+    for is_in_a_hurry in [false, true] {
+        told.with(
+            "In the next turn, all is well again",
+            move || {
+                let mut story = start();
+                set_back(story.serve("npm run dev").edit(LIB, &["a"]));
+                story.edit(LIB, &["b"]).end();
+                set_back(&mut story);
+                match is_in_a_hurry {
+                    true => story.begin_without_a_look(),
+                    false => story.begin_again(),
+                };
+                story.edit(PARSE, &["c"]).test(TEST, 0).end()
+            },
+            "1 file changed +1 −0 · then `cargo test` passed",
+            &[],
+            &["clock"],
+        );
+    }
+    told.run();
 }

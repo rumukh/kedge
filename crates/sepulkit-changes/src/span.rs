@@ -18,17 +18,12 @@ use crate::{
     state::{File, State},
 };
 
-/// If the clock goes back by more than this, somebody has set it. In milliseconds.
-const SET_BACK: u64 = 1_000;
-
 pub struct Span {
     pub begun: Begun,
     /// The newest turn in it.
     pub last: PromptId,
     pub observer: Observer,
     seen: Seen,
-    /// The latest time that somebody has seen.
-    latest: Timestamp,
     /// Sepulkit has ended in the middle of it, so what happened right before that may be missing.
     has_crashed: bool,
     remembered: Remembered,
@@ -55,9 +50,14 @@ pub struct Wanted {
 impl Span {
     /// The next prompt has come. What's known about the project comes along, and so do commands that still run.
     pub fn next(mut self, begun: Begun, log: Option<&Path>) -> Self {
-        let running = self.running();
-        // What was there the last time is only worth something in the same project.
-        let is_same = begun.top.is_some() && self.begun.top == begun.top;
+        let mut running = self.running();
+        for command in &mut running {
+            // If somebody has set the clock back since, it only looks later.
+            command.begun = command.begun.min(Timestamp(begun.at.0.saturating_sub(1)));
+        }
+        // What was there the last time is only worth something in the same project, and with the same clock.
+        let is_same =
+            begun.top.is_some() && self.begun.top == begun.top && !self.seen.clock_was_set_back;
         let only_talked = is_same && !self.has_activity();
         let observer = std::mem::take(&mut self.observer);
         let between = self.seen.between.take().filter(|_| only_talked);
@@ -85,7 +85,7 @@ impl Span {
         let mut span = Self::blank(begun);
         span.remembered = log.map_or(Remembered::Never, |it| Remembered::Later(it.into()));
         if let Some(last) = observer.last_look() {
-            // Until there's a newer one. Its time is from before this, and that says nothing about the clock.
+            // Until there's a newer one.
             let old = Look {
                 is_old: true,
                 ..last
@@ -99,7 +99,6 @@ impl Span {
     fn blank(begun: Begun) -> Self {
         Self {
             last: begun.turn,
-            latest: begun.at,
             seen: Seen {
                 begun: begun.at,
                 blind: begun.blind,
@@ -115,15 +114,25 @@ impl Span {
     /// The same as before a restart. Commands that nobody looks after any more have ended by now. `None` if nobody knows
     /// anything.
     pub fn restore(log: &Path, lives: &dyn Fn(&str) -> bool, now: Timestamp) -> Option<Self> {
-        let (log, entries, is_cut) = Log::open(log).ok()?;
+        let path = log;
+        let (mut log, mut entries, is_cut) = Log::open(path).ok()?;
         let is_closed = matches!(entries.last(), Some(Entry::Closed(_)));
+        let latest = *entries.iter_mut().flat_map(Entry::times).max()?;
+        if latest > now {
+            // Somebody has set the clock back. From now on, only the order of all this counts.
+            let times = entries.iter_mut().flat_map(Entry::times);
+            times.for_each(|at| at.0 = at.0.saturating_sub(latest.0 - now.0));
+            entries.push(Entry::ClockWasSetBack);
+            log = Log::new(path).ok()?;
+            entries.iter().try_for_each(|it| log.write(it)).ok()?;
+        }
+        let since = latest.min(now);
         let mut entries = entries.into_iter();
         let Some(Entry::Begun(begun)) = entries.next() else {
             return None;
         };
         let mut span = Self::blank(begun);
         for entry in entries {
-            span.latest = span.latest.max(time_of(&entry));
             match entry {
                 Entry::Begun(_) | Entry::Closed(_) => {}
                 Entry::Command(command) => add(&mut span.seen.commands, command),
@@ -146,7 +155,7 @@ impl Span {
             }
         }
         span.remembered = Remembered::There(log);
-        let (since, has_crashed) = (span.latest, is_cut || !is_closed);
+        let has_crashed = is_cut || !is_closed;
         span.write(|| Entry::Opened {
             at: now,
             since,
@@ -169,7 +178,6 @@ impl Span {
     }
 
     fn reopen(&mut self, since: Timestamp, at: Timestamp, has_crashed: bool) {
-        self.latest = self.latest.max(at);
         if has_crashed {
             self.has_crashed = true;
             self.seen.absences.push((since, at));
@@ -213,19 +221,17 @@ impl Span {
         }
     }
 
-    /// Everything that happens comes with a time. Somebody can set the clock, and then nobody knows what came first.
-    fn note_time(&mut self, now: Timestamp) {
-        if now.0 + SET_BACK < self.latest.0 && !self.seen.clock_was_set_back {
+    /// So the times of files say nothing any more. Everything else still has a later time if it happens later.
+    pub fn clock_was_set_back(&mut self) {
+        if !self.seen.clock_was_set_back {
             self.seen.clock_was_set_back = true;
             self.write(|| Entry::ClockWasSetBack);
         }
-        self.latest = self.latest.max(now);
     }
 
     /// It begins, or there's news about one that's known already.
     pub fn command(&mut self, command: Command) {
         self.remember();
-        self.note_time(command.ended.unwrap_or(command.begun));
         self.write(|| Entry::Command(command.clone()));
         add(&mut self.seen.commands, command);
     }
@@ -233,7 +239,6 @@ impl Span {
     /// A call has ended that was only a command until then, because nobody knew what would come of it.
     pub fn edits(&mut self, call: &str, edits: Vec<Edit>) {
         self.remember();
-        edits.iter().for_each(|edit| self.note_time(edit.ended));
         self.write(|| Entry::Edits {
             call: call.into(),
             edits: edits.clone(),
@@ -276,12 +281,14 @@ impl Span {
         self.begun.top = Some(top);
     }
 
-    /// Nobody can look, and that's why.
-    pub fn is_blind(&mut self, why: Blind) {
-        if self.seen.blind != why {
+    /// Nobody can look, and that's why. Returns whether that's news.
+    pub fn is_blind(&mut self, why: Blind) -> bool {
+        let is_news = self.seen.blind != why;
+        if is_news {
             self.write(|| Entry::Blind(why));
             self.seen.blind = why;
         }
+        is_news
     }
 
     /// Something from before this was lost, although nobody knows what.
@@ -291,7 +298,6 @@ impl Span {
 
     /// Somebody has looked, and `observer` knows what the project is like now.
     pub fn look(&mut self, look: Look, observer: Observer) {
-        self.note_time(look.begun);
         let learned = match self.remembered {
             Remembered::There(_) => observer.learned(&self.observer),
             _ => Learned::default(),
@@ -426,18 +432,5 @@ fn add(all: &mut Vec<Command>, command: Command) {
     match known.rfind(|it| it.call.is_some() && it.call == command.call) {
         Some(known) => *known = command,
         None => all.push(command),
-    }
-}
-
-/// The latest time in there.
-fn time_of(entry: &Entry) -> Timestamp {
-    match entry {
-        Entry::Begun(begun) => begun.at,
-        Entry::Command(it) | Entry::OtherCommand(it) => it.ended.unwrap_or(it.begun),
-        Entry::Edits { edits, .. } => edits.iter().map(|it| it.ended).max().unwrap_or_default(),
-        Entry::OtherEdit(edit) => edit.ended,
-        Entry::Look(look, _) => look.ended,
-        Entry::ClockWasSetBack | Entry::Found(_) | Entry::Blind(_) => Timestamp::default(),
-        Entry::Closed(at) | Entry::Opened { at, .. } => *at,
     }
 }

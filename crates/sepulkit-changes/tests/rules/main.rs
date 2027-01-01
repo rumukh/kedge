@@ -37,6 +37,12 @@ fn a_restart_makes_no_difference() {
     stories::tell(&Fake::new, true);
 }
 
+#[test]
+fn nobody_trusts_a_clock_that_was_set_back() {
+    stories::tell_of_the_clock(false);
+    stories::tell_of_the_clock(true);
+}
+
 /// The same with the real Git and on a real disk, so this takes a while.
 #[test]
 fn it_has_the_same_line_with_the_real_git() {
