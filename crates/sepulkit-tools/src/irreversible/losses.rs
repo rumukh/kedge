@@ -37,6 +37,8 @@ pub struct Losses {
     folders: HashMap<PathBuf, bool>,
     /// Whether something else gets deleted, and nobody can tell what.
     pub is_vague: bool,
+    #[cfg(windows)]
+    cleared: BTreeSet<PathBuf>,
 }
 
 impl Losses {
@@ -53,6 +55,8 @@ impl From<Losses> for Taken {
         Self {
             losses: losses.all.into_iter().collect(),
             is_vague: losses.is_vague,
+            #[cfg(windows)]
+            cleared: losses.cleared,
         }
     }
 }
@@ -74,6 +78,13 @@ impl Places<'_> {
             Harm::Resets | Harm::Touches => How::Resets,
             Harm::Cleans => How::Cleans,
         };
+        #[cfg(windows)]
+        if matches!(how, How::Deletes | How::Cleans) {
+            let cleared = &mut self.losses.borrow_mut().cleared;
+            if cleared.len() < MOST {
+                cleared.insert(at.into());
+            }
+        }
         let found = self.look(at);
         let is_itself = extent == Extent::Itself && found.kind == Kind::Folder;
         // Then it's about something in there.

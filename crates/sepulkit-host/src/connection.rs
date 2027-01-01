@@ -49,9 +49,10 @@ use sepulkit_link::{
     choices::{CHOOSE, Choose},
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{
-        self, AddFile, AllowAll, Dispatched, FindCalls, FindFiles, FoundFiles, GiveWork,
-        ImportSessions, Introduction, MoveSession, NewSession, ReadBackground, ReadImage, Resume,
-        StartSignIn, StopBackground, StopHost, TrustFolder, UseModel, Welcome, ZoneChanged,
+        self, AddFile, AllowAll, AskBuildServers, BuildServer, BuildServers, Dispatched, FindCalls,
+        FindFiles, FoundFiles, GiveWork, ImportSessions, Introduction, MoveSession, NewSession,
+        ReadBackground, ReadImage, Resume, StartSignIn, StopBackground, StopHost, TrustFolder,
+        UseModel, Welcome, ZoneChanged,
     },
     files::STYLE,
     frugal::Frugal,
@@ -943,6 +944,18 @@ impl Client {
                     self.give(session, Job::ReadBackground(call, reply));
                 }
             }
+            extension::BUILD_SERVERS => {
+                let params: AskBuildServers = rpc::params(params)?;
+                let session = match Channel::parse(&params.channel) {
+                    Some(Channel::Host) => None,
+                    Some(Channel::Session(name)) => Some(names::session_id(name)),
+                    _ => return Err(no_channel()),
+                };
+                answer_later(&self.host, reply, move || {
+                    host.devices.check(by)?;
+                    Ok(build_servers(&host, session, params.end))
+                });
+            }
             extension::GIVE_WORK => {
                 let params: GiveWork = rpc::params(params)?;
                 let session = names::session_id(session_name(&params.channel)?);
@@ -1771,6 +1784,21 @@ fn answer_later<R: Serialize>(
     if let Some(reply) = reply.take() {
         host.work.spawn_blocking(move || reply.send(answer()));
     }
+}
+
+/// The servers of build tools that have stayed after the commands of a session, or of all.
+fn build_servers(host: &Host, session: Option<SessionId>, end: bool) -> BuildServers {
+    let found = host.ongoing.build_servers(session).into_iter();
+    let servers = found.map(|server| BuildServer {
+        name: server.name.into(),
+        process: server.id,
+        started_at: names::time(server.since.into()),
+    });
+    let servers = servers.collect();
+    if end {
+        host.ongoing.end_build_servers(session);
+    }
+    BuildServers { servers }
 }
 
 /// Saves that a device can do less, and answers with what had to end because of that.

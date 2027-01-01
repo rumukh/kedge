@@ -360,10 +360,14 @@ pub enum Command {
     ///
     /// Agents start these. They go on when the agent is done, until they've ended or somebody stops
     /// them, or until their session is archived or deleted.
+    ///
+    /// The servers of build tools that wait for the next build aren't in the list, because nobody has to look
+    /// after them. But if there are any, this says so.
     Running {
         #[arg(help = session_help!("Only what this one has started. For an agent, that's its own session. "))]
         session: Option<String>,
-        /// Stop the one with this ID, or whose ID ends like this. `all` stops everything in the list.
+        /// Stop the one with this ID, or whose ID ends like this. `all` stops everything in the list, and
+        /// `build-servers` the servers of build tools.
         #[arg(long, value_name = "ID", conflicts_with = "wait")]
         stop: Option<String>,
         /// Wait until the one with this ID has ended, and print how, with the end of its output.

@@ -25,6 +25,8 @@ use crate::{
     testing::{Session, at, link_folder, text, write_program},
 };
 
+mod servers;
+
 /// Shells take a lot of time to start if all tests do it at once. Hold the permit while a test
 /// runs.
 async fn turn() -> SemaphorePermit<'static> {
@@ -1621,6 +1623,7 @@ async fn a_pause_after_the_limit_comes_too_late() {
             },
             used: &|_| {},
             talk: None,
+            stays: None,
         };
         let Ok(Went::Ended(ran)) = shell.interpreter.run(&command, watch, &|| {}) else {
             panic!("it doesn't end");
@@ -1896,11 +1899,7 @@ fn a_role_for_another_test() {
     let role = env::var("SEPULKIT_ROLE").unwrap_or_default();
     match role.split_once(' ') {
         Some(("beat", file)) => {
-            // It only gets its name when it's locked, so whoever sees it knows that this one lives.
-            let early = format!("{file}.early");
-            let heart = fs::File::create(&early).unwrap();
-            heart.lock().unwrap();
-            fs::rename(early, file).unwrap();
+            let _heart = beat(file);
             // In case that a test fails.
             thread::sleep(Duration::from_secs(180));
         }
@@ -1909,25 +1908,13 @@ fn a_role_for_another_test() {
             let mut command = Command::new(env::current_exe().unwrap());
             command
                 .args(ROLE)
-                .env("SEPULKIT_ROLE", format!("beat {file}"))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                // As independent as a process can be: DETACHED_PROCESS and
-                // CREATE_NEW_PROCESS_GROUP.
-                command.creation_flags(0x8 | 0x200);
-            }
+                .env("SEPULKIT_ROLE", format!("beat {file}"));
             #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                command.process_group(0);
-            }
-            #[expect(clippy::zombie_processes, reason = "it's meant to outlive this one")]
-            command.spawn().unwrap();
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+            leave_behind(&mut command);
         }
+        Some(("launch", what)) => servers::launch(what),
+        Some(("serve", folder)) => servers::serve(Path::new(folder)),
         Some(("host", number)) => {
             let shell = shells().swap_remove(number.parse().unwrap());
             let mut session = Session::new();
@@ -1947,7 +1934,12 @@ fn a_role_for_another_test() {
                 });
                 // Not every call returns.
                 let outcome = runtime.block_on(shell.run(arguments, session.context(&shell)));
-                assert!(outcome.background.is_some(), "{}", text(&outcome));
+                let may_end = env::var("SEPULKIT_MAY_END").is_ok();
+                assert!(
+                    may_end || outcome.background.is_some(),
+                    "{}",
+                    text(&outcome)
+                );
                 thread::sleep(Duration::from_secs(600));
             });
         }
@@ -1960,6 +1952,30 @@ fn a_role_for_another_test() {
         }
         _ => {}
     }
+}
+
+/// Until this is dropped. It only gets its name when it's locked, so whoever sees it knows that this process
+/// lives.
+fn beat(file: &str) -> fs::File {
+    let early = format!("{file}.early");
+    let heart = fs::File::create(&early).unwrap();
+    heart.lock().unwrap();
+    fs::rename(early, file).unwrap();
+    heart
+}
+
+/// Starts it. On Windows, it's as independent as a process can be.
+fn leave_behind(command: &mut Command) {
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS and CREATE_NEW_PROCESS_GROUP.
+        command.creation_flags(0x8 | 0x200);
+    }
+    #[expect(clippy::zombie_processes, reason = "it's meant to outlive this one")]
+    command.spawn().unwrap();
 }
 
 /// Processes that keep files of their own locked for as long as they live. The system unlocks them at the

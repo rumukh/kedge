@@ -1,9 +1,12 @@
 //! Every program gets a guardian: a process that does nothing but wait for it and for us.
 //!
 //! On Linux the guardian adopts whatever the program and its descendants leave behind, also
-//! processes that have detached themselves. So it can find and end them all. It does that when the
-//! program ends, when it's told to, and when we end, even if we're killed. It needs neither root
-//! nor systemd. Elsewhere it can only end the program's process group.
+//! processes that have detached themselves. So it can find and end them all. It does that when it's told to,
+//! and when we end, even if we're killed. It needs neither root nor systemd. Elsewhere it can only end the
+//! program's process group.
+//!
+//! When the program has ended, it says whether something is left. That ends then, unless there are [servers of
+//! build tools](left) among it. Those stay, and so does their guardian.
 //!
 //! The guardian is a copy of this process that never returns from [`guard`]. Between `fork` and
 //! `exec` or `_exit` a copy of a program with threads may only use functions that are
@@ -11,8 +14,6 @@
 //! new processes looks the way it does.
 #![allow(unsafe_code)]
 
-#[cfg(target_os = "linux")]
-use std::{collections::HashMap, fs};
 use std::{
     ffi::{CStr, CString, OsStr},
     fs::File,
@@ -32,8 +33,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     A_LOT, Channels, End, Finished, GATHER, Input, LAST_OUTPUT, Launch, Next, Outcome, PATIENCE,
-    PAUSE, Paused, Talk, Watch, keep,
+    PAUSE, Paused, Stays, Talk, Watch, keep,
 };
+
+mod left;
+use left::Rest;
+pub use left::{Left, LeftParts, Overview};
 
 /// How long processes have to clean up after being asked to end. Then they're killed.
 const GRACE: Duration = Duration::from_millis(500);
@@ -89,10 +94,12 @@ impl Drop for Guardian {
     }
 }
 
-/// What the guardian reports: a letter and a number.
+/// What the guardian reports: a letter and a number. An older one doesn't know the last of them, and ends what's
+/// left at once.
 const STARTED: u8 = b'S';
 const FAILED: u8 = b'F';
 const ENDED: u8 = b'E';
+const LEFT_SOMETHING: u8 = b'L';
 const RECORD: usize = 5;
 
 impl Running {
@@ -199,6 +206,7 @@ impl Running {
             output,
             used,
             talk,
+            stays,
         } = watch;
         let (input, mut errors) = match talk {
             Some(Talk { input, errors }) => (Some(input), Some(errors)),
@@ -217,6 +225,7 @@ impl Running {
         let mut failure = None;
         let mut reports = Vec::new();
         let mut survivors = false;
+        let mut rest = None;
         // When to take more output, and when to say that there's nothing new.
         let mut next_output = None;
         let mut next_silence = None;
@@ -253,7 +262,7 @@ impl Running {
             #[cfg(target_os = "linux")]
             if next_measure <= now {
                 next_measure = super::next_measure(started, now);
-                used(used_below(self.guardian.0));
+                used(Overview::now().used_below(self.guardian.0));
             }
             if is_due(next_output) {
                 next_output = None;
@@ -280,6 +289,7 @@ impl Running {
             // There has to be something that goes on, and nobody else can send the rest of this.
             let can_pause = self.control.is_some()
                 && self.program.is_some()
+                && end.is_none()
                 && failure.is_none()
                 && reports.is_empty()
                 && is_sent;
@@ -328,6 +338,7 @@ impl Running {
                 }));
             }
 
+            let mut is_over = false;
             if status_ready {
                 let length = read(&self.status, &mut buffer)?.unwrap_or(0);
                 reports.extend_from_slice(&buffer[..length]);
@@ -337,11 +348,10 @@ impl Running {
                     match kind {
                         STARTED => self.program = Some(number),
                         FAILED => failure = Some(io::Error::from_raw_os_error(number)),
+                        LEFT_SOMETHING => is_over = true,
                         _ => {
                             end.get_or_insert(End::Exited(number));
-                            if self.control.take().is_some() {
-                                patience = Some(Instant::now() + PATIENCE);
-                            }
+                            patience.get_or_insert_with(|| Instant::now() + PATIENCE);
                         }
                     }
                 }
@@ -351,8 +361,20 @@ impl Running {
                     break;
                 }
             }
-            if stopped && self.control.take().is_some() {
+            if stopped && self.control.is_some() {
                 end.get_or_insert(End::Stopped);
+                is_over = true;
+            }
+            if is_over && self.control.is_some() {
+                let found = end
+                    .zip(stays)
+                    .and_then(|(end, stays)| self.servers(end, stays));
+                if let Some((found, is_rest_gone)) = found {
+                    survivors = !is_rest_gone;
+                    rest = Some(found);
+                    break;
+                }
+                self.control = None;
                 patience = Some(Instant::now() + PATIENCE);
             }
             if message_ready && let Some(pipe) = &self.message {
@@ -394,9 +416,18 @@ impl Running {
             output(Some(&buffer[..length]));
         }
         output(None);
-        if !survivors {
-            self.guardian.wait();
-        }
+        let program = self.program.unwrap_or_default();
+        let left = match rest.zip(self.control.take()) {
+            Some((rest, control)) => {
+                let (status, guardian) = (self.status, self.guardian);
+                Some(Left::new(rest, control, status, guardian, program))
+            }
+            None if survivors => None,
+            None => {
+                self.guardian.wait();
+                None
+            }
+        };
         if let Some(failure) = failure {
             return Err(failure);
         }
@@ -412,7 +443,22 @@ impl Running {
             end,
             notes,
             survivors,
+            left,
         }))
+    }
+
+    /// If there are servers that may stay, this ends everything else, and returns whether that has worked.
+    /// Without any, the guardian does it.
+    fn servers(&self, end: End, stays: Stays) -> Option<(Rest, bool)> {
+        if !stays.after(end) {
+            return None;
+        }
+        let mut rest = Rest::new(self.guardian.0, self.program?);
+        if !rest.has_servers() {
+            return None;
+        }
+        let worked = rest.end_others(stays.about);
+        Some((rest, worked))
     }
 
     pub(super) fn pack<'a>(&'a self, things: &mut Vec<BorrowedFd<'a>>) -> Parts {
@@ -454,43 +500,6 @@ impl Paused {
         let begun = now.checked_sub(self.ran).unwrap_or(now);
         self.running.follow(begun, self.notes, Vec::new(), watch)
     }
-}
-
-/// How much processor time a process and everything below it have used, also what has ended by now.
-#[cfg(target_os = "linux")]
-fn used_below(process: pid_t) -> Duration {
-    // The parent, and the time in ticks. That has the children in it that it has waited for.
-    let mut all: HashMap<pid_t, Vec<(pid_t, u64)>> = HashMap::new();
-    let mut ticks = 0;
-    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        let Some(id) = name.to_str().and_then(|name| name.parse().ok()) else {
-            continue;
-        };
-        let stat = fs::read_to_string(entry.path().join("stat")).unwrap_or_default();
-        // The name before that can contain anything.
-        let fields: Vec<&str> = match stat.rsplit_once(')') {
-            Some((_, rest)) => rest.split_whitespace().collect(),
-            None => continue,
-        };
-        let number = |at: usize| fields.get(at).and_then(|field| field.parse::<u64>().ok());
-        let time = (11..15).filter_map(number).sum();
-        let parent = fields.get(1).and_then(|field| field.parse().ok());
-        if id == process {
-            ticks += time;
-        }
-        all.entry(parent.unwrap_or(0)).or_default().push((id, time));
-    }
-    let mut parents = vec![process];
-    while let Some(parent) = parents.pop() {
-        for (id, time) in all.remove(&parent).unwrap_or_default() {
-            ticks += time;
-            parents.push(id);
-        }
-    }
-    // SAFETY: Only asks for a number.
-    let in_a_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1);
-    Duration::from_millis(ticks * 1000 / in_a_second.unsigned_abs())
 }
 
 /// Wakes up the thread that looks after a program. It has where that arrives, and where it's sent from.
@@ -571,6 +580,8 @@ unsafe fn guard(plan: &Plan) -> ! {
         let mut told: [pid_t; 256] = [0; 256];
         let mut has_group = true;
         let mut ending: Option<Instant> = None;
+        // Whether the program has ended, and whether somebody knows that something is left.
+        let (mut is_over, mut is_known) = (false, false);
         loop {
             loop {
                 let mut status = 0;
@@ -582,7 +593,7 @@ unsafe fn guard(plan: &Plan) -> ! {
                         libc::WEXITSTATUS(status)
                     };
                     report(1, ENDED, code);
-                    ending.get_or_insert_with(Instant::now);
+                    is_over = true;
                 } else if child == 0 {
                     break;
                 } else if child < 0 {
@@ -593,6 +604,11 @@ unsafe fn guard(plan: &Plan) -> ! {
                     }
                     break;
                 }
+            }
+            if is_over && !is_known {
+                // From now on, it's up to them how long that may stay.
+                report(1, LEFT_SOMETHING, 0);
+                is_known = true;
             }
             let mut pause = libc::timespec {
                 tv_sec: 0,
@@ -611,7 +627,12 @@ unsafe fn guard(plan: &Plan) -> ! {
                     pause.tv_sec = 1;
                 }
             }
+            let has_to_look = is_over && !cfg!(target_os = "linux");
             let pause = if ending.is_some() {
+                &raw const pause
+            } else if has_to_look {
+                // Nobody tells us when the last one of the group ends.
+                pause.tv_sec = 1;
                 &raw const pause
             } else {
                 null()
@@ -630,6 +651,12 @@ unsafe fn guard(plan: &Plan) -> ! {
             if ready > 0 {
                 // We've let go of the other end, or we're gone.
                 ending = Some(Instant::now());
+                #[cfg(target_os = "linux")]
+                if is_over {
+                    // That can be long after, and then another group may have the number.
+                    has_group = false;
+                    for_each_child(|_, group| has_group |= group == program);
+                }
             }
         }
     }
@@ -708,7 +735,7 @@ unsafe fn end_all(program: pid_t, signal: c_int, told: &mut [pid_t; 256], has_gr
     // SAFETY: As for this function.
     unsafe {
         for_each_child(|child, group| {
-            if group != program || signal == libc::SIGKILL {
+            if group != program || signal == libc::SIGKILL || !*has_group {
                 tell(child);
             }
         });

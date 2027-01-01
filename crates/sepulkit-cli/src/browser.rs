@@ -132,7 +132,7 @@ impl Owner {
         let own = Talk::new(&self.session);
         let mut link = Link::connect(None).await?;
         let all = running::list(&mut link, Some(&own)).await?;
-        let stopped = running::stop(&mut link, &all, &id, Some(&own)).await;
+        let stopped = running::stop(&mut link, &all, &id, Some(&own), Some(&own)).await;
         stopped.map(drop)
     }
 

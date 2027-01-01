@@ -18,6 +18,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+mod known;
+pub use known::{AboutCalls, Call, Server};
 mod variables;
 pub use variables::Variables;
 
@@ -26,7 +28,7 @@ mod windows;
 #[cfg(windows)]
 use windows::{Bell, Parts};
 #[cfg(windows)]
-pub use windows::{MARK, Progress, Running, no_error_dialogs};
+pub use windows::{Left, LeftParts, MARK, Overview, Places, Progress, Running, no_error_dialogs};
 #[cfg(all(windows, test))]
 pub use windows::{is_from_store, settle, stuck};
 
@@ -35,7 +37,7 @@ mod unix;
 #[cfg(unix)]
 use unix::{Bell, Parts};
 #[cfg(unix)]
-pub use unix::{Running, no_error_dialogs};
+pub use unix::{Left, LeftParts, Overview, Running, no_error_dialogs};
 
 /// How to start a program. It gets no input, and its output and errors go into the same pipe.
 ///
@@ -70,6 +72,26 @@ pub struct Watch<'a> {
     pub used: &'a dyn Fn(Duration),
     /// If somebody talks to it while it runs. Only for a [plain](Launch) one.
     pub talk: Option<Talk<'a>>,
+    /// Whether the [servers of build tools](known) stay when it's over. `None` if nothing of it may.
+    pub stays: Option<Stays<'a>>,
+}
+
+/// See [`Watch::stays`].
+#[derive(Clone, Copy)]
+pub struct Stays<'a> {
+    pub about: &'a AboutCalls<'a>,
+    /// Whether that's also so when somebody stops it. For a program that stays until then, there's no other end.
+    pub if_stopped: bool,
+}
+
+impl Stays<'_> {
+    fn after(&self, end: End) -> bool {
+        match end {
+            End::Exited(_) => true,
+            End::Stopped => self.if_stopped,
+            End::TimedOut => false,
+        }
+    }
 }
 
 pub struct Talk<'a> {
@@ -310,6 +332,8 @@ pub struct Finished {
     /// All of it was stopped. Bash knows this by itself, so it's only here on Windows.
     #[cfg(windows)]
     pub left_running: Vec<String>,
+    /// The servers that have stayed, see [`Watch::stays`].
+    pub left: Option<Left>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

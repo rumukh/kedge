@@ -19,6 +19,7 @@
 //! | [`ALLOW_ALL`] | AHP only knows an answer to each single question, not that a session needn't ask any |
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
 //! | [`STOP_BACKGROUND`] and [`READ_BACKGROUND`] | In AHP, a chat says what goes on in the background. But nobody can stop it, or look at it without a terminal |
+//! | [`BUILD_SERVERS`] | Servers of build tools stay after the commands that have started them. AHP doesn't know anything like that |
 //! | [`GIVE_WORK`], and [`NewSession`] in the parameters of `createSession` | An agent can start another one or send it a prompt, and that one can do the same. Nothing says where that ends |
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
 //! | [`IMPORT`] | Sessions of other programs are looked for now and then. This looks now |
@@ -413,6 +414,39 @@ pub struct BackgroundOutput {
     /// there's no such news. Hosts before 0.8 never say it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// A request with [`AskBuildServers`], answered with [`BuildServers`].
+///
+/// These are the servers of compilers and build tools that have stayed after the commands of agents, because the
+/// next build is faster with them. Nobody has to look after them: most of them end by themselves when there's been
+/// nothing to do for a while, and all of them end with their session. So no list of what goes on has them.
+pub const BUILD_SERVERS: &str = "x-sepulkit/buildServers";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskBuildServers {
+    /// A session, or the host for those of all sessions.
+    pub channel: Uri,
+    /// Ends them. Whoever is just using one has to start again. The answer says which ones that were.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub end: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildServers {
+    pub servers: Vec<BuildServer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildServer {
+    /// What it belongs to, such as `Gradle` or `MSBuild`. Some build tools have several.
+    pub name: String,
+    /// The number of its process.
+    pub process: u32,
+    pub started_at: String,
 }
 
 /// A request with [`GiveWork`], answered with [`FromAgent`]. An agent asks this about its own session

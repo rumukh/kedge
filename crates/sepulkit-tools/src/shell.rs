@@ -40,7 +40,7 @@ use crate::{
     },
     keeping::{Keeping, Kept, News, Taking},
     paths,
-    process::{self, End, Finished, Limit, Paused, Stop, Variables, Watch},
+    process::{self, End, Finished, Left, Limit, Paused, Stop, Variables, Watch},
     trust::{CurrentSettings, UNTRUSTED},
 };
 
@@ -183,6 +183,8 @@ struct Ran {
     survivors: bool,
     /// What it has started in the background and didn't wait for. It was stopped with it.
     left_running: Vec<String>,
+    /// The servers of build tools that have stayed.
+    left: Option<Left>,
     /// What its agent should know about the shell, because the command looks like a question about that.
     about_shell: Option<&'static str>,
     /// `None` if the command didn't get to report them.
@@ -315,6 +317,7 @@ impl Shell {
             output: &mut |bytes| output.extend_from_slice(bytes.unwrap_or_default()),
             used: &|_| {},
             talk: None,
+            stays: None,
         };
         let ran = self.interpreter.run(&command, watch, &|| {});
         let output = String::from_utf8_lossy(&output);
@@ -410,7 +413,10 @@ impl Tool for Shell {
             self.ongoing.folder_of(context.execution),
         );
         let command = match command {
-            Ok(command) => Arc::new(command),
+            Ok(mut command) => {
+                command.is_server = wanted == Some(Background::Server);
+                Arc::new(command)
+            }
             Err(problem) => return failure(format!("The command wasn't started: {problem}")),
         };
         self.ongoing.add(Arc::clone(&command));
@@ -541,6 +547,8 @@ struct Check {
     own_settings: Arc<CurrentSettings>,
     automations: KnownAutomations,
     keeping: Arc<Keeping>,
+    #[cfg(windows)]
+    ongoing: Ongoing,
 }
 
 /// Where a command would run.
@@ -570,6 +578,8 @@ impl Check {
             own_settings: Arc::clone(&shell.own_settings),
             automations: shell.automations.clone(),
             keeping: Arc::clone(&shell.keeping),
+            #[cfg(windows)]
+            ongoing: shell.ongoing.clone(),
         }
     }
 
@@ -585,6 +595,8 @@ impl Check {
             let look =
                 |at: &At| self.with_situation(&call.command, at, |it| takes(&call.command, it));
             let mut taken = self.in_place(&call, &place, look);
+            #[cfg(windows)]
+            self.ongoing.free(taken.cleared.iter().map(|it| &**it));
             if call.background == Some(Background::Server) {
                 // It mostly serves the file that it gets, and somebody else works on that meanwhile.
                 taken.losses.retain(|loss| !loss.is_guess);
@@ -1111,6 +1123,7 @@ impl Ran {
             left_running: finished.left_running,
             #[cfg(unix)]
             left_running: Vec::new(),
+            left: finished.left,
             about_shell: None,
             changes: None,
         }

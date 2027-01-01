@@ -517,6 +517,36 @@ impl Rig {
         fs::remove_file(self.place.folder.join(format!("{id}.hold"))).unwrap();
     }
 
+    /// A command that starts something that looks like the server of a compiler, and returns without it. It does
+    /// nothing until somebody ends it.
+    pub fn start_build_server(&self, id: &str) -> String {
+        const TIME: u32 = 600_000;
+        let server = program::path(&self.place.folder, "VBCSCompiler");
+        if !server.exists() {
+            #[cfg(windows)]
+            fs::copy(PROBE, &server).unwrap();
+            // If this process wrote it, one that another test starts right now would have it open, too, and then
+            // nobody could run it.
+            #[cfg(unix)]
+            assert!(
+                Command::new("cp")
+                    .args([PROBE.as_ref(), &*server])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let (server, ledger) = (server.display(), self.place.folder.join("ledger.txt"));
+        let (ledger, argument) = (ledger.display(), "-pipename:x");
+        match cfg!(windows) {
+            true => format!(
+                "Start-Process -WindowStyle Hidden '{server}' -ArgumentList '\"{ledger}\"', '{id}', {TIME}, 0, \
+                 '{argument}'"
+            ),
+            false => format!("('{server}' '{ledger}' {id} {TIME} 0 {argument} > /dev/null 2>&1 &)"),
+        }
+    }
+
     /// What the model was asked.
     pub fn requests(&self) -> Vec<Request> {
         let log = fs::read(self.place.folder.join("requests.jsonl")).unwrap_or_default();

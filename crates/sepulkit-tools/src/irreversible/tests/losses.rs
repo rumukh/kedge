@@ -44,6 +44,39 @@ fn lost(language: Language, command: &str) -> String {
     losses.chain(more).collect::<Vec<_>>().join(" ")
 }
 
+/// Nobody can delete what a server of a build tool has open there, whether somebody would miss it or not.
+#[cfg(windows)]
+#[test]
+fn it_is_known_what_has_to_be_free() {
+    let cleared = |language, command: &str| {
+        let taken = with_situation(&everything_exists, language, |it| takes(command, it));
+        let project = format!("{}/project", HOME.replace('\\', "/"));
+        let places = taken
+            .cleared
+            .iter()
+            .map(|it| it.to_str().unwrap().replace('\\', "/"));
+        let places = places.map(|it| {
+            it.replace(&format!("{project}/"), "")
+                .replace(&project, ".")
+        });
+        places.collect::<Vec<_>>().join(" ")
+    };
+    for (command, expected) in [
+        ("rm -rf bin node_modules", "bin node_modules"),
+        ("git worktree remove ../fix", "../fix"),
+        ("git clean -fdx; git switch main", "."),
+        ("mv a b; echo a > b; git reset --hard", ""),
+    ] {
+        let found = cleared(Language::Bash, command);
+        let found = found.replace(&format!("{}/fix", HOME.replace('\\', "/")), "../fix");
+        assert_eq!(found, expected, "{command}");
+    }
+    assert_eq!(
+        cleared(Language::PowerShell, "Remove-Item obj -Recurse"),
+        "obj"
+    );
+}
+
 #[track_caller]
 fn check(language: Language, cases: &[(&str, &str)]) {
     let wrong = cases.iter().filter_map(|(command, expected)| {

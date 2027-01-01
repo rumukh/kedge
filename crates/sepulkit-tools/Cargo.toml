@@ -34,7 +34,9 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Kernel",
+    "Win32_System_Memory",
     "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
     "Win32_System_Rpc",
     "Win32_System_Threading",
 ] }

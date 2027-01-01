@@ -870,6 +870,7 @@ impl Actor {
                         self.host.ongoing.stop(call);
                         self.host.ongoing.forget(call);
                     }
+                    self.host.ongoing.release_build_servers(self.id);
                 }
                 Err(fault) => {
                     let session = self.id;
@@ -1168,6 +1169,12 @@ impl Actor {
             sent_from: Marks::of(&info).sent_from,
             folder: Some(info.folder).filter(|folder| !folder.as_os_str().is_empty()),
         });
+        self.host.ongoing.release_build_servers(self.id);
+        // They can have something open in there, also those of other sessions.
+        #[cfg(windows)]
+        self.host
+            .ongoing
+            .free([&*self.host.store.scratch_path(self.id)]);
         let deleted = self.delete_now();
         if let Some(coming) = self.coming.take() {
             for job in coming.end(deleted.is_ok()) {

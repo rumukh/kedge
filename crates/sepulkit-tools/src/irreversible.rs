@@ -11,6 +11,8 @@
 //! What can only be known by running it doesn't lead to a question. What a program does then
 //! depends on its files ([`files`], [`places`]), its arguments ([`rules`]) or the [`code`] in them.
 
+#[cfg(windows)]
+use std::collections::BTreeSet;
 use std::{
     fs, io, mem,
     path::{Path, PathBuf},
@@ -256,6 +258,9 @@ pub struct Taken {
     pub losses: Vec<Loss>,
     /// Whether it deletes something else, too, and only running it would tell what.
     pub is_vague: bool,
+    /// Where it deletes something, also if nobody would miss that.
+    #[cfg(windows)]
+    pub cleared: BTreeSet<PathBuf>,
 }
 
 pub fn takes(command: &str, situation: &Situation) -> Taken {

@@ -147,6 +147,7 @@ impl Inner {
                 input: &self.input,
                 errors: &mut take_errors,
             }),
+            stays: None,
         };
         self.has_ended(follow(running, b"", watch));
     }
