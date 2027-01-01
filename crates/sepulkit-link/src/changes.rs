@@ -30,6 +30,10 @@ pub struct Summary {
     /// that's done, and the right summary with it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_looking: bool,
+    /// Sepulkit was still looking when the turn ended, and there's nothing worth a line. Otherwise, the turn would have
+    /// none.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_empty: bool,
     /// If it's about several turns, because the user has steered the agent or something has woken it up: the ID of the
     /// first one. The summaries of the turns from there on don't count any more.
     #[serde(default, skip_serializing_if = "Option::is_none")]

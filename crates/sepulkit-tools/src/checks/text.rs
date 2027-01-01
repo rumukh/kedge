@@ -498,6 +498,10 @@ mod simple {
     }
 
     fn sign(text: &str) -> Option<(Token, &str)> {
+        // Each Mac comes with a bash from 2007 that doesn't know this one. It runs nothing of the whole command then.
+        if cfg!(target_os = "macos") && text.starts_with("|&") {
+            return None;
+        }
         let signs = [
             ("&&", Token::And),
             ("||", Token::Or),

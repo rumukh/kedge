@@ -331,7 +331,9 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
             // The user is back.
             Ok(()) = input.last_key.changed(), if is_news => Flow::GoOn,
             Some(found) = arrives(&mut chatting.late) => {
-                chatting.progress.add(&found.text(), &mut chatting.console);
+                if !found.is_empty {
+                    chatting.progress.add(&found.text(), &mut chatting.console);
+                }
                 Flow::GoOn
             }
             event = chatting.link.next() => {
@@ -1037,7 +1039,9 @@ impl Chatting {
         let end = work::wait(&mut self.link, &self.talk, None, false, progress, console).await?;
         if let Some(looking) = self.progress.take_looking() {
             let settled = changes::settled(&self.link, looking).await;
-            self.progress.add(&settled.text(), &mut self.console);
+            if !settled.is_empty {
+                self.progress.add(&settled.text(), &mut self.console);
+            }
         }
         Ok(match end {
             End::Turn(turn) if once::code_of(&turn) != DONE => once::code_of(&turn),

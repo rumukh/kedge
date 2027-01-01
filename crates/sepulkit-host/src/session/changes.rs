@@ -169,7 +169,7 @@ impl Changes {
             Some((id, name)) if *id == from => name.clone(),
             _ => from.to_string(),
         });
-        let is_silent = found.line.is_none() && !is_late;
+        let says_nothing = found.line.is_none();
         let line = found.line.unwrap_or_else(nothing);
         Changed {
             turn: found.turn,
@@ -180,7 +180,8 @@ impl Changes {
                 has_failed: line.has_failed,
                 from,
                 is_looking: false,
-                is_silent,
+                is_silent: says_nothing && !is_late,
+                is_empty: says_nothing && is_late,
             }),
             is_late,
             all: found.report,
@@ -346,6 +347,9 @@ struct Shown {
     /// There's nothing to say.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     is_silent: bool,
+    /// The same, but it takes the place of a note that's there already.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    is_empty: bool,
     /// See [`Changed::from`], as clients call it.
     #[serde(skip_serializing_if = "Option::is_none")]
     from: Option<String>,
@@ -374,6 +378,7 @@ fn summary_with(talk: Talk, turn: PromptId, shown: Shown) -> Summary {
         note: shown.note,
         tone: tone(shown.has_failed),
         is_looking: shown.is_looking,
+        is_empty: shown.is_empty,
         from: shown.from,
         list: list.uri(),
     }
@@ -381,12 +386,15 @@ fn summary_with(talk: Talk, turn: PromptId, shown: Shown) -> Summary {
 
 /// The same for what nobody has saved.
 fn summary_of(report: &Report, list: &Content) -> Summary {
-    let line = words::line(&report.evidence).unwrap_or_else(nothing);
+    let line = words::line(&report.evidence);
+    let is_empty = line.is_none();
+    let line = line.unwrap_or_else(nothing);
     Summary {
         title: line.title,
         note: line.note,
         tone: tone(line.has_failed),
         is_looking: false,
+        is_empty,
         from: None,
         list: list.uri(),
     }

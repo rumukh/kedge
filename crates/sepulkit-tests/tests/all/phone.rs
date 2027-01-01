@@ -38,7 +38,7 @@ use crate::{
     allow_all::{allow, as_agent, risky},
     extensions::{ext, publish, start_on},
     pair::{self, Line, Weather},
-    remote::fine,
+    remote::{self, fine},
     rig::{Follower, PATIENCE, Rig, Talk, text, wait_until},
     sessions::trust,
 };
@@ -1656,10 +1656,17 @@ async fn everything_can_be_allowed_from_the_phone() {
     assert_eq!(app.screen.problems, [""; 0]);
 }
 
-/// Starts a run of this automation. Returns its session.
+/// Starts a run of this automation as soon as the last one is over. Returns its session.
 fn run(server: &Rig, name: &str) -> Talk {
-    let started = fine(&mut server.sepulkit(&["automation", "run", name, "--no-wait"]));
-    Talk::named(started.trim())
+    let mut started = None;
+    wait_until("the end of the last run", || {
+        let done = remote::run(&mut server.sepulkit(&["automation", "run", name, "--no-wait"]));
+        let is_at_work = done.err.contains("It's at work already");
+        assert!(done.code == 0 || is_at_work, "{done:?}");
+        started = (!is_at_work).then(|| Talk::named(done.out.trim()));
+        started.is_some()
+    });
+    started.unwrap()
 }
 
 /// Each run of an automation has a session of its own, but there's one choice for all of them. Here, they go

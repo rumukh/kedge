@@ -3,7 +3,7 @@
 
 use std::{
     env, fs,
-    io::Read,
+    io::{Read, Write},
     process::Stdio,
     thread,
     time::{Duration, Instant},
@@ -49,6 +49,19 @@ fn last_line(notes: &str) -> &str {
     notes.lines().last().unwrap_or_default()
 }
 
+/// The line at the end of a turn. On a busy computer, `sepulkit` doesn't wait for it forever. Then somebody else has to.
+fn line(real: &Real, session: &str, notes: &str) -> String {
+    match last_line(notes).contains("shows it later") {
+        true => real
+            .fine(&["changes", session])
+            .lines()
+            .next()
+            .unwrap()
+            .into(),
+        false => last_line(notes).into(),
+    }
+}
+
 #[test]
 fn an_agent_sees_what_it_has_changed_and_checked() {
     let real = project();
@@ -64,8 +77,9 @@ fn an_agent_sees_what_it_has_changed_and_checked() {
     let text = prompt("Write it", &steps);
     let (code, answer, notes) = real.sepulkit(&["new", "--id", "agent", &text]);
     assert_eq!((code, &*answer), (0, "Done.\n\n"), "{notes}");
-    let line = "1 file changed +3 −1 · then `rustfmt --check main.rs` passed";
-    assert_eq!(last_line(&notes), line);
+    let expected = "1 file changed +3 −1 · then `rustfmt --check main.rs` passed";
+    let line = line(&real, "agent", &notes);
+    assert_eq!(line, expected);
 
     let results = real.results();
     let [_, _, first, _, _, last] = &results[..] else {
@@ -109,7 +123,8 @@ fn a_list_of_the_whole_session_knows_what_came_in_between() {
     real.rig.file("notes.txt", "one\ntwo\n");
     let steps = slowly(vec![shell("echo three > new.txt"), say("Done.")]);
     let (_, _, notes) = real.sepulkit(&["prompt", "whole", &prompt("Two", &steps)]);
-    assert_eq!(last_line(&notes), "1 file changed +1 −0 · no check seen");
+    let line = line(&real, "whole", &notes);
+    assert_eq!(line, "1 file changed +1 −0 · no check seen");
     let whole = real.fine(&["changes", "whole", "--all"]);
     let expected = "2 files changed +4 −1 · `rustfmt --check main.rs` passed, but 2 files have changed since\n  \
                     main.rs +3 −1\n  \
@@ -121,7 +136,14 @@ fn a_list_of_the_whole_session_knows_what_came_in_between() {
     let steps = slowly(vec![shell("echo four > new.txt"), say("Done.")]);
     let script = real.fine(&["prompt", "whole", "--json", &prompt("Three", &steps)]);
     let script: Value = serde_json::from_str(&script).unwrap();
-    assert_eq!(script["changes"]["title"], "1 file changed +1 −1");
+    let last = real.fine(&["changes", "whole"]);
+    assert!(
+        last.starts_with("1 file changed +1 −1 · no check seen\n"),
+        "{last}"
+    );
+    let changes = &script["changes"];
+    let is_it = changes["title"] == "1 file changed +1 −1" || changes["isLooking"] == true;
+    assert!(is_it, "{script}");
 }
 
 #[test]
@@ -223,8 +245,19 @@ fn a_long_turn_stays_quick() {
         let host = hosts::newest(&real.rig.place.folder).unwrap();
         let before = used(host).unwrap();
         let start = Instant::now();
-        let mut waiting = real.command(&["new", "--id", "long", &prompt("Work", &steps)]);
-        let mut waiting = waiting.stdout(Stdio::null()).spawn().unwrap();
+        // It's too long for an argument.
+        let mut waiting = real.command(&["new", "--id", "long", "-"]);
+        waiting.stdin(Stdio::piped()).stdout(Stdio::null());
+        let mut waiting = waiting.stderr(Stdio::piped()).spawn().unwrap();
+        let mut given = waiting.stdin.take().unwrap();
+        given.write_all(prompt("Work", &steps).as_bytes()).unwrap();
+        drop(given);
+        let mut progress = waiting.stderr.take().unwrap();
+        let notes = thread::spawn(move || {
+            let mut notes = String::new();
+            progress.read_to_string(&mut notes).unwrap();
+            notes
+        });
         let (mut largest, mut most) = (0, 0);
         while waiting.try_wait().unwrap().is_none() {
             let looks = real.rig.place.folder.join("looks");
@@ -235,13 +268,7 @@ fn a_long_turn_stays_quick() {
             thread::sleep(Duration::from_millis(200));
         }
         let (took, after) = (start.elapsed(), used(host).unwrap());
-        let mut notes = String::new();
-        waiting
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut notes)
-            .unwrap();
+        let notes = notes.join().unwrap();
         let start = Instant::now();
         let list = real.fine(&["changes", "long"]);
         let shown = start.elapsed();

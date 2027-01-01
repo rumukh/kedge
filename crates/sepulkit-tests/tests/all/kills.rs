@@ -26,7 +26,7 @@ use ahp_types::state::{MessageKind, ResponsePart, ToolCallState, Turn, TurnState
 use sepulkit_link::{
     client::{HostProgram, Options, Target},
     devices::Rights,
-    extension::{self, CallEnding, CallExtra, UsageExtra},
+    extension::{self, CallEnding, CallExtra, NoteExtra, UsageExtra},
     remote::reach::Way,
 };
 use sepulkit_supervisor::{start::host_program, state::Version};
@@ -456,7 +456,18 @@ impl Witness {
 
     fn check(&self, turns: &HashMap<&str, &Turn>) {
         for (id, seen) in &self.turns {
-            assert_eq!(turns.get(&**id), Some(&seen), "turn {id} has changed");
+            let now = turns.get(&**id).map(|turn| (*turn).clone());
+            match without_looking(seen) {
+                None => assert_eq!(now.as_ref(), Some(seen), "turn {id} has changed"),
+                // What the host has found out after its end takes the place of its last note.
+                Some(rest) => {
+                    let now = now.map(|mut turn| {
+                        turn.response_parts.pop();
+                        turn
+                    });
+                    assert_eq!(now, Some(rest), "turn {id} has changed");
+                }
+            }
         }
         for ((turn, id), seen) in &self.calls {
             let now = turns
@@ -473,6 +484,18 @@ impl Witness {
 
 fn talks() -> impl Iterator<Item = Talk> {
     (0..SESSIONS).map(|number| Talk::named(&format!("kills-{number}")))
+}
+
+/// A turn without its last note, if that one says that the host is still looking at the files.
+fn without_looking(turn: &Turn) -> Option<Turn> {
+    let mut turn = turn.clone();
+    let Some(ResponsePart::SystemNotification(note)) = turn.response_parts.pop() else {
+        return None;
+    };
+    match extension::from_meta(note.meta.as_ref())? {
+        NoteExtra::Changes(summary) if summary.is_looking => Some(turn),
+        _ => None,
+    }
 }
 
 fn calls_of(parts: &[ResponsePart]) -> impl Iterator<Item = &ToolCallState> {

@@ -985,6 +985,7 @@ pub async fn follow(
                     Some(summary) => Some(changes::settled(link, summary).await),
                     None => None,
                 };
+                let changes = changes.filter(|changes| !changes.is_empty);
                 if progress.take_looking().is_some()
                     && let Some(changes) = &changes
                 {

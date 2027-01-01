@@ -22,6 +22,7 @@ pub fn summary(title: &str, note: &str) -> Summary {
         note: note.into(),
         tone: Tone::Quiet,
         is_looking: false,
+        is_empty: false,
         from: None,
         list: LIST.into(),
     }
@@ -119,6 +120,7 @@ pub fn all_kinds(chat: &mut Chat) {
     chat.command("cargo fmt", "", 0, 900);
     chat.outcome(&Summary {
         is_looking: true,
+        is_empty: false,
         list: "example:/nobody-knows-yet".into(),
         ..summary("Looking at what has changed", "")
     });
