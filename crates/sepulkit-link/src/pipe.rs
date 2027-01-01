@@ -97,20 +97,26 @@ impl Traffic {
     }
 }
 
+/// The clock that tests can stop.
+fn now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
 /// If nothing has happened yet, it's when this was made.
 #[derive(Clone, Debug)]
 pub struct Moment(Arc<(Instant, AtomicU64)>);
 
 impl Default for Moment {
     fn default() -> Self {
-        Self(Arc::new((Instant::now(), AtomicU64::new(0))))
+        Self(Arc::new((now(), AtomicU64::new(0))))
     }
 }
 
 impl Moment {
     pub fn note(&self) {
         let (start, last) = &*self.0;
-        let millis = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let time = now().saturating_duration_since(*start);
+        let millis = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
         last.store(millis, Ordering::Relaxed);
     }
 
@@ -192,7 +198,7 @@ pub async fn while_moving<T>(
     patience: Duration,
 ) -> io::Result<T> {
     let mut write = pin!(write);
-    let mut until = Instant::now() + patience;
+    let mut until = now() + patience;
     loop {
         if let Ok(done) = timeout_at(until.into(), &mut write).await {
             return done;
@@ -679,8 +685,9 @@ mod tests {
 
     use super::*;
 
-    /// Even one piece can take longer than anybody's patience.
-    #[tokio::test]
+    /// Even one piece can take longer than anybody's patience. The clock only goes on while everybody waits, so it
+    /// doesn't matter how busy the computer is.
+    #[tokio::test(start_paused = true)]
     async fn a_very_slow_line_only_takes_longer() {
         let (near, mut far) = tokio::io::duplex(8);
         let mut near = Counted::new(near);
@@ -695,18 +702,18 @@ mod tests {
             }
             far
         });
-        let start = Instant::now();
+        let start = now();
         let written = write_all(&mut near, &[1; 80], left, patience, |_| {});
         written.await.unwrap();
-        assert!(start.elapsed() > patience);
+        assert!(now() - start > patience);
 
         // Now nobody reads any more. If the other side still says something, that's different.
         let _far = slow.await.unwrap();
         for is_there in [true, false] {
-            let start = Instant::now();
+            let start = now();
             let talking = async {
                 let until = start + if is_there { patience * 3 } else { patience / 2 };
-                while Instant::now() < until {
+                while now() < until {
                     tokio::time::sleep(patience / 4).await;
                     traffic.arrivals.note();
                 }
@@ -714,7 +721,7 @@ mod tests {
             let written = write_all(&mut near, &[1; 80], || traffic.last(), patience, |_| {});
             let (written, ()) = tokio::join!(written, talking);
             assert_eq!(written.unwrap_err().kind(), io::ErrorKind::TimedOut);
-            assert_eq!(start.elapsed() > patience * 3, is_there);
+            assert_eq!(now() - start > patience * 3, is_there);
         }
     }
 
