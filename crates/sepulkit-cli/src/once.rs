@@ -46,8 +46,8 @@ pub const NO_KEYRING: &str = "This computer has no keyring for the token. Sepulk
 
 pub const DONE: u8 = 0;
 pub const NEEDS_APPROVAL: u8 = 3;
-const FAILED: u8 = 4;
-const STOPPED: u8 = 5;
+pub const FAILED: u8 = 4;
+pub const STOPPED: u8 = 5;
 pub const WAITING: u8 = 6;
 pub const INTERRUPTED: u8 = 130;
 
@@ -209,13 +209,14 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             session,
             call,
             list,
+            only_call,
         } => {
             // An agent doesn't have to name its own session. On other devices, it has none.
             let own = work::own_session().filter(|_| link.there().is_none());
             match (session, own.map(|own| Talk::new(&own))) {
                 (None, Some(own)) => list_calls(link, &own, json).await?,
                 (Some(id), Some(own)) if call.is_none() && !list && calls::is_end_of_id(&id) => {
-                    own_output(link, &own, &id, json).await?;
+                    own_output(link, &own, &id, only_call, json).await?;
                 }
                 (session, _) => {
                     // This asks which one if there's no name.
@@ -224,7 +225,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                         list_calls(link, &talk, json).await?;
                     } else {
                         let output = calls::output(link, &talk, call.as_deref()).await?;
-                        show_output(link, &talk, &output, json);
+                        show_output(link, &talk, &output, only_call, json)?;
                     }
                 }
             }
@@ -875,10 +876,15 @@ async fn list_calls(link: &mut Link, talk: &Talk, json: bool) -> Result<()> {
 }
 
 /// An agent wants to see a call of its own session again. But it could also mean another session.
-async fn own_output(link: &mut Link, own: &Talk, id: &str, json: bool) -> Result<()> {
+async fn own_output(
+    link: &mut Link,
+    own: &Talk,
+    id: &str,
+    only_call: bool,
+    json: bool,
+) -> Result<()> {
     if let Some(output) = calls::find_output(link, own, id).await? {
-        show_output(link, own, &output, json);
-        return Ok(());
+        return show_output(link, own, &output, only_call, json);
     }
     let problem = format!("This session has no call \"{id}\".");
     let talk = open(link, id).await.map_err(|other| {
@@ -892,8 +898,7 @@ async fn own_output(link: &mut Link, own: &Talk, id: &str, json: bool) -> Result
             "{problem} This is the last one of the session {session}."
         ));
     }
-    show_output(link, &talk, &output, json);
-    Ok(())
+    show_output(link, &talk, &output, only_call, json)
 }
 
 /// The same for an image. It can also be the ID of the call that has returned it. The list of calls only has that
@@ -912,9 +917,26 @@ async fn own_image(link: &mut Link, own: &Talk, id: &str) -> Result<Image> {
     }
 }
 
-fn show_output(link: &Link, talk: &Talk, output: &Output, json: bool) {
+fn show_output(
+    link: &Link,
+    talk: &Talk,
+    output: &Output,
+    only_call: bool,
+    json: bool,
+) -> Result<()> {
+    if only_call {
+        let call = output.call.as_deref();
+        let call =
+            call.ok_or("The host can't say what was called. Maybe it's an older version.")?;
+        match json {
+            true => print_json(&call),
+            false => print(&format!("{}\n", call.trim_end_matches('\n'))),
+        }
+        return Ok(());
+    }
     if json {
-        return print_json(&output.text);
+        print_json(&output.text);
+        return Ok(());
     }
     print(&output.text);
     if let Some(image) = output.image.as_deref().filter(|image| is_word(image)) {
@@ -929,6 +951,7 @@ fn show_output(link: &Link, talk: &Talk, output: &Output, json: bool) {
             "`{program} ask --attach {recording} 'QUESTION'` asks a model about the recording."
         ));
     }
+    Ok(())
 }
 
 async fn prompt_and_wait(

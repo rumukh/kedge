@@ -106,7 +106,7 @@ const LONGEST_TROUBLE: Duration = Duration::from_secs(5);
 
 /// The same for a host that takes the connection and then drops it, because that one is about to
 /// end, and on a busy computer the next one needs some time.
-const LONGEST_CHANGE: Duration = Duration::from_secs(30);
+const LONGEST_CHANGE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 
 /// After this long, the user should know why another device isn't there. The search goes on.
 const LONGEST_SEARCH: Duration = Duration::from_secs(3);
@@ -1370,18 +1370,23 @@ impl Driver {
 
     async fn connect_here(&mut self) -> Result<Connection, Problem> {
         let start = Instant::now();
+        let mut dropped = None;
         let mut pause = Duration::from_millis(10);
         loop {
             let problem = match self.try_connect_here().await {
                 Ok(connection) => return Ok(connection),
                 Err(problem) => problem,
             };
-            let patience = match problem.kind {
-                Kind::Dropped => LONGEST_CHANGE,
-                Kind::Unclear => LONGEST_TROUBLE,
-                Kind::Clear => return Err(problem),
+            let is_late = match problem.kind {
+                // If somebody has killed a host, the system can take a long time until it drops the connection, and the
+                // next one only comes after that.
+                Kind::Dropped => {
+                    dropped.get_or_insert_with(Instant::now).elapsed() > LONGEST_CHANGE
+                }
+                Kind::Unclear => start.elapsed() > LONGEST_TROUBLE,
+                Kind::Clear => true,
             };
-            if start.elapsed() > patience {
+            if is_late {
                 return Err(problem);
             }
             sleep(pause).await;
@@ -1857,6 +1862,9 @@ mod tests {
     /// How long the client waits for signs of life.
     const MOMENT: Duration = Duration::from_millis(100);
 
+    /// Nothing here takes this long, unless something is broken.
+    const PATIENCE: Duration = Duration::from_secs(60);
+
     impl Far {
         async fn new() -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1920,6 +1928,12 @@ mod tests {
         }
     }
 
+    /// On a busy computer, the user may hear first that it takes a while.
+    async fn until_connected(events: &mut UnboundedReceiver<Event>) {
+        let mut next = async || events.recv().await.expect("the client still runs");
+        while !matches!(next().await, Event::Connected { .. }) {}
+    }
+
     struct Line(Lines<ReadHalf<Stream>>, WriteHalf<Stream>);
 
     impl Line {
@@ -1958,7 +1972,7 @@ mod tests {
         /// Reads until the client closes the connection.
         async fn until_closed(&mut self) {
             let end = async { while self.0.next().await.is_ok_and(|line| line.is_some()) {} };
-            timeout(Duration::from_secs(5), end).await.unwrap();
+            timeout(PATIENCE, end).await.unwrap();
         }
 
         /// Answers the first message as a host that doesn't let this device in.
@@ -2076,7 +2090,7 @@ mod tests {
         }
         assert!(count <= 8, "{count} times");
         let mut line = far.accept().await;
-        let answered = timeout(Duration::from_secs(5), line.answer_until(asked));
+        let answered = timeout(PATIENCE, line.answer_until(asked));
         assert_eq!(answered.await.unwrap().unwrap(), json!({}));
     }
 
@@ -2088,7 +2102,7 @@ mod tests {
         let (_client, mut events) = far.client();
         let mut line = far.accept().await;
         line.answer().await;
-        assert!(matches!(events.recv().await, Some(Event::Connected { .. })));
+        until_connected(&mut events).await;
         // Others only work for a moment, again and again.
         let breaking = async {
             loop {
@@ -2102,7 +2116,7 @@ mod tests {
         let heard = async {
             tokio::select! { () = reasons => {}, () = breaking => {} }
         };
-        timeout(Duration::from_secs(20), heard).await.unwrap();
+        timeout(PATIENCE, heard).await.unwrap();
         let Far { listener, .. } = far;
         drop(listener);
         loop {
@@ -2115,8 +2129,7 @@ mod tests {
         }
 
         // It has only slept.
-        let is_back = async { matches!(events.recv().await, Some(Event::Connected { .. })) };
-        assert!(line.answer_until(is_back).await);
+        line.answer_until(until_connected(&mut events)).await;
     }
 
     /// A long message was stuck on its way. When it goes on, it can still take minutes until all of it
@@ -2127,7 +2140,7 @@ mod tests {
         let (_client, mut events) = far.client();
         let mut line = far.accept().await;
         line.answer().await;
-        assert!(matches!(events.recv().await, Some(Event::Connected { .. })));
+        until_connected(&mut events).await;
         let Far { listener, .. } = far;
         drop(listener);
         line.say("{ ").await;
@@ -2138,38 +2151,35 @@ mod tests {
                 sleep(MOMENT / 2).await;
             }
         };
-        let is_back =
-            async { while !matches!(events.recv().await, Some(Event::Connected { .. })) {} };
         let heard = async {
-            tokio::select! { () = is_back => {}, () = going_on => {} }
+            tokio::select! { () = until_connected(&mut events) => {}, () = going_on => {} }
         };
-        timeout(Duration::from_secs(10), heard).await.unwrap();
+        timeout(PATIENCE, heard).await.unwrap();
     }
 
     /// With the usual patience, everybody would wait here for longer than the test does.
     #[tokio::test]
     async fn a_new_network_is_used_at_once() {
         const LONG: Duration = Duration::from_secs(3_600);
-        let at_once = Duration::from_secs(5);
         let far = Far::new().await;
         let (client, mut events) = far.client_with(LONG);
         let mut first = far.accept().await;
         first.answer().await;
-        assert!(matches!(events.recv().await, Some(Event::Connected { .. })));
+        until_connected(&mut events).await;
 
         // It still works, so it stays. Several reports of the same change are one.
         for _ in 0..5 {
             client.look_again();
         }
         let ask = client.request::<Value>("listSessions", json!({}));
-        let answered = timeout(at_once, first.answer_until(ask)).await;
+        let answered = timeout(PATIENCE, first.answer_until(ask)).await;
         assert_eq!(answered.unwrap().unwrap(), json!({}));
 
         // Nobody hears this one any more.
         client.look_again();
-        let mut second = timeout(at_once, far.accept()).await.unwrap();
+        let mut second = timeout(PATIENCE, far.accept()).await.unwrap();
         let ask = client.request::<Value>("listSessions", json!({}));
-        let answered = timeout(at_once, second.answer_until(ask)).await;
+        let answered = timeout(PATIENCE, second.answer_until(ask)).await;
         assert_eq!(answered.unwrap().unwrap(), json!({}));
         drop(first);
     }
@@ -2182,7 +2192,7 @@ mod tests {
         let (client, mut events) = far.client_with(Duration::from_secs(3_600));
         let mut first = far.accept().await;
         first.answer().await;
-        assert!(matches!(events.recv().await, Some(Event::Connected { .. })));
+        until_connected(&mut events).await;
 
         let ask = |client: &Client| {
             let client = client.clone();
@@ -2206,7 +2216,7 @@ mod tests {
         client.pause(false);
         let mut second = far.accept().await;
         second.answer().await;
-        assert!(matches!(events.recv().await, Some(Event::Connected { .. })));
+        until_connected(&mut events).await;
         second.answer_until(asked).await.unwrap().unwrap();
 
         // Without a connection, nothing is worth a search.
@@ -2236,7 +2246,7 @@ mod tests {
         far.accept().await;
         // The next pause would have been four seconds long.
         let time = start.elapsed();
-        assert!(time < Duration::from_secs(2), "{time:?}");
+        assert!(time < Duration::from_millis(3_500), "{time:?}");
     }
 
     /// The answer got lost, and another host has started. By now, somebody else may have taken back
@@ -2288,7 +2298,7 @@ mod tests {
             tokio::spawn(async move { client.request_now::<Value>("now", json!({})).await })
         };
         let end_of = async |asked: JoinHandle<Result<Value, Failure>>| {
-            let known = timeout(Duration::from_secs(20), asked).await;
+            let known = timeout(PATIENCE, asked).await;
             known.expect("nobody hears of it").unwrap().unwrap_err()
         };
         assert!(matches!(end_of(ask_now()).await, Failure::Away));
@@ -2296,7 +2306,7 @@ mod tests {
         let host = Uuid::now_v7();
         let mut first = far.accept().await;
         first.say_hello(host).await;
-        while !matches!(events.recv().await, Some(Event::Connected { .. })) {}
+        until_connected(&mut events).await;
         let hears = async |line: &mut Line| loop {
             let message = line.hear().await;
             let method = message["method"].as_str().unwrap_or_default();
@@ -2364,7 +2374,7 @@ mod tests {
         let other = tokio::spawn(ask);
         while line.hear().await["method"] != "listSessions" {}
         drop(line);
-        let stopped = timeout(Duration::from_secs(20), stopping).await;
+        let stopped = timeout(PATIENCE, stopping).await;
         assert!(stopped.expect("nobody answers").unwrap());
         assert!(!other.is_finished(), "the next host can still do this");
     }
@@ -2387,6 +2397,28 @@ mod tests {
         assert!(!stopping.is_finished());
     }
 
+    /// Somebody has killed the host, and the system isn't done with it yet.
+    #[tokio::test]
+    async fn the_next_host_gets_its_time_after_a_slow_end() {
+        let folder = tempfile::tempdir().unwrap();
+        let place = Place::new(folder.path()).unwrap();
+        let mut listener = pipe::Listener::bind(&place.pipe).await.unwrap();
+        let (_client, mut events) = Client::start(Options {
+            to: Target::Here { place, host: None },
+            name: "a test".into(),
+            version: "1".into(),
+            patience: Patience::HERE,
+        });
+        let dying = listener.accept().await.unwrap();
+        sleep(LONGEST_CHANGE * 2).await;
+        drop(dying);
+        let (read, write) = tokio::io::split(listener.accept().await.unwrap());
+        let mut next = Line(Lines::new(read, LONGEST_REQUEST), write);
+        next.say_hello(Uuid::now_v7()).await;
+        let first = events.recv().await;
+        assert!(matches!(first, Some(Event::Connected { .. })), "{first:?}");
+    }
+
     /// The host keeps the connection busy, but never says anything.
     #[tokio::test]
     async fn nobody_waits_for_a_host_without_a_reason() {
@@ -2396,7 +2428,7 @@ mod tests {
         line.hear().await;
         line.say("{ ").await;
         drop(client);
-        let rest = timeout(Duration::from_secs(5), line.0.next()).await;
+        let rest = timeout(PATIENCE, line.0.next()).await;
         assert!(!matches!(rest.unwrap(), Ok(Some(_))), "it's over");
     }
 

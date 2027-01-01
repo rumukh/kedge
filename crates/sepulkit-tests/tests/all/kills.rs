@@ -379,7 +379,7 @@ impl World {
 }
 
 /// The network was bad for longer than anybody wants to wait for the first connection.
-fn is_unreachable(text: &str) -> bool {
+pub fn is_unreachable(text: &str) -> bool {
     let reasons = [
         "Can't reach server.",
         "The other device hasn't answered yet.",
@@ -456,18 +456,8 @@ impl Witness {
 
     fn check(&self, turns: &HashMap<&str, &Turn>) {
         for (id, seen) in &self.turns {
-            let now = turns.get(&**id).map(|turn| (*turn).clone());
-            match without_looking(seen) {
-                None => assert_eq!(now.as_ref(), Some(seen), "turn {id} has changed"),
-                // What the host has found out after its end takes the place of its last note.
-                Some(rest) => {
-                    let now = now.map(|mut turn| {
-                        turn.response_parts.pop();
-                        turn
-                    });
-                    assert_eq!(now, Some(rest), "turn {id} has changed");
-                }
-            }
+            let now = turns.get(&**id).map(|turn| with_old_notes(turn, seen));
+            assert_eq!(now.as_ref(), Some(seen), "turn {id} has changed");
         }
         for ((turn, id), seen) in &self.calls {
             let now = turns
@@ -486,14 +476,26 @@ fn talks() -> impl Iterator<Item = Talk> {
     (0..SESSIONS).map(|number| Talk::named(&format!("kills-{number}")))
 }
 
-/// A turn without its last note, if that one says that the host is still looking at the files.
-fn without_looking(turn: &Turn) -> Option<Turn> {
+/// When a turn ends, the host may still be looking at the files. What it finds out takes the place of the note about
+/// that, but clients that were there only see it when they open the session again. So here, `turn` gets those notes back.
+/// There can be several, because a turn can go on after a failure.
+fn with_old_notes(turn: &Turn, seen: &Turn) -> Turn {
     let mut turn = turn.clone();
-    let Some(ResponsePart::SystemNotification(note)) = turn.response_parts.pop() else {
+    for (now, seen) in turn.response_parts.iter_mut().zip(&seen.response_parts) {
+        if is_looking(seen) == Some(true) && is_looking(now).is_some() {
+            now.clone_from(seen);
+        }
+    }
+    turn
+}
+
+/// `None` if this isn't about what has changed.
+fn is_looking(part: &ResponsePart) -> Option<bool> {
+    let ResponsePart::SystemNotification(note) = part else {
         return None;
     };
     match extension::from_meta(note.meta.as_ref())? {
-        NoteExtra::Changes(summary) if summary.is_looking => Some(turn),
+        NoteExtra::Changes(summary) => Some(summary.is_looking),
         _ => None,
     }
 }

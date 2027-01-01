@@ -150,20 +150,17 @@ fn close_by(path: &str, place: &Workplace) -> Option<String> {
     let whole = paths::absolute(&place.folder, path);
     let name = Path::new(whole.file_name()?);
     let shell = place.shell_folder.as_ref().unwrap_or(&place.folder);
-    let in_temporary = match usual_temporary().filter(|usual| paths::is_in(&whole, usual)) {
-        Some(usual) => whole
-            .components()
-            .skip(usual.components().count())
-            .collect(),
-        None => name.to_owned(),
-    };
-    let others = [
+    let mut others = vec![
         // For the shell, `src/a.rs` starts there.
         paths::absolute(shell, path),
         shell.join(name),
         place.scratch.join(name),
-        place.temporary.join(in_temporary),
+        place.temporary.join(name),
     ];
+    if let Some(usual) = usual_temporary().filter(|usual| paths::is_in(&whole, usual)) {
+        let below = whole.components().skip(usual.components().count());
+        others.push(place.temporary.join(below.collect::<PathBuf>()));
+    }
     let others = others.iter().filter_map(|it| std::path::absolute(it).ok());
     // Nobody looks at another computer only for this.
     let is_there = |it: &PathBuf| why_ask(it, place).is_none() && it.is_file();

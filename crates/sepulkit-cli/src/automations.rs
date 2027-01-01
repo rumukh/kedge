@@ -36,7 +36,7 @@ use crate::{
     allow_all,
     args::{AutomationCommand, AutomationHow},
     link::{Link, Result, Talk},
-    once::{DONE, follow as follow_turn, line, print_json, read_prompt},
+    once::{DONE, FAILED, STOPPED, follow as follow_turn, line, print_json, read_prompt},
     screen::Script,
     transcript::Progress,
     work::{self, ago, is_agent, own_call, own_session, own_work, short_id},
@@ -45,6 +45,9 @@ use crate::{
 /// How long to wait for the list of all automations if somebody wants something else. If the host can't read them,
 /// this mustn't hold anybody up.
 const LONGEST_LOOK: Duration = Duration::from_secs(2);
+
+/// The same for the end of a run. The host saves that before it tells anybody, and a disk can be busy.
+const LONGEST_END: Duration = Duration::from_secs(30);
 
 pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -> Result<u8> {
     match what.unwrap_or(AutomationCommand::List) {
@@ -509,7 +512,22 @@ async fn run_now(link: &mut Link, name: &str, no_wait: bool, json: bool) -> Resu
     }
     link.open(&talk, 1).await?;
     let turn = extra.turn;
-    follow_turn(link, &talk, Some(&turn), false, Progress::of(&turn), json).await
+    let code = follow_turn(link, &talk, Some(&turn), false, Progress::of(&turn), json).await?;
+    if matches!(code, DONE | FAILED | STOPPED) {
+        // The automation hears of it after the others. Whoever lets it run again right after this shouldn't be told that
+        // it's still at work.
+        let has_settled = |mirror: &Mirror| {
+            let entries = &mirror.automations.as_ref()?.entries;
+            let mut runs = entries.iter().flat_map(|it| &it.runs);
+            let run = runs.find(|run| run.resource == begun.resource);
+            let is_at_work = |it: &AutomationRunSummary| {
+                ended_at(it).is_none() && RunExtra::of(it).waits.is_none()
+            };
+            (!run.is_some_and(is_at_work)).then_some(())
+        };
+        let _ = timeout(LONGEST_END, link.until(has_settled)).await;
+    }
+    Ok(code)
 }
 
 /// What has come of a change. If its place is new, `is_here` says whether that's the session of the

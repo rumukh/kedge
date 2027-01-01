@@ -240,7 +240,7 @@ fn saved(rig: &Rig, id: &str) -> Option<serde_json::Value> {
 }
 
 /// Nothing about automations can be saved from now on, until this folder is gone.
-async fn block_saving(rig: &Rig) -> PathBuf {
+pub async fn block_saving(rig: &Rig) -> PathBuf {
     let in_the_way = rig.place.folder.join("automations.new");
     // Maybe it's just being written.
     let blocked = || async { fs::create_dir(&in_the_way).ok() };

@@ -443,7 +443,10 @@ jobs:
         working-directory: android
         env:
           NUMBER: ${{ needs.number.outputs.number }}
-        run: ./gradlew --console=plain "-PappVersion=$NUMBER" :app:assembleRelease
+        # There's no cache, so everything comes from the network. Once, no source had one of the plugins for a moment.
+        run: |
+          build() { ./gradlew --console=plain "-PappVersion=$NUMBER" :app:assembleRelease; }
+          build || { sleep 60; build; } || { sleep 180; build; }
       # Only a tag gets the real key. So this shows with another one that signing works, and that
       # nobody can publish the app with a wrong key.
       - name: Try out how it's signed
