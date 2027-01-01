@@ -9,8 +9,8 @@ use sepulkit_core::{
     },
     id::{GrantId, PromptId, RequestId, SessionId},
     message::{
-        AssistantMessage, AssistantPart, Author, Cost, CostUnit, Message, Part, StopReason,
-        ToolCall, Usage, UserMessage,
+        AssistantMessage, AssistantPart, Author, Cost, Message, Part, StopReason, ToolCall, Usage,
+        UserMessage,
     },
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
@@ -236,25 +236,22 @@ fn what_was_said_is_read_from_any_place_on() {
     assert_eq!((starts("2001"), starts("")), (None, None));
 }
 
-/// The sum of what's known and an estimate is an estimate.
+/// The sum of what's known and an estimate is an estimate. And it still says what was paid in dollars.
 #[test]
-fn an_estimated_cost_stays_one() {
+fn the_sum_says_what_its_parts_were() {
     let folder = temporary_folder();
     let store = open(folder.path());
     let mut session = store.create(new_session(1), setup(), NOW).unwrap();
     session.handle(NOW, Input::Release).unwrap();
-    for (number, is_estimate, expected) in [
-        (1, false, (500, false)),
-        (2, true, (1_000, true)),
-        (3, false, (1_500, true)),
-    ] {
+    let known = Cost::credits(500);
+    let estimate = Cost {
+        is_estimate: true,
+        ..known
+    };
+    let mut expected = Cost::credits(0);
+    for (number, cost) in (1..).zip([known, Cost::dollars(0.02), estimate, known]) {
         let output = session.handle(NOW, prompt(number, "go")).unwrap();
         let (request, _) = the_request(&output);
-        let cost = Cost {
-            nanos: 500,
-            unit: CostUnit::CopilotAiCredit,
-            is_estimate,
-        };
         let reply = AssistantMessage {
             model: "m".into(),
             parts: say("Done."),
@@ -270,8 +267,8 @@ fn an_estimated_cost_stays_one() {
             .handle(NOW, Input::Reply { request, event })
             .unwrap();
         let reader = store.read(session_id(1)).unwrap();
-        let all = reader.cost().unwrap().unwrap().all;
-        assert_eq!((all.nanos, all.is_estimate), expected);
+        expected = expected + cost;
+        assert_eq!(reader.cost().unwrap().unwrap().all, expected);
         assert_eq!(reader.heads(None, 1).unwrap()[0].usage.cost, Some(cost));
     }
 }
@@ -279,16 +276,15 @@ fn an_estimated_cost_stays_one() {
 /// Nobody has done anything, so nothing changes but what the session has cost.
 #[test]
 fn keeping_a_conversation_in_the_cache_only_costs_something() {
-    let credits = |nanos| Cost {
-        nanos,
-        unit: CostUnit::CopilotAiCredit,
-        is_estimate: false,
+    let dollars = |nanos| Cost {
+        in_dollars: nanos,
+        ..Cost::credits(nanos)
     };
     let used = |nanos| Usage {
         input: 60_000,
         cache_read: 60_000,
         output: 1,
-        cost: Some(credits(nanos)),
+        cost: Some(dollars(nanos)),
         ..Usage::default()
     };
     let folder = temporary_folder();
@@ -324,8 +320,8 @@ fn keeping_a_conversation_in_the_cache_only_costs_something() {
         (reader.heads(None, 9).unwrap(), turn(1), turn(2))
     };
     let spent = |all, kept| Spent {
-        all: credits(all),
-        kept: (kept > 0).then(|| credits(kept)),
+        all: dollars(all),
+        kept: (kept > 0).then(|| dollars(kept)),
     };
     let cost = || store.read(session_id(1)).unwrap().cost().unwrap();
     assert_eq!(cost(), Some(spent(500, 0)));
@@ -380,18 +376,13 @@ fn keeping_a_conversation_in_the_cache_only_costs_something() {
     assert_eq!(cost(), Some(spent(1_557, 57)));
     let (heads, ..) = look();
     let own: Vec<_> = heads.iter().map(|head| head.usage.cost).collect();
-    assert_eq!(own, [Some(credits(500)), Some(credits(1_000))]);
+    assert_eq!(own, [Some(dollars(500)), Some(dollars(1_000))]);
 }
 
 /// It counts for the turn, also if that's over. Nobody has done anything then, so the session stays where it
 /// is in the list.
 #[test]
 fn what_a_command_has_asked_counts_for_its_turn() {
-    let credits = |nanos| Cost {
-        nanos,
-        unit: CostUnit::CopilotAiCredit,
-        is_estimate: false,
-    };
     let folder = temporary_folder();
     let store = open(folder.path());
     let mut session = create(&store, 1);
@@ -402,7 +393,7 @@ fn what_a_command_has_asked_counts_for_its_turn() {
     let spend = |session: &mut Session, now, nanos| {
         let (call, model) = (Some(work.call), "gpt-6.3-astra".into());
         let usage = Usage {
-            cost: Some(credits(nanos)),
+            cost: Some(Cost::credits(nanos)),
             ..Usage::default()
         };
         let input = Input::Spent { call, model, usage };
@@ -413,7 +404,7 @@ fn what_a_command_has_asked_counts_for_its_turn() {
         });
         shown.collect::<Vec<_>>()
     };
-    assert_eq!(spend(&mut session, NOW, 20), [credits(20)]);
+    assert_eq!(spend(&mut session, NOW, 20), [Cost::credits(20)]);
     let output = end(&mut session, &work, "a bell");
     let (request, _) = the_request(&output);
     answer(&mut session, request, say("It's a bell."));
@@ -424,9 +415,9 @@ fn what_a_command_has_asked_counts_for_its_turn() {
     assert_eq!(*session.info(), info);
     let reader = store.read(session_id(1)).unwrap();
     let all = reader.cost().unwrap().unwrap();
-    assert_eq!((all.all, all.kept), (credits(23), None));
+    assert_eq!((all.all, all.kept), (Cost::credits(23), None));
     let head = reader.heads(None, 1).unwrap().remove(0);
-    assert_eq!(head.usage.cost, Some(credits(23)));
+    assert_eq!(head.usage.cost, Some(Cost::credits(23)));
     let turn = reader.turn(prompt_id(1)).unwrap().unwrap();
     assert_eq!(turn.head, head);
 }
@@ -464,11 +455,7 @@ fn what_keeps_a_helper_in_the_cache_counts_for_its_turn() {
     answer(&mut session, last, say("Done."));
 
     let info = session.info().clone();
-    let cost = Cost {
-        nanos: 7,
-        unit: CostUnit::CopilotAiCredit,
-        is_estimate: false,
-    };
+    let cost = Cost::credits(7);
     let result = Ok(Usage {
         input: 100,
         cache_read: 100,

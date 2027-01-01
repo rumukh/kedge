@@ -9,6 +9,8 @@ mod messages;
 mod parts;
 mod responses;
 #[cfg(test)]
+mod same_bytes;
+#[cfg(test)]
 mod simulation;
 mod thoughts;
 
@@ -16,7 +18,7 @@ use std::sync::Arc;
 
 pub(crate) use history::Files;
 use sepulkit_core::{
-    message::{AssistantMessage, Cost, CostUnit, Usage},
+    message::{AssistantMessage, Cost, Usage},
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     tool::ToolSpec,
 };
@@ -38,9 +40,8 @@ pub enum Api {
 }
 
 impl Api {
-    /// Marks the replies that came over this API, see
-    /// [`NativeReply::api`](sepulkit_core::message::NativeReply::api). It's stored with them, so it
-    /// must never change.
+    /// A part of what marks the replies that came over this API, see [`Model::mark`]. It's stored with
+    /// them, so it must never change.
     pub fn name(self) -> &'static str {
         match self {
             Self::Messages => "anthropic-messages",
@@ -223,14 +224,10 @@ pub(crate) fn reader(
     tools: &Arc<[ToolSpec]>,
     thoughts: Thoughts,
 ) -> Box<dyn ReadReply> {
-    let (id, keeps_thoughts) = (model.info.id.clone(), model.keeps_thoughts);
     match model.endpoint.api {
-        Api::Messages => {
-            let tools = tools.clone();
-            Box::new(messages::Reader::new(id, tools, thoughts, keeps_thoughts))
-        }
-        Api::Responses => Box::new(responses::Reader::new(id, thoughts, keeps_thoughts)),
-        Api::ChatCompletions => Box::new(chat::Reader::new(id)),
+        Api::Messages => Box::new(messages::Reader::new(model, tools.clone(), thoughts)),
+        Api::Responses => Box::new(responses::Reader::new(model, thoughts)),
+        Api::ChatCompletions => Box::new(chat::Reader::new(model)),
     }
 }
 
@@ -266,11 +263,7 @@ struct Bill {
 
 impl Bill {
     fn cost(&self) -> Cost {
-        Cost {
-            nanos: self.total_nano_aiu.max(0.0) as u64,
-            unit: CostUnit::CopilotAiCredit,
-            is_estimate: false,
-        }
+        Cost::credits(self.total_nano_aiu.max(0.0) as u64)
     }
 }
 

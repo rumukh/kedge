@@ -16,7 +16,7 @@ use serde_json::{
 };
 
 use super::{
-    Api, Bill, Input, Progress, ReadReply, Sorted,
+    Bill, Input, Progress, ReadReply, Sorted,
     effort::Efforts,
     half_known,
     history::{Entry, FileUrl, Piece, entries, note},
@@ -25,7 +25,7 @@ use super::{
     sealed_tokens,
     thoughts::{Thoughts, Transformation},
 };
-use crate::error::Complaint;
+use crate::{access::Model, error::Complaint};
 
 #[derive(Serialize)]
 struct Body<'a> {
@@ -197,7 +197,7 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
     for part in [shared, own] {
         if !part.trim().is_empty() {
             // Not in `instructions`: from GPT-6.2 on, those come after the input and are never cached.
-            items.extend(say("developer", vec![Content::text(part)]));
+            items.extend(say(input.model.system_role, vec![Content::text(part)]));
         }
     }
     let mut entries = entries(input, &efforts).into_iter().peekable();
@@ -268,7 +268,7 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
         strict: false,
     });
     serde_json::to_vec(&Body {
-        model: &request.model,
+        model: &input.model.name_there,
         stream: true,
         store: false,
         include: ["reasoning.encrypted_content"],
@@ -398,8 +398,10 @@ struct Sealed<'a> {
 
 pub(super) struct Reader {
     model: String,
+    /// See [`Model::mark`].
+    mark: String,
     thoughts: Thoughts,
-    /// See [`Model::keeps_thoughts`](crate::Model::keeps_thoughts).
+    /// See [`Model::keeps_thoughts`].
     keeps_thoughts: bool,
     begun: BTreeSet<u64>,
     /// The complete items as they came.
@@ -419,11 +421,12 @@ pub(super) struct Reader {
 }
 
 impl Reader {
-    pub fn new(model: String, thoughts: Thoughts, keeps_thoughts: bool) -> Self {
+    pub fn new(model: &Model, thoughts: Thoughts) -> Self {
         Self {
-            model,
+            model: model.info.id.clone(),
+            mark: model.mark(),
             thoughts,
-            keeps_thoughts,
+            keeps_thoughts: model.keeps_thoughts,
             begun: BTreeSet::new(),
             items: BTreeMap::new(),
             has_content: false,
@@ -620,7 +623,7 @@ impl ReadReply for Reader {
         AssistantMessage {
             model: self.model,
             parts,
-            native: native(items.into_values()),
+            native: native(self.mark, items.into_values()),
             stop: self.stop.unwrap_or(StopReason::EndTurn),
             // Copilot sometimes sends none if the output limit was reached.
             usage: self.usage.map(|usage| {
@@ -651,7 +654,8 @@ impl ReadReply for Reader {
         self.parts.back_to_mark();
         let items: Vec<_> = self.items.into_values().take(self.complete.0).collect();
         // Grok adds nothing to a thought.
-        let (more, for_each) = match self.model.starts_with("grok") {
+        let name = self.model.rsplit('/').next();
+        let (more, for_each) = match name.is_some_and(|name| name.starts_with("grok")) {
             true => (0, 3.6),
             false => (7_200, 19.5),
         };
@@ -664,18 +668,18 @@ impl ReadReply for Reader {
         AssistantMessage {
             model: self.model,
             parts: self.parts.finish(&mut Vec::new()),
-            native: native(items),
+            native: native(self.mark, items),
             stop: StopReason::made_way(),
             usage: Some(half_known(None, output)),
         }
     }
 }
 
-fn native(items: impl IntoIterator<Item = Box<RawValue>>) -> Option<NativeReply> {
+fn native(mark: String, items: impl IntoIterator<Item = Box<RawValue>>) -> Option<NativeReply> {
     let items: Vec<_> = items.into_iter().collect();
     let body = to_raw_value(&items).ok()?;
     Some(NativeReply {
-        api: Api::Responses.name().into(),
+        api: mark,
         body: body.into(),
     })
 }

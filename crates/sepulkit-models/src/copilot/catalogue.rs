@@ -1,7 +1,7 @@
 //! Copilot's model list.
 
 use sepulkit_core::{
-    message::{Cost, CostUnit},
+    message::Cost,
     model::{CachePrices, ModelError, ModelErrorKind, ModelInfo, PriceStep},
 };
 use serde::Deserialize;
@@ -119,20 +119,13 @@ impl Prices {
 
     fn of_token(&self, price: f64) -> Option<Cost> {
         let size = self.batch_size.filter(|size| *size > 0.0)?;
-        Some(Cost {
-            nanos: (price * 1e9 / size).round() as u64,
-            unit: CostUnit::CopilotAiCredit,
-            is_estimate: false,
-        })
+        Some(Cost::credits((price * 1e9 / size).round() as u64))
     }
 }
 
 /// How much more a token costs that the server doesn't find in its cache.
 fn of_forgetting(prices: CachePrices) -> Cost {
-    Cost {
-        nanos: prices.forgotten.nanos - prices.found.nanos,
-        ..prices.found
-    }
+    prices.forgotten.saturating_sub(prices.found)
 }
 
 fn prices(model: &str, billing: Value) -> Option<Prices> {
@@ -296,7 +289,10 @@ impl Candidate {
         };
         let has_cache_options = has_cache_options(&self.info.id);
         Ok(Model {
+            name_there: self.info.id.clone(),
+            origin: None,
             endpoint: Endpoint::new(api, &endpoint.base_url, headers, secrets)?,
+            system_role: "developer",
             adaptive_thinking: adaptive_thinking.is_some_and(|support| support != "unsupported"),
             can_change_effort: can_change_effort(&self.info.id),
             has_cache_options,

@@ -486,7 +486,11 @@ impl Preferences {
 
     fn account(&self, cx: &mut Context<Self>) -> Div {
         let about = self.hosts.read(cx).here().about.as_ref();
-        let sign_in = about.map(|about| about.sign_in.clone());
+        let sign_in = about.map(|about| match &about.sign_in {
+            // The host only finds that out for those who need it.
+            SignIn::Unknown if !about.sources.is_empty() => SignIn::SignedOut { problem: None },
+            sign_in => sign_in.clone(),
+        });
         let (text, is_signed_in, has_own) = match sign_in {
             Some(SignIn::SignedIn { account, through }) => {
                 let account = account.unwrap_or_else(|| "Signed in".into());

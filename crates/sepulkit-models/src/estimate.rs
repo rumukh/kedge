@@ -42,14 +42,13 @@ fn cost(usage: &Usage, model: &Model, short_cache: bool) -> Option<Cost> {
     let step = model.info.price_step;
     let step = step.filter(|step| usage.input > step.tokens);
     let (more_in, more_out) = step.map_or((1.0, 1.0), |step| (step.input, step.output));
-    let of = |tokens: u64, price: Cost, times: f64| tokens as f64 * price.nanos as f64 * times;
+    let of = |tokens: u64, price: Cost, times: f64| price.times(tokens as f64 * times);
     let new = usage.input.saturating_sub(usage.cache_read);
-    let nanos = of(usage.cache_read, input.found, more_in)
+    let cost = of(usage.cache_read, input.found, more_in)
         + of(new, written, more_in)
         + of(usage.output, output, more_out);
     Some(Cost {
-        nanos: nanos as u64,
         is_estimate: true,
-        ..output
+        ..cost
     })
 }
