@@ -59,7 +59,7 @@ use crate::{
     settings::{Memory, Remembered, Settings},
     shared::{About, Root},
     sign_in::{Account, SignedIn, User},
-    sources::{NotSignedIn, Source, Sources},
+    sources::{Nobody, Source, Sources},
     updates::Updates,
     web::{MOST_PAGES, Search},
 };
@@ -390,8 +390,7 @@ impl Host {
     ) -> Result<ModelChoice, Fault> {
         let source = self.sources.of(&selection.id);
         let memory = self.wait_for_models([source], |memory| {
-            let is_known = !memory.models_of(source.id.as_deref()).is_empty();
-            is_known.then_some(memory)
+            memory.knows_source_of(&selection.id).then_some(memory)
         })?;
         let long_context = long_context.or(memory.long_context());
         let known = memory.models_of(source.id.as_deref());
@@ -447,9 +446,12 @@ impl Host {
     /// Who answers for this model.
     pub fn provider_of(&self, model: &str) -> Arc<dyn ModelProvider> {
         let source = self.sources.of(model);
-        match source.is_copilot() && !self.wants_copilot() {
-            true => Arc::new(NotSignedIn),
-            false => source.models.clone(),
+        if self.remembered.get().has_lost_source_of(model) {
+            Arc::new(Nobody::instead_of(model))
+        } else if source.is_copilot() && !self.wants_copilot() {
+            Arc::new(Nobody::without_sign_in())
+        } else {
+            source.models.clone()
         }
     }
 
@@ -534,16 +536,12 @@ impl Host {
         loop {
             let asked = source.is_asked();
             if source.is_copilot() && !self.wants_copilot() {
-                if !self.remembered.get().models.is_empty() {
-                    self.remember_models(&source, Vec::new()).await;
-                }
                 source.has_answered(asked, Some(SIGN_IN_FIRST.into()));
                 self.show_sources();
                 source.ask.notified().await;
                 continue;
             }
             let sign_in = self.sign_in_number();
-            let mut needs_sign_in = false;
             self.show_sources();
             let (problem, pause) = match source.models.models().await {
                 Ok(models) => {
@@ -556,7 +554,9 @@ impl Host {
                     tracing::warn!(from = source.name, %error, "couldn't get the list of models");
                     match error.kind {
                         ModelErrorKind::SignInNeeded => {
-                            needs_sign_in = true;
+                            if self.forgets_copilot().await {
+                                continue;
+                            }
                             if self.about.get().sign_in != SignIn::Unknown {
                                 self.sign_in_has_ended(sign_in, &error.message);
                             }
@@ -582,9 +582,6 @@ impl Host {
             if source.is_copilot() {
                 // Only now, because both need GitHub's runtime, and the models are more urgent.
                 self.find_account().await;
-                if needs_sign_in && self.only_had_copilot().await {
-                    continue;
-                }
             }
             tokio::select! {
                 () = tokio::time::sleep(pause) => {}
@@ -628,15 +625,15 @@ impl Host {
         }
     }
 
-    /// Whether the user had Copilot in an earlier version and has signed out there, before there was anything
-    /// else. Its models were still in the list then, so the host had to look first.
-    async fn only_had_copilot(self: &Arc<Self>) -> bool {
-        let is_signed_out = self.about.get().sign_in == SignIn::SignedOut { problem: None };
-        let has_said_so = self.remembered.get().wants_copilot.is_some();
-        if !self.sources.has_others() || !is_signed_out || has_said_so {
+    /// GitHub only answers after a sign-in. If the user has signed out, maybe before there was any other source,
+    /// Copilot's models are only left in the list from that time. So they go.
+    async fn forgets_copilot(self: &Arc<Self>) -> bool {
+        let is_wanted = !self.sources.has_others() || self.remembered.get().wants_copilot;
+        if is_wanted || !matches!(self.account.find().await, Ok(None)) {
             return false;
         }
-        self.remember_copilot(false).await;
+        let copilot = self.sources.copilot();
+        self.remember_models(copilot, Vec::new()).await;
         !self.wants_copilot()
     }
 
@@ -695,7 +692,7 @@ impl Host {
     // Signing in.
 
     /// Finds out who's signed in, unless that's known.
-    async fn find_account(&self) {
+    async fn find_account(self: &Arc<Self>) {
         let is_unknown = || self.about.get().sign_in == SignIn::Unknown;
         if is_unknown() {
             let sign_in = self.ask_who_is_signed_in().await;
@@ -706,9 +703,12 @@ impl Host {
         }
     }
 
-    async fn ask_who_is_signed_in(&self) -> SignIn {
+    async fn ask_who_is_signed_in(self: &Arc<Self>) -> SignIn {
         match self.account.find().await {
-            Ok(Some(who)) => signed_in(who),
+            Ok(Some(who)) => {
+                self.remember_copilot(true).await;
+                signed_in(who)
+            }
             Ok(None) => SignIn::SignedOut { problem: None },
             Err(problem) => {
                 be_silent_if_ending();
@@ -782,12 +782,21 @@ impl Host {
             signing_in.end().await;
         }
         let signed_out = self.account.sign_out().await;
+        if signed_out == Ok(true) {
+            self.remember_copilot(false).await;
+        }
         if signed_out == Ok(false) && !had_begun {
-            // Nothing has changed. Asking again could take long, see `Parts::first_use`.
+            // Nothing has changed. Asking again could take long, see `Parts::first_use`. But if the sign-in of
+            // another program has ended, they've just said that they don't need it any more.
+            let is_signed_in = matches!(self.about.get().sign_in, SignIn::SignedIn { .. });
+            if self.sources.has_others() && !is_signed_in {
+                self.remember_copilot(false).await;
+                self.sources.copilot().ask.notify_one();
+            }
             return Ok(());
         }
         // Also after a failure, because the attempt has ended.
-        self.look_who_is_signed_in(signed_out == Ok(true)).await;
+        self.look_who_is_signed_in().await;
         signed_out.map(drop).map_err(Fault::internal)
     }
 
@@ -804,17 +813,17 @@ impl Host {
         // Nobody has to wait for that.
         let host = self.clone();
         self.work
-            .spawn(async move { host.look_who_is_signed_in(false).await });
+            .spawn(async move { host.look_who_is_signed_in().await });
         true
     }
 
-    /// After an attempt to sign in has ended, or somebody has signed out.
-    async fn look_who_is_signed_in(self: &Arc<Self>, has_signed_out: bool) {
-        let sign_in = self.ask_who_is_signed_in().await;
-        // Otherwise, the sign-in of another program counts again.
-        if has_signed_out && sign_in == (SignIn::SignedOut { problem: None }) {
-            self.remember_copilot(false).await;
-        }
+    /// After an attempt to sign in has ended, or somebody has signed out. The sign-in of another program may
+    /// count again.
+    async fn look_who_is_signed_in(self: &Arc<Self>) {
+        let sign_in = match self.wants_copilot() {
+            true => self.ask_who_is_signed_in().await,
+            false => SignIn::SignedOut { problem: None },
+        };
         {
             let signing_in = self.signing_in();
             // Somebody may have started over in the meantime, and clients show that.
@@ -829,7 +838,7 @@ impl Host {
     async fn remember_copilot(self: &Arc<Self>, is_wanted: bool) {
         let host = self.clone();
         let saved = tokio::task::spawn_blocking(move || {
-            let change = |memory: &mut Memory| memory.wants_copilot = Some(is_wanted);
+            let change = |memory: &mut Memory| memory.wants_copilot = is_wanted;
             host.remembered.change(change)
         });
         if let Ok(Err(error)) = saved.await {
@@ -875,7 +884,7 @@ impl Host {
     }
 
     /// The server has just accepted our credentials, wherever they come from.
-    async fn is_signed_in_after_all(&self) {
+    async fn is_signed_in_after_all(self: &Arc<Self>) {
         let is_wrong = matches!(self.about.get().sign_in, SignIn::SignedOut { .. });
         if is_wrong && !self.is_signing_in() {
             self.show_who_is_signed_in().await;
@@ -883,7 +892,10 @@ impl Host {
     }
 
     /// If somebody is.
-    async fn show_who_is_signed_in(&self) {
+    async fn show_who_is_signed_in(self: &Arc<Self>) {
+        if !self.wants_copilot() {
+            return;
+        }
         let sign_in = self.ask_who_is_signed_in().await;
         if matches!(sign_in, SignIn::SignedIn { .. }) {
             self.about.set_sign_in(&self.hub, sign_in);
@@ -904,8 +916,7 @@ fn preparing(sources: &Sources, memory: &Memory, first_use: &str) -> Option<Stri
 }
 
 fn wants_copilot(sources: &Sources, memory: &Memory) -> bool {
-    let has_models = !memory.models.is_empty();
-    !sources.has_others() || memory.wants_copilot.unwrap_or(has_models)
+    !sources.has_others() || memory.wants_copilot || !memory.models.is_empty()
 }
 
 pub fn not_saved(error: std::io::Error) -> Fault {

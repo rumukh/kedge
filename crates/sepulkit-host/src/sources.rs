@@ -152,6 +152,7 @@ impl Sources {
     }
 
     /// The one that a model is from. If that isn't there any more, it's Copilot, which doesn't know this model.
+    /// So whoever wants to ask something should take [`Host::provider_of`](crate::host::Host::provider_of).
     pub fn of(&self, model: &str) -> &Arc<Source> {
         let is_from = |it: &&Arc<Source>| it.id.as_deref() == origin(model);
         self.others.iter().find(is_from).unwrap_or(&self.copilot)
@@ -179,28 +180,40 @@ impl Sources {
     }
 }
 
-/// Copilot, for somebody who doesn't want it. Otherwise, its own program would be downloaded, only to say the
-/// same.
-pub struct NotSignedIn;
+/// Stands for a source that nobody should ask, and only says why.
+pub struct Nobody(ModelError);
 
-impl NotSignedIn {
-    fn error() -> ModelError {
-        ModelError {
-            kind: ModelErrorKind::SignInNeeded,
-            message: "This model is from GitHub Copilot, and you aren't signed in there.".into(),
+impl Nobody {
+    /// Copilot, for somebody who doesn't want it. Otherwise, GitHub's own program would be downloaded, only to
+    /// say the same.
+    pub fn without_sign_in() -> Self {
+        let message = "This model is from GitHub Copilot, and you aren't signed in there.";
+        Self::new(ModelErrorKind::SignInNeeded, message)
+    }
+
+    /// One that isn't there any more.
+    pub fn instead_of(model: &str) -> Self {
+        let message = format!("There's no model called \"{model}\".");
+        Self::new(ModelErrorKind::NoModel, message)
+    }
+
+    fn new(kind: ModelErrorKind, message: impl Into<String>) -> Self {
+        Self(ModelError {
+            kind,
+            message: message.into(),
             retry_after: None,
-        }
+        })
     }
 }
 
 #[async_trait]
-impl ModelProvider for NotSignedIn {
+impl ModelProvider for Nobody {
     async fn models(&self) -> Result<Vec<ModelInfo>, ModelError> {
-        Err(Self::error())
+        Err(self.0.clone())
     }
 
     async fn reply(&self, _: ModelRequest, _: MakeWay) -> Result<ReplyStream, ModelError> {
-        Err(Self::error())
+        Err(self.0.clone())
     }
 }
 

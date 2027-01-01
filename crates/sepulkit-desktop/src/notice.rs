@@ -142,19 +142,17 @@ impl Notice {
         {
             return Some(change);
         }
-        if let Some(preparing) = &about.preparing {
-            return Some(Self::Preparing(preparing.clone()));
-        }
-        match &about.sign_in {
-            SignIn::Unknown | SignIn::SignedIn { .. } => None,
-            // Whoever has other models doesn't need GitHub's.
-            SignIn::SignedOut { problem: None } if !about.sources.is_empty() => None,
-            SignIn::SignedOut { problem } => Some(Self::SignedOut(problem.clone())),
-            SignIn::Waiting { address, code } => Some(Self::EnterCode {
+        match (&about.sign_in, &about.preparing) {
+            (SignIn::Waiting { address, code }, _) => Some(Self::EnterCode {
                 address: address.clone(),
                 code: safe::title(code),
             }),
-            SignIn::NoKeyring => Some(Self::NoKeyring),
+            (SignIn::NoKeyring, _) => Some(Self::NoKeyring),
+            (_, Some(preparing)) => Some(Self::Preparing(preparing.clone())),
+            (SignIn::Unknown | SignIn::SignedIn { .. }, None) => None,
+            // Whoever has other models doesn't need GitHub's.
+            (SignIn::SignedOut { problem: None }, None) if !about.sources.is_empty() => None,
+            (SignIn::SignedOut { problem }, None) => Some(Self::SignedOut(problem.clone())),
         }
     }
 
@@ -371,6 +369,24 @@ mod tests {
             ..device
         });
         assert_eq!(after(&host, 0), Some(Notice::NotPaired));
+    }
+
+    /// The user is waiting for it, and the other one goes by itself.
+    #[test]
+    fn a_code_comes_before_what_is_being_prepared() {
+        let mut host = Host::new(HostId::here(), Link::to_nowhere());
+        host.take(Update::Connection(Connection::Connected {
+            restarted: false,
+        }));
+        let waiting =
+            json!({ "state": "waiting", "address": "https://example.com", "code": "A-1" });
+        for (sign_in, expected) in [
+            (json!({ "state": "unknown" }), "Almost ready"),
+            (waiting, "Enter this code to sign in"),
+        ] {
+            tell(&mut host, sign_in, Some("Getting the models."));
+            assert_eq!(after(&host, 3).unwrap().text(&host).0, expected);
+        }
     }
 
     #[test]

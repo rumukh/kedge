@@ -136,10 +136,11 @@ pub struct Memory {
     /// file.
     #[serde(skip)]
     pub sources: Vec<String>,
-    /// Whether the user has last signed in to GitHub with Sepulkit, or signed out. `None` if they've never done
-    /// either, or with an earlier version. Only matters if there are other sources.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wants_copilot: Option<bool>,
+    /// Whether somebody was signed in to GitHub the last time that the host has looked, also with another
+    /// program, and hasn't signed out here since then. Only matters if there are other sources, because then,
+    /// not everybody wants Copilot.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wants_copilot: bool,
     /// Whether everything that other programs had was imported once. Since then, hardly anything is
     /// missing in the store.
     pub has_imported: bool,
@@ -273,8 +274,8 @@ impl Remembered {
     /// Whether there's still a model with this name. `None` if nobody knows any of its source yet.
     pub fn has_model(&self, id: &str) -> Option<bool> {
         let memory = self.lock();
-        let is_known = !memory.models_beside(id).is_empty();
-        is_known.then(|| memory.find_model(id).is_some())
+        let is_certain = memory.knows_source_of(id);
+        is_certain.then(|| memory.find_model(id).is_some())
     }
 
     /// See [`Memory::choose_again`].
@@ -339,6 +340,11 @@ impl Memory {
     pub fn has_lost_source_of(&self, id: &str) -> bool {
         let is_there = |origin: &str| self.sources.iter().any(|it| it == origin);
         origin(id).is_some_and(|origin| !is_there(origin)) && self.find_model(id).is_none()
+    }
+
+    /// Whether it's certain by now if this model exists.
+    pub fn knows_source_of(&self, id: &str) -> bool {
+        !self.models_beside(id).is_empty() || self.has_lost_source_of(id)
     }
 
     /// Copilot's come first.
@@ -652,6 +658,8 @@ mod tests {
             (remembered.has_model("one/a"), next(&remembered)),
             (None, None)
         );
+        // Nobody knows Copilot's models either, but this can't be one of them.
+        assert_eq!(remembered.has_model("three/a"), Some(false));
         let models = ["one/a", "one/b"].map(info).to_vec();
         remembered
             .change(|memory| memory.set_models(Some("one"), models))

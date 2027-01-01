@@ -209,8 +209,9 @@ async fn nobody_has_to_sign_in_to_github() {
     start_host(&rig, &[(SIGN_IN_FIRST, "1")]);
     let mut client = rig.client().await;
     until_models(&mut client, &OTHERS).await;
-    let host = client.mirror.host.clone().unwrap();
-    assert_eq!((host.sign_in, host.preparing), (SignIn::Unknown, None));
+    let is_ready = |it: &Follower| it.mirror.host.as_ref()?.preparing.is_none().then_some(());
+    client.until("the end of the preparations", is_ready).await;
+    assert_eq!(sign_in(&client), Some(SignIn::Unknown));
     let status = fine(&rig, &["status"]);
     let expected = "You work with models from Another company, and you aren't signed in to GitHub.";
     assert!(status.contains(expected), "{status}");
@@ -262,44 +263,65 @@ async fn nobody_has_to_sign_in_to_github() {
     assert_eq!(sign_in(&client), Some(SignIn::Unknown));
 }
 
-/// They had nothing else then, so the models were still in the list. With 0.9.0, the host doesn't even know that
-/// they've signed out.
+/// They had nothing else then, so the models were still in the list. The host has to ask GitHub once to find out
+/// that they're of no use any more.
 #[tokio::test(flavor = "multi_thread")]
 async fn who_has_signed_out_before_does_not_get_copilot_back() {
-    for with_an_earlier_version in [false, true] {
-        let rig = Rig::new();
-        rig.start_host_with(&[(SIGN_IN_FIRST, "1")]);
-        let mut client = rig.client().await;
-        ask_host(&client, extension::SIGN_IN).await;
-        until_models(&mut client, &COPILOTS).await;
-        ask_host(&client, extension::SIGN_OUT).await;
-        let is_out = |it: &Follower| matches!(sign_in(it)?, SignIn::SignedOut { .. }).then_some(());
-        client.until("the end of the sign-in", is_out).await;
-        until_models(&mut client, &COPILOTS).await;
-        rig.kill_host();
-        if with_an_earlier_version {
-            let file = rig.place.folder.join("host.json");
-            let memory = fs::read(&file).unwrap();
-            let mut memory: Value = serde_json::from_slice(&memory).unwrap();
-            let said = memory.as_object_mut().unwrap().remove("wants_copilot");
-            assert_eq!(said, Some(json!(false)));
-            fs::write(&file, memory.to_string()).unwrap();
-        }
+    let rig = Rig::new();
+    rig.start_host_with(&[(SIGN_IN_FIRST, "1")]);
+    let mut client = rig.client().await;
+    ask_host(&client, extension::SIGN_IN).await;
+    until_models(&mut client, &COPILOTS).await;
+    ask_host(&client, extension::SIGN_OUT).await;
+    let is_out = |it: &Follower| matches!(sign_in(it)?, SignIn::SignedOut { .. }).then_some(());
+    client.until("the end of the sign-in", is_out).await;
+    until_models(&mut client, &COPILOTS).await;
+    rig.kill_host();
 
-        start_host(&rig, &[(SIGN_IN_FIRST, "1")]);
-        let mut client = rig.client().await;
-        until_models(&mut client, &OTHERS).await;
-        let asked = asked_github(&rig);
-        assert_eq!(asked > 0, with_an_earlier_version);
-        rig.kill_host();
-        start_host(&rig, &[(SIGN_IN_FIRST, "1")]);
-        let mut client = rig.client().await;
-        until_problem(&mut client, None).await;
-        fine(&rig, &["ask", "Why?"]);
-        assert_eq!(asked_github(&rig), asked);
-    }
+    start_host(&rig, &[(SIGN_IN_FIRST, "1")]);
+    let mut client = rig.client().await;
+    until_models(&mut client, &OTHERS).await;
+    let asked = asked_github(&rig);
+    assert!(asked > 0);
+    rig.kill_host();
+    start_host(&rig, &[(SIGN_IN_FIRST, "1")]);
+    let mut client = rig.client().await;
+    until_problem(&mut client, None).await;
+    fine(&rig, &["ask", "Why?"]);
+    assert_eq!(asked_github(&rig), asked);
 }
 
+/// They've never signed out here, so they still want it. And once they do, it's gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn copilot_stays_when_the_sign_in_of_another_program_ends() {
+    let rig = Rig::new();
+    let with_github_cli = [(SIGN_IN_FIRST, "1"), (OTHER_SIGN_IN, "1")];
+    rig.start_host_with(&with_github_cli);
+    until_models(&mut rig.client().await, &COPILOTS).await;
+    let both = [COPILOTS, OTHERS].concat();
+    for is_signed_in in [true, false, true, false] {
+        rig.kill_host();
+        start_host(
+            &rig,
+            if is_signed_in {
+                &with_github_cli
+            } else {
+                &with_github_cli[..1]
+            },
+        );
+        let mut client = rig.client().await;
+        let is_it = |it: &Follower| match sign_in(it)? {
+            SignIn::SignedIn { .. } => is_signed_in.then_some(()),
+            SignIn::SignedOut { .. } => (!is_signed_in).then_some(()),
+            _ => None,
+        };
+        client.until("the account", is_it).await;
+        until_models(&mut client, &both).await;
+    }
+    let mut client = rig.client().await;
+    ask_host(&client, extension::SIGN_OUT).await;
+    until_models(&mut client, &OTHERS).await;
+}
 /// As it always was for those who have nothing else.
 #[tokio::test(flavor = "multi_thread")]
 async fn after_signing_out_the_sign_in_of_another_program_counts() {
@@ -381,6 +403,34 @@ async fn sepulkit_goes_nowhere_else_by_itself() {
     let expected = "The usual model other/scripted-small isn't there any more.";
     assert!(refused.err.contains(expected), "{refused:?}");
     assert_eq!(rig.requests().len(), asked);
+}
+
+/// Whoever had two others without Copilot and removes one of them doesn't have to sign in to GitHub because of that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_source_is_not_taken_for_github() {
+    let rig = Rig::new();
+    start_host(&rig, &[(SIGN_IN_FIRST, "1")]);
+    let mut client = rig.client().await;
+    until_models(&mut client, &OTHERS).await;
+    let gone = json!({ "model": "gone/model", "effort": null, "max_input_tokens": 200_000, "accepts_images": true });
+    rig.kill_host();
+    let file = rig.place.folder.join("host.json");
+    let memory = fs::read(&file).unwrap();
+    let mut memory: Value = serde_json::from_slice(&memory).unwrap();
+    memory["model"] = gone;
+    fs::write(&file, memory.to_string()).unwrap();
+    start_host(&rig, &[(SIGN_IN_FIRST, "1")]);
+    let mut client = rig.client().await;
+    until_models(&mut client, &OTHERS).await;
+    let talk = client.new_session(&rig).await;
+    assert!(client.extra(&talk).model_missing);
+    let other = json!({ "id": "gone/other" });
+    let refused = client.use_model(&talk.chat, other).await.unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "There's no model called \"gone/other\"."
+    );
+    assert_eq!(asked_github(&rig), 0);
 }
 
 /// Otherwise, whatever somebody wants right after the start would fail.
