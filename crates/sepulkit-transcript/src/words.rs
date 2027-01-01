@@ -36,6 +36,11 @@ pub fn count(number: usize, one: &str, many: &str) -> String {
     }
 }
 
+/// How many lines are new, and how many are gone: `+12 −3`. A hyphen would be too short beside the plus.
+pub fn changed(added: usize, removed: usize) -> String {
+    format!("+{} −{}", grouped(added), grouped(removed))
+}
+
 /// When something was, as short as it can be said today.
 pub fn time(at: Timestamp, now: Timestamp, zone: &TimeZone) -> String {
     let (at, now) = (at.to_zoned(zone.clone()), now.to_zoned(zone.clone()));

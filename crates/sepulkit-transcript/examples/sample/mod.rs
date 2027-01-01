@@ -434,6 +434,29 @@ impl Chat {
         id
     }
 
+    /// The same in several files at once. Each has its difference, how many lines are new, and how many are gone.
+    pub fn edit_all(&mut self, files: &[(&str, &str, u32, u32)]) -> String {
+        let id = self.plan("edit");
+        let changes = files
+            .iter()
+            .map(|(path, ..)| json!({ "path": path, "old_text": "a", "new_text": "b" }));
+        let arguments = json!({ "changes": changes.collect::<Vec<_>>() });
+        let title = match files.len() - 1 {
+            1 => format!("Edit {} and 1 more file", files[0].0),
+            others => format!("Edit {} and {others} more files", files[0].0),
+        };
+        self.run(&id, &title, arguments);
+        let files = files.iter().map(|(name, diff, added, removed)| {
+            json!({
+                "path": format!("/work/app/{name}"), "name": name, "is_new": false, "diff": diff,
+                "added": added, "removed": removed,
+            })
+        });
+        let details = json!({ "files": files.collect::<Vec<_>>() });
+        self.finish(&id, "Edited them.", details, 40);
+        id
+    }
+
     /// A whole call of an extension's tool that has something for the user, which is a tree of
     /// parts.
     pub fn show(&mut self, tool: &str, view: Value) -> String {

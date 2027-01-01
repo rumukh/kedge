@@ -21,7 +21,7 @@ use super::{
     },
 };
 use crate::{
-    call::{self, Call, Detail, Details, Tool},
+    call::{self, Call, Detail, Details, Section, Tool},
     contents::Contents,
     drawings::{Drawings, Shown, Subject},
     gallery::{self, Gallery, Image},
@@ -581,9 +581,7 @@ impl Item {
                     reason: Rich::sentence(&call.reason()),
                 });
                 let mut rows = vec![row(Place::Question, Gap::Medium, 0, head)];
-                rows.extend(detail_rows(details, |place, gap, detail| {
-                    row(place, gap, 0, Content::Detail(detail))
-                }));
+                rows.extend(detail_rows(details, 0, row));
                 let choice = Content::Choice(Choice {
                     turn: context.turn_id.to_owned(),
                     call: id,
@@ -610,6 +608,7 @@ impl Item {
                     tool: call.tool,
                     title: Rich::title(&call.title),
                     code: call.code,
+                    keeps_end: false,
                     note: call.note.clone(),
                     time: call.time(),
                     is_open: Some(is_open || view.is_some()),
@@ -621,9 +620,7 @@ impl Item {
                         context.open.contains(&key)
                     };
                     let details = call.body(context.contents, is_open);
-                    rows.extend(detail_rows(details, |place, gap, detail| {
-                        row(place, gap, 1, Content::Detail(detail))
-                    }));
+                    rows.extend(detail_rows(details, 1, row));
                 }
                 if let Some(gallery) = &call.images
                     && (is_open || !self.is_grouped)
@@ -677,6 +674,7 @@ impl Item {
                     tool: Tool::Command,
                     title: Rich::title(title),
                     code: *code,
+                    keeps_end: false,
                     note: String::new(),
                     time: None,
                     is_open: Some(is_open),
@@ -688,9 +686,7 @@ impl Item {
                         context.open.contains(&key)
                     };
                     let details = call::output(output, is_open);
-                    rows.extend(detail_rows(details, |place, gap, detail| {
-                        row(place, gap, 1, Content::Detail(detail))
-                    }));
+                    rows.extend(detail_rows(details, 1, row));
                 }
                 rows
             }
@@ -1022,6 +1018,7 @@ impl Thought {
             tool: Tool::Other,
             title: Rich::title(&title),
             code: None,
+            keeps_end: false,
             note: String::new(),
             time: self.since.filter(|_| !self.is_over).map(Time::Since),
             is_open: (!self.text.blocks().is_empty()).then_some(is_open),
@@ -1049,11 +1046,20 @@ pub(crate) fn block_gap(block: &markdown::Block) -> Gap {
     }
 }
 
-fn detail_rows(details: Details, row: impl Fn(Place, Gap, Detail) -> Row) -> Vec<Row> {
+fn detail_rows(
+    details: Details,
+    level: u8,
+    row: impl Fn(Place, Gap, u8, Content) -> Row,
+) -> Vec<Row> {
     let mut rows = Vec::with_capacity(details.len());
     let (mut was_want, mut was_means) = (false, false);
-    for (section, number, detail) in details {
-        let gap = match &detail {
+    for (section, number, content) in details {
+        let place = Place::Detail(section, number);
+        let Content::Detail(detail) = &content else {
+            rows.push(row(place, Gap::Tiny, level, content));
+            continue;
+        };
+        let gap = match detail {
             Detail::Code { is_first, .. } | Detail::Diff { is_first, .. } if *is_first => {
                 Gap::Small
             }
@@ -1071,13 +1077,15 @@ fn detail_rows(details: Details, row: impl Fn(Place, Gap, Detail) -> Row) -> Vec
             | Detail::Quote(_)
             | Detail::Means(_) => Gap::Small,
         };
-        was_means = matches!(&detail, Detail::Means(_));
-        was_want = match &detail {
+        was_means = matches!(detail, Detail::Means(_));
+        was_want = match detail {
             Detail::Want(..) | Detail::Change(_) | Detail::Toggle { .. } => true,
             Detail::Quote(_) => was_want,
             _ => false,
         };
-        rows.push(row(Place::Detail(section, number), gap, detail));
+        // It belongs to the line of its file.
+        let is_below = matches!(section, Section::File(_));
+        rows.push(row(place, gap, level + u8::from(is_below), content));
     }
     rows
 }

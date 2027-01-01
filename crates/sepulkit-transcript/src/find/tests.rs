@@ -101,6 +101,15 @@ fn everything_that_people_read_is_found() {
     chat.command("cat sea.txt", "one shell\none pearl\n", 0, 100);
     chat.read("notes/pearl.md", "Nothing.\nPearls are round.");
     chat.edit("sea.txt", "@@ -1,2 +1,1 @@\n one shell\n-one pearl\n");
+    chat.edit_all(&[
+        ("bay.txt", "@@ -1,1 +1,1 @@\n-no shell\n+a shell\n", 1, 1),
+        (
+            "river.txt",
+            "@@ -1,1 +1,1 @@\n-a stone\n+a river pearl\n",
+            1,
+            1,
+        ),
+    ]);
     chat.note("The pearl is gone.", json!({ "kind": "other" }));
     let end = "This has ended: `dive`\nstill no pearl";
     chat.note(end, json!({ "kind": "background" }));
@@ -117,6 +126,7 @@ fn everything_that_people_read_is_found() {
         "+Read notes/[pearl].md",
         "+[Pearl]s are round.",
         "+one [pearl]",
+        "+a river [pearl]",
         "The [pearl] is gone.",
         "+still no [pearl]",
         "The [Pearl]",

@@ -843,6 +843,51 @@ pub fn conversation() -> Chat {
     chat
 }
 
+/// One call has changed several files.
+pub fn with_edits() -> Chat {
+    let start = Timestamp::now() - Duration::from_secs(12 * 60);
+    let mut chat = Chat::starting(start);
+    chat.prompt("`save` doesn't save at once. Please find a better name for it.");
+    let diff = "@@ -42,3 +42,3 @@\n     /// Saves it a moment later.\n-    pub fn save(&self, draft: Draft) {\n+    \
+                pub fn save_soon(&self, draft: Draft) {\n         self.next.lock().replace(draft);\n";
+    chat.edit_all(&[
+        ("crates/sepulkit-desktop/src/store.rs", diff, 1, 1),
+        (
+            "crates/sepulkit-desktop/src/view/pane/composer/attachments.rs",
+            diff,
+            4,
+            4,
+        ),
+        ("crates/sepulkit-desktop/tests/drafts.rs", diff, 12, 7),
+    ]);
+    chat.command(
+        "cargo test -p sepulkit-desktop",
+        "test result: ok. 214 passed; 0 failed",
+        0,
+        9_100,
+    );
+    chat.say("It's called `save_soon` now, in all three files.");
+    chat.usage(1_200_000_000);
+    chat.end(48_000);
+    chat
+}
+
+/// The agent wants to do that where it has to ask.
+pub fn asking_for_edits() -> Chat {
+    let start = Timestamp::now() - Duration::from_secs(60);
+    let mut chat = Chat::starting(start);
+    chat.prompt("Use the port 8443 everywhere, please.");
+    let id = chat.plan("edit");
+    let changes = json!([
+        { "path": "C:/Tools/proxy/proxy.toml", "old_text": "port = 443\n", "new_text": "port = 8443\n" },
+        { "path": "C:/Tools/proxy/README.md", "old_text": ":443", "new_text": ":8443", "all": true },
+    ]);
+    let title = "Edit C:\\Tools\\proxy\\proxy.toml and 1 more file";
+    let reason = "This is outside of the session's folder.";
+    chat.ask(&id, title, json!({ "changes": changes }), reason);
+    chat
+}
+
 /// A run of an automation.
 pub fn automatic() -> Chat {
     let start = Timestamp::now() - Duration::from_secs(60 * minutes_since(ISSUES));

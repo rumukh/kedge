@@ -151,8 +151,10 @@ pub struct Passage {
     chips: (Vec<Range<usize>>, Hsla),
     gutter: Option<(Gutter, Pixels)>,
     wraps: Option<Wraps>,
-    /// If it's a single line that may be too long: how the end looks then.
-    end: Option<Look>,
+    /// If it's a single line that may be too long: how the sign for what's missing looks.
+    cut: Option<Look>,
+    /// Then its beginning is missing, and not its end.
+    keeps_end: bool,
     beside: Option<Look>,
     /// How much lower it is than GPUI would put it.
     shift: Pixels,
@@ -187,7 +189,8 @@ impl Passage {
             chips: (Vec::new(), transparent_black()),
             gutter: None,
             wraps: None,
-            end: None,
+            cut: None,
+            keeps_end: false,
             beside: None,
             shift: Pixels::ZERO,
         }
@@ -202,9 +205,15 @@ impl Passage {
 
     /// It has only one line. If that doesn't fit, it ends with `…`. GPUI can do that, too, but
     /// not for a text with several fonts.
-    pub fn in_one_line(mut self, end: Look) -> Self {
-        self.end = Some(end);
+    pub fn in_one_line(mut self, sign: Look) -> Self {
+        self.cut = Some(sign);
         self
+    }
+
+    /// The same, but it starts with `…`.
+    pub fn in_one_line_to_its_end(mut self, sign: Look) -> Self {
+        self.keeps_end = true;
+        self.in_one_line(sign)
     }
 
     pub fn with_chips(mut self, chips: Vec<Range<usize>>, color: Hsla) -> Self {
@@ -236,22 +245,44 @@ impl Passage {
     }
 }
 
-/// Where a line ends that's too long, so that there's space for the sign that says so.
-fn find_end(look: &Look, layout: &TextLayout, window: &Window) -> Option<(Pixels, ShapedLine)> {
-    let bounds = layout.bounds();
-    let space = window.content_mask().bounds.right() - bounds.left();
+/// How much of a line has no space, if it starts at this place.
+fn too_much(layout: &TextLayout, left: Pixels, window: &Window) -> Option<Pixels> {
+    let space = window.content_mask().bounds.right() - left;
+    let line = layout.line_layouts().into_iter().next()?;
+    let rest = line.unwrapped_layout.width - space;
+    // Rounding can make a difference of less than a pixel.
+    (rest > px(1.0)).then_some(rest)
+}
+
+/// Where a line ends that's too long, so that there's space for the sign that says so. If it keeps its end, that's
+/// where it starts, and it's already as far to the left as it has to be.
+fn find_cut(
+    look: &Look,
+    keeps_end: bool,
+    layout: &TextLayout,
+    window: &Window,
+) -> Option<(Pixels, ShapedLine)> {
+    let (left, visible) = (layout.bounds().left(), window.content_mask().bounds);
     let line = layout.line_layouts().into_iter().next()?;
     let line = &line.unwrapped_layout;
-    // Rounding can make a difference of less than a pixel.
-    if line.width <= space + px(1.0) {
-        return None;
-    }
     let run = look.run("…".len());
     let text = window.text_system();
     let sign = text.shape_line("…".into(), look.size, &[run], None);
-    let last = line.index_for_x((space - sign.width).max(Pixels::ZERO));
-    let end = bounds.left() + line.x_for_index(last.unwrap_or(0));
-    Some((end, sign))
+    let place = if keeps_end {
+        let hidden = visible.left() - left;
+        if hidden <= px(1.0) {
+            return None;
+        }
+        let start = hidden + sign.width;
+        let text = layout.text();
+        let mut starts = text.char_indices().map(|(at, _)| line.x_for_index(at));
+        starts.find(|at| *at >= start).unwrap_or(line.width)
+    } else {
+        too_much(layout, left, window)?;
+        let last = visible.right() - left - sign.width;
+        line.x_for_index(line.index_for_x(last.max(Pixels::ZERO)).unwrap_or(0))
+    };
+    Some((left + place, sign))
 }
 
 /// Paints a small hook beside every row of the screen that isn't the start of a line.
@@ -402,7 +433,9 @@ impl Element for Passage {
         cx: &mut App,
     ) {
         self.shift = self.shift(window);
-        let bounds = bounds + point(px(0.0), self.shift);
+        let layout = self.text.layout();
+        let rest = too_much(layout, bounds.left(), window).filter(|_| self.keeps_end);
+        let bounds = bounds + point(-rest.unwrap_or_default(), self.shift);
         self.text
             .prepaint(id, inspector, bounds, &mut (), window, cx);
         self.texts.add(&self.start, self.text.layout());
@@ -425,21 +458,30 @@ impl Element for Passage {
         if let Some(wraps) = self.wraps {
             paint_wraps(wraps, layout, window);
         }
-        let end = self.end.as_ref();
-        let end = end.and_then(|look| find_end(look, layout, window));
-        let mask = end.map(|(end, sign)| {
+        let cut = self.cut.as_ref();
+        let cut = cut.and_then(|look| find_cut(look, self.keeps_end, layout, window));
+        let mask = cut.map(|(cut, sign)| {
             let (top, height) = (layout.bounds().top(), layout.line_height());
+            let visible = window.content_mask().bounds;
+            let (place, left, right) = match self.keeps_end {
+                true => (cut - sign.width, cut, visible.right()),
+                false => (cut, visible.left(), cut),
+            };
             // It stands for everything that's marked in the rest of the line.
-            let is_beyond = |range| self.areas(range).any(|area| area.right() > end + px(1.0));
-            let mark = self.marked.iter().rfind(|(range, _)| is_beyond(range));
+            let is_hidden = |range| {
+                let mut areas = self.areas(range);
+                areas.any(|area| area.left() < left - px(1.0) || area.right() > right + px(1.0))
+            };
+            let mark = self.marked.iter().rfind(|(range, _)| is_hidden(range));
             if let Some((_, color)) = mark {
-                let area = Bounds::new(point(end, top), size(sign.width, height));
+                let area = Bounds::new(point(place, top), size(sign.width, height));
                 window.paint_quad(fill(area, *color));
             }
-            let _ = sign.paint(point(end, top), height, TextAlign::Left, None, window, cx);
-            let mut bounds = window.content_mask().bounds;
-            bounds.size.width = end - bounds.left();
-            ContentMask { bounds }
+            let _ = sign.paint(point(place, top), height, TextAlign::Left, None, window, cx);
+            let origin = point(left, visible.top());
+            ContentMask {
+                bounds: Bounds::new(origin, size(right - left, visible.size.height)),
+            }
         });
         window.with_content_mask(mask, |window| self.paint_text(window, cx));
     }

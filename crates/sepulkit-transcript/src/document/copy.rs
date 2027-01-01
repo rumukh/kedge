@@ -233,8 +233,8 @@ impl Document {
             Place::Detail(Section::Start | Section::End, _) => {
                 covers.push(with(Place::Detail(Section::Fold, 0)));
             }
-            Place::Detail(Section::Code, _) => {
-                covers.push(with(Place::Detail(Section::Code, 0)));
+            Place::Detail(section @ (Section::Code | Section::File(_)), _) => {
+                covers.push(with(Place::Detail(section, 0)));
             }
             Place::Prompt(_) => covers.push(prompt::key(key.turn, 0)),
             // It can be in the middle of some code that an extension has drawn.
