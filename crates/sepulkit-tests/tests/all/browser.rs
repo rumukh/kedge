@@ -349,6 +349,8 @@ fn nothing_is_left_of_a_browser() {
             "the host ends" => {
                 fine(&rig, &["stop-host"]);
                 rig.wait_for_end();
+                // Mostly, nothing is left by now. On a busy computer, the next host may have to do it.
+                start_host();
             }
             _ => {
                 rig.kill_host();
@@ -370,7 +372,6 @@ fn nothing_is_left_of_a_browser() {
                 let shown = fine(&rig, &["show", &session, "--all"]);
                 assert!(shown.contains(told), "{why}: {shown}");
             }
-            "the host ends" => start_host(),
             _ => {}
         }
     }

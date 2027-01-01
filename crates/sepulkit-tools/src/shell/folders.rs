@@ -8,6 +8,7 @@ use std::{
     fs::{self, File, TryLockError},
     io,
     path::{Path, PathBuf},
+    sync::{Condvar, Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -23,8 +24,17 @@ pub const STARTING: &str = "starting";
 /// `sepulkit-cli`.
 const LOCK: &str = "lock";
 
-/// What a command had open may still be closing.
-const PATIENCE: Duration = Duration::from_secs(10);
+/// What a command had open may still be closing. Its result waits for that, but not for long.
+const PATIENCE: Duration = Duration::from_secs(2);
+
+/// On a busy computer, that can take much longer. Then it goes on without anybody waiting for it.
+const LONGEST: Duration = Duration::from_secs(60 * 60);
+
+const LONGEST_PAUSE: Duration = Duration::from_secs(5);
+
+/// How many of them take longer.
+static LATE: Mutex<usize> = Mutex::new(0);
+static LATE_HAS_CHANGED: Condvar = Condvar::new();
 
 /// A command can show so many images. All of them stay in the conversation.
 const MOST_IMAGES: usize = 4;
@@ -67,19 +77,54 @@ pub fn images(folder: &Path, blobs: &dyn Blobs) -> Vec<Part> {
     parts
 }
 
-/// Blocks. If it isn't there, that's fine. If something holds on to it for too long, it stays until the next
-/// host starts.
+/// Blocks for a moment. If it isn't there, that's fine. If something holds on to it for longer than an hour, it stays until
+/// the next host starts.
 pub fn remove(folder: &Path) {
     #[cfg(unix)]
     if folder.join(LOCK).exists() {
         sepulkit_contain::end_users_of(folder);
     }
+    if !is_gone_within(folder, PATIENCE) {
+        // The user may be signed in in there, so it doesn't just stay.
+        let folder = folder.to_owned();
+        let count = |change: fn(&mut usize)| {
+            change(&mut LATE.lock().unwrap_or_else(PoisonError::into_inner));
+            LATE_HAS_CHANGED.notify_all();
+        };
+        count(|late| *late += 1);
+        let go_on = move || {
+            is_gone_within(&folder, LONGEST);
+            count(|late| *late -= 1);
+        };
+        if thread::Builder::new()
+            .name("folder".into())
+            .spawn(go_on)
+            .is_err()
+        {
+            count(|late| *late -= 1);
+        }
+    }
+}
+
+/// Blocks until none of them takes longer any more. They end with this process, so it can do that before.
+pub fn wait_for_late(longest: Duration) {
+    let late = LATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = LATE_HAS_CHANGED.wait_timeout_while(late, longest, |late| *late > 0);
+}
+
+fn is_gone_within(folder: &Path, patience: Duration) -> bool {
     let start = Instant::now();
-    while let Err(error) = fs::remove_dir_all(folder)
-        && error.kind() != io::ErrorKind::NotFound
-        && start.elapsed() < PATIENCE
-    {
-        thread::sleep(Duration::from_millis(50));
+    let mut pause = Duration::from_millis(20);
+    loop {
+        // What it says can also be about something in there.
+        let is_gone = fs::remove_dir_all(folder).is_ok()
+            || fs::symlink_metadata(folder)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+        if is_gone || start.elapsed() > patience {
+            return is_gone;
+        }
+        thread::sleep(pause);
+        pause = (pause * 2).min(LONGEST_PAUSE);
     }
 }
 
@@ -127,5 +172,42 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(left_in(all, &known) == [held]);
+    }
+
+    /// The files of a browser can stay open for a while after it has ended.
+    #[test]
+    fn what_something_holds_on_to_goes_later() {
+        let all = tempfile::tempdir().unwrap();
+        let folder = all.path().join("browser");
+        let files = folder.join("files");
+        fs::create_dir_all(&files).unwrap();
+        let file = files.join("cookies");
+        fs::write(&file, "").unwrap();
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            File::options()
+                .read(true)
+                .share_mode(0)
+                .open(&file)
+                .unwrap()
+        };
+        #[cfg(unix)]
+        let allow = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&files, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        #[cfg(unix)]
+        allow(0o500);
+        remove(&folder);
+        // Root can delete everything.
+        if file.exists() {
+            #[cfg(windows)]
+            drop(held);
+            #[cfg(unix)]
+            allow(0o700);
+        }
+        wait_for_late(3 * LONGEST_PAUSE);
+        assert!(!folder.exists(), "it stays");
     }
 }

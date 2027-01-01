@@ -133,6 +133,12 @@ impl Ongoing {
         move || left.iter().for_each(|folder| folders::remove(folder))
     }
 
+    /// Some of them may still be in use although their commands have ended. Before the host ends, this gives them some
+    /// more time. Blocks.
+    pub fn wait_for_folders(&self, longest: Duration) {
+        folders::wait_for_late(longest);
+    }
+
     pub(super) fn folder_of(&self, call: ExecutionId) -> Option<PathBuf> {
         Some(folders::of(self.0.folders.get()?, call))
     }
