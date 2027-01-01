@@ -1,6 +1,7 @@
 //! Chats in which anything can happen, for tests. It's the same each time.
 
 use ahp_types::state::ResponsePart;
+use sepulkit_link::changes::{Summary, Tone};
 use serde_json::{Value, json};
 
 use crate::sample::{Chat, next_question, question};
@@ -133,9 +134,16 @@ impl Talk {
                 open.clear();
                 chat.start_again(random.below(3));
             }
-            17 => chat.end(random.below(100_000) as i64),
-            18 => chat.stop(1_000),
-            _ => chat.fail("connection", "Lost"),
+            number => {
+                if random.below(3) > 0 {
+                    chat.outcome(&any_outcome(chat, random));
+                }
+                match number {
+                    17 => chat.end(random.below(100_000) as i64),
+                    18 => chat.stop(1_000),
+                    _ => chat.fail("connection", "Lost"),
+                }
+            }
         }
     }
 
@@ -182,6 +190,48 @@ impl Talk {
             chat.finish_large(&id, &format!("x:/{id}"), 90_000);
         }
     }
+}
+
+/// What has come of a turn that's about to end, and maybe of some before it.
+fn any_outcome(chat: &Chat, random: &mut Random) -> Summary {
+    let turns = &chat.state.turns;
+    let from = match random.below(4) {
+        0 if !turns.is_empty() => Some(turns[random.below(turns.len())].id.clone()),
+        1 => Some("a turn that nobody has loaded".to_owned()),
+        _ => None,
+    };
+    Summary {
+        title: format!("{} files changed +5 −1", random.below(9)),
+        note: ["", "then `cargo test` passed, and that's a long sentence"][random.below(2)].into(),
+        tone: [Tone::Quiet, Tone::Failed][random.below(2)],
+        is_looking: random.below(3) == 0,
+        from,
+        list: format!("x:/list/{}", random.below(3)),
+    }
+}
+
+/// The list behind that.
+pub fn any_list(random: &mut Random) -> Value {
+    let differences =
+        json!([{ "diff": "@@ -1 +1 @@\n-a\n+b\n" }, { "content": { "uri": "x:/1" } }]);
+    let files = (0..random.below(40)).map(|number| {
+        json!({
+            "name": format!("src/{number}.rs"), "added": number, "note": "by somebody else",
+            "differences": if number % 3 == 0 { json!([]) } else { differences.clone() },
+        })
+    });
+    let files: Vec<Value> = files.collect();
+    json!({
+        "summary": { "title": "1 file changed", "list": "x:/list/0" },
+        "files": files,
+        "checks": [{
+            "name": "cargo test", "note": "failed", "tone": "failed", "took": 900,
+            "details": ["It had passed before."], "output": { "uri": "x:/2" },
+        }],
+        "others": &files[files.len() / 2..],
+        "notes": ["Nobody knows that."],
+        "session": { "files": 3, "added": 2, "removed": 1, "list": "x:/list/1" },
+    })
 }
 
 /// Something that the user has sent with images.

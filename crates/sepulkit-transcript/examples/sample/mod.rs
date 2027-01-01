@@ -12,11 +12,13 @@ use ahp_types::{
 };
 use jiff::Timestamp;
 use sepulkit_link::{
-    extension::{ImageExtra, ImageInText},
+    changes::Summary,
+    extension::{ImageExtra, ImageInText, NoteExtra},
     extensions::{Manifest, Question},
 };
 use serde_json::{Value, json};
 
+pub mod outcome;
 pub mod pictures;
 
 pub struct Chat {
@@ -498,6 +500,16 @@ impl Chat {
             "content": text,
             "_meta": { "sepulkit": about },
         }));
+    }
+
+    /// What has come of everything since the last prompt.
+    pub fn outcome(&mut self, summary: &Summary) {
+        let text = match summary.note.is_empty() {
+            true => summary.title.clone(),
+            false => format!("{} · {}", summary.title, summary.note),
+        };
+        let about = NoteExtra::Changes(summary.clone());
+        self.note(&text, serde_json::to_value(about).unwrap());
     }
 
     pub fn usage(&mut self, nanos: u64) {

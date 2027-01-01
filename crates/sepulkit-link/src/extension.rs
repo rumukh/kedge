@@ -32,6 +32,7 @@
 //! | [`UsageExtra`] in the usage of turns | What a turn costs |
 //! | Everything in [`attention`](crate::attention) | What needs the user, without everything else that happens |
 //! | Everything in [`automations`](crate::automations) | What AHP doesn't have for prompts that start by themselves |
+//! | Everything in [`changes`](crate::changes) | What a turn has changed, and what was checked since then. AHP's changesets only know files |
 //! | Everything in [`devices`](crate::devices) | Pairing other devices, and what they may do |
 //! | Everything in [`extensions`](crate::extensions) | Programs that add tools, panels, commands and themes while Sepulkit runs |
 //! | Everything in [`versions`](crate::versions) | Changing Sepulkit itself while it runs |
@@ -50,6 +51,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::{
+    changes::Summary,
     choices::Choices,
     devices::Rights,
     extensions::Question,
@@ -1142,6 +1144,8 @@ pub enum NoteExtra {
     /// Another program was still at work on this turn when Sepulkit looked there, or it was closed in
     /// the middle of it. AHP can only call the turn cancelled, but nobody has stopped it.
     Unfinished,
+    /// What the turn has changed, and what was checked since then.
+    Changes(Summary),
     /// Anything else, also what a newer host may add.
     #[serde(other)]
     Other,

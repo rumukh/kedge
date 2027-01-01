@@ -24,7 +24,7 @@ use sepulkit_transcript::{
 };
 
 use crate::{
-    message::{self, Answer, Change, Place, Ready, Scope, Seen},
+    message::{self, Answer, Change, Opened, Place, Ready, Scope, Seen},
     pace::Pace,
     parts, pictures, rows,
 };
@@ -111,6 +111,7 @@ pub struct Rows {
     pub is_new: bool,
     pub changes: Vec<Change>,
     pub place: Option<Place>,
+    pub opened: Option<Opened>,
 }
 
 pub struct Talk {
@@ -125,6 +126,9 @@ pub struct Talk {
     changes: Vec<Change>,
     /// Where Kotlin should go.
     going: Option<Place>,
+    /// What the user has opened last, and whether Kotlin still has to bring that onto the screen. Until they
+    /// go somewhere else, they also want to see what's loaded for it later.
+    opened: Option<(Key, bool)>,
     /// Where the user was the last time, as long as that isn't loaded.
     looking_for: Option<Position>,
     /// Where the user is. Without a place, that's the end.
@@ -204,6 +208,7 @@ impl Talk {
             is_shown: false,
             changes: Vec::new(),
             going: None,
+            opened: None,
             looking_for: place.clone(),
             place,
             behind: None,
@@ -379,11 +384,22 @@ impl Talk {
         let place = self.going.take();
         let changes = take(&mut self.changes);
         let has_news = is_new || !changes.is_empty() || place.is_some();
-        has_news.then_some(Rows {
+        has_news.then(|| Rows {
             is_new,
             changes,
             place,
+            opened: self.take_opened(),
         })
+    }
+
+    fn take_opened(&mut self) -> Option<Opened> {
+        let (key, is_news) = self.opened.as_mut()?;
+        if !take(is_news) {
+            return None;
+        }
+        let (row, last) = (*key, self.document.end_of_open(*key)?);
+        let [row, last] = [row, last].map(|key| self.names.number(key));
+        Some(Opened { row, last })
     }
 
     /// After a long break, the host sends only the newest turns. If the user is in an older one, that's
@@ -564,7 +580,7 @@ impl Talk {
         is_moved: bool,
     ) -> bool {
         if is_moved {
-            self.looking_for = None;
+            (self.looking_for, self.opened) = (None, None);
         }
         let find = |row| {
             let key = self.names.key(row)?;
@@ -612,6 +628,7 @@ impl Talk {
         let key = self.names.key(row);
         if let Some(key) = key.filter(|key| self.document.find(*key).is_some()) {
             let changes = self.document.toggle(key);
+            self.opened = Some((key, true));
             self.apply(&changes);
         }
     }
@@ -646,6 +663,9 @@ impl Talk {
     /// Takes what the host has answered.
     pub fn loaded(&mut self, read: &Read, result: Result<ResourceReadResult, String>) {
         let changes = self.document.loaded(read, result);
+        if let Some((opened, is_news)) = &mut self.opened {
+            *is_news |= self.document.is_in_open(*opened, &changes);
+        }
         self.apply(&changes);
     }
 
@@ -833,6 +853,7 @@ impl Talk {
 mod tests {
     use std::ops::RangeInclusive;
 
+    use ahp_types::commands::ContentEncoding;
     use sepulkit_desktop::key::HostId;
     use serde_json::json;
 
@@ -987,6 +1008,72 @@ mod tests {
             "{} of them",
             wants.len()
         );
+    }
+
+    /// What has come of a turn is usually the last line on the screen, and its list is loaded later.
+    #[test]
+    fn what_somebody_has_opened_should_be_on_the_screen() {
+        let mut chat = chat(1..=1);
+        let note = json!({
+            "kind": "systemNotification", "content": "2 files changed",
+            "_meta": { "sepulkit": { "kind": "changes", "title": "2 files changed", "list": "x:/1" } },
+        });
+        let parts = &mut chat.turns[0].response_parts;
+        parts.push(serde_json::from_value(note).unwrap());
+        let key = SessionKey::new(&HostId::here(), "ahp-session:/a");
+        let mut talk = Talk::new(key, "ahp-chat:/a".into(), None);
+        talk.is_open = true;
+        talk.arrived(None, &chat);
+        let start = Instant::now();
+        let rows = talk.take_rows(Some(&chat), start).unwrap();
+        assert_eq!(rows.opened, None);
+        let rows = &rows.changes[0].rows;
+        let line = rows
+            .iter()
+            .find(|row| matches!(row.content, rows::Content::Line { .. }));
+        let line = line.unwrap().id;
+
+        let opened = |talk: &mut Talk| {
+            let rows = talk.take_rows(Some(&chat), start).unwrap();
+            rows.opened.map(|opened| {
+                assert_eq!(opened.row, line);
+                let key = talk.names.key(opened.last).unwrap();
+                let index = talk.document.find(key).unwrap();
+                talk.document.rows()[index]
+                    .content
+                    .text()
+                    .unwrap()
+                    .text()
+                    .to_owned()
+            })
+        };
+        talk.toggle(line);
+        assert_eq!(opened(&mut talk).as_deref(), Some("Loading…"));
+        let [Want::Read(read)] = &talk.take_wants()[..] else {
+            panic!("nobody wants the list");
+        };
+        let list = json!({ "files": [{ "name": "a.rs" }, { "name": "b.rs" }] });
+        let list = || ResourceReadResult {
+            data: list.to_string(),
+            encoding: ContentEncoding::Utf8,
+            content_type: None,
+            size: None,
+        };
+        talk.loaded(read, Ok(list()));
+        assert_eq!(opened(&mut talk).as_deref(), Some("b.rs"));
+
+        // Nobody wants to be brought back from where they've gone, or by something else that arrives.
+        talk.toggle(line);
+        assert_eq!(opened(&mut talk), None);
+        talk.toggle(line);
+        assert_eq!(opened(&mut talk).as_deref(), Some("b.rs"));
+        let other = Read::whole("x:/2", None);
+        talk.loaded(&other, Ok(list()));
+        assert!(!talk.opened.unwrap().1);
+        talk.toggle(line);
+        talk.toggle(line);
+        assert!(talk.see((line, line), 0.0, false, true));
+        assert_eq!(opened(&mut talk), None);
     }
 
     /// Everything else would be worse: then nothing new would ever come.

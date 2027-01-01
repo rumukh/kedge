@@ -219,11 +219,12 @@ impl Transcript {
             .current
             .and_then(|(key, spot)| Some((self.document.find(key)?, spot)));
         let Some((row, spot)) = here else {
-            // It starts with what's visible. A question is more important than everything else.
+            // It starts with what's visible, from the top or from the bottom. A question is more important
+            // than everything else.
             let questions = self.document.questions();
             let question = questions.first().map(|(_, range)| range.end - 1);
             let placed = self.scroll.placed().iter().map(|placed| placed.index);
-            if self.is_panel() && !is_next {
+            if question.is_none() && !is_next {
                 let mut placed = placed.rev();
                 return placed.find_map(|index| spots_of(index).next_back());
             }

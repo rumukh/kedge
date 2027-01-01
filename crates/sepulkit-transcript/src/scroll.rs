@@ -18,6 +18,13 @@ const TINY: f32 = 0.5;
 /// How far down a place comes that somebody has looked for, as a share of the view.
 const SHOWN: f32 = 0.35;
 
+/// How much of what somebody has opened should be visible, as a share of the view, if there's so much of it.
+const OPENED: f32 = 0.5;
+
+/// If a smaller share of that is visible, it's worth moving the row that was opened. Otherwise, that one stays
+/// below the mouse, so that another click closes it.
+const ENOUGH: f32 = 0.5;
+
 /// What's known about a row before it's visible.
 #[derive(Clone, Copy, Debug)]
 pub struct Item<K> {
@@ -65,6 +72,9 @@ enum Goal<K> {
     Reveal(K),
     /// A place in this row becomes visible, and so much of the row is above that.
     Show(K, f32),
+    /// The user has opened the first of these rows, and what's in there ends with the second one. The first
+    /// one only moves if there isn't [`ENOUGH`] of that to see below it.
+    Open(K, K),
 }
 
 #[derive(Debug)]
@@ -346,6 +356,28 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
                     self.anchor = index;
                 }
             }
+            Goal::Open(key, last) => {
+                let find = |key| self.rows.iter().position(|row| row.item.key == key);
+                if let (Some(index), Some(last)) = (find(key), find(last)) {
+                    let most = self.height * OPENED;
+                    let mut inside = 0.0;
+                    for index in index + 1..=last {
+                        if inside >= most {
+                            break;
+                        }
+                        inside += self.know(index, &mut measure);
+                    }
+                    let inside = inside.min(most);
+                    let height = self.know(index, &mut measure);
+                    let top = self.expected_top(index);
+                    let is_enough = end - top - height >= inside * ENOUGH;
+                    self.offset = match is_enough {
+                        true => top,
+                        false => (end - inside - height).max(start),
+                    };
+                    self.anchor = index;
+                }
+            }
             Goal::Stay | Goal::StayOrEnd => {}
         }
 
@@ -376,7 +408,7 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
         self.goal = match self.goal {
             _ if !self.follows => Goal::Stay,
             Goal::End => Goal::End,
-            Goal::StayOrEnd | Goal::Reveal(_) if self.is_end_visible => Goal::End,
+            Goal::StayOrEnd | Goal::Reveal(_) | Goal::Open(..) if self.is_end_visible => Goal::End,
             _ => Goal::Stay,
         };
         let mut content = self.placed.iter();
@@ -494,6 +526,12 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
             (self.anchor, self.offset, self.share) = (index, top, None);
         }
         self.aim(Goal::StayOrEnd);
+    }
+
+    /// What the user has opened in this row becomes visible, as far as that's necessary. `last` is the last
+    /// row of it.
+    pub fn open(&mut self, key: K, last: K) {
+        self.aim(Goal::Open(key, last));
     }
 
     /// How high everything is, including the space around it.
@@ -764,6 +802,37 @@ mod tests {
         list.lay_out();
         assert_eq!(list.top(29), before);
         assert!(list.scroll.is_following());
+    }
+
+    /// Otherwise, a click at the end of the view would look as if nothing had happened.
+    #[test]
+    fn what_the_user_opens_doesnt_stay_below_the_view() {
+        let open = |key: u32, count: u32| {
+            let mut list = List::new(&[40.0; 30]);
+            let before = list.top(key).unwrap();
+            let index = key as usize - 1;
+            list.scroll.hold(index);
+            let new = (100..100 + count).map(|key| (key, 30.0));
+            let new: Vec<(u32, f32)> = [(key, 40.0)].into_iter().chain(new).collect();
+            list.replace(index..index + 1, &new);
+            list.scroll.open(key, 99 + count);
+            list.lay_out();
+            (before, list)
+        };
+        let end = HEIGHT - BOTTOM;
+        // All of it becomes visible if it isn't much, and a part of it otherwise.
+        let (_, list) = open(30, 2);
+        assert_eq!(list.top(101), Some(end - 30.0));
+        for key in [30, 29] {
+            let (_, list) = open(key, 90);
+            assert_eq!(list.top(key), Some(end - 40.0 - HEIGHT * OPENED));
+            assert!(!list.scroll.is_following());
+        }
+        // Here, there's enough to see already.
+        for (key, count) in [(29, 2), (27, 90), (26, 90)] {
+            let (before, list) = open(key, count);
+            assert_eq!(list.top(key), Some(before));
+        }
     }
 
     /// Somebody closes a long group from its middle, with the keyboard, or a reply breaks off

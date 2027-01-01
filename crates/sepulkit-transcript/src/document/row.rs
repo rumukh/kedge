@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use jiff::Timestamp;
+use sepulkit_link::changes;
 
 use crate::{
     call::{Detail, Known, Section, Status, Tool},
@@ -206,11 +207,21 @@ pub struct Line {
     /// If there's no room for all of the title, it loses its beginning. The name of a file is at the end of its
     /// path.
     pub keeps_end: bool,
-    /// Why it isn't just done.
+    /// Why it isn't just done, or what else there's to say.
     pub note: String,
+    /// It says something that nobody may miss, so all of its words are there. If there's no room for the note beside
+    /// the title, it comes below that. Only code can still be cut.
+    pub keeps_words: bool,
     pub time: Option<Time>,
     /// `None` if there's nothing more to see.
     pub is_open: Option<bool>,
+}
+
+impl Line {
+    /// See [`What::Outcome`].
+    pub fn is_outcome(&self) -> bool {
+        matches!(self.what, What::Outcome { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -223,6 +234,12 @@ pub enum What {
         /// The agent may still add something to it.
         is_live: bool,
         has_problem: bool,
+    },
+    /// What has come of a turn, or of a single file or check in there.
+    Outcome {
+        tone: changes::Tone,
+        /// Otherwise, Sepulkit is still finding it out.
+        is_known: bool,
     },
 }
 

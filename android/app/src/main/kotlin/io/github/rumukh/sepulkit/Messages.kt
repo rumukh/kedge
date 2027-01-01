@@ -355,6 +355,8 @@ sealed interface Show {
         val isNew: Boolean,
         val changes: kotlin.collections.List<Change>,
         val place: Place?,
+        /** What the user has opened, or what has just been loaded for that. It should be on the screen. */
+        val opened: Opened? = null,
     ) : Show
 
     @Serializable
@@ -808,6 +810,9 @@ data class Waiting(
 
 @Serializable data class Place(val row: Int, val share: Float)
 
+/** A row that's open, and the last one of those that are only there because of that. */
+@Serializable data class Opened(val row: Int, val last: Int)
+
 @Serializable
 @JsonClassDiscriminator("is")
 sealed interface Ready {
@@ -952,6 +957,8 @@ sealed interface Content {
         /** If there's no room for all of the title, it loses its beginning. */
         val keepsEnd: Boolean = false,
         val note: String,
+        /** Nobody may miss what it says, so all of its words have to be there, except for code. */
+        val keepsWords: Boolean = false,
         val took: Long?,
         val since: Long?,
         val isOpen: Boolean?,
