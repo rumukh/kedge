@@ -1,0 +1,581 @@
+//! Who has changed what, and what has changed since a check.
+//!
+//! There's no disk, no clock and no window in here. Everything follows from what's given.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use sepulkit_core::time::Timestamp;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    look::{BLUR, Change, Look, Looks, Name},
+    state::{State, is_same},
+};
+
+/// If a file has changed later than this after the look before, and nothing of the agent ran in between, it's likely
+/// enough that it was somebody else. In milliseconds.
+const LONGEST_GAP: u64 = 60_000;
+
+/// An edit, with what it has found and left behind. Of this agent, or of another one on the same host.
+#[derive(Clone, Debug, Default)]
+pub struct Edit {
+    pub name: Name,
+    pub begun: Timestamp,
+    pub ended: Timestamp,
+    /// Otherwise, it has changed nothing.
+    pub has_worked: bool,
+    pub before: State,
+    pub after: State,
+    /// When somebody had changed the file the last time before that.
+    pub found_at: Option<Timestamp>,
+    /// What's different, for a file that nobody else knows.
+    pub difference: Option<Difference>,
+    /// The name of the other agent's session.
+    pub by: Option<Box<str>>,
+}
+
+/// What's different in a text.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Difference {
+    pub added: u64,
+    pub removed: u64,
+    /// In the usual form, with a line that starts with `@@` before each place. `None` if it's too large.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<Box<str>>,
+}
+
+/// Anything else that can change files.
+#[derive(Clone, Debug, Default)]
+pub struct Command {
+    /// What to call it: what changes something in there.
+    pub name: Box<str>,
+    /// All of it.
+    pub text: Box<str>,
+    pub begun: Timestamp,
+    /// `None` if it still runs.
+    pub ended: Option<Timestamp>,
+    /// It's only Git, and gets files from a commit, a stash or a patch.
+    pub brings: bool,
+    /// Apart from what its checks leave behind, it doesn't change anything.
+    pub changes_nothing: bool,
+    /// Its call has returned before its end.
+    pub goes_on: bool,
+    pub checks: Vec<Check>,
+    /// The name of another agent's session.
+    pub by: Option<Box<str>>,
+}
+
+/// A test, a lint or a build.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Check {
+    pub name: Box<str>,
+    #[serde(default)]
+    pub is_test: bool,
+    #[serde(default, skip_serializing_if = "Place::is_here")]
+    pub place: Place,
+    pub begun: Timestamp,
+    pub ended: Timestamp,
+    /// `None` if nobody knows, or if it was stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_stopped: bool,
+    /// How many tests have run, if it says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<u64>,
+    /// The call that it was in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<Box<str>>,
+}
+
+/// Where a check has run.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Place {
+    /// In the folder of the session.
+    #[default]
+    Here,
+    /// In another folder of the same project.
+    In(Box<str>),
+    /// In another project. So it says nothing about this one.
+    Elsewhere,
+}
+
+impl Place {
+    fn is_here(&self) -> bool {
+        *self == Self::Here
+    }
+}
+
+/// Everything that somebody has seen or written down.
+#[derive(Clone, Debug, Default)]
+pub struct Seen {
+    /// Empty if nobody could look, because there's no Git.
+    pub looks: Vec<Look>,
+    pub edits: Vec<Edit>,
+    pub commands: Vec<Command>,
+    /// What others have done at the same time.
+    pub other_edits: Vec<Edit>,
+    pub other_commands: Vec<Command>,
+    /// What has happened before this isn't a part of the turn. It's only later than the first look if that's an old
+    /// one.
+    pub begun: Timestamp,
+}
+
+/// What follows from that.
+///
+/// It's saved with the turn, so it may only grow.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Evidence {
+    /// What has happened to each file, one after the other. Files that are the same again aren't in here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<Name, Vec<Piece>>,
+    /// In the order in which they have run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<Checked>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<Failed>,
+    /// Nobody could look, so only the edits are known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_blind: bool,
+}
+
+/// A part of what has happened to a file.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Piece {
+    #[serde(flatten)]
+    pub who: Who,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Timestamp>,
+    /// What's different. If several edits are put together, each can have one of its own. It's empty if there's no text
+    /// to compare.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub differences: Vec<Difference>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "who", content = "name", rename_all = "snake_case")]
+pub enum Who {
+    /// An edit of this agent. That's certain.
+    Edit,
+    /// It has happened while this command ran.
+    Command(Box<str>),
+    /// The same with a command of Git that brings something.
+    Git(Box<str>),
+    /// It was this command or somebody else.
+    Maybe(Box<str>),
+    /// An edit of the agent in another session. That's certain.
+    Agent(Box<str>),
+    /// Nothing of this agent ran at that time.
+    Other,
+    /// The same, but this command had run before that, and may have changed the file, too.
+    OtherAfter(Box<str>),
+    // Also stands for anything that a newer version may add, so it has to come last.
+    #[serde(other)]
+    Unknown,
+}
+
+impl Who {
+    /// Whether it counts as a change of this turn.
+    pub fn is_own(&self) -> bool {
+        matches!(self, Self::Edit | Self::Command(_))
+    }
+
+    /// Whether it may be one.
+    pub fn is_maybe_own(&self) -> bool {
+        matches!(self, Self::Maybe(_) | Self::OtherAfter(_) | Self::Unknown)
+    }
+}
+
+/// What has changed since a check began, and whether that's certain. A name with `/` at its end is a folder in which
+/// something may have come and gone. `None` if nobody knows.
+pub type Since = Option<BTreeMap<Name, bool>>;
+
+/// How a check has gone, and what it still says.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Checked {
+    #[serde(flatten)]
+    pub check: Check,
+    pub since: Since,
+}
+
+/// An edit that hasn't worked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failed {
+    pub name: Name,
+    /// This turn has changed the file after that. Maybe that has made up for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_changed_later: bool,
+}
+
+impl Command {
+    /// Whether it ran at that time.
+    fn ran_at(&self, at: Timestamp) -> bool {
+        self.begun.0 <= at.0 + BLUR && self.ended.is_none_or(|ended| at.0 <= ended.0 + BLUR)
+    }
+
+    fn ended_after(&self, at: Timestamp) -> bool {
+        self.ended.is_none_or(|ended| ended > at)
+    }
+}
+
+impl Edit {
+    fn has_changed(&self) -> bool {
+        self.has_worked && !is_same(&self.before, &self.after)
+    }
+}
+
+pub fn evidence(seen: &Seen) -> Evidence {
+    let changed = seen.looks.iter().flat_map(|look| look.changes.keys());
+    let edited = seen.edits.iter().filter(|edit| edit.has_worked);
+    let names: BTreeSet<&Name> = changed.chain(edited.map(|edit| &edit.name)).collect();
+    let single: BTreeMap<_, _> = names.into_iter().map(|it| (it, seen.pieces(it))).collect();
+    let was_changed_later = |failed: &Edit| {
+        let is_later = |piece: &Piece| piece.at.is_some_and(|at| at >= failed.ended);
+        let mut pieces = single.get(&failed.name).into_iter().flatten();
+        pieces.any(|piece| piece.who.is_own() && is_later(piece))
+    };
+    let failed = seen.edits.iter().filter(|edit| !edit.has_worked);
+    let failed = failed.map(|edit| Failed {
+        name: edit.name.clone(),
+        was_changed_later: was_changed_later(edit),
+    });
+    let failed = failed.collect();
+    let checks = seen.commands.iter().flat_map(|command| &command.checks);
+    let checks = checks.map(|check| Checked {
+        since: seen.since(check),
+        check: check.clone(),
+    });
+    let mut checks: Vec<Checked> = checks.collect();
+    checks.sort_by_key(|it| it.check.begun);
+    let files = single.into_iter().filter_map(|(name, pieces)| {
+        let pieces = joined(pieces);
+        let (first, last) = (pieces.first()?, pieces.last()?);
+        let is_other = !is_same(&first.before, &last.after);
+        is_other.then(|| (name.clone(), pieces))
+    });
+    Evidence {
+        files: files.collect(),
+        checks,
+        failed,
+        is_blind: seen.looks.is_empty(),
+    }
+}
+
+impl Seen {
+    /// All that has happened to a file, one after the other. Edits are certain. Everything else is seen by looking.
+    fn pieces(&self, name: &str) -> Vec<Piece> {
+        let looks = Looks(&self.looks);
+        let edits = self.edits.iter().filter(|it| &*it.name == name);
+        // Also those that have changed nothing. They know what they have found, and the file has another time now.
+        let edits: Vec<&Edit> = edits.filter(|it| it.has_worked).collect();
+        let edit = |it: &&Edit| {
+            it.has_changed().then(|| Piece {
+                who: Who::Edit,
+                before: it.before.clone(),
+                after: it.after.clone(),
+                at: Some(it.ended),
+                differences: it.difference.clone().into_iter().collect(),
+            })
+        };
+        let Some(first) = self.looks.first().filter(|_| looks.knows(name)) else {
+            // Git ignores it, or it's somewhere else.
+            return edits.iter().filter_map(edit).collect();
+        };
+
+        enum Event<'a> {
+            Edit(&'a Edit),
+            Look(usize, &'a Look),
+        }
+        // While an edit was changing it, a look may have seen it before or after that. The edit knows better.
+        let is_clear = |look: &Look| {
+            let mut edits = edits.iter();
+            !edits.any(|it| it.begun <= look.ended && it.ended >= look.begun)
+        };
+        let seen = self.looks.iter().enumerate().skip(1);
+        let seen = seen.filter(|(_, look)| is_clear(look));
+        let mut events: Vec<(Timestamp, Event)> = edits
+            .iter()
+            .map(|it| (it.begun, Event::Edit(it)))
+            .chain(seen.map(|(at, look)| (look.begun, Event::Look(at, look))))
+            .collect();
+        events.sort_by_key(|(at, event)| (*at, matches!(event, Event::Look(..))));
+
+        let found = edits.first().filter(|it| it.before.is_some());
+        let mut known = looks.state(0, name).cloned();
+        if !known.as_ref().is_some_and(Option::is_some)
+            && let Some(edit) = found
+            && edit.found_at.is_none_or(|at| at < first.begun)
+        {
+            // It was there, and nobody has touched it since. So either Git ignores it, or nothing was different.
+            known = Some(edit.before.clone());
+        }
+        let Some(mut known) = known.or_else(|| Some(edits.first()?.before.clone())) else {
+            return Vec::new();
+        };
+        let (mut since, mut is_old) = (first.begun, first.is_old);
+        let mut pieces = Vec::new();
+        for (time, event) in events {
+            let (state, mut at, until) = match &event {
+                Event::Edit(edit) => (&edit.before, edit.found_at, edit.begun),
+                Event::Look(index, look) => {
+                    let change = look.changes.get(name);
+                    let at = change.and_then(|change: &Change| change.at);
+                    match looks.state(*index, name) {
+                        Some(state) => (state, at, look.ended),
+                        // It's the same as ever.
+                        None => continue,
+                    }
+                }
+            };
+            if !is_same(state, &known) {
+                let is_look = matches!(event, Event::Look(..));
+                if is_look && state.is_none() && at.is_some_and(|at| at.0 + BLUR < since.0) {
+                    at = None;
+                }
+                // What has happened before this turn isn't a part of it.
+                if at.is_none_or(|at| at >= self.begun) {
+                    let gap = Gap {
+                        since,
+                        until,
+                        is_old,
+                    };
+                    pieces.push(Piece {
+                        who: self.who(name, &known, state, at, &gap),
+                        before: known,
+                        after: state.clone(),
+                        at,
+                        differences: Vec::new(),
+                    });
+                }
+            }
+            known = state.clone();
+            if let Event::Edit(it) = event {
+                pieces.extend(edit(&it));
+                known = it.after.clone();
+            }
+            (since, is_old) = (time, false);
+        }
+        pieces
+    }
+
+    /// Who has made a difference that no edit of this turn explains? `at` is when the file has got to `after`.
+    fn who(
+        &self,
+        name: &str,
+        before: &State,
+        after: &State,
+        at: Option<Timestamp>,
+        gap: &Gap,
+    ) -> Who {
+        let is_it = |it: &&Edit| {
+            it.has_worked
+                && &*it.name == name
+                && gap.since.0 <= it.ended.0 + BLUR
+                && it.begun.0 <= gap.until.0 + BLUR
+                && is_same(&it.before, before)
+                && is_same(&it.after, after)
+        };
+        if let Some(edit) = self.other_edits.iter().find(is_it) {
+            return Who::Agent(edit.by.clone().unwrap_or_default());
+        }
+        let Some(at) = at else {
+            return Who::Unknown;
+        };
+        let is_gone = after.is_none();
+        let (background, calls): (Vec<&Command>, Vec<&Command>) =
+            self.commands.iter().partition(|it| it.goes_on);
+        let ran: Vec<&Command> = calls.iter().copied().filter(|it| it.ran_at(at)).collect();
+        // Others that ran between the two looks, but before that.
+        let is_earlier =
+            |it: &&Command| !it.ran_at(at) && it.ended_after(gap.since) && it.begun <= at;
+        let earlier = calls.iter().copied().rfind(is_earlier);
+        if let (true, Some(earlier)) = (is_gone, earlier) {
+            // It was gone by then at the latest, but nobody knows since when.
+            return Who::Maybe(ran.last().unwrap_or(&earlier).name.clone());
+        }
+        let Some(command) = ran.first() else {
+            // Something in the background only counts if nothing else was at work.
+            let in_background = background.iter().rfind(|it| it.ran_at(at));
+            return match (in_background, earlier) {
+                (Some(command), _) => Who::Maybe(command.name.clone()),
+                (None, Some(command)) => Who::OtherAfter(command.name.clone()),
+                (None, None) => Who::Other,
+            };
+        };
+        let (_, short) = name.rsplit_once('/').unwrap_or(("", name));
+        if is_gone && !command.brings && !command.text.contains(short) {
+            // Somebody else can have deleted it just before that.
+            return Who::Maybe(command.name.clone());
+        }
+        let edited = |it: &Edit| {
+            let is_then = it.begun.0 <= at.0 + BLUR && at.0 <= it.ended.0 + BLUR;
+            it.has_worked && &*it.name == name && is_then
+        };
+        let others = || {
+            let mut commands = self.other_commands.iter().filter(|it| !it.goes_on);
+            commands.any(|it| it.ran_at(at)) || self.other_edits.iter().any(edited)
+        };
+        if others()
+            || ran.len() > 1
+            || gap.is_old
+            || self.idle(&calls, gap.since, at) > LONGEST_GAP
+            || ran.iter().all(|it| it.changes_nothing)
+        {
+            return Who::Maybe(command.name.clone());
+        }
+        match command.brings {
+            true => Who::Git(command.name.clone()),
+            false => Who::Command(command.name.clone()),
+        }
+    }
+
+    /// For how long none of these ran between the two times.
+    fn idle(&self, calls: &[&Command], since: Timestamp, until: Timestamp) -> u64 {
+        let busy = calls.iter().map(|it| {
+            let end = it.ended.unwrap_or(until).min(until);
+            end.0.saturating_sub(it.begun.max(since).0)
+        });
+        until.0.saturating_sub(since.0).saturating_sub(busy.sum())
+    }
+
+    /// What has changed since a check began.
+    ///
+    /// What counts is the first look after it, also if others have begun in between, because a look makes way for the
+    /// next call.
+    fn since(&self, check: &Check) -> Since {
+        let looks = Looks(&self.looks);
+        let is_before = |at: Timestamp| at.0 + BLUR < check.begun.0;
+        let edits = || self.edits.iter().chain(&self.other_edits);
+        let later: Vec<&Edit> = edits()
+            .filter(|it| it.has_changed() && !is_before(it.ended))
+            .collect();
+        let mut since = BTreeMap::new();
+        if self.looks.is_empty() {
+            since.extend(later.iter().map(|it| (it.name.clone(), true)));
+            return Some(since);
+        }
+        let after = self.looks.iter().position(|it| it.begun >= check.ended)?;
+        let before = self.looks.iter().rposition(|it| it.ended <= check.begun)?;
+        let (first, last) = (&self.looks[before], &self.looks[after]);
+        // A command that ran since the look before may have made files that no look has seen.
+        let commands = self.commands.iter().chain(&self.other_commands);
+        let mut commands = commands.filter(|it| !it.changes_nothing && !it.goes_on);
+        let has_gap = commands.any(|it| it.begun < check.begun && it.ended_after(first.ended));
+
+        // New files that were made while the check ran are its own, such as a report, as far as anybody can tell.
+        let mut own = BTreeSet::new();
+        let between = self.looks[before + 1..=after].iter();
+        for (name, change) in between.flat_map(|look| &look.changes) {
+            // Whatever is as new as the check may have come too late for it.
+            if change.at.is_some_and(is_before) {
+                continue;
+            }
+            let was_in_time = change.at.is_some_and(|at| at <= check.ended);
+            let born_before = change.born.map(is_before);
+            if !has_gap && was_in_time && born_before == Some(false) {
+                own.insert(name);
+                continue;
+            }
+            let is_new = change.before.is_none() && change.after.is_some();
+            let is_certain = match is_new && was_in_time {
+                // Whether it was there when the check began is only certain if it was made before that.
+                true => born_before == Some(true),
+                // If a file is gone, only the latest possible time is known.
+                false => change.after.is_some() && change.at.is_some(),
+            };
+            *since.entry(name.clone()).or_default() |= is_certain;
+        }
+        // An edit knows what was in a file when the check began, also if no look has seen that.
+        let known = edits().filter(|it| it.has_worked && is_before(it.ended));
+        let known = known.filter(|it| it.ended >= first.begun);
+        let known: BTreeMap<&Name, &Edit> = known.map(|it| (&it.name, it)).collect();
+        for (name, edit) in known {
+            let Some(state) = looks.state(after, name).filter(|_| looks.knows(name)) else {
+                continue;
+            };
+            let written = last.written.get(name);
+            let is_later = state.is_none() || written.is_some_and(|at| !is_before(*at));
+            if is_later && !is_same(state, &edit.after) {
+                *since.entry(name.clone()).or_default() |= state.is_some();
+            }
+        }
+        // Written since, although the content is the same: it may have been another one while the check ran, as with
+        // `git stash`.
+        for (name, at) in &last.written {
+            if !is_before(*at) && !own.contains(name) {
+                since.entry(name.clone()).or_insert(true);
+            }
+        }
+        // If such a file is gone again, only its folder tells.
+        if has_gap {
+            let edited = later.iter().filter(|it| it.ended >= check.ended);
+            let edited: Vec<&Name> = edited.map(|it| &it.name).collect();
+            let gone: Vec<Name> = last
+                .folders
+                .iter()
+                .filter(|(_, at)| **at >= check.ended)
+                .map(|(folder, _)| folder)
+                .filter(|folder| {
+                    let mut known = since.keys().chain(edited.iter().copied());
+                    let is_gone =
+                        |name: &str| looks.state(after, name).is_some_and(Option::is_none);
+                    !known.any(|name| {
+                        folder_of(name) == &***folder || is_in(name, folder) && is_gone(name)
+                    })
+                })
+                .map(|folder| format!("{folder}/").into())
+                .collect();
+            since.extend(gone.into_iter().map(|folder| (folder, false)));
+        }
+        // What a look can't have seen in between, or at all.
+        for edit in later {
+            if edit.begun <= last.begun || !looks.knows(&edit.name) {
+                since.insert(edit.name.clone(), true);
+            }
+        }
+        // After that, only what isn't the same any more in the end.
+        for name in looks.differences(after, self.looks.len() - 1) {
+            since.insert(name.clone(), true);
+        }
+        Some(since)
+    }
+}
+
+/// The time between two looks.
+struct Gap {
+    since: Timestamp,
+    until: Timestamp,
+    /// It began before the turn did.
+    is_old: bool,
+}
+
+fn folder_of(name: &str) -> &str {
+    name.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+fn is_in(name: &str, folder: &str) -> bool {
+    let rest = name.strip_prefix(folder);
+    folder.is_empty() || rest.is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The same without what lies between two changes by the same one, and without what has changed nothing.
+fn joined(all: Vec<Piece>) -> Vec<Piece> {
+    let mut joined: Vec<Piece> = Vec::new();
+    for piece in all {
+        match joined.last_mut() {
+            Some(last) if last.who == piece.who && is_same(&last.after, &piece.before) => {
+                last.after = piece.after;
+                last.at = piece.at;
+                last.differences.extend(piece.differences);
+            }
+            _ => joined.push(piece),
+        }
+    }
+    joined.retain(|piece| !is_same(&piece.before, &piece.after));
+    joined
+}

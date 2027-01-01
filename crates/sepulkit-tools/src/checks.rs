@@ -57,7 +57,11 @@ pub struct Run {
 
 /// The checks among the programs of a command that has ended just now. If Windows has left out some,
 /// `named` are those that its text [names](About::runs).
-pub(crate) fn runs(programs: &Programs, about: &About, named: impl FnOnce() -> Vec<Run>) -> Vec<Run> {
+pub(crate) fn runs(
+    programs: &Programs,
+    about: &About,
+    named: impl FnOnce() -> Vec<Run>,
+) -> Vec<Run> {
     let now: Timestamp = SystemTime::now().into();
     let all = &programs.all;
     // What's known about those that each of them has started: whether there are any, and whether one has failed.

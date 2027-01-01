@@ -6765,6 +6765,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "sepulkit-changes"
+version = "0.7.2"
+dependencies = [
+ "ahp-types",
+ "sepulkit-core",
+ "sepulkit-link",
+ "sepulkit-paths",
+ "sepulkit-tools",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tracing",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "sepulkit-cli"
 version = "0.7.2"
 dependencies = [

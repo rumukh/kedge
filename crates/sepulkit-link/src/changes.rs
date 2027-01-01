@@ -146,6 +146,67 @@ pub struct WholeSession {
     pub list: Uri,
 }
 
+impl Changes {
+    /// The same as a text, for a terminal. `diff` also shows what's different.
+    pub fn to_text(&self, diff: bool) -> String {
+        let mut text = String::new();
+        let own = match &self.summary {
+            Some(summary) => match &*summary.note {
+                "" => summary.title.clone(),
+                note => format!("{} · {note}", summary.title),
+            },
+            None if self.files.is_empty() => "Nothing changed".into(),
+            None => "Changed".into(),
+        };
+        text += &format!("{own}\n");
+        add_files(&mut text, &self.files, diff);
+        if !self.others.is_empty() {
+            text += "Changed meanwhile, but not by this agent for certain:\n";
+            add_files(&mut text, &self.others, diff);
+        }
+        if !self.checks.is_empty() {
+            text += "Checks:\n";
+        }
+        for check in &self.checks {
+            text += &format!("  {}: {}\n", check.name, without_marks(&check.note));
+            for more in &check.details {
+                text += &format!("    {}\n", without_marks(more));
+            }
+        }
+        for note in &self.notes {
+            text += &format!("{note}\n");
+        }
+        text
+    }
+}
+
+fn add_files(text: &mut String, files: &[ChangedFile], diff: bool) {
+    for file in files {
+        let count = |sign: char, count: Option<u64>| count.map(|count| format!(" {sign}{count}"));
+        *text += &format!("  {}", file.name);
+        text.extend(count('+', file.added));
+        text.extend(count('−', file.removed));
+        if !file.note.is_empty() {
+            *text += &format!("  ({})", file.note);
+        }
+        text.push('\n');
+        for it in file.differences.iter().filter(|_| diff) {
+            if !it.by.is_empty() {
+                *text += &format!("{}:\n", it.by);
+            }
+            match &it.diff {
+                Some(diff) => *text += diff,
+                None => *text += "(This is too long to show it here.)\n",
+            }
+        }
+    }
+}
+
+/// Without the signs around names. A list has enough of them.
+fn without_marks(text: &str) -> String {
+    text.replace('`', "")
+}
+
 fn is_false(it: &bool) -> bool {
     !it
 }
