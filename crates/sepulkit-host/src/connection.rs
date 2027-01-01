@@ -85,7 +85,7 @@ use crate::{
     history::Limit,
     host::Host,
     hub::{ConnectionId, Outbox, Outgoing, Place, Reply, outbox, tell_end},
-    models::{self, PROVIDER},
+    models::PROVIDER,
     names::{self, Channel},
     network,
     once::Key,
@@ -898,10 +898,9 @@ impl Client {
                         }
                     }
                     Some(Channel::Host) => answer_later(&self.host, reply, move || {
+                        let choice = host.choose_model(&params.model, None)?;
+                        // That may have taken a while.
                         host.devices.check(by)?;
-                        let memory = host.remembered.get();
-                        let long_context = memory.long_context();
-                        let choice = models::choose(&params.model, &memory.models, long_context)?;
                         host.prefer(choice)?;
                         Ok(Dispatched { already: false })
                     }),

@@ -125,19 +125,23 @@ impl Round {
 #[serde(default)]
 struct Quiet {
     looks: u32,
-    /// How much processor time it had used before that.
-    used: Duration,
+    /// How much processor time it had used before that. `None` as long as nobody has measured it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    used: Option<Duration>,
 }
 
 impl Quiet {
     /// Counts looks and not hours, because a computer that sleeps leaves nobody the time to do
     /// anything. Returns whether that was long enough.
     fn look(&mut self, look: &Look, pause: Duration, is_needed: bool) -> bool {
-        let computes = |used: Duration| used.saturating_sub(self.used) >= pause;
-        if is_needed || look.silence < pause || look.used.is_some_and(computes) {
+        // The first measurement only comes after a while. What it has used until then was for its start.
+        self.used = self.used.or(look.used);
+        let used = look.used.zip(self.used);
+        let computes = used.is_some_and(|(now, before)| now.saturating_sub(before) >= pause);
+        if is_needed || look.silence < pause || computes {
             *self = Self {
                 looks: 0,
-                used: look.used.unwrap_or_default(),
+                used: look.used,
             };
             return false;
         }
@@ -397,6 +401,13 @@ mod tests {
         assert_eq!(after(&mut |hour| (slow(hour), false)), Some(24));
         let busy = |hour| look(long, Some(HOUR * hour / 20));
         assert_eq!(after(&mut |hour| (busy(hour), false)), None);
+        // It has needed nearly an hour to start, but nobody knew that at first, so it counted as busy.
+        let starts = |hour| match hour {
+            1..4 => (look(long, None), true),
+            4..14 => (look(long, Some(HOUR * 9 / 10)), false),
+            _ => (look(long, Some(HOUR * 11 / 10)), false),
+        };
+        assert_eq!(after(&mut |hour| starts(hour)), Some(27));
         // If nobody knows what it computes, only its silence counts.
         assert_eq!(after(&mut |_| (look(long, None), false)), Some(24));
         let talks = |hour: u32| look(if hour % 20 == 0 { HOUR / 2 } else { long }, Some(HOUR / 2));

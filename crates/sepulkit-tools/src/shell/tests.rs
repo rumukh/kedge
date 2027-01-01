@@ -972,7 +972,9 @@ async fn a_command_says_what_was_stopped_with_it() {
             let outcome = run(&mut session, &shell, command).await;
             let text = text(&outcome);
             if expected.is_empty() {
-                assert_eq!(text, "Exit code: 0", "{command}");
+                // If bash notices an end before its own, it says so itself.
+                let says_nothing = text.ends_with("Exit code: 0") && !text.contains("Stopped");
+                assert!(says_nothing, "{command}: {text}");
                 continue;
             }
             let expected =
