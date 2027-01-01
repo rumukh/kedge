@@ -89,6 +89,7 @@ sepulkit                          # talk to an agent in this folder
 sepulkit new "Fix the tests"      # start a session, print the answer
 sepulkit prompt last "And now?"   # go on with it
 sepulkit list                     # also has the sessions of GitHub Copilot
+sepulkit find "rate limit"        # in which of them something was said, and when
 sepulkit web "What's new in Go?"  # search the web, or print a page as text
 sepulkit automation               # what starts by itself, and what has come of it
 sepulkit pair                     # let another device work with the sessions here
