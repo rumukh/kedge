@@ -557,14 +557,22 @@ impl Rig {
     /// Nobody can even read this session until the result is dropped. If its file was somewhere else for that
     /// time, it would look deleted for a moment.
     pub fn block_file_of(&self, talk: &Talk) -> rusqlite::Connection {
-        let file = self.file_of(talk);
-        assert!(file.exists());
-        let file = rusqlite::Connection::open(file).unwrap();
-        file.busy_timeout(PATIENCE).unwrap();
-        file.pragma_update(None, "locking_mode", "EXCLUSIVE")
-            .unwrap();
-        file.execute_batch("BEGIN EXCLUSIVE").unwrap();
-        file
+        let path = self.file_of(talk);
+        assert!(path.exists());
+        let start = Instant::now();
+        loop {
+            let file = rusqlite::Connection::open(&path).unwrap();
+            file.busy_timeout(PATIENCE).unwrap();
+            file.pragma_update(None, "locking_mode", "EXCLUSIVE")
+                .unwrap();
+            match file.execute_batch("BEGIN EXCLUSIVE") {
+                Ok(()) => return file,
+                // If a host has it open at this moment, SQLite doesn't wait for that.
+                Err(error) => assert!(start.elapsed() < PATIENCE, "{error}"),
+            }
+            drop(file);
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// What the host has written down so far. It does that on a thread of its own, so a line can

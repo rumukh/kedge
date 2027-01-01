@@ -26,12 +26,7 @@ impl Rig {
 
     async fn find_in(&self, channel: &str, text: &str) -> FoundText {
         let client = self.client().await;
-        let question = FindText {
-            channel: channel.into(),
-            text: text.into(),
-            most: 50,
-            places: 50,
-        };
+        let question = question(channel, text);
         let complete = async {
             loop {
                 let found = client.client.request(FIND_TEXT, &question).await;
@@ -52,6 +47,15 @@ impl Rig {
             let content = fs::read(file).unwrap_or_default();
             content.windows(text.len()).any(|it| it == text.as_bytes())
         })
+    }
+}
+
+fn question(channel: &str, text: &str) -> FindText {
+    FindText {
+        channel: channel.into(),
+        text: text.into(),
+        most: 50,
+        places: 50,
     }
 }
 
@@ -88,6 +92,7 @@ fn text_at(turns: &[Turn], place: &FoundPlace) -> String {
     let found = parts.find(|(id, _)| id == part);
     found.unwrap_or_else(|| panic!("no part for {place:?}")).1
 }
+
 /// Opens each chat and looks whether the places are right.
 async fn check_places(client: &mut Follower, found: &FoundText) {
     for session in &found.sessions {
@@ -179,6 +184,7 @@ async fn what_was_said_is_found_until_its_session_is_deleted() {
     assert!(!rig.remembers("oyster") && rig.remembers("Sell the pearl"));
     assert_eq!(only(&rig.find("pearl").await).session, other.session);
 }
+
 /// It doesn't matter where a session is, or whether somebody has opened it.
 #[tokio::test(flavor = "multi_thread")]
 async fn sessions_of_copilot_are_found_before_anybody_imports_them() {
@@ -305,12 +311,7 @@ async fn a_search_survives_everything() {
     for pause in [0, 20, 60, 150] {
         rig.start_host();
         let client = rig.client().await;
-        let question = FindText {
-            channel: HOST.into(),
-            text: "pearl".into(),
-            most: 1,
-            places: 1,
-        };
+        let question = question(HOST, "pearl");
         let asked = client.client.request::<FoundText>(FIND_TEXT, &question);
         let _ = tokio::time::timeout(Duration::from_millis(pause), asked).await;
         rig.kill_host();
@@ -329,12 +330,7 @@ async fn a_search_survives_everything() {
     std::io::Write::write_all(&mut damaged.unwrap(), garbage.as_bytes()).unwrap();
     eventually("the search works again", || async {
         let client = rig.client().await;
-        let question = FindText {
-            channel: HOST.into(),
-            text: "shell".into(),
-            most: 50,
-            places: 1,
-        };
+        let question = question(HOST, "shell");
         let found = client
             .client
             .request::<FoundText>(FIND_TEXT, &question)
@@ -344,6 +340,48 @@ async fn a_search_survives_everything() {
     })
     .await;
     check(&rig).await;
+}
+
+/// After that, the host reads everything once more, and the texts get other numbers.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_gets_the_words_of_another_session_after_a_damage() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let mut talks = Vec::new();
+    for prompt in ["A black pearl", "A white pearl", "A red pearl"] {
+        let talk = client.new_session(&rig).await;
+        client.ask(&talk, prompt).await;
+        talks.push((talk, prompt));
+    }
+    assert_eq!(rig.find("pearl").await.sessions.len(), 3);
+    // The newest one is read first, and that's another one the next time.
+    client.ask(&talks[0].0, "Clean it.").await;
+    assert_eq!(rig.find("clean").await.sessions.len(), 1);
+    rig.kill_host();
+    rig.start_host();
+    assert_eq!(rig.find("pearl").await.sessions.len(), 3);
+
+    // Only a search notices it. Then the host comes as far as the second session.
+    let file = rusqlite::Connection::open(rig.place.folder.join("said.db")).unwrap();
+    file.execute_batch("DROP TABLE texts").unwrap();
+    drop(file);
+    let blocked = rig.block_file_of(&talks[1].0);
+    eventually("the first session", || async {
+        let client = rig.client().await;
+        let found = client.client.request(FIND_TEXT, question(HOST, "pearl"));
+        let found: FoundText = found.await.unwrap();
+        for session in &found.sessions {
+            let of_session = |(talk, _): &&(Talk, &str)| talk.session == session.session;
+            let (_, prompt) = talks.iter().find(of_session).unwrap();
+            let is_right = |place: &FoundPlace| place.text.contains(prompt);
+            assert!(session.places.iter().all(is_right), "{found:?}");
+        }
+        let mut sessions = found.sessions.iter();
+        let first = sessions.find(|it| it.session == talks[0].0.session)?;
+        (!first.places.is_empty()).then_some(())
+    })
+    .await;
+    drop(blocked);
 }
 
 fn as_agent(rig: &Rig, session: &str, arguments: &[&str]) -> cli::Done {

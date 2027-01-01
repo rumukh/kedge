@@ -275,7 +275,8 @@ impl Said {
         let answer = spawn_blocking(move || {
             let found = host.said.answer(&host, &words, only, &question);
             if let Err(StoreError::Damaged(_)) = &found {
-                // The next look writes all of it again.
+                // The file is gone, and the next look writes all of it again.
+                *lock(&host.said.memory) = None;
                 lock(&host.said.wish).begun_at = None;
                 return Ok(FoundText::default());
             }
@@ -341,7 +342,11 @@ impl Said {
             let name = name.unwrap_or_else(|| hit.session.to_string());
             let mut places = Vec::with_capacity(hit.places.len());
             for number in hit.places {
-                places.extend(file.text(number)?.map(|text| show(&name, text, words)));
+                let text = file.text(hit.session, number)?;
+                let place = text.map(|text| show(&name, text, words));
+                // If the file was damaged, there may already be a new one. In there, the numbers stand for
+                // other texts.
+                places.extend(place.filter(|place| !place.hits.is_empty()));
             }
             sessions.push(FoundSession {
                 session: names::session_uri(&name),

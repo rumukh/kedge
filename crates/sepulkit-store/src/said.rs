@@ -270,13 +270,15 @@ impl Said {
         })
     }
 
-    /// `None` if it's gone by now.
-    pub fn text(&self, number: i64) -> Result<Option<SaidText>, StoreError> {
+    /// The text in this session with this number. `None` if it's gone by now, also if another session has
+    /// that number since.
+    pub fn text(&self, session: SessionId, number: i64) -> Result<Option<SaidText>, StoreError> {
         self.with(|db| {
             let mut statement = db.prepare_cached(
-                "SELECT at, who, branch, turn, part, text FROM texts WHERE id = ?1",
+                "SELECT at, who, branch, turn, part, text FROM texts
+                 WHERE id = ?1 AND source = (SELECT number FROM sources WHERE session = ?2)",
             )?;
-            let text = statement.query_row([number], |row| {
+            let text = statement.query_row(params![number, session.to_string()], |row| {
                 let branch: Option<String> = row.get(2)?;
                 Ok(SaidText {
                     at: Timestamp(row.get::<_, i64>(0)? as u64),

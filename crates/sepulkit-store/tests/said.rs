@@ -80,9 +80,10 @@ fn what_was_said_is_there_until_its_session_goes() {
     let mut first = news(false, &["a pearl"]);
     first.texts.push(of_agent.clone());
     let numbers = said.add(session(1), &first, || true).unwrap().unwrap();
-    assert_eq!(said.text(numbers[1]).unwrap(), Some(of_agent));
     said.add(session(2), &news(false, &["a shell"]), || true)
         .unwrap();
+    assert_eq!(said.text(session(1), numbers[1]).unwrap(), Some(of_agent));
+    assert_eq!(said.text(session(2), numbers[1]).unwrap(), None);
     said.add(session(1), &news(false, &["a crab"]), || true)
         .unwrap();
     // It was deleted in the meantime.
