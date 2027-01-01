@@ -811,6 +811,54 @@ fn what_was_cut_long_ago_has_a_trace_now() {
     assert!(sent[cut.unwrap()].contains(" left out to save space …]"));
 }
 
+/// What a model has refused isn't in what it's told. So it can't go on where another one has stopped.
+#[test]
+fn a_summary_in_parts_is_about_the_same_history() {
+    let tiny = |name: &str| ModelChoice {
+        max_input_tokens: 30_000,
+        ..ModelChoice::unknown(name)
+    };
+    let mut rig = Rig::long_talk_with(model("claude-careful"));
+    rig.send(say(1, "Look at this.", Delivery::Queue)).unwrap();
+    rig.says(vec![text("No.")], StopReason::Refusal);
+    rig.send(Input::UseModel(model("claude-other"))).unwrap();
+    for number in 2..=200 {
+        let prompt = format!("Check reading {number}: {}", "1.5 ".repeat(240));
+        rig.work(number, &prompt, Long::Replies);
+    }
+    let starts_over = |rig: &Rig| {
+        let (_, request) = rig.asking();
+        let told = readable(&request).concat();
+        let is_start = told.contains("This is how this conversation began.");
+        let has_refused = request.model == "claude-careful";
+        assert_eq!(told.contains("Look at this."), is_start && !has_refused);
+        is_start
+    };
+    let (other, careful) = (tiny("claude-other"), tiny("claude-careful"));
+    for (turn, model, expected) in [
+        (201, &other, true),
+        (202, &other, false),
+        (203, &careful, true),
+        (204, &other, true),
+    ] {
+        rig.send(Input::UseModel(model.clone())).unwrap();
+        rig.actions.clear();
+        rig.send(say(turn, "And now?", Delivery::Queue)).unwrap();
+        assert_eq!(starts_over(&rig), expected, "{turn}");
+        if turn < 204 {
+            rig.says(vec![text("First part.")], StopReason::EndTurn);
+            rig.send(Input::Stop { turn: id(turn) }).unwrap();
+        }
+    }
+    // While one of them is still writing, the user can also choose another one.
+    for (next, expected) in [(&careful, true), (&other, true), (&other, false)] {
+        rig.send(Input::UseModel(next.clone())).unwrap();
+        rig.says(vec![text("First part.")], StopReason::EndTurn);
+        assert_eq!(rig.asking().1.model, next.model);
+        assert_eq!(starts_over(&rig), expected, "{}", next.model);
+    }
+}
+
 /// Nobody waits for it forever. If that's not enough, some are missing in the last request, and it says so.
 #[test]
 fn a_summary_takes_no_more_than_sixteen_requests() {
@@ -869,9 +917,18 @@ fn a_summary_in_parts_can_be_interrupted() {
     let usage = Rig::usage(&rig.asking().1);
     rig.says(vec![text("First part.")], StopReason::EndTurn);
     assert!(told(&rig).contains(goes_on));
+    let (turn, shown) = (
+        id(201),
+        Event::UsageChanged {
+            turn: id(201),
+            usage,
+        },
+    );
+    assert!(rig.events.contains(&shown), "{:?}", rig.events);
 
-    // The user stops it, and comes back.
-    rig.send(Input::Stop { turn: id(201) }).unwrap();
+    // The user stops it, and comes back. What it has cost stays.
+    rig.send(Input::Stop { turn }).unwrap();
+    assert_eq!(rig.turn(201).head.usage, usage);
     rig.actions.clear();
     rig.send(say(202, "Go on, please.", Delivery::Queue))
         .unwrap();
@@ -921,7 +978,8 @@ fn a_summary_in_parts_can_be_interrupted() {
             _ => None,
         });
     let last = stretches.next_back().unwrap();
-    assert_eq!(last.summary.unwrap().input, usage.input);
+    assert_eq!(last.summary, Some(Usage::default()), "that's paid already");
+    assert_eq!(rig.turn(202).head.usage, usage);
     for number in 1..=200 {
         let prompt = format!("Check reading {number}: {}", "1.5 ".repeat(240));
         trace(&sent, number, &prompt);

@@ -19,7 +19,11 @@
 //! So our own estimate is what Claude would count. It's only for what no server has counted yet, and
 //! it's corrected by [what they have counted before](ratio).
 
-use std::{ops::AddAssign, sync::Arc, time::Duration};
+use std::{
+    ops::{AddAssign, Range},
+    sync::Arc,
+    time::Duration,
+};
 
 use super::{
     ContextUse, Limits, Setup, Trust, bytes,
@@ -124,14 +128,31 @@ pub(super) enum Plan {
 /// A summary of how a conversation began. Whoever writes it couldn't be told everything at once.
 #[derive(Clone, Debug)]
 pub(super) struct Telling {
-    /// When the stretch has started that it's about.
-    pub began: Timestamp,
+    pub history: Whole,
     /// It's about everything before this place in there.
     pub until: usize,
     pub summary: String,
-    /// Of all requests for it so far, and how many those were.
-    pub usage: Usage,
+    /// How many there were for it so far.
     pub requests: u32,
+}
+
+/// A history in which a place always means the same, although more can come at its end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Whole {
+    /// When its stretch has started.
+    began: Option<Timestamp>,
+    /// What isn't in there, because the model that gets it has refused that. See [`accepted`].
+    refused: Option<Range<usize>>,
+}
+
+impl Whole {
+    pub fn of(state: &State, model: &str) -> Self {
+        let refused = state.refused_by(model);
+        Self {
+            began: state.stretch.as_ref().map(|head| head.began),
+            refused: refused.map(|refused| refused.messages.clone()),
+        }
+    }
 }
 
 /// What somebody has written about the older part of a conversation.
@@ -176,7 +197,8 @@ pub(super) fn plan(
         && head.made_for.as_ref() == Some(&state.carried.model);
     let is_full = !is_fine && used(state, setup) > limit_at(state, setup, now);
     if is_full || trouble.too_long > head.too_long {
-        let telling = telling.filter(|telling| telling.began == head.began);
+        let history = Whole::of(state, &state.carried.model.model);
+        let telling = telling.filter(|telling| telling.history == history);
         return shrink(state, setup, size_of, telling, now);
     }
     if bytes::are_too_many(state, size_of) {
@@ -347,7 +369,8 @@ fn shrink(
     let sizes = Sizes::new(state, setup);
     if state.carried.trouble.too_long >= DESPERATE {
         let (written, usage) = match telling {
-            Some(telling) => (Written::Some(&telling.summary), Some(telling.usage)),
+            // What it has used is already saved.
+            Some(telling) => (Written::Some(&telling.summary), Some(Usage::default())),
             None => (Written::Nothing, None),
         };
         let stretch = summarised(state, setup, size_of, now, written, usage);

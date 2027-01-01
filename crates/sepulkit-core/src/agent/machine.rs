@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use super::{
     ContextUse, Setup, Status, Trust, bytes,
-    context::{self, Plan, Telling, Written},
+    context::{self, Plan, Telling, Whole, Written},
     ids::{Ids, time_of},
     input::{
         BackgroundEnd, Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Stopped, Taken,
@@ -1093,7 +1093,12 @@ impl Agent {
                         self.try_without_refused(fx, turn, asking.draft, reply.usage);
                     }
                     Purpose::Reply => self.take_whole_reply(fx, turn, asking.draft, *reply),
-                    Purpose::Summary(until) => self.take_summary(fx, turn, &reply, until),
+                    Purpose::Summary(until) => {
+                        // The user may have chosen another one in the meantime.
+                        let until =
+                            until.map(|until| (until, Whole::of(&self.state, &asking.model)));
+                        self.take_summary(fx, turn, &reply, until);
+                    }
                 }
             }
             piece if asking.purpose == Purpose::Reply => {
@@ -1348,13 +1353,13 @@ impl Agent {
             .collect()
     }
 
-    /// See [`Purpose::Summary`] for `until`.
+    /// See [`Purpose::Summary`] for `until`. That's a place in the history that the model got.
     fn take_summary(
         &mut self,
         fx: &mut Effects,
         turn: PromptId,
         reply: &AssistantMessage,
-        until: Option<usize>,
+        until: Option<(usize, Whole)>,
     ) {
         let texts = reply.parts.iter().filter_map(|part| match part {
             AssistantPart::Text(text) => Some(text.trim()),
@@ -1364,22 +1369,29 @@ impl Agent {
         let is_summary = !text.is_empty() && reply.stop != StopReason::Refusal;
         let text = is_summary.then_some(text);
         let before = self.live.telling.take();
-        let mut usage = before
-            .as_ref()
-            .map(|before| before.usage)
-            .unwrap_or_default();
-        usage += reply.usage.unwrap_or_default();
-        let began = self.state.stretch.as_ref().map(|head| head.began);
-        if let (Some(summary), Some(until), Some(began)) = (&text, until, began) {
+        if let (Some(summary), Some((until, history))) = (&text, until) {
+            // If that was about another one, this has started over.
+            let before = before.filter(|before| before.history == history);
             self.live.telling = Some(Telling {
-                began,
+                history,
                 until,
                 summary: summary.clone(),
-                usage,
                 requests: before.map_or(0, |before| before.requests) + 1,
             });
+            if let Some(usage) = reply.usage {
+                // The rest may never come, because the user stops it or the host dies.
+                let record = Record::Spent {
+                    call: None,
+                    turn: None,
+                    model: reply.model.clone(),
+                    usage,
+                };
+                self.save(fx, record);
+                self.show_usage(fx, turn);
+            }
             return;
         }
+        let usage = reply.usage.unwrap_or_default();
         let written = match (&text, &before) {
             (Some(text), _) => Written::All(text),
             (None, Some(before)) => Written::Some(&before.summary),

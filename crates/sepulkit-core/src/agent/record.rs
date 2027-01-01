@@ -197,10 +197,11 @@ pub enum Record {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failure: Option<FailureKind>,
     },
-    /// A command of this agent has asked a model something, see [`Input::Spent`](super::Input::Spent). That
-    /// isn't in the conversation, but it counts for the turn in which the command has started.
+    /// A model was asked something that isn't in the conversation. Either by a command of this agent, see
+    /// [`Input::Spent`](super::Input::Spent), which counts for the turn in which the command has started. Or for a
+    /// summary that takes several requests. This is for all of them but the last one.
     Spent {
-        /// `None` if nobody knows.
+        /// `None` if nobody knows, or if it's for a summary.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         call: Option<ExecutionId>,
         /// Something in the background can ask long after the end of its turn. `None` is the running one, or

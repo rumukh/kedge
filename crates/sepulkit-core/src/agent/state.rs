@@ -1290,8 +1290,12 @@ impl State {
     /// What was refused by the model that's asked now. Others may have no problem with it, and it can be
     /// the very task that they're at.
     pub fn refused(&self) -> Option<&Refused> {
+        self.refused_by(&self.carried.model.model)
+    }
+
+    pub fn refused_by(&self, model: &str) -> Option<&Refused> {
         let refused = self.refused.as_ref();
-        refused.filter(|refused| refused.model == self.carried.model.model)
+        refused.filter(|refused| refused.model == model)
     }
 
     /// If a model refuses now, that's probably because of something in here: everything after the last
