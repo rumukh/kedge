@@ -13,6 +13,7 @@ use sepulkit_link::{
         self, BackgroundEnd, BackgroundKind, BackgroundOutput, InBackground, READ_BACKGROUND,
         SessionExtra,
     },
+    names,
 };
 use sepulkit_tests::{
     FORGET, SILENCE,
@@ -688,7 +689,11 @@ fn an_agent_hears_that_its_task_hangs() {
 #[test]
 fn an_agent_can_wait_for_its_task_and_stop_its_server() {
     let rig = Rig::new();
-    let (session, other) = (new_session(&rig), new_session(&rig));
+    let session = String::from("with-a-name");
+    fine(&rig, &["new", "--id", &session]);
+    // All that the agent knows of that.
+    let own = names::id_of(&session).to_string();
+    let other = new_session(&rig);
     for id in ["task", "server", "other"] {
         rig.hold(id);
     }
@@ -713,7 +718,7 @@ fn an_agent_can_wait_for_its_task_and_stop_its_server() {
 
     let agent = |arguments: &[&str]| {
         let mut command = rig.sepulkit(arguments);
-        command.env(AGENT_MARK, "1").env(SESSION_MARK, &session);
+        command.env(AGENT_MARK, "1").env(SESSION_MARK, &own);
         command
     };
     let id_of = |id: &str| {

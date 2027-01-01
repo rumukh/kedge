@@ -29,8 +29,8 @@ const LARGEST_SIDE: u32 = 2000;
 /// GitHub Copilot takes 3 MB per image for most models.
 const LARGEST_FILE: usize = 3_000_000;
 
-/// A larger file is also tried as a JPEG, and the smaller one counts. That makes a photo or a drawn scene
-/// many times smaller. Text and plain areas hardly ever get this large as a PNG.
+/// A larger file is also tried as a JPEG, and that counts if it's [worth it](is_worth_it). That makes a photo
+/// or a drawn scene many times smaller. Text and plain areas hardly ever get this large as a PNG.
 const LARGE_FILE: usize = 500_000;
 
 /// With this, models read small text on a busy background nearly as well as in a PNG. With 85, which would
@@ -268,6 +268,12 @@ fn is_transparent(image: &DynamicImage) -> bool {
     image.color().has_alpha() && image.to_rgba8().pixels().any(is_clear)
 }
 
+/// Whether so many bytes less are worth a JPEG, which always loses a little. So an image that is one already,
+/// for example because the agent looks at it again, stays as it is.
+fn is_worth_it(jpeg: usize, original: usize) -> bool {
+    jpeg <= original / 4 * 3
+}
+
 /// Screenshots stay sharp, photos stay small. If the image has just been read, `original` is its file, and
 /// the result is never larger than that.
 fn encode(
@@ -297,7 +303,10 @@ fn encode(
     let mut jpeg = Vec::new();
     let encoder = JpegEncoder::new_with_quality(&mut jpeg, QUALITY);
     image.to_rgb8().write_with_encoder(encoder)?;
-    let sharp = sharp.filter(|(bytes, _)| bytes.len() <= jpeg.len());
+    let is_better = |(bytes, _): &(Vec<u8>, _)| {
+        bytes.len() <= LARGEST_FILE && !is_worth_it(jpeg.len(), bytes.len())
+    };
+    let sharp = sharp.filter(is_better);
     Ok(sharp.unwrap_or((jpeg, "image/jpeg")))
 }
 
@@ -449,8 +458,12 @@ mod tests {
             .unwrap();
         assert!(bytes.len() > LARGEST_FILE);
         let result = prepare(bytes, ImageFormat::Png).unwrap();
-        assert!(result.bytes.len() <= LARGEST_FILE);
+        assert!((LARGE_FILE..=LARGEST_FILE).contains(&result.bytes.len()));
         assert_eq!(result.media_type, "image/jpeg");
+
+        // The agent can save that and look at it again. Then it doesn't get any worse.
+        let again = prepare(result.bytes.clone(), ImageFormat::Jpeg).unwrap();
+        assert!(again.bytes == result.bytes);
     }
 
     /// All images of a conversation are in every request.

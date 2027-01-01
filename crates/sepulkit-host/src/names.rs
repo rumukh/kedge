@@ -10,6 +10,7 @@ use sepulkit_link::{
     automations::{AUTOMATION, AUTOMATIONS, RUN},
     devices, extension,
     extensions::{EXTENSIONS, Panel},
+    names::id_of,
 };
 use uuid::Uuid;
 
@@ -21,9 +22,6 @@ const CHAT: &str = "ahp-chat:/";
 /// Between the name of a session and the ID of one of its branches. No session may have this in its
 /// name.
 const BRANCH: &str = "/x-sepulkit-branch/";
-
-/// For IDs made from names. Never change it, or saved sessions get other names.
-const NAMESPACE: Uuid = Uuid::from_u128(0x6b65_6467_6500_4e61_ad65_7300_0000_0001);
 
 /// Nobody needs longer names, and they're saved.
 const LONGEST_NAME: usize = 256;
@@ -140,24 +138,17 @@ pub fn branches_of(name: &str) -> String {
 
 /// Clients choose the names of sessions, and AHP allows any text.
 pub fn session_id(name: &str) -> SessionId {
-    SessionId(id(name))
+    SessionId(id_of(name))
 }
 
 /// The same for prompts and the turns they start.
 pub fn prompt_id(name: &str) -> PromptId {
-    PromptId(id(name))
+    PromptId(id_of(name))
 }
 
 /// Whether the name is lost if only the ID is saved.
 pub fn is_special(name: &str) -> bool {
-    id(name).to_string() != name
-}
-
-fn id(name: &str) -> Uuid {
-    match Uuid::try_parse(name) {
-        Ok(id) if id.to_string() == name => id,
-        _ => Uuid::new_v5(&NAMESPACE, name.as_bytes()),
-    }
+    id_of(name).to_string() != name
 }
 
 /// A point in time the way AHP's reducers write it, so that both can be compared.

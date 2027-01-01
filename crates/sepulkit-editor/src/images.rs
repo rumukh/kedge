@@ -209,15 +209,15 @@ struct Encoded {
 }
 
 impl Encoded {
-    /// The same image as a JPEG, if this is a large file and that one is smaller. Nothing in a JPEG can move
-    /// or be transparent.
+    /// The same image as a JPEG, if this is a large file and that one is much smaller. It always loses a
+    /// little, and nothing in it can move or be transparent.
     fn or_smaller(self, image: &DynamicImage) -> Self {
         let is_small = self.content.len() <= LARGE_FILE;
         if is_small || self.media_type == "image/gif" || is_transparent(image) {
             return self;
         }
         match jpeg(image) {
-            Some(content) if content.len() < self.content.len() => Self {
+            Some(content) if content.len() <= self.content.len() / 4 * 3 => Self {
                 content: content.into(),
                 media_type: "image/jpeg",
                 ..self
@@ -422,14 +422,17 @@ mod tests {
 
     #[test]
     fn a_large_file_is_sent_in_its_smallest_form() {
-        let large = noise(700, 500);
+        let large = noise(900, 700);
         let original = saved(&large, ImageFormat::Png);
         let image = load(Source::File(original.clone()), None).unwrap().image;
         let content = image.content.unwrap();
         assert_eq!(image.media_type, "image/jpeg");
-        assert_eq!((image.width, image.height), (700, 500));
+        assert_eq!((image.width, image.height), (900, 700));
         assert_eq!(image.blob, blob_id(&content));
-        assert!(content.len() < original.len());
+        assert!((LARGE_FILE..original.len()).contains(&content.len()));
+        // It doesn't get any better by doing it again.
+        let again = load(Source::File(content.clone()), None).unwrap().image;
+        assert!(again.content == Some(content));
 
         // As a JPEG, one of them would look different, and the other one would be larger.
         let mut glass = large.to_rgba8();

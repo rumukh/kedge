@@ -216,10 +216,12 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             }
         }
         Command::Image { session, image, to } => {
-            let own = work::own_session().filter(|_| link.there().is_none());
-            let is_id = image.is_none() && images::is_start_of_id(&session);
-            let image = match own.filter(|_| is_id) {
-                Some(own) => own_image(link, &Talk::new(&own), &session).await?,
+            let own = match image.is_none() && images::is_start_of_id(&session) {
+                true => work::own_talk(link).await?,
+                false => None,
+            };
+            let image = match own {
+                Some(own) => own_image(link, &own, &session).await?,
                 None => {
                     let talk = open(link, &session).await?;
                     images::find(link, &talk, image.as_deref()).await?
@@ -280,8 +282,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             stop,
             wait,
         } => {
-            let own = work::own_session().filter(|_| link.there().is_none());
-            let own = own.map(|own| Talk::new(&own));
+            let own = work::own_talk(link).await?;
             let only = match &session {
                 Some(session) => Some(work::find_session(link, session).await?),
                 None => own.clone(),

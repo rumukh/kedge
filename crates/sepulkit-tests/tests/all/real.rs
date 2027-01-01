@@ -92,8 +92,7 @@ fn serve(stream: TcpStream, seen: &Requests) {
     }
     seen.lock().unwrap().push(body.clone());
     let step = next_step(&body);
-    // Roughly what a real one would count.
-    let size = body.to_string().len() / 3;
+    let size = tokens(&body.to_string());
     let mut events = Vec::new();
     if !step.say.is_empty() {
         events.push(json!({ "delta": { "role": "assistant", "content": step.say } }));
@@ -122,6 +121,17 @@ fn serve(stream: TcpStream, seen: &Requests) {
     said += "data: [DONE]\n\n";
     answer(&mut stream, EVENTS, &said);
 }
+
+/// Roughly what a real one would count. For that, all images are the same size.
+fn tokens(body: &str) -> usize {
+    let mut pieces = body.split(IMAGE);
+    let text = pieces.next().unwrap().len();
+    let images = pieces.map(|rest| rest.len() - rest.find('"').unwrap());
+    images.fold(text / 3, |sum, text| sum + 1_090 + text / 3)
+}
+
+/// Comes before each one in a request.
+const IMAGE: &str = "data:image/jpeg;base64,";
 
 fn answer(stream: &mut TcpStream, kind: &str, text: &str) {
     let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\nconnection: close\r\n\r\n");
@@ -981,21 +991,21 @@ fn an_agent_sees_more_images_than_a_request_can_have() {
     );
     let images = |request: &Value| -> Vec<String> {
         let text = request.to_string();
-        let images = text.split("data:image/jpeg;base64,").skip(1);
+        let images = text.split(IMAGE).skip(1);
         images
             .map(|it| it.split('"').next().unwrap().to_owned())
             .collect()
     };
     let counts: Vec<_> = requests.iter().map(|it| images(it).len()).collect();
-    assert_eq!(counts[..4], [0, 1, 2, 3]);
+    // Each time, only the new one stays. Everything else in there costs the full price then, so it's rare.
+    assert_eq!(counts, [0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 3, 1]);
     let first = images(&requests[1]).remove(0);
-    assert!(first.len() > LARGEST / 6, "{}", first.len());
     let again = images(requests.last().unwrap());
-    assert!(!images(&requests[9]).contains(&first), "{counts:?}");
-    assert_eq!(again.last(), Some(&first), "{counts:?}");
+    assert!(!images(&requests[10]).contains(&first));
+    assert!(again == [first], "it has got another one");
     let shown = real.fine(&["show", "look"]);
     assert!(
-        shown.contains("images were cleared to make room"),
+        shown.contains("3 images were cleared to make room"),
         "{shown}"
     );
 }

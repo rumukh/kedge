@@ -1207,6 +1207,7 @@ mod tests {
                 "output",
                 "output",
                 "output",
+                "image",
                 "automation",
                 "automation",
                 "automation",
