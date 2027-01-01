@@ -398,7 +398,7 @@ impl Rig {
 
     /// Like the first program of the day: with a supervisor if there should be one, which then starts
     /// the host.
-    #[allow(dead_code, reason = "only the endurance test needs it")]
+    #[allow(dead_code, reason = "the tests of the window don't need it")]
     pub fn start_with(&self, variables: &[(&str, &str)]) {
         if !self.is_supervised {
             return self.start_host_with(variables);
