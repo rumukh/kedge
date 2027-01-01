@@ -419,6 +419,10 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(20), "nobody drops it");
             thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(creator.wait_for(|| 3), Some(3));
+        // Until it's done with that, it still says that it's stuck.
+        while creator.wait_for(|| 3) != Some(3) {
+            assert!(start.elapsed() < Duration::from_secs(20), "it stays stuck");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 }

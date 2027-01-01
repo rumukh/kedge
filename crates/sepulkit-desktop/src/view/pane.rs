@@ -1048,9 +1048,10 @@ impl Pane {
     }
 
     /// Does something with the host, and shows the reason if it doesn't work.
-    fn try_to<F>(&mut self, work: F, cx: &mut Context<Self>)
+    fn try_to<F, E>(&mut self, work: F, cx: &mut Context<Self>)
     where
-        F: Future<Output = Result<(), Failure>> + Send + 'static,
+        F: Future<Output = Result<(), E>> + Send + 'static,
+        E: ToString + Send + 'static,
     {
         cx.notify();
         self.problem = self.host(cx).refusal(Instant::now()).map(Into::into);

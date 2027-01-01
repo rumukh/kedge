@@ -8,6 +8,7 @@ use crate::{
         icon::Icon,
         look::{Look as _, explain},
     },
+    work::as_wanted,
 };
 use gpui_kit::{
     Anchor, AnyElement, App, Context, Div, FontWeight, InteractiveElement as _, IntoElement,
@@ -214,7 +215,7 @@ impl Pane {
             let work = async move {
                 let done = link.trust(&folder, is_trusted).await;
                 let _ = sender.send(());
-                done
+                as_wanted(done)
             };
             self.try_to(work, cx);
         }
@@ -234,7 +235,8 @@ impl Pane {
             return;
         };
         let link = self.host(cx).link.clone();
-        self.try_to(async move { link.trust(&folder, is_trusted).await }, cx);
+        let work = async move { as_wanted(link.trust(&folder, is_trusted).await) };
+        self.try_to(work, cx);
     }
 
     /// Does what "Allow all" does in the question on the screen, and only if a click would count. If

@@ -325,6 +325,14 @@ impl Memory {
         let trusted = trusted.filter(|trusted| is_within(folder, trusted));
         trusted.min_by_key(|trusted| trusted.components().count())
     }
+
+    /// Takes the trust in exactly this folder back. Returns whether there was any.
+    pub fn distrust(&mut self, folder: &Path) -> bool {
+        let before = self.trusted_folders.len();
+        let is_another = |it: &PathBuf| !is_within(it, folder) || !is_within(folder, it);
+        self.trusted_folders.retain(is_another);
+        self.trusted_folders.len() < before
+    }
 }
 
 fn is_damage(error: &io::Error) -> bool {

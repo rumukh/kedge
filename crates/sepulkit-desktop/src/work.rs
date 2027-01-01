@@ -30,8 +30,8 @@ use sepulkit_link::{
     },
     extension::{
         self, ALLOW_ALL, AllowAll, BackgroundOutput, FindFiles, FoundFiles, HOST, ImportSessions,
-        MoveSession, ReadBackground, ReadImage, SmallerImage, StartSignIn, StopBackground,
-        TrustFolder, UseModel,
+        MoveSession, ReadBackground, ReadImage, SmallerImage, StartSignIn, StillTrusted,
+        StopBackground, TrustFolder, UseModel,
     },
     files,
     remote::key::DeviceId,
@@ -461,16 +461,16 @@ pub fn find_folder_here(folder: &str) -> Result<Uri, NoFolder> {
 impl Link {
     /// Whether agents may work in this folder without asking. If they may, that only counts now: hours
     /// later, nobody expects it any more, and maybe the user has said something else by then.
-    pub async fn trust(&self, folder: &Folder, trusted: bool) -> Done {
+    pub async fn trust(
+        &self,
+        folder: &Folder,
+        trusted: bool,
+    ) -> Result<Option<StillTrusted>, Failure> {
         let params = trust(folder, trusted);
-        let done = match trusted {
-            true => {
-                self.request_now::<Value>(extension::TRUST_FOLDER, params)
-                    .await
-            }
+        match trusted {
+            true => self.request_now(extension::TRUST_FOLDER, params).await,
             false => self.request(extension::TRUST_FOLDER, params).await,
-        };
-        done.map(drop)
+        }
     }
 
     /// Tells the host already before the first prompt of a new session that the user trusts its folder.
@@ -479,7 +479,7 @@ impl Link {
     pub async fn trust_before_prompt(&self, folder: &Folder) -> Done {
         match self.trust(folder, true).await {
             Err(Failure::Away | Failure::Lost) => Ok(()),
-            done => done,
+            done => done.map(drop),
         }
     }
 
@@ -654,6 +654,16 @@ impl Link {
         let channel = DEVICES.into();
         self.request(REMOVE_DEVICE, RemoveDevice { channel, device })
             .await
+    }
+}
+
+/// What the user hears after [`Link::trust`]. If they still trust a folder because of another one, that's not
+/// what they wanted, although it has worked.
+pub fn as_wanted(trust: Result<Option<StillTrusted>, Failure>) -> Result<(), String> {
+    match trust {
+        Ok(None) => Ok(()),
+        Ok(Some(still)) => Err(still.words()),
+        Err(failure) => Err(failure.to_string()),
     }
 }
 

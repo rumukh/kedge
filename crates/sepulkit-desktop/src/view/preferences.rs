@@ -13,7 +13,6 @@ use gpui_kit::{
 };
 use sepulkit_link::{
     choices::What,
-    client::Failure,
     extension::{HOST, SignIn},
 };
 use sepulkit_panels::{Extensions, manage};
@@ -37,6 +36,7 @@ use crate::{
     key::HostId,
     settings::{Appearance, Settings, TextSize},
     words,
+    work::as_wanted,
 };
 
 pub struct Preferences {
@@ -107,9 +107,10 @@ impl Preferences {
         .detach();
     }
 
-    fn try_to<F>(&mut self, work: F, cx: &mut Context<Self>)
+    fn try_to<F, E>(&mut self, work: F, cx: &mut Context<Self>)
     where
-        F: Future<Output = Result<(), Failure>> + Send + 'static,
+        F: Future<Output = Result<(), E>> + Send + 'static,
+        E: ToString + Send + 'static,
     {
         self.problem = None;
         let done = cx.background_spawn(work);
@@ -311,7 +312,8 @@ impl Preferences {
         let forget = cx.listener(move |this, _, _, cx| {
             let link = this.hosts.read(cx).get(&id).link.clone();
             let folder = folder.clone();
-            this.try_to(async move { link.trust(&folder, false).await }, cx);
+            let work = async move { as_wanted(link.trust(&folder, false).await) };
+            this.try_to(work, cx);
         });
         div()
             .w_full()

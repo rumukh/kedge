@@ -21,7 +21,7 @@ use sepulkit_core::{
 use sepulkit_extensions::Ext;
 use sepulkit_instructions::{Situation, SystemPrompt, UserFolders, on_the_way_to};
 use sepulkit_link::{
-    extension::{AboutDevice, HostState, Identity, SignIn, Welcome},
+    extension::{AboutDevice, HostState, Identity, SignIn, StillTrusted, Welcome},
     files,
     remote::{address::PORT, pairing::own_name},
 };
@@ -530,8 +530,13 @@ impl Host {
 
     // Folders.
 
-    /// Blocks.
-    pub fn trust(self: &Arc<Self>, folder: &str, trusted: bool) -> Result<(), Fault> {
+    /// Blocks. If the user takes the trust in a folder back, the answer says whether they still trust it
+    /// because of one above it.
+    pub fn trust(
+        self: &Arc<Self>,
+        folder: &str,
+        trusted: bool,
+    ) -> Result<Option<StillTrusted>, Fault> {
         let folder = Path::new(folder);
         if !folder.is_absolute() {
             return Err(Fault::invalid("The path of the folder has to be complete."));
@@ -546,29 +551,33 @@ impl Host {
                 return Err(Fault::invalid(message));
             }
         };
-        let memory = self.remembered.get();
-        if !trusted
-            && let Some(above) = memory.trusted_folder(&real)
-            && *above != real
-        {
-            return Err(Fault::invalid(format!(
-                "You trust {} because you trust {}. Stop trusting that one instead.",
-                real.display(),
-                above.display()
-            )));
-        }
+        let (mut was_trusted, mut above) = (false, None);
         let changed = self.remembered.change(|memory| {
-            memory.trusted_folders.retain(|folder| *folder != real);
+            was_trusted = memory.distrust(&real);
             if trusted {
-                memory.trusted_folders.push(real);
+                memory.trusted_folders.push(real.clone());
+            } else {
+                // The one that they've named may lead elsewhere by now.
+                was_trusted |= memory.distrust(folder);
+                above = memory.trusted_folder(&real).cloned();
             }
         });
         changed.map_err(not_saved)?;
+        let still = above.map(|above| StillTrusted {
+            folder: real.display().to_string(),
+            because_of: above.display().to_string(),
+        });
+        if let (Some(still), false) = (&still, was_trusted) {
+            return Err(Fault::invalid(format!(
+                "You trust {} because you trust {}. Stop trusting that one instead.",
+                still.folder, still.because_of
+            )));
+        }
         self.show_memory();
         self.sessions.tell_all(|| Job::TrustChanged);
         let is_trusted = |folder: &Path| self.remembered.is_trusted(folder);
         self.extensions.all.trust_changed(is_trusted);
-        Ok(())
+        Ok(still)
     }
 
     // Signing in.

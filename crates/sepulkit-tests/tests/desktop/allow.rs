@@ -1,6 +1,6 @@
 //! "Allow all": whoever is tired of saying yes says it once.
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use gpui_kit::{App, MouseButton, test::TestWindowExt as _};
 use sepulkit_desktop::{
@@ -235,6 +235,21 @@ async fn in_a_session(app: &mut Driver) {
 
     // Whoever trusts the folder is asked before what can't be undone.
     choose(app, 1, "menu-again").await;
+    until_says(app, TRUST).await;
+    // If they also trust one above it, they hear why it stays like that when they take it back.
+    let link = app.frame_now(|frame, cx| frame.hosts().read(cx).here().link.clone());
+    let project = PathBuf::from(project());
+    let above = Folder::from_path(project.parent().unwrap());
+    link.trust(&above, true).await.unwrap();
+    assert!(!app.is_there(("hide", 0_usize)));
+    choose(app, 0, "menu-with-another").await;
+    app.until_there(("hide", 0_usize)).await;
+    app.picture("still-trusted");
+    app.until_it("one folder less", |frame, cx| {
+        let about = frame.hosts().read(cx).here().about.as_ref();
+        about.is_some_and(|about| about.trusted_folders.len() == 1)
+    })
+    .await;
     until_says(app, TRUST).await;
     // If nothing is asked, the key only counts from now on.
     app.press("alt-a");
