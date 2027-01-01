@@ -830,6 +830,7 @@ impl Sepulkit {
             system: "You are Sepulkit.".into(),
             trust: Default::default(),
             tools: Arc::from([]),
+            earlier: Arc::default(),
             limits: Limits::default(),
         };
         let (mut session, _) = self.store.session(id, setup, NOW).unwrap();

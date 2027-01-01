@@ -184,7 +184,7 @@ impl World {
     fn editors(&self) -> (Edit, Write) {
         let keeping = || self.keeping.clone();
         (
-            Edit::new(Arc::default(), keeping()),
+            Edit::new(Arc::default(), keeping(), Arc::default()),
             Write::new(Arc::default(), keeping()),
         )
     }
@@ -409,6 +409,17 @@ async fn an_old_content_can_come_back_too() {
     // What the agent has only edited isn't its own either.
     let change = json!({ "path": "a.txt", "old_text": "theirs", "new_text": "ours" });
     world.run(&edit, change).await;
+    assert_eq!(world.shell(&shell, "rm a.txt").await, saved(&world));
+
+    // One call can be about files of both kinds.
+    let mine = json!({ "path": "mine.txt", "content": "next" });
+    world.run(&write, mine).await;
+    world.write("home/project/a.txt", "next");
+    let change = |path: &str| json!({ "path": path, "old_text": "next", "new_text": "last" });
+    let changes = json!({ "changes": [change("mine.txt"), change("a.txt")] });
+    world.run(&edit, changes).await;
+    assert_eq!(read(&world), "last");
+    assert_eq!(world.shell(&shell, "rm mine.txt").await, "Exit code: 0");
     assert_eq!(world.shell(&shell, "rm a.txt").await, saved(&world));
 }
 

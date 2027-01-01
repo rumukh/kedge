@@ -54,6 +54,7 @@ fn setup() -> Setup {
         system: "You are Sepulkit. é".into(),
         trust: [("somewhere".into(), true)].into(),
         tools: Arc::from([tool("shell"), tool("read")]),
+        earlier: Arc::default(),
         limits: Limits::default(),
     }
 }

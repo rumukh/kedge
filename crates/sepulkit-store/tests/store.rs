@@ -32,6 +32,7 @@ fn setup() -> Setup {
             description: "Runs a command.".into(),
             parameters: json!({"type": "object"}),
         }]),
+        earlier: Arc::default(),
         limits: Limits::default(),
     }
 }

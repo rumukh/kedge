@@ -4,16 +4,20 @@
 mod chat;
 mod effort;
 mod history;
+mod mend;
 mod messages;
 mod parts;
 mod responses;
 #[cfg(test)]
 mod simulation;
 
+use std::sync::Arc;
+
 pub(crate) use history::Images;
 use sepulkit_core::{
     message::{AssistantMessage, Cost, CostUnit, Usage},
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
+    tool::ToolSpec,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
@@ -203,12 +207,15 @@ pub(crate) enum Progress {
     Ended,
 }
 
-/// Reads the reply of `model`. With `strict`, it's an error if the server had to leave out an
-/// earlier thought because something before it has changed.
-pub(crate) fn reader(model: &Model, strict: bool) -> Box<dyn ReadReply> {
+/// Reads the reply of `model`, which can use these tools. With `strict`, it's an error if the server had to
+/// leave out an earlier thought because something before it has changed.
+pub(crate) fn reader(model: &Model, tools: &Arc<[ToolSpec]>, strict: bool) -> Box<dyn ReadReply> {
     let (id, keeps_thoughts) = (model.info.id.clone(), model.keeps_thoughts);
     match model.endpoint.api {
-        Api::Messages => Box::new(messages::Reader::new(id, strict, keeps_thoughts)),
+        Api::Messages => {
+            let tools = tools.clone();
+            Box::new(messages::Reader::new(id, tools, strict, keeps_thoughts))
+        }
         Api::Responses => Box::new(responses::Reader::new(id, strict, keeps_thoughts)),
         Api::ChatCompletions => Box::new(chat::Reader::new(id)),
     }

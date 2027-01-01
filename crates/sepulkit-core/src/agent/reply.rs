@@ -403,19 +403,13 @@ impl Written {
             | (Self::Thinking { text: start, .. }, Shown::Thinking(text)) => {
                 text.starts_with(start.as_str())
             }
+            // The arguments may have been mended since. Clients get all of them again anyway.
             (
                 Self::Call {
-                    server_id,
-                    tool,
-                    arguments,
-                    ..
+                    server_id, tool, ..
                 },
                 Shown::Call(call),
-            ) => {
-                call.id == *server_id
-                    && call.name == *tool
-                    && call.arguments.starts_with(arguments.as_str())
-            }
+            ) => call.id == *server_id && call.name == *tool,
             _ => false,
         }
     }

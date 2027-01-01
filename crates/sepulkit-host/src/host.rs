@@ -280,6 +280,7 @@ impl Host {
             system,
             trust,
             tools: self.tools.specs.clone(),
+            earlier: self.tools.earlier.clone(),
             limits: self.limits.clone(),
         }
     }
@@ -833,17 +834,22 @@ fn show_folders(folders: &[std::path::PathBuf]) -> Vec<String> {
 pub struct Tools {
     by_name: HashMap<String, Arc<dyn Tool>>,
     specs: Arc<[ToolSpec]>,
+    /// See [`Tool::earlier`].
+    earlier: Arc<[ToolSpec]>,
 }
 
 impl Tools {
     fn new(tools: Vec<Arc<dyn Tool>>) -> Self {
         let specs = tools.iter().map(|tool| tool.spec().clone()).collect();
+        let earlier = tools.iter().flat_map(|tool| tool.earlier().to_vec());
+        let earlier = earlier.collect();
         let named = tools
             .into_iter()
             .map(|tool| (tool.spec().name.clone(), tool));
         Self {
             by_name: named.collect(),
             specs,
+            earlier,
         }
     }
 

@@ -694,10 +694,13 @@ impl Extensions {
 
     /// Tells all extensions that want to know about something in the loop. Returns what they have to
     /// say, by the name of the extension. If one fails or takes too long, it has nothing to say.
+    ///
+    /// A single call can have several events. Each extension gets them one after the other. Once one has
+    /// taken too long, it doesn't get the rest, because the agent would have to wait again and again.
     pub async fn hook(
         &self,
         hook: HookName,
-        event: Value,
+        events: &[Value],
         place: &Place,
         cancel: &CancellationToken,
     ) -> Vec<(String, Value)> {
@@ -713,29 +716,35 @@ impl Extensions {
             ..Manner::default()
         };
         let results = names.into_iter().map(async |name| {
-            let task = Task::Hook {
-                name: hook,
-                event: event.clone(),
-            };
-            let begun = self
-                .0
-                .begin(&name, place, task, HOOK, place.trusted, &manner, has_it);
-            let version = begun.as_ref().ok().map(|begun| begun.version.clone());
-            match result(begun).await {
-                Ok(value) => {
-                    let value: Value = serde_json::from_str(value.get()).ok()?;
-                    (!value.is_null()).then_some((name, value))
-                }
-                Err(Trouble::Stopped) => None,
-                Err(trouble) => {
-                    self.0
-                        .log(&name, vec![format!("{} failed: {trouble}", hook.as_str())]);
-                    if let (Trouble::TooLong(_), Some(version)) = (trouble, version) {
-                        self.0.hangs(&version, hook).await;
+            let mut said = Vec::new();
+            for event in events {
+                let task = Task::Hook {
+                    name: hook,
+                    event: event.clone(),
+                };
+                let begun = self
+                    .0
+                    .begin(&name, place, task, HOOK, place.trusted, &manner, has_it);
+                let version = begun.as_ref().ok().map(|begun| begun.version.clone());
+                match result(begun).await {
+                    Ok(value) => {
+                        let value = serde_json::from_str(value.get()).unwrap_or(Value::Null);
+                        if !value.is_null() {
+                            said.push((name.clone(), value));
+                        }
                     }
-                    None
+                    Err(Trouble::Stopped) => break,
+                    Err(trouble) => {
+                        self.0
+                            .log(&name, vec![format!("{} failed: {trouble}", hook.as_str())]);
+                        if let (Trouble::TooLong(_), Some(version)) = (trouble, version) {
+                            self.0.hangs(&version, hook).await;
+                            break;
+                        }
+                    }
                 }
             }
+            said
         });
         join_all(results).await.into_iter().flatten().collect()
     }

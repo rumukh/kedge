@@ -71,7 +71,7 @@ impl<A: Access> Provider<A> {
         let prepared = self.prepare(model, request, plain).await?;
         let is_plain = prepared.plain;
         let send = |prepared| {
-            let reader = reader(model, self.strict);
+            let reader = reader(model, &request.tools, self.strict);
             let (way, expected) = (way.clone(), request.expected);
             self.http.ask(model, prepared, reader, way, expected)
         };

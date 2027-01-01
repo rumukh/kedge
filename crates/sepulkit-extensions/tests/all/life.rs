@@ -809,20 +809,23 @@ async fn hooks_have_an_order_and_a_limit_and_never_stop_the_loop() {
     }
     let world = world.wait_minutes(11).await;
     let session = world.session();
-    let hook = async |command: &str| {
-        let event = json!({ "tool": "shell", "input": { "command": command } });
+    let hook = async |commands: &[&str]| {
+        let event = |command| json!({ "tool": "shell", "input": { "command": command } });
+        let events: Vec<_> = commands.iter().map(event).collect();
         let (place, cancel) = (&session.place, CancellationToken::new());
         let extensions = &world.extensions;
-        let results = extensions.hook(HookName::BeforeCall, event, place, &cancel);
+        let results = extensions.hook(HookName::BeforeCall, &events, place, &cancel);
         let results = results.await.into_iter();
         results.map(|(name, _)| name).collect::<Vec<_>>()
     };
-    assert_eq!(hook("ls").await, ["a", "b", "c"]);
-    assert_eq!(hook("throw b").await, ["a", "c"]);
-    assert_eq!(hook("hang a").await, ["b", "c"]);
-    assert_eq!(hook("ls").await, ["a", "b", "c"]);
+    assert_eq!(hook(&["ls"]).await, ["a", "b", "c"]);
+    // An error is only about one of several.
+    assert_eq!(hook(&["throw b", "ls"]).await, ["a", "a", "b", "c", "c"]);
+    assert_eq!(hook(&["hang a"]).await, ["b", "c"]);
+    assert_eq!(hook(&["ls"]).await, ["a", "b", "c"]);
+    // Whoever takes too long doesn't get the rest.
     let begun = Instant::now();
-    assert_eq!(hook("slow c").await, ["a"]);
+    assert_eq!(hook(&["slow c", "ls"]).await, ["a", "a"]);
     let took = begun.elapsed();
     let is_right = took > Duration::from_secs(9) && took < Duration::from_secs(20);
     assert!(is_right, "{took:?}");
@@ -2284,10 +2287,10 @@ async fn a_slow_hook_of_an_older_version_says_nothing_about_the_new_one() {
     let hooks = HOOKS.replace("NAME", "a");
     world.publish(&hooks).await;
     let hook = async |command: &str| {
-        let event = json!({ "tool": "shell", "input": { "command": command } });
+        let events = [json!({ "tool": "shell", "input": { "command": command } })];
         let (place, cancel) = (&session.place, CancellationToken::new());
         let extensions = &world.extensions;
-        let results = extensions.hook(HookName::BeforeCall, event, place, &cancel);
+        let results = extensions.hook(HookName::BeforeCall, &events, place, &cancel);
         results.await.len()
     };
     let publish = async {

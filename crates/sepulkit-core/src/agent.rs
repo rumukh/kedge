@@ -228,6 +228,9 @@ pub struct Setup {
     pub trust: Trust,
     /// The tools. If they change, a fresh stretch starts, because the model has to know.
     pub tools: Arc<[ToolSpec]>,
+    /// What they said about themselves in earlier versions, if that still holds. A stretch that has started with one of
+    /// these goes on.
+    pub earlier: Arc<[ToolSpec]>,
     pub limits: Limits,
 }
 

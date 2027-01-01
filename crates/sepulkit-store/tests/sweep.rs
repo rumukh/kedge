@@ -50,6 +50,7 @@ fn create(store: &Store, number: u128) -> Session {
         system: "You are Sepulkit.".into(),
         trust: Default::default(),
         tools: Arc::from([]),
+        earlier: Arc::default(),
         limits: Limits::default(),
     };
     store.create(new, setup, NOW).unwrap()

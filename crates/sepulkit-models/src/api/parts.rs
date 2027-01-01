@@ -9,7 +9,7 @@ const AROUND_CALL: u64 = 50;
 /// Collects the parts of a reply and says what to show on the way.
 ///
 /// The shown pieces add up to the parts: all text between two other things is one part, and so is
-/// all thinking.
+/// all thinking. Only [mended arguments](Parts::mend_arguments) are different from their pieces.
 #[derive(Default)]
 pub(super) struct Parts {
     parts: Vec<AssistantPart>,
@@ -128,6 +128,13 @@ impl Parts {
         };
         if let Some(missing) = all.get(known..) {
             self.arguments(call, missing, shown);
+        }
+    }
+
+    /// All of them have been shown already, but something was missing in between.
+    pub fn mend_arguments(&mut self, call: usize, all: String) {
+        if let Some(AssistantPart::ToolCall(call)) = self.parts.get_mut(call) {
+            call.arguments = all;
         }
     }
 
