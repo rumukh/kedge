@@ -82,6 +82,20 @@ async fn files(folder: &Path) -> Result<()> {
         })
         .await?;
     }
+    // Before the first one is replaced, all of them have to be on the disk.
+    for file in 0..10 {
+        fs::write(folder.join(file.to_string()), "a name\n".repeat(100))?;
+    }
+    lab.report("edit, a name in 10 files", "edit", |round| {
+        let (old, new) = if round % 2 == 0 {
+            ("name", "word")
+        } else {
+            ("word", "name")
+        };
+        let change = |file: i32| json!({ "path": file.to_string(), "old_text": old, "new_text": new, "all": true });
+        json!({ "changes": (0..10).map(change).collect::<Vec<_>>() })
+    })
+    .await?;
     lab.report(
         "write, 10 KB",
         "write",
@@ -138,8 +152,10 @@ async fn shell(folder: &Path) -> Result<()> {
 
 impl Lab {
     fn new(folder: &Path) -> Result<Self> {
+        let tools = Tools::new(Vec::new())?;
+        tools.finish_changes(folder.join("changes"));
         Ok(Self {
-            tools: Tools::new(Vec::new())?,
+            tools,
             folder: folder.into(),
         })
     }

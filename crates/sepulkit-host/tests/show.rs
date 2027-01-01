@@ -112,6 +112,7 @@ impl Conversation {
             system: "Be nice.".into(),
             trust: Default::default(),
             tools: [tool("look"), tool("change")].into(),
+            earlier: [].into(),
             limits: Limits {
                 retries: 2,
                 ..Limits::default()

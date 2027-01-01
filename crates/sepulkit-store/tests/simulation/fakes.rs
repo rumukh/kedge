@@ -174,6 +174,7 @@ pub fn setup(version: u64, tools: u64, is_trusted: bool, limits: Limits) -> Setu
         system: format!("You are Sepulkit, version {version}. {}", trust(is_trusted)).into(),
         trust: [("somewhere".into(), is_trusted)].into(),
         tools: Arc::from([tool("shell"), tool("read"), tool("edit")]),
+        earlier: Arc::default(),
         limits,
     }
 }

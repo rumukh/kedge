@@ -29,7 +29,7 @@ program that carries out your tool calls and shows the user what you write. Your
 real computer with the user's rights, without a sandbox.
 ";
 
-const WORK: [&str; 14] = [
+const WORK: [&str; 15] = [
     // Without this, models stop early, above all at low effort.
     "Go on until everything the user asked for is done. If something is unclear, look it up, or \
      assume what makes the most sense and say so. Stop to ask only if you can't go on without the \
@@ -47,6 +47,11 @@ const WORK: [&str; 14] = [
      unless they want something else instead.",
     "Before you change code, read what's around it. Follow the conventions you find, and use what's \
      already there.",
+    // In one session, Opus 5.6 replaced 519 of 521 texts with commands. GPT-6 Luna still does that if it
+    // only has the list of changes in `edit`, and also if it only has this sentence. And as long as it
+    // didn't name renaming, Claude Haiku 5.5 took a command for that.
+    "Change files with `edit`, also when something gets a new name in many of them, and not with text \
+     functions of the shell: it checks that the text is there, and the user sees the difference.",
     // Small models otherwise call a change done that they've never run.
     "Before you call something done, run a real check: the tests, the build or the changed program \
      itself. If you can't, say what you haven't checked and why. Then remove files that only you \

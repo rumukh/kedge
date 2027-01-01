@@ -485,27 +485,61 @@ fn describe_input(input: &str, lines: &mut Vec<String>) {
         let shown = safe::code(input);
         return lines.extend(shown.lines().map(|line| format!("  {line}")));
     };
-    let texts = arguments.values().map(|value| match value {
-        Value::String(text) => Cow::Borrowed(&**text),
+    let mut texts = Vec::new();
+    collect_texts(&arguments, &mut texts);
+    let texts: Vec<&str> = texts.iter().map(|text| &**text).collect();
+    warn(&texts, arguments.get(COMMAND).and_then(Value::as_str));
+    describe_fields(&arguments, "  ", lines);
+}
+
+/// All names and values, also those of the objects in a list.
+fn collect_texts<'a>(fields: &'a Map<String, Value>, texts: &mut Vec<Cow<'a, str>>) {
+    for (name, value) in fields {
+        texts.push(Cow::Borrowed(name));
+        match objects(value) {
+            Some(items) => items.iter().for_each(|item| collect_texts(item, texts)),
+            None => texts.push(as_text(value)),
+        }
+    }
+}
+
+fn as_text(value: &Value) -> Cow<'_, str> {
+    match value {
+        Value::String(text) => Cow::Borrowed(text),
         value => Cow::Owned(value.to_string()),
-    });
-    let texts: Vec<Cow<str>> = texts.collect();
-    let all = arguments.keys().map(String::as_str);
-    let all: Vec<&str> = all.chain(texts.iter().map(|text| &**text)).collect();
-    warn(&all, arguments.get(COMMAND).and_then(Value::as_str));
-    for (name, text) in arguments.keys().zip(&texts) {
-        let text = match &**name {
-            COMMAND => safe::command(text),
-            _ => safe::code(text),
-        };
+    }
+}
+
+/// What's in a list, if that's objects, such as the changes of an `edit`.
+fn objects(value: &Value) -> Option<Vec<&Map<String, Value>>> {
+    let items = value.as_array()?.iter().map(Value::as_object);
+    let items: Vec<_> = items.collect::<Option<_>>()?;
+    (!items.is_empty()).then_some(items)
+}
+
+fn describe_fields(fields: &Map<String, Value>, indent: &str, lines: &mut Vec<String>) {
+    for (name, value) in fields {
+        let is_command = name == COMMAND;
         // With a line break in it, a name could look like something else.
         let name = safe::code(name).replace('\n', " ");
+        if let Some(items) = objects(value) {
+            for (number, item) in (1..).zip(&items) {
+                lines.push(format!("{indent}{name}, {number} of {}:", items.len()));
+                describe_fields(item, &format!("{indent}  "), lines);
+            }
+            continue;
+        }
+        let text = as_text(value);
+        let text = match is_command {
+            true => safe::command(&text),
+            false => safe::code(&text),
+        };
         match text.trim_end().contains('\n') {
             true => {
-                lines.push(format!("  {name}:"));
-                lines.extend(text.lines().map(|line| format!("    {line}")));
+                lines.push(format!("{indent}{name}:"));
+                lines.extend(text.lines().map(|line| format!("{indent}  {line}")));
             }
-            false => lines.push(format!("  {name}: {}", text.trim_end())),
+            false => lines.push(format!("{indent}{name}: {}", text.trim_end())),
         }
     }
 }
@@ -1217,6 +1251,28 @@ mod tests {
             "{shown:?}"
         );
         assert_eq!(show(json!({ "text": "It's fine – really." })).len(), 2);
+
+        // An `edit` can have many changes, and people have to see what they agree to.
+        let shown = show(json!({ "changes": [
+            { "path": "a", "old_text": "one\ntwo\n", "new_text": "1" },
+            { "path": "b", "old_text": "x", "new_text": "\u{202e}y", "all": true },
+        ] }));
+        let expected = [
+            "? Run it",
+            hidden,
+            "  changes, 1 of 2:",
+            "    path: a",
+            "    old_text:",
+            "      one",
+            "      two",
+            "    new_text: 1",
+            "  changes, 2 of 2:",
+            "    path: b",
+            "    old_text: x",
+            "    new_text: [U+202E]y",
+            "    all: true",
+        ];
+        assert_eq!(shown, expected);
     }
 
     #[test]

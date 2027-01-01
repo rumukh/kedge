@@ -55,6 +55,7 @@ fn setup() -> Setup {
         system: "You are Sepulkit.".into(),
         trust: Default::default(),
         tools: Arc::from([tool("shell"), tool("read"), tool("edit")]),
+        earlier: Arc::default(),
         limits: Limits::default(),
     }
 }
@@ -693,9 +694,24 @@ fn a_command_says_which_changes_are_missing() {
     run(&mut rig, "FAIL", true);
 
     // The next reply already knows about it.
+    let many: Vec<_> = (0..12)
+        .map(|number| format!("{{\"path\":\"{number}\"}}"))
+        .collect();
+    let several =
+        |paths: &[String]| call("edit", &format!("{{\"changes\":[{}]}}", paths.join(",")));
+    let calls = vec![several(&many), several(&many[2..4]), call("shell", "{}")];
+    let sent = rig.reply(calls);
+    let missing = "Result!: [Changes to b.rs, a file before this weren't made, so this ran without \
+                   them.] FAIL";
+    assert_eq!(sent.last().unwrap(), missing);
+    run(&mut rig, "no match", true);
+    run(&mut rig, "no match", true);
+    run(&mut rig, "FAIL", true);
+
+    // One call can be about many files.
     let sent = rig.reply(vec![call("shell", "{}")]);
-    let missing = "Result!: [2 changes before this weren't made, so this ran without them: b.rs, a \
-                   file] FAIL";
+    let missing = "Result!: [Changes to 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 and 2 more files before this \
+                   weren't made, so this ran without them.] FAIL";
     assert_eq!(sent.last().unwrap(), missing);
     run(&mut rig, "PASS", false);
     let sent = rig.reply(vec![text("done")]);

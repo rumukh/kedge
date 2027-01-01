@@ -136,7 +136,7 @@ Sepulkit starts the official runtime as a separate process, asks it for the mode
 | Extensions | Stays, because agents hear of them in notes |
 | Instructions and skills | Stays, because they wait for the next stretch |
 | Which folders the user trusts | A fresh stretch starts, because other instructions count then |
-| Another folder, or other tools after an update of Sepulkit | A fresh stretch starts |
+| Another folder, or other tools after an update of Sepulkit | A fresh stretch starts. But if everything still holds that a session knows about its tools, it goes on with that |
 | A break | Lost after the time above |
 
 Models come from the live catalogue, never from a hard-coded list. Providers and credential sources are separate interfaces, so later providers don't touch the loop. Sepulkit identifies itself honestly and never imitates another client.
@@ -208,7 +208,12 @@ Each stretch begins with a system prompt: how to work, where the agent is, the i
 
 `shell`, `read`, `edit` and `write`, plus `ext`, a fixed entry point for tools that extensions add. Changing the tool list during a session would throw away the prompt cache on some models, so the list never changes.
 
-- `edit` replaces text that must match exactly once. `edit` and `write` replace the file in one step.
+- `edit` replaces text that must match exactly once. `edit` and `write` replace a file in one step.
+- **One `edit` can have many changes, also in several files.** All of them are made or none, and each one sees what those before it have done. If some don't fit, the answer explains each of them.
+- **A new name is one change for each file.** With `all`, it replaces every place, but only whole words. Otherwise, a new name for `Dict` would break `OrderedDict`. The answer says how many places there were, and which longer words still have the old name in them.
+- **The answer shows the seams:** the first and the last line of what's new at each place. What's between them, the agent knows. If the space around it has changed as well, the lines next to it come along, because that's where a wrong indentation or a missing line end shows.
+- **If Sepulkit is killed in the middle, no half of it stays.** Only a single file can be replaced in one step. So all new files are first written next to the old ones, and a plan in Sepulkit's folder says where they belong. As soon as it's there, it counts, and the next host finishes it before it opens any session. What somebody else has changed in the meantime stays as it is.
+- **Agents need a reason to use it.** One with Opus 5.6 had replaced text 521 times in a single session, but only twice with `edit`. Its commands often didn't check whether the text was there, some changes were lost without a word, and the user saw no difference. In a trial with real changes to a Python project, GPT-6 Luna still took commands when it had only the list of changes, and also when only the system prompt said why `edit` is better. With both, it and Claude Haiku 5.5, GPT-6.2 Sol and Opus 5.6 took it for nearly all of their changes.
 - **`read` cuts lines after 2,000 bytes,** because longer ones are mostly data or generated code. The note there says how to see more. A line that's read alone has all the room of a call, which is 50 KB, and what comes after that is for `shell`.
 - **A test after a change that failed says so.** Agents write both in one reply, and all of it runs, because what a test says after an error helps, too. But if it passes on the old file, it looks like a proof. So if an `edit` or `write` has failed or wasn't allowed, the results of later commands in the same reply begin with the changes that are missing.
 - **Paths start in the session's folder,** also while the shell is in another one. An agent can forget that. So as long as the two differ, `read`, `edit` and `write` answer a relative path with the whole one.
@@ -346,7 +351,7 @@ Within a stretch, requests only grow, so nearly all of each one comes from the s
 - **If the server says that a request is too long,** the next one has half of its size at most, and so on, up to four times in a row.
 - **If the server rejects a request** and the user resumes the turn, the next stretch goes without images and without the original form of the replies, because either could be the reason.
 - **If the model refuses to go on,** the turn ends. The model still gets everything with the next prompt, because the user may want to talk about it. But Claude then refuses everything else, too. So if a model refuses again, Sepulkit takes out what it had refused before and asks once more. Another model still gets all of it, because it may have no problem with that.
-- **Other tools,** for example after an update, another folder, or [a change of trust](#what-an-agent-knows-first) also start a fresh stretch. Whatever else is new in the system prompt waits for the next one.
+- **Other tools,** for example after an update, another folder, or [a change of trust](#what-an-agent-knows-first) also start a fresh stretch. Whatever else is new in the system prompt waits for the next one. So does a tool that only does more than before: as long as everything holds that the agent knows about it, that's no reason to read the whole conversation again.
 
 Extension hooks can add to a request but never rewrite what was already sent.
 

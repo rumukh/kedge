@@ -28,6 +28,12 @@ pub struct ToolSpec {
 pub trait Tool: Send + Sync {
     fn spec(&self) -> &ToolSpec;
 
+    /// How earlier versions have described it, as far as all of that still holds. A session that has started with one
+    /// of these keeps it. With another description, it would have to start a fresh stretch.
+    fn earlier(&self) -> &[ToolSpec] {
+        &[]
+    }
+
     /// Says what a call would do. It may look at files, but must be quick and change nothing.
     ///
     /// An error means that the call can't run. The model gets it as the result.

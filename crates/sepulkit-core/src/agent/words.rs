@@ -87,12 +87,16 @@ pub(super) const NO_OUTPUT: &str = "(No output.)";
 /// Comes before the output of a command. Otherwise, a test that passes would look like a proof that a
 /// change works that was never made.
 pub(super) fn without_changes(files: &[String]) -> String {
-    match files {
-        [file] => format!("[A change to {file} before this wasn't made, so this ran without it.]"),
-        files => format!(
-            "[{} changes before this weren't made, so this ran without them: {}]",
-            files.len(),
-            files.join(", ")
+    const MOST: usize = 10;
+    let named = files[..files.len().min(MOST)].join(", ");
+    match files.len() {
+        1 => format!("[A change to {named} before this wasn't made, so this ran without it.]"),
+        ..=MOST => {
+            format!("[Changes to {named} before this weren't made, so this ran without them.]")
+        }
+        all => format!(
+            "[Changes to {named} and {} more files before this weren't made, so this ran without them.]",
+            all - MOST
         ),
     }
 }
