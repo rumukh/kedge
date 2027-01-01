@@ -178,6 +178,9 @@ impl Family {
         all.push(";");
         all.push(&mark);
         variables.set(MARK, all);
+        // Microsoft's C++ compiler writes debug information through a server, and all builds on this computer share
+        // the one that has this name. If it ended with our program, whoever else is using it would fail.
+        variables.set("_MSPDBSRV_ENDPOINT_", &mark);
         Ok(Family {
             job: Job::new()?,
             main: None,

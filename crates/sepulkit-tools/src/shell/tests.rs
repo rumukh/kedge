@@ -2221,6 +2221,24 @@ async fn odd_variables_do_no_harm() {
     }
 }
 
+/// C++ builds share a server for their debug information, unless it has another name. It ends with the command that
+/// has started it, and then all others would fail that are just using it.
+#[cfg(windows)]
+#[tokio::test]
+async fn each_command_has_its_own_server_for_debug_information() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        let show = "$env:_MSPDBSRV_ENDPOINT_";
+        let first = text(&run(&mut session, &shell, show).await).to_owned();
+        let second = text(&run(&mut session, &shell, show).await).to_owned();
+        assert!(
+            first.lines().count() == 2 && first != second,
+            "{first}\n{second}"
+        );
+    }
+}
+
 /// Something else has got Windows stuck, and later the user frees it. Each agent hears both, and the command with
 /// which it finds out doesn't run.
 #[cfg(windows)]
