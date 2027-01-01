@@ -433,6 +433,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         | Command::Service { .. }
         | Command::Handover(_)
         | Command::Install(_)
+        | Command::Saved { .. }
         | Command::Uninstall(_)
         | Command::Update(_)
         | Command::Versions { .. }

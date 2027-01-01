@@ -156,6 +156,35 @@ fn some_exit_codes_are_no_failure() {
     );
 }
 
+/// Nobody has to open a call to hear that something is gone, and whether it can come back.
+#[test]
+fn what_was_thrown_away_is_in_the_line() {
+    let note = |code: i32, saved: Value, not_saved: Value| {
+        let details = json!({ "exit_code": code, "saved": saved, "not_saved": not_saved });
+        done("shell", "Run a", json!({ "command": "a" }), "", details).note
+    };
+    let saved = |files: usize| json!({ "id": "2b68b7", "files": files });
+    let nothing = Value::Null;
+    assert_eq!(
+        note(0, saved(1), nothing.clone()),
+        "Saved 1 file that this throws away"
+    );
+    assert_eq!(
+        note(1, saved(1_200), nothing.clone()),
+        "Exit code 1. Saved 1,200 files that this throws away"
+    );
+    let not_saved = json!("`D:\\data` (3.2 GB)\u{202e}");
+    assert_eq!(
+        note(0, saved(2), not_saved.clone()),
+        "Saved 2 files that this throws away. Not saved: D:\\data (3.2 GB)[U+202E]"
+    );
+    assert_eq!(
+        note(0, nothing.clone(), not_saved),
+        "Not saved: D:\\data (3.2 GB)[U+202E]"
+    );
+    assert_eq!(note(0, nothing.clone(), nothing), "");
+}
+
 /// Other hosts can say things that Sepulkit's own doesn't.
 #[test]
 fn an_exit_code_is_never_kept_back() {

@@ -40,6 +40,7 @@ mod real;
 mod releases;
 mod remote;
 mod rig;
+mod saved;
 #[cfg(unix)]
 mod service;
 mod sessions;

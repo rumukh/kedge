@@ -13,6 +13,7 @@ use std::{
 };
 
 use sepulkit_link::place::{DATA, Own, PROGRAMS, Place, VERSIONS};
+use sepulkit_saved::Store;
 use sepulkit_supervisor::{
     launch,
     platform::{self, Program},
@@ -110,6 +111,13 @@ pub async fn run(wish: Uninstall) -> Result<()> {
             format!("Sepulkit is gone. Your sessions and settings are still in {folder}.")
         }
     });
+    if !removed.elsewhere.is_empty() {
+        note(&format!(
+            "These folders have files that agents have thrown away. If you don't need them any more, delete \
+             them:{}",
+            list(&removed.elsewhere)
+        ));
+    }
     if !removed.own.is_empty() {
         note(&format!(
             "These programs can't delete themselves, so do that when they've ended:{}",
@@ -139,6 +147,8 @@ struct Removed {
     in_use: Vec<String>,
     /// They may belong to somebody else.
     unclear: Vec<String>,
+    /// What agents have thrown away on other drives.
+    elsewhere: Vec<String>,
 }
 
 /// Deletes everything. Whoever starts Sepulkit in the meantime has to wait for the `locks`, and finds
@@ -154,6 +164,13 @@ fn remove(place: &Place, with_data: bool, locks: [fs::File; 2]) -> Removed {
     // `import` that is, for example.
     let is_chosen = !place.is_usual();
     let is_shared = is_chosen && has_others(folder);
+    // Some of what agents have thrown away is on other drives.
+    let store = Store::new(place.saved());
+    if with_data && !is_shared {
+        store.list().iter().for_each(|entry| store.delete(entry));
+    }
+    let elsewhere = store.elsewhere().into_iter();
+    removed.elsewhere = elsewhere.map(|path| name(&path)).collect();
     let mut paths = Vec::new();
     for thing in DATA.iter().filter(|_| with_data).chain(&PROGRAMS) {
         match thing {
