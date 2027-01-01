@@ -43,6 +43,15 @@ impl Commands {
         self.automations.set(automations);
     }
 
+    /// Starts this program with the variables that commands have. So it's the same one that an agent would get.
+    pub fn program(&self, name: &str) -> std::process::Command {
+        let mut program = std::process::Command::new(name);
+        program
+            .env_clear()
+            .envs(self.interpreter.variables().iter());
+        program
+    }
+
     /// Runs a command and returns all that it has printed, without colours and the like. The error
     /// says why that's worth nothing: it has ended with an error, it has printed far too much, or it
     /// hasn't come to an end.
@@ -106,6 +115,7 @@ impl Commands {
             stop,
             output: &mut take,
             used: &|_| {},
+            interests: None,
             talk: None,
             stays: None,
         };

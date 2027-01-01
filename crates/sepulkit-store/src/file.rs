@@ -8,7 +8,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    ops::ControlFlow,
+    ops::{Bound, ControlFlow},
     path::Path,
     time::Duration,
 };
@@ -16,8 +16,8 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 use sepulkit_core::{
     agent::{
-        CallEnded, Ended, Entry, KnownPrompt, Record, Saved, Status, Stretch, Turn, TurnEnd,
-        TurnHead,
+        CallEnded, Changed, Ended, Entry, KnownPrompt, Record, Saved, Status, Stretch, Turn,
+        TurnEnd, TurnHead,
     },
     id::{ExecutionId, GrantId, PromptId, SessionId},
     message::{AssistantPart, Cost, CostUnit, Part, Usage},
@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    Branch, CallHead, SessionInfo, Spent, StoreError,
+    AllChanged, Branch, CallHead, SessionInfo, Spent, StoreError,
     disk::{Safety, begin, close_unfinished, create_unfinished, open_database, open_unfinished},
     row::{from_row, to_row},
 };
@@ -80,6 +80,17 @@ const BRANCHES: &str = "
         -- A [`Branch`] as JSON.
         branch TEXT NOT NULL
     ) WITHOUT ROWID;
+";
+
+/// Earlier versions didn't have this either. Without it, nobody has said anything about changes.
+const CHANGES: &str = "
+    -- Where it's said what has changed in a turn.
+    CREATE TABLE IF NOT EXISTS changes (
+        seq INTEGER PRIMARY KEY,
+        -- The IDs of the turn and of the first one that it's about.
+        turn TEXT NOT NULL,
+        first TEXT NOT NULL
+    );
 ";
 
 /// Prefix of the [host's own values](SessionInfo::extra) in `info`.
@@ -218,7 +229,11 @@ impl SessionFile {
     pub fn entries(&self, first: i64) -> Result<Vec<Entry>, StoreError> {
         let mut statement = self
             .db
-            .prepare("SELECT seq, at, kind, body, bulk FROM log WHERE seq >= ?1 ORDER BY seq")?;
+            // An agent never looks at what has changed in its turns, and there can be a lot of it.
+            .prepare(
+                "SELECT seq, at, kind, body, CASE kind WHEN 'changed' THEN NULL ELSE bulk END
+                 FROM log WHERE seq >= ?1 ORDER BY seq",
+            )?;
         let mut rows = statement.query([first])?;
         let mut entries = Vec::new();
         while let Some(row) = rows.next()? {
@@ -480,6 +495,7 @@ fn append(
         )?;
         note_prompt(db, record)?;
         note_blobs(db, record)?;
+        note_changes(db, seq, record)?;
         if let (Some(turn), Some(_)) = (turn.as_mut(), number) {
             note_turn(db, turn, *at, seq, record)?;
         }
@@ -513,16 +529,18 @@ fn set_now(db: &Connection, info: &SessionInfo, unfinished: bool) -> Result<(), 
 }
 
 fn belongs_to_turn(record: &Record) -> bool {
-    !matches!(
-        record,
+    match record {
         Record::ModelChosen(_)
-            | Record::PromptAccepted(_)
-            | Record::PromptRemoved { .. }
-            | Record::PromptsOrdered { .. }
-            | Record::BackgroundEnded { .. }
-            | Record::Refreshing { .. }
-            | Record::Refreshed { turn: None, .. }
-    )
+        | Record::PromptAccepted(_)
+        | Record::PromptRemoved { .. }
+        | Record::PromptsOrdered { .. }
+        | Record::BackgroundEnded { .. }
+        | Record::Refreshing { .. }
+        | Record::Refreshed { turn: None, .. } => false,
+        // By now, another turn may be running.
+        Record::Changed(changed) => !changed.is_late,
+        _ => true,
+    }
 }
 
 fn note_prompt(db: &Connection, record: &Record) -> rusqlite::Result<()> {
@@ -563,6 +581,16 @@ fn note_blobs(db: &Connection, record: &Record) -> rusqlite::Result<()> {
     for blob in sent.chain(shown) {
         db.prepare_cached("INSERT OR IGNORE INTO blobs (id) VALUES (?1)")?
             .execute([&blob.0])?;
+    }
+    Ok(())
+}
+
+fn note_changes(db: &Connection, seq: i64, record: &Record) -> rusqlite::Result<()> {
+    if let Record::Changed(changed) = record {
+        db.execute_batch(CHANGES)?;
+        let first = changed.from.unwrap_or(changed.turn);
+        db.prepare_cached("INSERT INTO changes (seq, turn, first) VALUES (?1, ?2, ?3)")?
+            .execute(params![seq, changed.turn.to_string(), first.to_string()])?;
     }
     Ok(())
 }
@@ -842,7 +870,108 @@ pub(crate) fn read_turn(db: &Connection, id: PromptId) -> Result<Option<Turn>, S
             entries.push(Entry { at, record });
         }
     }
+    let has_changed = |entry: &Entry| matches!(entry.record, Record::Changed(_));
+    if entries.iter().any(has_changed)
+        && let Some(place) = newest_changed(db, id)?.filter(|place| *place > range.last)
+        && let Some((at, changed)) = read_changed_at(db, place, false)?
+    {
+        let record = Record::Changed(changed.into());
+        entries.push(Entry { at, record });
+    }
     Ok(Turn::from_entries(id, entries))
+}
+
+/// What has changed in this turn, complete. `None` if nobody has said anything about it.
+pub(crate) fn read_changed(db: &Connection, turn: PromptId) -> Result<Option<Changed>, StoreError> {
+    let Some(place) = newest_changed(db, turn)? else {
+        return Ok(None);
+    };
+    Ok(read_changed_at(db, place, true)?.map(|(_, changed)| changed))
+}
+
+/// A later one replaces the one before.
+fn newest_changed(db: &Connection, turn: PromptId) -> rusqlite::Result<Option<i64>> {
+    if !has_table(db, "changes")? {
+        return Ok(None);
+    }
+    db.prepare_cached("SELECT max(seq) FROM changes WHERE turn = ?1")?
+        .query_row([turn.to_string()], |row| row.get(0))
+}
+
+/// The same for all turns up to this one.
+pub(crate) fn read_all_changed(
+    db: &Connection,
+    end: Bound<&PromptId>,
+) -> Result<AllChanged, StoreError> {
+    let last = match end {
+        Bound::Unbounded => i64::MAX,
+        Bound::Included(turn) | Bound::Excluded(turn) => match turn_range(db, *turn)? {
+            Some(range) => range.number - i64::from(end == Bound::Excluded(turn)),
+            None => return Ok(AllChanged::default()),
+        },
+    };
+    // The number of the first turn, and then that of the last one and the place in the log. A later one that begins with
+    // the same turn replaces the one before.
+    let mut places: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+    if has_table(db, "changes")? {
+        let mut statement = db.prepare_cached(
+            "SELECT one.number, other.number, changes.seq FROM changes
+             JOIN turns AS one ON one.id = changes.first
+             JOIN turns AS other ON other.id = changes.turn
+             WHERE other.number <= ?1 ORDER BY changes.seq",
+        )?;
+        let mut rows = statement.query([last])?;
+        while let Some(row) = rows.next()? {
+            places.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+        }
+    }
+    let is_known = |turn: i64| {
+        let before = places.range(..=turn).next_back();
+        before.is_some_and(|(_, (last, _))| turn <= *last)
+    };
+    let mut calls = db.prepare_cached("SELECT seq FROM calls")?;
+    let calls = calls.query_map([], |row| row.get(0))?;
+    let mut calls: Vec<i64> = calls.collect::<rusqlite::Result<_>>()?;
+    calls.sort_unstable();
+    let mut turns =
+        db.prepare_cached("SELECT number, first, last FROM turns WHERE number <= ?1")?;
+    let mut rows = turns.query([last])?;
+    let mut all = AllChanged::default();
+    while let Some(row) = rows.next()? {
+        let (number, first, last): (i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        let next = calls.get(calls.partition_point(|call| *call < first));
+        let has_calls = next.is_some_and(|call| *call <= last);
+        all.unknown += u64::from(has_calls && !is_known(number));
+    }
+    for (_, place) in places.into_values() {
+        let changed = read_changed_at(db, place, true)?;
+        all.known.extend(changed.map(|(_, changed)| changed));
+    }
+    Ok(all)
+}
+
+/// `is_whole`: also what's long.
+fn read_changed_at(
+    db: &Connection,
+    seq: i64,
+    is_whole: bool,
+) -> Result<Option<(Timestamp, Changed)>, StoreError> {
+    let mut statement = db.prepare_cached(
+        "SELECT at, kind, body, CASE WHEN ?2 THEN bulk END FROM log WHERE seq = ?1",
+    )?;
+    let mut rows = statement.query(params![seq, is_whole])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let at = timestamp(row, 0)?;
+    let bulk = row.get_ref(3)?.as_str_or_null()?;
+    match from_row(text(row, 1)?, text(row, 2)?, bulk) {
+        Ok(Some(Record::Changed(changed))) => Ok(Some((at, *changed))),
+        Ok(_) => Ok(None),
+        Err(error) => Err(StoreError::Damaged(format!(
+            "what has changed in a turn can't be read: {error}"
+        ))),
+    }
 }
 
 pub(crate) fn read_call(db: &Connection, id: ExecutionId) -> Result<Option<CallEnded>, StoreError> {
@@ -966,10 +1095,15 @@ fn newest_call_heads(
     Ok(heads)
 }
 
+/// Earlier versions didn't have all of them.
+fn has_table(db: &Connection, name: &str) -> rusqlite::Result<bool> {
+    db.prepare_cached("SELECT count(*) > 0 FROM sqlite_schema WHERE name = ?1")?
+        .query_row([name], |row| row.get(0))
+}
+
 /// The oldest first. Leaves out those that only a newer version understands.
 pub(crate) fn read_branches(db: &Connection) -> Result<Vec<Branch>, StoreError> {
-    let is_there = "SELECT count(*) > 0 FROM sqlite_schema WHERE name = 'branches'";
-    if !db.query_row(is_there, [], |row| row.get(0))? {
+    if !has_table(db, "branches")? {
         return Ok(Vec::new());
     }
     let mut statement = db.prepare_cached("SELECT branch FROM branches")?;

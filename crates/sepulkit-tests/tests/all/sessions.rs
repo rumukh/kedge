@@ -31,7 +31,7 @@ use crate::{
     rig::{Follower, Rig, Talk, calls as calls_of, eventually, is_complete, text, turn_started},
 };
 
-async fn trust(client: &Follower, rig: &Rig) {
+pub async fn trust(client: &Follower, rig: &Rig) {
     let trust = json!({ "channel": extension::HOST, "folder": rig.project(), "trusted": true });
     let trusted = client
         .client
@@ -524,6 +524,53 @@ async fn an_answer_shows_the_images_that_it_names() {
     assert_eq!(fs::read(&file).unwrap(), content);
     let refused = cli::sepulkit(&rig, &["image", session, "--to", file.to_str().unwrap()]);
     assert!(refused.code == 1 && refused.err.contains("There's already"));
+}
+
+/// The same goes for a recording. Everybody knows how long it is without loading it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_shows_the_recordings_that_it_names() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let recordings = Path::new("../sepulkit-tools/tests/recordings");
+    for name in ["vorbis.ogg", "film.mp4"] {
+        fs::copy(recordings.join(name), rig.project().join(name)).unwrap();
+    }
+    let answer = say("![The end](vorbis.ogg)\n\nNot these: ![A film](film.mp4), ![](gone.mp3)");
+    let turn = client.ask(&talk, &prompt("Make it sad", &[answer])).await;
+    let found = turn.response_parts.iter().filter_map(|part| match part {
+        ResponsePart::ContentRef(found) => Some(found),
+        _ => None,
+    });
+    let [found] = &found.collect::<Vec<_>>()[..] else {
+        panic!("{:?}", turn.response_parts);
+    };
+    assert_eq!(found.content_type.as_deref(), Some("audio/ogg"));
+    let about = ImageInText::from_uri(&found.uri).unwrap();
+    assert_eq!((&*about.address, about.size), ("vorbis.ogg", None));
+    assert_eq!(about.millis, Some(400));
+
+    // A long one comes in pieces.
+    let content = fs::read(recordings.join("vorbis.ogg")).unwrap();
+    let params = json!({
+        "channel": talk.chat, "uri": found.uri, "encoding": "base64", "position": 1_000,
+        "length": 500,
+    });
+    let read = client.client.request::<Value>("resourceRead", params);
+    let read = read.await.unwrap();
+    assert_eq!(read["size"], content.len());
+    let data = BASE64_STANDARD.decode(read["data"].as_str().unwrap());
+    assert_eq!(data.unwrap(), content[1_000..1_500]);
+
+    // For a terminal, and for whoever wants to ask a model about it.
+    let id = &about.content.rsplit('/').next().unwrap()[..12];
+    let shown = cli::fine(&rig, &["show", talk.name()]);
+    assert!(
+        shown.contains(&format!("Recording {id}: vorbis.ogg\n")),
+        "{shown}"
+    );
+    let asked = cli::fine(&rig, &["ask", "--attach", id, "How is it?"]);
+    assert!(asked.contains("<audio/ogg>"), "{asked}");
 }
 
 /// Sends a prompt with these attachments, and waits for the end of its turn.

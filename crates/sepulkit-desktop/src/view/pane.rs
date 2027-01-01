@@ -27,8 +27,10 @@ use sepulkit_editor::{Draft, Editor};
 use sepulkit_link::{client::Failure, extension::SessionExtra};
 use sepulkit_panels::{Extensions, commands::Order};
 use sepulkit_transcript::{
+    contents::Read,
     document::Position,
     gallery::Look,
+    recording::{Recording, Source},
     view::{self as transcript_view, Progressed, Scrolled, Transcript},
     want::Want,
 };
@@ -37,6 +39,7 @@ use super::{
     commands,
     hosts::{Changed, Hosts},
     look::Look as _,
+    sound,
     start::{self, Start},
 };
 use crate::{
@@ -926,6 +929,8 @@ impl Pane {
                 .detach();
             }
             Want::Look(look) => cx.emit(Event::Look(look)),
+            Want::Play { recording, from } => self.play(&recording, from, cx),
+            Want::Pause => sound::pause(cx),
             Want::Draw(order) => self.draw(order, cx),
             Want::Open(target) => {
                 let place = self.host(cx).place();
@@ -992,6 +997,27 @@ impl Pane {
                 .detach();
             }
         }
+    }
+
+    fn play(&self, recording: &Recording, from: Duration, cx: &mut Context<Self>) {
+        let Some(transcript) = self.transcript.clone() else {
+            return;
+        };
+        let read = match &recording.source {
+            Source::Kept(read) => Some(read.clone()),
+            Source::File(path) => {
+                let folder = self.folder(cx);
+                let uri = folder.and_then(|folder| folder.uri_of(path));
+                uri.map(|uri| Read::whole(&uri, None))
+            }
+        };
+        let (link, chat) = (self.host(cx).link.clone(), self.chat.clone());
+        let load = async move {
+            let read = read.ok_or("Nobody knows in which folder it is.")?;
+            let content = link.read_all(read, chat).await;
+            content.map_err(|problem| format!("It couldn't be loaded: {problem}"))
+        };
+        sound::play(&transcript, recording, from, load, cx);
     }
 
     /// People press Escape for many reasons. So the first time only says what the second one does.

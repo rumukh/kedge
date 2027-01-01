@@ -23,6 +23,7 @@ unsafe_code = "deny"
 # Whoever wants to draw with GPUI has to ask for the feature `view` of those crates that have one. The
 # Android app uses the rest of them.
 [workspace.dependencies]
+sepulkit-changes = { path = "crates/sepulkit-changes" }
 sepulkit-cli = { path = "crates/sepulkit-cli" }
 sepulkit-contain = { path = "crates/sepulkit-contain" }
 sepulkit-core = { path = "crates/sepulkit-core" }

@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -34,19 +34,21 @@ use tokio::sync::oneshot;
 
 use crate::{
     AGENT_MARK, AutomationCall, CALL_MARK, IMAGES_MARK, KnownAutomations, SERVER_MARK,
-    SESSION_MARK, WORK_MARK, WorkCall, ZONE_MARK, arguments, call_check, failure,
+    SESSION_MARK, WORK_MARK, WorkCall, ZONE_MARK, arguments, call_check,
+    checks::{self, About, Run},
+    failure,
     irreversible::{
         Found, Situation, Start, in_time, project, read_settings, takes, why_ask, within,
     },
     keeping::{Keeping, Kept, News, Taking},
     paths,
-    process::{self, End, Finished, Left, Limit, Paused, Stop, Variables, Watch},
+    process::{self, End, Finished, Left, Limit, Paused, Programs, Stop, Variables, Watch},
     trust::{CurrentSettings, UNTRUSTED},
 };
 
 mod commands;
 mod folders;
-mod meaning;
+pub mod meaning;
 mod ongoing;
 mod output;
 mod own_programs;
@@ -189,6 +191,12 @@ struct Ran {
     about_shell: Option<&'static str>,
     /// `None` if the command didn't get to report them.
     changes: Option<Changes>,
+    /// See [`Finished::programs`].
+    programs: Option<Programs>,
+    /// The exit codes of its last pipe, if the shell was asked for them.
+    pipe: Vec<i32>,
+    /// Where the shell was at the end, if that's known.
+    folder: Option<PathBuf>,
 }
 
 /// What there is to say about a command that's over.
@@ -316,6 +324,7 @@ impl Shell {
             stop: &stop,
             output: &mut |bytes| output.extend_from_slice(bytes.unwrap_or_default()),
             used: &|_| {},
+            interests: None,
             talk: None,
             stays: None,
         };
@@ -415,7 +424,7 @@ impl Tool for Shell {
         let command = match command {
             Ok(mut command) => {
                 command.is_server = wanted == Some(Background::Server);
-                Arc::new(command)
+                Arc::new(command.in_place(call.folder()))
             }
             Err(problem) => return failure(format!("The command wasn't started: {problem}")),
         };
@@ -954,7 +963,7 @@ impl Call {
         notes += ran.about_shell.unwrap_or_default();
         let meaning = ran.meaning(&self.command, &collected.text);
         notes += &ran.how_it_ended(meaning, command.limit.get());
-        let mut details = ran.details(meaning, took, collected.file.as_deref());
+        let mut details = ran.details(meaning, took, &collected, command);
         let folder = state.folder.as_ref().unwrap_or(&self.session_folder);
         details["folder"] = json!(folder.to_string_lossy());
         add_to(&mut details, news.details);
@@ -1052,6 +1061,8 @@ fn end_of(command: &Watched, over: Over) -> ToolOutcome {
         End::Stopped => format!("was stopped after {after}"),
     };
     let more = ran.what_else().map(|more| format!("{more}\n"));
+    let mut details = ran.details(meaning, took, &rest, command);
+    add_to(&mut details, news.details);
     let text = format!(
         "This {how}: {name}\n{}{}{}{}",
         with_line_end(rest.text),
@@ -1059,8 +1070,6 @@ fn end_of(command: &Watched, over: Over) -> ToolOutcome {
         more.unwrap_or_default(),
         command.output().place(),
     );
-    let mut details = ran.details(meaning, took, rest.file.as_deref());
-    add_to(&mut details, news.details);
     ToolOutcome {
         parts: vec![Part::Text(text)],
         is_error: ran.is_error(meaning),
@@ -1126,6 +1135,9 @@ impl Ran {
             left: finished.left,
             about_shell: None,
             changes: None,
+            programs: finished.programs,
+            pipe: Vec::new(),
+            folder: None,
         }
     }
 
@@ -1170,8 +1182,14 @@ impl Ran {
     }
 
     /// For the user interface.
-    fn details(&self, meaning: Option<&str>, took: Duration, file: Option<&Path>) -> Value {
-        json!({
+    fn details(
+        &self,
+        meaning: Option<&str>,
+        took: Duration,
+        output: &Collected,
+        command: &Watched,
+    ) -> Value {
+        let mut details = json!({
             "ended": match self.end {
                 End::Exited(_) => "exited",
                 End::TimedOut => "timed_out",
@@ -1184,8 +1202,49 @@ impl Ran {
             // Only there if it isn't 0 and still no failure, such as `nothing found`.
             "exit_code_means": meaning,
             "seconds": took.as_secs_f64(),
-            "full_output": file.map(|file| file.to_string_lossy()),
-        })
+            "full_output": output.file.as_ref().map(|file| file.to_string_lossy()),
+        });
+        let checks = self.checks(took, output, command);
+        if !checks.is_empty() {
+            details["checks"] = json!(checks);
+        }
+        if self.programs.as_ref().is_some_and(|it| it.has_gaps) {
+            // So there may have been other checks.
+            details["missed_programs"] = true.into();
+        }
+        details
+    }
+
+    /// The tests, lints and builds in there, and how they have gone.
+    fn checks(&self, took: Duration, output: &Collected, command: &Watched) -> Vec<Run> {
+        let now = SystemTime::now();
+        let begun = now.checked_sub(took).unwrap_or(now);
+        let end = checks::End {
+            code: match self.end {
+                End::Exited(code) => Some(code),
+                End::TimedOut | End::Stopped => None,
+            },
+            pipe: &self.pipe,
+            has_moved: self
+                .folder
+                .as_ref()
+                .is_some_and(|it| Some(&**it) != command.place()),
+        };
+        let about = About::new(command.text());
+        let named = || about.runs(&end, command.place(), begun.into(), now.into());
+        let mut runs = match &self.programs {
+            Some(programs) => checks::runs(programs, &about, named),
+            None => named(),
+        };
+        // If there are several, nobody can tell whose they are.
+        let mut tests = runs
+            .iter_mut()
+            .filter(|run| run.is_test && !run.was_stopped);
+        if let (Some(only), None) = (tests.next(), tests.next()) {
+            let whole = output.whole().filter(|output| about.shows_all(output));
+            only.tests = whole.and_then(|output| checks::count_tests(&only.name, &output));
+        }
+        runs
     }
 }
 

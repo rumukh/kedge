@@ -34,6 +34,7 @@ mod files;
 mod losses;
 mod network;
 mod outputs;
+mod pipes;
 mod places;
 mod powershell;
 mod programs;
@@ -42,7 +43,8 @@ mod rules;
 mod tests;
 mod walk;
 
-pub use programs::{find_option, shown};
+pub use pipes::{Pipe, pipes};
+pub use programs::{changes_nothing, find_option, inner, name, shown};
 pub use rules::words;
 
 /// `Err` is the reason to ask the user.

@@ -272,7 +272,7 @@ impl Rest {
 }
 
 fn what_is(id: pid_t) -> Option<&'static str> {
-    known::server(&program_of(id)?, || arguments_of(id))
+    known::server(&program_of(id)?, || line_of(id))
 }
 
 fn call_of(id: pid_t) -> Option<String> {
@@ -287,10 +287,10 @@ fn program_of(id: pid_t) -> Option<PathBuf> {
     fs::read_link(format!("/proc/{id}/exe")).ok()
 }
 
-/// Without the name of the program.
+/// How somebody has started it, with the name of the program first.
 #[cfg(target_os = "linux")]
-fn arguments_of(id: pid_t) -> Option<Vec<String>> {
-    Some(texts_of(id, "cmdline")?.split_off(1))
+fn line_of(id: pid_t) -> Option<Vec<String>> {
+    texts_of(id, "cmdline")
 }
 
 #[cfg(target_os = "linux")]
@@ -399,7 +399,7 @@ fn since_boot() -> Option<Duration> {
 }
 
 #[cfg(not(target_os = "linux"))]
-use apple::{arguments_of, find, program_of, variables_of};
+use apple::{find, line_of, program_of, variables_of};
 
 /// The same for macOS. It has no `/proc`, but functions for all of that.
 #[cfg(not(target_os = "linux"))]
@@ -496,8 +496,8 @@ mod apple {
         (!path.is_empty()).then(|| OsStr::from_bytes(path).into())
     }
 
-    /// Without the name of the program.
-    pub fn arguments_of(id: pid_t) -> Option<Vec<String>> {
+    /// How somebody has started it, with the name of the program first.
+    pub fn line_of(id: pid_t) -> Option<Vec<String>> {
         Some(started_with(id)?.0)
     }
 
@@ -505,7 +505,7 @@ mod apple {
         Some(started_with(id)?.1)
     }
 
-    /// Its arguments and its variables.
+    /// Its line and its variables.
     fn started_with(id: pid_t) -> Option<(Vec<String>, Vec<String>)> {
         /// Everything together can't be longer than that.
         const LONGEST: usize = 1 << 20;
@@ -532,9 +532,8 @@ mod apple {
         let zeros = rest[path..].iter().take_while(|byte| **byte == 0).count();
         let texts = rest[path + zeros..].split(|byte| *byte == 0);
         let texts = texts.map(|text| String::from_utf8_lossy(text).into_owned());
-        let mut arguments: Vec<String> = texts.collect();
-        let variables = arguments.split_off(count.min(arguments.len()));
-        arguments.drain(..1.min(arguments.len()));
-        Some((arguments, variables))
+        let mut line: Vec<String> = texts.collect();
+        let variables = line.split_off(count.min(line.len()));
+        Some((line, variables))
     }
 }

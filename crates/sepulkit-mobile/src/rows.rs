@@ -17,6 +17,7 @@ use sepulkit_transcript::{
     gallery,
     link::Target,
     markdown::{self, Alignment, Block, Marker, Nest},
+    recording::{self, Recording},
     rich::{Rich, Style},
 };
 use serde::{Deserialize, Serialize};
@@ -570,16 +571,25 @@ fn content(content: &document::Content, host: &HostId) -> Content {
             is_last: prompt.is_last,
             is_code: prompt.code.is_some(),
             images: show(&prompt.images),
-            attachments: prompt.attachments.clone(),
+            attachments: {
+                // The text already has those that are only files.
+                let all = prompt.recordings.iter();
+                let came = all.filter(|it| matches!(it.source, recording::Source::Kept(_)));
+                let others = prompt.attachments.iter();
+                others.chain(came.map(|it| &it.name)).cloned().collect()
+            },
             fold: prompt.fold.clone(),
         },
         From::Block {
             block,
             is_thought,
             images,
+            recordings,
         } => {
             let mut row = from_block(block, *is_thought, show(images));
+            // Nothing else stands for a recording here.
             if content.is_only_images()
+                && recordings.is_empty()
                 && let Content::Text { text, .. } = &mut row
             {
                 *text = Text::default();
@@ -592,6 +602,14 @@ fn content(content: &document::Content, host: &HostId) -> Content {
             images: show(&gallery.images),
             is_strip: gallery.kind == gallery::Kind::Strip,
         },
+        From::Recordings { recordings, hidden } => {
+            let all = recordings.iter().map(Recording::describe);
+            let more = (*hidden > 0).then(|| format!("{hidden} more"));
+            let all: Vec<String> = more.into_iter().chain(all).collect();
+            Content::Caption {
+                text: (&Rich::literal(&all.join("\n"))).into(),
+            }
+        }
         From::Drawn(drawn) => Content::Extension {
             name: drawn.extension.clone(),
             shows_code: drawn.shows_code,

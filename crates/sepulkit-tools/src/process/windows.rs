@@ -60,6 +60,7 @@ use create::{Order, create};
 #[cfg(test)]
 pub use create::{is_from_store, stuck};
 mod job;
+mod programs;
 pub use job::MARK;
 use job::{Family, is_alive};
 mod left;
@@ -216,6 +217,9 @@ impl Running {
             false => Start::Until(Instant::now() + longest_start),
         };
         self.family.begin();
+        if let Some(interests) = watch.interests {
+            self.family.listen(interests, true);
+        }
         let mut outgoing = self.message.take().map(Outgoing::new).transpose()?;
         if let Some(outgoing) = outgoing.as_mut().filter(|_| !message.is_empty()) {
             outgoing.send(message.to_vec());
@@ -236,6 +240,7 @@ impl Running {
             stop,
             output,
             used,
+            interests: _,
             talk,
             stays,
         } = watch;
@@ -389,6 +394,7 @@ impl Running {
             }
             _ => Vec::new(),
         };
+        let programs = self.family.programs();
         let (are_gone, left) = match stays {
             Some(stays) => self.family.end_command(stays.about),
             None => (self.family.end(), None),
@@ -413,6 +419,7 @@ impl Running {
             survivors: !are_gone,
             left_running,
             left,
+            programs,
         }))
     }
 
@@ -453,8 +460,15 @@ impl Running {
 
 impl Paused {
     /// Goes on where [`Running::finish`] has paused.
-    pub fn finish(self, progress: impl Fn(&[u8]) -> Progress, watch: Watch) -> io::Result<Outcome> {
+    pub fn finish(
+        mut self,
+        progress: impl Fn(&[u8]) -> Progress,
+        watch: Watch,
+    ) -> io::Result<Outcome> {
         let _ahead = Ahead::new();
+        if let Some(interests) = watch.interests {
+            self.running.family.listen(interests, false);
+        }
         let now = Instant::now();
         let begun = now.checked_sub(self.ran).unwrap_or(now);
         let start = Start::At(begun);
@@ -950,6 +964,46 @@ fn quote(line: &mut Vec<u16>, argument: &OsStr) {
     }
     line.extend(std::iter::repeat_n(BACKSLASH, backslashes));
     line.push(QUOTE);
+}
+
+/// The other way round: takes a command line apart like C programs and .NET do. Its first word is the program,
+/// and there, quotes are all that counts.
+fn words(line: &str) -> Vec<String> {
+    let is_space = |char: char| char == ' ' || char == '\t';
+    let mut words = Vec::new();
+    let mut rest = line.trim_start_matches(is_space).chars().peekable();
+    while rest.peek().is_some() {
+        let (mut word, mut is_quoted, mut backslashes) = (String::new(), false, 0);
+        while let Some(char) = rest.next_if(|char| is_quoted || !is_space(*char)) {
+            let counts = !words.is_empty();
+            match char {
+                '\\' if counts => {
+                    backslashes += 1;
+                    continue;
+                }
+                '"' => {
+                    // Two of them stand for one, and a single one masks the quote.
+                    word.extend(std::iter::repeat_n('\\', backslashes / 2));
+                    let is_masked = backslashes % 2 == 1;
+                    backslashes = 0;
+                    if is_masked || counts && is_quoted && rest.next_if_eq(&'"').is_some() {
+                        word.push('"');
+                    } else {
+                        is_quoted = !is_quoted;
+                    }
+                }
+                _ => {
+                    word.extend(std::iter::repeat_n('\\', backslashes));
+                    backslashes = 0;
+                    word.push(char);
+                }
+            }
+        }
+        word.extend(std::iter::repeat_n('\\', backslashes));
+        words.push(word);
+        while rest.next_if(|char| is_space(*char)).is_some() {}
+    }
+    words
 }
 
 fn block(variables: &Variables) -> Vec<u16> {

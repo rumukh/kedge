@@ -6765,6 +6765,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "sepulkit-changes"
+version = "0.8.0"
+dependencies = [
+ "ahp-types",
+ "bytes",
+ "rustix",
+ "sepulkit-core",
+ "sepulkit-link",
+ "sepulkit-paths",
+ "sepulkit-tools",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "sepulkit-cli"
 version = "0.8.0"
 dependencies = [
@@ -6961,6 +6981,7 @@ dependencies = [
  "jiff 0.2.46",
  "rustix",
  "same-file",
+ "sepulkit-changes",
  "sepulkit-contain",
  "sepulkit-core",
  "sepulkit-extensions",

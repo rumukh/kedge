@@ -56,11 +56,12 @@ use super::{
     Answer, Job,
     background::{self, Watch},
     carry_out::{Accepted, Part, Trouble},
+    changes::Changes,
     coming::View,
     run::OpenRun,
     summary::{self, CHAT_TITLE, Marks, chat_summary},
     together,
-    work::{self, Asking, Running},
+    work::{self, Asking, Running, Seen},
 };
 use crate::{
     automations, branches, customizations,
@@ -163,6 +164,7 @@ pub struct Open {
     pub halts: BTreeMap<PromptId, automations::Reached>,
     /// What the last reply has cost, all in all, if that was for a run.
     pub new_cost: Option<(PromptId, automations::Cost)>,
+    pub changes: Changes,
     pub reports: Inbox,
 }
 
@@ -326,6 +328,7 @@ impl Open {
             work: None,
             halts: BTreeMap::new(),
             new_cost: None,
+            changes: Changes::new(&host, id, reports.clone()),
             reports,
             host,
             agent,
@@ -348,12 +351,15 @@ impl Open {
     // The agent.
 
     /// Passes this to the agent and does what it wants. The events still have to be shown.
-    fn give(&mut self, input: Input) -> Result<(Result<Taken, Refusal>, Vec<Event>), Trouble> {
+    pub fn give(&mut self, input: Input) -> Result<(Result<Taken, Refusal>, Vec<Event>), Trouble> {
+        self.let_through();
         let start = Instant::now();
         self.agent
             .consults(self.host.extensions.all.may_have_news());
         self.agent.keeps_cache(self.keeps_cache());
-        let output = self.agent.handle_for(self.by, now(), input);
+        let changes = &mut self.changes;
+        let say = |turn, end: &TurnEnd| changes.at_end(turn, end);
+        let output = self.agent.handle_and_say(self.by, now(), input, say);
         let took = start.elapsed();
         if took > SLOW_STEP {
             tracing::warn!(session = %self.id, ?took, "a step took long, maybe because of the disk");
@@ -378,7 +384,13 @@ impl Open {
     }
 
     /// The same for something that nobody waits for.
-    pub fn report(&mut self, mut input: Input) {
+    pub fn report(&mut self, input: Input) {
+        if let Some(input) = self.hold(input) {
+            self.report_now(input);
+        }
+    }
+
+    pub fn report_now(&mut self, mut input: Input) {
         self.lift_old_limits();
         let mut ended = None;
         // If the agent has given it up already, nobody waits for it any more.
@@ -585,6 +597,7 @@ impl Open {
             }
         };
         self.end_trouble();
+        self.changes.is_saved();
         self.act(output.actions);
         Ok((output.answer, output.events))
     }
@@ -655,8 +668,14 @@ impl Open {
                 };
                 match scratch {
                     Ok(scratch) => {
+                        let title = &self.summary.title;
+                        let seen = Seen {
+                            watcher: self.changes.watcher.clone(),
+                            call: self.changes.call(&work, title),
+                        };
                         let (host, more) = (&self.host, self.instructions());
-                        let run = work::run(host, work, place, more, scratch, cancel, reports);
+                        let run =
+                            work::run(host, work, place, more, scratch, cancel, reports, seen);
                         self.runs.insert(call, run);
                     }
                     Err(problem) => {
@@ -831,6 +850,7 @@ impl Open {
     /// Whether nothing would be lost or late if the session was closed.
     pub fn is_idle(&self) -> bool {
         let is_saved = self.unsaved.is_none() && self.marks_due.is_none();
+        let is_saved = is_saved && self.changes.is_idle();
         let is_done = self.is_at_rest() && !self.agent.agent().is_unfinished();
         // The agent may still want to keep the conversation in the server's cache.
         let has_plans = self.wake.is_some() || !self.asks.is_empty();
@@ -1075,6 +1095,7 @@ impl Open {
         let consulting = consulting.map(|it| it.since + SHORT_ADVICE);
         let times = output.chain(wake).chain(save).chain(self.marks_due);
         let times = times.chain(consulting).chain(self.watch.next_look());
+        let times = times.chain(self.changes.next_time());
         times.chain(late.map(|late| late.until)).min()
     }
 
@@ -1104,6 +1125,7 @@ impl Open {
             self.save_marks();
         }
         self.look_at_background();
+        self.look_at_changes();
         let is_due = |run: &Running| run.show_at.is_some_and(|due| due <= at);
         let due = self.runs.iter().filter(|(_, run)| is_due(run));
         let due: Vec<ExecutionId> = due.map(|(call, _)| *call).collect();
@@ -1157,6 +1179,7 @@ impl Open {
             match &event {
                 Event::TurnStarted {
                     turn,
+                    at,
                     message,
                     model,
                     extra,
@@ -1166,8 +1189,12 @@ impl Open {
                     self.model.clone_from(&model.model);
                     // Another stretch may start in the middle of the turn.
                     self.has_old_instructions = true;
+                    self.watch_turn(*turn, *at, Some(message), extra);
                     self.turn_starts(*turn, extra, *work);
                     self.note_who_waits(message, extra, *work);
+                }
+                Event::TurnResumed { turn } => {
+                    self.watch_turn(*turn, now(), None, &serde_json::Value::Null);
                 }
                 Event::Summarising { .. } => self.has_old_instructions = true,
                 Event::ModelChosen(model) => self.prefer(model.clone()),

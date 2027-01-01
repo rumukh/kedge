@@ -26,7 +26,10 @@ use sepulkit_mobile::{
     phone::{Phone, Start},
     rows::{Content, Row},
 };
-use sepulkit_tests::script::{self, Step, call, prompt, say};
+use sepulkit_tests::{
+    REAL_TOOLS,
+    script::{self, Step, call, prompt, say},
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -35,8 +38,9 @@ use crate::{
     allow_all::{allow, as_agent, risky},
     extensions::{ext, publish, start_on},
     pair::{self, Line, Weather},
-    remote::fine,
+    remote::{self, fine},
     rig::{Follower, PATIENCE, Rig, Talk, text, wait_until},
+    sessions::trust,
 };
 
 /// What Kotlin knows, and what it would draw.
@@ -504,6 +508,24 @@ impl App {
         });
     }
 
+    /// Waits for something that the user can open, with a title and a note that begin like this.
+    fn until_line(&mut self, talk: &Talk, start: &str) -> u32 {
+        self.until(start, |screen| {
+            let mut rows = screen.talks.get(&talk.session)?.rows.iter();
+            let is_it = |row: &&Row| {
+                matches!(row.content, Content::Line { .. })
+                    && words(&row.content).starts_with(start)
+            };
+            Some(rows.find(is_it)?.id)
+        })
+    }
+
+    /// The user taps on this.
+    fn toggle(&self, talk: &Talk, row: u32) {
+        let session = self.key(talk);
+        self.order(Order::Toggle { session, row });
+    }
+
     /// The user opens the panel of an extension that they see beside a conversation.
     fn open_panel(&mut self, talk: &Talk, name: &str) -> PanelKey {
         let (extension, panel) = self.until("the panel", |screen| {
@@ -855,6 +877,41 @@ async fn an_answer_and_its_code_can_be_copied() {
         });
     }
     assert_eq!(app.screen.problems, [""; 0]);
+}
+
+/// The list behind the last line of a turn only comes when somebody opens it, also if they may only watch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_on_the_phone_ends_with_what_it_has_changed() {
+    let (server, line) = pair::server().await;
+    fs::write(server.project().join("main.rs"), "fn main() {}\n").unwrap();
+    server.commit_project();
+    server.start_host_with(&[(REAL_TOOLS, "1")]);
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    trust(&there, &server).await;
+    let after = "fn main() {\n    new();\n}\n";
+    let write = json!({ "path": "main.rs", "content": after });
+    let check = json!({ "command": "rustfmt --check main.rs" });
+    let steps = [call("write", write), call("shell", check), say("Done.")];
+
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    app.send(&talk, &prompt("Write it", &steps), When::Now);
+    let mut watching = App::paired(&server, &line, Rights::ViewOnly).await;
+    watching.open(&talk);
+    for app in [&mut app, &mut watching] {
+        let changed = app.until_line(&talk, "1 file changed  +3 −1");
+        app.toggle(&talk, changed);
+        app.until_line(&talk, "rustfmt --check main.rs passed");
+        let file = app.until_line(&talk, "main.rs +3 −1");
+        app.toggle(&talk, file);
+        app.until("the difference", |screen| {
+            let rows = &screen.talks[&talk.session].rows;
+            let is_it = |content: &Content| matches!(content, Content::Diff { text, .. } if text.text.contains("new();"));
+            rows.iter().any(|row| is_it(&row.content)).then_some(())
+        });
+        assert_eq!(app.screen.problems, [""; 0]);
+    }
 }
 
 /// The phone gets changes and not whole conversations. In the end, it has to show the same.
@@ -1599,10 +1656,17 @@ async fn everything_can_be_allowed_from_the_phone() {
     assert_eq!(app.screen.problems, [""; 0]);
 }
 
-/// Starts a run of this automation. Returns its session.
+/// Starts a run of this automation as soon as the last one is over. Returns its session.
 fn run(server: &Rig, name: &str) -> Talk {
-    let started = fine(&mut server.sepulkit(&["automation", "run", name, "--no-wait"]));
-    Talk::named(started.trim())
+    let mut started = None;
+    wait_until("the end of the last run", || {
+        let done = remote::run(&mut server.sepulkit(&["automation", "run", name, "--no-wait"]));
+        let is_at_work = done.err.contains("It's at work already");
+        assert!(done.code == 0 || is_at_work, "{done:?}");
+        started = (!is_at_work).then(|| Talk::named(done.out.trim()));
+        started.is_some()
+    });
+    started.unwrap()
 }
 
 /// Each run of an automation has a session of its own, but there's one choice for all of them. Here, they go
@@ -3639,10 +3703,7 @@ async fn extensions_draw_in_conversations_on_the_phone() {
     });
     let (head, name) = head.unwrap();
     assert_eq!(name, "kit");
-    app.order(Order::Toggle {
-        session: app.key(&talk),
-        row: head,
-    });
+    app.toggle(&talk, head);
     app.wait_for_words(&talk, "hey you");
     assert!(!app.words(&talk).contains("HEY YOU"));
 

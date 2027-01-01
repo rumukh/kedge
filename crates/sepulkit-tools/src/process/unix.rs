@@ -205,6 +205,8 @@ impl Running {
             stop,
             output,
             used,
+            // Nobody tells us who they are.
+            interests: _,
             talk,
             stays,
         } = watch;
@@ -440,6 +442,7 @@ impl Running {
             return Err(io::Error::other("the process that watches it was killed"));
         };
         Ok(Outcome::Finished(Finished {
+            programs: None,
             end,
             notes,
             survivors,

@@ -8,8 +8,9 @@ use std::{
     process::Stdio,
 };
 
-use super::{Command, Ran, Snapshot, Trouble, Went, changes};
+use super::{Changes, Command, Ran, Snapshot, Trouble, Went, changes};
 use crate::{
+    checks,
     irreversible::Language,
     process::{Launch, Outcome, Paused, Running, Variables, Watch},
 };
@@ -45,7 +46,7 @@ const START: &str = "\
     done; \
     IFS= read -r -d '' -u {message} __sepulkit_command || exit; \
     exec {message}<&-; \
-    unset __sepulkit_folder __sepulkit_pair; \
+    unset __sepulkit_folder __sepulkit_pair __sepulkit_status __sepulkit_pipe; \
     __sepulkit_report() { \
       if [ -z \"${__sepulkit_reported-}\" ]; then \
         __sepulkit_reported=1; \
@@ -61,6 +62,9 @@ const START: &str = "\
         done 2>/dev/null; \
         builtin printf '%s\\0:%s\\0:%s\\0' \"$PWD\" \"$__sepulkit_jobs\" \"$__sepulkit_last\"; \
         if [ ${#FUNCNAME[@]} -gt 1 ]; then builtin printf '?\\0'; __sepulkit_names=; fi; \
+        if [ -n \"${__sepulkit_pipe-}\" ]; then \
+          builtin printf '__sepulkit_pipe=%s\\0' \"$__sepulkit_pipe\"; \
+        fi; \
         for __sepulkit_name in $__sepulkit_names; do \
           if [ -n \"${!__sepulkit_name+set}\" ]; then \
             builtin printf '%s=%s\\0' \"$__sepulkit_name\" \"${!__sepulkit_name}\"; \
@@ -71,8 +75,12 @@ const START: &str = "\
     }; \
     trap '{ set +xveuf; trap - DEBUG ERR RETURN; } >/dev/null 2>&1; __sepulkit_report' EXIT; \
     eval \"$__sepulkit_command\"; \
-    { __sepulkit_status=$?; set +xveuf; trap - DEBUG ERR RETURN; } >/dev/null 2>&1; \
+    { __sepulkit_status=${__sepulkit_status:-$?}; set +xveuf; trap - DEBUG ERR RETURN; } >/dev/null 2>&1; \
     __sepulkit_report; exit $__sepulkit_status";
+
+/// Behind a command, this asks how each part of its last pipe has ended. Once `eval` is through, bash doesn't
+/// know that any more.
+const ASK: &str = "\n__sepulkit_status=$? __sepulkit_pipe=\"${PIPESTATUS[*]}\"";
 
 /// Whether a variable can carry over. Some names aren't possible in bash, and some belong to bash.
 fn is_ordinary(name: &str) -> bool {
@@ -157,6 +165,9 @@ impl Interpreter {
         }
         message.push(0);
         message.extend_from_slice(command.text.as_bytes());
+        if checks::About::new(command.text).wants_pipe() {
+            message.extend_from_slice(ASK.as_bytes());
+        }
         message.push(0);
 
         let running = Running::start(&Launch {
@@ -188,9 +199,10 @@ impl Interpreter {
             .iter()
             .filter(|(name, _)| name.to_str().is_some_and(is_ordinary))
             .collect();
-        let mut left_running = Vec::new();
+        let (mut left_running, mut pipe) = (Vec::new(), Vec::new());
         let changes = report(&finished.notes).map(|report| {
             left_running = report.left_running(command.text);
+            pipe.clone_from(&report.pipe);
             // What isn't known stays as it was.
             let variables = report.variables.unwrap_or_else(|| before.clone());
             let folder = report.folder;
@@ -198,6 +210,10 @@ impl Interpreter {
         });
         Ok(Went::Ended(Ran {
             left_running,
+            pipe,
+            folder: changes
+                .as_ref()
+                .map(|changes: &Changes| changes.folder.clone()),
             changes,
             ..Ran::unchanged(finished)
         }))
@@ -210,12 +226,16 @@ pub fn go_on(paused: Paused, command: &str, watch: Watch) -> Result<Went, Troubl
     Ok(match paused.finish(watch)? {
         Outcome::Paused(paused) => Went::Paused(paused),
         Outcome::Finished(finished) => {
-            let report = report(&finished.notes);
-            let left_running = report.map(|report| report.left_running(command));
-            Went::Ended(Ran {
-                left_running: left_running.unwrap_or_default(),
-                ..Ran::unchanged(finished)
-            })
+            let ran = match report(&finished.notes) {
+                Some(report) => Ran {
+                    left_running: report.left_running(command),
+                    pipe: report.pipe.clone(),
+                    folder: Some(report.folder.clone()),
+                    ..Ran::unchanged(finished)
+                },
+                None => Ran::unchanged(finished),
+            };
+            Went::Ended(ran)
         }
     })
 }
@@ -243,6 +263,8 @@ struct Report<'a> {
     jobs: &'a str,
     /// The number of a process, if that one still runs.
     last: &'a str,
+    /// The exit codes of the last pipe, if somebody has [asked](ASK) for them.
+    pipe: Vec<i32>,
     /// `None` if nobody can see them.
     variables: Option<Variables>,
 }
@@ -287,11 +309,17 @@ fn report(notes: &[u8]) -> Option<Report<'_>> {
         folder,
         jobs,
         last,
+        pipe: Vec::new(),
         variables: None,
     };
     let mut parts = parts.peekable();
     if parts.next_if_eq(&b"?".as_slice()).is_some() {
         return Some(report);
+    }
+    if let Some(codes) = parts.next_if(|it| it.starts_with(b"__sepulkit_pipe=")) {
+        let codes = codes.split(|byte| !byte.is_ascii_digit());
+        let codes = codes.filter_map(|code| str::from_utf8(code).ok()?.parse().ok());
+        report.pipe = codes.collect();
     }
     let variables = parts.filter_map(|pair| {
         let at = pair.iter().position(|byte| *byte == b'=')?;

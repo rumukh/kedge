@@ -759,6 +759,7 @@ impl State {
                 }
             }
             Record::Spent { usage, turn, .. } => self.spend(*turn, *usage),
+            Record::Changed(_) => {}
             Record::RequestFailed {
                 failure,
                 retry_at,

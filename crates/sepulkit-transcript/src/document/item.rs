@@ -7,7 +7,7 @@ use std::{
 
 use ahp_types::{
     common::Uri,
-    state::{ReasoningResponsePart, ResponsePart},
+    state::{ReasoningResponsePart, ResourceResponsePart, ResponsePart},
 };
 use jiff::Timestamp;
 use sepulkit_link::extension::{self, ImageInText, NoteExtra, StretchReason};
@@ -27,6 +27,7 @@ use crate::{
     drawings::{Drawings, Shown, Subject},
     gallery::{self, Gallery, Image},
     markdown::{self, Markdown},
+    recording::Recording,
     rich::Rich,
     safe, sentence, words,
 };
@@ -95,18 +96,43 @@ pub struct Item {
     /// It's the last call of its tool in this turn that has something for the user. So that's
     /// visible without a click.
     is_newest: bool,
-    /// It's in a group, and that shows its images.
-    is_grouped: bool,
-    /// The images that this text names, each with what it calls them.
-    images: Vec<(String, Image)>,
+    group: Group,
+    /// What the host has found for this text, each with what it calls it.
+    found: Vec<(String, Found)>,
+}
+
+/// The group that it's in. That shows all images of its calls. As long as it's closed, it also shows their
+/// recordings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    None,
+    Open,
+    Closed,
+}
+
+/// Something that an answer names, as in `![A chart](out/chart.png)`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Found {
+    Image(Image),
+    Recording(Recording),
+}
+
+impl Found {
+    fn new(part: &ResourceResponsePart) -> Option<(Option<String>, Self)> {
+        let about = ImageInText::from_uri(&part.uri);
+        let image = Image::shown(part, about.as_ref()).map(Self::Image);
+        let found =
+            image.or_else(|| Recording::shown(part, about.as_ref()).map(Self::Recording))?;
+        Some((about.map(|about| about.address), found))
+    }
 }
 
 pub enum Kind {
     Text(Markdown),
     Thought(Thought),
     Call(Arc<Call>),
-    Image {
-        image: Image,
+    Found {
+        found: Found,
         /// The text before it shows it.
         is_in_text: bool,
     },
@@ -211,7 +237,7 @@ pub fn update(
     let mut counts = Counts::default();
     let mut has_changed = false;
     let mut moved = usize::MAX;
-    // The last text, if nothing but images has come after it.
+    // The last text, if nothing has come after it but what it names.
     let mut text = None;
     for (index, part) in parts.iter().enumerate() {
         let can_grow = is_live && index + 1 == parts.len();
@@ -241,10 +267,10 @@ pub fn update(
         match part {
             ResponsePart::Markdown(_) => {
                 text = Some(index);
-                has_changed |= items[index].set_images(images_in_text(&parts[index + 1..]));
+                has_changed |= items[index].set_found(found_in_text(&parts[index + 1..]));
             }
-            ResponsePart::ContentRef(image) => {
-                let address = ImageInText::from_uri(&image.uri).map(|it| it.address);
+            ResponsePart::ContentRef(found) => {
+                let address = ImageInText::from_uri(&found.uri).map(|it| it.address);
                 let is_shown = |address: String| text.is_some_and(|it| items[it].names(&address));
                 let is_shown = address.is_some_and(is_shown);
                 has_changed |= items[index].set_in_text(is_shown);
@@ -262,17 +288,16 @@ pub fn update(
     }
 }
 
-/// The images that belong to the text before these parts, each with what it calls them.
-fn images_in_text(parts: &[ResponsePart]) -> Vec<(String, Image)> {
-    let images = parts.iter().map_while(|part| match part {
+/// What belongs to the text before these parts, each with what it calls it.
+fn found_in_text(parts: &[ResponsePart]) -> Vec<(String, Found)> {
+    let all = parts.iter().map_while(|part| match part {
         ResponsePart::ContentRef(part) => {
-            let about = ImageInText::from_uri(&part.uri)?;
-            let image = Image::shown(part, Some(&about))?;
-            Some((about.address, image))
+            let (address, found) = Found::new(part)?;
+            Some((address?, found))
         }
         _ => None,
     });
-    images.collect()
+    all.collect()
 }
 
 impl Item {
@@ -292,8 +317,8 @@ impl Item {
             used: Vec::new(),
             subjects: Vec::new(),
             is_newest: false,
-            is_grouped: false,
-            images: Vec::new(),
+            group: Group::None,
+            found: Vec::new(),
         }
     }
 
@@ -328,29 +353,28 @@ impl Item {
         }
     }
 
-    /// See `is_grouped`.
-    pub fn set_grouped(&mut self, is_grouped: bool) {
-        if self.is_grouped != is_grouped {
-            self.is_grouped = is_grouped;
-            if !self.images().is_empty() {
+    pub fn set_group(&mut self, group: Group) {
+        if self.group != group {
+            self.group = group;
+            if !self.images().is_empty() || !self.recordings().is_empty() {
                 self.forget();
             }
         }
     }
 
-    /// See `images`. Returns whether something is different.
-    fn set_images(&mut self, images: Vec<(String, Image)>) -> bool {
-        let is_new = self.images != images;
+    /// See `found`. Returns whether something is different.
+    fn set_found(&mut self, found: Vec<(String, Found)>) -> bool {
+        let is_new = self.found != found;
         if is_new {
-            self.images = images;
+            self.found = found;
             self.forget();
         }
         is_new
     }
 
-    /// See [`Kind::Image`]. Returns whether something is different.
+    /// See [`Kind::Found`]. Returns whether something is different.
     fn set_in_text(&mut self, is_shown: bool) -> bool {
-        let Kind::Image { is_in_text, .. } = &mut self.kind else {
+        let Kind::Found { is_in_text, .. } = &mut self.kind else {
             return false;
         };
         let is_new = *is_in_text != is_shown;
@@ -374,6 +398,14 @@ impl Item {
     pub fn images(&self) -> &[Image] {
         match &self.kind {
             Kind::Call(call) => call.images.as_ref().map_or(&[], |gallery| &gallery.images),
+            _ => &[],
+        }
+    }
+
+    /// The same for recordings.
+    pub fn recordings(&self) -> &[Recording] {
+        match &self.kind {
+            Kind::Call(call) => &call.recordings,
             _ => &[],
         }
     }
@@ -519,7 +551,7 @@ impl Item {
             Kind::Text(text) => text.blocks().is_empty(),
             Kind::Thought(thought) => thought.is_invisible(),
             Kind::Note(_, about) => matches!(about, About::Steering | About::News),
-            Kind::Image { is_in_text, .. } => *is_in_text,
+            Kind::Found { is_in_text, .. } => *is_in_text,
             Kind::Outcome { is_outdated, .. } => *is_outdated,
             Kind::Call(_) | Kind::Ended { .. } | Kind::Failure { .. } => false,
         }
@@ -654,7 +686,7 @@ impl Item {
                     rows.extend(detail_rows(details, 1, row));
                 }
                 if let Some(gallery) = &call.images
-                    && (is_open || !self.is_grouped)
+                    && (is_open || self.group == Group::None)
                 {
                     let images = Content::Images(Gallery {
                         // Whoever has opened it wants to see them.
@@ -665,6 +697,13 @@ impl Item {
                         images: gallery.images.clone(),
                     });
                     rows.push(row(Place::Images, Gap::Small, 1, images));
+                }
+                if !call.recordings.is_empty() && (is_open || self.group != Group::Closed) {
+                    let recordings = Content::Recordings {
+                        recordings: call.recordings.clone(),
+                        hidden: 0,
+                    };
+                    rows.push(row(Place::Recordings, Gap::Small, 1, recordings));
                 }
                 if let Some((view, (shown, is_wanted))) = view {
                     let head = Drawn {
@@ -677,15 +716,21 @@ impl Item {
                 }
                 rows
             }
-            Kind::Image {
+            Kind::Found {
                 is_in_text: true, ..
             } => Vec::new(),
-            Kind::Image { image, .. } => {
-                let images = Content::Images(Gallery {
-                    kind: gallery::Kind::Large,
-                    images: vec![image.clone()],
-                });
-                vec![row(Place::Images, Gap::Medium, 0, images)]
+            Kind::Found { found, .. } => {
+                let content = match found {
+                    Found::Image(image) => Content::Images(Gallery {
+                        kind: gallery::Kind::Large,
+                        images: vec![image.clone()],
+                    }),
+                    Found::Recording(recording) => Content::Recordings {
+                        recordings: vec![recording.clone()],
+                        hidden: 0,
+                    },
+                };
+                vec![row(Place::Images, Gap::Medium, 0, content)]
             }
             Kind::Note(note, _) => {
                 vec![row(
@@ -819,14 +864,21 @@ impl Item {
 
     fn block_row(&self, turn: u32, text: &Markdown, index: usize, is_thought: bool) -> Row {
         let block = &text.blocks()[index];
-        let images = self.images_of(block);
+        let has_some = |block: &markdown::Block| self.found_for(block).next().is_some();
         let before = index.checked_sub(1).map(|index| &text.blocks()[index]);
-        let is_near_image =
-            !images.is_empty() || before.is_some_and(|before| !self.images_of(before).is_empty());
+        let is_near_image = has_some(block) || before.is_some_and(|before| has_some(before));
+        let (mut images, mut recordings) = (Vec::new(), Vec::new());
+        for found in self.found_for(block) {
+            match found {
+                Found::Image(image) => images.push(image),
+                Found::Recording(recording) => recordings.push(recording),
+            }
+        }
         let content = Content::Block {
             block: block.clone(),
             is_thought,
             images,
+            recordings,
         };
         Row {
             key: self.key(turn, Place::Block(index as u32)),
@@ -843,17 +895,17 @@ impl Item {
         }
     }
 
-    /// Those that this block names, as far as they're known.
-    fn images_of(&self, block: &markdown::Block) -> Vec<Image> {
-        let find = |named: &markdown::Named| {
-            let mut images = self.images.iter();
-            let (_, image) = images.find(|(address, _)| *address == named.address)?;
-            Some(image.clone().named(&named.text))
-        };
-        match self.images.is_empty() {
-            true => Vec::new(),
-            false => block.images.iter().filter_map(find).collect(),
-        }
+    /// What the host has found for this block.
+    fn found_for(&self, block: &markdown::Block) -> impl Iterator<Item = Found> {
+        let named = block.images.iter().filter(|_| !self.found.is_empty());
+        named.filter_map(|named| {
+            let mut all = self.found.iter();
+            let (_, found) = all.find(|(address, _)| *address == named.address)?;
+            Some(match found.clone() {
+                Found::Image(image) => Found::Image(image.named(&named.text)),
+                Found::Recording(recording) => Found::Recording(recording.called(&named.text)),
+            })
+        })
     }
 }
 
@@ -913,12 +965,9 @@ impl Kind {
                 needs_sign_in: part.error.error_type == "signInNeeded",
                 can_resume: part.resumable == Some(true),
             },
-            ResponsePart::ContentRef(part)
-                if let Some(image) =
-                    Image::shown(part, ImageInText::from_uri(&part.uri).as_ref()) =>
-            {
-                Self::Image {
-                    image,
+            ResponsePart::ContentRef(part) if let Some((_, found)) = Found::new(part) => {
+                Self::Found {
+                    found,
                     is_in_text: false,
                 }
             }
@@ -979,8 +1028,8 @@ impl Kind {
                 ..*thought
             }),
             Self::Call(call) => Self::Call(call.clone()),
-            Self::Image { image, is_in_text } => Self::Image {
-                image: image.clone(),
+            Self::Found { found, is_in_text } => Self::Found {
+                found: found.clone(),
                 is_in_text: *is_in_text,
             },
             Self::Note(note, about) => Self::Note(note.clone(), *about),
@@ -1037,7 +1086,7 @@ impl Kind {
                 },
             ) => text == other && needs_sign_in == needs && can_resume == can,
             // The text before it says where it is.
-            (Self::Image { image, .. }, Self::Image { image: other, .. }) => image == other,
+            (Self::Found { found, .. }, Self::Found { found: other, .. }) => found == other,
             // The turns after it say whether it's outdated.
             (Self::Outcome { outcome, .. }, Self::Outcome { outcome: other, .. }) => {
                 outcome == other
@@ -1178,12 +1227,16 @@ fn is_equal(old: &Content, new: &Content) -> bool {
             Content::Block {
                 block: old,
                 images: before,
+                recordings: heard,
                 ..
             },
             Content::Block {
-                block: new, images, ..
+                block: new,
+                images,
+                recordings,
+                ..
             },
-        ) => Arc::ptr_eq(old, new) && before == images,
+        ) => Arc::ptr_eq(old, new) && before == images && heard == recordings,
         (old, new) => old == new,
     }
 }

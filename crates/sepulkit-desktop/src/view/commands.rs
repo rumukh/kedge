@@ -277,6 +277,11 @@ pub const HINTS: &[Hint] = &[
         "Tab, or Shift+Tab from the end",
     ),
     hint("Press it", "In the conversation", "Enter"),
+    hint(
+        "Go back or on in a recording",
+        "In the conversation",
+        "Left, Right",
+    ),
     hint("Copy what's selected", "In the conversation", "Ctrl+C"),
     hint("Find the next one", "In the search", "Enter"),
     hint("Find the one before", "In the search", "Shift+Enter"),

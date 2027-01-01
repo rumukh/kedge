@@ -22,7 +22,7 @@ use sepulkit_core::{
 use serde_json::Value;
 
 use crate::{
-    disk::text_of,
+    disk::{ONLY_FOR_PEOPLE, text_of},
     fakes::{HALF_A_SUMMARY, flag, images, is_complete, is_summary, trust, words_of},
     works::Works,
     world::Time,
@@ -241,6 +241,8 @@ pub struct Counts {
     pub apart: usize,
     /// Turns that have started although something else was broken off, and stays like that.
     pub beside: usize,
+    /// Turns about which a host has said more after their end.
+    pub late: usize,
 }
 
 #[derive(Clone)]
@@ -324,6 +326,7 @@ impl Counts {
         self.woken += more.woken;
         self.apart += more.apart;
         self.beside += more.beside;
+        self.late += more.late;
     }
 }
 
@@ -756,6 +759,7 @@ impl Checks {
                 self.has_short_cache = choice.short_cache_minutes.is_some();
             }
             Record::Asked { .. } => assert!(self.turn.is_some()),
+            Record::Changed(changed) => self.counts.late += usize::from(changed.is_late),
             Record::PromptsOrdered { .. }
             | Record::StopWanted { .. }
             | Record::BackgroundEnded { .. } => {}
@@ -1023,6 +1027,7 @@ impl Checks {
         self.counts.thoughts_told += usize::from(are_told);
         let everything = lines.join("\n");
         assert!(!everything.contains(HALF_A_SUMMARY));
+        assert!(!everything.contains(ONLY_FOR_PEOPLE));
         let summaries = everything
             .matches("The conversation became too long")
             .count();

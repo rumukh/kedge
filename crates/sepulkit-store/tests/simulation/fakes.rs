@@ -998,6 +998,7 @@ pub fn picture() -> Picture {
         blob: Some(BlobId("cd".repeat(32))),
         media_type: "image/png".into(),
         size: None,
+        millis: None,
     }
 }
 

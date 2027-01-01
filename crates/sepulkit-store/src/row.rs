@@ -73,6 +73,10 @@ pub(crate) fn to_row(record: &Record) -> Result<Row> {
                 (body.to_string(), Some(serde_json::to_string(&bulk)?))
             }
         }
+        Record::Changed(changed) => {
+            let all = (!changed.all.is_empty()).then(|| changed.all.to_string());
+            (serde_json::to_string(record)?, all)
+        }
         _ => (serde_json::to_string(record)?, None),
     };
     // A record is written as `{"kind":{…}}`.
@@ -98,6 +102,7 @@ pub(crate) fn from_row(kind: &str, body: &str, bulk: Option<&str>) -> Result<Opt
             ended.details = bulk.details.unwrap_or(ended.details.take());
         }
         (Record::CallEnded(ended), None) => ended.left_out = read_left_out(body)?,
+        (Record::Changed(changed), Some(bulk)) => changed.all = bulk.into(),
         _ => {}
     }
     Ok(Some(record))

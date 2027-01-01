@@ -1231,8 +1231,13 @@ impl Core {
             }
             Want::Draw(order) => self.draw(&session, order),
             // Kotlin asks for images, and it opens links by itself.
-            // It can't look for anything yet.
-            Want::ReadForSearch(_) | Want::Image(_) | Want::Open(_) | Want::Look(_) => {}
+            // It can't look for anything yet, and it can't play anything.
+            Want::ReadForSearch(_)
+            | Want::Image(_)
+            | Want::Open(_)
+            | Want::Look(_)
+            | Want::Play { .. }
+            | Want::Pause => {}
             want => {
                 let action = want.action();
                 let all = match &want {

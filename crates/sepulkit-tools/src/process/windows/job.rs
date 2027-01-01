@@ -19,7 +19,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     io,
-    mem::{size_of, size_of_val, zeroed},
+    mem::{self, size_of, size_of_val, zeroed},
     os::windows::{
         ffi::OsStringExt,
         io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
@@ -36,15 +36,21 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use windows_sys::{
-    Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation},
+    Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
+    },
     Win32::{
-        Foundation::{FILETIME, HANDLE, NTSTATUS, STATUS_PENDING, STATUS_SUCCESS, WAIT_TIMEOUT},
+        Foundation::{
+            FILETIME, HANDLE, NTSTATUS, STATUS_PENDING, STATUS_SUCCESS, UNICODE_STRING,
+            WAIT_TIMEOUT,
+        },
         System::{
             Diagnostics::Debug::ReadProcessMemory,
             JobObjects::{
                 AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
                 JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
                 JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
                 JobObjectExtendedLimitInformation, QueryInformationJobObject,
                 SetInformationJobObject, TerminateJobObject,
@@ -60,17 +66,19 @@ use windows_sys::{
 };
 
 use super::{
-    super::AboutCalls,
+    super::{AboutCalls, Interests, Programs},
     PATIENCE, Variables, check,
     left::{Left, end_one, is_server},
     own,
+    programs::{self, Before, Watched},
+    words,
 };
 
 /// The name of that variable.
 pub const MARK: &str = "SEPULKIT_SHELL";
 
 /// What it takes to find out who a process is. Everybody may do that with nearly every process.
-const LOOKING: u32 = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+pub const LOOKING: u32 = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
 pub const ENDING: u32 = LOOKING | PROCESS_SET_QUOTA | PROCESS_TERMINATE;
 pub const READING: u32 = LOOKING | PROCESS_VM_READ;
 
@@ -104,6 +112,17 @@ pub struct Family {
     ended: Option<bool>,
     /// Those that were still there when it began. See [`settle`](super::settle).
     pub leaving: Vec<OwnedHandle>,
+    told: Told,
+    /// What [`Self::pack`] has made of that.
+    given: OnceLock<Option<(programs::Parts, Vec<OwnedHandle>)>>,
+}
+
+/// What's known about the single programs.
+enum Told {
+    Nothing,
+    /// Another process knew this until it has given them away.
+    Before(Before),
+    UpToNow(Watched),
 }
 
 /// See [`Packed`](super::super::Packed).
@@ -118,6 +137,8 @@ pub struct Parts {
     strays: Vec<StrayParts>,
     #[serde(default)]
     relatives: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    told: Option<programs::Parts>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -192,7 +213,44 @@ impl Family {
             past: Duration::ZERO,
             ended: None,
             leaving: Vec::new(),
+            told: Told::Nothing,
+            given: OnceLock::new(),
         })
+    }
+
+    /// From now on, somebody hears about each program. If they already run, that's not `from_the_start`.
+    pub fn listen(&mut self, interests: Interests, from_the_start: bool) {
+        self.given = OnceLock::new();
+        let watched = match mem::replace(&mut self.told, Told::Nothing) {
+            Told::UpToNow(watched) => Some(watched),
+            Told::Before(before) => before.go_on(&self.job, interests),
+            Told::Nothing => {
+                let watched = Watched::new(&self.job, interests);
+                if let Some(watched) = &watched {
+                    watched.starts_now(self.job.total());
+                    if !from_the_start {
+                        watched.has_missed_something();
+                    }
+                }
+                watched
+            }
+        };
+        let Some(watched) = watched else { return };
+        for job in self.strays.iter().filter_map(|stray| stray.job.as_ref()) {
+            if watched.add(job).is_err() {
+                watched.has_missed_something();
+            }
+        }
+        self.told = Told::UpToNow(watched);
+    }
+
+    /// What's known about them by now. Ask before all of them [end](Self::end), or nobody can tell who has done
+    /// that.
+    pub fn programs(&self) -> Option<Programs> {
+        let Told::UpToNow(watched) = &self.told else {
+            return None;
+        };
+        Some(watched.look(self.job.total()))
     }
 
     /// Call this with the program itself, before it runs.
@@ -272,7 +330,13 @@ impl Family {
             }
             // If that's not allowed, it at least counts as one that couldn't be ended.
             let process = open(id, ENDING).unwrap_or(process);
-            let job = Job::new().and_then(|job| job.add(&process).map(|()| job));
+            let job = Job::new();
+            if let Told::UpToNow(watched) = &self.told {
+                // It may have started something by now, and that may be gone again.
+                watched.has_missed_something();
+                let _ = job.as_ref().map(|job| watched.add(job));
+            }
+            let job = job.and_then(|job| job.add(&process).map(|()| job));
             self.strays.push(Stray {
                 process,
                 id,
@@ -379,6 +443,16 @@ impl Family {
             things.extend(stray.job.as_ref().map(|job| job.0.as_handle()));
         }
         things.extend(self.relatives.values().map(OwnedHandle::as_handle));
+        let told = self.given.get_or_init(|| match &self.told {
+            Told::Nothing => None,
+            Told::Before(before) => before.pack().ok(),
+            Told::UpToNow(watched) => Some(watched.pack()),
+        });
+        let told = told.as_ref().map(|(told, handles)| {
+            // These come last, because earlier versions don't know them.
+            things.extend(handles.iter().map(OwnedHandle::as_handle));
+            told.clone()
+        });
         let strays = self.strays.iter().map(|it| StrayParts {
             id: it.id,
             has_job: it.job.is_some(),
@@ -391,6 +465,7 @@ impl Family {
             strays: strays.collect(),
             // In the same order as their handles.
             relatives: self.relatives.keys().copied().collect(),
+            told,
         }
     }
 
@@ -412,6 +487,7 @@ impl Family {
         for id in parts.relatives {
             relatives.insert(id, next()?);
         }
+        let told = parts.told.map(|parts| Before::unpack(parts, next));
         // Not before everything is there, because dropping it ends all of them.
         Ok(Family {
             job,
@@ -425,6 +501,8 @@ impl Family {
             past: parts.past,
             ended: None,
             leaving: Vec::new(),
+            told: told.transpose()?.map_or(Told::Nothing, Told::Before),
+            given: OnceLock::new(),
         })
     }
 
@@ -552,6 +630,29 @@ impl Job {
         check(unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), process.as_raw_handle()) })
     }
 
+    /// From now on, Windows sends a message to this port when a process begins or ends in here, and nobody else
+    /// gets one any more. It starts with those that are there already.
+    pub fn reports_to(&self, port: &OwnedHandle, key: usize) -> io::Result<()> {
+        let send = |port: HANDLE| {
+            let to = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+                CompletionKey: key as *mut _,
+                CompletionPort: port,
+            };
+            // SAFETY: Pointer and size describe `to`, which outlives the call. The port is open or null.
+            check(unsafe {
+                SetInformationJobObject(
+                    self.0.as_raw_handle(),
+                    JobObjectAssociateCompletionPortInformation,
+                    (&raw const to).cast(),
+                    size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
+                )
+            })
+        };
+        // There can only be one. This fails if there's none yet.
+        let _ = send(null_mut());
+        send(port.as_raw_handle())
+    }
+
     fn has(&self, process: &OwnedHandle) -> bool {
         let mut is_inside = 0;
         // SAFETY: Both handles are open, and there's a place for the answer.
@@ -606,6 +707,11 @@ impl Job {
 
     fn alive(&self) -> u32 {
         self.accounts().map_or(1, |info| info.ActiveProcesses)
+    }
+
+    /// How many processes have ever been in it.
+    fn total(&self) -> u32 {
+        self.accounts().map_or(0, |info| info.TotalProcesses)
     }
 
     /// Of all processes that have ever been in it.
@@ -697,12 +803,22 @@ fn next_process(last: Option<&OwnedHandle>, backwards: bool) -> Option<OwnedHand
 
 /// In units of 100 ns since 1601, like all times of processes.
 pub fn created(process: &OwnedHandle) -> Option<u64> {
+    times(process).map(|[created, _]| created)
+}
+
+/// The same for the end of one that isn't there any more.
+pub fn ended(process: &OwnedHandle) -> Option<u64> {
+    times(process).map(|[_, ended]| ended)
+}
+
+fn times(process: &OwnedHandle) -> Option<[u64; 2]> {
     // SAFETY: A plain C struct of numbers.
     let mut times: [FILETIME; 4] = unsafe { zeroed() };
     let [created, exited, kernel, user] = &mut times;
     // SAFETY: The handle is open, and there are four places to write to.
     let known = unsafe { GetProcessTimes(process.as_raw_handle(), created, exited, kernel, user) };
-    (known != 0).then(|| u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+    let time = |it: &FILETIME| u64::from(it.dwHighDateTime) << 32 | u64::from(it.dwLowDateTime);
+    (known != 0).then(|| [time(created), time(exited)])
 }
 
 const FROM_1601_TO_1970: u64 = 11_644_473_600 * 10_000_000;
@@ -712,9 +828,10 @@ fn file_time(time: SystemTime) -> u64 {
     FROM_1601_TO_1970 + (time.unwrap_or_default().as_nanos() / 100) as u64
 }
 
-pub fn system_time(time: u64) -> SystemTime {
-    let since = time.saturating_sub(FROM_1601_TO_1970);
-    SystemTime::UNIX_EPOCH + Duration::from_micros(since / 10)
+/// The other way round.
+pub fn when(time: u64) -> SystemTime {
+    let time = time.saturating_sub(FROM_1601_TO_1970);
+    SystemTime::UNIX_EPOCH + Duration::from_nanos(time.saturating_mul(100))
 }
 
 /// Whether it has begun to load its libraries. Before that, Windows may still be busy with creating
@@ -775,8 +892,76 @@ pub fn basic_information(process: &OwnedHandle) -> Option<PROCESS_BASIC_INFORMAT
     (status == STATUS_SUCCESS).then_some(info)
 }
 
-/// The environment variables of another process. These places are the same in every 64-bit Windows,
-/// and debuggers and task managers use them, too.
+/// The program and its arguments, as it was started. Everybody may ask for that, unlike for what follows here.
+pub fn line_of(process: &OwnedHandle) -> Option<Vec<String>> {
+    // The longest line that Windows allows, with its head.
+    let mut buffer = vec![0u64; (2 * 32_768 + size_of::<UNICODE_STRING>()).div_ceil(8)];
+    let mut length = 0;
+    // SAFETY: The handle is open. Pointer and size describe `buffer`.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process.as_raw_handle(),
+            ProcessCommandLineInformation,
+            buffer.as_mut_ptr().cast(),
+            (buffer.len() * 8) as u32,
+            &mut length,
+        )
+    };
+    if status != STATUS_SUCCESS {
+        return None;
+    }
+    // SAFETY: Windows has written one of these to the start, and there's room for it.
+    let head = unsafe { buffer.as_ptr().cast::<UNICODE_STRING>().read() };
+    let units = usize::from(head.Length) / 2;
+    let start = (head.Buffer as usize).checked_sub(buffer.as_ptr() as usize)?;
+    let units = (start + 2 * units <= buffer.len() * 8 && start % 2 == 0).then_some(units)?;
+    // SAFETY: It's behind the head, in the same buffer, as the line before this has made sure.
+    let line = unsafe { std::slice::from_raw_parts(head.Buffer.cast_const(), units) };
+    Some(take_apart(&String::from_utf16_lossy(line)))
+}
+
+/// `cmd` has rules of its own. Behind `/c`, there's a whole line in quotes, and those within it aren't masked.
+fn take_apart(line: &str) -> Vec<String> {
+    let all = words(line);
+    let is_cmd = all.first().is_some_and(|program| {
+        let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
+        ["cmd", "cmd.exe"]
+            .iter()
+            .any(|cmd| name.eq_ignore_ascii_case(cmd))
+    });
+    let behind = line.to_ascii_lowercase().find(" /c ").filter(|_| is_cmd);
+    let Some(at) = behind.map(|at| at + 4) else {
+        return all;
+    };
+    let given = line[at..].trim();
+    let inside = given.strip_prefix('"').and_then(|it| it.strip_suffix('"'));
+    let inside = inside.filter(|it| it.contains('"')).unwrap_or(given);
+    [words(&line[..at]), words(inside)].concat()
+}
+
+/// What a process was started with. This place and those in there are the same in every 64-bit Windows, and
+/// debuggers and task managers use them, too.
+fn parameters_of(process: &OwnedHandle, info: &PROCESS_BASIC_INFORMATION) -> Option<usize> {
+    const PARAMETERS: usize = 0x20;
+    number(process, info.PebBaseAddress as usize + PARAMETERS)
+}
+
+/// The current folder of a process. Mostly, that's the one in which it was started. Virus scanners keep an eye on
+/// whoever reads the memory of others, so only ask for this if it matters.
+pub fn folder_of(id: usize) -> Option<PathBuf> {
+    const FOLDER: usize = 0x38;
+    let process = open(id, READING)?;
+    let at = parameters_of(&process, &basic_information(&process)?)? + FOLDER;
+    // Its length in bytes comes first, and then where it is.
+    let length = number(&process, at)? & 0xffff;
+    let text = read(&process, number(&process, at + size_of::<usize>())?, length)?;
+    let (units, _) = text.as_chunks::<2>();
+    let units: Vec<u16> = units.iter().map(|it| u16::from_ne_bytes(*it)).collect();
+    let text = String::from_utf16_lossy(&units);
+    (!text.is_empty()).then(|| text.into())
+}
+
+/// The environment variables of another process.
 pub fn variables_of(process: &OwnedHandle, info: &PROCESS_BASIC_INFORMATION) -> Option<Vec<u8>> {
     const VARIABLES: usize = 0x80;
     const SIZE: usize = 0x3f0;
@@ -788,18 +973,12 @@ pub fn variables_of(process: &OwnedHandle, info: &PROCESS_BASIC_INFORMATION) -> 
     read(process, number(process, parameters + VARIABLES)?, size)
 }
 
-/// Where it has what it was started with.
-pub fn parameters_of(process: &OwnedHandle, info: &PROCESS_BASIC_INFORMATION) -> Option<usize> {
-    const PARAMETERS: usize = 0x20;
-    number(process, info.PebBaseAddress as usize + PARAMETERS)
-}
-
-pub fn number(process: &OwnedHandle, at: usize) -> Option<usize> {
+fn number(process: &OwnedHandle, at: usize) -> Option<usize> {
     let bytes = read(process, at, size_of::<usize>())?;
     Some(usize::from_ne_bytes(bytes.try_into().ok()?))
 }
 
-pub fn read(process: &OwnedHandle, at: usize, size: usize) -> Option<Vec<u8>> {
+fn read(process: &OwnedHandle, at: usize, size: usize) -> Option<Vec<u8>> {
     let mut bytes = vec![0; size];
     let mut length = 0;
     // SAFETY: The handle is open. Pointer and size describe `bytes`. The address belongs to the
@@ -827,9 +1006,46 @@ mod tests {
         process::{Child, Command, Stdio},
     };
 
-    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
 
     use super::*;
+
+    #[test]
+    fn a_line_is_divided_as_its_program_does_it() {
+        let arguments = [
+            "/nologo",
+            "a b",
+            r"c\d",
+            r#"e"f"#,
+            r"g h\",
+            r#"i\"j"#,
+            "",
+            r"f:\\bazel\\A-server.jar",
+            "-pipename:x",
+        ];
+        // It never runs.
+        let mut child = Command::new("cmd");
+        child
+            .args(arguments)
+            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+        let mut child = child.spawn().unwrap();
+        let line = line_of(&child.as_handle().try_clone_to_owned().unwrap());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(line.unwrap(), [&["cmd"][..], &arguments].concat());
+
+        let java = take_apart(r#""C:\a b\java.exe" -jar x.jar"#);
+        assert_eq!(java, [r"C:\a b\java.exe", "-jar", "x.jar"]);
+        assert_eq!(take_apart(" java  -version "), ["java", "-version"]);
+        assert!(take_apart("").is_empty());
+        // What's behind `/c` has its own quotes.
+        let batch = take_apart(r#"C:\x\CMD.EXE /d /c ""D:\a b\gradlew.bat" test "c d"""#);
+        let behind = [r"D:\a b\gradlew.bat", "test", "c d"];
+        assert_eq!(
+            batch,
+            [&[r"C:\x\CMD.EXE", "/d", "/c"][..], &behind].concat()
+        );
+    }
 
     /// It has ended, and has left another one behind.
     fn gone() -> Child {

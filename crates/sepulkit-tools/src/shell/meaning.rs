@@ -140,6 +140,9 @@ impl Command {
                 true => powershell_word(rest)?,
                 false => bash_word(rest)?,
             };
+            if rest.starts_with(is_special) {
+                return None;
+            }
             // From there on, PowerShell has other rules.
             if is_powershell && word.starts_with("--%") {
                 return None;
@@ -183,8 +186,8 @@ fn is_harmless(after: &str, is_quoted: bool) -> bool {
     !after.starts_with(['(', '{', '[']) && (is_quoted || !after.starts_with(['\'', '"']))
 }
 
-/// The word at the start of a text, and what follows.
-fn bash_word(text: &str) -> Option<(String, &str)> {
+/// The word at the start of a text, and what follows. `None` if it takes bash to know what it is.
+pub fn bash_word(text: &str) -> Option<(String, &str)> {
     let mut word = String::new();
     let mut rest = text.chars();
     let mut quote = None;
@@ -211,7 +214,7 @@ fn bash_word(text: &str) -> Option<(String, &str)> {
             // The output of a command.
             (_, '`') => return None,
             (_, '$') if !is_harmless(rest.as_str(), quote.is_some()) => return None,
-            (None, _) if is_special(char) => return None,
+            (None, _) if is_special(char) => return Some((word, before)),
             _ => word.push(char),
         }
     }

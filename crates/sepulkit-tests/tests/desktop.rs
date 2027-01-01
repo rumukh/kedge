@@ -54,6 +54,8 @@ mod lists;
 #[allow(dead_code, clippy::precedence)]
 #[path = "../../../spikes/typing-streaming/crates/measure/src/marker.rs"]
 mod marker;
+#[path = "desktop/outcome.rs"]
+mod outcome;
 #[allow(dead_code)]
 #[path = "all/pair.rs"]
 mod pair;
@@ -64,6 +66,8 @@ mod programs;
 #[allow(dead_code)]
 #[path = "all/published.rs"]
 mod published;
+#[path = "desktop/recordings.rs"]
+mod recordings;
 #[allow(dead_code)]
 #[path = "all/rig.rs"]
 mod rig;
@@ -103,6 +107,7 @@ fn main() {
         Ok(part) if part.starts_with("allow/") => allow::play(&part),
         Ok(part) if part.starts_with("automations/") => automations::play(&part),
         Ok(part) if part.starts_with("devices/") => devices::play(&part),
+        Ok(part) if part.starts_with("recordings/") => recordings::play(&part),
         Ok(part) if part.starts_with("runs/") => runs::play(&part),
         Ok(part) => tests::play(&part),
         Err(_) => driver::run_all(
@@ -114,6 +119,7 @@ fn main() {
                 automations::allowed::ALL,
                 automations::gone::ALL,
                 runs::ALL,
+                recordings::ALL,
                 devices::ALL,
             ],
             tests::ON_REQUEST,

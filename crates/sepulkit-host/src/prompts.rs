@@ -3,9 +3,13 @@
 //! The model gets the text and what the attachments say. Everything else that a client has sent
 //! with a prompt is kept in [`Prompt::extra`], so that all clients see it exactly as it was.
 
-use ahp_types::state::{
-    Message, MessageAttachment, MessageEmbeddedResourceAttachment, MessageKind, MessageOrigin,
-    MessageResourceAttachment, ModelSelection, PendingMessage, PendingMessageKind, TextSelection,
+use ahp_types::{
+    common::Uri,
+    state::{
+        Message, MessageAttachment, MessageEmbeddedResourceAttachment, MessageKind, MessageOrigin,
+        MessageResourceAttachment, ModelSelection, PendingMessage, PendingMessageKind,
+        TextSelection,
+    },
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use sepulkit_core::{
@@ -479,19 +483,30 @@ fn read_kept(
             part.ok_or_else(|| Fault::invalid(is_other()))?
         }
     };
-    let (Part::Image { blob, media_type }
-    | Part::File {
-        blob, media_type, ..
-    }) = &part
-    else {
+    let Some((uri, media_type)) = address(&part) else {
         return Err(is_gone());
     };
     let reference = MessageAttachment::Resource(MessageResourceAttachment {
-        uri: Content::Blob(blob.clone()).uri(),
-        content_type: Some(media_type.clone()),
+        uri,
+        content_type: Some(media_type),
         ..resource.clone()
     });
     Ok((part, reference))
+}
+
+/// Where clients find what's in this part, and what it is. `None` if it's a text.
+fn address(part: &Part) -> Option<(Uri, String)> {
+    let (blob, media_type, millis) = match part {
+        Part::Text(_) => return None,
+        Part::Image { blob, media_type } => (blob, media_type, None),
+        Part::File {
+            blob,
+            media_type,
+            millis,
+        } => (blob, media_type, *millis),
+    };
+    let uri = Content::Blob(blob.clone()).uri();
+    Some((extension::recording(uri, millis), media_type.clone()))
 }
 
 fn read_embedded(
@@ -515,27 +530,24 @@ fn read_embedded(
         }
         _ => save(label, bytes.clone(), blobs)?,
     };
-    if let Some(
-        part @ (Part::Image { blob, media_type }
-        | Part::File {
-            blob, media_type, ..
-        }),
-    ) = &part
-    {
+    if let Some((part, (uri, media_type))) = part.and_then(|part| {
+        let address = address(&part)?;
+        Some((part, address))
+    }) {
         // Everyone who opens the chat gets the message, so it shouldn't have megabytes in it.
         let reference = MessageAttachment::Resource(MessageResourceAttachment {
             label: label.clone(),
             range: embedded.range.clone(),
             display_kind: embedded.display_kind.clone(),
             meta: embedded.meta.clone(),
-            uri: Content::Blob(blob.clone()).uri(),
+            uri,
             size_hint: i64::try_from(size).ok(),
-            content_type: Some(media_type.clone()),
+            content_type: Some(media_type),
             nonce: None,
             selection: None,
             extra: embedded.extra.clone(),
         });
-        return Ok((part.clone(), reference));
+        return Ok((part, reference));
     }
     let Ok(text) = String::from_utf8(bytes) else {
         let kind = &embedded.content_type;
@@ -619,14 +631,16 @@ pub fn show(message: &UserMessage, extra: &Value, model: Option<ModelSelection>)
                     "contentType": media_type,
                     "displayKind": "image",
                 })),
-                Part::File {
-                    blob, media_type, ..
-                } => images.push(json!({
-                    "type": "resource",
-                    "label": "Recording",
-                    "uri": Content::Blob(blob.clone()).uri(),
-                    "contentType": media_type,
-                })),
+                Part::File { .. } => {
+                    images.extend(address(part).map(|(uri, media_type)| {
+                        json!({
+                            "type": "resource",
+                            "label": "Recording",
+                            "uri": uri,
+                            "contentType": media_type,
+                        })
+                    }));
+                }
             }
         }
         if !images.is_empty() {
@@ -1173,7 +1187,7 @@ mod tests {
         let prompt = read_with(&blobs, "turn-1", message("Listen", json!([kept]))).unwrap();
         assert_eq!(prompt.message.parts, [text("Listen"), recording]);
         let attachment = &shown(&prompt)["attachments"][0];
-        let uri = format!("x-sepulkit-content:/blob/blob-{}", sound.len());
+        let uri = format!("x-sepulkit-content:/blob/blob-{}?millis=500", sound.len());
         assert_eq!(attachment["uri"], uri);
         assert_eq!(attachment["contentType"], "audio/wav");
     }

@@ -7,31 +7,25 @@
 use std::{
     fs::OpenOptions,
     io,
-    mem::{size_of, size_of_val, zeroed},
+    mem::{size_of, zeroed},
     os::windows::{
         fs::OpenOptionsExt,
         io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle},
     },
     path::Path,
-    ptr::null_mut,
     time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
-use windows_sys::{
-    Wdk::System::Threading::NtQueryInformationProcess,
-    Win32::{
-        Foundation::{STATUS_PENDING, STATUS_SUCCESS, UNICODE_STRING},
-        Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, GetFinalPathNameByHandleW, VOLUME_NAME_NT,
-        },
-        System::{
-            Memory::{MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQueryEx},
-            ProcessStatus::GetMappedFileNameW,
-            Threading::{
-                PROCESS_BASIC_INFORMATION, PROCESS_QUERY_INFORMATION, TerminateProcess,
-                WaitForSingleObject,
-            },
+use windows_sys::Win32::{
+    Foundation::STATUS_PENDING,
+    Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, GetFinalPathNameByHandleW, VOLUME_NAME_NT},
+    System::{
+        Memory::{MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQueryEx},
+        ProcessStatus::GetMappedFileNameW,
+        Threading::{
+            PROCESS_BASIC_INFORMATION, PROCESS_QUERY_INFORMATION, TerminateProcess,
+            WaitForSingleObject,
         },
     },
 };
@@ -43,8 +37,8 @@ use super::{
     },
     PATIENCE,
     job::{
-        ENDING, Job, READING, basic_information, created, is_alive, name, number, open,
-        parameters_of, path, read, system_time, variables_of,
+        ENDING, Job, READING, basic_information, created, folder_of, is_alive, line_of, name, open,
+        path, variables_of, when,
     },
 };
 
@@ -123,7 +117,7 @@ impl Left {
             Some(Member {
                 id: info.UniqueProcessId as u32,
                 parent: info.InheritedFromUniqueProcessId as u32,
-                since: system_time(created),
+                since: when(created),
                 server,
                 is_console,
                 call: has_call.then(|| call_of(&info)).flatten(),
@@ -177,7 +171,7 @@ pub fn is_server(process: &OwnedHandle) -> bool {
 }
 
 fn what_is(process: &OwnedHandle) -> Option<&'static str> {
-    known::server(&path(process)?, || line(process).map(|line| split(&line)))
+    known::server(&path(process)?, || line_of(process))
 }
 
 /// The call for which somebody has started this process. Servers take over the variables of whoever asks them to
@@ -201,82 +195,6 @@ pub fn end_one(process: &OwnedHandle) {
         // SAFETY: The handle is open.
         unsafe { TerminateProcess(process.as_raw_handle(), 1) };
     }
-}
-
-/// How somebody has started it, with all arguments. Unlike its variables, everybody may ask for that.
-fn line(process: &OwnedHandle) -> Option<String> {
-    /// Not in Microsoft's documentation, but in every Windows since 8.1.
-    const COMMAND_LINE: i32 = 60;
-    const HEAD: usize = size_of::<UNICODE_STRING>();
-    /// It can't be longer than that.
-    const LARGEST: usize = HEAD + (u16::MAX as usize + 1);
-
-    // Numbers, so that the head is where Windows expects it.
-    let mut buffer = vec![0usize; LARGEST.div_ceil(size_of::<usize>())];
-    // SAFETY: The handle is open. Pointer and size describe `buffer`, and the last argument may be null.
-    let status = unsafe {
-        NtQueryInformationProcess(
-            process.as_raw_handle(),
-            COMMAND_LINE,
-            buffer.as_mut_ptr().cast(),
-            size_of_val(&*buffer) as u32,
-            null_mut(),
-        )
-    };
-    if status != STATUS_SUCCESS {
-        return None;
-    }
-    // SAFETY: Windows has written one to the start of the buffer, which is large enough and aligned.
-    let head = unsafe { buffer.as_ptr().cast::<UNICODE_STRING>().read() };
-    let length = usize::from(head.Length) / size_of::<u16>();
-    // SAFETY: The text comes right after the head, and the buffer has room for the longest one.
-    let text = unsafe {
-        let start = buffer.as_ptr().cast::<u8>().add(HEAD).cast::<u16>();
-        std::slice::from_raw_parts(start, length)
-    };
-    Some(String::from_utf16_lossy(text))
-}
-
-/// The arguments in such a line, without the program. That's how nearly all programs divide it.
-fn split(line: &str) -> Vec<String> {
-    let line = line.trim_start();
-    let end = match line.strip_prefix('"') {
-        Some(quoted) => quoted.find('"').map(|at| at + 2),
-        None => line.find([' ', '\t']),
-    };
-    let mut rest = line[end.unwrap_or(line.len())..].chars().peekable();
-    let mut all = Vec::new();
-    let (mut argument, mut is_quoted) = (None::<String>, false);
-    while let Some(char) = rest.next() {
-        match char {
-            ' ' | '\t' if !is_quoted => all.extend(argument.take()),
-            '"' => {
-                let argument = argument.get_or_insert_default();
-                if is_quoted && rest.next_if_eq(&'"').is_some() {
-                    argument.push('"');
-                } else {
-                    is_quoted = !is_quoted;
-                }
-            }
-            '\\' => {
-                let mut count = 1;
-                while rest.next_if_eq(&'\\').is_some() {
-                    count += 1;
-                }
-                let argument = argument.get_or_insert_default();
-                // Only before a quotation mark, two of them stand for one.
-                let is_before_mark = rest.peek() == Some(&'"');
-                let shown = if is_before_mark { count / 2 } else { count };
-                argument.extend(std::iter::repeat_n('\\', shown));
-                if is_before_mark && count % 2 == 1 {
-                    argument.extend(rest.next());
-                }
-            }
-            char => argument.get_or_insert_default().push(char),
-        }
-    }
-    all.extend(argument);
-    all
 }
 
 /// A server that waits for work.
@@ -319,12 +237,12 @@ impl Places {
         if path(process).is_some_and(|program| is_here(&program)) {
             return true;
         }
-        let Some(process) = open(info.UniqueProcessId, READING | PROCESS_QUERY_INFORMATION) else {
-            return false;
-        };
-        let folder = folder_of(&process, info);
-        folder.is_some_and(|folder| is_here(Path::new(&folder)))
-            || files_in_memory_of(&process, |name| self.have(name))
+        let id = info.UniqueProcessId;
+        if folder_of(id).is_some_and(|folder| is_here(&folder)) {
+            return true;
+        }
+        let process = open(id, READING | PROCESS_QUERY_INFORMATION);
+        process.is_some_and(|process| files_in_memory_of(&process, |name| self.have(name)))
     }
 }
 
@@ -347,18 +265,6 @@ fn real_name(path: &Path) -> Option<String> {
         .filter(|name| !name.is_empty())?;
     let name = String::from_utf16_lossy(name).to_lowercase();
     Some(name.trim_end_matches('\\').to_owned())
-}
-
-/// The current folder of another process. As with its variables, the place is the same in every 64-bit Windows.
-fn folder_of(process: &OwnedHandle, info: &PROCESS_BASIC_INFORMATION) -> Option<String> {
-    const FOLDER: usize = 0x38;
-    let at = parameters_of(process, info)? + FOLDER;
-    // The length comes first, in the lowest two bytes, and then where the text is.
-    let length = number(process, at)? & 0xffff;
-    let text = read(process, number(process, at + size_of::<usize>())?, length)?;
-    let (units, _) = text.as_chunks();
-    let units: Vec<u16> = units.iter().map(|unit| u16::from_ne_bytes(*unit)).collect();
-    Some(String::from_utf16_lossy(&units))
 }
 
 /// Whether one of the files that are a part of its memory is such a one. All programs and libraries that it has
@@ -418,7 +324,7 @@ mod tests {
             Memory::{
                 CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile,
             },
-            Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED},
+            Threading::CREATE_NO_WINDOW,
         },
     };
 
@@ -429,34 +335,6 @@ mod tests {
 
     fn handle(child: &Child) -> OwnedHandle {
         child.as_handle().try_clone_to_owned().unwrap()
-    }
-
-    #[test]
-    fn a_line_is_divided_as_its_program_does_it() {
-        let arguments = [
-            "/nologo",
-            "a b",
-            r"c\d",
-            r#"e"f"#,
-            r"g h\",
-            r#"i\"j"#,
-            "",
-            r"f:\\bazel\\A-server.jar",
-            "-pipename:x",
-        ];
-        // It never runs.
-        let mut child = Command::new("cmd");
-        child
-            .args(arguments)
-            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
-        let mut child = child.spawn().unwrap();
-        let line = line(&handle(&child));
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert_eq!(split(&line.unwrap()), arguments);
-        assert_eq!(split(r#""C:\a b\java.exe" -jar x.jar"#), ["-jar", "x.jar"]);
-        assert_eq!(split("java  -version "), ["-version"]);
-        assert!(split("").is_empty() && split("java").is_empty());
     }
 
     /// Servers take over the variables of whoever asks them for something.

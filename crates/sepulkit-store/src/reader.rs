@@ -1,19 +1,19 @@
 //! Shows what a session contains.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::RangeBounds};
 
 use sepulkit_core::{
-    agent::{CallEnded, Entry, Turn, TurnHead},
+    agent::{CallEnded, Changed, Entry, Turn, TurnHead},
     id::{ExecutionId, PromptId},
     message::Cost,
 };
 use serde_json::Value;
 
 use crate::{
-    Branch, CallHead, SessionInfo, Since, Spent, StoreError,
+    AllChanged, Branch, CallHead, SessionInfo, Since, Spent, StoreError,
     file::{
-        SessionFile, read_branches, read_call, read_call_heads, read_cost, read_heads, read_info,
-        read_kept, read_turn,
+        SessionFile, read_all_changed, read_branches, read_call, read_call_heads, read_changed,
+        read_cost, read_heads, read_info, read_kept, read_turn,
     },
     import::since,
 };
@@ -50,6 +50,17 @@ impl Reader {
     /// [`Session::running_turn`](crate::Session::running_turn).
     pub fn turn(&self, id: PromptId) -> Result<Option<Turn>, StoreError> {
         read_turn(self.0.db(), id)
+    }
+
+    /// What has changed in this turn, see [`Record::Changed`](sepulkit_core::agent::Record::Changed), complete. `None` if
+    /// the host hasn't said anything about it.
+    pub fn changed(&self, turn: PromptId) -> Result<Option<Changed>, StoreError> {
+        read_changed(self.0.db(), turn)
+    }
+
+    /// The same for several turns, such as `..=turn`. They always begin with the first one.
+    pub fn all_changed(&self, turns: impl RangeBounds<PromptId>) -> Result<AllChanged, StoreError> {
+        read_all_changed(self.0.db(), turns.end_bound())
     }
 
     /// Other conversations that belong to this one, such as those of sub-agents. The oldest first.

@@ -17,7 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 mod access;
 mod automations;
-mod diff;
+pub mod checks;
+pub mod diff;
 mod edit;
 mod files;
 mod image;
@@ -38,6 +39,7 @@ pub use access::{Access, Ended, Kept, Over, Program, Reach};
 use automations::KnownAutomations;
 pub use automations::{AutomationCall, AutomationEffect, Automations, WorkCall};
 use edit::{Edit, Write};
+pub use edit::{file_at, paths_in};
 use files::{Journal, Permit};
 use keeping::Keeping;
 pub use process::{Server, Thing, ThingRef};

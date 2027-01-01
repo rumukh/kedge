@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    record::{CallEnd, NoteReason},
+    record::{CallEnd, Changed, NoteReason},
     state::InBackground,
 };
 use crate::{
@@ -175,6 +175,9 @@ pub enum Input {
     Detach,
     /// The time of the last [`Action::Wake`](super::Action::Wake) has come.
     Wake,
+    /// The host knows now what had changed in a turn that has ended already. This is only saved. If the host knows it in
+    /// time, see [`Step::say_at_end`](super::Step::say_at_end).
+    Changed(Box<Changed>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

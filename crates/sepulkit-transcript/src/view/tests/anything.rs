@@ -7,6 +7,7 @@ use crate::{
     document::Content,
     drawings::{Painter, Painters},
     random::{Random, Talk, any_list, any_view},
+    recording::{Heard, State},
 };
 
 /// Knows what the user has seen of each question, but finds it out in another way than the
@@ -173,6 +174,8 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
                 "Toggle",
                 "image 0",
                 "1 more",
+                "recording 0",
+                "track 1",
                 "end",
             ];
             let name = name[random.below(name.len())];
@@ -181,7 +184,7 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
             }
         }
         25..29 => {
-            const KEYS: [&str; 16] = [
+            const KEYS: [&str; 18] = [
                 "tab",
                 "tab",
                 "shift-tab",
@@ -190,6 +193,8 @@ fn act(user: &mut User, talk: &mut Talk, random: &mut Random) -> u64 {
                 "space",
                 "up",
                 "down",
+                "left",
+                "right",
                 "pageup",
                 "pagedown",
                 "home",
@@ -398,6 +403,39 @@ fn follow(
                 user.update(|transcript, cx| transcript.drawn(&order, tree, cx));
             }
             Want::Look(look) => assert!(look.at < look.images.len(), "{look:?}"),
+            Want::Play { recording, from } => {
+                let length = Duration::from_secs(20);
+                assert!(from <= length, "{recording:?} {from:?}");
+                user.update(|transcript, cx| {
+                    let since = cx.background_executor().now();
+                    let state = match random.below(4) {
+                        0 => State::Coming {
+                            at: from,
+                            is_slow: random.below(2) == 0,
+                        },
+                        1 => State::Said {
+                            words: "This is why. ".repeat(1 + random.below(30)),
+                            is_problem: true,
+                        },
+                        _ => State::Plays { at: from, since },
+                    };
+                    let heard = Heard {
+                        source: recording.source,
+                        state,
+                        length: (random.below(2) == 0).then_some(length),
+                    };
+                    transcript.set_heard(Some(heard), cx);
+                });
+            }
+            Want::Pause => user.update(|transcript, cx| {
+                let now = cx.background_executor().now();
+                let heard = transcript.heard.clone().filter(|_| random.below(3) > 0);
+                let heard = heard.map(|heard| Heard {
+                    state: State::Paused(heard.at(now)),
+                    ..heard
+                });
+                transcript.set_heard(heard, cx);
+            }),
             Want::Open(_) | Want::SignIn => {}
         }
     }

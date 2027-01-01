@@ -4,20 +4,41 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use sepulkit_core::{
     agent::{
-        Action, Agent, Entry, Input, KnownPrompt, ModelChoice, Output, Record, Saved, Setup, Step,
-        Turn,
+        Action, Agent, Changed, Entry, Input, KnownPrompt, ModelChoice, Output, Record, Saved,
+        Setup, Step, Turn,
     },
     id::{ExecutionId, GrantId, PromptId, SessionId},
     message::{Part, UserMessage},
     time::Timestamp,
 };
 use sepulkit_store::{NewSession, Reader, Session, Store};
+use serde_json::json;
 use tempfile::TempDir;
 use uuid::Uuid;
 
 use crate::fakes::size_of;
 
 pub const SESSION: SessionId = SessionId(Uuid::from_u128(0x5e55));
+
+/// No model ever gets this.
+pub const ONLY_FOR_PEOPLE: &str = "only for people";
+
+/// What a host has to say about a turn at its end. About some, there's nothing to say.
+pub fn what_has_changed(turn: PromptId) -> Option<Changed> {
+    let extra = json!({ "title": ONLY_FOR_PEOPLE, "is_looking": knows_it_late(turn) });
+    (turn.0.as_u128() % 3 > 0).then(|| Changed {
+        turn,
+        from: None,
+        extra,
+        is_late: false,
+        all: format!("{ONLY_FOR_PEOPLE}: {turn}").into(),
+    })
+}
+
+/// Whether it has more to say after that.
+pub fn knows_it_late(turn: PromptId) -> bool {
+    turn.0.as_u128() % 3 == 2
+}
 
 pub trait Disk {
     type Session: SavedSession;
@@ -248,6 +269,7 @@ impl SavedSession for MemorySession {
             input => input,
         };
         let mut step = self.agent.handle_for(by, now, input);
+        step.say_at_end(|turn, _| what_has_changed(turn));
         if self.disk.sabotage == Sabotage::WritesOn {
             let is_told = |action: &Action| matches!(action, Action::MakeWay { .. });
             step.output.actions.retain(|action| !is_told(action));
@@ -364,7 +386,8 @@ impl Disk for Files {
 impl SavedSession for FileSession {
     fn handle(&mut self, by: Option<GrantId>, now: Timestamp, input: Input) -> Output {
         let session = self.session.as_mut().unwrap();
-        session.handle_for(by, now, input).unwrap()
+        let say = |turn, _: &_| what_has_changed(turn);
+        session.handle_and_say(by, now, input, say).unwrap()
     }
 
     fn agent(&self) -> &Agent {

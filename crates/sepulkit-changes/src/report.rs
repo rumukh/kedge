@@ -1,0 +1,76 @@
+//! What came of a turn, as it's saved with the session.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    look::{Name, name_of, path_of},
+    rules::{self, Evidence},
+    span::Span,
+};
+
+/// It's saved, so it may only grow.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Report {
+    /// The top of the project, with `/`. Without Git, it's the folder of the session.
+    pub top: String,
+    /// The folder of the session from there on. Empty if it's the same.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
+    #[serde(flatten)]
+    pub evidence: Evidence,
+}
+
+impl Report {
+    /// This takes some time if many files have changed.
+    pub fn of(span: &Span) -> Self {
+        let (folder, top) = (&span.begun.folder, span.begun.base());
+        Self {
+            top: name_of(top, top).into(),
+            folder: match folder == top {
+                true => String::new(),
+                false => name_of(folder, top).into(),
+            },
+            evidence: span.evidence(),
+        }
+    }
+
+    /// The same for several turns of a session, one after the other.
+    pub fn together(all: Vec<Self>) -> Self {
+        let Some(last) = all.last() else {
+            return Self::default();
+        };
+        let (top, folder) = (last.top.clone(), last.folder.clone());
+        let turns = all.into_iter().map(|report| match report.top == top {
+            true => report.evidence,
+            // The session has moved, or there was no Git before.
+            false => renamed(report.evidence, &|name| {
+                let path = path_of(name, report.top.as_ref());
+                name_of(&path, top.as_ref())
+            }),
+        });
+        Self {
+            evidence: rules::together(turns.collect()),
+            top,
+            folder,
+        }
+    }
+}
+
+fn renamed(evidence: Evidence, new: &dyn Fn(&str) -> Name) -> Evidence {
+    fn keys<T>(all: BTreeMap<Name, T>, new: &dyn Fn(&str) -> Name) -> BTreeMap<Name, T> {
+        let all = all.into_iter();
+        all.map(|(name, it)| (new(&name), it)).collect()
+    }
+    let mut evidence = evidence;
+    evidence.files = keys(evidence.files, new);
+    evidence.between = evidence.between.map(|all| keys(all, new));
+    for checked in &mut evidence.checks {
+        checked.since = checked.since.take().map(|all| keys(all, new));
+    }
+    for failed in &mut evidence.failed {
+        failed.name = new(&failed.name);
+    }
+    evidence
+}

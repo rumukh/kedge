@@ -132,17 +132,16 @@ impl<P> Judge<'_, P> {
     }
 }
 
-/// What this program is called, if it's one of them. `program` is its file, and `arguments` is what comes after
-/// that. Finding those out takes a little longer, so nobody asks for them if the file is another one.
-pub fn server(
-    program: &Path,
-    arguments: impl FnOnce() -> Option<Vec<String>>,
-) -> Option<&'static str> {
+/// What this program is called, if it's one of them. `program` is its file, and `line` is how somebody has started
+/// it: the name of the program, and then its arguments. Finding that out takes a little longer, so nobody asks for
+/// it if the file is another one.
+pub fn server(program: &Path, line: impl FnOnce() -> Option<Vec<String>>) -> Option<&'static str> {
     const FILES: [&str; 6] = ["java", "javaw", "dotnet", "MSBuild", "VBCSCompiler", "adb"];
     if !FILES.iter().any(|name| is(program, name)) {
         return None;
     }
-    let arguments = &arguments()?[..];
+    let line = line()?;
+    let arguments = line.get(1..)?;
     if is(program, "java") || is(program, "javaw") {
         return of_java(arguments);
     }
@@ -335,9 +334,12 @@ mod tests {
     }
 
     fn what_is(program: &Path, arguments: &[&str]) -> Option<&'static str> {
-        server(program, || {
-            Some(arguments.iter().map(|it| (*it).into()).collect())
-        })
+        let line = || {
+            [program.to_str().unwrap()]
+                .into_iter()
+                .chain(arguments.iter().copied())
+        };
+        server(program, || Some(line().map(Into::into).collect()))
     }
 
     /// The arguments are what they've really been started with.

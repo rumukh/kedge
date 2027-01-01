@@ -4,6 +4,7 @@
 use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
 
 use gpui_kit::{
+    base::TestSupportExt as _,
     component::{
         Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
@@ -36,6 +37,7 @@ use crate::{
     },
     guard::Ready,
     markdown::{Alignment, Block, Column, Kind, Marker, Nest, Table},
+    recording::Heard,
     rich::Rich,
     select::Place,
     spot::Spot,
@@ -169,6 +171,8 @@ pub struct State {
     pub has_keys: bool,
     /// The number of a board, and its cell below the mouse.
     pub pointed: Option<(usize, Cell)>,
+    /// What the user hears, if that's in this row.
+    pub heard: Option<Heard>,
 }
 
 pub struct RowView {
@@ -333,6 +337,10 @@ impl RowView {
         (it == board).then_some(cell)
     }
 
+    pub(super) fn heard(&self) -> Option<&Heard> {
+        self.state.heard.as_ref()
+    }
+
     /// Whether the keyboard is at this spot.
     pub(super) fn is_at(&self, spot: Spot) -> bool {
         self.state.current == Some(spot)
@@ -358,23 +366,37 @@ impl RowView {
             Content::View(view) => grown(self.view(view, self.inside(), window, cx)),
             Content::Drawn(drawn) => grown(self.drawn(drawn)),
             Content::Older(older) => grown(self.older(older)),
-            Content::Prompt(prompt) => grown(self.prompt(prompt, self.images(window, cx))),
+            Content::Prompt(prompt) => grown(self.prompt(prompt, self.shown(window, cx))),
             Content::Block {
                 block, is_thought, ..
             } => {
                 let (space, width) = (self.space(), self.inside());
-                let images = self.images(window, cx);
-                grown(self.block(block, 0, *is_thought, space, width, images))
+                let shown = self.shown(window, cx);
+                grown(self.block(block, 0, *is_thought, space, width, shown))
             }
-            Content::Line(line) => grown(self.line(line, window)),
+            Content::Line(line) => grown(self.line(line, window).test_support()),
             Content::Detail(detail) => grown(self.detail(detail)),
-            Content::Images(_) => grown(self.images(window, cx).unwrap_or_else(div)),
+            Content::Images(_) | Content::Recordings { .. } => {
+                grown(self.shown(window, cx).unwrap_or_else(div))
+            }
             Content::Question(question) => grown(self.question(question)),
             Content::Choice(choice) => grown(self.choice(choice)),
             Content::Note(note) => grown(self.note(note)),
             Content::Failure(failure) => grown(self.failure(failure)),
             Content::Footer(footer) => grown(self.footer(footer)),
             Content::Working(working) => grown(self.working(working)),
+        }
+    }
+
+    /// Everything in there that can be seen or heard.
+    fn shown(&self, window: &Window, cx: &App) -> Option<Div> {
+        match (self.images(window, cx), self.recordings(window, cx)) {
+            (Some(images), Some(recordings)) => {
+                let column = div().w_full().flex().flex_col();
+                let column = column.gap(self.palette().space(0.4));
+                Some(column.child(images).child(recordings))
+            }
+            (images, recordings) => images.or(recordings),
         }
     }
 
@@ -403,7 +425,7 @@ impl RowView {
     }
 
     /// A button that only does something if it's enabled. The keyboard reaches it in another way.
-    fn button(&self, button: Button, spot: Spot, is_enabled: bool) -> Div {
+    pub(super) fn button(&self, button: Button, spot: Spot, is_enabled: bool) -> Div {
         let button = button.tab_stop(false).disabled(!is_enabled);
         let button = match is_enabled {
             true => button.on_click(self.act(spot)),
@@ -432,7 +454,7 @@ impl RowView {
         canvas(insert, remember).absolute().inset_0()
     }
 
-    fn prompt(&self, prompt: &Prompt, images: Option<Div>) -> Div {
+    fn prompt(&self, prompt: &Prompt, shown: Option<Div>) -> Div {
         let palette = self.palette();
         let (small, radius) = (palette.space(0.6), palette.radius * 1.5);
         let now = Timestamp::now();
@@ -479,14 +501,14 @@ impl RowView {
             .when(prompt.is_first, |row| row.pt(small).rounded_t(radius))
             .when(prompt.is_last, |row| row.pb(small).rounded_b(radius));
         // Without a text, there's no line for that either.
-        let has_line = has_head || images.is_none() || !prompt.text.is_empty();
+        let has_line = has_head || shown.is_none() || !prompt.text.is_empty();
         let row = match has_line {
             true => filled(row, line),
             false => row.flex().flex_col(),
         };
-        row.children(images.map(|images| {
-            let images = div().w_full().pt(palette.space(0.4)).child(images);
-            images.when(!prompt.is_last, |images| images.pb(palette.space(0.4)))
+        row.children(shown.map(|shown| {
+            let shown = div().w_full().pt(palette.space(0.4)).child(shown);
+            shown.when(!prompt.is_last, |shown| shown.pb(palette.space(0.4)))
         }))
         .when(!prompt.attachments.is_empty(), |row| {
             let names = format!("Attached: {}", prompt.attachments.join(", "));
@@ -501,7 +523,7 @@ impl RowView {
         }))
     }
 
-    /// `space` is the one above it. `images` come below its text, or take its place.
+    /// `space` is the one above it. What's `shown` comes below its text, or takes its place.
     pub(super) fn block(
         &self,
         block: &Block,
@@ -509,7 +531,7 @@ impl RowView {
         is_thought: bool,
         space: Pixels,
         width: Pixels,
-        images: Option<Div>,
+        shown: Option<Div>,
     ) -> Div {
         let mut look = self.look(match &block.kind {
             Kind::Heading(level, _) => Class::Heading(*level),
@@ -533,17 +555,12 @@ impl RowView {
                 div().w_full().py(self.palette().space(0.4)).child(line)
             }
         };
-        let content = match images {
+        let content = match shown {
             None => content,
-            Some(images) if self.row.content.is_only_images() => images,
-            Some(images) => {
-                let images = div().w_full().pt(self.palette().space(0.6)).child(images);
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .child(content)
-                    .child(images)
+            Some(shown) if self.row.content.is_only_images() => shown,
+            Some(shown) => {
+                let shown = div().w_full().pt(self.palette().space(0.6)).child(shown);
+                div().w_full().flex().flex_col().child(content).child(shown)
             }
         };
         self.nested(block, content, line, space)

@@ -2,6 +2,7 @@
 
 use std::{
     fmt::{self, Write},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -19,6 +20,7 @@ use sepulkit_core::{
     message::Part,
 };
 use sepulkit_link::{
+    changes::latest,
     devices::Rights,
     extension::{self, ImageExtra, ReadImage, SmallerImage},
 };
@@ -26,7 +28,7 @@ use sepulkit_store::{Reader, Store, StoreError};
 use sepulkit_tools::{media::type_of_recording, pictures::shrink};
 use uuid::Uuid;
 
-use crate::{files, host::Host, rpc::Fault};
+use crate::{files, host::Host, rpc::Fault, session::changes};
 
 const SCHEME: &str = "x-sepulkit-content:/";
 
@@ -95,6 +97,27 @@ pub enum Content {
         talk: Talk,
         call: ExecutionId,
     },
+    /// What has changed in a turn and what was checked since, as JSON, or the same for the whole session up to there.
+    Changes {
+        talk: Talk,
+        turn: PromptId,
+        is_whole: bool,
+    },
+    /// What's different in one of those files, if that's too much for the list. The numbers count from 0.
+    Difference {
+        talk: Talk,
+        turn: PromptId,
+        is_whole: bool,
+        file: usize,
+        at: usize,
+    },
+    /// The same for the last turn, or for everything up to now. It may still be running. `call` is the one of its agent
+    /// that wants to know it.
+    LatestChanges {
+        session: SessionId,
+        is_whole: bool,
+        call: Option<ExecutionId>,
+    },
     Blob(BlobId),
     /// An image that nobody could find any more when a session of another program was copied.
     Missing,
@@ -108,6 +131,29 @@ impl Content {
             Self::Input { talk, turn, call } => format!("{SCHEME}input/{talk}/{turn}/{call}"),
             Self::Output { talk, call } => format!("{SCHEME}output/{talk}/{call}"),
             Self::Details { talk, call } => format!("{SCHEME}details/{talk}/{call}"),
+            Self::Changes {
+                talk,
+                turn,
+                is_whole,
+            } => format!("{SCHEME}changes/{talk}/{turn}/{}", what(*is_whole)),
+            Self::Difference {
+                talk,
+                turn,
+                is_whole,
+                file,
+                at,
+            } => {
+                let what = what(*is_whole);
+                format!("{SCHEME}changes/{talk}/{turn}/{what}/{file}/{at}")
+            }
+            Self::LatestChanges {
+                session,
+                is_whole,
+                call,
+            } => {
+                let call = call.map(|call| call.to_string());
+                latest(&session.to_string(), *is_whole, call.as_deref())
+            }
             Self::Blob(id) => format!("{}{id}", extension::BLOB),
             Self::Missing => extension::MISSING.into(),
             Self::NotFound => extension::NOT_FOUND.into(),
@@ -138,6 +184,28 @@ impl Content {
                 talk: Talk::parse(talk)?,
                 call: ExecutionId(id(call)?),
             },
+            ["changes", talk, turn, what] => Self::Changes {
+                talk: Talk::parse(talk)?,
+                turn: PromptId(id(turn)?),
+                is_whole: is_whole(what)?,
+            },
+            ["changes", talk, turn, what, file, at] => Self::Difference {
+                talk: Talk::parse(talk)?,
+                turn: PromptId(id(turn)?),
+                is_whole: is_whole(what)?,
+                file: file.parse().ok()?,
+                at: at.parse().ok()?,
+            },
+            ["latest-changes", session, what] => Self::LatestChanges {
+                session: SessionId(id(session)?),
+                is_whole: is_whole(what)?,
+                call: None,
+            },
+            ["latest-changes", session, what, call] => Self::LatestChanges {
+                session: SessionId(id(session)?),
+                is_whole: is_whole(what)?,
+                call: Some(ExecutionId(id(call)?)),
+            },
             ["blob", id] => Self::Blob(BlobId(id.to_owned())),
             _ => return None,
         })
@@ -146,9 +214,12 @@ impl Content {
     /// The session that has it. `None` if it could be any.
     pub fn session(&self) -> Option<SessionId> {
         match self {
-            Self::Input { talk, .. } | Self::Output { talk, .. } | Self::Details { talk, .. } => {
-                Some(talk.session)
-            }
+            Self::Input { talk, .. }
+            | Self::Output { talk, .. }
+            | Self::Details { talk, .. }
+            | Self::Changes { talk, .. }
+            | Self::Difference { talk, .. } => Some(talk.session),
+            Self::LatestChanges { session, .. } => Some(*session),
             Self::Blob(_) | Self::Missing | Self::NotFound => None,
         }
     }
@@ -196,6 +267,36 @@ impl Content {
                 let details = result(talk, call)?.details;
                 Ok((details.to_string().into_bytes(), JSON.into()))
             }
+            Self::Changes {
+                talk,
+                turn,
+                is_whole,
+            } => {
+                let reader = talk.read(store)?;
+                let list = changes::list(&reader, *talk, *turn, *is_whole)?;
+                let mut list = list.ok_or_else(gone)?;
+                changes::shorten(&mut list, *talk, *turn, *is_whole);
+                let list = serde_json::to_vec(&list);
+                let list = list.map_err(|error| Fault::internal(error.to_string()))?;
+                Ok((list, JSON.into()))
+            }
+            Self::Difference {
+                talk,
+                turn,
+                is_whole,
+                file,
+                at,
+            } => {
+                let reader = talk.read(store)?;
+                let list = changes::list(&reader, *talk, *turn, *is_whole)?;
+                let list = list.ok_or_else(gone)?;
+                let file = list.files.into_iter().chain(list.others).nth(*file);
+                let difference = file.and_then(|file| file.differences.into_iter().nth(*at));
+                let diff = difference.and_then(|it| it.diff).ok_or_else(gone)?;
+                Ok((diff.into_bytes(), TEXT.into()))
+            }
+            // Only the session knows that, see `find`.
+            Self::LatestChanges { .. } => Err(gone()),
             Self::Blob(id) => {
                 let content = store.blobs().read(id).map_err(|error| {
                     tracing::debug!(%error, "couldn't read a blob");
@@ -217,12 +318,25 @@ impl Content {
     }
 }
 
+/// The last part of an address.
+fn what(is_whole: bool) -> &'static str {
+    if is_whole { "session" } else { "turn" }
+}
+
+fn is_whole(what: &str) -> Option<bool> {
+    match what {
+        "turn" => Some(false),
+        "session" => Some(true),
+        _ => None,
+    }
+}
+
 /// How long somebody waits for an image that an import may still bring.
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
 
 /// Answers AHP's `resourceRead`. Blocks.
 pub fn read(
-    host: &Host,
+    host: &Arc<Host>,
     params: &ResourceReadParams,
     rights: Rights,
 ) -> Result<ResourceReadResult, Fault> {
@@ -242,7 +356,7 @@ pub fn read(
 }
 
 /// Answers [`READ_IMAGE`](extension::READ_IMAGE). Blocks.
-pub fn read_image(host: &Host, params: &ReadImage) -> Result<SmallerImage, Fault> {
+pub fn read_image(host: &Arc<Host>, params: &ReadImage) -> Result<SmallerImage, Fault> {
     let content = Content::parse(&params.uri).filter(|content| content.session().is_none());
     let Some(content) = content else {
         return Err(Fault::invalid("This isn't the address of an image."));
@@ -258,8 +372,24 @@ pub fn read_image(host: &Host, params: &ReadImage) -> Result<SmallerImage, Fault
 }
 
 /// The bytes of a content, and what they are. If it's an image that an import may still bring, this
-/// waits for it.
-fn find(host: &Host, content: &Content) -> Result<(Vec<u8>, String), Fault> {
+/// waits for it. The same goes for what has changed in a turn, if somebody is still looking at that.
+fn find(host: &Arc<Host>, content: &Content) -> Result<(Vec<u8>, String), Fault> {
+    match content {
+        Content::Changes { talk, turn, .. } | Content::Difference { talk, turn, .. } => {
+            changes::wait(host, *talk, *turn)?;
+        }
+        Content::LatestChanges {
+            session,
+            is_whole,
+            call,
+        } => {
+            let list = changes::latest(host, *session, *is_whole, *call)?;
+            let list = serde_json::to_vec(&list);
+            let list = list.map_err(|error| Fault::internal(error.to_string()))?;
+            return Ok((list, JSON.into()));
+        }
+        _ => {}
+    }
     let start = Instant::now();
     let is_blob = matches!(content, Content::Blob(_));
     let is_coming = || is_blob && host.imports.is_any_coming();
@@ -365,6 +495,28 @@ mod tests {
                 Content::Input { talk, turn, call },
                 Content::Output { talk, call },
                 Content::Details { talk, call },
+                Content::Changes {
+                    talk,
+                    turn,
+                    is_whole: true,
+                },
+                Content::Difference {
+                    talk,
+                    turn,
+                    is_whole: false,
+                    file: 12,
+                    at: 0,
+                },
+                Content::LatestChanges {
+                    session,
+                    is_whole: false,
+                    call: Some(call),
+                },
+                Content::LatestChanges {
+                    session,
+                    is_whole: true,
+                    call: None,
+                },
                 Content::Blob(BlobId("ab12".into())),
                 Content::Missing,
                 Content::NotFound,

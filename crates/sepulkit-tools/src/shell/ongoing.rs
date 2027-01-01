@@ -41,7 +41,10 @@ use super::{
     folders::{self, STARTING},
     output::{self, Collected, Output, RECENT},
 };
-use crate::process::{Call, End, Limit, Packed, Paused, Stays, Stop, Thing, ThingRef, Watch};
+use crate::{
+    checks,
+    process::{Call, End, Limit, Packed, Paused, Stays, Stop, Thing, ThingRef, Watch},
+};
 
 mod servers;
 use servers::Servers;
@@ -495,6 +498,9 @@ struct Package {
     /// See [`Ongoing::remember`].
     #[serde(default)]
     remembered: Value,
+    /// Where it was started.
+    #[serde(default)]
+    place: Option<PathBuf>,
     /// See [`Ongoing::give_folders`].
     #[serde(default)]
     folder: Option<PathBuf>,
@@ -527,6 +533,8 @@ pub(super) struct Watched {
     programs: Vec<PathBuf>,
     /// See [`Ongoing::remember`].
     remembered: Mutex<Value>,
+    /// Where it was started. `None` if it comes from a host that didn't say that.
+    place: Option<PathBuf>,
     /// See [`Ongoing::give_folders`]. It's only there if the command has made it.
     folder: Option<PathBuf>,
     /// Whether it stays until somebody stops it.
@@ -574,9 +582,18 @@ impl Watched {
             used: AtomicU64::new(UNKNOWN),
             programs,
             remembered: Mutex::default(),
+            place: None,
             folder,
             is_server: false,
         })
+    }
+
+    /// Says where it's started.
+    pub fn in_place(self, place: &Path) -> Self {
+        Self {
+            place: Some(place.into()),
+            ..self
+        }
     }
 
     fn pack(&self, program: Packed) -> Package {
@@ -591,6 +608,7 @@ impl Watched {
             used: self.used(),
             programs: self.programs.clone(),
             remembered: self.remembered().clone(),
+            place: self.place.clone(),
             folder: self.folder.clone(),
             is_server: self.is_server,
         }
@@ -608,6 +626,7 @@ impl Watched {
             used,
             programs,
             remembered,
+            place,
             folder,
             is_server,
         } = package;
@@ -619,6 +638,7 @@ impl Watched {
             has_begun: watch::Sender::new(true),
             remembered: Mutex::new(remembered),
             is_server,
+            place,
             ..Self::new(call, session, command, limit, output, programs, folder)?
         };
         // It takes a moment until somebody measures that again.
@@ -629,6 +649,10 @@ impl Watched {
     /// As the agent has written it.
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    pub fn place(&self) -> Option<&Path> {
+        self.place.as_deref()
     }
 
     pub fn output(&self) -> MutexGuard<'_, Output> {
@@ -701,6 +725,7 @@ impl Watched {
             stop: &self.stop,
             output: &mut output,
             used: &|time| self.has_used(time),
+            interests: Some(checks::interest),
             talk: None,
             stays: Some(Stays {
                 about: &about,

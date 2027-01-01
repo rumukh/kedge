@@ -92,7 +92,7 @@ impl Part {
     }
 }
 
-/// An image that somebody shows to the user, and that no model gets.
+/// An image or a recording that somebody shows to the user, and that no model gets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Picture {
     pub name: String,
@@ -104,6 +104,9 @@ pub struct Picture {
     /// Width and height in pixels, when it's the right way up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<(u32, u32)>,
+    /// How long it takes to hear all of it, if it's a recording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub millis: Option<u64>,
 }
 
 /// A picture that a text names, as in `![A chart](out/chart.png)`, and where it belongs.

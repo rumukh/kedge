@@ -15,6 +15,8 @@ use ignore::{
     gitignore::{Gitignore, GitignoreBuilder},
 };
 
+pub mod git;
+
 /// Makes a path from a model absolute. Relative ones start at `folder`, and `~` is the user's
 /// home folder.
 pub fn absolute(folder: &Path, path: &str) -> PathBuf {

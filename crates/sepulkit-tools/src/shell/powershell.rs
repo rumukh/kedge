@@ -239,6 +239,7 @@ impl Interpreter {
             stop,
             output,
             used,
+            interests,
             stays,
             ..
         } = watch;
@@ -279,6 +280,7 @@ impl Interpreter {
                             stop,
                             output,
                             used,
+                            interests,
                             talk: None,
                             stays,
                         };
@@ -312,6 +314,7 @@ impl Interpreter {
                 stop,
                 output: &mut show,
                 used,
+                interests,
                 talk: None,
                 stays,
             };
