@@ -18,7 +18,7 @@ mod user;
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
-    ops::ControlFlow,
+    ops::{ControlFlow, RangeInclusive},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -28,9 +28,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sepulkit_core::{agent::Status, id::SessionId, time::Timestamp};
+use sepulkit_core::{
+    agent::{Record, Status},
+    id::SessionId,
+    time::Timestamp,
+};
 use sepulkit_import::{ImportError, LogPlace, Source};
-use sepulkit_link::extension::{FindText, FoundPlace, FoundSession, FoundText, SaidBy};
+use sepulkit_link::extension::{
+    FindText, FoundPlace, FoundPrompt, FoundPrompts, FoundSession, FoundText, SaidBy,
+};
 use sepulkit_store::{
     Listed, Origin, Reader, StoreError,
     said::{News, SaidText, Speaker},
@@ -81,6 +87,10 @@ const LONGEST_REST: Duration = Duration::from_millis(100);
 
 /// How many records are read at once.
 const BATCH: usize = 100;
+
+/// So many bytes are enough for one answer, and so many more go with each text.
+const ENOUGH: usize = 1 << 20;
+const OVERHEAD: usize = 200;
 
 /// No list on a screen is longer.
 const MOST_SESSIONS: usize = 200;
@@ -373,6 +383,14 @@ fn number(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
+fn by(who: Speaker) -> SaidBy {
+    match who {
+        Speaker::User => SaidBy::User,
+        Speaker::Other => SaidBy::Other,
+        Speaker::Agent => SaidBy::Agent,
+    }
+}
+
 /// `name` is the one of the session.
 fn show(name: &str, said: SaidText, words: &Words) -> FoundPlace {
     let Excerpt { text, hits } = excerpt(&said.text, words, LENGTH);
@@ -384,11 +402,7 @@ fn show(name: &str, said: SaidText, words: &Words) -> FoundPlace {
         turn: said.turn,
         part: said.part,
         at: names::time(said.at),
-        by: match said.who {
-            Speaker::User => SaidBy::User,
-            Speaker::Other => SaidBy::Other,
-            Speaker::Agent => SaidBy::Agent,
-        },
+        by: by(said.who),
         text,
         hits: hits
             .into_iter()
@@ -684,15 +698,6 @@ impl Said {
         ears: &mut Ears,
         branch: Option<SessionId>,
     ) -> Result<(), Trouble> {
-        // These aren't among the records, because nobody wants to read the results of all calls for them.
-        let hear_answers = |ear: &mut Ear| -> Result<(), StoreError> {
-            for call in ear.open_questions() {
-                if let Some((at, ended)) = reader.end_of_call(call)? {
-                    ear.hear_end(at, &ended);
-                }
-            }
-            Ok(())
-        };
         let mut since = Instant::now();
         let ear = ears.of(branch);
         loop {
@@ -702,12 +707,12 @@ impl Said {
             };
             *last = *newest;
             for (_, entry) in &records {
-                hear_answers(ear)?;
+                hear_answers(reader, ear)?;
                 ear.hear(entry);
             }
             self.rest(&mut since)?;
         }
-        Ok(hear_answers(ear)?)
+        Ok(hear_answers(reader, ear)?)
     }
 
     fn keep(&self, host: &Host, it: &There, news: &News) -> Result<(), StoreError> {
@@ -722,6 +727,64 @@ impl Said {
             memory.add(it.session, news, &numbers);
         }
         Ok(())
+    }
+}
+
+/// These aren't among the records, because nobody wants to read the results of all calls for them.
+fn hear_answers(reader: &Reader, ear: &mut Ear) -> Result<(), StoreError> {
+    for call in ear.open_questions() {
+        if let Some((at, ended)) = reader.end_of_call(call)? {
+            ear.hear_end(at, &ended);
+        }
+    }
+    Ok(())
+}
+
+/// Everything that somebody has told the agent, word for word. That's about the turns whose first records have
+/// these numbers.
+///
+/// The copy for the search isn't enough for this. It can be behind, it has prompts as people see them, and only
+/// the start of very long ones.
+pub fn find_prompts(
+    reader: &Reader,
+    turns: RangeInclusive<i64>,
+) -> Result<FoundPrompts, StoreError> {
+    let mut ear = Ear::for_prompts();
+    let mut found = FoundPrompts::default();
+    let (mut size, mut read) = (0, turns.start() - 1);
+    loop {
+        let records = reader.said(read, BATCH)?;
+        for (number, entry) in &records {
+            read = *number;
+            hear_answers(reader, &mut ear)?;
+            for said in ear.take() {
+                size += said.text.len() + OVERHEAD;
+                found.prompts.push(prompt(said));
+            }
+            if let Record::TurnStarted { turn, .. } = &entry.record {
+                let is_over = read > *turns.end();
+                if is_over || size >= ENOUGH {
+                    found.next = (!is_over).then(|| turn.to_string());
+                    return Ok(found);
+                }
+            }
+            ear.hear(entry);
+        }
+        if records.is_empty() {
+            hear_answers(reader, &mut ear)?;
+            found.prompts.extend(ear.take().into_iter().map(prompt));
+            return Ok(found);
+        }
+    }
+}
+
+fn prompt(said: SaidText) -> FoundPrompt {
+    FoundPrompt {
+        turn: said.turn,
+        at: names::time(said.at),
+        by: by(said.who),
+        call: said.part,
+        text: said.text,
     }
 }
 

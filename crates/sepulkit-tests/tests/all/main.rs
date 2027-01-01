@@ -44,6 +44,7 @@ mod real;
 mod releases;
 mod remote;
 mod rig;
+mod said;
 mod saved;
 mod servers;
 #[cfg(unix)]
