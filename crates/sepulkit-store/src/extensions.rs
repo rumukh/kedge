@@ -126,6 +126,8 @@ pub struct VersionInfo {
     pub follows: Option<u32>,
     /// Why it can't be used.
     pub broken: Option<String>,
+    /// See [`NewVersion::checked`].
+    pub checked: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -280,7 +282,7 @@ impl Extensions {
     pub fn versions(&self, name: &str) -> Result<Vec<VersionInfo>, StoreError> {
         let db = self.db();
         let mut statement = db.prepare_cached(
-            "SELECT number, created, author, change, manifest, follows, broken
+            "SELECT number, created, author, change, manifest, follows, broken, checked
              FROM versions WHERE name = ?1 ORDER BY number DESC",
         )?;
         let rows = statement.query_map([name], |row| {
@@ -292,6 +294,7 @@ impl Extensions {
                 manifest: row.get(4)?,
                 follows: row.get(5)?,
                 broken: row.get(6)?,
+                checked: row.get(7)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -467,6 +470,37 @@ impl Extensions {
         self.change_with(Care::Quick, |tx| {
             tx.execute(
                 "UPDATE versions SET checked = ?3 WHERE name = ?1 AND number = ?2",
+                params![name, version, checked],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Everything that can't be used: the name of the extension, its version, and why.
+    pub fn broken(&self) -> Result<Vec<(String, u32, String)>, StoreError> {
+        let db = self.db();
+        let broken = "SELECT name, number, broken FROM versions WHERE broken IS NOT NULL";
+        let mut statement = db.prepare(broken)?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A broken version was tried again, and doesn't work for another reason.
+    pub fn set_broken(&self, name: &str, version: u32, why: &str) -> Result<(), StoreError> {
+        self.change_with(Care::Quick, |tx| {
+            tx.execute(
+                "UPDATE versions SET broken = ?3 WHERE name = ?1 AND number = ?2",
+                params![name, version, why],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// A broken version was tried again, and it works. See [`NewVersion::checked`].
+    pub fn mend(&self, name: &str, version: u32, checked: &str) -> Result<(), StoreError> {
+        self.change(|tx| {
+            tx.execute(
+                "UPDATE versions SET broken = NULL, checked = ?3 WHERE name = ?1 AND number = ?2",
                 params![name, version, checked],
             )?;
             Ok(())

@@ -208,6 +208,28 @@ fn no_turn_does_the_work_of_two() {
     }
 }
 
+/// Two can have something in the background. So whoever looks at the turns knows what each one goes on from.
+#[test]
+fn a_turn_says_which_one_it_goes_on_from() {
+    let mut rig = Rig::new();
+    let first = rig.leaves(say(1, "build", Delivery::Queue), &[Background::Task; 2]);
+    let second = rig.leaves(say(2, "test", Delivery::Queue), &[Background::Task]);
+    rig.events.clear();
+    rig.end(first[0], "Built.");
+    assert_eq!(rig.hears(), "Sepulkit: Built.");
+    rig.end(second[0], "Tested.");
+    assert_eq!(rig.hears(), "Sepulkit: Tested.");
+    rig.is_silent(first[1]);
+    assert_eq!(rig.hears(), "Sepulkit: It's silent.");
+    rig.send(say(3, "Go on", Delivery::Queue)).unwrap();
+    let from = rig.events.iter().filter_map(|event| match event {
+        Event::TurnStarted { goes_on_from, .. } => Some(*goes_on_from),
+        _ => None,
+    });
+    let expected = [Some(id(1)), Some(id(2)), Some(id(1)), None];
+    assert_eq!(from.collect::<Vec<_>>(), expected);
+}
+
 /// The next host still knows whose work it is, and that everything has ended with the last one.
 #[test]
 fn a_crash_doesnt_mix_them_either() {

@@ -512,6 +512,53 @@ fn calls_of_extensions_are_easy_to_read() {
     }
 }
 
+/// The host knows which extension is an MCP server. Its title says so.
+#[test]
+fn a_tool_of_a_server_looks_like_any_other() {
+    let question = |title: &str, inner: Value| {
+        let arguments = json!({ "tool": "tea.call", "arguments": inner.to_string() });
+        let input = json!({ "toolName": "ext", "toolInput": arguments.to_string(),
+            "invocationMessage": title });
+        let call = call("pending-confirmation", input);
+        let rows = show(&call.question(&mut Contents::default(), closed).0);
+        rows.join("\n")
+    };
+    let order = json!({ "tool": "order", "arguments": { "kilos": 2, "tea": "Assam" } });
+    let (title, flat) = (
+        "Use tea.order {\"kilos\":2}",
+        "Input 0 Values[]: tool: tea.order",
+    );
+    assert_eq!(
+        question(title, order.clone()),
+        format!("{flat}\nkilos: 2\ntea: Assam")
+    );
+    let in_a_text = json!({ "tool": "order", "arguments": "{\"kilos\":2}" });
+    assert_eq!(question(title, in_a_text), format!("{flat}\nkilos: 2"));
+    assert_eq!(question(title, json!({ "tool": "order" })), flat);
+    let answers = json!({ "tool": "order", "answers": { "size": "M" } });
+    let answers = question(title, answers);
+    assert!(
+        answers.starts_with(&format!("{flat}\nanswers: {{")),
+        "{answers}"
+    );
+
+    // All of it is there as it is if the host says something else, or if there's more in it.
+    let nested = "Input 0 Values[]: tool: tea.call\narguments: {";
+    for (title, inner) in [
+        ("Use tea.call {\"tool\":\"order\"}", order.clone()),
+        ("Use tea.look", order),
+        (title, json!({ "tool": "order", "arguments": [1] })),
+        (title, json!({ "tool": "order", "force": true })),
+        (
+            title,
+            json!({ "tool": "order", "arguments": { "answers": 1 }, "answers": {} }),
+        ),
+    ] {
+        let rows = question(title, inner);
+        assert!(rows.starts_with(nested), "{title}: {rows}");
+    }
+}
+
 #[test]
 fn every_ending_says_what_happened() {
     let end = |end: &str| json!({ "_meta": { "sepulkit": { "end": end } } });

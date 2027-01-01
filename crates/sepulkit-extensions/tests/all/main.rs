@@ -3,4 +3,5 @@
 mod hostile;
 mod life;
 mod programs;
+mod servers;
 mod world;

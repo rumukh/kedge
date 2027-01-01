@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ahp_types::state::ModelSelection;
 use async_trait::async_trait;
 use sepulkit_changes::{git::Git, others::Others};
 use sepulkit_contain::be_silent_if_ending;
@@ -378,8 +379,26 @@ impl Host {
     /// The model for a new session. If nobody knows any, for example right after the first start,
     /// this blocks until there's a list.
     pub fn default_model(&self) -> Result<ModelChoice, Fault> {
-        if let Some(model) = self.remembered.get().next_model() {
-            return Ok(model);
+        self.wait_for_models(|memory| memory.next_model())
+    }
+
+    /// The one that somebody has chosen. This also blocks until there's a list, because without one, nobody can say
+    /// that it doesn't exist. `long_context` counts if they don't say anything about it.
+    pub fn choose_model(
+        &self,
+        selection: &ModelSelection,
+        long_context: Option<bool>,
+    ) -> Result<ModelChoice, Fault> {
+        let memory =
+            self.wait_for_models(|memory| (!memory.models.is_empty()).then_some(memory))?;
+        let long_context = long_context.or(memory.long_context());
+        models::choose(selection, &memory.models, long_context)
+    }
+
+    /// Returns what this finds in there, if need be once the list of models has come.
+    fn wait_for_models<T>(&self, find: impl Fn(Memory) -> Option<T>) -> Result<T, Fault> {
+        if let Some(found) = find(self.remembered.get()) {
+            return Ok(found);
         }
         let start = Instant::now();
         let turn = {
@@ -394,8 +413,8 @@ impl Host {
                 let wanted = self.models_wanted();
                 (wanted.answered >= turn).then(|| wanted.problem.clone())
             };
-            if let Some(model) = self.remembered.get().next_model() {
-                return Ok(model);
+            if let Some(found) = find(self.remembered.get()) {
+                return Ok(found);
             }
             let problem = match problem {
                 Some(problem) => problem,

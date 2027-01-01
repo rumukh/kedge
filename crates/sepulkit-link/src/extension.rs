@@ -437,6 +437,9 @@ pub struct GiveWork {
     /// this has the right of whoever has set that going.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<Uuid>,
+    /// Whoever gets it is on another device, so nobody here knows what it costs there.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_elsewhere: bool,
 }
 
 /// Under [`META`] in the parameters of `createSession`.
@@ -480,6 +483,17 @@ pub struct Chain {
     pub root: Option<Uuid>,
     /// How many agents have started each other on the way from there.
     pub level: u32,
+    /// See [`asked_in`](Self::asked_in). Missing if that's `root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_in: Option<Uuid>,
+}
+
+impl Chain {
+    /// The session where the user has asked for what these agents do. It's not always `root`: an agent can also
+    /// give work to a session in which the user has said something before. `None` if it's on another device.
+    pub fn asked_in(&self) -> Option<Uuid> {
+        self.asked_in.or(self.root)
+    }
 }
 
 /// How hard a model thinks. It's an ordinary setting of AHP: `configSchema` of the model has the
@@ -823,6 +837,10 @@ pub struct SessionExtra {
     /// nobody asked anything. Missing if that's nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_of_keeping: Option<Cost>,
+    /// What everybody has used for what the user has last said here. Missing as long as that's only this
+    /// session itself, and in lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub together: Option<Together>,
     /// What it costs to change the thinking level now, because the model then has to read the whole
     /// conversation again. Missing if it doesn't have to, or if the next question makes it do so
     /// anyway: before the first one, after a long break, or if another level was just chosen.
@@ -845,11 +863,12 @@ impl SessionExtra {
     }
 }
 
-/// A command that goes on although its call has returned.
+/// A command that goes on although its call has returned, or a program that an [extension](Self::extension)
+/// keeps running.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InBackground {
-    /// The one of its call.
+    /// The one of its call, if it's from one.
     pub id: String,
     pub kind: BackgroundKind,
     /// Its first line, or as much of it as fits.
@@ -872,6 +891,10 @@ pub struct InBackground {
     /// Missing as long as it's running. After that, it's only here until the agent knows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<BackgroundEnd>,
+    /// The one that has started it. It goes on with it when somebody uses it the next time, and then it starts
+    /// it again if somebody has stopped it. The agent doesn't hear of its end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -949,11 +972,15 @@ pub struct MessageExtra {
     /// So this belongs to the same run, and it counts for its limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<Uuid>,
+    /// If it's from an agent: the session where the user has asked for this, see [`Chain::asked_in`]. That one
+    /// says what all of it costs [together](SessionExtra::together).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_in: Option<Uuid>,
 }
 
 impl MessageExtra {
     /// Under these, the fields are in there. Only the host and agents can say that.
-    pub const FIELDS: [&str; 2] = ["sender", "work"];
+    pub const FIELDS: [&str; 3] = ["sender", "work", "askedIn"];
 }
 
 /// Under [`META`] in the message of a `chat/pendingMessageSet`: what the client knows about when the agent
@@ -1265,6 +1292,37 @@ impl Cost {
     }
 }
 
+/// What everybody has used for what the user has said in a session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Together {
+    /// By this session and by all others that work for it, since the user has last said something here. What
+    /// this one does for somebody else isn't in there.
+    pub cost: Cost,
+    /// How many others that are.
+    pub others: usize,
+    /// There's at least one more on another device. What that uses isn't known here, so it isn't in `cost`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_more: bool,
+}
+
+impl Together {
+    /// `3,400 credits with 4 other agents since your last word`. What matters most comes first, because there
+    /// may not be room for all of it.
+    pub fn words(&self) -> String {
+        let cost = match self.is_more {
+            true => format!("at least {}", self.cost.amount()),
+            false => self.cost.words(),
+        };
+        let others = match self.others {
+            0 => String::new(),
+            1 => " with another agent".into(),
+            others => format!(" with {} other agents", grouped(others)),
+        };
+        format!("{cost}{others} since your last word")
+    }
+}
+
 /// `15,400`
 pub fn grouped(number: usize) -> String {
     let digits = number.to_string();
@@ -1283,6 +1341,36 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn what_all_have_used_says_if_that_is_not_everything() {
+        let words = |credits: u64, is_estimate, others, is_more| {
+            let cost = Cost {
+                nanos: credits * 1_000_000_000,
+                unit: "copilot_ai_credit".into(),
+                is_estimate,
+            };
+            let together = Together {
+                cost,
+                others,
+                is_more,
+            };
+            together.words()
+        };
+        for (words, expected) in [
+            (
+                words(3_400, false, 4, false),
+                "3,400 credits with 4 other agents",
+            ),
+            (
+                words(12, true, 1, false),
+                "about 12 credits with another agent",
+            ),
+            (words(1, true, 0, true), "at least 1 credit"),
+        ] {
+            assert_eq!(words, format!("{expected} since your last word"));
+        }
+    }
 
     #[test]
     fn the_address_of_an_image_says_where_it_belongs() {

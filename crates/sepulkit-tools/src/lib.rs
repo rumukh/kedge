@@ -33,7 +33,7 @@ mod testing;
 mod text;
 mod trust;
 
-pub use access::{Access, Ended, Program, Reach};
+pub use access::{Access, Ended, Kept, Over, Program, Reach};
 use automations::KnownAutomations;
 pub use automations::{AutomationCall, AutomationEffect, Automations, WorkCall};
 use edit::{Edit, Write};

@@ -6,7 +6,7 @@
 
 use std::{
     env, fs,
-    io::Read,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -22,11 +22,14 @@ use crate::{
     files::{self, explain},
     irreversible::{Found, Language, Situation, Start, in_time, read_settings, why_ask},
     paths,
-    process::{End, Launch, Limit, Outcome, Running, Stop, Variables, Watch, no_error_dialogs},
+    process::{End, Finished, Launch, Limit, Running, Stop, Variables, Watch, no_error_dialogs},
     shell::{LANGUAGE, OwnPrograms, variables},
     text::Encoding,
     trust::CurrentSettings,
 };
+
+mod kept;
+pub use kept::{Kept, Over};
 
 /// For a file, and for what a program writes. Code has to keep it in memory more than once.
 const LARGEST: usize = 4 << 20;
@@ -56,9 +59,9 @@ pub struct Program {
     /// Its name, without a path.
     pub name: String,
     pub arguments: Vec<String>,
-    pub input: String,
+    /// Besides those that every program gets. They don't change which program it is.
+    pub variables: Vec<(String, String)>,
     pub folder: PathBuf,
-    pub limit: Duration,
 }
 
 /// How a program has ended by itself.
@@ -230,19 +233,34 @@ impl Access {
 
     /// Runs a program without a shell and waits for its end. Fails if it doesn't come to an end by
     /// itself.
-    pub async fn run(&self, program: Program, cancel: &CancellationToken) -> Result<Ended, String> {
+    pub async fn run(
+        &self,
+        program: Program,
+        input: String,
+        limit: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<Ended, String> {
         let name = program.name.clone();
-        let failed = |problem: std::io::Error| format!("{name} wasn't started: {problem}");
+        let path = self.path_of(&name)?;
+        let failed = |problem: io::Error| format!("{name} wasn't started: {problem}");
         let stop = Arc::new(Stop::new().map_err(failed)?);
         let _guard = FireOnDrop(stop.clone());
         let (sender, mut result) = oneshot::channel();
         let theirs = stop.clone();
-        let variables = self.variables.clone();
+        let variables = self.variables_for(&program);
         // As for commands of the shell, a thread of its own keeps the time limit in any case.
         thread::Builder::new()
             .name("program".into())
             .spawn(move || {
-                let _ = sender.send(run(&program, &variables, &theirs));
+                let ran = run(
+                    &program,
+                    &path,
+                    &variables,
+                    input.as_bytes(),
+                    limit,
+                    &theirs,
+                );
+                let _ = sender.send(ran);
             })
             .map_err(failed)?;
         let result = tokio::select! {
@@ -255,25 +273,21 @@ impl Access {
         result.unwrap_or_else(|_| Err(format!("Sepulkit failed while it ran {name}.")))
     }
 
-    /// Why the user has to be asked before this runs, because it can't be undone. `None` if it can
-    /// just run. The input counts, too: some programs take commands from there.
-    pub fn why_ask(
-        &self,
-        program: &str,
-        arguments: &[String],
-        input: &str,
-        folder: &Path,
-    ) -> Option<String> {
-        let mut command = quote(program);
-        for argument in arguments {
-            command.push(' ');
-            command.push_str(&quote(argument));
+    /// Why the user has to be asked before this runs, for example because it can't be undone. `None` if it
+    /// can just run. The input counts, too: some programs take commands from there. And so do its variables.
+    pub fn why_ask(&self, program: &Program, input: &str) -> Option<String> {
+        let variables = program.variables.iter();
+        // In front of the program, only something like this is a variable.
+        if let Some((name, _)) = variables.clone().find(|(name, _)| !is_variable(name)) {
+            return Some(format!("{} isn't the name of a variable.", quote(name)));
         }
+        let variables = variables.map(|(name, value)| format!("{name}={}", quote(value)));
+        let words = [&program.name].into_iter().chain(&program.arguments);
+        let mut command: Vec<_> = variables.chain(words.map(|word| quote(word))).collect();
         if !input.is_empty() {
-            command.push_str(" <<< ");
-            command.push_str(&quote(input));
+            command.extend(["<<<".into(), quote(input)]);
         }
-        let (access, folder) = (self.clone(), folder.to_owned());
+        let (access, folder, command) = (self.clone(), program.folder.clone(), command.join(" "));
         // It's only about the words, and bash has the simplest way to write them.
         in_time(move || access.check(Language::Bash, &command, &folder)).unwrap_or_else(Some)
     }
@@ -324,6 +338,19 @@ impl Access {
     pub fn has_program(&self, name: &str) -> bool {
         find_program(name, &self.variables).is_some()
     }
+
+    fn path_of(&self, program: &str) -> Result<PathBuf, String> {
+        let found = find_program(program, &self.variables);
+        found.ok_or_else(|| format!("There's no program called {program} on this computer."))
+    }
+
+    fn variables_for(&self, program: &Program) -> Variables {
+        let mut variables = Variables::clone(&self.variables);
+        for (name, value) in &program.variables {
+            variables.set(name, value);
+        }
+        variables
+    }
 }
 
 /// Whoever doesn't wait for a program any more doesn't want it any more either.
@@ -339,19 +366,48 @@ fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 
-fn run(program: &Program, variables: &Variables, stop: &Stop) -> Result<Ended, String> {
-    let name = &program.name;
-    let path = find_program(name, variables)
-        .ok_or_else(|| format!("There's no program called {name} on this computer."))?;
-    let mut output = Vec::new();
-    let mut is_too_long = false;
-    let running = Running::start(&Launch {
+fn is_variable(name: &str) -> bool {
+    let is_fine = |char: char| char.is_ascii_alphanumeric() || char == '_';
+    name.starts_with(|char: char| is_fine(char) && !char.is_ascii_digit())
+        && name.chars().all(is_fine)
+}
+
+/// Starts it without a shell.
+fn start(program: &Program, path: &Path, variables: &Variables) -> io::Result<Running> {
+    Running::start(&Launch {
         is_plain: true,
         program: path.as_os_str(),
         arguments: &|_| program.arguments.iter().map(Into::into).collect(),
         folder: &program.folder,
         variables,
-    });
+    })
+}
+
+/// Looks after a program from [`start`] until its end. `input` is what it can read from the beginning.
+fn follow(running: Running, input: &[u8], watch: Watch) -> io::Result<Finished> {
+    #[cfg(windows)]
+    let outcome = {
+        // It has no shell around it that would have to begin first, and its errors say nothing about that.
+        let progress = |_: &[u8]| crate::process::Progress::Starting;
+        running.finish(input, Duration::ZERO, progress, watch)?
+    };
+    #[cfg(unix)]
+    let outcome = running.finish(input, watch)?;
+    outcome.finished()
+}
+
+fn run(
+    program: &Program,
+    path: &Path,
+    variables: &Variables,
+    input: &[u8],
+    limit: Duration,
+    stop: &Stop,
+) -> Result<Ended, String> {
+    let name = &program.name;
+    let mut output = Vec::new();
+    let mut is_too_long = false;
+    let running = start(program, path, variables);
     let mut take = |bytes: Option<&[u8]>| {
         let bytes = bytes.unwrap_or_default();
         if output.len() + bytes.len() > LARGEST {
@@ -362,25 +418,14 @@ fn run(program: &Program, variables: &Variables, stop: &Stop) -> Result<Ended, S
         }
     };
     let watch = Watch {
-        limit: &Limit::new(Some(program.limit)),
+        limit: &Limit::new(Some(limit)),
         stop,
         output: &mut take,
         used: &|_| {},
         interests: None,
+        talk: None,
     };
-    let finished = running.and_then(|running| {
-        #[cfg(windows)]
-        return running.finish(
-            program.input.as_bytes(),
-            program.limit,
-            // Its errors don't say anything about that.
-            |_| crate::process::Progress::Starting,
-            watch,
-        );
-        #[cfg(unix)]
-        running.finish(program.input.as_bytes(), watch)
-    });
-    let finished = finished.and_then(Outcome::finished);
+    let finished = running.and_then(|running| follow(running, input, watch));
     let finished = finished.map_err(|problem| format!("{name} wasn't started: {problem}"))?;
     if is_too_long || finished.notes.len() > LARGEST {
         return Err(format!(
@@ -398,7 +443,7 @@ fn run(program: &Program, variables: &Variables, stop: &Stop) -> Result<Ended, S
         }),
         End::TimedOut => Err(format!(
             "{name} was stopped, because it took longer than {} s.",
-            program.limit.as_secs_f64()
+            limit.as_secs_f64()
         )),
         End::Stopped => Err(format!("{name} was stopped.")),
     }
@@ -494,11 +539,12 @@ mod tests {
             let program = Program {
                 name: name.into(),
                 arguments: arguments.iter().map(ToString::to_string).collect(),
-                input: input.into(),
+                variables: Vec::new(),
                 folder: self.folder.path().join("project"),
-                limit: Duration::from_secs(20),
             };
-            self.access.run(program, &self.cancel).await
+            let limit = Duration::from_secs(20);
+            let run = self.access.run(program, input.into(), limit, &self.cancel);
+            run.await
         }
     }
 
@@ -737,21 +783,25 @@ mod tests {
             ("sleep", vec!["60"])
         };
         let begun = Instant::now();
-        let program = |limit| Program {
-            name: name.into(),
-            arguments: arguments.iter().map(ToString::to_string).collect(),
-            input: String::new(),
-            folder: it.folder.path().into(),
-            limit: Duration::from_secs_f64(limit),
+        let run = async |limit| {
+            let program = Program {
+                name: name.into(),
+                arguments: arguments.iter().map(ToString::to_string).collect(),
+                variables: Vec::new(),
+                folder: it.folder.path().into(),
+            };
+            let limit = Duration::from_secs_f64(limit);
+            let run = it.access.run(program, String::new(), limit, &it.cancel);
+            run.await.unwrap_err()
         };
-        let problem = it.access.run(program(0.5), &it.cancel).await.unwrap_err();
+        let problem = run(0.5).await;
         assert!(problem.contains("took longer than 0.5 s"), "{problem}");
         let cancel = it.cancel.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
             cancel.cancel();
         });
-        let problem = it.access.run(program(50.0), &it.cancel).await.unwrap_err();
+        let problem = run(50.0).await;
         assert!(problem.ends_with("was stopped."), "{problem}");
         assert!(begun.elapsed() < Duration::from_secs(20));
     }
@@ -779,13 +829,13 @@ mod tests {
             variables
         };
         let path = find_program("hello", &variables).unwrap();
-        let running = Running::start(&Launch {
-            is_plain: true,
-            program: path.as_os_str(),
-            arguments: &|_| vec!["a b".into(), "c&d|e".into()],
-            folder: it.folder.path(),
-            variables: &variables,
-        });
+        let program = Program {
+            name: "hello".into(),
+            arguments: vec!["a b".into(), "c&d|e".into()],
+            variables: Vec::new(),
+            folder: it.folder.path().into(),
+        };
+        let running = start(&program, &path, &variables).unwrap();
         let mut output = Vec::new();
         let limit = Duration::from_secs(20);
         let watch = Watch {
@@ -794,10 +844,9 @@ mod tests {
             output: &mut |bytes| output.extend_from_slice(bytes.unwrap_or_default()),
             used: &|_| {},
             interests: None,
+            talk: None,
         };
-        let progress = |_: &[u8]| crate::process::Progress::Starting;
-        let finished = running.unwrap().finish(b"", limit, progress, watch);
-        let finished = finished.and_then(Outcome::finished).unwrap();
+        let finished = follow(running, b"", watch).unwrap();
         let output = String::from_utf8_lossy(&output);
         assert_eq!(finished.end, End::Exited(0), "{output}");
         assert_eq!(output.trim(), "[\"a b\"] [\"c&d|e\"]");
@@ -807,12 +856,20 @@ mod tests {
     fn what_cannot_be_undone_is_found_without_a_shell() {
         let it = Folder::new(&[]);
         let project = it.folder.path().join("project");
-        let ask = |words: &str, input: &str| {
+        let ask_with = |variables: &[(&str, &str)], words: &str, input: &str| {
             let mut words = words.split(' ').map(ToOwned::to_owned);
-            let program = words.next().unwrap();
-            let words = words.collect::<Vec<_>>();
-            it.access.why_ask(&program, &words, input, &project)
+            let program = Program {
+                name: words.next().unwrap(),
+                arguments: words.collect(),
+                variables: variables
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+                folder: project.clone(),
+            };
+            it.access.why_ask(&program, input)
         };
+        let ask = |words: &str, input: &str| ask_with(&[], words, input);
         assert_eq!(ask("git push", ""), None);
         assert_eq!(ask("git status", ""), None);
         assert!(ask("git push --force", "").is_some());
@@ -822,5 +879,21 @@ mod tests {
         assert_eq!(ask("git commit -F -", "git push --force"), None);
         assert!(ask("bash -s", "echo \"it's fine\"\ngit push --force").is_some());
         assert!(ask("psql -h db.example.com", "DROP TABLE a").is_some());
+
+        let level = [("LEVEL", "it's 2"), ("a_1", "")];
+        assert_eq!(ask_with(&level, "git status", ""), None);
+        assert!(ask_with(&level, "git push --force", "").is_some());
+        let hides = ask_with(&[("SEPULKIT_AGENT", "")], "sepulkit list", "").unwrap();
+        assert!(
+            hides.contains("hides from Sepulkit that an agent"),
+            "{hides}"
+        );
+        for name in ["", "1", "a b", "a=b", "git; x"] {
+            let problem = ask_with(&[(name, "x")], "git status", "").unwrap();
+            assert!(
+                problem.ends_with("isn't the name of a variable."),
+                "{problem}"
+            );
+        }
     }
 }

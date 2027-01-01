@@ -488,6 +488,7 @@ fn source(module: &str) -> Option<&'static str> {
         "sepulkit:globals" => include_str!("../js/globals.js"),
         "sepulkit:live" => include_str!("../js/live.js"),
         "sepulkit:manifest" => include_str!("../js/manifest.js"),
+        "sepulkit:mcp" => include_str!("../js/mcp.js"),
         "sepulkit:parts" => include_str!("../js/parts.js"),
         "sepulkit:tests" => include_str!("../js/tests.js"),
         _ => return None,

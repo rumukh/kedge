@@ -1226,6 +1226,7 @@ impl Client {
                 model,
                 extra,
                 work,
+                goes_on_from: _,
                 waited,
             } => {
                 let before = self.waiting.len();

@@ -55,7 +55,15 @@ pub struct ExtensionsState {
     /// Why there are none, although there were some. In words for the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// Their secrets are plain text there, in a file that only the user can read. Otherwise, they're
+    /// encrypted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_plain_secrets: bool,
 }
+
+/// What the user reads before they enter a secret where [`ExtensionsState::has_plain_secrets`] is true.
+pub const PLAIN_SECRETS: &str =
+    "Sepulkit keeps it in a file that only you can read, but not encrypted.";
 
 /// An agent has something for the user to look at. An app can switch to the theme at once if it
 /// offers to undo that, and show the panel if the session is the one that the user is looking at.
@@ -358,8 +366,8 @@ pub struct SetSecret {
     pub channel: Uri,
     pub extension: String,
     pub secret: String,
-    /// The server that the user wants to give it to. If the extension uses it for another one by now,
-    /// the host doesn't take it.
+    /// The server or the program that the user wants to give it to, in the words of the extension. If it uses
+    /// it for another one by now, the host doesn't take it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
     /// Without one, the host forgets it.
@@ -440,6 +448,7 @@ mod tests {
                 ..Listed::default()
             }],
             problem: Some("There's one.".into()),
+            has_plain_secrets: true,
         };
         let received = ExtensionsState::from_action(&travel(state.changed()));
         assert_eq!(received, Some(state));

@@ -1,5 +1,7 @@
 use std::{fs::OpenOptions, io, os::unix::fs::OpenOptionsExt};
 
+pub const ARE_PLAIN: bool = true;
+
 pub fn only_for_the_user(options: &mut OpenOptions) {
     options.mode(0o600);
 }

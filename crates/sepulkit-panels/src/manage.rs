@@ -25,7 +25,7 @@ use sepulkit_link::{
         AboutExtension, Author, CHANGE_EXTENSION, ChangeExtension, ChangedTo, EXTENSION_LOG,
         EXTENSION_SOURCE, EXTENSION_VERSIONS, EXTENSIONS, ExtensionChange, ExtensionLog,
         ExtensionSource, ExtensionVersions, Listed, ListedStatus, ListedVersion, Manifest,
-        Question, SET_SECRET, SetSecret, parts::Part, quoted,
+        PLAIN_SECRETS, Question, SET_SECRET, SetSecret, parts::Part, quoted,
     },
 };
 use sepulkit_transcript::{
@@ -192,7 +192,7 @@ impl Manage {
         let needs = listed
             .iter()
             .flat_map(|listed| &listed.manifest.needs.secrets);
-        let needs = needs.map(|need| (need.name.clone(), need.server.clone()));
+        let needs = needs.map(|need| (need.name.clone(), need.receiver().to_owned()));
         let needs: Vec<(String, String)> = needs.collect();
         let is_it = |secret: &Secret, (name, server): &(String, String)| {
             secret.name == *name && secret.server == *server
@@ -792,11 +792,14 @@ impl Manage {
     ) -> Div {
         let is_missing = listed.missing_secrets.iter().any(|missing| missing == name);
         let mut needs = listed.manifest.needs.secrets.iter();
-        let server = needs.find(|need| need.name == name);
-        let server = server.map(|need| need.server.clone()).unwrap_or_default();
+        let need = needs.find(|need| need.name == name);
+        let receiver = need.map(|need| need.receiver()).unwrap_or_default();
         let text = match is_missing {
-            true => format!("It only goes to {server}."),
-            false => format!("It has one, for {server}. Another one takes its place."),
+            true if self.extensions.read(cx).has_plain_secrets() => {
+                format!("It only goes to {receiver}. {PLAIN_SECRETS}")
+            }
+            true => format!("It only goes to {receiver}."),
+            false => format!("It has one, for {receiver}. Another one takes its place."),
         };
         let save = {
             let name = name.to_owned();

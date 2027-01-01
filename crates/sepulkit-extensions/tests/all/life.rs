@@ -10,7 +10,9 @@ use std::{
 };
 
 use sepulkit_core::{id::SessionId, tool::Tool};
-use sepulkit_extension_messages::{Changed, Confirmation, Event, HookName, ListedStatus, keys};
+use sepulkit_extension_messages::{
+    Changed, Confirmation, Event, HookName, ListedStatus, PanelState, keys,
+};
 use sepulkit_extensions::{Cost, Place, Suggestion, Trouble};
 use serde_json::json;
 use tokio::{
@@ -127,6 +129,7 @@ async fn every_example_passes_its_own_tests() {
         ("decisions", include_str!("../../api/examples/decisions.ts")),
         ("dots", include_str!("../../api/examples/dots.ts")),
         ("night", include_str!("../../api/examples/night.ts")),
+        ("repl", include_str!("../../api/examples/repl.ts")),
         ("todo", include_str!("../../api/examples/todo.ts")),
     ] {
         world.publish(source).await;
@@ -164,9 +167,22 @@ async fn an_agent_gets_the_part_that_it_needs() {
     assert!(published.contains("The user can choose the theme dusk"));
     // The guide says that it needs none.
     assert!(!published.contains("no tests"), "{published}");
+
+    let guide = session
+        .ok("sepulkit.guide", json!({ "for": ["mcp"] }))
+        .await;
+    let (_, example) = guide.split_once("## An example: docs\n\n```ts\n").unwrap();
+    let (example, _) = example.split_once("```").unwrap();
+    session.file("docs.ts", example);
+    let publish = json!({ "path": "docs.ts" });
+    let published = session.ok("sepulkit.publish", publish).await;
+    assert!(
+        published.contains("`docs.tools` finds it out.") && !published.contains("no tests"),
+        "{published}"
+    );
     let game = json!({ "for": ["game"] });
     let problem = session.err("sepulkit.guide", game).await;
-    let expected = "one of: tool, panel, theme, hook";
+    let expected = "one of: tool, panel, theme, hook, mcp";
     assert!(problem.contains(expected), "{problem}");
 }
 
@@ -469,6 +485,8 @@ async fn a_version_that_hangs_goes_back_with_its_state() {
     let setback = listed.setback.as_ref().unwrap();
     assert_eq!((setback.version, setback.now), (2, Some(1)));
     assert!(setback.why.contains("counter.ts:"), "{}", setback.why);
+    // It's the fault of nobody else, so no other Sepulkit tries it again.
+    assert_eq!(setback.with, None);
     let lost = fs::read_to_string(setback.lost.as_ref().unwrap()).unwrap();
     assert!(lost.contains("\"count\": 7"), "{lost}");
 
@@ -759,7 +777,7 @@ async fn after_an_update_only_what_still_works_stays_on() {
     let states: Vec<_> = listed.iter().map(|it| (it.version, it.status)).collect();
     assert_eq!(states, [(2, ListedStatus::On), (1, ListedStatus::On)]);
     let setback = listed[0].setback.as_ref().unwrap();
-    let expected = "It doesn't work with the new version of Sepulkit:\ncounter.ts:2:";
+    let expected = "It doesn't work with this version of Sepulkit: counter.ts:2:";
     assert!(setback.why.starts_with(expected), "{}", setback.why);
     assert!(setback.why.contains("slumber"), "{}", setback.why);
     // The states stay, although the version is still new.
@@ -778,6 +796,64 @@ async fn after_an_update_only_what_still_works_stays_on() {
     world.publish(&counter("v4")).await;
     let session = world.session_with(id);
     assert_eq!(session.ok("counter.add", json!({})).await, "v4: 3");
+}
+
+/// Somebody goes back to an older Sepulkit for a while, and it doesn't know yet what the versions need.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_only_another_sepulkit_cannot_run_comes_back() {
+    let mut world = World::new();
+    world.publish(&counter("v1")).await;
+    world.publish(&counter("v2")).await;
+    let id = SessionId::new();
+    let another = json!({ "with": "another" });
+    let words = "It doesn't work with the new version of Sepulkit:\ncounter.ts:2:10";
+    // That's how 0.8.0 writes it down.
+    let old = json!({ "with": null, "why": words });
+    for (changes, expected) in [(&another, "v2: 1"), (&old, "v2: 2")] {
+        let session = world.session_with(id);
+        assert_eq!(session.ok("counter.add", json!({})).await, expected);
+        world = world.go_back().await;
+        world.extensions.check_again().await;
+        // It went from one to the other, and the user can read why.
+        let listed = &world.extensions.list()[0];
+        assert_eq!((listed.version, listed.status), (1, ListedStatus::Broken));
+        let session = world.session_with(id);
+        let (key, place) = (session.key("counter.main"), session.place.clone());
+        let shown = world.extensions.show(key, place, 1, PanelState::clone);
+        let PanelState { title, problem, .. } = shown.unwrap();
+        let why = "It doesn't work with this version of Sepulkit: counter.ts:2:";
+        let why = format!("The extension counter is off. {why}");
+        let problem = problem.unwrap();
+        assert!(
+            title == "Count" && problem.starts_with(&why),
+            "{title}: {problem}"
+        );
+
+        // Another one that can't run it either says so once.
+        world = world.was_another(changes).await;
+        world.extensions.check_again().await;
+        let versions = world.extensions.versions("counter").await.unwrap();
+        let why = versions[0].broken.as_ref().unwrap();
+        assert!(why.contains("with this version"), "{why}");
+
+        world = world.was_another(changes).await.come_back().await;
+        world.extensions.check_again().await;
+        let listed = &world.extensions.list()[0];
+        let now = (listed.version, listed.status, &listed.setback);
+        assert_eq!(now, (2, ListedStatus::On, &None));
+    }
+    let session = world.session_with(id);
+    assert_eq!(session.ok("counter.add", json!({})).await, "v2: 3");
+
+    // What somebody has decided in the meantime counts. But they can have all of it again.
+    world = world.go_back().await;
+    world.extensions.check_again().await;
+    world.extensions.turn_off("counter").await.unwrap();
+    world = world.was_another(&another).await.come_back().await;
+    world.extensions.check_again().await;
+    assert_eq!(world.extensions.list()[0].status, ListedStatus::Off);
+    let gone_to = world.extensions.go_to("counter", Some(2), None).await;
+    assert_eq!(gone_to, Ok(2));
 }
 
 const HOOKS: &str = r#"

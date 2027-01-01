@@ -240,6 +240,7 @@ impl Interpreter {
             output,
             used,
             interests,
+            ..
         } = watch;
         // PowerShell stops practising when it sees the first byte.
         let mut message = b"!".to_vec();
@@ -279,6 +280,7 @@ impl Interpreter {
                             output,
                             used,
                             interests,
+                            talk: None,
                         };
                         return self.run(command, watch, begins);
                     }
@@ -311,6 +313,7 @@ impl Interpreter {
                 output: &mut show,
                 used,
                 interests,
+                talk: None,
             };
             let finished = match running.finish(&message, LONGEST_START, look_at_notes, watch)? {
                 Outcome::Finished(finished) => finished,

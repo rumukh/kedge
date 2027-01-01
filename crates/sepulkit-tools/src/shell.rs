@@ -323,6 +323,7 @@ impl Shell {
             output: &mut |bytes| output.extend_from_slice(bytes.unwrap_or_default()),
             used: &|_| {},
             interests: None,
+            talk: None,
         };
         let ran = self.interpreter.run(&command, watch, &|| {});
         let output = String::from_utf8_lossy(&output);

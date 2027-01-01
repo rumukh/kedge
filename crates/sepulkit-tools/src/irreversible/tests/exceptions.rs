@@ -829,11 +829,9 @@ fn small_commands_dont_take_long() {
             " | cat".repeat(2_000)
         ),
     ] {
-        let begun = std::time::Instant::now();
-        let reason = ask(Language::Bash, &command);
-        let took = begun.elapsed();
+        let (reason, work) = with_work(|| ask(Language::Bash, &command));
         assert!(reason.is_some_and(|it| it.contains("too long")));
-        assert!(took.as_secs() < 10, "{took:?}");
+        assert!(work.as_secs() < 10, "{work:?}");
     }
     let lines: String = (0..200).map(|line| format!("a{line}\n")).collect();
     let read = |end: &str| {
@@ -866,15 +864,14 @@ fn large_commands_dont_take_long() {
         (format!("echo {}| xargs rm", repeat("a ")), Some(long)),
         (repeat("$("), Some(long)),
     ] {
-        let begun = std::time::Instant::now();
-        let reason = ask(Language::Bash, &command);
-        let took = begun.elapsed();
+        let (reason, work) = with_work(|| ask(Language::Bash, &command));
         let start = &command[..40];
         match expected {
             Some(expected) => assert!(reason.unwrap_or_default().contains(expected), "{start}"),
             None => assert_eq!(reason, None, "{start}"),
         }
-        assert!(took.as_secs() < 30, "{start}: {took:?}");
+        // Usually, it's less than a second. Without optimizations, it's about 20 times as much.
+        assert!(work.as_secs() < 60, "{start}: {work:?}");
     }
 }
 

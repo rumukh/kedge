@@ -51,8 +51,8 @@ use windows_sys::Win32::{
 };
 
 use super::{
-    A_LOT, Channels, End, Finished, GATHER, LAST_OUTPUT, Launch, Outcome, PATIENCE, PAUSE,
-    PIPE_SIZE, Paused, Variables, Watch, keep, next_measure,
+    A_LOT, Channels, End, Finished, GATHER, Input, LAST_OUTPUT, Launch, Next, Outcome, PATIENCE,
+    PAUSE, PIPE_SIZE, Paused, Talk, Variables, Watch, keep, next_measure,
 };
 
 mod create;
@@ -199,8 +199,8 @@ impl Running {
 
     /// Sends the program its message and waits until it has ended. Then ends what it left behind.
     ///
-    /// `longest_start` is for [`Progress::Starting`], and the limit of the watch begins after it.
-    /// `progress` sees all notes so far.
+    /// `longest_start` is for [`Progress::Starting`], and the limit of the watch begins after it. A plain
+    /// program runs at once. `progress` sees all notes so far.
     pub fn finish(
         mut self,
         message: &[u8],
@@ -210,16 +210,19 @@ impl Running {
     ) -> io::Result<Outcome> {
         let _ahead = Ahead::new();
         settle();
-        let start = Start::Until(Instant::now() + longest_start);
+        let start = match self.is_plain {
+            true => Start::At(Instant::now()),
+            false => Start::Until(Instant::now() + longest_start),
+        };
         self.family.begin();
         if let Some(interests) = watch.interests {
             self.family.listen(interests, true);
         }
-        let message = match self.message.take() {
-            Some(pipe) => Some(Outgoing::start(pipe, message)?),
-            None => None,
-        };
-        self.follow(start, Vec::new(), message, progress, watch)
+        let mut outgoing = self.message.take().map(Outgoing::new).transpose()?;
+        if let Some(outgoing) = outgoing.as_mut().filter(|_| !message.is_empty()) {
+            outgoing.send(message.to_vec());
+        }
+        self.follow(start, Vec::new(), outgoing, progress, watch)
     }
 
     fn follow(
@@ -236,7 +239,17 @@ impl Running {
             output,
             used,
             interests: _,
+            talk,
         } = watch;
+        let (input, mut errors) = match talk {
+            Some(Talk { input, errors }) => (Some(input), Some(errors)),
+            None => (None, None),
+        };
+        let mut take_notes = |notes: &mut Vec<u8>, bytes: &[u8]| match &mut errors {
+            Some(errors) => errors(bytes),
+            None => keep(notes, bytes),
+        };
+        let has_room = || input.is_none_or(|input| !input.is_full());
         let started = Instant::now();
         let mut next_look = started + LOOK_INTERVAL;
         let mut measure_at = next_measure(started, started);
@@ -247,6 +260,10 @@ impl Running {
         let mut next_silence = None;
 
         let mut end = loop {
+            if let Some(input) = input {
+                // Before looking at anything, so that nothing gets lost that comes in the meantime.
+                input.bell.silence();
+            }
             let now = Instant::now();
             let is_due = |time: Option<Instant>| time.is_some_and(|time| time <= now);
             let deadline = match start {
@@ -254,6 +271,14 @@ impl Running {
                 Start::At(begun) => limit.end(begun),
             };
             let is_over = deadline <= now;
+            if let Some(outgoing) = message.as_mut().filter(|it| self.is_plain && it.is_idle()) {
+                match input.map_or(Next::End, Input::next) {
+                    Next::Text(text) => outgoing.send(text),
+                    Next::Nothing => {}
+                    // Closing it says that there's no more.
+                    Next::End => message = None,
+                }
+            }
             if next_look <= now {
                 // They'll be ended with the others anyway. But if this process is killed before
                 // that, only those that were found end with it.
@@ -266,6 +291,8 @@ impl Running {
             }
             if is_due(next_output) {
                 next_output = None;
+            }
+            if next_output.is_none() && has_room() {
                 self.output.start();
             }
             if is_due(next_silence) {
@@ -282,15 +309,19 @@ impl Running {
             };
             // If several are ready, the first one wins. A program that floods us with output
             // can't keep us from noticing the others.
-            let mut handles = vec![self.process.as_raw_handle(), stop.now.as_raw_handle()];
-            handles.extend(self.notes.event());
+            let mut handles = vec![self.process.as_raw_handle(), stop.now.handle()];
+            let mut add = |handle: Option<HANDLE>| {
+                handles.extend(handle);
+                handle.map(|_| handles.len() - 1)
+            };
+            let notes_at = add(self.notes.event());
             // If one of these is ready, there may be nothing left to pause.
-            let pause_at = matches!(start, Start::At(_)).then_some(handles.len());
-            handles.extend(pause_at.map(|_| stop.pause.as_raw_handle()));
-            handles.extend(self.output.event());
-            let message_at = handles.len();
+            let can_pause = matches!(start, Start::At(_));
+            let pause_at = add(can_pause.then(|| stop.pause.handle()));
             let outgoing = message.as_ref().filter(|_| self.is_plain);
-            handles.extend(outgoing.map(Outgoing::event));
+            let message_at = add(outgoing.and_then(Outgoing::event));
+            let output_at = add(self.output.event());
+            add(input.map(|input| input.bell.handle()));
             match wait_for_any(&handles, wait)? {
                 None if is_over => break End::TimedOut,
                 None => {}
@@ -301,13 +332,14 @@ impl Running {
                     break End::Exited(code.cast_signed());
                 }
                 Some(1) => break End::Stopped,
-                Some(at) if Some(at) == pause_at && is_over => break End::TimedOut,
-                Some(at) if Some(at) == pause_at => {
-                    stop.has_paused();
+                at if at == pause_at && is_over => break End::TimedOut,
+                at if at == pause_at => {
+                    // The next pause needs another call.
+                    stop.pause.silence();
                     // The next host looks for them, too. But if nobody has the program for a moment,
                     // only those that were found end.
                     self.family.look_for_strays(true);
-                    self.notes.pause(|bytes| keep(&mut notes, bytes));
+                    self.notes.pause(|bytes| take_notes(&mut notes, bytes));
                     self.output.pause(|bytes| output(Some(bytes)));
                     output(None);
                     if let Progress::Done { code, .. } = progress(&notes) {
@@ -324,10 +356,8 @@ impl Running {
                         ran,
                     }));
                 }
-                // Closing it says that there's no more.
-                Some(at) if at == message_at => message = None,
-                Some(2) if self.notes.event().is_some() => {
-                    self.notes.take(|bytes| keep(&mut notes, bytes));
+                at if at == notes_at => {
+                    self.notes.take(|bytes| take_notes(&mut notes, bytes));
                     match progress(&notes) {
                         Progress::Starting => {}
                         Progress::Running { .. } => {
@@ -341,15 +371,14 @@ impl Running {
                     self.notes.start();
                 }
                 Some(_) if is_over => break End::TimedOut,
-                Some(_) => {
+                at if at == message_at => message.iter_mut().for_each(Outgoing::is_through),
+                at if at == output_at => {
                     let length = self.output.take(|bytes| output(Some(bytes)));
-                    if length < A_LOT {
-                        next_output = Some(Instant::now() + GATHER);
-                    } else {
-                        self.output.start();
-                    }
+                    next_output = (length < A_LOT).then(|| Instant::now() + GATHER);
                     next_silence = Some(Instant::now() + PAUSE);
                 }
+                // There's something new in the input.
+                Some(_) => {}
             }
         };
         drop(message);
@@ -370,7 +399,7 @@ impl Running {
         // Everything that was written is in the pipes by now. This doesn't wait until they're
         // closed, because another thread may have started a program at the wrong moment, which
         // then got a copy of the other end.
-        self.notes.take_rest(|bytes| keep(&mut notes, bytes));
+        self.notes.take_rest(|bytes| take_notes(&mut notes, bytes));
         if let (End::Exited(_), Progress::Done { code, .. }) = (end, progress(&notes)) {
             // It was gone before we had read this. Its own exit code says less.
             end = End::Exited(code);
@@ -502,36 +531,26 @@ impl Drop for Ahead {
     }
 }
 
-/// Interrupts [`Running::finish`] from another thread.
-pub struct Stop {
-    now: OwnedHandle,
-    pause: OwnedHandle,
-}
+/// Wakes up the thread that looks after a program.
+pub struct Bell(OwnedHandle);
 
-impl Stop {
-    pub fn new() -> io::Result<Stop> {
-        Ok(Stop {
-            now: event()?,
-            pause: event()?,
-        })
+impl Bell {
+    pub fn new() -> io::Result<Bell> {
+        event().map(Bell)
     }
 
-    pub fn fire(&self) {
+    pub fn ring(&self) {
         // SAFETY: The handle is valid for as long as `self` lives.
-        unsafe { SetEvent(self.now.as_raw_handle()) };
+        unsafe { SetEvent(self.handle()) };
     }
 
-    /// The program goes on, but nobody looks after it any more. That only happens once its command
-    /// runs, and not if it's just ending.
-    pub fn pause(&self) {
+    fn silence(&self) {
         // SAFETY: As above.
-        unsafe { SetEvent(self.pause.as_raw_handle()) };
+        unsafe { ResetEvent(self.handle()) };
     }
 
-    /// The next pause needs another call.
-    fn has_paused(&self) {
-        // SAFETY: As above.
-        unsafe { ResetEvent(self.pause.as_raw_handle()) };
+    fn handle(&self) -> HANDLE {
+        self.0.as_raw_handle()
     }
 }
 
@@ -635,20 +654,33 @@ impl Drop for Incoming {
     }
 }
 
-/// A message on its way to a program. It doesn't matter if it never arrives, because that means
-/// that the program has ended.
+/// Our end of the pipe that a program reads from. It doesn't matter if something never arrives, because
+/// that means that the program has ended.
 struct Outgoing {
     pipe: OwnedHandle,
     transfer: Transfer,
 }
 
 impl Outgoing {
-    fn start(pipe: OwnedHandle, message: &[u8]) -> io::Result<Outgoing> {
-        let mut transfer = Transfer::new(message.to_vec())?;
+    fn new(pipe: OwnedHandle) -> io::Result<Outgoing> {
+        let transfer = Transfer::new(Vec::new())?;
+        Ok(Outgoing { pipe, transfer })
+    }
+
+    /// Whether it can take the next message.
+    fn is_idle(&self) -> bool {
+        !self.transfer.is_pending
+    }
+
+    /// If another one is still on its way, its rest gets lost.
+    fn send(&mut self, message: Vec<u8>) {
+        self.transfer.cancel(&self.pipe);
+        let transfer = &mut self.transfer;
+        transfer.buffer = message;
         // SAFETY: As in `Incoming::start`.
         let started = unsafe {
             WriteFile(
-                pipe.as_raw_handle(),
+                self.pipe.as_raw_handle(),
                 transfer.buffer.as_ptr(),
                 transfer.buffer.len() as u32,
                 null_mut(),
@@ -656,17 +688,17 @@ impl Outgoing {
             )
         };
         transfer.is_pending = started != 0 || last_error() == ERROR_IO_PENDING;
-        if !transfer.is_pending {
-            // The program is gone. Whoever waits for this mustn't wait forever.
-            // SAFETY: The handle is open.
-            unsafe { SetEvent(transfer.event.as_raw_handle()) };
-        }
-        Ok(Outgoing { pipe, transfer })
     }
 
     /// Signalled once everything is in the pipe.
-    fn event(&self) -> HANDLE {
-        self.transfer.event.as_raw_handle()
+    fn event(&self) -> Option<HANDLE> {
+        let transfer = &self.transfer;
+        transfer.is_pending.then(|| transfer.event.as_raw_handle())
+    }
+
+    /// Everything is in the pipe.
+    fn is_through(&mut self) {
+        self.transfer.result(&self.pipe);
     }
 }
 

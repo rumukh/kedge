@@ -347,3 +347,52 @@ async fn a_run_without_its_model_says_so_too() {
     assert_eq!(rig.requests().len(), count + 1);
     assert_eq!(rig.requests().last().unwrap().model, "scripted-small");
 }
+
+/// Right after its very first start, and also if its memory was damaged, a host doesn't know any models yet. Until it
+/// does, it can't say that one doesn't exist.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_model_is_missing_before_there_is_a_list() {
+    let rig = Rig::new();
+    let late = rig.place.folder.join(script::LATE);
+    set_clock(&rig, &at("08:00:00"));
+    fs::write(&late, "").unwrap();
+    rig.start_host();
+    let client = follow(&rig).await;
+    let with = |model: &str| {
+        let look = prompt("Look", &[say("It's fine.")]);
+        let mut new = define(&rig, "Look", "every day at 9:00", &look);
+        new.session.model = Some(select_model(model, None));
+        new
+    };
+    let (there, retired, chosen, ()) = tokio::join!(
+        add(&client, "there", with("scripted-small")),
+        add(&client, "retired", with("retired")),
+        client.use_model(HOST, json!({ "id": "scripted-small" })),
+        async {
+            // By then, the host has them.
+            client.list().await;
+            fs::remove_file(&late).unwrap();
+        },
+    );
+    there.unwrap();
+    chosen.unwrap();
+    let refused = retired.unwrap_err().to_string();
+    assert!(
+        refused.contains("There's no model called \"retired\"."),
+        "{refused}"
+    );
+
+    // It's the same for a run that begins then.
+    rig.kill_host();
+    fs::remove_file(rig.place.folder.join("host.json")).unwrap();
+    fs::write(&late, "").unwrap();
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    set_clock(&rig, &at("08:59:59"));
+    let begins = |it: &Follower| (!find(it, "there")?.runs.is_empty()).then_some(());
+    client.until("a run", begins).await;
+    fs::remove_file(&late).unwrap();
+    let run = ran(&mut client, "there", 1).await;
+    let is_good = matches!(run.lifecycle, AutomationRunLifecycle::Completed(_));
+    assert!(is_good, "{run:?}");
+}

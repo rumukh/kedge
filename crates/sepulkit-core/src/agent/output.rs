@@ -180,6 +180,8 @@ pub enum Event {
         extra: Value,
         /// See [`Prompt::work`].
         work: Option<PromptId>,
+        /// If something in the background has woken the agent: the turn that has left it there.
+        goes_on_from: Option<PromptId>,
         /// Clients saw this prompt as [waiting](Event::PromptWaiting) until now.
         waited: bool,
     },

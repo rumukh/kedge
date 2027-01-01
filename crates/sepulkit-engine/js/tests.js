@@ -5,10 +5,12 @@
 
 import { takeBreak } from "sepulkit:globals";
 import {
+  commandLine,
   contextOf,
   describe,
   draw,
   drawOnce,
+  isReadable,
   obey,
   outcomeOf,
   placesIn,
@@ -85,15 +87,21 @@ const pathOf = (path) => path.replaceAll("\\", "/").replace(/^\.\//, "");
 function fakeWorld() {
   const answers = new Map();
   const results = new Map();
+  const starts = new Map();
+  /** All that were started, by their IDs. */
+  const programs = [];
   const prompts = [];
   const fake = {
     files: {},
     fetch: (url, answer) => void answers.set(url, answer),
     run: (command, result) => void results.set(command, result),
+    start: (command, answer) => void starts.set(command, answer),
     prompts,
   };
   const known = (what, map) =>
     map.size === 0 ? "" : ` There are answers for: ${[...map.keys()].join(", ")}.`;
+  /** How a test can name this command. Its program alone stands for all that have no answer. */
+  const nameOf = (want) => stringify(isReadable(want) ? commandLine(want) : want.program);
   const world = {
     sleep: () => undefined,
     fetch({ url, method, headers, body }) {
@@ -108,16 +116,64 @@ function fakeWorld() {
         typeof answer === "function" ? answer({ method, headers, body }) : answer;
       return { status, headers: {}, text: text ?? (json === undefined ? "" : stringify(json)) };
     },
-    run({ program, args }) {
-      const command = [program, ...args].join(" ");
-      const result = results.get(command);
+    run(want) {
+      // Before there were quotes, it was written like the second one.
+      const names = [commandLine(want), [want.program, ...want.args].join(" "), want.program];
+      const result = results.get(names.find((name) => results.has(name)));
       if (result === undefined) {
         throw new Error(
-          `Tests run no programs. Say what this one returns: fake.run(${stringify(command)}, { ` +
-            `stdout: "..." }).${known("commands", results)}`,
+          `Tests run no programs. Say what this one returns: fake.run(${nameOf(want)}, { stdout: ` +
+            `"..." }).${known("commands", results)}`,
         );
       }
       return { exitCode: 0, stdout: "", stderr: "", ...result };
+    },
+    start(want) {
+      const command = commandLine(want);
+      const running = programs.findIndex((it) => it.command === command && it.exitCode === undefined);
+      const folder = want.ownFolder ? "/own" : session.folder;
+      if (running >= 0) return { id: running, isNew: false, folder };
+      const answer = starts.get(command) ?? starts.get(want.program);
+      if (answer === undefined) {
+        throw new Error(
+          `Tests start no programs. Say what this one answers when something is written to it: ` +
+            `fake.start(${nameOf(want)}, (text) => "...\\n").${known("programs", starts)}`,
+        );
+      }
+      const ends = typeof answer === "string";
+      const program = { command, answer, output: ends ? answer : "", exitCode: ends ? 0 : undefined };
+      return { id: programs.push(program) - 1, isNew: true, folder };
+    },
+    write({ id, text }) {
+      const program = programs[id];
+      const { command, exitCode, answer } = program;
+      if (exitCode !== undefined) throw new Error(`${command} has ended with exit code ${exitCode}.`);
+      program.output += answer(text) ?? "";
+    },
+    read({ id, line }) {
+      const program = programs[id];
+      const { command, output, exitCode } = program;
+      if (line && output === "" && exitCode === undefined) {
+        throw new Error(
+          `${command} has nothing more to say in this test. It only answers when something is ` +
+            `written to it.`,
+        );
+      }
+      // Nothing more comes by itself, so the rest is a line, too.
+      const end = line ? output.indexOf("\n") + 1 || output.length : output.length;
+      const text = output.slice(0, end);
+      program.output = output.slice(end);
+      return {
+        text: line ? text.replace(/\r?\n$/, "") : text,
+        exitCode: program.output === "" ? exitCode : undefined,
+        stderr: "",
+        problem:
+          line && output === "" ? `${command} has ended with exit code ${exitCode}.` : undefined,
+      };
+    },
+    stop({ id }) {
+      programs[id].exitCode ??= -1;
+      programs[id].output = "";
     },
     readFile({ path }) {
       const text = fake.files[path] ?? fake.files[pathOf(path)];

@@ -31,8 +31,8 @@ use libc::{c_char, c_int, pid_t};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    A_LOT, Channels, End, Finished, GATHER, LAST_OUTPUT, Launch, Outcome, PATIENCE, PAUSE, Paused,
-    Watch, keep,
+    A_LOT, Channels, End, Finished, GATHER, Input, LAST_OUTPUT, Launch, Next, Outcome, PATIENCE,
+    PAUSE, Paused, Talk, Watch, keep,
 };
 
 /// How long processes have to clean up after being asked to end. Then they're killed.
@@ -183,14 +183,14 @@ impl Running {
 
     /// Sends the program its message and waits until it has ended. Then ends what it left behind.
     pub fn finish(self, message: &[u8], watch: Watch) -> io::Result<Outcome> {
-        self.follow(Instant::now(), Vec::new(), message, watch)
+        self.follow(Instant::now(), Vec::new(), message.to_vec(), watch)
     }
 
     fn follow(
         mut self,
         begun: Instant,
         mut notes: Vec<u8>,
-        mut message: &[u8],
+        mut message: Vec<u8>,
         watch: Watch,
     ) -> io::Result<Outcome> {
         let Watch {
@@ -200,7 +200,18 @@ impl Running {
             used,
             // Nobody tells us who they are.
             interests: _,
+            talk,
         } = watch;
+        let (input, mut errors) = match talk {
+            Some(Talk { input, errors }) => (Some(input), Some(errors)),
+            None => (None, None),
+        };
+        let mut take_notes = |notes: &mut Vec<u8>, bytes: &[u8]| match &mut errors {
+            Some(errors) => errors(bytes),
+            None => keep(notes, bytes),
+        };
+        // How much of the message the program has got.
+        let mut sent = 0;
         let mut buffer = vec![0; 64 * 1024];
         // How long to wait for the end, once it was told to come to it.
         let mut patience = None;
@@ -220,6 +231,10 @@ impl Running {
         let [mut notes_open, mut output_open] = [true, true];
 
         loop {
+            if let Some(input) = input {
+                // Before looking at anything, so that nothing gets lost that comes in the meantime.
+                input.bell.silence();
+            }
             let now = Instant::now();
             let until = patience.unwrap_or_else(|| limit.end(begun));
             let is_due = |time: Option<Instant>| time.is_some_and(|time| time <= now);
@@ -249,21 +264,27 @@ impl Running {
                 next_silence = None;
                 output(None);
             }
-            if self.is_plain && message.is_empty() {
-                // Closing it says that there's no more.
-                self.message = None;
+            if self.is_plain && self.message.is_some() && sent == message.len() {
+                match input.map_or(Next::End, Input::next) {
+                    Next::Text(text) => (message, sent) = (text, 0),
+                    Next::Nothing => {}
+                    // Closing it says that there's no more.
+                    Next::End => self.message = None,
+                }
             }
+            let is_sent = sent == message.len();
+            let has_room = input.is_none_or(|input| !input.is_full());
             let next = [next_output, next_silence].into_iter().flatten();
             #[cfg(target_os = "linux")]
             let next = next.chain([next_measure]);
             let next = next.fold(until, Instant::min);
-            let to_program = self.message.as_ref().filter(|_| !message.is_empty());
+            let to_program = self.message.as_ref().filter(|_| !is_sent);
             // There has to be something that goes on, and nobody else can send the rest of this.
             let can_pause = self.control.is_some()
                 && self.program.is_some()
                 && failure.is_none()
                 && reports.is_empty()
-                && message.is_empty();
+                && is_sent;
             let mut waiting = [
                 wait_for(&self.status, libc::POLLIN, true),
                 wait_for(&stop.now.0, libc::POLLIN, self.control.is_some()),
@@ -275,9 +296,13 @@ impl Running {
                 wait_for(
                     &self.output,
                     libc::POLLIN,
-                    output_open && next_output.is_none(),
+                    output_open && next_output.is_none() && has_room,
                 ),
                 wait_for(&stop.pause.0, libc::POLLIN, can_pause),
+                match input {
+                    Some(input) => wait_for(&input.bell.0, libc::POLLIN, true),
+                    None => wait_for(&self.status, 0, false),
+                },
             ];
             let wait = next.saturating_duration_since(Instant::now());
             if poll(&mut waiting, wait)? == 0 {
@@ -290,9 +315,10 @@ impl Running {
                 notes_ready,
                 output_ready,
                 paused,
+                _,
             ] = waiting.map(|one| one.revents != 0);
             if paused && !status_ready && !stopped {
-                read(&stop.pause.0, &mut buffer)?;
+                stop.pause.silence();
                 output(None);
                 // The program has got all of it.
                 self.message = None;
@@ -332,12 +358,12 @@ impl Running {
                 patience = Some(Instant::now() + PATIENCE);
             }
             if message_ready && let Some(pipe) = &self.message {
-                message = &message[write(pipe, message)..];
+                sent += write(pipe, &message[sent..]);
             }
             if notes_ready {
                 match read(&self.notes, &mut buffer)? {
                     Some(0) => notes_open = false,
-                    length => keep(&mut notes, &buffer[..length.unwrap_or(0)]),
+                    length => take_notes(&mut notes, &buffer[..length.unwrap_or(0)]),
                 }
             }
             if output_ready {
@@ -360,7 +386,7 @@ impl Running {
             && let Some(length @ 1..) = read(&self.notes, &mut buffer)?
         {
             left = left.saturating_sub(length);
-            keep(&mut notes, &buffer[..length]);
+            take_notes(&mut notes, &buffer[..length]);
         }
         let mut left = LAST_OUTPUT;
         while left > 0
@@ -429,7 +455,7 @@ impl Paused {
     pub fn finish(self, watch: Watch) -> io::Result<Outcome> {
         let now = Instant::now();
         let begun = now.checked_sub(self.ran).unwrap_or(now);
-        self.running.follow(begun, self.notes, &[], watch)
+        self.running.follow(begun, self.notes, Vec::new(), watch)
     }
 }
 
@@ -470,31 +496,23 @@ fn used_below(process: pid_t) -> Duration {
     Duration::from_millis(ticks * 1000 / in_a_second.unsigned_abs())
 }
 
-/// Interrupts [`Running::finish`] from another thread.
-pub struct Stop {
-    /// Where that arrives, and where it's sent from.
-    now: (OwnedFd, OwnedFd),
-    pause: (OwnedFd, OwnedFd),
-}
+/// Wakes up the thread that looks after a program. It has where that arrives, and where it's sent from.
+pub struct Bell(OwnedFd, OwnedFd);
 
-impl Stop {
-    pub fn new() -> io::Result<Stop> {
-        let (now, pause) = (pipe()?, pipe()?);
-        for (receiver, sender) in [&now, &pause] {
-            never_block(receiver)?;
-            never_block(sender)?;
-        }
-        Ok(Stop { now, pause })
+impl Bell {
+    pub fn new() -> io::Result<Bell> {
+        let (receiver, sender) = pipe()?;
+        never_block(&receiver)?;
+        never_block(&sender)?;
+        Ok(Bell(receiver, sender))
     }
 
-    pub fn fire(&self) {
-        write(&self.now.1, b"!");
+    pub fn ring(&self) {
+        write(&self.1, b"!");
     }
 
-    /// The program goes on, but nobody looks after it any more. That only happens once it runs, and
-    /// not if it's just ending.
-    pub fn pause(&self) {
-        write(&self.pause.1, b"!");
+    fn silence(&self) {
+        while let Ok(Some(1..)) = read(&self.0, &mut [0; 64]) {}
     }
 }
 

@@ -69,7 +69,7 @@ use self::{
 use crate::{
     Clock, catalogue,
     host::Host,
-    models, names,
+    names,
     rpc::Fault,
     session::{
         Job,
@@ -925,16 +925,6 @@ impl Owner {
         let (Some(plan), Some(prompt)) = (&it.plan, prompt::of(it, run)) else {
             return;
         };
-        let reporter = self.reporter(run, run.home());
-        let memory = self.host.remembered.get();
-        let model = plan.model.as_ref();
-        let model = model.map(|it| models::choose(it, &memory.models, memory.long_context()));
-        let model = match model.transpose() {
-            Ok(model) => model,
-            // Its session says so. If somebody lets it go on there all the same, that's with another one.
-            Err(_) if run.missing.is_some() => None,
-            Err(fault) => return reporter.send(News::Refused(fault.message)),
-        };
         let (folder, sent_from) = match (&plan.place, &it.lost) {
             (Place::New(folder), _) => (folder.clone(), it.sent_from.clone()),
             // That one is gone, so the run has one of its own.
@@ -946,7 +936,7 @@ impl Owner {
                 name: run.session.clone(),
                 title: plan.name.clone(),
                 folder,
-                model,
+                model: plan.model.clone(),
                 run: run.id,
                 automation: it.id.clone(),
                 set_up_in: SetUpIn {

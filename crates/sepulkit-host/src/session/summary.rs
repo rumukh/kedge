@@ -13,7 +13,10 @@ use ahp_types::{
         SessionLifecycle, SessionOrigin, SessionState, SessionStatus, SessionSummary,
     },
 };
-use sepulkit_core::{agent::Status, id::SessionId};
+use sepulkit_core::{
+    agent::Status,
+    id::{PromptId, SessionId},
+};
 use sepulkit_import::{COPILOT, Client, Found, Project, Source};
 use sepulkit_link::{
     attention::Need,
@@ -28,6 +31,7 @@ use uuid::Uuid;
 use super::{
     allow_all::{AllowAll, InRun},
     sent::SentFrom,
+    together::Used,
 };
 use crate::{models::PROVIDER, names};
 
@@ -92,6 +96,16 @@ pub struct Marks {
     pub chain: Option<Chain>,
     #[serde(skip_serializing_if = "is_zero")]
     pub given: u32,
+    /// See [`together`](super::together) for these three. `None` if the user hasn't said anything here, or if nobody
+    /// knows all that has been used since then, for example because an earlier version was at work.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used: Option<Used>,
+    /// Where the user has asked for what the last turn does. `None` if that's here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked_in: Option<SessionId>,
+    /// The same for the turns from which something may still go on.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub asked_before: BTreeMap<PromptId, SessionId>,
     /// See [`SessionExtra::for_agents`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub for_agents: bool,

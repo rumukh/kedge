@@ -25,7 +25,7 @@ use sepulkit_store::StoreError;
 use uuid::Uuid;
 
 use super::open::Open;
-use crate::{hub::ConnectionId, models, names, prompts, rpc::Fault, show};
+use crate::{hub::ConnectionId, names, prompts, rpc::Fault, show};
 
 /// In characters.
 const LONGEST_TITLE: usize = 500;
@@ -376,10 +376,8 @@ impl Open {
 
     /// If it says nothing about how long the conversation may get, this doesn't change.
     fn choose(&self, model: &ModelSelection) -> Result<ModelChoice, Fault> {
-        let memory = self.host.remembered.get();
         let long_context = self.agent.agent().model().long_context;
-        let long_context = long_context.or(memory.long_context());
-        models::choose(model, &memory.models, long_context)
+        self.host.choose_model(model, long_context)
     }
 
     pub fn use_model(&mut self, model: &ModelSelection) -> Result<Accepted, Trouble> {

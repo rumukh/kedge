@@ -639,6 +639,7 @@ impl Watched {
             output: &mut output,
             used: &|time| self.has_used(time),
             interests: Some(checks::interest),
+            talk: None,
         })
     }
 
