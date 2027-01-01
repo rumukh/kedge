@@ -177,7 +177,7 @@ fn what_goes_out_first_is_old_and_not_from_the_user() {
     assert_eq!(
         results[0],
         "Result: Image, 1600 x 900 pixels \
-         [An old image was cleared. To see it: sepulkit image 00000000]"
+         [You saw an image here. To see it again, run `sepulkit image 00000000` in your shell.]"
     );
 
     // If the user's own ones are too much by themselves, the oldest go, but not the last screenshots.
@@ -206,9 +206,11 @@ fn new_images_only_go_out_if_there_is_no_room_at_all() {
     assert_eq!(numbers(&request), (9..=30).collect::<Vec<_>>());
     assert!((29_000_000..LARGE).contains(&bytes(&request)));
     let texts = readable(&request).join("\n");
-    assert!(texts.contains("[An old image was cleared. To see it: sepulkit image 00000000]"));
+    assert!(
+        texts.contains("[You saw an image here. To see it again, run `sepulkit image 00000000`")
+    );
     let unseen = "[There was no room for this image, so you haven't seen it. If that happens again, make \
-                  it smaller. To see it: sepulkit image 00000008]";
+                  it smaller. To see it, run `sepulkit image 00000008` in your shell.]";
     assert!(texts.contains(unseen), "{texts}");
 
     // Already the first prompt can have too much.

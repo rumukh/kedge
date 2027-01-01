@@ -120,6 +120,11 @@ impl Ongoing {
         self.all().get(&call).cloned()
     }
 
+    /// Whether the command of this call hasn't ended yet, also if its call still waits for it.
+    pub(crate) fn has(&self, call: &str) -> bool {
+        self.all().keys().any(|it| it.to_string() == call)
+    }
+
     /// Those of a session that go on without their calls, also if one has just ended.
     pub fn of(&self, session: SessionId) -> Vec<ExecutionId> {
         let all = self.all();

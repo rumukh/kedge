@@ -109,6 +109,9 @@ pub struct Parts {
     pub protect: Protect,
     /// Called whenever it's likely that a tool is needed soon. It has to return at once.
     pub warm_up: WarmUp,
+    /// Called now and then. Deletes what nobody needs any more of what agents have thrown away. It can take
+    /// some time.
+    pub clean: Clean,
     /// How patient agents are, among other things.
     pub limits: Limits,
     /// A session that nobody watches is closed after this long without work.
@@ -136,4 +139,5 @@ pub const LOOK_AT_CLOCK: Duration = Duration::from_secs(5);
 
 pub type Protect = Box<dyn Fn(Vec<PathBuf>) + Send>;
 pub type WarmUp = Box<dyn Fn() + Send + Sync>;
+pub type Clean = Box<dyn Fn() + Send + Sync>;
 pub type Clock = Box<dyn Fn() -> jiff::Timestamp + Send + Sync>;

@@ -6,7 +6,7 @@ use ahp_types::state::{
     ChatState, Message, MessageKind, ResponsePart, ToolCallCancellationReason, ToolCallState,
     ToolInput, ToolResultContent, Turn, TurnState,
 };
-use sepulkit_link::extension::{self, CallEnding, CallExtra, NoteExtra};
+use sepulkit_link::extension::{self, CallEnding, CallExtra, NoteExtra, ThrownAway};
 use sepulkit_text::{safe, tricks};
 use serde_json::{Map, Value};
 
@@ -639,6 +639,10 @@ fn describe(
                     let name = if is_below { "It" } else { &short };
                     screen.note(&format!("  {name} is done after {}.", duration(time)));
                     *last_call = None;
+                }
+                let thrown_away = ThrownAway::of(done.structured_content.as_ref());
+                for line in thrown_away.describe() {
+                    screen.note(&format!("  {line}."));
                 }
                 return;
             }

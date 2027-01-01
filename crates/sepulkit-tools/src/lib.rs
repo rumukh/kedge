@@ -22,6 +22,7 @@ mod edit;
 mod files;
 mod image;
 mod irreversible;
+mod keeping;
 pub mod pictures;
 mod process;
 mod read;
@@ -36,6 +37,7 @@ use automations::KnownAutomations;
 pub use automations::{AutomationCall, AutomationEffect, Automations, WorkCall};
 use edit::{Edit, Write};
 use files::{Journal, Permit};
+use keeping::Keeping;
 pub use process::{Thing, ThingRef};
 use read::Read;
 pub use shell::{Commands, Held, Look, Offered, Ongoing, folder as shell_folder};
@@ -48,6 +50,7 @@ pub struct Tools {
     all: Arc<[Arc<dyn Tool>]>,
     own_programs: OwnPrograms,
     own_settings: Arc<CurrentSettings>,
+    keeping: Arc<Keeping>,
     journal: Arc<Journal>,
 }
 
@@ -58,28 +61,37 @@ impl Tools {
     ///
     /// Fails if there's no shell.
     pub fn new(own_settings: Vec<PathBuf>) -> Result<Self, String> {
-        Self::with_programs(own_settings, &[])
+        Self::with_programs(own_settings, &[], None)
     }
 
     /// The same, but commands also find the programs in these folders. They come last in `PATH`, so
     /// they're only for computers that don't have them. If one isn't there, everything else works.
-    pub fn with_programs(own_settings: Vec<PathBuf>, folders: &[PathBuf]) -> Result<Self, String> {
+    ///
+    /// `saved` is the folder for what agents throw away. Without one, nothing of it is saved.
+    pub fn with_programs(
+        own_settings: Vec<PathBuf>,
+        folders: &[PathBuf],
+        saved: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let own_settings = Arc::new(CurrentSettings::new(own_settings));
         let own_programs = OwnPrograms::new(folders);
-        let shell = Shell::new(own_programs.clone(), own_settings.clone())?;
+        let keeping = Arc::new(saved.map(Keeping::new).unwrap_or_default());
+        let shell = Shell::new(own_programs.clone(), own_settings.clone(), keeping.clone())?;
         let shell = Arc::new(shell);
         let journal = Arc::<Journal>::default();
+        let edit = Edit::new(own_settings.clone(), keeping.clone(), journal.clone());
         let all: [Arc<dyn Tool>; 4] = [
             shell.clone(),
             Arc::new(Read::new()),
-            Arc::new(Edit::new(own_settings.clone(), journal.clone())),
-            Arc::new(Write::new(own_settings.clone())),
+            Arc::new(edit),
+            Arc::new(Write::new(own_settings.clone(), keeping.clone())),
         ];
         Ok(Self {
             shell,
             all: all.into(),
             own_programs,
             own_settings,
+            keeping,
             journal,
         })
     }
@@ -135,6 +147,11 @@ impl Tools {
     /// latest.
     pub fn ongoing(&self) -> &Ongoing {
         self.shell.ongoing()
+    }
+
+    /// Deletes what agents have thrown away long ago. Call this now and then. It blocks.
+    pub fn clean(&self) {
+        self.keeping.clean(|call| self.ongoing().has(call));
     }
 
     /// Makes the next command start faster. Call this when one is likely to come soon, for example

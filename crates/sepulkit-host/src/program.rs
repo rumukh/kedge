@@ -33,7 +33,7 @@ pub fn main() -> ExitCode {
 
 /// Whatever else is broken, an agent can repair it if it can run commands and change files.
 fn check(_: &Place) -> Result<(), String> {
-    Tools::with_programs(Vec::new(), &own_programs())?.try_out()
+    Tools::with_programs(Vec::new(), &own_programs(), None)?.try_out()
 }
 
 fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
@@ -46,7 +46,8 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     let own = own_files(&place.folder);
     let protected = move |files: Vec<PathBuf>| own.iter().cloned().chain(files).collect();
     let user_folders = UserFolders::of_current_user(place.folder.clone());
-    let tools = Tools::with_programs(protected(user_folders.files()), &own_programs())?;
+    let own_settings = protected(user_folders.files());
+    let tools = Tools::with_programs(own_settings, &own_programs(), Some(place.saved()))?;
     // Before any session opens. The store is open, so there's no other host.
     for note in tools.finish_changes(place.folder.join(CHANGES)) {
         tracing::warn!("the last host died while it changed files: {note}");
@@ -70,6 +71,10 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         protect: Box::new({
             let tools = tools.clone();
             move |files| tools.protect(protected(files))
+        }),
+        clean: Box::new({
+            let tools = tools.clone();
+            move || tools.clean()
         }),
         warm_up: Box::new(move || tools.warm_up()),
         limits: Limits::default(),

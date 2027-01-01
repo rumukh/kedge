@@ -60,6 +60,10 @@ const LEAST_ROOM: usize = 1024 * 1024;
 
 /// Right after the start, everything else needs the disk.
 const FIRST_SWEEP: Duration = Duration::from_secs(600);
+
+/// How often to look for files of agents that nobody needs any more.
+const CLEAN: Duration = Duration::from_secs(300);
+
 /// Why a host doesn't run.
 #[derive(Debug, thiserror::Error)]
 enum Problem {
@@ -403,6 +407,7 @@ fn run(
             async move { extensions.check_again().await }
         });
         work.spawn(sweep(host.clone()));
+        work.spawn(clean(host.clone()));
         let versions = Versions::of(&place.folder);
         work.spawn(heir::keep_versions(host.ongoing.clone(), versions));
         let watch = tokio::spawn(watch(host.clone()));
@@ -570,6 +575,15 @@ async fn sweep(host: Arc<Host>) {
             }
             Ok(None) | Err(_) => {}
         }
+    }
+}
+
+/// The same for what agents have thrown away. If a disk gets full, that has to go soon.
+async fn clean(host: Arc<Host>) {
+    loop {
+        sleep(CLEAN).await;
+        let host = host.clone();
+        let _ = tokio::task::spawn_blocking(move || (host.clean)()).await;
     }
 }
 

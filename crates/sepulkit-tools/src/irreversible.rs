@@ -20,6 +20,8 @@ use std::{
     time::Duration,
 };
 
+use sepulkit_saved::Loss;
+
 use crate::{paths, trust::OwnSettings};
 
 mod base64;
@@ -27,6 +29,7 @@ mod bash;
 mod cmd;
 mod code;
 mod files;
+mod losses;
 mod network;
 mod outputs;
 mod places;
@@ -242,7 +245,32 @@ impl Found {
 /// Returns why the user has to approve a command, or `None` if it can just run. Each reason has a line
 /// of its own.
 pub fn why_ask(command: &str, situation: &Situation) -> Option<String> {
-    walk::Walker::new(situation).look_at(command)
+    let mut walker = walk::Walker::new(situation);
+    walker.go_through(command);
+    walker.why_ask()
+}
+
+/// What a command takes away, or could take away.
+#[derive(Debug, Default)]
+pub struct Taken {
+    pub losses: Vec<Loss>,
+    /// Whether it deletes something else, too, and only running it would tell what.
+    pub is_vague: bool,
+}
+
+pub fn takes(command: &str, situation: &Situation) -> Taken {
+    // These are only about the question.
+    let automation: &AboutAutomation = &|_, _, _, _| None;
+    let work: &AboutWork = &|_, _, _| None;
+    let situation = &Situation {
+        automation,
+        work,
+        ..*situation
+    };
+    let mut walker = walk::Walker::new(situation);
+    walker.places.losses.borrow_mut().are_wanted = true;
+    walker.go_through(command);
+    walker.places.losses.take().into()
 }
 
 /// How long to wait for a check. Usually it takes a few milliseconds, but a drive may not answer
@@ -254,29 +282,39 @@ const LONGEST_CHECK: Duration = Duration::from_secs(10);
 pub fn in_time(
     check: impl FnOnce() -> Option<String> + Send + 'static,
 ) -> Result<Option<String>, String> {
-    within(LONGEST_CHECK, check)
+    let answer = within(LONGEST_CHECK, check)?;
+    Ok(answer.unwrap_or_else(|problem| Some(problem.into())))
 }
 
-fn within(
+/// Does something on a thread of its own. The inner error says that it has failed or takes too long.
+pub fn within<T: Send + 'static>(
     limit: Duration,
-    check: impl FnOnce() -> Option<String> + Send + 'static,
-) -> Result<Option<String>, String> {
+    check: impl FnOnce() -> T + Send + 'static,
+) -> Result<Result<T, &'static str>, String> {
     let (sender, answer) = mpsc::channel();
     // After a panic, there's nobody left who could send an answer.
     let check = move || drop(sender.send(check()));
     let started = thread::Builder::new().name("check".into()).spawn(check);
     started.map_err(|problem| format!("Sepulkit couldn't check the command: {problem}"))?;
-    Ok(match answer.recv_timeout(limit) {
-        Ok(why_ask) => why_ask,
-        Err(RecvTimeoutError::Disconnected) => Some("Sepulkit couldn't check this.".into()),
-        Err(RecvTimeoutError::Timeout) => Some("Sepulkit couldn't check this in time.".into()),
-    })
+    Ok(answer.recv_timeout(limit).map_err(|problem| match problem {
+        RecvTimeoutError::Disconnected => "Sepulkit couldn't check this.",
+        RecvTimeoutError::Timeout => "Sepulkit couldn't check this in time.",
+    }))
 }
 
 /// Whether a file may be changed without asking. The same goes for a command that replaces it, so
 /// that it makes no difference which way an agent takes.
 pub fn may_change(file: &Path, situation: &Situation) -> bool {
     places::Places::new(situation).may_change(file)
+}
+
+/// The same as [`takes`] for a file that gets another content.
+pub fn takes_file(file: &Path, situation: &Situation) -> Taken {
+    let places = places::Places::new(situation);
+    places.losses.borrow_mut().are_wanted = true;
+    let is_itself = places::Extent::Itself;
+    places.loses(places::Harm::Replaces, "", "", file, is_itself);
+    places.losses.take().into()
 }
 
 /// A script consists of these.

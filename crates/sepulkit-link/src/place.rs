@@ -31,6 +31,9 @@ pub const VERSIONS: &str = "versions";
 /// On Windows, the host of the version that runs has a second name in there.
 pub const HOST_FOLDER: &str = "host";
 
+/// What agents have thrown away.
+const SAVED: &str = "saved";
+
 /// What's known about a version, in its folder.
 pub const ABOUT_VERSION: &str = "version.json";
 
@@ -66,7 +69,7 @@ pub const PROGRAMS: [Own; 12] = [
 ];
 
 /// What belongs to the user: everything they've done, wanted and allowed.
-pub const DATA: [Own; 20] = [
+pub const DATA: [Own; 21] = [
     Own::Content("automations.json"),
     Own::Folder("blobs"),
     Own::Folder("branches"),
@@ -82,6 +85,7 @@ pub const DATA: [Own; 20] = [
     Own::Folder("import"),
     Own::Content("index.db"),
     Own::Content("remote-hosts.json"),
+    Own::Folder(SAVED),
     Own::Folder("scratch"),
     Own::Folder("sessions"),
     Own::Content(SETTINGS),
@@ -173,6 +177,11 @@ impl Place {
 
     pub fn logs(&self) -> PathBuf {
         self.folder.join("logs")
+    }
+
+    /// What agents have thrown away, for some days.
+    pub fn saved(&self) -> PathBuf {
+        self.folder.join(SAVED)
     }
 
     /// Whether it's the folder that Sepulkit has if nobody wants another one, such as a test.
@@ -420,6 +429,18 @@ pub fn create(folder: &Path) -> io::Result<()> {
         // Another program was faster.
         Err(_) if folder.is_dir() => Ok(()),
         created => created,
+    }
+}
+
+/// Whether nobody else can open this folder. If the disk has no rules for that, everybody can.
+pub fn is_private(folder: &Path) -> bool {
+    #[cfg(windows)]
+    return matches!(crate::windows::access(folder), Ok(Access::Closed));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let user = rustix::process::geteuid().as_raw();
+        fs::metadata(folder).is_ok_and(|it| it.uid() == user && it.mode() & 0o077 == 0)
     }
 }
 
