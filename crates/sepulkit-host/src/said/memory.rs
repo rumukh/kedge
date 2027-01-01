@@ -24,7 +24,7 @@ struct Session {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Hit {
     pub session: SessionId,
-    /// The best places first, by their numbers in the file.
+    /// The one that decides about its place comes first, and then the newest ones, by their numbers in the file.
     pub places: Vec<i64>,
     /// How many there are in all.
     pub count: usize,
@@ -57,7 +57,7 @@ impl Memory {
     }
 
     /// Looks for these words, in one session or in all of them. Returns up to `most` sessions with up to
-    /// `places` of each, and how many more there are.
+    /// `places` of each, and how many more there are. In a single session, it's always the newest places.
     pub fn find(
         &self,
         words: &Words,
@@ -71,8 +71,9 @@ impl Memory {
             let found = session.texts.find(words);
             let ranks = found.iter().map(|number| {
                 let (_, head) = &session.heads[*number];
-                // What only a sub-agent has said is rarely what people look for.
-                (!head.is_in_branch, head.at)
+                // People remember their own words best. And what only a sub-agent has said is rarely what
+                // they look for.
+                (head.who == Speaker::User, !head.is_in_branch, head.at)
             });
             Some((ranks.max()?, *id, session, found))
         });
@@ -83,7 +84,7 @@ impl Memory {
         let hits = found.into_iter().map(|(_, session, texts, found)| Hit {
             session,
             count: found.len(),
-            places: texts.best(found, places),
+            places: texts.best(found, places, only.is_none()),
         });
         (hits.collect(), more)
     }
@@ -95,7 +96,9 @@ impl Session {
         self.heads.push((number, head));
     }
 
-    fn best(&self, mut found: Vec<usize>, most: usize) -> Vec<i64> {
+    /// The newest ones first, and those of sub-agents last. With `own_first`, the newest one of the user comes
+    /// before all of them.
+    fn best(&self, mut found: Vec<usize>, most: usize, own_first: bool) -> Vec<i64> {
         let head = |number: &usize| self.heads[*number].1;
         found.sort_unstable_by_key(|number| {
             let SaidHead {
@@ -103,13 +106,9 @@ impl Session {
             } = head(number);
             (is_in_branch, Reverse((at, *number)))
         });
-        // People remember their own words best, so the newest of those is always there.
         let own = found.iter().position(|it| head(it).who == Speaker::User);
-        if let (Some(own), Some(last)) = (own, most.checked_sub(1))
-            && own > last
-        {
-            let own = found.remove(own);
-            found.insert(last, own);
+        if let Some(own) = own.filter(|_| own_first) {
+            found[..=own].rotate_right(1);
         }
         found.truncate(most);
         found.iter().map(|it| self.heads[*it].0).collect()
@@ -165,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_session_comes_first_and_sub_agents_last() {
+    fn the_sessions_with_the_best_places_come_first() {
         use Speaker::{Agent, Other, User};
         let mut memory = Memory::default();
         add(
@@ -202,9 +201,10 @@ mod tests {
             ],
         );
 
+        // The user has only said it in the first one, and that was long ago.
         let all = [
+            (1, vec![1, 8], 2),
             (2, vec![9], 1),
-            (1, vec![8, 1], 2),
             (4, vec![3, 20], 2),
             (3, vec![7], 1),
         ];
@@ -235,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn what_the_user_has_said_is_always_among_the_places() {
+    fn what_the_user_has_said_comes_before_everything_else() {
         let mut memory = Memory::default();
         let mut texts = vec![
             text(1, Speaker::User, false, "pearl"),
@@ -246,8 +246,8 @@ mod tests {
         for (most, places) in [
             (0, vec![]),
             (1, vec![2]),
-            (3, vec![7, 6, 2]),
-            (6, vec![7, 6, 5, 4, 3, 2]),
+            (3, vec![2, 7, 6]),
+            (9, vec![2, 7, 6, 5, 4, 3, 1]),
         ] {
             assert_eq!(find(&memory, "pearl", 1, most), [(1, places, 7)]);
         }

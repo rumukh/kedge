@@ -232,9 +232,9 @@ async fn sessions_of_copilot_are_found_before_anybody_imports_them() {
     let (old_talk, talk) = (talk_of(&old), talk_of(&log));
     assert_eq!(sessions, [(&talk.session, 5), (&old_talk.session, 1)]);
     let expected = [
+        (SaidBy::User, "Ask somebody about the pearls."),
         (SaidBy::Agent, "Then I sell one of the pearls."),
         (SaidBy::Agent, "Sell the pearls? - Yes - Only the black one"),
-        (SaidBy::User, "Ask somebody about the pearls."),
         // The ones of the sub-agent come last.
         (SaidBy::Agent, "Seven pearls."),
         (SaidBy::Other, "Count the pearls."),

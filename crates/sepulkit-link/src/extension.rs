@@ -285,8 +285,8 @@ pub struct FindText {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FoundText {
-    /// The one where somebody has said it last comes first. Those where only a sub-agent has said it come
-    /// after all others.
+    /// Those where the user has said it come first, and those where only a sub-agent has said it last. Among
+    /// those that are alike, it's the one where somebody has said it last.
     pub sessions: Vec<FoundSession>,
     /// How many others there are.
     pub more: u32,
@@ -300,8 +300,8 @@ pub struct FoundText {
 #[serde(rename_all = "camelCase")]
 pub struct FoundSession {
     pub session: Uri,
-    /// The newest ones first, and those of sub-agents last. If the user has said it, one of their places is
-    /// always among these.
+    /// The newest ones first, and those of sub-agents last. But if the user has said it and this was about all
+    /// sessions, their newest place comes before all others.
     pub places: Vec<FoundPlace>,
     /// How many places there are, also those that aren't among these.
     pub count: u32,
