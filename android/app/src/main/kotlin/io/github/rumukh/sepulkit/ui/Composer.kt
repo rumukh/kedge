@@ -171,6 +171,8 @@ private fun Field(
 ) {
     val draft = conversation.draft
     val isWorking = about.turn != null
+    // An automation is at work. Mostly, the user means something else, and the agent does that after it.
+    val isRun = isWorking && about.usual == When.Later
     val isEmpty = conversation.isEmpty
     val canSend = !isEmpty && conversation.coming.isEmpty() && about.notes.none { it.isObstacle }
     val gate = LocalGate.current
@@ -234,25 +236,34 @@ private fun Field(
                     Picture(Icon.Stop, label, size = 20.dp, color = look.background)
                 }
             } else {
-                val send = { gate.pass { conversation.sendDraft(When.Now) } }
+                val send = { gate.pass { conversation.sendDraft() } }
                 FilledIconButton(send, Modifier.size(40.dp), canSend, CircleShape) {
-                    // No model can take it at once while it's thinking or writing.
-                    val label = if (isWorking) "Send before the next step" else "Send"
+                    val label =
+                        when {
+                            isRun -> "Send after this turn"
+                            // No model can take it at once while it's thinking or writing.
+                            isWorking -> "Send before the next step"
+                            else -> "Send"
+                        }
                     Picture(Icon.Up, label, size = 20.dp, color = look.onAccent)
                 }
             }
         }
         // Whoever only reads doesn't need this, and the screen is small.
         if (isFocused || !isEmpty || about.isNew) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), Arrangement.SpaceBetween) {
+            // With large text, each of them may need a line of its own.
+            FlowRow(Modifier.fillMaxWidth().padding(horizontal = 4.dp), Arrangement.SpaceBetween) {
                 TextButton(chooseModel, Modifier.weight(1f, fill = false)) {
                     val name = about.model ?: "Model"
                     Text(name, style = look.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Picture(Icon.Open, null, size = 16.dp)
                 }
                 if (isWorking && !isEmpty) {
-                    val send = { gate.pass { conversation.sendDraft(When.Later) } }
-                    TextButton(send, enabled = canSend) { Text("Send after this turn") }
+                    val other = if (isRun) When.Now else When.Later
+                    val send = { gate.pass { conversation.sendDraft(other) } }
+                    TextButton(send, enabled = canSend) {
+                        Text(if (isRun) "Stop the automation and send" else "Send after this turn")
+                    }
                 }
             }
         }

@@ -726,15 +726,23 @@ pub fn describe(choice: &ModelSelection, host: &Host) -> String {
 
 /// Whether the agent waits until the user allows something.
 pub fn is_asking(chat: &ChatState) -> bool {
+    asked(chat).is_some()
+}
+
+/// The ID of the call that waits for that.
+pub fn asked(chat: &ChatState) -> Option<&str> {
     let parts = chat
         .active_turn
         .iter()
         .flat_map(|turn| &turn.response_parts);
-    parts.rev().any(|part| {
+    parts.rev().find_map(|part| {
         let ResponsePart::ToolCall(part) = part else {
-            return false;
+            return None;
         };
-        matches!(part.tool_call, ToolCallState::PendingConfirmation(_))
+        match &part.tool_call {
+            ToolCallState::PendingConfirmation(call) => Some(&*call.tool_call_id),
+            _ => None,
+        }
     })
 }
 

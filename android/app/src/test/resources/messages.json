@@ -408,6 +408,15 @@
         "session": "ahp-session:/example"
       },
       "text": "Hello 🎉",
+      "when": null
+    },
+    {
+      "do": "send",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "text": "At once",
       "when": "now"
     },
     {
@@ -1161,6 +1170,7 @@
         "turn": "turn-1",
         "isAsking": true,
         "isStopping": false,
+        "usual": "later",
         "isThere": true,
         "onlyWatched": "This phone may only watch.",
         "trouble": "The session can't be shown.",
@@ -1256,6 +1266,7 @@
         "turn": null,
         "isAsking": false,
         "isStopping": false,
+        "usual": "now",
         "isThere": false,
         "onlyWatched": null,
         "trouble": null,
@@ -1289,6 +1300,7 @@
         "turn": null,
         "isAsking": false,
         "isStopping": false,
+        "usual": "now",
         "isThere": false,
         "onlyWatched": null,
         "trouble": null,

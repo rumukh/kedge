@@ -343,8 +343,8 @@ class Conversation(
     val isEmpty: Boolean
         get() = draft.text.isBlank() && attached.isEmpty() && coming.isEmpty()
 
-    /** Sends what the user has written. */
-    fun sendDraft(`when`: When) {
+    /** Sends what the user has written. If they haven't said when, that's up to the computer. */
+    fun sendDraft(`when`: When? = null) {
         if (isEmpty || coming.isNotEmpty()) return
         val text = draft.text.toString()
         // Rust takes all of it at once: what's sent isn't a draft any more.
