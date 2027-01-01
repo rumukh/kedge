@@ -6,7 +6,8 @@
 //!
 //! - Chrome deletes those when somebody closes its last window. So we end it instead, and hard. The next start takes
 //!   that for a crash, and gives them back.
-//! - Before that, Chrome has to write them to the disk. The page makes it do that at once.
+//! - Before that, Chrome has to write them to the disk. The page makes it do that at once, but on a busy computer, that
+//!   can take a while. So we [look](Profile) whether it's there.
 
 use std::{
     env,
@@ -16,7 +17,7 @@ use std::{
     process::Stdio,
     sync::{Arc, OnceLock},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use sepulkit_text::safe;
@@ -26,7 +27,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     process::Command,
     sync::mpsc::{UnboundedSender, unbounded_channel},
-    time::{Instant, sleep, timeout_at},
+    time::{sleep, timeout},
 };
 use url::Url;
 
@@ -40,12 +41,14 @@ use crate::{
 /// our tests has some. If this were a variable, an agent could be connected after all.
 pub static FOR_TESTS: OnceLock<Vec<String>> = OnceLock::new();
 
-/// So long after the last change, everything that a site has stored is on the disk.
+/// So long after the last change, what a site has stored besides its cookies is on the disk, too.
 const WRITING: Duration = Duration::from_secs(5);
 
-/// So long after its start, Chrome has noted that it's running. Otherwise, the next start wouldn't take the end for a
-/// crash.
-const NOTING: Duration = Duration::from_secs(12);
+/// By then, it's something else than a busy computer. The user may have to sign in again.
+const LONGEST_WRITING: Duration = Duration::from_secs(60);
+
+/// How long to wait before looking again.
+const PAUSE: Duration = Duration::from_millis(200);
 
 /// Whoever loads our page again isn't gone.
 const LOADING: Duration = Duration::from_secs(3);
@@ -73,7 +76,64 @@ enum News {
     /// Nobody can read it any more.
     IsGone,
     GoesToSite,
+    /// Everything that the site has stored is from before this. What Chrome writes from now on has it, and its cookies
+    /// looked like this until now.
+    HasSignedIn(Cookies),
     IsDone,
+}
+
+/// The folder in which Chrome keeps everything about the user.
+#[derive(Clone)]
+struct Profile(PathBuf);
+
+/// What the files with the cookies look like from outside. Nobody else can read them while Chrome runs.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Cookies(Vec<Option<(SystemTime, u64)>>);
+
+impl Profile {
+    /// It has been in both places.
+    const COOKIES: [&str; 2] = ["Network/Cookies", "Cookies"];
+
+    fn cookies(&self) -> Cookies {
+        let look = |name: String| {
+            let file = fs::metadata(self.0.join(name)).ok()?;
+            Some((file.modified().ok()?, file.len()))
+        };
+        let names = Self::COOKIES.iter().flat_map(|name| {
+            // The second one is where they'd come first if Chrome used that.
+            [(*name).to_owned(), format!("{name}-wal")]
+        });
+        Cookies(names.map(look).collect())
+    }
+
+    /// If it ended now, the next start would undo that.
+    fn is_writing_cookies(&self) -> bool {
+        let mut journals = Self::COOKIES.iter().map(|name| format!("{name}-journal"));
+        journals.any(|name| fs::metadata(self.0.join(name)).is_ok_and(|file| file.len() > 0))
+    }
+
+    /// Whether Chrome has noted that it's running, which takes it about ten seconds. Otherwise, the next start wouldn't
+    /// take its end for a crash.
+    fn says_that_it_runs(&self) -> bool {
+        let settings = fs::read(self.0.join("Preferences")).unwrap_or_default();
+        let settings: Value = serde_json::from_slice(&settings).unwrap_or_default();
+        settings["profile"]["exit_type"] == "Crashed"
+    }
+
+    /// Waits until everything is there that the next start needs.
+    async fn until_written(&self, before: Cookies) {
+        let mut last = before.clone();
+        sleep(WRITING).await;
+        loop {
+            let now = self.cookies();
+            let is_still = now == last && !self.is_writing_cookies();
+            if now != before && is_still && self.says_that_it_runs() {
+                return;
+            }
+            last = now;
+            sleep(PAUSE).await;
+        }
+    }
 }
 
 /// Opens the window and waits for its end, however long that takes. Returns whether the user has said that they're
@@ -87,11 +147,12 @@ pub async fn wait_for_user(
     let problem = |error: io::Error| format!("Can't open a window for the user: {error}.");
     let listener = TcpListener::bind("127.0.0.1:0").await.map_err(problem)?;
     let port = listener.local_addr().map_err(problem)?.port();
-    let settings = profile.join("Default");
-    fs::create_dir_all(&settings).map_err(problem)?;
-    fs::write(settings.join("Preferences"), saves_nothing().to_string()).map_err(problem)?;
+    let own = Profile(profile.join("Default"));
+    fs::create_dir_all(&own.0).map_err(problem)?;
+    fs::write(own.0.join("Preferences"), saves_nothing().to_string()).map_err(problem)?;
     let (sender, mut news) = unbounded_channel();
-    let serving = tokio::spawn(serve(listener, page(wish), wish.address.clone(), sender));
+    let site = wish.address.clone();
+    let serving = tokio::spawn(serve(listener, page(wish), site, own.clone(), sender));
 
     let mut window = Command::new(browser);
     window
@@ -125,8 +186,8 @@ pub async fn wait_for_user(
     }
     let mut window = window.spawn().map_err(problem)?;
 
-    let begun = Instant::now();
     let (mut is_seen, mut has_gone_there) = (false, false);
+    let mut before = Cookies::default();
     let is_done = loop {
         tokio::select! {
             // What the user has done last counts, also if that was closing the window.
@@ -134,6 +195,7 @@ pub async fn wait_for_user(
             Some(it) = news.recv() => match it {
                 News::IsThere => is_seen = true,
                 News::GoesToSite => has_gone_there = true,
+                News::HasSignedIn(cookies) => before = cookies,
                 News::IsDone => break true,
                 // There, Chrome goes on without a window, and nobody else notices that.
                 News::IsGone if cfg!(target_os = "macos") => {
@@ -148,8 +210,10 @@ pub async fn wait_for_user(
         }
     };
     if is_done {
-        let until = (Instant::now() + WRITING).max(begun + NOTING);
-        let _ = timeout_at(until, window.wait()).await;
+        tokio::select! {
+            _ = timeout(LONGEST_WRITING, own.until_written(before)) => {}
+            _ = window.wait() => {}
+        }
     }
     let _ = window.kill().await;
     serving.abort();
@@ -163,6 +227,37 @@ pub async fn wait_for_user(
             browser.display()
         ),
     })
+}
+
+/// Waits until nobody uses the profile any more, and returns where it is then. Blocks.
+///
+/// Chrome consists of many programs, and one of them keeps the cookies. They end without the first one, but that takes a
+/// moment. Until then, they get in the way of the next browser, and of whoever wants to move the profile.
+pub fn take_over(room: &Path, profile: PathBuf) -> PathBuf {
+    #[cfg(unix)]
+    sepulkit_contain::end_users_of(room);
+    #[cfg(windows)]
+    {
+        // A folder can only get another name once nobody has anything open in it.
+        let free = room.join("signed-in");
+        // If a virus scanner holds on to it, for example, it may work all the same.
+        if rename(&profile, &free).is_ok() {
+            return free;
+        }
+    }
+    profile
+}
+
+/// What's in there may still be closing. Blocks.
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    let start = std::time::Instant::now();
+    while let Err(error) = fs::rename(from, to) {
+        if start.elapsed() > LONGEST_END {
+            return Err(error);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 /// Settings of Chrome. It would offer to save passwords, addresses and cards, and then they would be in the profile that
@@ -224,11 +319,18 @@ fn page(wish: &Wish) -> String {
         .replace("{task}", &task.unwrap_or_default())
 }
 
-async fn serve(listener: TcpListener, page: String, site: Url, news: UnboundedSender<News>) {
+async fn serve(
+    listener: TcpListener,
+    page: String,
+    site: Url,
+    profile: Profile,
+    news: UnboundedSender<News>,
+) {
     let (page, site): (Arc<str>, Arc<str>) = (page.into(), site.as_str().into());
     while let Ok((client, _)) = listener.accept().await {
         let (page, site, news) = (page.clone(), site.clone(), news.clone());
-        tokio::spawn(async move { answer(client, &page, &site, &news).await });
+        let profile = profile.clone();
+        tokio::spawn(async move { answer(client, &page, &site, &profile, &news).await });
     }
 }
 
@@ -236,6 +338,7 @@ async fn answer(
     client: TcpStream,
     page: &str,
     site: &str,
+    profile: &Profile,
     news: &UnboundedSender<News>,
 ) -> io::Result<()> {
     let mut client = BufReader::new(client);
@@ -251,9 +354,13 @@ async fn answer(
         "/" => ("200 OK", "content-type: text/html", page),
         "/here" => ("200 OK", "content-type: text/plain", ""),
         "/go" => ("303 See Other", &*to_site, ""),
-        "/done" => ("204 No Content", "cache-control: no-store", ""),
+        "/signed-in" | "/done" => ("204 No Content", "cache-control: no-store", ""),
         _ => ("404 Not Found", "cache-control: no-store", ""),
     };
+    if path == "/signed-in" {
+        // The page waits for the answer before it makes its changes.
+        let _ = news.send(News::HasSignedIn(profile.cookies()));
+    }
     let head = format!(
         "HTTP/1.1 {status}\r\n{field}\r\nreferrer-policy: no-referrer\r\nconnection: close\r\n\r\n"
     );
@@ -334,14 +441,7 @@ impl Kept {
     pub fn fill(&self, profile: &Path, address: &Url) -> io::Result<()> {
         let own = self.profile();
         remove(&own, LONGEST_END);
-        let start = std::time::Instant::now();
-        // The browser may still be closing its files.
-        while let Err(error) = fs::rename(profile, &own) {
-            if start.elapsed() > LONGEST_END {
-                return Err(error);
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
+        rename(profile, &own)?;
         fs::write(self.folder.join(SITE), site(address))
     }
 

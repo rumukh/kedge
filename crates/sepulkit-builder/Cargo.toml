@@ -5,7 +5,7 @@
 [package]
 name = "sepulkit-builder"
 description = "Checks the TypeScript of an extension and turns it into JavaScript"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.101"
 license = "MIT OR Apache-2.0"

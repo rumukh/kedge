@@ -1,12 +1,14 @@
 //! What goes on in the background of sessions: servers, and jobs that take long.
 //!
 //! Agents and extensions start these. They go on when the turn is over, and the user can stop each of them.
+//! The servers of build tools aren't among them, because nobody has to look after those.
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use sepulkit_link::extension::{
-    self, BackgroundEnd, BackgroundKind, BackgroundOutput, Dispatched, InBackground,
-    READ_BACKGROUND, ReadBackground, STOP_BACKGROUND, SessionExtra, StopBackground,
+    self, AskBuildServers, BUILD_SERVERS, BackgroundEnd, BackgroundKind, BackgroundOutput,
+    BuildServer, BuildServers, Dispatched, HOST, InBackground, READ_BACKGROUND, ReadBackground,
+    STOP_BACKGROUND, SessionExtra, StopBackground,
 };
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
@@ -22,6 +24,9 @@ const LONGEST_STOP: Duration = Duration::from_secs(30);
 
 /// Stands for all of them.
 const ALL: &str = "all";
+
+/// Stands for the servers of build tools.
+const SERVERS: &str = "build-servers";
 
 /// Something of a session, and that session.
 #[derive(Clone, Debug)]
@@ -78,13 +83,63 @@ fn named<'a>(all: &'a [Running], name: &str, program: &str) -> Result<Vec<&'a Ru
     }
 }
 
-/// Stops these, and returns when they've ended.
+/// The servers of build tools that have stayed after the commands of this session, or of all. This can also end
+/// them. A line about them, or `None` if there aren't any.
+pub async fn build_servers(
+    link: &mut Link,
+    only: Option<&Talk>,
+    end: bool,
+) -> Result<Option<String>> {
+    let channel = only.map_or(HOST, |only| &only.session);
+    let params = AskBuildServers {
+        channel: channel.into(),
+        end,
+    };
+    let found = link.request::<BuildServers>(BUILD_SERVERS, params).await;
+    let servers = match found {
+        Ok(found) => in_short(&found.servers),
+        Err(problem) if end => return Err(problem),
+        // Hosts before 0.9 don't know about them, and there are none.
+        Err(_) => return Ok(None),
+    };
+    if servers.is_empty() {
+        return Ok(end.then(|| "There are no build servers.".into()));
+    }
+    Ok(Some(match end {
+        true => format!("Stopped: {servers}"),
+        false => format!(
+            "These wait for the next build, which is faster with them: {servers}\nNobody has to look after \
+             them, and they end by themselves. To stop them now: {} running --stop {SERVERS}",
+            link.program()
+        ),
+    }))
+}
+
+/// Each name once, with how many there are of it.
+fn in_short(servers: &[BuildServer]) -> String {
+    let mut counts = BTreeMap::new();
+    for server in servers {
+        *counts.entry(&server.name).or_insert(0) += 1;
+    }
+    let names = counts.into_iter().map(|(name, count)| match count {
+        1 => name.clone(),
+        count => format!("{name} ({count} processes)"),
+    });
+    names.collect::<Vec<_>>().join(", ")
+}
+
+/// Stops these, and returns when they've ended. `only` is the session that they're from, if it's just one.
 pub async fn stop(
     link: &mut Link,
     all: &[Running],
     name: &str,
+    only: Option<&Talk>,
     own: Option<&Talk>,
 ) -> Result<Vec<String>> {
+    if name == SERVERS {
+        let stopped = build_servers(link, only, true).await?;
+        return Ok(stopped.into_iter().collect());
+    }
     let program = link.program();
     let named = named(all, name, &program)?;
     if named.is_empty() {
@@ -312,6 +367,16 @@ mod tests {
         for unknown in ["4d", "3c4e", ""] {
             assert!(named(unknown).unwrap_err().contains("`sepulkit running`"));
         }
+    }
+
+    #[test]
+    fn build_servers_are_counted() {
+        let servers = ["MSBuild", "VBCSCompiler", "MSBuild"].map(|name| BuildServer {
+            name: name.into(),
+            process: 1,
+            started_at: String::new(),
+        });
+        assert_eq!(in_short(&servers), "MSBuild (2 processes), VBCSCompiler");
     }
 
     #[test]

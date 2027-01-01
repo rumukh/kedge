@@ -224,12 +224,7 @@ impl Task<'_> {
         watch: Watch<'_>,
     ) -> Result<Imported, ImportError> {
         const ATTEMPTS: usize = 3;
-        let mut pace = Pace {
-            watch,
-            is_urgent,
-            reported: None,
-            rested: Instant::now(),
-        };
+        let mut pace = Pace::new(is_urgent, watch);
         for _ in 0..ATTEMPTS {
             match self.try_to_run(newest, &mut pace) {
                 // Copilot has changed something that was already read.
@@ -544,7 +539,7 @@ impl Task<'_> {
         journal: &Journal,
         pace: &mut Pace<'_>,
     ) -> Result<bool, ImportError> {
-        let Some(mut lines) = Lines::from(journal.clone(), &saved.bookmark)? else {
+        let Some(lines) = Lines::from(journal.clone(), &saved.bookmark)? else {
             return Ok(true);
         };
         let Some(state) = state else {
@@ -552,10 +547,15 @@ impl Task<'_> {
             return Ok(lines.progress() < lines.size());
         };
         let mut converter = self.converter(state);
-        let mut news = News(false);
+        let mut has_news = false;
+        let mut news = WithoutImages(|_, _| {
+            has_news = true;
+            Err(ImportError::Stopped)
+        });
+        let mut lines = lines.without_images();
         match read_all(&mut lines, &mut converter, &mut news, pace) {
             // It has seen enough.
-            Err(ImportError::Stopped) if news.0 => Ok(true),
+            Err(ImportError::Stopped) if has_news => Ok(true),
             result => result.map(|()| false),
         }
     }
@@ -795,7 +795,7 @@ fn if_readable<T>(result: Result<T, StoreError>) -> Result<Option<T>, StoreError
 }
 
 /// Tells the caller how far it is, and lets others go first.
-struct Pace<'a> {
+pub(crate) struct Pace<'a> {
     watch: Watch<'a>,
     /// Somebody waits for the result.
     is_urgent: &'a AtomicBool,
@@ -803,7 +803,17 @@ struct Pace<'a> {
     rested: Instant,
 }
 
-impl Pace<'_> {
+impl<'a> Pace<'a> {
+    /// See [`Task::run`].
+    pub fn new(is_urgent: &'a AtomicBool, watch: Watch<'a>) -> Self {
+        Self {
+            watch,
+            is_urgent,
+            reported: None,
+            rested: Instant::now(),
+        }
+    }
+
     /// Has to be called often.
     fn keep(&mut self, lines: &Lines) -> Result<(), ImportError> {
         if self.reported.is_none_or(|at| at.elapsed() >= REPORT) {
@@ -828,7 +838,7 @@ impl Pace<'_> {
 }
 
 /// Gives all lines that are left to the converter.
-fn read_all(
+pub(crate) fn read_all(
     lines: &mut Lines,
     converter: &mut Converter<'_>,
     output: &mut impl Output,
@@ -840,13 +850,11 @@ fn read_all(
         match lines.next() {
             Ok(Some(Line::Text(line))) => converter.read(line, takes_repeated, output)?,
             Ok(Some(Line::Broken)) => converter.skip_broken(),
+            Ok(Some(Line::Image)) => converter.skip_image(),
             Ok(None) => return Ok(()),
             Err(JournalError::Changed) => {
-                // Maybe the file has only got another name. Then the place is still there.
-                let journal = Journal::find(lines.folder())?;
-                match Lines::from(journal, &lines.bookmark())? {
-                    Some(found) => *lines = found,
-                    None => return Err(ImportError::Changing),
+                if !lines.find_again()? {
+                    return Err(ImportError::Changing);
                 }
             }
             Err(JournalError::Disk(error)) => return Err(error.into()),
@@ -854,13 +862,16 @@ fn read_all(
     }
 }
 
-/// Only finds out whether there's anything at all.
-struct News(bool);
+/// For those who only want the records, each with the sub-agent in whose conversation it is. Nothing is
+/// saved, and nobody looks at images.
+pub(crate) struct WithoutImages<F>(pub F);
 
-impl Output for News {
-    fn add(&mut self, _: Option<&About>, _: Entry) -> Result<(), ImportError> {
-        self.0 = true;
-        Err(ImportError::Stopped)
+impl<F> Output for WithoutImages<F>
+where
+    F: FnMut(Option<SessionId>, Entry) -> Result<(), ImportError>,
+{
+    fn add(&mut self, agent: Option<&About>, entry: Entry) -> Result<(), ImportError> {
+        self.0(agent.map(|about| about.id), entry)
     }
 
     fn save_image(&mut self, _: &[u8]) -> Result<BlobId, ImportError> {

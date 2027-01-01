@@ -49,7 +49,7 @@ pub const ALL: &[Test] = &[
             // Nobody in the window knows yet that nothing gets through any more.
             pair.line.forget();
             pair.line.set(Weather::Gone);
-            fs::write(pair.laptop.place.folder.join("gone"), "").unwrap();
+            pair.laptop.tell("gone");
             pair.laptop.wait_for_file("heard");
             pair.line.set(Weather::Fine);
             part.finish();
@@ -130,7 +130,7 @@ async fn until_label(app: &mut Driver, what: &str, is_it: impl Fn(&str) -> bool)
         if let Some(label) = labels.iter().find(|label| is_it(label)) {
             return label.clone();
         }
-        if start.elapsed() > Duration::from_secs(60) {
+        if start.elapsed() > app.patience {
             app.picture("in-vain");
             panic!("nothing says {what:?}: {labels:?}");
         }

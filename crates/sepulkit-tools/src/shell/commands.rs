@@ -117,6 +117,7 @@ impl Commands {
             used: &|_| {},
             interests: None,
             talk: None,
+            stays: None,
         };
         let ran = self.interpreter.run(&command, watch, &|| {});
         let printed = output::plain(&bytes);

@@ -375,6 +375,19 @@ impl door::Host for Link {
         })
     }
 
+    fn request_now(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> BoxFuture<'static, Result<Value, Failure>> {
+        let link = self.clone();
+        Box::pin(async move {
+            let answer = Self::request_now(&link, method, params).await;
+            link.arrived().await;
+            answer
+        })
+    }
+
     fn subscribe(&self, channel: Uri) -> BoxFuture<'static, Result<(), Failure>> {
         let link = self.clone();
         Box::pin(async move { Self::subscribe(&link, &channel, None).await })

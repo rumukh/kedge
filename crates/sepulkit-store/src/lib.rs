@@ -10,6 +10,7 @@
 //! <folder>/
 //!   lock               held by the host that uses the folder
 //!   index.db           the list of sessions, can be rebuilt from the session files
+//!   said.db            a copy of what was said in all sessions, to find it. Can be made again
 //!   sessions/<id>.db   one SQLite file per session
 //!   branches/<id>/     more files like that, for the branches of an imported session
 //!   blobs/ab/abcd…     images and other large content, named after its hash
@@ -26,6 +27,7 @@ mod import;
 mod index;
 mod reader;
 mod row;
+pub mod said;
 mod session;
 mod store;
 mod sweep;

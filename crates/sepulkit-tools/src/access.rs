@@ -424,6 +424,7 @@ fn run(
         used: &|_| {},
         interests: None,
         talk: None,
+        stays: None,
     };
     let finished = running.and_then(|running| follow(running, input, watch));
     let finished = finished.map_err(|problem| format!("{name} wasn't started: {problem}"))?;
@@ -845,6 +846,7 @@ mod tests {
             used: &|_| {},
             interests: None,
             talk: None,
+            stays: None,
         };
         let finished = follow(running, b"", watch).unwrap();
         let output = String::from_utf8_lossy(&output);

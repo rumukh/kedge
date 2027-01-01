@@ -44,7 +44,7 @@ use crate::{
     },
     running,
     screen::{self, Above, Console},
-    terminal,
+    terminal::{self, CtrlC},
     transcript::{self, Progress, Screen, question, show_turn},
     versions,
     work::{self, End, Prompt},
@@ -687,12 +687,18 @@ impl Chatting {
             "running" => {
                 let all = running::list(link, Some(talk)).await?;
                 let lines = match rest.split_once(char::is_whitespace) {
-                    Some(("stop", name)) => running::stop(link, &all, name.trim(), None).await?,
+                    Some(("stop", name)) => {
+                        running::stop(link, &all, name.trim(), Some(talk), None).await?
+                    }
                     _ if !rest.is_empty() => {
                         return Err("Say what to stop: /running stop ID, or all.".into());
                     }
-                    _ if all.is_empty() => vec![running::NOTHING.into()],
-                    _ => running::describe(link, &all, false),
+                    _ => {
+                        let mut lines = running::describe(link, &all, false);
+                        lines.extend(all.is_empty().then(|| running::NOTHING.into()));
+                        lines.extend(running::build_servers(link, Some(talk), false).await?);
+                        lines
+                    }
                 };
                 self.note_all(lines.iter().map(String::as_str));
             }
@@ -1179,8 +1185,12 @@ async fn read_terminal(ask: String) -> Result<(Input, Option<Above>)> {
     let (ready, above) = oneshot::channel();
     let (interrupt, interrupts) = unbounded_channel();
     let (key, last_key) = watch::channel(Instant::now());
+    let mut ctrl_c = CtrlC::hear()?;
     tokio::spawn(async move {
-        while tokio::signal::ctrl_c().await.is_ok() && interrupt.send(()).is_ok() {}
+        ctrl_c.is_pressed().await;
+        while interrupt.send(()).is_ok() {
+            ctrl_c.is_pressed().await;
+        }
     });
     thread::spawn(move || {
         let history = Place::from_env()

@@ -70,7 +70,7 @@ struct Run {
     when_over: Option<WhenOver>,
 }
 
-/// Runs a command, asks what it wants to be asked, and shows what it returns.
+/// Runs a command, asks what it wants to be asked, and shows what it returns. Without a connection, it fails at once.
 pub fn run(
     door: &Door,
     order: Order,
@@ -103,7 +103,7 @@ impl Run {
             text: self.order.text.clone(),
             confirmed,
         };
-        let answer = self.door.ask::<CommandDone>(RUN_COMMAND, &request);
+        let answer = self.door.ask_now::<CommandDone>(RUN_COMMAND, &request);
         window
             .spawn(cx, async move |cx: &mut AsyncWindowContext| {
                 let pause = cx.background_executor().timer(PATIENCE);

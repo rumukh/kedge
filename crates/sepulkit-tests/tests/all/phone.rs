@@ -3775,15 +3775,26 @@ async fn commands_of_extensions_work_on_the_phone() {
     app.until("the text", |screen| is_back(screen, "/kit.greet"));
     let problem = app.until("the reason", |screen| screen.problems.last().cloned());
     assert!(problem.contains("Whom?"), "{problem}");
+
+    // It never happens later. Nobody knows yet that the connection is dead, and after the first one, the phone
+    // has just heard of it.
     line.set(Weather::Gone);
     line.forget();
+    for text in ["/kit.greet Bob", "/kit.greet Cleo"] {
+        app.screen.problems.clear();
+        app.send(&talk, text, When::Now);
+        app.until("the text", |screen| is_back(screen, text));
+        app.until("the reason", |screen| screen.problems.first().map(drop));
+    }
     app.until("the end of the connection", |screen| {
         (screen.hosts[0].connection != Connection::There).then_some(())
     });
-    app.send(&talk, "/kit.greet Bob", When::Now);
-    app.until("the text", |screen| is_back(screen, "/kit.greet Bob"));
     line.set(Weather::Fine);
     app.until_there();
+    app.screen.said.clear();
+    app.send(&talk, "/kit.greet Dora", When::Now);
+    app.until("an answer", |screen| screen.said.first().cloned());
+    assert_eq!(app.screen.said, ["Hello, Dora!"]);
     assert_eq!(
         server.requests().len(),
         asked,

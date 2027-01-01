@@ -6,11 +6,12 @@ use std::time::Duration;
 use futures_util::future::select;
 use gpui_kit::{AppContext as _, Context};
 use sepulkit_editor::Outgoing;
+use sepulkit_link::client::Failure;
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::{Event, Pane, TURNS};
 use crate::{
-    outbox::{Delay, Destination, Ended, NewSession, Outcome, Wish},
+    outbox::{Delay, Destination, Ended, NewSession, Outcome, Sending, Wish},
     store::Store,
 };
 
@@ -174,8 +175,22 @@ impl Pane {
 
     /// Prompts on their way to the host become a part of the draft again.
     pub(super) fn bring_back(&mut self, reason: &str, cx: &mut Context<Self>) {
+        let all = self.outbox.give_back();
+        self.put_back(all, reason, cx);
+    }
+
+    /// The connection is lost, so the same happens to what's for extensions, see
+    /// [`give_back_commands`](crate::outbox::Outbox::give_back_commands).
+    pub(super) fn bring_commands_back(&mut self, cx: &mut Context<Self>) {
+        let commands = self.outbox.give_back_commands();
+        if !commands.is_empty() {
+            self.put_back(commands, &Failure::Away.to_string(), cx);
+        }
+    }
+
+    fn put_back(&mut self, all: Vec<Sending>, reason: &str, cx: &mut Context<Self>) {
         // Each one comes above the others.
-        for old in self.outbox.give_back().into_iter().rev() {
+        for old in all.into_iter().rev() {
             self.editor.update(cx, |editor, cx| match old.is_removal() {
                 true => editor.arrived(old.id, cx),
                 false => editor.failed(old.id, reason, cx),

@@ -357,6 +357,16 @@ impl Outbox {
         std::mem::take(&mut self.prompts)
     }
 
+    /// Takes out what's for extensions. Unlike a prompt, a command never waits for a connection: by the time there's one
+    /// again, nobody would expect it any more.
+    pub fn give_back_commands(&mut self) -> Vec<Sending> {
+        let all = std::mem::take(&mut self.prompts).into_iter();
+        let (commands, prompts): (Vec<_>, _) = all.partition(|sending| sending.is_command);
+        self.prompts = prompts;
+        commands.iter().for_each(|command| self.give_up(command.id));
+        commands
+    }
+
     /// The link to the host [has ended](Link::end). So what was on its way there goes out again over the
     /// next one. The host counts it once.
     pub fn begin_again(&mut self) {
@@ -970,6 +980,33 @@ mod tests {
         assert!(outbox.deliver(None, true).is_none());
         let empty = chat(&json!([]));
         assert_eq!(outbox.waiting(&empty), [one, two], "the chat doesn't know");
+    }
+
+    /// By the time there's a connection again, nobody would expect it any more.
+    #[test]
+    fn a_command_never_waits_for_a_connection() {
+        let mut outbox = Outbox::default();
+        let command = |outbox: &mut Outbox| {
+            let outgoing = outgoing(None, "/todo.add Buy tea");
+            let id = outgoing.id;
+            let wish = Wish {
+                is_command: true,
+                ..Wish::default()
+            };
+            outbox.add(outgoing, wish, None);
+            id
+        };
+        // The first one is on its way already, and the other one waits for the prompt.
+        let first = command(&mut outbox);
+        let going = outbox.deliver(None, true).unwrap();
+        let one = add(&mut outbox, "One");
+        let second = command(&mut outbox);
+        let back = outbox.give_back_commands();
+        let back: Vec<_> = back.iter().map(|sending| sending.id).collect();
+        assert_eq!(back, [first, second]);
+        assert!(outbox.ended(end(&going, Ok(()))).is_none(), "it's too late");
+        assert_eq!(names(&outbox), [(&*one, What::New, When::Now)]);
+        assert_eq!(outbox.deliver(None, true).unwrap().about.name, one);
     }
 
     #[test]

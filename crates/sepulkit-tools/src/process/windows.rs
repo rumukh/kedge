@@ -63,6 +63,8 @@ mod job;
 mod programs;
 pub use job::MARK;
 use job::{Family, is_alive};
+mod left;
+pub use left::{Left, LeftParts, Overview, Places};
 
 /// How often to look for processes that have left the job of a program. Tests do it more often,
 /// because looking at the wrong moment once kept programs from starting.
@@ -240,6 +242,7 @@ impl Running {
             used,
             interests: _,
             talk,
+            stays,
         } = watch;
         let (input, mut errors) = match talk {
             Some(Talk { input, errors }) => (Some(input), Some(errors)),
@@ -384,15 +387,19 @@ impl Running {
         drop(message);
         // The next command waits for it, see `settle`.
         self.go_ahead(true);
+        let stays = stays.filter(|stays| stays.after(end));
         let left_running = match (end, progress(&notes)) {
             (End::Exited(_), Progress::Running { shell } | Progress::Done { shell, .. }) => {
-                self.family.left_running_by(shell)
+                self.family.left_running_by(shell, stays.is_some())
             }
             _ => Vec::new(),
         };
         let programs = self.family.programs();
-        let survivors = !self.family.end();
-        if !survivors {
+        let (are_gone, left) = match stays {
+            Some(stays) => self.family.end_command(stays.about),
+            None => (self.family.end(), None),
+        };
+        if are_gone {
             leaving().append(&mut self.family.leaving);
         }
 
@@ -409,8 +416,9 @@ impl Running {
         Ok(Outcome::Finished(Finished {
             end,
             notes,
-            survivors,
+            survivors: !are_gone,
             left_running,
+            left,
             programs,
         }))
     }

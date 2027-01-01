@@ -13,12 +13,12 @@ use std::{
 use ahp_types::state::Turn;
 use sepulkit_link::{
     AGENT_MARK, SESSION_MARK,
-    extension::{BackgroundEnd, BackgroundKind, NoteExtra},
+    extension::{BUILD_SERVERS, BackgroundEnd, BackgroundKind, BuildServers, NoteExtra},
     versions::Decision,
 };
 use sepulkit_supervisor::{state::Version, version::program};
 use sepulkit_tests::{
-    FLAVOUR, FORGET, Flavour, PATIENCE, PROOF, REAL_TOOLS,
+    FLAVOUR, FORGET, Flavour, PATIENCE, PROBATION, PROOF, REAL_TOOLS,
     script::{Step, call, prompt, say},
 };
 use serde_json::json;
@@ -36,12 +36,18 @@ use crate::{
 /// Starts Sepulkit the way a user of the command line does. The client that's returned never starts
 /// anything.
 async fn start(rig: &Rig) -> Follower {
-    let listed = rig.sepulkit(&["list"]).output().unwrap();
-    assert!(listed.status.success(), "{listed:?}");
+    start_with(rig, &[]).await
+}
+
+async fn start_with(rig: &Rig, variables: &[(&str, &str)]) -> Follower {
+    rig.start_with(variables);
     let mut client = rig.client().await;
     client.until("the host", |it| it.mirror.host.clone()).await;
     client
 }
+
+/// No version counts before its flaw shows, however slow the computer is.
+const WATCHED: [(&str, &str); 1] = [(PROBATION, "120000")];
 
 fn run(id: &str) -> Step {
     call("run", json!({ "id": id }))
@@ -114,7 +120,7 @@ async fn whatever_is_wrong_with_a_version_the_last_one_goes_on() {
         (Flavour::CrashesLater, "crashed"),
     ];
     let rig = Rig::supervised();
-    let mut client = start(&rig).await;
+    let mut client = start_with(&rig, &WATCHED).await;
     // The same agent tries it again and again.
     let talk = client.new_session(&rig).await;
     for (number, (flavour, reason)) in flaws.into_iter().enumerate() {
@@ -136,9 +142,18 @@ async fn whatever_is_wrong_with_a_version_the_last_one_goes_on() {
         // The agent doesn't have to do anything again, and gets to know why it's back.
         assert!(is_complete(&turn), "{flavour:?}: {turn:?}");
         assert_eq!(text(&turn), "Done.", "{flavour:?}");
-        for command in ["build", "look"] {
-            let ran = rig.ledger()[&format!("{command}-{name}")];
-            assert_eq!(ran, (1, 1), "{flavour:?}: {command}");
+        // If it crashes later, that can also be in the middle of the second command. Then nobody runs it again, and the
+        // agent hears of it.
+        let is_unknown = flavour == Flavour::CrashesLater
+            && json!(turn).to_string().contains("Outcome unknown: ");
+        for (command, is_unknown) in [("build", false), ("look", is_unknown)] {
+            let ledger = rig.ledger();
+            let (begun, ended) = ledger
+                .get(&format!("{command}-{name}"))
+                .copied()
+                .unwrap_or_default();
+            let has_run = (begun, ended) == (1, 1) || is_unknown && begun <= 1;
+            assert!(has_run, "{flavour:?}: {command}: {begun}, {ended}");
         }
         client.settles("first").await;
         // If the flaw only shows later, that can be after the turn. Then it's in the next one.
@@ -383,12 +398,12 @@ async fn what_a_command_has_started_goes_on_with_it() {
 
     let ledger = rig.place.folder.join("ledger.txt");
     let ledger = ledger.display();
-    let run = |id: &str| format!("'{PROBE}' '{ledger}' {id} 0 0");
+    let run = |id: &str| format!("'{PROBE}' {id} 0 0 '{ledger}'");
     let mut helpers = vec!["child", "detached"];
     let mut lines = if cfg!(windows) {
         let start = |id: &str| {
             format!(
-                "Start-Process -WindowStyle Hidden '{PROBE}' -ArgumentList '\"{ledger}\"', '{id}', 0, 0"
+                "Start-Process -WindowStyle Hidden '{PROBE}' -ArgumentList '{id}', 0, 0, '\"{ledger}\"'"
             )
         };
         let from_another = start("detached").replace('\'', "''");
@@ -433,6 +448,39 @@ async fn what_a_command_has_started_goes_on_with_it() {
         helpers.iter().all(|id| ledger[*id] == (1, 1))
     });
     assert_eq!(rig.ledger()["main"], (1, 0));
+}
+
+/// Otherwise, each change would make the next builds slow, and those that are just running would fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn build_servers_go_on_in_the_next_version() {
+    let rig = Rig::supervised();
+    let variables = [(REAL_TOOLS, "1")];
+    let listed = rig.sepulkit(&["list"]).envs(variables).output().unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let mut client = rig.client().await;
+    client.until("the host", |it| it.mirror.host.clone()).await;
+    let talk = client.new_session(&rig).await;
+    let build = json!({ "command": rig.start_build_server("server") });
+    let steps = prompt("Build it", &[call("shell", build), say("It's built.")]);
+    client.prompt(&talk, "build", &steps).await.unwrap();
+    let question = client.question(&talk).await;
+    client.answer(&talk, &question, true, None).await.unwrap();
+    client.end_of(&talk, "build").await;
+    rig.command("server").await;
+
+    let ask = json!({ "channel": talk.session });
+    let found = client.client.request::<BuildServers>(BUILD_SERVERS, &ask);
+    let before = found.await.unwrap();
+    assert_eq!(before.servers.len(), 1);
+    assert_eq!(before.servers[0].name, "VBCSCompiler");
+    for name in ["second", "third"] {
+        rig.add_version(name, Flavour::Good);
+        let id = client.want(name, None).await;
+        assert_eq!(client.end(id).await.problem, None);
+        client.settles(name).await;
+        let found = client.client.request::<BuildServers>(BUILD_SERVERS, &ask);
+        assert_eq!(found.await.unwrap(), before, "the same one is still there");
+    }
 }
 
 /// The disk is busy, or a backup has the file of the session for a moment. What has run in there for hours
@@ -525,7 +573,7 @@ async fn what_a_bad_version_has_taken_over_ends_with_it() {
     for (flavour, has_taken_it) in flavours {
         println!("{flavour:?}");
         let rig = Rig::supervised();
-        let mut client = start(&rig).await;
+        let mut client = start_with(&rig, &WATCHED).await;
         let talk = client.new_session(&rig).await;
         rig.hold("film");
         let film = call("run", json!({ "id": "film", "background": "task" }));
@@ -776,10 +824,7 @@ async fn users_can_go_back_early_and_lose_nothing() {
     let rig = Rig::supervised();
     rig.add_version("second", Flavour::Good);
     let variables = [(PATIENCE, "1000"), (PROOF, "300000")];
-    let listed = rig.sepulkit(&["list"]).envs(variables).output().unwrap();
-    assert!(listed.status.success(), "{listed:?}");
-    let mut client = rig.client().await;
-    client.until("the host", |it| it.mirror.host.clone()).await;
+    let mut client = start_with(&rig, &variables).await;
 
     // This one moves there and back.
     let other = client.new_session(&rig).await;
@@ -1046,6 +1091,12 @@ async fn sepulkit_handover_builds_the_next_version() {
     let words = words(&output);
     assert!(words.contains("can't be built"), "{words}");
     assert!(words.contains("cannot find value `oops`"), "{words}");
+    fs::write(code.folder.join("Cargo.toml"), "<<<<<<< HEAD\n").unwrap();
+    let output = code.handover(&rig, &["--anyway"]).output().unwrap();
+    assert!(!output.status.success());
+    let words = self::words(&output);
+    assert!(words.contains("can't read the code"), "{words}");
+    assert!(words.contains("<<<<<<< HEAD"), "{words}");
     let turn = client.ask(&talk, "Still there?").await;
     assert!(is_complete(&turn));
     client.runs("A calendar").await;

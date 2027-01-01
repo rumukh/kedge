@@ -14,7 +14,7 @@ use serde_json::{
 };
 
 use super::{
-    Api, Bill, Input, Progress, ReadReply, Sorted, Transformation, check_thoughts,
+    Api, Bill, Input, Progress, ReadReply, Sorted,
     effort::{Change, Efforts},
     half_known,
     history::{Entry, File, Piece, entries, note},
@@ -23,6 +23,7 @@ use super::{
     object, parse,
     parts::Parts,
     sealed_tokens,
+    thoughts::{Thoughts, Transformation},
 };
 use crate::error::Complaint;
 
@@ -381,7 +382,7 @@ struct Counters {
 pub(super) struct Reader {
     model: String,
     tools: Arc<[ToolSpec]>,
-    strict: bool,
+    thoughts: Thoughts,
     /// See [`Model::keeps_thoughts`](crate::Model::keeps_thoughts).
     keeps_thoughts: bool,
     blocks: BTreeMap<usize, OpenBlock>,
@@ -416,11 +417,16 @@ impl OpenBlock {
 }
 
 impl Reader {
-    pub fn new(model: String, tools: Arc<[ToolSpec]>, strict: bool, keeps_thoughts: bool) -> Self {
+    pub fn new(
+        model: String,
+        tools: Arc<[ToolSpec]>,
+        thoughts: Thoughts,
+        keeps_thoughts: bool,
+    ) -> Self {
         Self {
             model,
             tools,
-            strict,
+            thoughts,
             keeps_thoughts,
             blocks: BTreeMap::new(),
             complete: 0,
@@ -566,12 +572,12 @@ impl ReadReply for Reader {
         let event: Event = parse(data)?;
         self.cost = event.copilot_usage.map(|bill| bill.cost()).or(self.cost);
         self.count(event.usage);
-        check_thoughts(&event.input_transformations, self.strict)?;
+        self.thoughts.check(&event.input_transformations)?;
         match event.r#type.as_str() {
             "message_start" => {
                 if let Some(start) = event.message {
                     self.count(start.usage);
-                    check_thoughts(&start.input_transformations, self.strict)?;
+                    self.thoughts.check(&start.input_transformations)?;
                 }
             }
             "content_block_start" => {

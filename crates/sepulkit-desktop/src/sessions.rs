@@ -6,6 +6,7 @@
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
+    sync::Arc,
 };
 
 use ahp_types::{
@@ -19,6 +20,7 @@ use sepulkit_link::extension::{self, ImportExtra, SessionExtra};
 use crate::{
     folder::{Folder, Paths},
     key::{HostId, SessionKey},
+    mentions::Place,
     words::Period,
 };
 
@@ -469,6 +471,13 @@ pub struct Wish {
     pub open_runs: HashSet<String>,
 }
 
+impl Wish {
+    /// Whether the user wants to see sessions like this one.
+    pub fn fits(&self, entry: &Entry) -> bool {
+        self.only.is_none_or(|only| only.fits(entry))
+    }
+}
+
 /// The user doesn't want to see any others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Only {
@@ -519,6 +528,19 @@ pub enum Row {
         /// How many rows that is.
         count: usize,
     },
+    /// The next part of the list begins, and this is above it. This row and everything below is from
+    /// [`Mentions`](crate::mentions::Mentions).
+    Said(&'static str),
+    /// The session in which somebody has said it. The next row says what it was.
+    Talk(SessionKey, Arc<Place>),
+    Place(SessionKey, Arc<Place>),
+    /// Somebody has said it elsewhere, too.
+    Missing {
+        /// In so many other conversations. That's too many to show them.
+        rest: usize,
+        /// How many others the host still has to read.
+        left: usize,
+    },
 }
 
 /// Sessions that an automation has made for its runs, and in which the user hasn't done anything. They'd all look
@@ -541,9 +563,13 @@ impl Row {
     /// The session that the keys lead to here. Above open runs, that's none, because each of them has a row.
     pub fn target(&self) -> Option<&SessionKey> {
         match self {
-            Self::Session(key) | Self::Run(key) => Some(key),
+            Self::Session(key) | Self::Run(key) | Self::Place(key, _) => Some(key),
             Self::Runs(runs) => (!runs.is_open).then_some(&runs.first),
-            Self::Head { .. } | Self::More { .. } => None,
+            Self::Head { .. }
+            | Self::More { .. }
+            | Self::Said(_)
+            | Self::Talk(..)
+            | Self::Missing { .. } => None,
         }
     }
 
@@ -551,6 +577,9 @@ impl Row {
     pub fn is_of(&self, session: &SessionKey) -> bool {
         match self {
             Self::Runs(runs) => !runs.is_open && runs.all.contains(session),
+            // The one above it is enough.
+            Self::Place(..) => false,
+            Self::Talk(key, _) => key == session,
             row => row.target() == Some(session),
         }
     }
@@ -570,8 +599,7 @@ pub fn arrange<'a>(entries: impl Iterator<Item = &'a Entry>, wish: &Wish, now: &
     let is_wanted = |entry: &&Entry| {
         // Somebody who searches wants to find it, wherever it is.
         let is_there = is_searching || wish.shows_archived == entry.is_archived || entry.is_busy();
-        let fits = wish.only.is_none_or(|only| only.fits(entry));
-        is_there && fits && words.iter().all(|word| entry.words.contains(word))
+        is_there && wish.fits(entry) && words.iter().all(|word| entry.words.contains(word))
     };
     let mut entries: Vec<&Entry> = entries.filter(is_wanted).collect();
     entries.sort_by(|a, b| {
@@ -812,6 +840,7 @@ mod tests {
             }
             Row::Run(key) => format!("- {}", key.id()),
             Row::More { count, .. } => format!("+{count}"),
+            row => panic!("{row:?} doesn't come from here"),
         })
         .collect()
     }

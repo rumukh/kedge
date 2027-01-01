@@ -118,11 +118,34 @@ pub(super) struct Finding {
     opened: Vec<Key>,
     /// Nobody knows yet whether the current hit is really visible.
     is_unsure: bool,
-    /// What's marked in the rows on the screen.
-    marks: RefCell<HashMap<Key, (Arc<Content>, Ranges)>>,
+    marks: Marks,
 }
 
 pub(super) type Ranges = Rc<[Range<usize>]>;
+
+/// What's marked in the rows on the screen.
+#[derive(Default)]
+pub(super) struct Marks(RefCell<HashMap<Key, (Arc<Content>, Ranges)>>);
+
+impl Marks {
+    /// `find` only gets to work if the row is new or different.
+    pub fn of(&self, row: &Row, find: impl FnOnce() -> Vec<Range<usize>>) -> Ranges {
+        let mut marks = self.0.borrow_mut();
+        let known = marks.get(&row.key);
+        let known = known.filter(|(content, _)| Arc::ptr_eq(content, &row.content));
+        if let Some((_, ranges)) = known {
+            return ranges.clone();
+        }
+        let ranges: Ranges = find().into();
+        marks.insert(row.key, (row.content.clone(), ranges.clone()));
+        ranges
+    }
+
+    /// Only these rows are still on the screen.
+    pub fn keep(&self, is_there: impl Fn(Key) -> bool) {
+        self.0.borrow_mut().retain(|key, _| is_there(*key));
+    }
+}
 
 impl Drop for Finding {
     fn drop(&mut self) {
@@ -155,7 +178,7 @@ impl Finding {
             is_late: false,
             opened: Vec::new(),
             is_unsure: false,
-            marks: RefCell::default(),
+            marks: Marks::default(),
         }
     }
 
@@ -164,17 +187,8 @@ impl Finding {
         let Some(query) = self.search.query() else {
             return Default::default();
         };
-        let mut marks = self.marks.borrow_mut();
-        let known = marks.get(&row.key);
-        let known = known.filter(|(content, _)| Arc::ptr_eq(content, &row.content));
-        let ranges = match known {
-            Some((_, ranges)) => ranges.clone(),
-            None => {
-                let ranges: Ranges = query.places(&row.content, MOST_MARKS).into();
-                marks.insert(row.key, (row.content.clone(), ranges.clone()));
-                ranges
-            }
-        };
+        let find = || query.places(&row.content, MOST_MARKS);
+        let ranges = self.marks.of(row, find);
         let current = self.search.current().filter(|hit| hit.key == row.key);
         let current = current.filter(|hit| query.is_at(&row.content, &hit.at));
         (ranges, current.map(|hit| hit.at.clone()))
@@ -187,7 +201,7 @@ impl Finding {
 
     /// Only these rows are still on the screen.
     pub fn keep(&self, is_there: impl Fn(Key) -> bool) {
-        self.marks.borrow_mut().retain(|key, _| is_there(*key));
+        self.marks.keep(is_there);
     }
 
     /// For a long chat, freeing it takes a while.
@@ -215,9 +229,10 @@ impl Transcript {
         self.find_from(Start::Here, text, cx);
     }
 
-    /// Looks for what's selected if that's visible and in one line. Returns the text.
+    /// Looks for what's selected if that's visible and in one line, or else for what has led the user here, see
+    /// [`Self::go_to_mention`]. Returns the text.
     pub fn find_selected(&mut self, cx: &mut Context<Self>) -> Option<String> {
-        let (row, place, text) = self.selected_line()?;
+        let (row, place, text) = self.selected_line().or_else(|| self.mentioned_word())?;
         self.scroll.find(row)?;
         self.find_from(Start::At(place), &text, cx);
         Some(text)
@@ -257,6 +272,7 @@ impl Transcript {
     fn find_from(&mut self, start: Start, text: &str, cx: &mut Context<Self>) {
         let (position, moves) = (self.position(), self.scroll.moves());
         let first = self.first_place();
+        self.mentioned = None;
         let finding = &mut self.finding;
         let finding = finding.get_or_insert_with(|| Box::new(Finding::new()));
         let had_query = finding.search.query().is_some();
@@ -278,7 +294,7 @@ impl Transcript {
         finding.is_over.store(true, Ordering::Relaxed);
         finding.is_read = false;
         finding.is_waiting = false;
-        finding.marks.get_mut().clear();
+        finding.marks = Marks::default();
         if !had_query || finding.moves != moves || !is_here {
             // It goes on from where the user is now.
             finding.search.start_at(selected.or(first));
@@ -689,13 +705,14 @@ impl Transcript {
     /// there.
     pub(super) fn check_hit(&mut self, window: &Window, cx: &mut Context<Self>) {
         let moves = self.scroll.moves();
-        let Some(finding) = &mut self.finding else {
-            return;
+        let (is_unsure, then, hit) = match (&mut self.finding, &mut self.mentioned) {
+            (Some(it), _) => (&mut it.is_unsure, it.moves, it.search.current().cloned()),
+            (None, Some(it)) => (&mut it.is_unsure, it.moves, Some(it.hit.clone())),
+            (None, None) => return,
         };
-        if !std::mem::take(&mut finding.is_unsure) || finding.moves != moves {
+        if !std::mem::take(is_unsure) || then != moves {
             return;
         }
-        let hit = finding.search.current().cloned();
         let beyond = hit.and_then(|hit| self.beyond(&hit)).unwrap_or_default();
         if beyond != Pixels::ZERO {
             // Nothing may change while it's being drawn.
@@ -714,7 +731,7 @@ impl Transcript {
 }
 
 /// About how much of a row is above a place in its text, from 0 to 1.
-fn share_above(content: &Content, at: usize) -> f32 {
+pub(super) fn share_above(content: &Content, at: usize) -> f32 {
     let share = |part: usize, all: usize| part as f32 / all.max(1) as f32;
     // Lines of code usually have the same height.
     if let [(_, text)] = &texts(content)[..] {

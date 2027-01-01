@@ -89,14 +89,14 @@ impl Listed {
 
 /// Tells whether a log has changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Stamp {
+pub struct Stamp {
     /// In bytes.
-    pub size: u64,
-    pub modified: Timestamp,
+    pub(crate) size: u64,
+    pub(crate) modified: Timestamp,
 }
 
 impl Stamp {
-    pub fn of(place: &Path) -> io::Result<Self> {
+    pub(crate) fn of(place: &Path) -> io::Result<Self> {
         let log = fs::metadata(place.join(LOG))?;
         Ok(Self {
             size: log.len(),

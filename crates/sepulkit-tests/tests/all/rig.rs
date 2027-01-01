@@ -37,7 +37,7 @@ use sepulkit_link::{
     extension::{self, Dispatched, SessionExtra},
     mirror::Mirror,
     pipe,
-    place::Place,
+    place::{DATA, PROGRAMS, Place},
 };
 #[cfg(windows)]
 use sepulkit_supervisor::platform::registry::OTHER_LISTS;
@@ -47,10 +47,10 @@ use sepulkit_supervisor::{
     version::{Manifest, Versions, program},
 };
 use sepulkit_tests::{
-    CLIENT_LOGS, COPILOT, Flavour, PROOF,
+    BLOCKS, CLIENT_LOGS, CLOCK, COPILOT, Flavour, PROOF,
     hosts::{self, Hosts},
     ledger,
-    script::{CACHE_PRICES, Request},
+    script::{CACHE_PRICES, COUNTS, CRASH, FEWER, LATE, Request, SHORT_CACHE},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -75,6 +75,24 @@ pub const SUPERVISOR: &str = env!("CARGO_BIN_EXE_sepulkit-test-supervisor");
 
 /// Nothing in these tests takes this long, unless something is broken or the computer is busy.
 pub const PATIENCE: Duration = Duration::from_secs(180);
+
+/// What the tests and their own programs put into Sepulkit's folder.
+const OF_TESTS: [&str; 14] = [
+    BLOCKS,
+    CACHE_PRICES,
+    CLOCK,
+    COUNTS,
+    CRASH,
+    FEWER,
+    LATE,
+    SHORT_CACHE,
+    hosts::NUMBERS,
+    "alive",
+    "crash",
+    "ledger.txt",
+    "requests.jsonl",
+    "searching",
+];
 
 pub struct Rig {
     pub place: Place,
@@ -105,6 +123,8 @@ impl Rig {
         // A host waits for the disk at each step, so this shouldn't be a slow one.
         let folder = env::var_os("SEPULKIT_TEST_FOLDER");
         let folder = folder.unwrap_or_else(|| env!("CARGO_TARGET_TMPDIR").into());
+        // On Windows, `CARGO_TARGET_DIR` may have slashes, and tests compare paths with those of Sepulkit.
+        let folder: PathBuf = Path::new(&folder).components().collect();
         let folder = tempfile::tempdir_in(folder).unwrap();
         // A repository of its own, or the one of Sepulkit would count.
         fs::create_dir_all(folder.path().join("project/.git")).unwrap();
@@ -398,7 +418,7 @@ impl Rig {
 
     /// Like the first program of the day: with a supervisor if there should be one, which then starts
     /// the host.
-    #[allow(dead_code, reason = "only the endurance test needs it")]
+    #[allow(dead_code, reason = "the tests of the window don't need it")]
     pub fn start_with(&self, variables: &[(&str, &str)]) {
         if !self.is_supervised {
             return self.start_host_with(variables);
@@ -413,12 +433,29 @@ impl Rig {
         self.start_host_with(&[]);
     }
 
+    /// Waits until it's ready. Otherwise, a client could be faster and start one without these variables.
     pub fn start_host_with(&self, variables: &[(&str, &str)]) {
         let mut command = self.command_for(HOST);
         command.envs(variables.iter().copied());
         command.stdout(Stdio::null()).stderr(Stdio::inherit());
-        let before = self.host().replace(command.spawn().unwrap());
+        let host = command.spawn().unwrap();
+        let process = format!(" process={} ", host.id());
+        let before = self.host().replace(host);
         assert!(before.is_none(), "there's already a host");
+        if variables.is_empty() {
+            return;
+        }
+        let is_ready = || {
+            let log = self.log();
+            let mut lines = log.lines();
+            lines.any(|line| line.contains("the host is ready") && line.contains(&process))
+        };
+        let has_ended = || {
+            let mut host = self.host();
+            host.as_mut()
+                .is_none_or(|host| host.try_wait().unwrap().is_some())
+        };
+        wait_until("the host", || is_ready() || has_ended());
     }
 
     /// The same on another computer, which is a network namespace.
@@ -432,12 +469,15 @@ impl Rig {
         assert!(before.is_none(), "there's already a host");
     }
 
-    /// Ends it without a warning, like a crash or a power failure.
+    /// Ends it without a warning, like a crash or a power failure. All commands from its shell end with it, but somebody has
+    /// to notice first, so this waits for that.
     pub fn kill_host(&self) {
         let mut host = self.host().take().expect("a host");
         host.kill().unwrap();
         host.wait().unwrap();
         hosts::tidy_up_after(&host);
+        let ledger = self.ledger_file();
+        wait_until("the end of its commands", || !ledger::is_any_alive(&ledger));
     }
 
     /// Whether its host still runs.
@@ -478,6 +518,11 @@ impl Rig {
         self.folder.path().join("project")
     }
 
+    /// Where the programs of a test leave files for each other. Sepulkit's own folder is next to them.
+    pub fn marks(&self) -> &Path {
+        self.folder.path()
+    }
+
     /// Makes that folder a repository of Git, with a commit of everything in there.
     pub fn commit_project(&self) {
         let steps = [
@@ -507,7 +552,11 @@ impl Rig {
 
     /// What commands have really done.
     pub fn ledger(&self) -> BTreeMap<String, (u32, u32)> {
-        ledger::read(&self.place.folder.join("ledger.txt"))
+        ledger::read(&self.ledger_file())
+    }
+
+    fn ledger_file(&self) -> PathBuf {
+        self.place.folder.join("ledger.txt")
     }
 
     /// Waits until this command runs.
@@ -531,6 +580,36 @@ impl Rig {
 
     pub fn release(&self, id: &str) {
         fs::remove_file(self.place.folder.join(format!("{id}.hold"))).unwrap();
+    }
+
+    /// A command that starts something that looks like the server of a compiler, and returns without it. It does
+    /// nothing until somebody ends it.
+    pub fn start_build_server(&self, id: &str) -> String {
+        const TIME: u32 = 600_000;
+        let server = program::path(&self.place.folder, "VBCSCompiler");
+        if !server.exists() {
+            #[cfg(windows)]
+            fs::copy(PROBE, &server).unwrap();
+            // If this process wrote it, one that another test starts right now would have it open, too, and then
+            // nobody could run it.
+            #[cfg(unix)]
+            assert!(
+                Command::new("cp")
+                    .args([PROBE.as_ref(), &*server])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let (server, ledger) = (server.display(), self.place.folder.join("ledger.txt"));
+        let (ledger, argument) = (ledger.display(), "-pipename:x");
+        match cfg!(windows) {
+            true => format!(
+                "Start-Process -WindowStyle Hidden '{server}' -ArgumentList '{id}', {TIME}, 0, '\"{ledger}\"', \
+                 '{argument}'"
+            ),
+            false => format!("('{server}' {id} {TIME} 0 '{ledger}' {argument} > /dev/null 2>&1 &)"),
+        }
     }
 
     /// What the model was asked.
@@ -594,6 +673,19 @@ impl Rig {
         let log = self.client_logs.join(format!("{client}.log"));
         fs::read_to_string(log).unwrap_or_default()
     }
+
+    /// What Sepulkit has written into its folder without having it in one of its lists. Agents could change
+    /// that without a question, and it would still be there after `sepulkit uninstall`.
+    fn unlisted(&self) -> Vec<String> {
+        let entries = fs::read_dir(&self.place.folder).into_iter().flatten();
+        let names = entries.flatten().map(|entry| entry.file_name());
+        let names = names.map(|name| name.to_string_lossy().into_owned());
+        let is_known = |name: &str| {
+            let is_of_test = OF_TESTS.contains(&name) || name.ends_with(".hold");
+            is_of_test || PROGRAMS.iter().chain(&DATA).any(|own| own.is(name))
+        };
+        names.filter(|name| !is_known(name)).collect()
+    }
 }
 
 /// Waits until a client has ended, but not forever. Then it's killed, and the error says what was
@@ -651,6 +743,11 @@ impl Drop for Rig {
                 println!("----- the supervisor's log -----\n{log}");
             }
         } else {
+            let unlisted = self.unlisted();
+            assert!(
+                unlisted.is_empty(),
+                "these belong to PROGRAMS or DATA in `sepulkit_link::place`: {unlisted:?}"
+            );
             #[cfg(windows)]
             {
                 check_the_real_ones(self.folder.path());

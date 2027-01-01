@@ -54,6 +54,10 @@ impl Host for Nobody {
         Box::pin(pending())
     }
 
+    fn request_now(&self, _: &'static str, _: Value) -> BoxFuture<'static, Result<Value, Failure>> {
+        Box::pin(pending())
+    }
+
     fn subscribe(&self, _: Uri) -> BoxFuture<'static, Result<(), Failure>> {
         Box::pin(pending())
     }

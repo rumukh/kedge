@@ -41,7 +41,8 @@ impl Listener {
     }
 }
 
-/// Fails with `NotFound` or `ConnectionRefused` if there's no host, also if it dies in this moment.
+/// Fails with `NotFound` or `ConnectionRefused` if there's no host, also if it dies in this moment, and on Windows with
+/// `TimedOut` if it's there but lets nobody in.
 pub async fn connect(pipe: &Path) -> io::Result<Stream> {
     system::connect(pipe).await
 }
@@ -360,6 +361,10 @@ pub(crate) mod system {
     /// A host that lets nobody in for this long is stuck.
     const LONGEST_BUSY: Duration = Duration::from_secs(5);
 
+    /// How long to wait before the next try. Mostly, it only takes a moment.
+    const SHORTEST_PAUSE: Duration = Duration::from_millis(2);
+    const LONGEST_PAUSE: Duration = Duration::from_millis(20);
+
     /// If the pipe of a dead host is still there after this time, it's from another program.
     const LONGEST_CLEANUP: Duration = Duration::from_secs(10);
 
@@ -436,11 +441,12 @@ pub(crate) mod system {
                     return Ok(pipe);
                 }
                 // The host is there, but someone else was faster.
-                Err(error)
-                    if error.raw_os_error() == Some(ERROR_PIPE_BUSY)
-                        && start.elapsed() < LONGEST_BUSY =>
-                {
-                    sleep(Duration::from_millis(2)).await;
+                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    if start.elapsed() > LONGEST_BUSY {
+                        let problem = "it lets nobody in";
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, problem));
+                    }
+                    sleep((start.elapsed() / 8).clamp(SHORTEST_PAUSE, LONGEST_PAUSE)).await;
                 }
                 Err(error) => return Err(error),
             }

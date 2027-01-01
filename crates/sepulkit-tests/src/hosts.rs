@@ -11,7 +11,7 @@ use std::{
 /// Every host of a test writes its number into this file, inside the folder for the data, and when
 /// it was started. Windows soon gives the number to another process, and that can be a host of the
 /// test beside it. Clients do the same in the folder for their logs.
-const NUMBERS: &str = "hosts.txt";
+pub const NUMBERS: &str = "hosts.txt";
 
 pub fn write_down(folder: &Path) -> io::Result<()> {
     let mut options = OpenOptions::new();
@@ -257,13 +257,5 @@ mod tests {
         fs::write(folder.path().join(NUMBERS), line).unwrap();
         let program = std::env::current_exe().unwrap();
         assert_eq!(Hosts::default().kill_all(folder.path(), &program), 0);
-    }
-
-    /// After all other tests. Before we had this, 700 of them came together in three days.
-    #[test]
-    #[ignore = "on a computer where somebody works, they can be from anything"]
-    fn nothing_sleeps_that_nobody_can_wake_up() {
-        let orphans = sepulkit_contain::sleepers::orphans().unwrap();
-        assert!(orphans.is_empty(), "{orphans:#?}");
     }
 }

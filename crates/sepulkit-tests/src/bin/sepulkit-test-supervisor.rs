@@ -6,15 +6,18 @@ use sepulkit_supervisor::{
     machine::Limits,
     run::{self, Options},
 };
-use sepulkit_tests::{PROOF, needs_a_folder};
+use sepulkit_tests::{PROBATION, PROOF, needs_a_folder};
 
 fn main() -> ExitCode {
     needs_a_folder();
-    let proof = std::env::var(PROOF).ok();
-    let proof = proof.map_or(20_000, |proof| proof.parse().expect("a number"));
+    let given = |name: &str, usual: u64| {
+        let time = std::env::var(name).ok();
+        let time = time.map_or(usual, |time| time.parse().expect("a number"));
+        Duration::from_millis(time)
+    };
     let limits = Limits {
-        probation: Duration::from_millis(500),
-        proof: Duration::from_millis(proof),
+        probation: given(PROBATION, 500),
+        proof: given(PROOF, 20_000),
         // Some tests kill one host after the other.
         longest_pause: Duration::from_millis(500),
         ..Limits::default()

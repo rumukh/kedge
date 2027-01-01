@@ -12,6 +12,7 @@
 //! | [`Resume`] in the parameters of `reconnect` | A restarted host doesn't know how much of a chat its client wanted. It would send thousands of turns |
 //! | [`DISPATCH`] | `dispatchAction` has no answer. After a lost connection, nobody knows whether a prompt arrived |
 //! | [`FIND_FILES`] | The files for `@` in a prompt. AHP's `completions` can't say that there's more to come |
+//! | [`FIND_TEXT`] | What was said in all conversations. AHP only has the list of sessions, and a client would have to load all of them |
 //! | [`ADD_FILE`] | A file from the client's device for the agent. With AHP's `resourceWrite`, a client would have to know a good place for it |
 //! | [`FIND_CALLS`] | A chat only has the calls of the turns that a client has loaded. This finds each one in a session, also by the end of its ID |
 //! | [`READ_IMAGE`] | An image in the size that a client needs. `resourceRead` always has all of it, and a screenshot can take seconds on a slow line |
@@ -19,6 +20,7 @@
 //! | [`ALLOW_ALL`] | AHP only knows an answer to each single question, not that a session needn't ask any |
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
 //! | [`STOP_BACKGROUND`] and [`READ_BACKGROUND`] | In AHP, a chat says what goes on in the background. But nobody can stop it, or look at it without a terminal |
+//! | [`BUILD_SERVERS`] | Servers of build tools stay after the commands that have started them. AHP doesn't know anything like that |
 //! | [`GIVE_WORK`], and [`NewSession`] in the parameters of `createSession` | An agent can start another one or send it a prompt, and that one can do the same. Nothing says where that ends |
 //! | [`HOST`], a channel | Signing in through the host, and the folders the user trusts |
 //! | [`IMPORT`] | Sessions of other programs are looked for now and then. This looks now |
@@ -259,6 +261,85 @@ pub struct FoundFile {
     pub is_folder: bool,
 }
 
+/// A request with [`FindText`], answered with [`FoundText`]. It's for what was said in all conversations, also
+/// in those of other programs that nobody has imported: prompts, answers, and what the user has said to a
+/// call. What an agent thinks and what its calls return isn't there.
+///
+/// The host looks for what's new each time, and the first time, it has to read everything. So the answer has
+/// what's known after a moment. If that isn't complete, ask the same again. With another question, the last
+/// one gets an empty answer at once, because nobody needs it any more.
+pub const FIND_TEXT: &str = "x-sepulkit/findText";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindText {
+    /// A session, or [`HOST`] for all of them.
+    pub channel: Uri,
+    /// Some words. All of them have to be in the same prompt or answer, in any order, and each can be a part
+    /// of a longer one. Those `"in quotes"` have to follow each other.
+    pub text: String,
+    /// How many sessions to return at most.
+    pub most: u32,
+    /// The same for the places in each of them.
+    pub places: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundText {
+    /// Those where the user has said it come first, and those where only a sub-agent has said it last. Among
+    /// those that are alike, it's the one where somebody has said it last.
+    pub sessions: Vec<FoundSession>,
+    /// How many others there are.
+    pub more: u32,
+    /// If not, something may be missing.
+    pub is_complete: bool,
+    /// How many sessions the host still has to read, as far as it knows that.
+    pub left: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundSession {
+    pub session: Uri,
+    /// The newest ones first, and those of sub-agents last. But if the user has said it and this was about all
+    /// sessions, their newest place comes before all others.
+    pub places: Vec<FoundPlace>,
+    /// How many places there are, also those that aren't among these.
+    pub count: u32,
+}
+
+/// A prompt or a text of an answer that has all of the words.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundPlace {
+    pub chat: Uri,
+    /// The ID of the turn.
+    pub turn: String,
+    /// The ID of the part of the answer, or of the call to which the user has said it. Missing if it's the
+    /// prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    pub at: String,
+    pub by: SaidBy,
+    /// The words and what's around them, in one line.
+    pub text: String,
+    /// Where the words start and end in there, in bytes of UTF-8.
+    pub hits: Vec<(u32, u32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SaidBy {
+    User,
+    /// Whoever else has written a prompt, such as another agent or an automation.
+    Other,
+    /// The agent of the chat.
+    // Also stands for anything a newer version may add, so it has to come last.
+    #[serde(other)]
+    Agent,
+}
+
 /// A request with [`FindCalls`], answered with [`FoundCalls`]. It's for calls that have ended, also those
 /// from long before the turns that a client has.
 ///
@@ -414,6 +495,39 @@ pub struct BackgroundOutput {
     /// there's no such news. Hosts before 0.8 never say it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// A request with [`AskBuildServers`], answered with [`BuildServers`].
+///
+/// These are the servers of compilers and build tools that have stayed after the commands of agents, because the
+/// next build is faster with them. Nobody has to look after them: most of them end by themselves when there's been
+/// nothing to do for a while, and all of them end with their session. So no list of what goes on has them.
+pub const BUILD_SERVERS: &str = "x-sepulkit/buildServers";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskBuildServers {
+    /// A session, or the host for those of all sessions.
+    pub channel: Uri,
+    /// Ends them. Whoever is just using one has to start again. The answer says which ones that were.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub end: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildServers {
+    pub servers: Vec<BuildServer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildServer {
+    /// What it belongs to, such as `Gradle` or `MSBuild`. Some build tools have several.
+    pub name: String,
+    /// The number of its process.
+    pub process: u32,
+    pub started_at: String,
 }
 
 /// A request with [`GiveWork`], answered with [`FromAgent`]. An agent asks this about its own session

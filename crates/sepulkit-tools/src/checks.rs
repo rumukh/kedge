@@ -3,14 +3,14 @@
 //! What counts is a list of programs, by the words that they start with. Nobody knows all of them. So whoever uses
 //! this can say that a check has run, but never that there was none.
 
-use std::{slice, time::SystemTime};
+use std::{path::Path, slice, time::SystemTime};
 
 use sepulkit_core::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     irreversible::{Language, find_option, inner, name, words},
-    process::{Interest, Programs},
+    process::{self, Interest, Programs},
 };
 
 mod count;
@@ -368,6 +368,11 @@ const DEEPEST: usize = 8;
 
 /// Whether a program should be followed while a command runs.
 pub(crate) fn interest(line: &[String]) -> Option<Interest> {
+    // A build server is there already when the next command comes, and then nobody sees what it starts. So only
+    // whoever asks it counts. Otherwise, the same check would have two names.
+    if process::server(Path::new(line.first()?), || Some(line.to_vec())).is_some() {
+        return Some(Interest::Neither);
+    }
     match check(line) {
         Some(check) if check.is_runner => Some(Interest::Both),
         Some(_) => Some(Interest::Itself),
@@ -812,6 +817,27 @@ mod tests {
                 .collect();
             assert_eq!(of_checks, checks, "{programs:?}");
             assert_eq!(of_scripts, scripts, "{programs:?}");
+        }
+    }
+
+    /// They work for whoever asks them, also later. So only that one counts.
+    #[test]
+    fn what_works_for_others_is_no_check() {
+        for (text, expected) in [
+            (
+                "/sdk/MSBuild.exe /nologo /nodemode:8",
+                Some(Interest::Neither),
+            ),
+            (
+                "/usr/bin/dotnet /sdk/MSBuild.dll /nologo /nodemode:1 /nodeReuse:true",
+                Some(Interest::Neither),
+            ),
+            ("MSBuild.exe a.sln -m", Some(Interest::Itself)),
+            ("dotnet build", Some(Interest::Itself)),
+            ("gradlew test", Some(Interest::Both)),
+            ("dotnet run", None),
+        ] {
+            assert_eq!(interest(&line(text)), expected, "{text}");
         }
     }
 

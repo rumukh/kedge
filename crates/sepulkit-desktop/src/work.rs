@@ -34,9 +34,9 @@ use sepulkit_link::{
         Rights, STOP_PAIRING, StartPairing, StopPairing, TakenBack,
     },
     extension::{
-        self, ALLOW_ALL, AllowAll, BackgroundOutput, FindFiles, FoundFiles, HOST, ImportSessions,
-        MoveSession, ReadBackground, ReadImage, SmallerImage, StartSignIn, StillTrusted,
-        StopBackground, TrustFolder, UseModel,
+        self, ALLOW_ALL, AllowAll, BackgroundOutput, FindFiles, FoundFiles, FoundText, HOST,
+        ImportSessions, MoveSession, ReadBackground, ReadImage, SmallerImage, StartSignIn,
+        StillTrusted, StopBackground, TrustFolder, UseModel,
     },
     files,
     remote::key::DeviceId,
@@ -58,7 +58,7 @@ use crate::{
     folder::{self, Folder},
     host::Said,
     link::Link,
-    words,
+    mentions, words,
 };
 
 /// How long to wait before something is sent again that the host couldn't save.
@@ -474,6 +474,12 @@ impl Link {
             most,
         };
         self.request(extension::FIND_FILES, params).await
+    }
+
+    /// What was said in all conversations there. If that isn't complete, there may be more the next time.
+    pub async fn find_text(&self, text: &str) -> Result<FoundText, Failure> {
+        let params = mentions::params(text);
+        self.request(extension::FIND_TEXT, params).await
     }
 
     /// The names of the folders in a folder of the host.

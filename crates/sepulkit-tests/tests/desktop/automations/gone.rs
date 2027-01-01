@@ -28,7 +28,7 @@ pub const ALL: &[Test] = &[
         rig.wait_for_file("deleted");
         // Its agent may still be there for a moment.
         wait_until("the end of the folder", || fs::remove_dir(&folder).is_ok());
-        fs::write(rig.place.folder.join("removed"), "").unwrap();
+        rig.tell("removed");
         part.finish();
     }),
     ("a_command_that_fails_needs_no_other_folder", || {

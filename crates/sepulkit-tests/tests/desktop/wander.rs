@@ -47,7 +47,7 @@ use crate::{
     extensions,
     pair::{Pair, Weather, introduce},
     rig::{Rig, Talk, message, text},
-    tests::{data, draft, project, tell_the_rig},
+    tests::{draft, marks, project, tell_the_rig},
 };
 
 const SEED: &str = "SEPULKIT_SEED";
@@ -145,9 +145,10 @@ pub fn wander() {
                     automate(rig);
                 }
             }
-            let calm = folder.join("calm");
+            let marks = pair.laptop.marks();
+            let calm = marks.join("calm");
             for file in ["calm", SHOWN, EXPECTED, "agreed"] {
-                let _ = fs::remove_file(folder.join(file));
+                let _ = fs::remove_file(marks.join(file));
             }
             let scale = *dice.pick(SCALES);
             let variables = [(SEED, seed.as_ref()), (SCALE, scale.as_ref())];
@@ -406,8 +407,8 @@ fn describe_automations(place: &str, all: &AutomationState) -> Vec<String> {
 
 /// Asks the hosts themselves, and says whether the window shows the same.
 async fn compare(pair: &Pair) {
-    let folder = &pair.laptop.place.folder;
-    let Ok(shown) = fs::read_to_string(folder.join(SHOWN)) else {
+    let marks = pair.laptop.marks();
+    let Ok(shown) = fs::read_to_string(marks.join(SHOWN)) else {
         return;
     };
     let list = async |place: &str, rig: &Rig| {
@@ -456,9 +457,9 @@ async fn compare(pair: &Pair) {
         ));
     }
     let expected = expected.join("\n");
-    write(folder, EXPECTED, &expected);
+    write(marks, EXPECTED, &expected);
     if expected == shown {
-        write(folder, "agreed", "");
+        write(marks, "agreed", "");
     }
 }
 
@@ -730,7 +731,7 @@ impl Driver {
                 format!("the button {buttons} of the automations")
             }
             _ => {
-                let note = data().parent().unwrap().join("project/note.txt");
+                let note = marks().join("project/note.txt");
                 fs::write(&note, "Something").unwrap();
                 let place = self.somewhere(dice);
                 self.drop_files(&[note], |_| place);
@@ -936,10 +937,10 @@ impl Driver {
         })
         .await;
         let start = Instant::now();
-        while !data().join("agreed").exists() {
+        while !marks().join("agreed").exists() {
             let shown = self.frame_now(shown);
             if start.elapsed() > LONGEST_DOUBT {
-                let expected = fs::read_to_string(data().join(EXPECTED)).unwrap_or_default();
+                let expected = fs::read_to_string(marks().join(EXPECTED)).unwrap_or_default();
                 let only = |a: &str, b: &str| {
                     let lines = a.lines().filter(|line| !b.lines().any(|it| it == *line));
                     lines.map(str::to_owned).collect::<Vec<_>>().join("\n")
@@ -950,7 +951,7 @@ impl Driver {
                     only(&expected, &shown)
                 );
             }
-            write(&data(), SHOWN, &shown);
+            write(&marks(), SHOWN, &shown);
             self.wait(Duration::from_millis(300)).await;
         }
     }

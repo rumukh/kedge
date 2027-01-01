@@ -15,9 +15,10 @@ use gpui_kit::{
 use super::{
     Scrolled, Transcript,
     board::Pointed,
-    find::Finding,
+    find::{Finding, Ranges},
     icon::Icon,
     images,
+    mention::Mentioned,
     mouse::link_at,
     palette::{Class, Palette},
     recordings,
@@ -105,8 +106,8 @@ impl Transcript {
             }
             let ready = ready.get(&row.key).copied();
             let marks = Marks { ready, ..marks };
-            let (finding, heard) = (self.finding.as_deref(), self.heard.as_ref());
-            let state = state(placed.index, row, marks, finding, heard);
+            let searches = Searches::new(&self.finding, &self.mentioned);
+            let state = state(placed.index, row, marks, searches, self.heard.as_ref());
             let is_same = match self.views.get(&row.key) {
                 Some(view) => view.update(cx, |view, _| view.show(state)) && !is_choice,
                 None => {
@@ -132,9 +133,7 @@ impl Transcript {
         let is_there: Vec<Key> = placed.map(|row| document_rows[row.index].key).collect();
         self.views.retain(|key, _| is_there.contains(key));
         self.shared.keep(|key| is_there.contains(&key));
-        if let Some(finding) = &self.finding {
-            finding.keep(|key| is_there.contains(&key));
-        }
+        Searches::new(&self.finding, &self.mentioned).keep(|key| is_there.contains(&key));
         self.bar
             .update(bounds, self.scroll.position(), self.scroll.total());
         Layout { rows, above }
@@ -145,13 +144,13 @@ impl Transcript {
     fn measure(&mut self, window: &mut Window, cx: &mut App) -> HashMap<usize, AnyElement> {
         let marks = self.marks(window);
         let rows = self.document.rows();
+        let searches = Searches::new(&self.finding, &self.mentioned);
         let (views, shared, width) = (&mut self.views, &self.shared, self.width);
-        let (scale, finding) = (self.scale, self.finding.as_deref());
-        let heard = self.heard.as_ref();
+        let (scale, heard) = (self.scale, self.heard.as_ref());
         let mut measured = HashMap::new();
         self.scroll.lay_out(|index| {
             let row = &rows[index];
-            let state = state(index, row, marks, finding, heard);
+            let state = state(index, row, marks, searches, heard);
             let view = match views.get(&row.key) {
                 Some(view) => {
                     view.update(cx, |view, _| view.update(row, state, width));
@@ -509,19 +508,47 @@ impl Transcript {
     }
 }
 
+/// What somebody has looked for, here or in all conversations. There's only one of them.
+#[derive(Clone, Copy)]
+struct Searches<'a>(Option<&'a Finding>, Option<&'a Mentioned>);
+
+impl<'a> Searches<'a> {
+    fn new(finding: &'a Option<Box<Finding>>, mentioned: &'a Option<Box<Mentioned>>) -> Self {
+        Self(finding.as_deref(), mentioned.as_deref())
+    }
+
+    /// What has to be marked in a row, and the place where the user is, if it's in there.
+    fn marks(self, row: &Row) -> (Ranges, Option<Range<usize>>) {
+        match self {
+            Self(Some(finding), _) => finding.marks(row),
+            Self(None, Some(mentioned)) => (mentioned.marks(row), None),
+            Self(None, None) => Default::default(),
+        }
+    }
+
+    /// Only these rows are still on the screen.
+    fn keep(self, is_there: impl Fn(Key) -> bool) {
+        match self {
+            Self(Some(finding), _) => finding.keep(is_there),
+            Self(None, Some(mentioned)) => mentioned.keep(is_there),
+            Self(None, None) => {}
+        }
+    }
+}
+
 /// What a row shows besides its content.
 fn state(
     index: usize,
     row: &Row,
     marks: Marks,
-    finding: Option<&Finding>,
+    searches: Searches,
     heard: Option<&Heard>,
 ) -> State {
     let current = marks.current.filter(|(key, _)| *key == row.key);
     let has_board = matches!(&*row.content, Content::View(view) if !view.boards.is_empty());
     let pointed = marks.pointed.filter(|pointed| pointed.row == row.key);
     let selected = marks.selected;
-    let (found, found_now) = finding.map(|it| it.marks(row)).unwrap_or_default();
+    let (found, found_now) = searches.marks(row);
     State {
         found,
         found_now,

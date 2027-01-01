@@ -220,6 +220,7 @@ impl Talk {
             system: format!("You are a test agent.\n{THIS_SESSION}\n- Folder: a\n").into(),
             tools: Arc::new([]),
             history: self.history.clone(),
+            started_with: 0,
             cache_key: "a-session".into(),
             max_output_tokens: None,
             once: false,

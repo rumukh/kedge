@@ -53,12 +53,13 @@ pub enum Own {
 }
 
 /// What the programs need. If all of it is gone, the next installation brings it back.
-pub const PROGRAMS: [Own; 14] = [
+pub const PROGRAMS: [Own; 15] = [
     Own::Folder("bin"),
     Own::Folder(CHANGES),
     Own::Folder("copilot/runtime"),
     Own::Folder(HOST_FOLDER),
     Own::File("host.sock"),
+    Own::File("host.sock-desktop"),
     Own::File("host.sock-next"),
     Own::File("host.sock-supervisor"),
     Own::File(LOCK),
@@ -71,7 +72,7 @@ pub const PROGRAMS: [Own; 14] = [
 ];
 
 /// What belongs to the user: everything they've done, wanted and allowed.
-pub const DATA: [Own; 23] = [
+pub const DATA: [Own; 24] = [
     Own::Content("automations.json"),
     Own::Folder("blobs"),
     Own::Folder("branches"),
@@ -88,6 +89,7 @@ pub const DATA: [Own; 23] = [
     Own::Content("index.db"),
     Own::Folder("looks"),
     Own::Content("remote-hosts.json"),
+    Own::Content("said.db"),
     Own::Folder(SAVED),
     Own::Folder("scratch"),
     Own::Folder("sessions"),

@@ -12,6 +12,8 @@
 //! of a program inherit. To see it, we have to read a little of another process's memory. Virus
 //! scanners keep an eye on that, so it only happens to the strays themselves, and to new processes
 //! outside of the job that have lost their parent. If a scanner forbids it, only those can get away.
+//!
+//! When a command is over, [servers of build tools](super::left) can stay in there.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -22,7 +24,7 @@ use std::{
         ffi::OsStringExt,
         io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     },
-    path::{Path, PathBuf},
+    path::PathBuf,
     ptr::{null, null_mut},
     sync::{
         OnceLock,
@@ -34,9 +36,14 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use windows_sys::{
-    Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation},
+    Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
+    },
     Win32::{
-        Foundation::{FILETIME, HANDLE, NTSTATUS, STATUS_PENDING, STATUS_SUCCESS, WAIT_TIMEOUT},
+        Foundation::{
+            FILETIME, HANDLE, NTSTATUS, STATUS_PENDING, STATUS_SUCCESS, UNICODE_STRING,
+            WAIT_TIMEOUT,
+        },
         System::{
             Diagnostics::Debug::ReadProcessMemory,
             JobObjects::{
@@ -59,18 +66,21 @@ use windows_sys::{
 };
 
 use super::{
-    PATIENCE, Variables, check, own,
+    super::{AboutCalls, Interests, Programs},
+    PATIENCE, Variables, check,
+    left::{Left, end_one, is_server},
+    own,
     programs::{self, Before, Watched},
+    words,
 };
-use crate::process::{Interests, Programs};
 
 /// The name of that variable.
 pub const MARK: &str = "SEPULKIT_SHELL";
 
 /// What it takes to find out who a process is. Everybody may do that with nearly every process.
-pub(super) const LOOKING: u32 = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
-const ENDING: u32 = LOOKING | PROCESS_SET_QUOTA | PROCESS_TERMINATE;
-const READING: u32 = LOOKING | PROCESS_VM_READ;
+pub const LOOKING: u32 = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+pub const ENDING: u32 = LOOKING | PROCESS_SET_QUOTA | PROCESS_TERMINATE;
+pub const READING: u32 = LOOKING | PROCESS_VM_READ;
 
 /// How long something may take to end that a command has just told to end. Usually it's a few
 /// milliseconds.
@@ -144,6 +154,8 @@ struct Stray {
     /// Ends the process and what it starts if we can't do it any more. Windows doesn't always
     /// allow that.
     job: Option<Job>,
+    /// Whether the job has servers in it that stay after the command.
+    stays: bool,
 }
 
 impl Stray {
@@ -187,6 +199,9 @@ impl Family {
         all.push(";");
         all.push(&mark);
         variables.set(MARK, all);
+        // Microsoft's C++ compiler writes debug information through a server, and all builds on this computer share
+        // the one that has this name. If it ended with our program, whoever else is using it would fail.
+        variables.set("_MSPDBSRV_ENDPOINT_", &mark);
         Ok(Family {
             job: Job::new()?,
             main: None,
@@ -326,6 +341,7 @@ impl Family {
                 process,
                 id,
                 job: job.ok(),
+                stays: false,
             });
         }
         self.strays.len() - before
@@ -359,15 +375,16 @@ impl Family {
         (is_marked || has_them).then_some(is_marked)
     }
 
-    /// The names of what this process has started and left running, and of what that has started.
+    /// The names of what this process has started and left running, and of what that has started. Without the
+    /// servers of build tools if those stay.
     ///
-    /// Others can still be there, too, such as the server of a compiler. But that was started by the
-    /// compiler, which has ended, and nobody waits for it.
-    pub fn left_running_by(&mut self, shell: usize) -> Vec<String> {
+    /// Others can still be there, too. But they were started by something that has ended, and nobody waits for
+    /// them.
+    pub fn left_running_by(&mut self, shell: usize, servers_stay: bool) -> Vec<String> {
         let start = Instant::now();
         loop {
             self.look_for_strays(true);
-            let names = self.names_below(shell);
+            let names = self.names_below(shell, servers_stay);
             if names.is_empty() || start.elapsed() > A_MOMENT {
                 return names;
             }
@@ -375,7 +392,7 @@ impl Family {
         }
     }
 
-    fn names_below(&self, process: usize) -> Vec<String> {
+    fn names_below(&self, process: usize, servers_stay: bool) -> Vec<String> {
         let mut all: Vec<_> = self
             .processes()
             .filter(is_alive)
@@ -393,6 +410,7 @@ impl Family {
             let name = name(process).filter(|name| name != "conhost");
             if let Some(name) = name
                 && parents.contains(&info.InheritedFromUniqueProcessId)
+                && !(servers_stay && is_server(process))
             {
                 parents.push(info.UniqueProcessId);
                 if !names.contains(&name) {
@@ -462,6 +480,7 @@ impl Family {
                 process: next()?,
                 id,
                 job: has_job.then(&mut *next).transpose()?.map(Job),
+                stays: false,
             });
         }
         let mut relatives = HashMap::new();
@@ -490,6 +509,57 @@ impl Family {
     /// Somebody else ends them now. The jobs stay, because the other one has them open, too.
     pub fn let_go(&mut self) {
         self.ended = Some(true);
+    }
+
+    /// The same as [`Self::end`], but the servers of build tools stay, and so does what they've started for
+    /// somebody else.
+    pub fn end_command(&mut self, about: &AboutCalls) -> (bool, Option<Left>) {
+        let start = Instant::now();
+        // As long as their parents are there.
+        self.look_for_strays(false);
+        let mut jobs = Vec::new();
+        let main_stays = self.job.has_servers();
+        if main_stays {
+            jobs.extend(self.job.same());
+        }
+        for stray in &mut self.strays {
+            let job = stray.job.as_ref().filter(|job| job.has_servers());
+            let job = job.and_then(Job::same);
+            stray.stays = job.is_some();
+            jobs.extend(job);
+        }
+        if jobs.is_empty() {
+            return (self.end(), None);
+        }
+        let left = Left::new(jobs);
+        let all_others = |family: &Self| {
+            let strays = family.strays.iter().filter(|stray| !stray.stays);
+            let jobs = strays.filter_map(|stray| stray.job.as_ref());
+            let jobs = jobs.chain((!main_stays).then_some(&family.job));
+            let mut others = left.others(about);
+            others.extend(jobs.flat_map(Job::processes));
+            others
+        };
+        self.leaving = all_others(self);
+        // See `end` for why one look isn't enough.
+        let mut empty_looks = 0;
+        while empty_looks < 2 && start.elapsed() < PATIENCE {
+            self.strays.retain(|stray| stray.stays || stray.is_alive());
+            let are_gone =
+                all_others(self).is_empty() && self.strays.iter().all(|stray| stray.stays);
+            if are_gone && self.look_for_strays(false) == 0 {
+                empty_looks += 1;
+                continue;
+            }
+            empty_looks = 0;
+            all_others(self).iter().for_each(end_one);
+            let strays = self.strays.iter().filter(|stray| !stray.stays);
+            strays.for_each(Stray::end);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let worked = empty_looks == 2;
+        self.ended = Some(worked);
+        (worked, Some(left))
     }
 
     /// Ends everything and waits for it. Returns whether that worked. If it didn't, there's no
@@ -531,7 +601,7 @@ impl Drop for Family {
     }
 }
 
-pub struct Job(OwnedHandle);
+pub struct Job(pub OwnedHandle);
 
 impl Job {
     pub fn new() -> io::Result<Job> {
@@ -563,24 +633,31 @@ impl Job {
     /// From now on, Windows sends a message to this port when a process begins or ends in here, and nobody else
     /// gets one any more. It starts with those that are there already.
     pub fn reports_to(&self, port: &OwnedHandle, key: usize) -> io::Result<()> {
-        let send = |port: HANDLE| {
-            let to = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
-                CompletionKey: key as *mut _,
-                CompletionPort: port,
-            };
-            // SAFETY: Pointer and size describe `to`, which outlives the call. The port is open or null.
-            check(unsafe {
-                SetInformationJobObject(
-                    self.0.as_raw_handle(),
-                    JobObjectAssociateCompletionPortInformation,
-                    (&raw const to).cast(),
-                    size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
-                )
-            })
+        // There can only be one.
+        self.reports_to_nobody();
+        self.send_to(port.as_raw_handle(), key)
+    }
+
+    /// Nobody gets a message any more. They only pile up in a port that nobody reads.
+    pub fn reports_to_nobody(&self) {
+        // This fails if nobody gets one now.
+        let _ = self.send_to(null_mut(), 0);
+    }
+
+    fn send_to(&self, port: HANDLE, key: usize) -> io::Result<()> {
+        let to = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+            CompletionKey: key as *mut _,
+            CompletionPort: port,
         };
-        // There can only be one. This fails if there's none yet.
-        let _ = send(null_mut());
-        send(port.as_raw_handle())
+        // SAFETY: Pointer and size describe `to`, which outlives the call. The port is open or null.
+        check(unsafe {
+            SetInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectAssociateCompletionPortInformation,
+                (&raw const to).cast(),
+                size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
+            )
+        })
     }
 
     fn has(&self, process: &OwnedHandle) -> bool {
@@ -597,7 +674,7 @@ impl Job {
     }
 
     /// Those that are in it right now. If there are very many, it's only some of them.
-    fn processes(&self) -> Vec<OwnedHandle> {
+    pub fn processes(&self) -> Vec<OwnedHandle> {
         const MOST: usize = 500;
         // The first place has two numbers: how many there are, and how many of them follow.
         let mut list = vec![0usize; 1 + MOST];
@@ -619,7 +696,18 @@ impl Job {
             .collect()
     }
 
-    fn terminate(&self) {
+    fn has_servers(&self) -> bool {
+        self.processes()
+            .iter()
+            .any(|it| is_alive(it) && is_server(it))
+    }
+
+    /// The same job. It stays as long as one of them does.
+    fn same(&self) -> Option<Job> {
+        self.0.try_clone().ok().map(Job)
+    }
+
+    pub fn terminate(&self) {
         // SAFETY: The handle is open.
         unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
     }
@@ -634,7 +722,7 @@ impl Job {
     }
 
     /// Of all processes that have ever been in it.
-    fn used(&self) -> Duration {
+    pub fn used(&self) -> Duration {
         let Some(info) = self.accounts() else {
             return Duration::ZERO;
         };
@@ -674,7 +762,7 @@ unsafe extern "system" {
     ) -> NTSTATUS;
 }
 
-pub(super) fn open(id: usize, access: u32) -> Option<OwnedHandle> {
+pub fn open(id: usize, access: u32) -> Option<OwnedHandle> {
     let id = u32::try_from(id).ok().filter(|id| *id != 0)?;
     // SAFETY: Plain numbers.
     own(unsafe { OpenProcess(access, 0, id) }).ok()
@@ -721,12 +809,12 @@ fn next_process(last: Option<&OwnedHandle>, backwards: bool) -> Option<OwnedHand
 }
 
 /// In units of 100 ns since 1601, like all times of processes.
-pub(super) fn created(process: &OwnedHandle) -> Option<u64> {
+pub fn created(process: &OwnedHandle) -> Option<u64> {
     times(process).map(|[created, _]| created)
 }
 
 /// The same for the end of one that isn't there any more.
-pub(super) fn ended(process: &OwnedHandle) -> Option<u64> {
+pub fn ended(process: &OwnedHandle) -> Option<u64> {
     times(process).map(|[_, ended]| ended)
 }
 
@@ -748,7 +836,7 @@ fn file_time(time: SystemTime) -> u64 {
 }
 
 /// The other way round.
-pub(super) fn when(time: u64) -> SystemTime {
+pub fn when(time: u64) -> SystemTime {
     let time = time.saturating_sub(FROM_1601_TO_1970);
     SystemTime::UNIX_EPOCH + Duration::from_nanos(time.saturating_mul(100))
 }
@@ -777,19 +865,24 @@ pub fn is_alive(process: &OwnedHandle) -> bool {
 }
 
 /// The name of its program, without the ending.
-fn name(process: &OwnedHandle) -> Option<String> {
+pub fn name(process: &OwnedHandle) -> Option<String> {
+    let path = path(process)?;
+    Some(path.file_stem()?.to_string_lossy().into_owned())
+}
+
+/// Where its program is.
+pub fn path(process: &OwnedHandle) -> Option<PathBuf> {
     let mut path = vec![0u16; 1024];
     let mut length = path.len() as u32;
     // SAFETY: The handle is open. Pointer and length describe `path`.
     let known = unsafe {
         QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut length)
     };
-    let path = OsString::from_wide(path.get(..length as usize).filter(|_| known != 0)?);
-    let name = Path::new(&path).file_stem()?;
-    Some(name.to_string_lossy().into_owned())
+    let path = path.get(..length as usize).filter(|_| known != 0)?;
+    Some(OsString::from_wide(path).into())
 }
 
-pub(super) fn basic_information(process: &OwnedHandle) -> Option<PROCESS_BASIC_INFORMATION> {
+pub fn basic_information(process: &OwnedHandle) -> Option<PROCESS_BASIC_INFORMATION> {
     // SAFETY: A plain C struct of numbers and pointers.
     let mut info: PROCESS_BASIC_INFORMATION = unsafe { zeroed() };
     // SAFETY: The handle is open. Pointer and size describe `info`, and the last argument may be
@@ -806,24 +899,69 @@ pub(super) fn basic_information(process: &OwnedHandle) -> Option<PROCESS_BASIC_I
     (status == STATUS_SUCCESS).then_some(info)
 }
 
+/// The program and its arguments, as it was started. Everybody may ask for that, unlike for what follows here.
+pub fn line_of(process: &OwnedHandle) -> Option<Vec<String>> {
+    // The longest line that Windows allows, with its head.
+    let mut buffer = vec![0u64; (2 * 32_768 + size_of::<UNICODE_STRING>()).div_ceil(8)];
+    let mut length = 0;
+    // SAFETY: The handle is open. Pointer and size describe `buffer`.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process.as_raw_handle(),
+            ProcessCommandLineInformation,
+            buffer.as_mut_ptr().cast(),
+            (buffer.len() * 8) as u32,
+            &mut length,
+        )
+    };
+    if status != STATUS_SUCCESS {
+        return None;
+    }
+    // SAFETY: Windows has written one of these to the start, and there's room for it.
+    let head = unsafe { buffer.as_ptr().cast::<UNICODE_STRING>().read() };
+    let units = usize::from(head.Length) / 2;
+    let start = (head.Buffer as usize).checked_sub(buffer.as_ptr() as usize)?;
+    let units = (start + 2 * units <= buffer.len() * 8 && start % 2 == 0).then_some(units)?;
+    // SAFETY: It's behind the head, in the same buffer, as the line before this has made sure.
+    let line = unsafe { std::slice::from_raw_parts(head.Buffer.cast_const(), units) };
+    Some(take_apart(&String::from_utf16_lossy(line)))
+}
+
+/// `cmd` has rules of its own. Behind `/c`, there's a whole line in quotes, and those within it aren't masked.
+fn take_apart(line: &str) -> Vec<String> {
+    let all = words(line);
+    let is_cmd = all.first().is_some_and(|program| {
+        let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
+        ["cmd", "cmd.exe"]
+            .iter()
+            .any(|cmd| name.eq_ignore_ascii_case(cmd))
+    });
+    let behind = line.to_ascii_lowercase().find(" /c ").filter(|_| is_cmd);
+    let Some(at) = behind.map(|at| at + 4) else {
+        return all;
+    };
+    let given = line[at..].trim();
+    let inside = given.strip_prefix('"').and_then(|it| it.strip_suffix('"'));
+    let inside = inside.filter(|it| it.contains('"')).unwrap_or(given);
+    [words(&line[..at]), words(inside)].concat()
+}
+
 /// What a process was started with. This place and those in there are the same in every 64-bit Windows, and
 /// debuggers and task managers use them, too.
-const PARAMETERS: usize = 0x20;
+fn parameters_of(process: &OwnedHandle, info: &PROCESS_BASIC_INFORMATION) -> Option<usize> {
+    const PARAMETERS: usize = 0x20;
+    number(process, info.PebBaseAddress as usize + PARAMETERS)
+}
 
-/// The folder in which a process was started. Virus scanners keep an eye on whoever reads the memory of others,
-/// so only ask for this if it matters.
-pub(super) fn folder_of(id: usize) -> Option<PathBuf> {
+/// The current folder of a process. Mostly, that's the one in which it was started. Virus scanners keep an eye on
+/// whoever reads the memory of others, so only ask for this if it matters.
+pub fn folder_of(id: usize) -> Option<PathBuf> {
     const FOLDER: usize = 0x38;
     let process = open(id, READING)?;
-    let info = basic_information(&process)?;
-    let number = |at: usize| {
-        let bytes = read(&process, at, size_of::<usize>())?;
-        Some(usize::from_ne_bytes(bytes.try_into().ok()?))
-    };
-    let parameters = number(info.PebBaseAddress as usize + PARAMETERS)?;
+    let at = parameters_of(&process, &basic_information(&process)?)? + FOLDER;
     // Its length in bytes comes first, and then where it is.
-    let length = number(parameters + FOLDER)? & 0xffff;
-    let text = read(&process, number(parameters + FOLDER + 8)?, length)?;
+    let length = number(&process, at)? & 0xffff;
+    let text = read(&process, number(&process, at + size_of::<usize>())?, length)?;
     let (units, _) = text.as_chunks::<2>();
     let units: Vec<u16> = units.iter().map(|it| u16::from_ne_bytes(*it)).collect();
     let text = String::from_utf16_lossy(&units);
@@ -831,19 +969,20 @@ pub(super) fn folder_of(id: usize) -> Option<PathBuf> {
 }
 
 /// The environment variables of another process.
-fn variables_of(process: &OwnedHandle, info: &PROCESS_BASIC_INFORMATION) -> Option<Vec<u8>> {
+pub fn variables_of(process: &OwnedHandle, info: &PROCESS_BASIC_INFORMATION) -> Option<Vec<u8>> {
     const VARIABLES: usize = 0x80;
     const SIZE: usize = 0x3f0;
     /// More than any real one, so that a strange process can't make us use up the memory.
     const LIMIT: usize = 1 << 20;
 
-    let number = |at: usize| {
-        let bytes = read(process, at, size_of::<usize>())?;
-        Some(usize::from_ne_bytes(bytes.try_into().ok()?))
-    };
-    let parameters = number(info.PebBaseAddress as usize + PARAMETERS)?;
-    let size = number(parameters + SIZE)?.min(LIMIT);
-    read(process, number(parameters + VARIABLES)?, size)
+    let parameters = parameters_of(process, info)?;
+    let size = number(process, parameters + SIZE)?.min(LIMIT);
+    read(process, number(process, parameters + VARIABLES)?, size)
+}
+
+fn number(process: &OwnedHandle, at: usize) -> Option<usize> {
+    let bytes = read(process, at, size_of::<usize>())?;
+    Some(usize::from_ne_bytes(bytes.try_into().ok()?))
 }
 
 fn read(process: &OwnedHandle, at: usize, size: usize) -> Option<Vec<u8>> {
@@ -874,9 +1013,46 @@ mod tests {
         process::{Child, Command, Stdio},
     };
 
-    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
 
     use super::*;
+
+    #[test]
+    fn a_line_is_divided_as_its_program_does_it() {
+        let arguments = [
+            "/nologo",
+            "a b",
+            r"c\d",
+            r#"e"f"#,
+            r"g h\",
+            r#"i\"j"#,
+            "",
+            r"f:\\bazel\\A-server.jar",
+            "-pipename:x",
+        ];
+        // It never runs.
+        let mut child = Command::new("cmd");
+        child
+            .args(arguments)
+            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+        let mut child = child.spawn().unwrap();
+        let line = line_of(&child.as_handle().try_clone_to_owned().unwrap());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(line.unwrap(), [&["cmd"][..], &arguments].concat());
+
+        let java = take_apart(r#""C:\a b\java.exe" -jar x.jar"#);
+        assert_eq!(java, [r"C:\a b\java.exe", "-jar", "x.jar"]);
+        assert_eq!(take_apart(" java  -version "), ["java", "-version"]);
+        assert!(take_apart("").is_empty());
+        // What's behind `/c` has its own quotes.
+        let batch = take_apart(r#"C:\x\CMD.EXE /d /c ""D:\a b\gradlew.bat" test "c d"""#);
+        let behind = [r"D:\a b\gradlew.bat", "test", "c d"];
+        assert_eq!(
+            batch,
+            [&[r"C:\x\CMD.EXE", "/d", "/c"][..], &behind].concat()
+        );
+    }
 
     /// It has ended, and has left another one behind.
     fn gone() -> Child {

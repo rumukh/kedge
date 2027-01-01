@@ -713,6 +713,7 @@ impl Open {
             trusted_folder: self.host.remembered.trusted_folder(&self.folder),
             state,
             shell_folder: shell.and_then(sepulkit_tools::shell_folder),
+            temporary: sepulkit_tools::temporary_folder(shell),
         }
     }
 

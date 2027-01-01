@@ -27,6 +27,7 @@ use crate::{
 mod copy;
 mod drawing;
 mod item;
+mod mention;
 mod outcome;
 mod position;
 mod prompt;
@@ -36,6 +37,7 @@ mod turn;
 pub use copy::Copies;
 pub(crate) use copy::{Copy, Piece, Source};
 pub(crate) use item::block_gap;
+pub use mention::Mention;
 pub use position::Position;
 pub use row::{
     Choice, Content, Drawn, End, Failure, Footer, Frame, Gap, Key, Line, Note, Older, Prompt,

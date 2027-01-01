@@ -69,7 +69,7 @@ It's made for Windows. On Linux and macOS, it's a preview that nobody has worked
 
 - **Your Copilot sessions are already in the list,** and you can go on with them. Sepulkit makes a copy of each that you open, and never changes Copilot's files.
 - **Two things are up to you,** because they cost something while you do nothing: copying all of Copilot's sessions at once, which needs disk space, and keeping long conversations ready while you're away, which takes a few credits but saves many more when you come back. The first start asks for both and says what they cost. Until you answer, both are off. The settings (**Ctrl+,**) have them, too.
-- **Ctrl+N** starts a session, **Ctrl+K** finds one, **Ctrl+F** finds a text in the open one, and **F1** shows all commands and their keys.
+- **Ctrl+N** starts a session, **Ctrl+K** finds one by its title or by what was said in it, **Ctrl+F** finds a text in the open one, and **F1** shows all commands and their keys.
 - **Your other devices:** **Ctrl+Shift+D** pairs them with this one. Then their sessions are in the same list, and **Ctrl+Shift+N** starts one there.
 - **While an agent works,** Enter gives it your prompt before its next step, and Alt+Enter after it's done. Escape, twice, stops it.
 - **Images** are in the conversation: yours, and those that an agent has made or shows in its answer. A click shows one large, and from there you can copy it, save it or open it in another program.
@@ -92,6 +92,7 @@ sepulkit new "Fix the tests"      # start a session, print the answer
 sepulkit prompt last "And now?"   # go on with it
 sepulkit changes last             # what it has changed, and which tests passed
 sepulkit list                     # also has the sessions of GitHub Copilot
+sepulkit find "rate limit"        # in which of them something was said, and when
 sepulkit web "What's new in Go?"  # search the web, or print a page as text
 sepulkit ask --attach a.ogg "…"   # ask a model about a recording, an image or a text
 sepulkit automation               # what starts by itself, and what has come of it
@@ -112,7 +113,7 @@ sepulkit --help
 - **Deleted files come back:** if an agent deletes or replaces a file that nobody has anywhere else, Sepulkit saves it for 14 days. `sepulkit saved` lists all of that, and `sepulkit saved --restore ID` brings it back.
 - **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments". It's there a moment later, and it stays. While you talk to an agent, `/panel` shows one, `/extensions` all of them, and `/back` returns to an earlier version. `sepulkit extension --help` has everything else.
 - **Automations:** tell an agent what you want, such as "Look at the new issues every weekday at 9" or "Go on as soon as the build is through". It sets that up with `sepulkit automation`, and asks you first if it repeats. A command can look first, so nothing costs anything as long as there's nothing to do. Each has a limit for a day, 200 credits unless you change it. An agent with nothing to report doesn't disturb you.
-- **Servers and long jobs** go on in the background when an agent starts them, also after it's done or was stopped, and while Sepulkit changes to another version. The window and the phone show them above the prompt, with what they print and a button that stops them. `sepulkit running` lists those of all sessions, and with `--stop ID`, it ends one.
+- **Servers and long jobs** go on in the background when an agent starts them, also after it's done or was stopped, and while Sepulkit changes to another version. The window and the phone show them above the prompt, with what they print and a button that stops them. `sepulkit running` lists those of all sessions, and with `--stop ID`, it ends one. What .NET, Gradle, Kotlin and Bazel leave running so that the next build is fast stays, too, until nobody has built anything for a while or the session is over.
 - **Images:** `sepulkit show` names each one in a conversation, and `sepulkit image` saves it as a file.
 - **Files go along** with `--attach`, in `new`, `prompt` and `ask`. `ask` only answers one question: there's no session afterwards, and the model has no tools.
 - **Outputs:** `sepulkit output SESSION` prints everything that the last call has returned to the agent. With `--list`, it shows all calls and their IDs, and with an ID, it prints that one.

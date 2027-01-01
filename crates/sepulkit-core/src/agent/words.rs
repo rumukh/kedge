@@ -238,10 +238,15 @@ pub(super) fn denied(message: Option<&str>) -> String {
     }
 }
 
-/// What the user has said against a call, as a prompt. `result` is what the model has got instead of
-/// an output. `None` if they haven't said anything.
+/// What the user has said against a call. `result` is what the model has got instead of an output. `None`
+/// if they haven't said anything.
+pub(super) fn objection(result: &str) -> Option<&str> {
+    result.strip_prefix(NOT_ALLOWED)
+}
+
+/// The same as a prompt.
 pub(super) fn said_against(call: Option<&ToolCall>, result: &str) -> Option<String> {
-    let said = result.strip_prefix(NOT_ALLOWED)?;
+    let said = objection(result)?;
     let call = call.map_or("something".into(), describe);
     Some(format!(
         "When you wanted to call {call}, I didn't allow it: {said}"

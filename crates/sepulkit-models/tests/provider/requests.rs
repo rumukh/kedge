@@ -46,6 +46,16 @@ pub fn result(call: &str, parts: Vec<Part>, is_error: bool) -> Arc<Message> {
     }))
 }
 
+/// A reply, and empty results for its calls.
+pub fn with_results(reply: AssistantMessage) -> Vec<Arc<Message>> {
+    let results = reply.parts.iter().filter_map(|part| match part {
+        AssistantPart::ToolCall(call) => Some(result(&call.id, vec![], false)),
+        _ => None,
+    });
+    let results: Vec<_> = results.collect();
+    [vec![Arc::new(Message::Assistant(reply))], results].concat()
+}
+
 pub fn reply(parts: Vec<AssistantPart>) -> Arc<Message> {
     reply_of("gone", parts)
 }
@@ -230,17 +240,7 @@ const SERVER: &str = "SEPULKIT_TEST_SERVER";
 async fn another_process_sends_the_same_bytes() {
     let mut history = vec![says(Author::User, "Compare the files.")];
     for (api, name) in APIS.into_iter().zip(EXAMPLES) {
-        let reply = replay(api, name).await;
-        let results: Vec<_> = reply
-            .parts
-            .iter()
-            .filter_map(|part| match part {
-                AssistantPart::ToolCall(call) => Some(result(&call.id, vec![], false)),
-                _ => None,
-            })
-            .collect();
-        history.push(Arc::new(Message::Assistant(reply)));
-        history.extend(results);
+        history.extend(with_results(replay(api, name).await));
     }
     let folder = tempfile::tempdir().unwrap();
     let saved = folder.path().join("conversation.json");

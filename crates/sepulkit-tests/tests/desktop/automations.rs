@@ -286,15 +286,10 @@ fn first_session(rig: &Rig) -> String {
 /// Waits until this one isn't in the list any more.
 #[cfg(windows)]
 fn until_none(rig: &Rig, name: &str) {
-    let start = std::time::Instant::now();
-    loop {
+    wait_until("a list without it", || {
         let all = String::from_utf8(sepulkit(rig, &[])).unwrap();
-        if !all.contains(name) {
-            return;
-        }
-        assert!(start.elapsed() < Duration::from_secs(60), "{all}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        !all.contains(name)
+    });
 }
 
 /// Dialogs move for a moment when they come and go.
@@ -377,15 +372,10 @@ fn has_focus(app: &mut Driver, field: &str) -> bool {
     })
 }
 
-/// Waits until this button is there and has the keys.
+/// Waits until this button is there and has the keys. From a question that closes, they only come back after that.
 async fn until_focus(app: &mut Driver, button: ElementId) {
-    app.until_there(button.clone()).await;
     app.until_enabled(button.clone()).await;
-    let has_focus = app.window(|window, cx| {
-        window.render_frame(cx);
-        window.find(button.clone()).focused()
-    });
-    assert_eq!(has_focus, Some(true), "{button}");
+    app.until_focused(button).await;
 }
 
 async fn until_ran(app: &mut Driver, name: &str) {
@@ -484,6 +474,8 @@ async fn use_the_page(app: &mut Driver) {
     app.press("escape");
     app.until_gone("save-automation").await;
     assert!(app.is_there("new-automation"));
+    // Before that, the next question would take the place of the keys from this page, and not from its own button.
+    until_focus(app, button(app, "change", "News")).await;
 
     #[cfg(windows)]
     {

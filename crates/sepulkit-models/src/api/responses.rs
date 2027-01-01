@@ -16,13 +16,14 @@ use serde_json::{
 };
 
 use super::{
-    Api, Bill, Input, Progress, ReadReply, Sorted, Transformation, check_thoughts,
+    Api, Bill, Input, Progress, ReadReply, Sorted,
     effort::Efforts,
     half_known,
     history::{Entry, FileUrl, Piece, entries, note},
     lenient, parse,
     parts::Parts,
     sealed_tokens,
+    thoughts::{Thoughts, Transformation},
 };
 use crate::error::Complaint;
 
@@ -397,7 +398,7 @@ struct Sealed<'a> {
 
 pub(super) struct Reader {
     model: String,
-    strict: bool,
+    thoughts: Thoughts,
     /// See [`Model::keeps_thoughts`](crate::Model::keeps_thoughts).
     keeps_thoughts: bool,
     begun: BTreeSet<u64>,
@@ -418,10 +419,10 @@ pub(super) struct Reader {
 }
 
 impl Reader {
-    pub fn new(model: String, strict: bool, keeps_thoughts: bool) -> Self {
+    pub fn new(model: String, thoughts: Thoughts, keeps_thoughts: bool) -> Self {
         Self {
             model,
-            strict,
+            thoughts,
             keeps_thoughts,
             begun: BTreeSet::new(),
             items: BTreeMap::new(),
@@ -512,7 +513,7 @@ impl Reader {
     }
 
     fn ended(&mut self, response: Response) -> Result<(), ModelError> {
-        check_thoughts(&response.input_transformations, self.strict)?;
+        self.thoughts.check(&response.input_transformations)?;
         self.cost = response.copilot_usage.map(|bill| bill.cost()).or(self.cost);
         self.usage = response.usage;
         let reason = response

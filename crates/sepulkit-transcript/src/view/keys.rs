@@ -40,6 +40,7 @@ impl Transcript {
             self.selection = None;
             self.selection_changed(cx);
         } else {
+            self.forget_mention(cx);
             cx.propagate();
         }
     }

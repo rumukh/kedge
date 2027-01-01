@@ -102,6 +102,8 @@ impl Decided {
 
     /// Everything has happened. If the plan stays, that does no harm, because its drafts are gone.
     pub fn end(self) {
+        #[cfg(test)]
+        tests::assert_no_draft_is_left(&self.0);
         let _ = patiently(|| fs::remove_file(&self.0));
     }
 }
@@ -173,6 +175,15 @@ pub fn finish(folder: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without the plan, nobody would know of it.
+    pub fn assert_no_draft_is_left(plan: &Path) {
+        let plan: Plan = serde_json::from_slice(&fs::read(plan).unwrap()).unwrap();
+        let moves = plan.moves.into_iter().map(|it| it.draft);
+        for draft in moves.chain(plan.unneeded) {
+            assert!(!draft.exists(), "{}", draft.display());
+        }
+    }
 
     /// One of the files couldn't be replaced, so the others get their old content back. If this process dies before
     /// that's decided, the first plan still counts, and it needs all of its drafts.

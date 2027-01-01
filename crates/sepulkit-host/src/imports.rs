@@ -22,10 +22,10 @@ use ahp_types::{
     },
     state::SessionSummary,
 };
-use sepulkit_core::{id::SessionId, model::ModelInfo};
+use sepulkit_core::{id::SessionId, model::ModelInfo, time::Timestamp};
 use sepulkit_import::{
-    Background, Found, FoundState, ImportError, Importer, List, News, Progress, Recent, Source,
-    What,
+    Background, Found, FoundState, ImportError, Importer, List, Log, LogPlace, News, Progress,
+    Recent, Source, Stamp, What,
 };
 use sepulkit_link::{
     choices::NotCopied,
@@ -72,6 +72,10 @@ struct State {
     has_looked: bool,
     /// When the last look has begun.
     looked: Option<Instant>,
+    /// Somebody has wanted a look, and it isn't over yet.
+    is_looking: bool,
+    /// `known` has what a look has found, and not just nothing so far.
+    has_list: bool,
     /// Everything that another program has and that the user wants, also if it's in the store.
     known: HashMap<SessionId, Known>,
     /// The user has deleted these since the host has started. A look that was under way can still
@@ -89,6 +93,13 @@ struct State {
     finished: u64,
     /// Everything that was imported, in this order.
     imported: Vec<What>,
+}
+
+impl State {
+    fn note_look(&mut self) {
+        self.looked = Some(Instant::now());
+        self.is_looking = true;
+    }
 }
 
 struct Known {
@@ -126,7 +137,7 @@ impl Imports {
         let Some(importer) = &self.importer else {
             return;
         };
-        self.lock().looked = Some(Instant::now());
+        self.lock().note_look();
         let imports_all = host.choices.imports_all();
         let host = host.clone();
         let background = importer.start(imports_all, move |news| {
@@ -146,6 +157,7 @@ impl Imports {
     pub fn stop(&self) {
         let background = self.background().take();
         drop(background);
+        self.lock().is_looking = false;
         self.changed.notify_all();
     }
 
@@ -274,7 +286,11 @@ impl Imports {
             state.choices = Some(host.choices.show(&memory, self.not_copied()));
         });
         // Not before that, because whoever waits for the first look then goes by what clients know.
-        self.lock().has_looked |= is_look;
+        if is_look {
+            let mut state = self.lock();
+            state.has_looked = true;
+            state.is_looking = false;
+        }
         self.changed.notify_all();
     }
 
@@ -351,6 +367,7 @@ impl Imports {
         }
         host.root.count_sessions(&host.hub, more);
         state.known = known;
+        state.has_list = true;
         state.problems = list.problems;
         drop(state);
         drop(order);
@@ -430,14 +447,21 @@ impl Imports {
     pub fn look_again(&self) {
         let mut state = self.lock();
         let is_recent = |looked: Instant| looked.elapsed() < LOOK_EVERY;
-        if state.looked.is_some_and(is_recent) {
+        if self.importer.is_none() || state.looked.is_some_and(is_recent) {
             return;
         }
-        state.looked = Some(Instant::now());
+        state.note_look();
         drop(state);
         if let Some(background) = &*self.background() {
             background.look_again();
         }
+    }
+
+    /// If somebody has just wanted a look, blocks until it's over, but not for long.
+    pub fn wait_for_look(&self) {
+        let is_looking = |state: &mut State| state.is_looking;
+        let changed = &self.changed;
+        drop(changed.wait_timeout_while(self.lock(), LONGEST_FIRST_LOOK, is_looking));
     }
 
     /// Looks for something new, and waits until that's imported. `all` says whether that happens
@@ -460,7 +484,7 @@ impl Imports {
         });
         let round = round.ok_or_else(about_to_end)?;
         let mut state = self.lock();
-        state.looked = Some(Instant::now());
+        state.note_look();
         while state.finished < round {
             if host.stop.is_cancelled() {
                 return Err(about_to_end());
@@ -489,6 +513,27 @@ impl Imports {
             updated: count(|what| matches!(what, What::Updated | What::Copied)),
             problems: general.chain(single).collect(),
         })
+    }
+
+    // What was said in there, also if it isn't imported.
+
+    /// The sessions that other programs have at the moment, and when they've changed. `None` if nobody knows
+    /// them yet.
+    pub fn logs(&self) -> Option<HashMap<SessionId, Timestamp>> {
+        let state = self.lock();
+        let known = state.known.iter().map(|(id, it)| (*id, it.found.changed));
+        (state.has_list || self.importer.is_none()).then(|| known.collect())
+    }
+
+    /// See [`Importer::stamp`]. `None` if its log is gone. Blocks for a moment.
+    pub fn stamp(&self, id: SessionId) -> Option<Stamp> {
+        self.importer.as_ref()?.stamp(id).ok()
+    }
+
+    /// See [`Importer::log`].
+    pub fn log(&self, id: SessionId, place: Option<LogPlace>) -> Result<Log, ImportError> {
+        let importer = self.importer.as_ref().ok_or(ImportError::NotFound)?;
+        importer.log(id, place)
     }
 
     // A single session.

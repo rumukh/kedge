@@ -151,6 +151,11 @@ See again what one of your calls has returned, also if it isn't in your conversa
   sepulkit image 5c3c1f0a           saves an image, and prints where. Then read that file. This is
                                     the ID of the image, or of the call that has returned it
 
+Look up how something was done or decided before. This finds it in all sessions of the user, also in
+those of GitHub Copilot:
+  sepulkit find 'release notes'     lists where somebody has said both words in the same prompt or
+                                    answer, with the command that shows more there
+
 Get back what a command has deleted or replaced. If it says that Sepulkit has saved something, you can
 have that for 14 days, also in later sessions:
   sepulkit saved                    lists what was saved: an ID for each command
@@ -297,6 +302,25 @@ pub enum Command {
         /// Show what this sub-agent did: its number in `sepulkit agents`, or a part of its title.
         #[arg(long)]
         agent: Option<String>,
+        /// Only show this turn, however old it is: its ID, or the end of it. `sepulkit find` has them.
+        #[arg(long, conflicts_with_all = ["turns", "all"])]
+        turn: Option<String>,
+    },
+    /// Find what was said in any session, also in those of GitHub Copilot.
+    ///
+    /// It looks through the titles of all sessions, what you've written and what agents have answered, but
+    /// not through their calls. The session where somebody has said it last comes first. Each place has the
+    /// command that shows more there.
+    Find {
+        /// Some words, in any order. All of them have to be in the same prompt or answer, and each can be a
+        /// part of a longer one. Words in double quotes have to follow each other: `'"release notes" draft'`.
+        #[arg(required = true)]
+        words: Vec<String>,
+        /// How many sessions to show. With `--in`, it's how many places.
+        #[arg(short = 'n', long, default_value_t = 8)]
+        limit: usize,
+        #[arg(long = "in", value_name = "SESSION", help = session_help!("Show all places in this one. "))]
+        within: Option<String>,
     },
     /// List what else is in an imported session: the chats of its sub-agents, and what you've left
     /// behind by going back to an earlier prompt. `sepulkit show --agent` shows one of them.
@@ -308,7 +332,8 @@ pub enum Command {
     ///
     /// That's what the agent saw then, and not what's in the file today, for example. Agents can use
     /// this for what isn't in their conversation any more. `sepulkit output ID` is enough for a call
-    /// of their own session, and `sepulkit output` lists all of them.
+    /// of their own session, and `sepulkit output` lists all of them. For what was said in other sessions,
+    /// there's `sepulkit find`.
     Output {
         #[arg(help = session_help!("Not needed for an agent's own session. "))]
         session: Option<String>,
@@ -381,10 +406,14 @@ pub enum Command {
     ///
     /// Agents start these. They go on when the agent is done, until they've ended or somebody stops
     /// them, or until their session is archived or deleted.
+    ///
+    /// The servers of build tools that wait for the next build aren't in the list, because nobody has to look
+    /// after them. But if there are any, this says so.
     Running {
         #[arg(help = session_help!("Only what this one has started. For an agent, that's its own session. "))]
         session: Option<String>,
-        /// Stop the one with this ID, or whose ID ends like this. `all` stops everything in the list.
+        /// Stop the one with this ID, or whose ID ends like this. `all` stops everything in the list, and
+        /// `build-servers` the servers of build tools.
         #[arg(long, value_name = "ID", conflicts_with = "wait")]
         stop: Option<String>,
         /// Wait until the one with this ID has ended, and print how, with the end of its output.
@@ -1320,6 +1349,7 @@ mod tests {
                 "output",
                 "output",
                 "image",
+                "find",
                 "saved",
                 "saved",
                 "saved",

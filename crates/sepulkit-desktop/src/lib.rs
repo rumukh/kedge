@@ -22,6 +22,7 @@ pub mod image_file;
 pub mod key;
 pub mod link;
 pub mod memory;
+pub mod mentions;
 pub mod message;
 pub mod note;
 pub mod notice;

@@ -9,13 +9,20 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command},
     rc::Rc,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 #[cfg(windows)]
 use std::{
     fmt::Write as _,
-    sync::{Arc, Mutex, mpsc},
-    thread::{self, JoinHandle},
+    sync::{Arc, mpsc},
+    thread::JoinHandle,
+};
+#[cfg(not(target_os = "macos"))]
+use std::{
+    io::{Read as _, Seek as _, SeekFrom},
+    process::Stdio,
+    thread,
 };
 
 use ahp_types::state::{ChatState, ToolCallState, TurnState};
@@ -44,7 +51,7 @@ use sepulkit_link::{client::HostProgram, place::Place};
 
 use crate::{
     desktop,
-    rig::{Rig, calls, message},
+    rig::{PATIENCE, Rig, calls, message},
 };
 
 /// In the environment of a process that plays a part.
@@ -54,16 +61,21 @@ pub const PART: &str = "SEPULKIT_TEST_PART";
 /// another scale.
 pub const SCALE: &str = "SEPULKIT_SCALE";
 
-/// Nothing takes this long, unless something is broken or the computer is very busy.
-const PATIENCE: Duration = Duration::from_secs(60);
-
-/// The same for a whole part.
-const LONGEST_PART: Duration = Duration::from_secs(300);
+/// The same for a whole part, see [`PATIENCE`].
+const LONGEST_PART: Duration = Duration::from_secs(600);
 
 pub type Test = (&'static str, fn());
 
-/// Runs all tests with one of the words in their names that it was started with, one after the
-/// other. Without a word, it's all of these tests, but not the ones that only run on request.
+/// In the environment: how many tests run at once. Without it, one runs after the other, and that's always so
+/// on macOS, where all windows are on the same screen.
+#[cfg(not(target_os = "macos"))]
+const AT_ONCE: &str = "SEPULKIT_WINDOWS_AT_ONCE";
+
+/// In the environment of a process that only runs the test with this name.
+pub const ONE: &str = "SEPULKIT_TEST_ONE";
+
+/// Runs all tests with one of the words in their names that it was started with. Without a word, it's all of
+/// these tests, but not the ones that only run on request.
 pub fn run_all(tests: &[&[Test]], on_request: &[Test]) {
     let words: Vec<String> = env::args()
         .skip(1)
@@ -75,19 +87,30 @@ pub fn run_all(tests: &[&[Test]], on_request: &[Test]) {
         wanted.extend(on_request);
         wanted.retain(|(name, _)| is_wanted(name));
     }
-    let mut failed = Vec::new();
-    for (name, test) in &wanted {
-        let start = Instant::now();
-        let is_ok = panic::catch_unwind(test).is_ok();
+    let failed = Mutex::new(Vec::new());
+    let is_over = |name: &'static str, start: Instant, is_ok: bool, said: &str| {
         let result = if is_ok { "ok" } else { "FAILED" };
-        println!(
-            "test {name} ... {result} ({:.1} s)",
-            start.elapsed().as_secs_f32()
-        );
+        let seconds = start.elapsed().as_secs_f32();
+        println!("{said}test {name} ... {result} ({seconds:.1} s)");
         if !is_ok {
-            failed.push(name);
+            failed.lock().unwrap().push(name);
         }
+    };
+    let one_by_one = || {
+        for (name, test) in &wanted {
+            let start = Instant::now();
+            let is_ok = panic::catch_unwind(test).is_ok();
+            is_over(name, start, is_ok, "");
+        }
+    };
+    #[cfg(target_os = "macos")]
+    one_by_one();
+    #[cfg(not(target_os = "macos"))]
+    match number(AT_ONCE) {
+        None => one_by_one(),
+        Some(count) => side_by_side(&wanted, count, &is_over),
     }
+    let failed = failed.into_inner().unwrap();
     println!(
         "{} tests of the desktop app, {} failed: {failed:?}",
         wanted.len(),
@@ -95,6 +118,72 @@ pub fn run_all(tests: &[&[Test]], on_request: &[Test]) {
     );
     std::process::exit(i32::from(!failed.is_empty()));
 }
+
+/// Runs so many of them at once, each in a process of its own. `is_over` hears which one is over, when it began,
+/// whether it has gone well, and what it has said.
+#[cfg(not(target_os = "macos"))]
+fn side_by_side(
+    tests: &[&Test],
+    count: u64,
+    is_over: &(dyn Fn(&'static str, Instant, bool, &str) + Sync),
+) {
+    let waiting = Mutex::new(tests.iter());
+    thread::scope(|scope| {
+        for number in 0..count {
+            let waiting = &waiting;
+            scope.spawn(move || {
+                let screen = Screen::new(number);
+                loop {
+                    let next = waiting.lock().unwrap().next();
+                    let Some((name, _)) = next else { return };
+                    let start = Instant::now();
+                    let (is_ok, said) = run_apart(name, &screen);
+                    is_over(name, start, is_ok, &said);
+                }
+            });
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_apart(name: &str, screen: &Screen) -> (bool, String) {
+    let mut said = tempfile::tempfile().unwrap();
+    let mut command = Command::new(env::current_exe().unwrap());
+    command.env(ONE, name).stdin(Stdio::null());
+    command.stdout(said.try_clone().unwrap());
+    command.stderr(said.try_clone().unwrap());
+    screen.give_to(&mut command);
+    let is_ok = command.status().unwrap().success();
+    let mut text = Vec::new();
+    said.seek(SeekFrom::Start(0)).unwrap();
+    said.read_to_end(&mut text).unwrap();
+    (is_ok, String::from_utf8_lossy(&text).into_owned())
+}
+
+/// Runs the test with this name.
+pub fn run_one(name: &str, tests: &[&[Test]], on_request: &[Test]) {
+    let mut all = tests.iter().copied().flatten().chain(on_request);
+    let (_, test) = all.find(|(it, _)| *it == name).expect("it's one of these");
+    test();
+}
+
+/// Where the windows of a test are, without those of any other one.
+#[cfg(windows)]
+struct Screen(u64);
+
+#[cfg(windows)]
+impl Screen {
+    fn new(number: u64) -> Self {
+        Self(number)
+    }
+
+    fn give_to(&self, command: &mut Command) {
+        command.env(desktop::NUMBER, self.0.to_string());
+    }
+}
+
+#[cfg(target_os = "linux")]
+use desktop::Screen;
 
 /// Another process that uses the app.
 pub struct Part(Child);
@@ -552,6 +641,19 @@ impl Driver {
         };
         while self.window(is_disabled) {
             assert!(start.elapsed() < self.patience, "{id} never counts");
+            self.wait(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Waits until it has the keys.
+    pub async fn until_focused(&mut self, id: impl Into<ElementId>) {
+        let (id, start) = (id.into(), Instant::now());
+        let is_focused = |window: &mut Window, cx: &mut App| {
+            window.render_frame(cx);
+            window.find(id.clone()).focused() == Some(true)
+        };
+        while !self.window(is_focused) {
+            assert!(start.elapsed() < self.patience, "{id} has no focus");
             self.wait(Duration::from_millis(5)).await;
         }
     }

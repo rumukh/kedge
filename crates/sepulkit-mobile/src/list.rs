@@ -303,7 +303,7 @@ fn find(hosts: &[Host], search: &str) -> Vec<SessionKey> {
     let rows = sessions::arrange(entries, &wish, &Zoned::now()).into_iter();
     let keys = rows.filter_map(|row| match row {
         Row::Session(key) | Row::Run(key) => Some(key),
-        Row::Head { .. } | Row::Runs(_) | Row::More { .. } => None,
+        _ => None,
     });
     keys.collect()
 }

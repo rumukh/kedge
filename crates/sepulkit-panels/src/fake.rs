@@ -89,6 +89,10 @@ impl Host for Fake {
         })
     }
 
+    fn request_now(&self, method: &'static str, params: Value) -> BoxFuture<'static, Answer> {
+        self.request(method, params)
+    }
+
     fn subscribe(&self, _: String) -> BoxFuture<'static, Result<(), Failure>> {
         let host = self.clone();
         Box::pin(async move {

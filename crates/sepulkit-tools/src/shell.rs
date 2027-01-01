@@ -42,7 +42,7 @@ use crate::{
     },
     keeping::{Keeping, Kept, News, Taking},
     paths,
-    process::{self, End, Finished, Limit, Paused, Programs, Stop, Variables, Watch},
+    process::{self, End, Finished, Left, Limit, Paused, Programs, Stop, Variables, Watch},
     trust::{CurrentSettings, UNTRUSTED},
 };
 
@@ -185,6 +185,8 @@ struct Ran {
     survivors: bool,
     /// What it has started in the background and didn't wait for. It was stopped with it.
     left_running: Vec<String>,
+    /// The servers of build tools that have stayed.
+    left: Option<Left>,
     /// What its agent should know about the shell, because the command looks like a question about that.
     about_shell: Option<&'static str>,
     /// `None` if the command didn't get to report them.
@@ -220,6 +222,19 @@ struct Snapshot {
 /// the session's folder.
 pub fn folder(state: &Value) -> Option<PathBuf> {
     State::deserialize(state).ok()?.folder
+}
+
+/// Where the next command has its temporary files, by the same.
+pub fn temporary(state: Option<&Value>) -> PathBuf {
+    let name = if cfg!(windows) { "TEMP" } else { "TMPDIR" };
+    let mut changed = Variables::default();
+    if let Some(state) = state.and_then(|state| State::deserialize(state).ok()) {
+        changed.change(&state.variables);
+    }
+    let folder = changed.get(name).map(ToOwned::to_owned);
+    folder
+        .or_else(|| env::var_os(name))
+        .map_or_else(env::temp_dir, PathBuf::from)
 }
 
 impl Shell {
@@ -324,6 +339,7 @@ impl Shell {
             used: &|_| {},
             interests: None,
             talk: None,
+            stays: None,
         };
         let ran = self.interpreter.run(&command, watch, &|| {});
         let output = String::from_utf8_lossy(&output);
@@ -354,9 +370,15 @@ impl Shell {
 pub fn variables(own_programs: &OwnPrograms) -> Variables {
     let mut variables = Variables::own();
     own_programs.add_to(&mut variables);
-    // Git would wait for a password that nobody can type.
-    if variables.get("GIT_TERMINAL_PROMPT").is_none() {
-        variables.set("GIT_TERMINAL_PROMPT", "0");
+    for (name, value) in [
+        // Git would wait for a password that nobody can type.
+        ("GIT_TERMINAL_PROMPT", "0"),
+        // Some programs look at this. They print less then, and no colours.
+        ("AI_AGENT", "sepulkit"),
+    ] {
+        if variables.get(name).is_none() {
+            variables.set(name, value);
+        }
     }
     variables
 }
@@ -419,7 +441,10 @@ impl Tool for Shell {
             self.ongoing.folder_of(context.execution),
         );
         let command = match command {
-            Ok(command) => Arc::new(command.in_place(call.folder())),
+            Ok(mut command) => {
+                command.is_server = wanted == Some(Background::Server);
+                Arc::new(command.in_place(call.folder()))
+            }
             Err(problem) => return failure(format!("The command wasn't started: {problem}")),
         };
         self.ongoing.add(Arc::clone(&command));
@@ -550,6 +575,8 @@ struct Check {
     own_settings: Arc<CurrentSettings>,
     automations: KnownAutomations,
     keeping: Arc<Keeping>,
+    #[cfg(windows)]
+    ongoing: Ongoing,
 }
 
 /// Where a command would run.
@@ -579,6 +606,8 @@ impl Check {
             own_settings: Arc::clone(&shell.own_settings),
             automations: shell.automations.clone(),
             keeping: Arc::clone(&shell.keeping),
+            #[cfg(windows)]
+            ongoing: shell.ongoing.clone(),
         }
     }
 
@@ -594,6 +623,8 @@ impl Check {
             let look =
                 |at: &At| self.with_situation(&call.command, at, |it| takes(&call.command, it));
             let mut taken = self.in_place(&call, &place, look);
+            #[cfg(windows)]
+            self.ongoing.free(taken.cleared.iter().map(|it| &**it));
             if call.background == Some(Background::Server) {
                 // It mostly serves the file that it gets, and somebody else works on that meanwhile.
                 taken.losses.retain(|loss| !loss.is_guess);
@@ -1132,6 +1163,7 @@ impl Ran {
             left_running: finished.left_running,
             #[cfg(unix)]
             left_running: Vec::new(),
+            left: finished.left,
             about_shell: None,
             changes: None,
             programs: finished.programs,

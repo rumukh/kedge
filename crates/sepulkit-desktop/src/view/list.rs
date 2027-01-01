@@ -2,15 +2,17 @@
 
 use std::{
     ops::Range,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+use ahp_types::common::Uri;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, DismissEvent, Div, Entity, EventEmitter,
-    FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement as _, Pixels, Point, Render, Role, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
-    Window, anchored,
+    FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Render, Role, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, Subscription, Task,
+    UniformListScrollHandle, Window, anchored,
     base::TestSupportExt as _,
     component::{
         ActiveTheme as _, Sizable as _,
@@ -24,6 +26,9 @@ use gpui_kit::{
     px, uniform_list,
 };
 use jiff::Zoned;
+use sepulkit_link::extension::SaidBy;
+use sepulkit_text::find::excerpt;
+use sepulkit_transcript::document::Mention;
 
 use super::{
     commands::{self, tip},
@@ -37,6 +42,7 @@ use crate::{
     host::{Host, News, PATIENCE},
     key::{HostId, SessionKey},
     link::Connection,
+    mentions::{self, Mentions, Place},
     sessions::{Background, By, Counts, Entry, Only, Row, Runs, State, Wish, arrange},
     words,
 };
@@ -50,12 +56,23 @@ const LINE: f32 = 1.6;
 /// Where a run begins that belongs to the row above. Its sign is below the name there.
 const INDENT: f32 = 2.2;
 
+/// The same for what somebody has said. It has no sign.
+const INDENT_OF_TEXT: f32 = 2.2;
+
+/// Two lines of it are as high as a row.
+const SMALL_LINE: f32 = 1.05;
+
+/// About how wide a letter is, as a multiple of its size.
+const LETTER: f32 = 0.52;
+
 /// With less room than this, nobody would understand what has come of a run.
 const ENOUGH_OF_A_RESULT: f32 = 4.0;
 
 #[derive(Clone)]
 pub enum Wanted {
     Open(SessionKey),
+    /// The user has found something in this chat of a session.
+    OpenAt(SessionKey, Uri, Mention),
     /// A new session on this host, maybe in this folder.
     Start(HostId, Option<Folder>),
     /// The user is done with the search.
@@ -119,6 +136,15 @@ pub struct List {
     must_reveal: bool,
     /// The row that Enter opens while the user searches.
     chosen: usize,
+    /// What was said about that.
+    mentions: Mentions,
+    /// Asks the host for it, or waits until it's time for that.
+    asking: Option<Task<()>>,
+    is_pausing: bool,
+    /// The user has pressed Enter before there was anything to open.
+    is_eager: bool,
+    /// The row below the mouse, if it's about a conversation. Two rows belong together there.
+    hovered: Option<usize>,
     menu: Option<Menu>,
     search: Entity<InputState>,
     scroll: UniformListScrollHandle,
@@ -137,7 +163,8 @@ impl Focusable for List {
 
 impl List {
     pub fn new(hosts: Entity<Hosts>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find a session"));
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Find a session or what was said"));
         let subscriptions = [
             cx.subscribe(&hosts, |this, hosts, changed: &Changed, cx| {
                 if let News::List | News::Device | News::Connection = changed.news {
@@ -156,7 +183,7 @@ impl List {
                 &search,
                 window,
                 |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::Change => this.searched(cx),
+                    InputEvent::Change => this.searched(window, cx),
                     InputEvent::PressEnter { .. } => this.open_chosen(window, cx),
                     _ => {}
                 },
@@ -191,6 +218,11 @@ impl List {
             current: None,
             must_reveal: false,
             chosen: 0,
+            mentions: Mentions::default(),
+            asking: None,
+            is_pausing: false,
+            is_eager: false,
+            hovered: None,
             menu: None,
             search,
             scroll: UniformListScrollHandle::new(),
@@ -252,33 +284,118 @@ impl List {
         !self.wish.search.trim().is_empty()
     }
 
-    fn searched(&mut self, cx: &mut Context<Self>) {
-        self.wish.search = self.search.read(cx).value().to_string();
+    fn searched(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.look_for(self.search.read(cx).value().to_string());
+        self.ask(window, cx);
         self.chosen = 0;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
-        self.is_old = true;
         cx.notify();
+    }
+
+    fn look_for(&mut self, text: String) {
+        self.mentions.look_for(&text, &mut self.wish);
+        self.wish.search = text;
+        self.is_eager = false;
+        self.is_old = true;
+    }
+
+    /// Asks the host what was said about that. If it's already at it, that comes later, because then it's about
+    /// what's in the field by then.
+    fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mentions.question().is_none() || self.asking.is_some() && !self.is_pausing {
+            return;
+        }
+        let pause = self.mentions.pause();
+        self.is_pausing = !pause.is_zero();
+        let link = self.hosts.read(cx).here().link.clone();
+        self.asking = Some(cx.spawn_in(window, async move |this, cx| {
+            if !pause.is_zero() {
+                cx.background_executor().timer(pause).await;
+            }
+            let question = this.update(cx, |this, _| {
+                this.is_pausing = false;
+                this.mentions.question().map(str::to_owned)
+            });
+            let found = match question {
+                Ok(Some(text)) => {
+                    let asked = text.clone();
+                    let found = cx.background_spawn(async move { link.find_text(&asked).await });
+                    Some((text, found.await))
+                }
+                _ => None,
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.asking = None;
+                if let Some((text, found)) = found {
+                    if let Err(problem) = &found {
+                        tracing::info!("can't look through the conversations: {problem}");
+                    }
+                    this.mentions.take(text, found.ok());
+                    this.is_old = true;
+                    cx.notify();
+                }
+                this.ask(window, cx);
+                if this.is_eager {
+                    this.open_chosen(window, cx);
+                }
+            });
+        }));
+        // If it takes longer than that, the list says so.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(mentions::PATIENCE).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     /// Shows all sessions again.
     pub fn end_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
-        self.wish.search.clear();
+        self.look_for(String::new());
         self.wish.only = None;
-        self.is_old = true;
         cx.notify();
     }
 
-    /// Whoever searches and presses Enter has found it.
     fn open_chosen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.arrange(cx);
-        let chosen = self.sessions().nth(self.chosen);
-        let chosen = chosen.or(self.sessions().next_back()).cloned();
-        if let Some(key) = chosen {
-            self.end_search(window, cx);
-            cx.emit(Wanted::Open(key));
+        let chosen = self.chosen_row().map(|row| &self.rows[row]);
+        // What was found for the text before this one isn't what they mean.
+        let is_outdated = self.mentions.is_outdated();
+        let chosen = chosen.filter(|row| !is_outdated || !matches!(row, Row::Place(..)));
+        // It counts as soon as there's something to open.
+        self.is_eager = chosen.is_none() && self.asking.is_some();
+        match chosen {
+            // Maybe it's the wrong one, and then the next one is only two keys away.
+            Some(Row::Place(key, place)) => self.open_place(key, place, cx),
+            // Whoever searches for a title and presses Enter has found it.
+            Some(row) => {
+                if let Some(key) = row.target().cloned() {
+                    self.end_search(window, cx);
+                    cx.emit(Wanted::Open(key));
+                }
+            }
+            None => {}
         }
+    }
+
+    fn open_place(&self, key: &SessionKey, place: &Place, cx: &mut Context<Self>) {
+        let Some(words) = self.mentions.words() else {
+            return;
+        };
+        let mention = Mention {
+            turn: place.turn.clone(),
+            part: place.part.clone(),
+            words: words.clone(),
+        };
+        cx.emit(Wanted::OpenAt(key.clone(), place.chat.clone(), mention));
+    }
+
+    /// The row that Enter opens.
+    fn chosen_row(&self) -> Option<usize> {
+        let rows = self.rows.iter().enumerate();
+        let mut targets = rows.filter_map(|(index, row)| row.target().map(|_| index));
+        targets.clone().nth(self.chosen).or(targets.next_back())
     }
 
     /// Moves what Enter opens.
@@ -289,9 +406,18 @@ impl List {
             true => (self.chosen + 1).min(count.saturating_sub(1)),
             false => self.chosen.saturating_sub(1),
         };
-        self.scroll
-            .scroll_to_item(self.chosen, ScrollStrategy::Nearest);
+        if let Some(row) = self.chosen_row() {
+            // Above what somebody has said, there's the title of the session.
+            let has_title = matches!(self.rows[row], Row::Place(..));
+            let row = self.unsent.len() + row - usize::from(has_title && !is_next);
+            self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        }
         cx.notify();
+    }
+
+    /// How many rows there are.
+    pub fn count(&self) -> usize {
+        self.unsent.len() + self.rows.len()
     }
 
     /// Where the keys lead in the list, from top to bottom.
@@ -302,14 +428,16 @@ impl List {
     /// The session below or above the current one.
     pub fn neighbour(&mut self, is_next: bool, cx: &App) -> Option<SessionKey> {
         self.arrange(cx);
-        let rows = self.rows.iter().filter(|row| row.target().is_some());
+        // What was said is about the same sessions once more.
+        let is_session = |row: &&Row| row.target().is_some() && !matches!(row, Row::Place(..));
+        let mut rows = self.rows.iter().filter(is_session);
         let here = rows.clone().position(|row| self.is_current(row));
         let there = match (here, is_next) {
             (None, _) => 0,
             (Some(here), true) => here + 1,
             (Some(here), false) => here.checked_sub(1)?,
         };
-        self.sessions().nth(there).cloned()
+        rows.nth(there)?.target().cloned()
     }
 
     /// The next session that needs the user: first those that wait for an answer.
@@ -337,6 +465,8 @@ impl List {
         self.is_old = false;
         let (hosts, now) = (self.hosts.read(cx), Zoned::now());
         self.rows = arrange(hosts.entries(), &self.wish, &now);
+        let find = |key: &SessionKey| hosts.entry(key);
+        self.mentions.add_to(&mut self.rows, &self.wish, find);
         self.counts = Counts::of(hosts.current_entries(), &self.wish, &now);
     }
 
@@ -578,11 +708,25 @@ impl List {
         let row = &self.rows[index - self.unsent.len()];
         match row {
             Row::Head { .. } => div().children(self.head(index, cx)).into_any_element(),
-            Row::Session(key) | Row::Run(key) | Row::Runs(Runs { first: key, .. }) => {
-                match hosts.entry(key).cloned() {
-                    Some(entry) => self.session(index, row, &entry, now, cx).into_any_element(),
-                    None => div().into_any_element(),
-                }
+            Row::Session(key)
+            | Row::Run(key)
+            | Row::Runs(Runs { first: key, .. })
+            | Row::Talk(key, _) => match hosts.entry(key).cloned() {
+                Some(entry) => self.session(index, row, &entry, now, cx).into_any_element(),
+                None => div().into_any_element(),
+            },
+            Row::Place(key, place) => {
+                let (key, place) = (key.clone(), place.clone());
+                self.said(index, key, place, cx).into_any_element()
+            }
+            Row::Said(head) => self.note(index, (*head).to_owned(), true, cx),
+            Row::Missing { rest, left } => {
+                let text = match left {
+                    0 => format!("{rest} more. Another word makes it fewer."),
+                    1 => "Still reading one conversation…".to_owned(),
+                    left => format!("Still reading {left} conversations…"),
+                };
+                self.note(index, text, false, cx)
             }
             Row::More { key, count } => {
                 let (key, text) = (key.clone(), format!("{count} more"));
@@ -609,6 +753,21 @@ impl List {
             .gap(cx.space(0.5))
             .rounded(cx.theme().radius)
             .text_size(cx.small())
+    }
+
+    /// A row that only says something.
+    fn note(&self, index: usize, text: String, is_head: bool, cx: &App) -> AnyElement {
+        self.line(cx)
+            .id(("note", index))
+            .test_support()
+            .role(Role::Label)
+            .aria_label(text.clone())
+            .pt(cx.space(0.3))
+            .text_size(cx.smaller())
+            .text_color(cx.quiet())
+            .when(is_head, |line| line.font_weight(FontWeight::SEMIBOLD))
+            .child(div().truncate().child(text))
+            .into_any_element()
     }
 
     fn head(&self, index: usize, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -698,13 +857,21 @@ impl List {
     ) -> impl IntoElement + use<> {
         let (id, subject, background) = match row {
             Row::Runs(runs) => ("runs", Subject::Runs(runs.key.clone()), runs.background),
-            _ => {
+            row => {
+                let id = match row {
+                    Row::Talk(..) => "talk",
+                    _ => "session",
+                };
                 let subject = Subject::Session(entry.key.clone());
-                ("session", subject, entry.background)
+                (id, subject, entry.background)
             }
         };
+        let said = match row {
+            Row::Talk(_, place) => Some(place.clone()),
+            _ => None,
+        };
         let is_current = self.is_current(row);
-        let is_chosen = self.is_searching() && self.sessions().nth(self.chosen) == Some(&entry.key);
+        let is_chosen = self.is_chosen(index);
         let has_menu = self.menu.as_ref().is_some_and(|it| it.subject == subject);
         let host = self.hosts.read(cx).get(&entry.key.host);
         // If not, it's only what was so when somebody heard from the device for the last time.
@@ -714,16 +881,23 @@ impl List {
         let texts = self.texts(index, row, entry, now, cx);
         let clock = match row {
             Row::Runs(runs) => Some(Self::runs_button(index, runs, is_there, cx)),
-            Row::Session(_) => entry.automation.as_ref().map(|_| clock(index, cx)),
+            Row::Session(_) | Row::Talk(..) => entry.automation.as_ref().map(|_| clock(index, cx)),
             // The row above has one.
             _ => None,
         };
+        // What somebody has said has an age of its own.
+        let changed = said.as_ref().map_or(entry.changed, |place| place.at);
+        let (note, color) = warning(entry, is_there, cx)
+            .unwrap_or_else(|| (words::age(changed, now).into(), cx.quiet()));
         let theme = cx.theme();
         let key = entry.key.clone();
         self.line(cx)
             .id((id, index))
             .test_support()
             .when(matches!(row, Row::Run(_)), |row| row.pl(cx.space(INDENT)))
+            .when(said.is_some(), |row| {
+                row.rounded_b_none().on_hover(self.hovers(index, cx))
+            })
             .text_color(theme.sidebar_foreground)
             .when(is_quiet, |row| row.text_color(cx.quiet()))
             .when(entry.is_news() && is_there, |row| {
@@ -732,7 +906,7 @@ impl List {
             })
             .map(|row| match is_current || is_chosen {
                 true => row.bg(theme.sidebar_accent),
-                false if has_menu => row.bg(theme.list_hover),
+                false if has_menu || self.is_hovered(index) => row.bg(theme.list_hover),
                 false => row.hover(|row| row.bg(theme.list_hover)),
             })
             .child(mark(entry, cx).when(!is_there, |mark| mark.opacity(0.4)))
@@ -745,14 +919,159 @@ impl List {
             }))
             .children(in_background(background, cx).filter(|_| is_there))
             .children(clock)
-            .child(note(entry, is_there, now, cx))
-            .on_click(cx.listener(move |_, click: &ClickEvent, _, cx| {
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(cx.smaller())
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(color)
+                    .child(note),
+            )
+            .on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
                 // After the first click of two, a row of runs already stands for the next one.
-                if click.click_count() == 1 {
-                    cx.emit(Wanted::Open(key.clone()));
+                if click.click_count() != 1 {
+                    return;
+                }
+                match &said {
+                    Some(place) => this.click_place(index + 1, &key, place, cx),
+                    None => cx.emit(Wanted::Open(key.clone())),
                 }
             }))
             .on_mouse_down(MouseButton::Right, opens_menu(subject, cx))
+    }
+
+    /// What somebody has said, in two small lines. The session above it and this are one thing to click on.
+    fn said(
+        &self,
+        index: usize,
+        key: SessionKey,
+        place: Arc<Place>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let is_own = place.by == SaidBy::User;
+        let label = match (place.by, place.is_from_sub_agent) {
+            (SaidBy::User, _) => "You: ",
+            (_, true) => "Sub-agent: ",
+            (SaidBy::Other, _) => "Prompt: ",
+            (SaidBy::Agent, _) => "",
+        };
+        let (color, color_of_label) = match is_own {
+            true => (theme.sidebar_foreground, theme.primary),
+            false => (cx.quiet(), cx.quiet()),
+        };
+        let words = self.mentions.words();
+        let shown = words.map(|words| excerpt(&place.text, words, self.room(label, cx)));
+        let shown = shown.unwrap_or_default();
+        let text = format!("{label}{}", shown.text);
+        let strong = |color| HighlightStyle {
+            color: Some(color),
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..HighlightStyle::default()
+        };
+        let hits = shown.hits.iter();
+        let hits = hits.map(|hit| label.len() + hit.start..label.len() + hit.end);
+        let hits = hits.map(|hit| (hit, strong(theme.sidebar_accent_foreground)));
+        let label = (!label.is_empty()).then(|| (0..label.len(), strong(color_of_label)));
+        let says = text.clone();
+        let text = StyledText::new(text).with_highlights(label.into_iter().chain(hits));
+        let subject = Subject::Session(key.clone());
+        let is_current = self.current.as_ref() == Some(&key) || self.is_chosen(index);
+        let has_menu = self.menu.as_ref().is_some_and(|it| it.subject == subject);
+        self.line(cx)
+            .id(("place", index))
+            .test_support()
+            .role(Role::Label)
+            .aria_label(says)
+            .rounded_t_none()
+            .items_start()
+            .pl(cx.space(INDENT_OF_TEXT))
+            .text_size(cx.smaller())
+            .line_height(cx.space(SMALL_LINE))
+            .text_color(color)
+            .on_hover(self.hovers(index, cx))
+            .map(|row| match is_current {
+                true => row.bg(theme.sidebar_accent),
+                false if has_menu || self.is_hovered(index) => row.bg(theme.list_hover),
+                false => row.hover(|row| row.bg(theme.list_hover)),
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    // There's some room between this and the title, and none below it.
+                    .relative()
+                    .top(-cx.space(0.2))
+                    .line_clamp(2)
+                    .child(text),
+            )
+            .on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
+                if click.click_count() == 1 {
+                    this.click_place(index, &key, &place, cx);
+                }
+            }))
+            .on_mouse_down(MouseButton::Right, opens_menu(subject, cx))
+    }
+
+    /// About how many letters of what somebody has said fit into their two lines.
+    fn room(&self, label: &str, cx: &App) -> usize {
+        const LEAST: usize = 40;
+        // A word that doesn't fit into the first line leaves some of it empty.
+        const LOST: usize = 6;
+        let list = self.scroll.0.borrow().base_handle.bounds().size.width;
+        let line = list - cx.space(INDENT_OF_TEXT + 1.8);
+        let letters = 2.0 * f32::from(line) / (f32::from(cx.smaller()) * LETTER);
+        let letters = letters.max(0.0) as usize;
+        letters.saturating_sub(label.len() + LOST).max(LEAST)
+    }
+
+    fn click_place(
+        &mut self,
+        index: usize,
+        key: &SessionKey,
+        place: &Place,
+        cx: &mut Context<Self>,
+    ) {
+        let before = &self.rows[..index - self.unsent.len()];
+        // The keys go on from there, and the user sees which one it was.
+        self.chosen = before.iter().filter(|row| row.target().is_some()).count();
+        self.open_place(key, place, cx);
+        cx.notify();
+    }
+
+    /// Whether Enter opens this row. What somebody has said and its session are one thing.
+    fn is_chosen(&self, index: usize) -> bool {
+        let row = index - self.unsent.len();
+        let row = match self.rows[row] {
+            Row::Talk(..) => row + 1,
+            _ => row,
+        };
+        self.is_searching() && self.chosen_row() == Some(row)
+    }
+
+    /// The same for the mouse. It's only about the other one of two rows, because GPUI knows about this one.
+    fn is_hovered(&self, index: usize) -> bool {
+        let other = match self.rows[index - self.unsent.len()] {
+            Row::Talk(..) => index + 1,
+            Row::Place(..) => index - 1,
+            _ => return false,
+        };
+        self.hovered == Some(other)
+    }
+
+    fn hovers(
+        &self,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, is_over: &bool, _, cx| {
+            if *is_over {
+                this.hovered = Some(index);
+            } else if this.hovered == Some(index) {
+                this.hovered = None;
+            }
+            cx.notify();
+        })
     }
 
     /// The name in a row, and what has come of the run, if it's about one.
@@ -1042,7 +1361,10 @@ impl List {
             return None;
         }
         let is_known = self.hosts.read(cx).here().sessions.is_complete;
-        let text = if self.is_searching() {
+        let text = if self.mentions.question().is_some() {
+            // Usually, that's over before anybody could read it.
+            self.mentions.is_slow().then_some("Looking…")?
+        } else if self.is_searching() {
             "Nothing found."
         } else if self.wish.only.is_some() {
             "Nothing at the moment."
@@ -1153,26 +1475,16 @@ fn clock(index: usize, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// What's at the end of a row: what the user should know, or how old it is.
-fn note(entry: &Entry, is_there: bool, now: &Zoned, cx: &App) -> Div {
+/// What the user should know about a session, and its colour.
+fn warning(entry: &Entry, is_there: bool, cx: &App) -> Option<(SharedString, Hsla)> {
     let theme = cx.theme();
-    let note: Option<(SharedString, _)> = match entry.state {
+    match entry.state {
         _ if !is_there => None,
         State::Asks => Some(("needs you".into(), theme.warning)),
         State::Failed if !entry.is_read => Some(("failed".into(), theme.danger)),
         State::Damaged => Some(("damaged".into(), theme.danger)),
         _ => None,
-    };
-    let (note, color) = note.unwrap_or_else(|| {
-        let age = words::age(entry.changed, now);
-        (age.into(), cx.quiet())
-    });
-    div()
-        .flex_none()
-        .text_size(cx.smaller())
-        .font_weight(FontWeight::NORMAL)
-        .text_color(color)
-        .child(note)
+    }
 }
 
 /// The sign in front of a title.
@@ -1191,10 +1503,9 @@ impl Render for List {
         if self.must_reveal {
             self.reveal_current();
         }
-        let count = self.unsent.len() + self.rows.len();
         let rows = uniform_list(
             "sessions",
-            count,
+            self.count(),
             cx.processor(|this, range: Range<usize>, _, cx| {
                 let now = Zoned::now();
                 let margin = cx.space(0.55);

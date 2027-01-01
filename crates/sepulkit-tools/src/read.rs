@@ -1,8 +1,11 @@
 //! The `read` tool.
 
 use std::{
+    collections::BTreeSet,
+    env,
+    fs::{File, Metadata},
     io::{self, Read as _},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -110,7 +113,13 @@ impl Tool for Read {
             if context.approved.is_none() && why_ask(&path, place).is_some() {
                 return Err(format!("{name}: {MOVED_AWAY}"));
             }
-            let mut outcome = read(&path, &arguments, &context.blobs)
+            let opened = files::open(&path).map_err(|problem| {
+                let is_missing = problem.kind() == io::ErrorKind::NotFound;
+                let others = is_missing.then(|| close_by(&arguments.path, place));
+                let others = others.flatten().unwrap_or_default();
+                format!("{name}: {}{others}", files::explain(problem))
+            })?;
+            let mut outcome = read(opened, &arguments, &context.blobs)
                 .map_err(|problem| format!("{name}: {problem}"))?;
             if is_unclear {
                 outcome.parts.push(Part::Text(format!("[From {name}]")));
@@ -132,8 +141,53 @@ fn why_ask(path: &Path, place: &Workplace) -> Option<String> {
     paths::away_from(&place.folder, path).map(|name| away(&name, false))
 }
 
-fn read(path: &Path, arguments: &Arguments, blobs: &Arc<dyn Blobs>) -> Result<ToolOutcome, String> {
-    let (mut file, metadata) = files::open(path).map_err(files::explain)?;
+/// What else to say if there's nothing at a path: where the file is, if it's in a place that an agent mixes
+/// up with others.
+///
+/// It can forget that its shell is in another folder. And it can look for a temporary file where those
+/// usually are, although its shell has them somewhere else.
+fn close_by(path: &str, place: &Workplace) -> Option<String> {
+    let whole = paths::absolute(&place.folder, path);
+    let name = Path::new(whole.file_name()?);
+    let shell = place.shell_folder.as_ref().unwrap_or(&place.folder);
+    let in_temporary = match usual_temporary().filter(|usual| paths::is_in(&whole, usual)) {
+        Some(usual) => whole
+            .components()
+            .skip(usual.components().count())
+            .collect(),
+        None => name.to_owned(),
+    };
+    let others = [
+        // For the shell, `src/a.rs` starts there.
+        paths::absolute(shell, path),
+        shell.join(name),
+        place.scratch.join(name),
+        place.temporary.join(in_temporary),
+    ];
+    let others = others.iter().filter_map(|it| std::path::absolute(it).ok());
+    // Nobody looks at another computer only for this.
+    let is_there = |it: &PathBuf| why_ask(it, place).is_none() && it.is_file();
+    let others: BTreeSet<_> = others.filter(is_there).collect();
+    let others: Vec<_> = others
+        .iter()
+        .map(|it| format!("`{}`", it.display()))
+        .collect();
+    (!others.is_empty()).then(|| format!(". But there's {}.", others.join(" and ")))
+}
+
+/// Where temporary files are on most computers.
+fn usual_temporary() -> Option<PathBuf> {
+    match cfg!(windows) {
+        true => Some(Path::new(&env::var_os("LOCALAPPDATA")?).join("Temp")),
+        false => Some("/tmp".into()),
+    }
+}
+
+fn read(
+    (mut file, metadata): (File, Metadata),
+    arguments: &Arguments,
+    blobs: &Arc<dyn Blobs>,
+) -> Result<ToolOutcome, String> {
     let explain = |problem: io::Error| files::explain(problem);
     let mut start = Vec::with_capacity(64 * 1024);
     (&mut file)

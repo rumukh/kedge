@@ -485,7 +485,9 @@ async fn a_command_does_not_look_where_the_user_trusts_nothing_any_more() {
     assert!(problem.contains("You don't trust the folder"), "{problem}");
     // It says so in a session, because the user may not think of the automation any more.
     let run = ran(&mut client, "news", 1).await;
-    assert_eq!(about(&run).said, problem);
+    // A list has no room for all of it if the folder has a long path.
+    let said = about(&run).said;
+    assert!(problem.starts_with(said.trim_end_matches('…')), "{said}");
     let session = summary_of(&client, &talk_of(&run)).await;
     assert!(is(&session, SessionStatus::Error) && !is(&session, SessionStatus::IsRead));
     assert_eq!(rig.requests().len(), 0);

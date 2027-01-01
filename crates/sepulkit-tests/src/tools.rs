@@ -109,7 +109,7 @@ impl Run {
         let call = if cfg!(windows) { "& " } else { "" };
         let (probe, ledger) = (self.probe.display(), self.ledger.display());
         json!({
-            "command": format!("{call}'{probe}' '{ledger}' '{id}' {ms} {lines}"),
+            "command": format!("{call}'{probe}' '{id}' {ms} {lines} '{ledger}'"),
             "background": background,
         })
     }
@@ -147,10 +147,10 @@ impl Tool for Run {
         }
         let mut command = Command::new(&self.probe);
         command
-            .arg(&self.ledger)
             .arg(&arguments.id)
             .arg(arguments.ms.to_string())
             .arg(arguments.lines.to_string())
+            .arg(&self.ledger)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -343,7 +343,16 @@ impl Tool for Block {
     async fn run(&self, arguments: Value, _: ToolContext) -> ToolOutcome {
         let ms = arguments["ms"].as_u64().unwrap_or(1_000);
         std::fs::write(&self.begins, "").expect("it's in a folder of the test");
-        std::thread::sleep(Duration::from_millis(ms));
+        match arguments["hold"].as_str() {
+            // Until the test releases it, like a command.
+            Some(id) => {
+                let hold = self.begins.with_file_name(format!("{id}.hold"));
+                while hold.exists() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            None => std::thread::sleep(Duration::from_millis(ms)),
+        }
         ToolOutcome::default()
     }
 }
