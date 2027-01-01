@@ -56,15 +56,18 @@ use super::{
 };
 
 mod create;
-use create::{Order, create};
+pub use create::is_from_store;
 #[cfg(test)]
-pub use create::{is_from_store, stuck};
+pub use create::stuck;
+use create::{Order, create};
 mod job;
 mod programs;
 pub use job::MARK;
 use job::{Family, is_alive};
 mod left;
 pub use left::{Left, LeftParts, Overview, Places};
+mod lock;
+pub use lock::Lock;
 
 /// How often to look for processes that have left the job of a program. Tests do it more often,
 /// because looking at the wrong moment once kept programs from starting.
@@ -110,6 +113,24 @@ enum Start {
 
 impl Running {
     pub fn start(launch: &Launch) -> io::Result<Running> {
+        if launch.lock.is_none() {
+            return Self::start_with(launch, None);
+        }
+        if is_from_store(launch.program) {
+            let problem = "a program from the Store doesn't fit into a lock";
+            return Err(io::Error::new(io::ErrorKind::Unsupported, problem));
+        }
+        let late = lock::late_channels();
+        match Self::start_with(launch, Some(late)) {
+            // Now it's known which ones they get.
+            Err(_) if lock::late_channels() != late => {
+                Self::start_with(launch, Some(lock::late_channels()))
+            }
+            result => result,
+        }
+    }
+
+    fn start_with(launch: &Launch, late: Option<Channels>) -> io::Result<Running> {
         let mut variables = launch.variables.clone();
         let mut family = Family::new(&mut variables)?;
         let input = open(&wide(OsStr::new("NUL")), GENERIC_READ)?;
@@ -123,7 +144,7 @@ impl Running {
             message: their_message.as_raw_handle() as usize,
             notes: their_notes.as_raw_handle() as usize,
         };
-        let arguments = (launch.arguments)(channels);
+        let arguments = (launch.arguments)(late.unwrap_or(channels));
         let (program, mut line) = match launch.is_plain && is_script_of_cmd(launch.program) {
             true => script_line(launch.program, &arguments)?,
             false => (
@@ -154,6 +175,8 @@ impl Running {
             },
             priority,
             keeps_one: !launch.is_plain,
+            lock: launch.lock.cloned(),
+            late: late.filter(|_| !launch.is_plain),
         };
         // It sleeps until it's in the job, so it can't have started anything before. If we're killed in the
         // meantime, whoever has started us ends it, see `sepulkit_contain::sleepers`.
@@ -778,14 +801,16 @@ impl<'a> Attributes<'a> {
         // and ours. For other programs this changes nothing. The number is Microsoft's
         // PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE.
         static KEEP_CHILDREN: u32 = 2;
+        /// These two, and maybe a [lock](lock::ATTRIBUTE).
+        const MOST: u32 = 3;
 
         let mut size = 0;
         // SAFETY: Without a list, the call only reports the size it needs.
-        unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size) };
+        unsafe { InitializeProcThreadAttributeList(null_mut(), MOST, 0, &mut size) };
         let mut list = vec![0usize; size.div_ceil(size_of::<usize>())];
         // SAFETY: The buffer has the requested size and the alignment of a pointer.
         check(unsafe {
-            InitializeProcThreadAttributeList(list.as_mut_ptr().cast(), 2, 0, &mut size)
+            InitializeProcThreadAttributeList(list.as_mut_ptr().cast(), MOST, 0, &mut size)
         })?;
         let mut attributes = Attributes {
             list,

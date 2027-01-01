@@ -463,6 +463,7 @@ impl Launcher {
             // nobody should wait in the user's folders.
             folder: &env::temp_dir(),
             variables: &self.variables,
+            lock: None,
         })
     }
 

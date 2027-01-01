@@ -380,6 +380,7 @@ fn start(program: &Program, path: &Path, variables: &Variables) -> io::Result<Ru
         arguments: &|_| program.arguments.iter().map(Into::into).collect(),
         folder: &program.folder,
         variables,
+        lock: None,
     })
 }
 

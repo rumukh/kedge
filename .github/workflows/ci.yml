@@ -154,6 +154,12 @@ jobs:
             sessions::results_say_what_the_agent_could_get_wrong \
             versions::what_a_command_has_started_goes_on_with_it || failed=yes
           [[ -z "${failed:-}" ]]
+      # Only Windows 11 can lock programs in, see `locks` below. Every other Windows has to say that it can't.
+      - name: A Windows without locks says so
+        if: ${{ !cancelled() && runner.os == 'Windows' && matrix.part == 'rest' }}
+        env:
+          SEPULKIT_LOCKS: 'no'
+        run: cargo test --workspace --lib --locked -- --ignored process::windows::lock
       # Our tests kill programs all the time, also while they create others.
       - name: Nothing sleeps that nobody can wake up
         if: ${{ !cancelled() && runner.os == 'Windows' }}
@@ -176,6 +182,52 @@ jobs:
           sudo loginctl enable-linger "$USER"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           cargo test --workspace --test all --locked -- --ignored --exact service::a_service_with_a_real_systemd
+
+  # What locks allow, and what they don't. They take Windows 11, which GitHub only has for ARM, and it has few of
+  # those machines. So only `main`, what's about to be merged, and branches with "lock" in their name use them.
+  locks:
+    name: locks (windows-11-arm)
+    if: >-
+      github.event_name == 'push' && (contains(fromJSON('["main", "rumukh-next"]'), github.ref_name)
+      || contains(github.ref_name, 'lock'))
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v2-rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the tests
+        shell: pwsh
+        run: |
+          cargo build -p sepulkit-contain --example as_user --locked
+          if ($LASTEXITCODE) { exit 1 }
+          cargo test -p sepulkit-tools --lib --no-run --locked --message-format=json-render-diagnostics > tests.json
+          exit $LASTEXITCODE
+      # Such as a USB stick.
+      - name: Make a drive that knows no permissions
+        shell: pwsh
+        run: |
+          $disk = "$env:RUNNER_TEMP\disk.vhdx"
+          "create vdisk file=$disk maximum=100 type=expandable", "select vdisk file=$disk", 'attach vdisk',
+            'create partition primary', 'format fs=exfat quick', 'assign letter=X' | Set-Content disk.txt
+          diskpart /s disk.txt
+          exit $LASTEXITCODE
+      # Everything runs as an administrator here, but nobody has Sepulkit run like that.
+      - name: Run them as an ordinary user
+        shell: pwsh
+        env:
+          SEPULKIT_LOCKS: 'yes'
+          SEPULKIT_OPEN_DRIVE: 'X:\'
+        run: |
+          $tests = Get-Content tests.json | ConvertFrom-Json | Where-Object executable
+          target\debug\examples\as_user.exe $tests.executable --ignored --nocapture process::windows::lock
+          exit $LASTEXITCODE
 
   checks:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
