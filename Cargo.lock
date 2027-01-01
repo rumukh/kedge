@@ -6781,6 +6781,7 @@ dependencies = [
  "rustyline",
  "semver",
  "sepulkit-link",
+ "sepulkit-saved",
  "sepulkit-supervisor",
  "sepulkit-text",
  "serde",
@@ -7141,6 +7142,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sepulkit-saved"
+version = "0.7.2"
+dependencies = [
+ "rustix",
+ "sepulkit-link",
+ "sepulkit-paths",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "sepulkit-store"
 version = "0.7.2"
 dependencies = [
@@ -7246,6 +7260,7 @@ dependencies = [
  "sepulkit-contain",
  "sepulkit-core",
  "sepulkit-paths",
+ "sepulkit-saved",
  "serde",
  "serde_json",
  "similar 3.3.0",
