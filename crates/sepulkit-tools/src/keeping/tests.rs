@@ -423,6 +423,23 @@ async fn an_old_content_can_come_back_too() {
     assert_eq!(world.shell(&shell, "rm a.txt").await, saved(&world));
 }
 
+/// The clock of a disk only moves every few milliseconds, so two changes can have the same time.
+#[test]
+fn what_somebody_else_has_written_at_the_same_moment_is_theirs() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("a.txt");
+    let (keeping, session) = (Keeping::default(), SessionId::new());
+    let begun = SystemTime::now();
+    fs::write(&path, "new").unwrap();
+    keeping.has_written(session, path.clone(), begun);
+    assert!(keeping.is_own(session, &path));
+    let moment = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, "theirs").unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(moment).unwrap();
+    assert!(!keeping.is_own(session, &path));
+}
+
 /// Whoever adds something to a file, or writes the same once more, hasn't written all of it.
 #[tokio::test]
 async fn what_somebody_else_has_written_stays_theirs() {

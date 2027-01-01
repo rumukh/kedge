@@ -43,8 +43,26 @@ const MOST_REASONS: usize = 3;
 pub struct Keeping {
     /// `None` if nothing is saved.
     store: Option<Store>,
-    /// What the agent of a session has written, and when that was.
-    own: Mutex<HashMap<(SessionId, PathBuf), SystemTime>>,
+    /// What the agent of a session has written.
+    own: Mutex<HashMap<(SessionId, PathBuf), Look>>,
+}
+
+/// What a file looks like from outside. The time alone isn't enough, because the clock of a disk only moves every few
+/// milliseconds.
+#[derive(Clone, Copy, PartialEq)]
+struct Look {
+    modified: SystemTime,
+    length: u64,
+}
+
+impl Look {
+    fn of(path: &Path) -> Option<Self> {
+        let about = fs::metadata(path).ok()?;
+        Some(Self {
+            modified: about.modified().ok()?,
+            length: about.len(),
+        })
+    }
 }
 
 /// A call that takes something away.
@@ -219,24 +237,22 @@ impl Keeping {
         }
     }
 
-    fn own(&self) -> MutexGuard<'_, HashMap<(SessionId, PathBuf), SystemTime>> {
+    fn own(&self) -> MutexGuard<'_, HashMap<(SessionId, PathBuf), Look>> {
         self.own.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether the agent has written a file itself just now, and nobody has changed it since.
     pub fn is_own(&self, session: SessionId, path: &Path) -> bool {
         let known = self.own().get(&(session, path.into())).copied();
-        let is_new = |time: &SystemTime| time.elapsed().is_ok_and(|age| age < JUST_NOW);
-        let now = || fs::metadata(path).and_then(|about| about.modified()).ok();
+        let is_new = |look: &Look| look.modified.elapsed().is_ok_and(|age| age < JUST_NOW);
         known
             .filter(is_new)
-            .is_some_and(|known| Some(known) == now())
+            .is_some_and(|known| Some(known) == Look::of(path))
     }
 
     /// Takes note of a file that the agent has written, unless that was before `begun`.
     pub fn has_written(&self, session: SessionId, path: PathBuf, begun: SystemTime) {
-        let modified = fs::metadata(&path).and_then(|about| about.modified()).ok();
-        let Some(modified) = modified.filter(|modified| *modified >= begun - BLUR) else {
+        let Some(look) = Look::of(&path).filter(|look| look.modified >= begun - BLUR) else {
             return;
         };
         let mut own = self.own();
@@ -244,7 +260,7 @@ impl Keeping {
             // Without this, more is saved. That's all.
             own.clear();
         }
-        own.insert((session, path), modified);
+        own.insert((session, path), look);
     }
 }
 
