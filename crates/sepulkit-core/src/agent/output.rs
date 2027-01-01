@@ -153,6 +153,8 @@ pub struct DoneCall {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Work {
     pub call: ExecutionId,
+    /// See [`Workplace::request`](crate::tool::Workplace::request).
+    pub request: RequestId,
     pub tool: String,
     pub arguments: Value,
     /// What the tool returned as [`ToolOutcome::state`](crate::tool::ToolOutcome::state) last
