@@ -14,7 +14,9 @@ use std::{
 use sepulkit_core::id::SessionId;
 use sepulkit_extension_messages::{
     Author, Build, Built, Failure, FailureKind, Manifest, Needs, Order, Problem, Question, Reply,
-    Saved, Session, TURN_TIME, TestTime, Tested, keys, parts,
+    Saved, Session, TURN_TIME, TestTime, Tested,
+    command_line::program_of,
+    keys, parts,
     parts::{Form, Part, TEXT_SIZE},
 };
 use sepulkit_store::extensions::{Code, NewVersion, SavedState};
@@ -427,29 +429,27 @@ impl Inner {
         let mut warnings = Vec::new();
         let access = &self.outside.access;
         let programs = manifest.needs.programs.iter();
-        for need in programs.filter(|need| !access.has_program(&need.name)) {
-            let name = &need.name;
-            warnings.push(format!(
-                "There's no program called {name} on this computer."
-            ));
-        }
-        let known = self.outside.secrets.names(&manifest.name);
-        for need in &manifest.needs.secrets {
-            let secret = (need.name.clone(), need.server.clone());
-            if !known.contains(&secret) {
-                warnings.push(format!(
-                    "The user has to enter {}: `sepulkit extension secret {} {}`",
-                    need.name, manifest.name, need.name
-                ));
-            }
-        }
+        let programs: BTreeSet<_> = programs.map(|need| program_of(&need.name)).collect();
+        let missing = programs.iter().filter(|name| !access.has_program(name));
+        warnings.extend(
+            missing.map(|name| format!("There's no program called {name} on this computer.")),
+        );
+        let name = &manifest.name;
+        let missing = self.outside.secrets.missing(name, &manifest.needs.secrets);
+        warnings.extend(missing.iter().map(|secret| {
+            format!("The user has to enter {secret}: `sepulkit extension secret {name} {secret}`")
+        }));
         // There's nothing in a theme that a test could run.
         let runs = manifest.tools.len()
             + manifest.commands.len()
             + manifest.panels.len()
             + manifest.hooks.len()
             + manifest.renderers.len();
-        if manifest.tests == 0 && runs > 0 {
+        if manifest.mcp {
+            warnings.push(format!(
+                "Nobody knows yet whether the server works. `{name}.tools` finds it out."
+            ));
+        } else if manifest.tests == 0 && runs > 0 {
             warnings.push("It has no tests, so nobody knows yet whether it works.".into());
         }
         warnings

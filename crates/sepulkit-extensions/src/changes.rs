@@ -108,8 +108,11 @@ fn privileges(needs: &Needs) -> Vec<String> {
     let network = network.map(|it| format!("reach {}", marked(&it.name)));
     let secrets = needs.secrets.iter();
     let secrets = secrets.map(|it| {
-        let (name, server) = (marked(&it.name), marked(&it.server));
-        format!("use the secret {name} for {server}")
+        let (name, receiver) = (marked(&it.name), marked(it.receiver()));
+        match it.program {
+            None => format!("use the secret {name} for {receiver}"),
+            Some(_) => format!("give the secret {name} to {receiver}"),
+        }
     });
     let programs = needs.programs.iter();
     let programs = programs.map(|it| format!("run {}", marked(&it.name)));

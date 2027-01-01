@@ -11,6 +11,7 @@ use sepulkit_text::tricks;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    command_line::is_whole,
     manifest::{FolderAccess, Needs},
     words::{in_one_line, marked, quoted},
 };
@@ -91,11 +92,13 @@ impl Question {
         }
         for need in &now.secrets {
             let mut old = before.secrets.iter();
-            let had_it = old.any(|old| old.name == need.name && old.server == need.server);
-            let (name, server) = (marked(&need.name), marked(&need.server));
-            let title = match had_it {
-                false => format!("use the secret {name}, which you enter, for {server}"),
-                true => format!("go on using the secret {name} for {server}"),
+            let had_it = old.any(|old| old.name == need.name && old.receiver() == need.receiver());
+            let (name, receiver) = (marked(&need.name), marked(need.receiver()));
+            let title = match (had_it, need.program.is_some()) {
+                (false, false) => format!("use the secret {name}, which you enter, for {receiver}"),
+                (true, false) => format!("go on using the secret {name} for {receiver}"),
+                (false, true) => format!("give the secret {name}, which you enter, to {receiver}"),
+                (true, true) => format!("go on giving the secret {name} to {receiver}"),
             };
             want(PrivilegeKind::Secret, title, &need.why);
         }
@@ -194,11 +197,13 @@ fn means(needs: &Needs, code: &str) -> Vec<String> {
         .iter()
         .map(|need| marked(&need.name))
         .collect();
-    let programs: Vec<_> = needs
-        .programs
-        .iter()
-        .map(|need| marked(&need.name))
-        .collect();
+    let programs = needs.programs.iter();
+    let (lines, programs): (Vec<_>, Vec<_>) = programs.partition(|need| is_whole(&need.name));
+    let [lines, programs] = [lines, programs].map(|all| {
+        all.iter()
+            .map(|need| marked(&need.name))
+            .collect::<Vec<_>>()
+    });
     let changed = needs.folders.iter();
     let changed = changed.filter(|need| need.access == FolderAccess::Write);
     let changed: Vec<_> = changed.map(|need| folder(&need.path)).collect();
@@ -218,6 +223,17 @@ fn means(needs: &Needs, code: &str) -> Vec<String> {
             list(&programs)
         ));
     }
+    if !lines.is_empty() {
+        let these = match lines.len() {
+            1 => "that one",
+            _ => "these",
+        };
+        means.push(format!(
+            "It could run {}. Like all programs, {these} can do anything that you can do, such as \
+             sending your files to other computers.",
+            list(&lines)
+        ));
+    }
     if !changed.is_empty() {
         means.push(format!(
             "It could change or empty every file in {}, also scripts that run later with all your \
@@ -225,7 +241,7 @@ fn means(needs: &Needs, code: &str) -> Vec<String> {
             list(&changed)
         ));
     }
-    if servers.is_empty() && programs.is_empty() && changed.is_empty() {
+    if servers.is_empty() && needs.programs.is_empty() && changed.is_empty() {
         means.push("It can't send anything to other computers.".into());
     }
     if needs.conversation.is_some() {
@@ -271,6 +287,7 @@ mod tests {
                 name: "TOKEN".into(),
                 server: "api.github.com".into(),
                 why: "For private ones".into(),
+                ..SecretNeed::default()
             }],
             conversation: Some("Reminds the agent\nof \"pushing\"".into()),
             ..Needs::default()
@@ -343,6 +360,39 @@ Version 1 (3f9c2a41)";
             "{means}"
         );
         assert!(means.ends_with("Later versions can do the same without asking again."));
+    }
+
+    #[test]
+    fn a_whole_command_line_is_less_than_a_program() {
+        let server = "npx -y server@1.2.3";
+        let before = Needs {
+            programs: vec![need(server)],
+            ..Needs::default()
+        };
+        let question = Question::new(None, &before, "").unwrap();
+        assert_eq!(question.wants[0].title, format!("run `{server}`"));
+        let first = "It could run `npx -y server@1.2.3`. Like all programs, that one can do anything \
+                     that you can do, such as sending your files to other computers.";
+        assert_eq!(question.means[0], first);
+        // Another version is another program.
+        let mut after = before.clone();
+        after.programs[0].name = "npx -y server@1.2.4".into();
+        assert!(Question::new(Some(&before), &after, "").is_some());
+
+        let mut with_key = before.clone();
+        with_key.secrets = vec![SecretNeed {
+            name: "KEY".into(),
+            program: Some(server.into()),
+            ..SecretNeed::default()
+        }];
+        let title = |before: &Needs| {
+            let question = Question::new(Some(before), &with_key, "").unwrap();
+            question.wants[0].title.clone()
+        };
+        let new = "give the secret `KEY`, which you enter, to `npx -y server@1.2.3`";
+        assert_eq!(title(&before), new);
+        let old = "go on giving the secret `KEY` to `npx -y server@1.2.3`";
+        assert_eq!(title(&with_key), old);
     }
 
     #[test]
@@ -463,7 +513,7 @@ Version 2 (3f9c2a41)";
         assert!(!is_refused(programs("g++-13.2")));
         for name in [
             "",
-            "git push",
+            "git `push`",
             "`git`",
             "git.\nThe\nrest",
             "./git",

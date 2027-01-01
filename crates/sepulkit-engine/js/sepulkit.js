@@ -20,4 +20,5 @@ export {
   text,
 } from "sepulkit:parts";
 export { costs, extension, secret, sleep } from "sepulkit:live";
+export { mcp } from "sepulkit:mcp";
 export { assert, assertEqual, assertThrows } from "sepulkit:tests";

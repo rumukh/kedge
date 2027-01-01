@@ -342,7 +342,7 @@ async fn a_new_prompt_doesnt_wait_for_a_command() {
     assert_eq!(rig.ledger()["tests"], (1, 1));
 }
 
-async fn archive(client: &Follower, talk: &Talk, is_archived: bool) {
+pub async fn archive(client: &Follower, talk: &Talk, is_archived: bool) {
     let archived = SessionIsArchivedChangedAction { is_archived };
     let archived = StateAction::SessionIsArchivedChanged(archived);
     let done = client.client.dispatch(&talk.session, &archived).await;

@@ -8,6 +8,7 @@ import { clean } from "sepulkit:parts";
 const { toBase64, fromBase64, takeBreak } = globalThis.sepulkitNative;
 delete globalThis.sepulkitNative;
 
+export { toBase64 };
 /** The time until the engine stops the code begins again. Only for tests. */
 export { takeBreak };
 
@@ -65,7 +66,7 @@ function responseOf({ status, headers, text, base64 }) {
   };
 }
 
-globalThis.fetch = async (url, { method = "GET", headers = {}, body } = {}) => {
+globalThis.fetch = async (url, { method = "GET", headers = {}, body, seconds } = {}) => {
   const texts = Object.entries(headers).map(([name, value]) => [name, clean(value)]);
   const want = {
     want: "fetch",
@@ -73,6 +74,7 @@ globalThis.fetch = async (url, { method = "GET", headers = {}, body } = {}) => {
     method: String(method).toUpperCase(),
     headers: Object.fromEntries(texts),
     body: body === undefined || body === null ? undefined : clean(body),
+    seconds,
   };
   return responseOf(await wish(want));
 };

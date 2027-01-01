@@ -39,7 +39,7 @@ pub fn publish(file: &str) -> Step {
 }
 
 /// What the calls of a turn have returned.
-fn results(turn: &Turn) -> Vec<String> {
+pub fn results(turn: &Turn) -> Vec<String> {
     let calls = calls(&turn.response_parts);
     let results = calls.map(|call| {
         let call = serde_json::to_value(call).unwrap();
@@ -85,7 +85,7 @@ pub async fn start_on(rig: Rig) -> (Rig, Follower, Talk) {
     start_with(rig, &[]).await
 }
 
-async fn start_with(rig: Rig, variables: &[(&str, &str)]) -> (Rig, Follower, Talk) {
+pub async fn start_with(rig: Rig, variables: &[(&str, &str)]) -> (Rig, Follower, Talk) {
     rig.start_host_with(variables);
     let mut client = rig.client().await;
     client.until("the host", |it| it.mirror.host.clone()).await;

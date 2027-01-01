@@ -1,6 +1,6 @@
 //! What goes on in the background of sessions: servers, and jobs that take long.
 //!
-//! Agents start these. They go on when the turn is over, and the user can stop each of them.
+//! Agents and extensions start these. They go on when the turn is over, and the user can stop each of them.
 
 use std::time::Duration;
 
@@ -205,11 +205,17 @@ fn describe_all(all: &[Running], names_session: bool) -> Vec<String> {
             None => ago(&it.started_at),
             Some(how) => in_words(how),
         };
+        let extension = it.extension.as_ref();
+        let extension = extension.map(|name| format!("  (extension {name})"));
+        let extension = extension.unwrap_or_default();
         let session = match names_session {
             true => format!("  ({title})"),
             false => String::new(),
         };
-        format!("{id}  {kind:<6}  {state:<10}  {}{session}", it.command)
+        format!(
+            "{id}  {kind:<6}  {state:<10}  {}{extension}{session}",
+            it.command
+        )
     });
     lines.collect()
 }
@@ -279,6 +285,7 @@ mod tests {
                 awaited: false,
                 silent: false,
                 ended: None,
+                extension: None,
             },
         }
     }

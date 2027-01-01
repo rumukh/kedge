@@ -352,13 +352,13 @@ pub async fn describe_conflict(link: &mut Link, name: &str, newest: u32) -> Resu
     )))
 }
 
-/// The server for which an extension uses this secret.
-pub async fn server_of(link: &mut Link, name: &str, secret: &str) -> Result<String> {
+/// The server or the program that gets this secret of an extension.
+pub async fn receiver_of(link: &mut Link, name: &str, secret: &str) -> Result<String> {
     let listed = find(link, name).await?;
     let mut needs = listed.manifest.needs.secrets.iter();
     let need = needs.find(|need| need.name == secret);
     let need = need.ok_or_else(|| format!("{name} doesn't need a secret called {secret}."))?;
-    Ok(need.server.clone())
+    Ok(need.receiver().to_owned())
 }
 
 /// Without a value, the host forgets it.
@@ -366,7 +366,7 @@ pub async fn set_secret(
     link: &mut Link,
     name: &str,
     secret: &str,
-    server: String,
+    receiver: String,
     value: Option<String>,
 ) -> Result<()> {
     only_for_users()?;
@@ -375,7 +375,7 @@ pub async fn set_secret(
         channel: EXTENSIONS.into(),
         extension: name.to_owned(),
         secret: secret.to_owned(),
-        server: Some(server),
+        server: Some(receiver),
         value,
     };
     let set = link.request::<Value>(extensions::SET_SECRET, params);

@@ -112,6 +112,15 @@ fn one(parameter: &Parameter, value: &Value, path: &str, problems: &mut Vec<Stri
                 .map(|(index, value)| one(items, value, &format!("{path}[{index}]"), problems))
                 .collect()
         }
+        ParameterType::Object if parameter.properties.is_empty() => match value {
+            Value::Object(_) => value.clone(),
+            // All of this is JSON in a text already, so some models do that here, too.
+            Value::String(text) => match serde_json::from_str(text) {
+                Ok(Value::Object(fields)) => Value::Object(fields),
+                _ => wrong("a JSON object"),
+            },
+            _ => wrong("a JSON object"),
+        },
         ParameterType::Object => object(&parameter.properties, value, path, problems),
     }
 }
@@ -151,6 +160,7 @@ fn type_of(parameter: &Parameter) -> String {
             Some(items) => format!("{}[]", type_of(items)),
             None => "unknown[]".into(),
         },
+        ParameterType::Object if parameter.properties.is_empty() => "object".into(),
         ParameterType::Object => format!("{{ {} }}", signature(&parameter.properties)),
     }
 }
@@ -201,6 +211,22 @@ mod tests {
         assert!(count(json!("3")).unwrap_err().contains("a whole number"));
         let problem = check(&[], &json!({ "a": 1 })).unwrap_err();
         assert_eq!(problem, "There's no `a`. It takes nothing.");
+    }
+
+    #[test]
+    fn an_object_can_have_anything_in_it() {
+        let free: Vec<Parameter> =
+            serde_json::from_value(json!([{ "name": "with", "type": "object" }])).unwrap();
+        assert_eq!(signature(&free), "with: object");
+        let fields = json!({ "a": [1, { "b": null }] });
+        let right = json!({ "with": fields });
+        assert_eq!(check(&free, &right).unwrap(), right);
+        let in_a_text = json!({ "with": fields.to_string() });
+        assert_eq!(check(&free, &in_a_text).unwrap(), right);
+        for wrong in [json!("a"), json!("[1]"), json!([1]), json!(null)] {
+            let problem = check(&free, &json!({ "with": wrong })).unwrap_err();
+            assert!(problem.starts_with("`with` has to be a JSON object, not"));
+        }
     }
 
     #[test]

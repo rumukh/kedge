@@ -9,6 +9,14 @@ An extension is one TypeScript file. It can add tools for you, and for the user 
 
 What isn't declared below doesn't exist. A theme needs no tests.
 
+<!--# just mcp -->
+1. Find out how others start the server. Most of them describe it for a file such as `.mcp.json`, and all of that goes into `mcp({ ... })`, with the same names. Two things are different. A package needs its version, such as `npx -y name@1.2.3`, so look up the newest one. And keys never go into the file: write `secret("NAME")` instead.
+2. Write it into a file such as `{folder}`, which is in this session's own folder for that, and call `sepulkit.publish` with its `path`.
+3. If it needs a key, the answer says how the user can enter it. Tell them that, and never ask for the key itself, or it stays in the conversation.
+4. See whether it works by calling its `tools`, and say in a sentence or two what it can do now.
+
+What isn't declared below doesn't exist. An MCP server needs no tests.
+
 <!--# tool panel hook -->
 1. Write the smallest version that does what the user has asked for into a file such as `{folder}`, which is in this session's own folder for that, and call `sepulkit.publish` with its path. The user is waiting and sees nothing until then. So don't think it through first, and don't draft it in your thoughts: here, a minute of thinking is only a minute of waiting, and trying something takes a second. Publishing finds what's wrong, its pictures show how it looks, and the next version can change everything, also the state. Where two ways are possible, take the simpler one.
 2. Look at the pictures in the answer, repair what's wrong, and add what everybody would miss at once, such as another round of a game. Then publish it again. A new panel opens by itself, and the user has each version on the screen at once and goes on where they were.
@@ -42,4 +50,4 @@ What isn't declared below doesn't exist: no DOM, no Node, no packages, no timers
 
 Limits: 2 s of computing without a break, and `await sleep(0)` is one. That's enough for 40 million simple steps, or to make a sudoku that has exactly one solution, which takes 0.05 to 0.4 s. A whole test has 10 s. Also 64 MB of memory, 1 MB for a state, 10 s for a hook, 10 minutes for a tool, 1 minute for a click or a command. If a version breaks one of them or crashes, Sepulkit goes back to the last one that worked and tells you why.
 
-`sepulkit.guide` with `{"example": "checks"}` shows an extension that uses programs, the network and a secret, and `{"example": "night"}` one with a theme and a hook that asks before a call.
+`sepulkit.guide` with `{"example": "checks"}` shows an extension that uses programs, the network and a secret, `{"example": "repl"}` one that keeps a program running and returns pictures, and `{"example": "night"}` one with a theme and a hook that asks before a call.

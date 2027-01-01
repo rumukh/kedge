@@ -1,7 +1,7 @@
 //! Keys and passwords that the user has entered for extensions.
 //!
-//! Each is for one extension and one server. On Windows they're encrypted for the current user.
-//! Elsewhere the file can only be read by the user.
+//! Each is for one extension, and for one server or one program. On Windows they're encrypted for the
+//! current user. Elsewhere the file can only be read by the user.
 
 use std::{
     collections::BTreeMap,
@@ -12,6 +12,7 @@ use std::{
 };
 
 use base64::{Engine, prelude::BASE64_STANDARD};
+use sepulkit_extension_messages::SecretNeed;
 use serde::{Deserialize, Serialize};
 
 #[cfg_attr(windows, path = "secrets/windows.rs")]
@@ -33,8 +34,17 @@ type Saved = BTreeMap<String, BTreeMap<String, Secret>>;
 
 #[derive(Serialize, Deserialize)]
 struct Secret {
+    /// See [`receiver`].
     server: String,
     value: String,
+}
+
+/// Who gets it, as it's in the file. No server looks like a program there.
+fn receiver(need: &SecretNeed) -> String {
+    match &need.program {
+        Some(program) => format!("program: {program}"),
+        None => need.server.clone(),
+    }
 }
 
 impl Secrets {
@@ -80,19 +90,27 @@ impl Secrets {
         })
     }
 
-    /// The names of those that there are for this extension and their servers.
-    pub fn names(&self, extension: &str) -> Vec<(String, String)> {
+    /// The names of those that this extension needs and the user hasn't entered yet.
+    pub fn missing(&self, extension: &str, needs: &[SecretNeed]) -> Vec<String> {
+        if needs.is_empty() {
+            return Vec::new();
+        }
         let _lock = self.lock();
         let saved = self.read().unwrap_or_default().remove(extension);
-        let names = saved.unwrap_or_default().into_iter();
-        names.map(|(name, secret)| (name, secret.server)).collect()
+        let saved = saved.unwrap_or_default();
+        let is_there = |need: &&SecretNeed| {
+            let secret = saved.get(&need.name);
+            secret.is_some_and(|secret| secret.server == receiver(need))
+        };
+        let missing = needs.iter().filter(|need| !is_there(need));
+        missing.map(|need| need.name.clone()).collect()
     }
 
-    pub fn get(&self, extension: &str, name: &str, server: &str) -> io::Result<Option<String>> {
+    pub fn get(&self, extension: &str, need: &SecretNeed) -> io::Result<Option<String>> {
         let _lock = self.lock();
         let saved = self.read()?;
-        let secret = saved.get(extension).and_then(|all| all.get(name));
-        let Some(secret) = secret.filter(|secret| secret.server == server) else {
+        let secret = saved.get(extension).and_then(|all| all.get(&need.name));
+        let Some(secret) = secret.filter(|secret| secret.server == receiver(need)) else {
             return Ok(None);
         };
         let locked = BASE64_STANDARD
@@ -103,25 +121,19 @@ impl Secrets {
     }
 
     /// Without a value, this forgets it.
-    pub fn set(
-        &self,
-        extension: &str,
-        name: &str,
-        server: &str,
-        value: Option<&str>,
-    ) -> io::Result<()> {
+    pub fn set(&self, extension: &str, need: &SecretNeed, value: Option<&str>) -> io::Result<()> {
         let _lock = self.lock();
         let mut saved = self.read()?;
         let all = saved.entry(extension.to_owned()).or_default();
         match value {
             Some(value) => {
                 let secret = Secret {
-                    server: server.to_owned(),
+                    server: receiver(need),
                     value: BASE64_STANDARD.encode(platform::lock(value.as_bytes())?),
                 };
-                all.insert(name.to_owned(), secret);
+                all.insert(need.name.clone(), secret);
             }
-            None => drop(all.remove(name)),
+            None => drop(all.remove(&need.name)),
         }
         saved.retain(|_, all| !all.is_empty());
         self.write(&saved)
@@ -142,23 +154,45 @@ impl Secrets {
 mod tests {
     use super::*;
 
+    fn need(name: &str, server: &str, program: Option<&str>) -> SecretNeed {
+        SecretNeed {
+            name: name.into(),
+            server: server.into(),
+            program: program.map(Into::into),
+            why: String::new(),
+        }
+    }
+
     #[test]
-    fn a_secret_is_for_one_extension_and_one_server() {
+    fn a_secret_is_for_one_extension_and_one_receiver() {
         let folder = tempfile::tempdir().unwrap();
         let [file, unfinished] = FILES.map(|name| folder.path().join(name));
         let secrets = Secrets::new(folder.path());
-        assert_eq!(secrets.get("a", "KEY", "a.example").unwrap(), None);
-        let set = |name, value| secrets.set("a", name, "a.example", value).unwrap();
-        set("KEY", Some("a synthetic value"));
-        set("OTHER", Some("another one"));
+        let (key, other) = (
+            need("KEY", "a.example", None),
+            need("OTHER", "", Some("gh")),
+        );
+        assert_eq!(secrets.get("a", &key).unwrap(), None);
+        let set = |need, value| secrets.set("a", need, value).unwrap();
+        set(&key, Some("a synthetic value"));
+        set(&other, Some("another one"));
 
         let secrets = Secrets::new(folder.path());
-        let get = |extension, name, server| secrets.get(extension, name, server).unwrap();
-        assert_eq!(get("a", "KEY", "a.example").unwrap(), "a synthetic value");
-        assert_eq!(get("a", "KEY", "b.example"), None);
-        assert_eq!(get("b", "KEY", "a.example"), None);
-        let expected = ["KEY", "OTHER"].map(|name| (name.to_owned(), "a.example".to_owned()));
-        assert_eq!(secrets.names("a"), expected);
+        let get = |extension, need| secrets.get(extension, need).unwrap();
+        assert_eq!(get("a", &key).unwrap(), "a synthetic value");
+        assert_eq!(get("a", &other).unwrap(), "another one");
+        assert_eq!(get("b", &key), None);
+        // A program and a server can have the same name.
+        let others = [
+            need("KEY", "b.example", None),
+            need("KEY", "", Some("a.example")),
+            need("OTHER", "gh", None),
+            need("OTHER", "", Some("gh api")),
+        ];
+        assert!(others.iter().all(|it| get("a", it).is_none()));
+        let missing = |needs: &[SecretNeed]| secrets.missing("a", needs);
+        assert_eq!(missing(&[key.clone(), other.clone()]), [""; 0]);
+        assert_eq!(missing(&others), ["KEY", "KEY", "OTHER", "OTHER"]);
 
         let text = fs::read_to_string(&file).unwrap();
         assert!(!text.contains("a synthetic value"));
@@ -169,10 +203,10 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
 
-        secrets.set("a", "KEY", "a.example", None).unwrap();
-        assert_eq!(get("a", "KEY", "a.example"), None);
+        secrets.set("a", &key, None).unwrap();
+        assert_eq!(get("a", &key), None);
         secrets.remove("a").unwrap();
-        assert_eq!(secrets.names("a"), []);
+        assert_eq!(get("a", &other), None);
 
         // Nothing stays behind if it can't be saved, or after a crash.
         fs::remove_file(&file).unwrap();

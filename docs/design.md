@@ -158,7 +158,7 @@ Models come from the live catalogue, never from a hard-coded list. Providers and
 
 ### In the background
 
-A command holds up its agent until it ends, and then everything that it has started is stopped. For a server, or for a test that takes an hour, that's wrong. So a call of `shell` can return early, while its command goes on. The user sees all of these, and can stop each of them.
+A command holds up its agent until it ends, and then everything that it has started is stopped. For a server, or for a test that takes an hour, that's wrong. So a call of `shell` can return early, while its command goes on. The user sees all of these, and can stop each of them. The [programs that extensions keep running](#extensions) are among them.
 
 - **There are two kinds.** The agent waits for the end of a `task`, such as a build. A `server` stays until somebody stops it. In all other cases, the agent should just wait: that costs nothing, and it can't forget to look at the result. The description of the tool says so.
 - **The call returns after 5 seconds,** with what the command has written by then and the file that gets the rest. A server that can't start has mostly said so in that time, and then it's an ordinary error.
@@ -550,7 +550,7 @@ AHP has automations, too, so other clients can see and change these. [ahp.md](ah
 
 ## Extensions
 
-Extensions can add agent tools, loop hooks, commands with keys, panels, ways to draw code blocks, and themes. Each one is a single TypeScript file.
+Extensions can add agent tools, MCP servers, loop hooks, commands with keys, panels, ways to draw code blocks, and themes. Each one is a single TypeScript file.
 
 1. The agent saves the file and publishes it with one call. A user can do the same with `sepulkit extension add`.
 2. Sepulkit type-checks and compiles it in a contained process, then loads it in a throwaway process, runs its tests and draws its panels, also with the states that are already there. It has no file, network or process access except what was granted, both here and once live. The answer has everything that's wrong, with its place and what to do about it, and pictures of the panels.
@@ -560,9 +560,9 @@ Extensions can add agent tools, loop hooks, commands with keys, panels, ways to 
 
 `tsrs` checks and compiles the TypeScript. Microsoft's compiler is the fallback, and tests compare the two.
 
-**What an agent knows about it.** The tool list never changes, so all of this is behind `ext`: the tools of extensions, and Sepulkit's own such as `sepulkit.publish`. `sepulkit.guide` returns a short guide, the types and two examples, in 9,500 to 14,500 tokens, depending on the model. Until an agent asks for that, extensions cost it only the description of `ext`, and a sentence in the system prompt that says what belongs in Sepulkit and not in the project. With the next prompt, it hears which tools have come, changed or gone, and what has become of its own versions.
+**What an agent knows about it.** The tool list never changes, so all of this is behind `ext`: the tools of extensions, and Sepulkit's own such as `sepulkit.publish`. `sepulkit.guide` returns a short guide, the types and two examples, in 10,500 to 16,000 tokens, depending on the model. Until an agent asks for that, extensions cost it only the description of `ext`, and a sentence in the system prompt that says what belongs in Sepulkit and not in the project. With the next prompt, it hears which tools have come, changed or gone, and what has become of its own versions.
 
-**Only what it needs.** With `{"for": ["tool"]}`, the guide only has what's needed for a tool. That's less than half of it, and for a theme a tenth. Marks in the same files say who needs what, so there's nothing to maintain twice. In 36 trials with GPT-6 Luna, tools and themes then cost about 45% less and a small game 13%, and nothing was missing. It hardly got faster, because nearly all of the time is the model's own. That's why an agent that doesn't say what it wants to write gets everything: asking back would take a large model three more seconds.
+**Only what it needs.** With `{"for": ["tool"]}`, the guide only has what's needed for a tool. That's less than half of it, and for a theme or an MCP server less than a tenth. Marks in the same files say who needs what, so there's nothing to maintain twice. In 36 trials with GPT-6 Luna, tools and themes then cost about 45% less and a small game 13%, and nothing was missing. It hardly got faster, because nearly all of the time is the model's own. That's why an agent that doesn't say what it wants to write gets everything: asking back would take a large model three more seconds.
 
 **From a wish to a panel.** The first thing that somebody wanted from an installed Sepulkit was a sudoku. It took the agent 31 minutes and seven versions. Boards had to be made of 81 buttons, which were too many. Nobody said what the limits are, so it tried them out. It couldn't see its panel, so it took pictures of the user's screen. And it tested in Node how fast its code is. In a trial with the same model, effort and words, there was now a sudoku to play after two minutes, and it was finished after three and a half, with one version. Nearly all of that is the model's own time, so what counts is how little it has to find out and to plan:
 
@@ -576,7 +576,8 @@ Extensions can add agent tools, loop hooks, commands with keys, panels, ways to 
 - **Without a question,** an extension can compute, keep a state and read the files in the folder of a session. Everything else needs the user: servers, secrets, programs, other folders, changing files, and seeing what the user and the agents write or what agents have cost.
 - **The question says what it adds up to.** It starts with what all privileges together make possible, in Sepulkit's words, such as "It could send every file in the folders of your sessions to `api.github.com`." Then come the privileges, each with the author's reason. Whatever comes from the author is marked as such, so an extension can't speak for Sepulkit. If its code has invisible characters or letters that look like others, the question says that, too, because few users read the code.
 - **Later versions** only lead to a question if they want something new, because an agent could do the same with its shell. Secrets and conversations are different: nobody but an extension can use a secret, or see and comment on what happens in all sessions. Otherwise, an agent that somebody has misled could change an extension that the user has already approved, and do all of that without anybody noticing. So with one of those, the user is asked about every new version, and sees what has changed. The question says which of the two applies. Going back to a version that was approved before needs none.
-- **Secrets** are entered by the user and stay in the host. An extension only has a placeholder for one, which the host replaces on the way to the server that the secret is for. Redirects only lead to servers that were approved, and never take a secret along to another one. If a server sends one back, the host takes it out again, whichever request had it. That's against mistakes: a server could still change it first.
+- **Programs** are named in one of two ways: `git` allows any arguments, and `git log -20` only these. The question says which of the two it is. A command line can only be written down in one way, without any quotes inside of a word, so nobody has to know the rules of a shell to see what runs. If one gets a package from the internet, such as `npx`, it has to name the version, or nobody would know what they say yes to.
+- **Secrets** are entered by the user and stay in the host. An extension only has a placeholder for one, which the host replaces on the way to the server that the secret is for. Redirects only lead to servers that were approved, and never take a secret along to another one. A secret can also be for a program, which gets it as an environment variable. If a server or a program sends one back, the host takes it out again, whoever has asked. That's against mistakes: they could still change it first.
 - **Requests belong to the host.** An extension says what it wants from which server, and the host says everything that's about the connection, such as the name of the server and how long the request is.
 - **Other computers in the network** are only reached if an approved folder is there. Sepulkit finds that out before it looks at a path, because Windows would already sign in there. The source of an extension has to be an ordinary file on this computer, because it's read before anybody is asked.
 - **What was checked is all there is.** While an extension runs, no text ever becomes code. So neither a file nor a server can add something that nobody has seen.
@@ -584,7 +585,7 @@ Extensions can add agent tools, loop hooks, commands with keys, panels, ways to 
 - **What extensions say is never mistaken for Sepulkit's words,** neither by the user nor by the model. A prompt from an extension says who has sent it.
 - **In a folder that isn't trusted,** tools of extensions ask first like all others, unless they only read.
 
-**The same rules as for other tools.** A call is saved before it runs, and never runs again by itself. When it's stopped, so is everything it has started. Its output is limited. What can't be undone needs a `confirm` in the extension. If it runs a program or writes a file without one, Sepulkit's own check of commands still finds what can't be undone and refuses it.
+**The same rules as for other tools.** A call is saved before it runs, and never runs again by itself. When it's stopped, so is everything it has started. Its output is limited, and can have up to four images, which the agent and the user see. What can't be undone needs a `confirm` in the extension. If it runs a program or writes a file without one, Sepulkit's own check of commands still finds what can't be undone and refuses it. What a program gets to read counts, too, and so do its variables.
 
 **States.** An extension has one state for each session, one for each project and one for all of them. They're plain JSON objects that its code changes directly. Sepulkit saves them together after each handler, before anyone hears about its result, and then draws its panels again.
 
@@ -605,7 +606,24 @@ Extensions can add agent tools, loop hooks, commands with keys, panels, ways to 
 
 **Limits.** The engine stops code that computes for more than 2 s without a break, or needs more than 64 MB. If it can't, the host ends the process after 3 s, and the system when it needs more than 160 MB. Only CPU time counts, so a busy computer doesn't stop good extensions. Nothing but the panel of the extension waits for that. The engine is an interpreter, so with less, making a puzzle would already be too much. Tools have 10 minutes, clicks and commands one. An extension shares its JavaScript with the part of the engine that's written in it, so the host checks everything that matters to others once more: whose state something is, how large it is, how much the extension wants at once and how much it logs.
 
-**Processes.** An extension only has one while somebody needs it, and for a minute after that. All of them end with the host. One needs 1.4 MB of memory of its own, and 3 MB with a panel of 100 rows.
+**Processes.** An extension only has one while somebody needs it or a program of it runs, and for a minute after that. All of them end with the host. One needs 1.4 MB of memory of its own, and 3 MB with a panel of 100 rows.
+
+**Programs that stay.** Some are only useful if they keep running, such as a language server, the shell of a database, or a Python that remembers its variables. `session.start` returns the one that the session already has, or starts it. The user sees it [in the background](#in-the-background) with the name of the extension, and can stop it there. In a trial, GPT-6 Luna made a JavaScript REPL with it in 37 seconds, at the first attempt.
+
+- **One at a time.** A tool, a click or a refresh has the program from its first word to it until its own end, and the others wait. Otherwise, two of them would get each other's answers.
+- **Whoever is stopped stops it, too.** Nobody knows what it still has to say to a question that nobody waits for any more. So if a call is stopped, or has waited for a line for too long, the program ends with it, and the next call starts it again. After an error in the extension's own code, it stays.
+- **It ends when nobody needs it:** when nothing has used it for ten minutes, or for as long as the extension wants, with its session, with each new version, when the extension is switched off, and with the host. When a device loses its rights, all of them end, because nobody knows what it has asked of them. First, a program hears that nothing more comes, and most of them end then and clean up. They have ten seconds for that, or two if somebody waits for it. Then it's killed with everything that it has started. The user sees it until it's really gone, and the next version only starts its own after that, because two at once could want the same port or the same file.
+- **It has limits.** An extension can have five of them in a session. What one writes waits until somebody reads it, but with 4 MB of that, the program has to wait, too.
+- **It can have a folder that belongs to the extension.** In a project, `npx` and the like would rather run what they find there than what the user has agreed to. This folder stays until the extension is removed.
+
+**MCP servers.** Each one is an extension with a few lines, `extension({ name, description, ...mcp({ ... }) })`. What goes into `mcp` has the same names as in files such as `.mcp.json`. So nothing about a server is new for the user: they agree to exactly this one, its keys are where all keys are, each version stays, and they can switch it off.
+
+- **A whole server has two tools.** `docs.tools` lists what it can do, and `docs.call` does it. So the list of tools never changes, and a server costs next to nothing until an agent wants something from it. What it can do is told in as much detail as fits into 12,000 characters. For more, the agent asks by name.
+- **Nothing starts because a folder is open.** Sepulkit never looks for the files of other programs. An agent or the user makes an extension of what's in there, and then comes the question.
+- **The user is asked before an agent uses a tool of a server for the first time,** and each time if the server says that it can destroy something. Nobody but the server knows what a tool does, so its own words only ever lead to more questions.
+- **A program starts in the folder of its extension,** see above. A package needs its version, or somebody else would decide every day what runs.
+- **Whatever a server says begins with whose words they are,** because some of them could be meant for the agent.
+- **Both ways to talk to one work,** for programs and for addresses: since 2026, each request stands for itself, and before, a handshake came first. If a server wants to know something, the agent asks the user and calls again. Signing in with OAuth is missing. Servers that also take a key work without it.
 
 **Speed,** measured through the protocol with release builds on a busy PC, see `sepulkit-tests/tests/all/speed.rs`:
 
@@ -1026,7 +1044,7 @@ The first complete run, after the warm-up and at the end:
 
 ## Not in v1
 
-Other model providers, other import sources, OS sandbox, direct connections without a private network, MCP, sub-agents, worktree management and signed installers. The [Android app](#android-app) comes when it's ready, and v1 doesn't wait for it.
+Other model providers, other import sources, OS sandbox, direct connections without a private network, sub-agents, worktree management and signed installers. The [Android app](#android-app) comes when it's ready, and v1 doesn't wait for it.
 
 The OS sandbox comes first after v1. Until then, the check for irreversible commands is a seat belt, not a security boundary: a script can get around it.
 

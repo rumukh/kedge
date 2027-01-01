@@ -6921,6 +6921,7 @@ dependencies = [
  "base64",
  "bytes",
  "futures-util",
+ "image",
  "memchr",
  "reqwest",
  "rusqlite",

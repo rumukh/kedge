@@ -614,6 +614,7 @@ impl Watched {
             stop: &self.stop,
             output: &mut output,
             used: &|time| self.has_used(time),
+            talk: None,
         })
     }
 
