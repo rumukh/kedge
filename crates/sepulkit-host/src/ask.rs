@@ -89,12 +89,22 @@ async fn answer(host: &Arc<Host>, wanted: Ask) -> Result<Answered, Fault> {
     let first = own.as_ref().unwrap_or(&usual);
     let first = chosen.as_ref().map_or(&first.model, |it| &it.id);
     let source = host.sources.of(first);
+    let models = host.provider_of(first);
     // Unlike the list that clients have, this one knows at once if a model turns out not to hear.
-    let fresh = source.models.models().await.unwrap_or_default();
+    let fresh = models.models().await;
     let (known, elsewhere) = {
         let mut memory = host.remembered.get();
-        if !fresh.is_empty() {
-            memory.set_models(source.id.as_deref(), fresh);
+        if chosen.is_none() && memory.has_lost_source_of(first) {
+            let message =
+                format!("The usual model {first} isn't there any more. Choose another one.");
+            return Err(Fault::invalid(message));
+        }
+        match fresh {
+            Ok(fresh) if !fresh.is_empty() => memory.set_models(source.id.as_deref(), fresh),
+            Err(error) if memory.models_beside(first).is_empty() => {
+                return Err(Fault::internal(error.message));
+            }
+            _ => {}
         }
         let is_known = |info: &ModelInfo| host.sources.of(&info.id).id == source.id;
         let all = memory.all_models().cloned();
@@ -131,7 +141,7 @@ async fn answer(host: &Arc<Host>, wanted: Ask) -> Result<Answered, Fault> {
         expected: Expected::default(),
     };
     (host.warm_up)();
-    let reply = patiently(&*source.models, &request).await;
+    let reply = patiently(&*models, &request).await;
     let reply = reply.map_err(|error| {
         if let ModelErrorKind::Rejected | ModelErrorKind::NoModel = error.kind {
             // Maybe it can't hear after all, or it's gone. Clients should know that, too.

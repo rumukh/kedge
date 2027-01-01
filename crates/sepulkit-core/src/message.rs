@@ -293,9 +293,12 @@ impl Cost {
 
     /// What this is more than `other`, or nothing.
     pub fn saturating_sub(self, other: Self) -> Self {
+        let nanos = self.nanos.saturating_sub(other.nanos);
+        let in_dollars = self.in_dollars.saturating_sub(other.in_dollars);
         Self {
-            nanos: self.nanos.saturating_sub(other.nanos),
-            in_dollars: self.in_dollars.saturating_sub(other.in_dollars),
+            nanos,
+            // An earlier version may have saved `other` without saying that it was in dollars.
+            in_dollars: in_dollars.min(nanos),
             ..self
         }
     }
@@ -346,7 +349,16 @@ mod tests {
             sum.saturating_sub(Cost::dollars(0.42)),
             Cost::credits(2_500_000_000)
         );
-        // The cheapest models cost far less than a billionth of a dollar for each token.
+        let forgotten = Cost {
+            in_dollars: 0,
+            ..Cost::dollars(0.42)
+        };
+        let more = sum.saturating_sub(forgotten);
+        assert_eq!(
+            (more.nanos, more.in_dollars),
+            (2_500_000_000, 2_500_000_000)
+        );
+        // A token of the cheapest models costs 28 billionths of a dollar, and nothing of that gets lost.
         let token = Cost::dollars(0.028 / 1e6);
         assert_eq!(token.times(1e6), Cost::dollars(0.028));
 

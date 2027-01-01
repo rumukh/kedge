@@ -21,8 +21,7 @@ use sepulkit_core::model::{
 use sepulkit_link::extension::ModelSource;
 use tokio::sync::Notify;
 
-/// What the ID of a model says about where it's from. If there's no such source, that doesn't mean anything, and
-/// it's one of Copilot.
+/// What the ID of a model says about where it's from. Copilot's don't say anything.
 pub fn origin(model: &str) -> Option<&str> {
     model.split_once('/').map(|(origin, _)| origin)
 }
@@ -40,8 +39,9 @@ pub struct Source {
 }
 
 /// For those who wait until there's a list.
-#[derive(Default)]
 struct Wanted {
+    /// Whether the host is just finding out which models there are, or is about to.
+    is_on_its_way: bool,
     /// How often somebody has wanted one.
     asked: u64,
     /// How many of them have an answer. A list or a failure only counts for those who had asked
@@ -49,6 +49,17 @@ struct Wanted {
     answered: u64,
     /// Why there are no models, as of the last answer.
     problem: Option<String>,
+}
+
+impl Default for Wanted {
+    fn default() -> Self {
+        Self {
+            is_on_its_way: true,
+            asked: 0,
+            answered: 0,
+            problem: None,
+        }
+    }
 }
 
 impl Source {
@@ -95,14 +106,21 @@ impl Source {
         (wanted.answered >= turn).then_some(problem)
     }
 
-    /// For [`Self::has_answered`], before the host asks.
-    pub fn asked(&self) -> u64 {
-        self.wanted().asked
+    /// The host is about to ask. Returns the number for [`Self::has_answered`].
+    pub fn is_asked(&self) -> u64 {
+        let mut wanted = self.wanted();
+        wanted.is_on_its_way = true;
+        wanted.asked
     }
 
     pub fn has_answered(&self, asked: u64, problem: Option<String>) {
         let mut wanted = self.wanted();
+        wanted.is_on_its_way = false;
         (wanted.answered, wanted.problem) = (asked, problem);
+    }
+
+    pub fn is_on_its_way(&self) -> bool {
+        self.wanted().is_on_its_way
     }
 
     fn wanted(&self) -> MutexGuard<'_, Wanted> {
@@ -133,7 +151,7 @@ impl Sources {
         iter::once(&self.copilot).chain(&self.others)
     }
 
-    /// The one that a model is from.
+    /// The one that a model is from. If that isn't there any more, it's Copilot, which doesn't know this model.
     pub fn of(&self, model: &str) -> &Arc<Source> {
         let is_from = |it: &&Arc<Source>| it.id.as_deref() == origin(model);
         self.others.iter().find(is_from).unwrap_or(&self.copilot)
@@ -158,6 +176,31 @@ impl Sources {
             })
         });
         others.collect()
+    }
+}
+
+/// Copilot, for somebody who doesn't want it. Otherwise, its own program would be downloaded, only to say the
+/// same.
+pub struct NotSignedIn;
+
+impl NotSignedIn {
+    fn error() -> ModelError {
+        ModelError {
+            kind: ModelErrorKind::SignInNeeded,
+            message: "This model is from GitHub Copilot, and you aren't signed in there.".into(),
+            retry_after: None,
+        }
+    }
+}
+
+#[async_trait]
+impl ModelProvider for NotSignedIn {
+    async fn models(&self) -> Result<Vec<ModelInfo>, ModelError> {
+        Err(Self::error())
+    }
+
+    async fn reply(&self, _: ModelRequest, _: MakeWay) -> Result<ReplyStream, ModelError> {
+        Err(Self::error())
     }
 }
 

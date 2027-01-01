@@ -8,8 +8,10 @@ use sepulkit_link::{
     extension::{self, HOST, SignIn, UsageExtra},
 };
 use sepulkit_tests::{
-    SIGN_IN_FIRST,
-    script::{ASKED_GITHUB, FEWER, Failure, OTHER, OTHER_FAILS, OTHER_SOURCE, Step, prompt, say},
+    OTHER_SIGN_IN, SIGN_IN_FIRST,
+    script::{
+        ASKED_GITHUB, DELAY, FEWER, Failure, OTHER, OTHER_FAILS, OTHER_SOURCE, Step, prompt, say,
+    },
 };
 use serde_json::{Value, json};
 
@@ -228,6 +230,11 @@ async fn nobody_has_to_sign_in_to_github() {
     ask_host(&client, extension::SIGN_IN).await;
     until_models(&mut client, &[COPILOTS, OTHERS].concat()).await;
     assert!(asked_github(&rig) > 0);
+    let old = client.new_session(&rig).await;
+    for channel in [&*old.chat, HOST] {
+        let small = json!({ "id": COPILOTS[1] });
+        client.use_model(channel, small).await.unwrap();
+    }
     ask_host(&client, extension::SIGN_OUT).await;
     until_models(&mut client, &OTHERS).await;
     let status = fine(&rig, &["status"]);
@@ -240,7 +247,83 @@ async fn nobody_has_to_sign_in_to_github() {
     until_models(&mut client, &OTHERS).await;
     client.open(&talk, None).await;
     client.ask(&talk, &costs(7)).await;
+    // What's left from that time says what it needs, and asks nobody.
+    client.open(&old, None).await;
+    let turn = client.ask(&old, &costs(1)).await;
+    let Some(ResponsePart::Error(problem)) = turn.response_parts.last() else {
+        panic!("{turn:?}");
+    };
+    let expected = "This model is from GitHub Copilot, and you aren't signed in there.";
+    let problem = (&*problem.error.error_type, &*problem.error.message);
+    assert_eq!(problem, ("signInNeeded", expected));
+    let refused = sepulkit(&rig, &["ask", "Why?"]);
+    assert!(refused.err.contains(expected), "{refused:?}");
     assert_eq!(asked_github(&rig), asked);
+    assert_eq!(sign_in(&client), Some(SignIn::Unknown));
+}
+
+/// They had nothing else then, so the models were still in the list. With 0.9.0, the host doesn't even know that
+/// they've signed out.
+#[tokio::test(flavor = "multi_thread")]
+async fn who_has_signed_out_before_does_not_get_copilot_back() {
+    for with_an_earlier_version in [false, true] {
+        let rig = Rig::new();
+        rig.start_host_with(&[(SIGN_IN_FIRST, "1")]);
+        let mut client = rig.client().await;
+        ask_host(&client, extension::SIGN_IN).await;
+        until_models(&mut client, &COPILOTS).await;
+        ask_host(&client, extension::SIGN_OUT).await;
+        let is_out = |it: &Follower| matches!(sign_in(it)?, SignIn::SignedOut { .. }).then_some(());
+        client.until("the end of the sign-in", is_out).await;
+        until_models(&mut client, &COPILOTS).await;
+        rig.kill_host();
+        if with_an_earlier_version {
+            let file = rig.place.folder.join("host.json");
+            let memory = fs::read(&file).unwrap();
+            let mut memory: Value = serde_json::from_slice(&memory).unwrap();
+            let said = memory.as_object_mut().unwrap().remove("wants_copilot");
+            assert_eq!(said, Some(json!(false)));
+            fs::write(&file, memory.to_string()).unwrap();
+        }
+
+        start_host(&rig, &[(SIGN_IN_FIRST, "1")]);
+        let mut client = rig.client().await;
+        until_models(&mut client, &OTHERS).await;
+        let asked = asked_github(&rig);
+        assert_eq!(asked > 0, with_an_earlier_version);
+        rig.kill_host();
+        start_host(&rig, &[(SIGN_IN_FIRST, "1")]);
+        let mut client = rig.client().await;
+        until_problem(&mut client, None).await;
+        fine(&rig, &["ask", "Why?"]);
+        assert_eq!(asked_github(&rig), asked);
+    }
+}
+
+/// As it always was for those who have nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_signing_out_the_sign_in_of_another_program_counts() {
+    let rig = Rig::new();
+    let with_github_cli = [(SIGN_IN_FIRST, "1"), (OTHER_SIGN_IN, "1")];
+    start_host(&rig, &with_github_cli);
+    let mut client = rig.client().await;
+    until_models(&mut client, &OTHERS).await;
+    assert_eq!(sign_in(&client), Some(SignIn::Unknown));
+    let both = [COPILOTS, OTHERS].concat();
+    for (what, is_own) in [(extension::SIGN_IN, true), (extension::SIGN_OUT, false)] {
+        ask_host(&client, what).await;
+        let is_it = |it: &Follower| match sign_in(it)? {
+            SignIn::SignedIn { through, .. } => (through.is_none() == is_own).then_some(()),
+            _ => None,
+        };
+        client.until(what, is_it).await;
+        until_models(&mut client, &both).await;
+    }
+    rig.kill_host();
+    start_host(&rig, &with_github_cli);
+    let mut client = rig.client().await;
+    until_problem(&mut client, None).await;
+    until_models(&mut client, &both).await;
 }
 
 /// That's another company with another price.
@@ -283,6 +366,30 @@ async fn sepulkit_goes_nowhere_else_by_itself() {
         (model.id == OTHERS[0]).then_some(())
     };
     client.until("the next model", next).await;
+
+    // And now, all of that source is gone.
+    rig.kill_host();
+    rig.start_host();
+    let mut client = rig.client().await;
+    until_models(&mut client, &COPILOTS[..1]).await;
+    let asked = rig.requests().len();
+    let talk = client.new_session(&rig).await;
+    let extra = client.extra(&talk);
+    assert_eq!(extra.model.unwrap().id, OTHERS[1]);
+    assert!(extra.model_missing);
+    let refused = sepulkit(&rig, &["ask", "Why?"]);
+    let expected = "The usual model other/scripted-small isn't there any more.";
+    assert!(refused.err.contains(expected), "{refused:?}");
+    assert_eq!(rig.requests().len(), asked);
+}
+
+/// Otherwise, whatever somebody wants right after the start would fail.
+#[test]
+fn the_first_list_of_another_source_is_worth_waiting_for() {
+    let rig = Rig::new();
+    start_host(&rig, &[(SIGN_IN_FIRST, "1"), (DELAY, "1500")]);
+    let shown = fine(&rig, &["model"]);
+    assert!(shown.contains(OTHERS[0]), "{shown}");
 }
 
 #[test]

@@ -18,7 +18,7 @@ use sepulkit_contain::be_silent_if_ending;
 use sepulkit_core::{
     agent::{Limits, ModelChoice, Setup, Trust},
     id::{GrantId, SessionId},
-    model::{ModelErrorKind, ModelInfo},
+    model::{ModelErrorKind, ModelInfo, ModelProvider},
     tool::{Instructions, Tool, ToolSpec},
 };
 use sepulkit_extensions::Ext;
@@ -59,7 +59,7 @@ use crate::{
     settings::{Memory, Remembered, Settings},
     shared::{About, Root},
     sign_in::{Account, SignedIn, User},
-    sources::{Source, Sources},
+    sources::{NotSignedIn, Source, Sources},
     updates::Updates,
     web::{MOST_PAGES, Search},
 };
@@ -444,6 +444,15 @@ impl Host {
         self.sources.of(id).ask.notify_one();
     }
 
+    /// Who answers for this model.
+    pub fn provider_of(&self, model: &str) -> Arc<dyn ModelProvider> {
+        let source = self.sources.of(model);
+        match source.is_copilot() && !self.wants_copilot() {
+            true => Arc::new(NotSignedIn),
+            false => source.models.clone(),
+        }
+    }
+
     /// For Copilot, GitHub's own program has to be downloaded. So that only happens if somebody wants it.
     pub fn wants_copilot(&self) -> bool {
         let is_signed_in = matches!(self.about.get().sign_in, SignIn::SignedIn { .. });
@@ -513,11 +522,9 @@ impl Host {
         while let Err(crash) = tokio::spawn(self.clone().keep_current(source.clone())).await
             && crash.is_panic()
         {
-            if source.is_copilot() {
-                self.about.set_preparing(&self.hub, None);
-            }
             let problem = "Something crashed. Sepulkit's log says more.";
-            self.has_answered(&source, source.asked(), Some(problem.into()));
+            source.has_answered(source.is_asked(), Some(problem.into()));
+            self.show_sources();
             tokio::time::sleep(FIRST_RETRY).await;
         }
     }
@@ -525,25 +532,23 @@ impl Host {
     async fn keep_current(self: Arc<Self>, source: Arc<Source>) {
         let mut retry = FIRST_RETRY;
         loop {
-            let asked = source.asked();
+            let asked = source.is_asked();
             if source.is_copilot() && !self.wants_copilot() {
-                self.has_answered(&source, asked, Some(SIGN_IN_FIRST.into()));
+                if !self.remembered.get().models.is_empty() {
+                    self.remember_models(&source, Vec::new()).await;
+                }
+                source.has_answered(asked, Some(SIGN_IN_FIRST.into()));
+                self.show_sources();
                 source.ask.notified().await;
                 continue;
             }
             let sign_in = self.sign_in_number();
-            if source.is_copilot() {
-                let preparing = preparing(&self.sources, &self.remembered.get(), self.first_use);
-                self.about.set_preparing(&self.hub, preparing);
-            }
+            let mut needs_sign_in = false;
+            self.show_sources();
             let (problem, pause) = match source.models.models().await {
                 Ok(models) => {
                     retry = FIRST_RETRY;
-                    let (host, source) = (self.clone(), source.clone());
-                    let saved = move || host.remember_models(&source, &models);
-                    if let Ok(Err(error)) = tokio::task::spawn_blocking(saved).await {
-                        tracing::warn!(%error, "couldn't remember the models");
-                    }
+                    self.remember_models(&source, models).await;
                     (None, MODELS_EVERY)
                 }
                 Err(error) => {
@@ -551,6 +556,7 @@ impl Host {
                     tracing::warn!(from = source.name, %error, "couldn't get the list of models");
                     match error.kind {
                         ModelErrorKind::SignInNeeded => {
+                            needs_sign_in = true;
                             if self.about.get().sign_in != SignIn::Unknown {
                                 self.sign_in_has_ended(sign_in, &error.message);
                             }
@@ -568,16 +574,17 @@ impl Host {
                     }
                 }
             };
-            if source.is_copilot() {
-                if problem.is_none() {
-                    self.is_signed_in_after_all().await;
-                }
-                self.about.set_preparing(&self.hub, None);
+            if source.is_copilot() && problem.is_none() {
+                self.is_signed_in_after_all().await;
             }
-            self.has_answered(&source, asked, problem);
+            source.has_answered(asked, problem);
+            self.show_sources();
             if source.is_copilot() {
                 // Only now, because both need GitHub's runtime, and the models are more urgent.
                 self.find_account().await;
+                if needs_sign_in && self.only_had_copilot().await {
+                    continue;
+                }
             }
             tokio::select! {
                 () = tokio::time::sleep(pause) => {}
@@ -586,32 +593,51 @@ impl Host {
         }
     }
 
-    fn has_answered(&self, source: &Source, asked: u64, problem: Option<String>) {
-        source.has_answered(asked, problem);
-        let show = |state: &mut HostState| state.sources = self.sources.show();
-        self.about.change(&self.hub, show);
+    /// Tells clients how it goes with the lists.
+    fn show_sources(&self) {
+        self.about.change(&self.hub, |state| {
+            state.preparing = preparing(&self.sources, &self.remembered.get(), self.first_use);
+            state.sources = self.sources.show();
+        });
     }
 
-    /// Blocks.
-    fn remember_models(&self, source: &Source, models: &[ModelInfo]) -> std::io::Result<()> {
-        let change = |memory: &mut Memory| {
-            memory.set_models(source.id.as_deref(), models.to_vec());
-        };
-        let saved = self.remembered.change(change);
-        // They can be used, even if they couldn't be saved.
-        self.root.set_agent(&self.hub, || {
-            let mut memory = self.remembered.get();
-            change(&mut memory);
-            models::agent(memory.all_models(), memory.long_context())
+    async fn remember_models(self: &Arc<Self>, source: &Arc<Source>, models: Vec<ModelInfo>) {
+        let (host, source) = (self.clone(), source.clone());
+        let saved = tokio::task::spawn_blocking(move || {
+            let change = |memory: &mut Memory| {
+                memory.set_models(source.id.as_deref(), models.clone());
+            };
+            let saved = host.remembered.change(change);
+            // Clients get them, even if they couldn't be saved.
+            host.root.set_agent(&host.hub, || {
+                let mut memory = host.remembered.get();
+                change(&mut memory);
+                models::agent(memory.all_models(), memory.long_context())
+            });
+            if source.is_copilot() {
+                host.imports.set_models(&models);
+            }
+            saved?;
+            host.show_memory();
+            // One of them may have a model that doesn't exist any more.
+            host.sessions.tell_all(|| Job::ModelsChanged);
+            Ok::<(), std::io::Error>(())
         });
-        if source.is_copilot() {
-            self.imports.set_models(models);
+        if let Ok(Err(error)) = saved.await {
+            tracing::warn!(%error, "couldn't remember the models");
         }
-        saved?;
-        self.show_memory();
-        // One of them may have a model that doesn't exist any more.
-        self.sessions.tell_all(|| Job::ModelsChanged);
-        Ok(())
+    }
+
+    /// Whether the user had Copilot in an earlier version and has signed out there, before there was anything
+    /// else. Its models were still in the list then, so the host had to look first.
+    async fn only_had_copilot(self: &Arc<Self>) -> bool {
+        let is_signed_out = self.about.get().sign_in == SignIn::SignedOut { problem: None };
+        let has_said_so = self.remembered.get().wants_copilot.is_some();
+        if !self.sources.has_others() || !is_signed_out || has_said_so {
+            return false;
+        }
+        self.remember_copilot(false).await;
+        !self.wants_copilot()
     }
 
     // Folders.
@@ -760,11 +786,8 @@ impl Host {
             // Nothing has changed. Asking again could take long, see `Parts::first_use`.
             return Ok(());
         }
-        if signed_out == Ok(true) {
-            self.remember_copilot(false).await;
-        }
         // Also after a failure, because the attempt has ended.
-        self.look_who_is_signed_in().await;
+        self.look_who_is_signed_in(signed_out == Ok(true)).await;
         signed_out.map(drop).map_err(Fault::internal)
     }
 
@@ -781,13 +804,17 @@ impl Host {
         // Nobody has to wait for that.
         let host = self.clone();
         self.work
-            .spawn(async move { host.look_who_is_signed_in().await });
+            .spawn(async move { host.look_who_is_signed_in(false).await });
         true
     }
 
     /// After an attempt to sign in has ended, or somebody has signed out.
-    async fn look_who_is_signed_in(&self) {
+    async fn look_who_is_signed_in(self: &Arc<Self>, has_signed_out: bool) {
         let sign_in = self.ask_who_is_signed_in().await;
+        // Otherwise, the sign-in of another program counts again.
+        if has_signed_out && sign_in == (SignIn::SignedOut { problem: None }) {
+            self.remember_copilot(false).await;
+        }
         {
             let signing_in = self.signing_in();
             // Somebody may have started over in the meantime, and clients show that.
@@ -798,19 +825,12 @@ impl Host {
         self.sources.copilot().ask.notify_one();
     }
 
-    /// Whether the user wants Copilot although there are others. If not, its models are of no use to them.
+    /// See [`Memory::wants_copilot`].
     async fn remember_copilot(self: &Arc<Self>, is_wanted: bool) {
         let host = self.clone();
         let saved = tokio::task::spawn_blocking(move || {
-            let forget = !is_wanted && host.sources.has_others();
-            host.remembered.change(|memory| {
-                memory.wants_copilot = is_wanted;
-                if forget {
-                    memory.models.clear();
-                }
-            })?;
-            host.show_memory();
-            Ok::<(), std::io::Error>(())
+            let change = |memory: &mut Memory| memory.wants_copilot = Some(is_wanted);
+            host.remembered.change(change)
         });
         if let Ok(Err(error)) = saved.await {
             tracing::warn!(%error, "couldn't remember whether the user wants Copilot");
@@ -841,8 +861,8 @@ impl Host {
 
     /// The server doesn't accept the credentials of this sign-in any more.
     pub fn sign_in_has_ended(&self, number: u64, problem: &str) {
-        // Whoever signs in at the moment already knows.
-        if self.is_signing_in() {
+        // Whoever signs in at the moment already knows. And who has never wanted to has only met an old session.
+        if self.is_signing_in() || !self.wants_copilot() {
             return;
         }
         self.about.change(&self.hub, |state| {
@@ -871,14 +891,21 @@ impl Host {
     }
 }
 
-/// What the user should know while the host doesn't know any models.
+/// What the user should know while the host doesn't know any models, and finds out which there are.
 fn preparing(sources: &Sources, memory: &Memory, first_use: &str) -> Option<String> {
-    let has_none = memory.all_models().next().is_none();
-    (has_none && wants_copilot(sources, memory)).then(|| first_use.to_owned())
+    if memory.all_models().next().is_some() {
+        return None;
+    }
+    let mut asked = sources.all().filter(|source| source.is_on_its_way());
+    asked.find_map(|source| match source.is_copilot() {
+        true => wants_copilot(sources, memory).then(|| first_use.to_owned()),
+        false => Some(format!("Getting the models from {}.", source.name)),
+    })
 }
 
 fn wants_copilot(sources: &Sources, memory: &Memory) -> bool {
-    !sources.has_others() || memory.wants_copilot || !memory.models.is_empty()
+    let has_models = !memory.models.is_empty();
+    !sources.has_others() || memory.wants_copilot.unwrap_or(has_models)
 }
 
 pub fn not_saved(error: std::io::Error) -> Fault {

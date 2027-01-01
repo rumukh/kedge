@@ -136,10 +136,10 @@ pub struct Memory {
     /// file.
     #[serde(skip)]
     pub sources: Vec<String>,
-    /// Whether the user has signed in to GitHub with Sepulkit. Who has another source and has never done
-    /// that doesn't need Copilot.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub wants_copilot: bool,
+    /// Whether the user has last signed in to GitHub with Sepulkit, or signed out. `None` if they've never done
+    /// either, or with an earlier version. Only matters if there are other sources.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wants_copilot: Option<bool>,
     /// Whether everything that other programs had was imported once. Since then, hardly anything is
     /// missing in the store.
     pub has_imported: bool,
@@ -335,6 +335,12 @@ impl Memory {
         self.models_beside(id).iter().find(|info| info.id == id)
     }
 
+    /// Whether it's from a source that isn't there any more.
+    pub fn has_lost_source_of(&self, id: &str) -> bool {
+        let is_there = |origin: &str| self.sources.iter().any(|it| it == origin);
+        origin(id).is_some_and(|origin| !is_there(origin)) && self.find_model(id).is_none()
+    }
+
     /// Copilot's come first.
     pub fn all_models(&self) -> impl Iterator<Item = &ModelInfo> {
         let others = self.sources.iter();
@@ -355,7 +361,8 @@ impl Memory {
     }
 
     /// The model for the next new session. If the last one doesn't exist any more, it's the first one of the
-    /// same source. Another source is another company and has another price, so only the user goes there.
+    /// same source. Another source is another company and has another price, so only the user goes there. If
+    /// all of it is gone, it's still the last one, and its sessions say that they need another.
     pub fn next_model(&self) -> Option<ModelChoice> {
         let again = |info| self.choose_again(&ModelChoice::new(info, None, None));
         let Some(last) = &self.model else {
@@ -366,9 +373,11 @@ impl Memory {
             ..last.clone()
         };
         match self.models_beside(&last.model).first() {
-            // Nobody knows yet whether it still exists.
-            None => Some(last),
-            Some(first) => self.choose_again(&last).or_else(|| again(first)),
+            Some(first) if !self.has_lost_source_of(&last.model) => {
+                self.choose_again(&last).or_else(|| again(first))
+            }
+            // Nobody knows yet whether it still exists, or it doesn't.
+            _ => Some(last),
         }
     }
 
@@ -658,8 +667,8 @@ mod tests {
             ("one/gone", Some(false), "one/a"),
             ("two/a", None, "two/a"),
             ("gone", Some(false), "gpt"),
-            // That's no source, so it can only be a name.
-            ("three/a", Some(false), "gpt"),
+            // There's no such source any more, and that's no reason to go to another one.
+            ("three/a", Some(false), "three/a"),
         ] {
             assert_eq!(remembered.has_model(id), is_there, "{id}");
             assert_eq!(choose(&remembered, id).as_deref(), Some(and_then), "{id}");
