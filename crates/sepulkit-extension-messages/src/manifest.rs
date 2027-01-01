@@ -43,6 +43,9 @@ pub struct Manifest {
     pub themes: Vec<Theme>,
     /// How many tests it has.
     pub tests: usize,
+    /// It's an MCP server, so most of its code is Sepulkit's own.
+    #[serde(skip_serializing_if = "is_false")]
+    pub mcp: bool,
 }
 
 /// What it may do beyond keeping its own state. The user has to agree.

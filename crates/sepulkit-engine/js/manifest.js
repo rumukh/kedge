@@ -69,5 +69,6 @@ export function manifestOf(definition) {
       syntax: syntax ?? {},
     })),
     tests: Object.keys(definition.tests ?? {}).length,
+    mcp: Boolean(definition.mcp),
   };
 }

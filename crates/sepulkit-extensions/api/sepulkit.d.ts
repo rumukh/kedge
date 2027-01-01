@@ -208,12 +208,14 @@ declare module "sepulkit" {
     costs?: string;
   }
 
+  //# tool panel hook mcp
   /**
    * Stands for a secret in `fetch`, such as `Bearer ${secret("GITHUB_TOKEN")}` in a header. Sepulkit
    * puts in the real one when the request leaves. The extension never gets to see it.
    */
   export function secret(name: string): string;
 
+  //# tool panel hook
   /**
    * What the user's agents have cost, in all sessions of the last `days`, 366 at most. One entry for
    * each prompt that is done, the newest first. If there are more than 10,000, the oldest are missing.
@@ -240,6 +242,33 @@ declare module "sepulkit" {
     /** The ID of the session. */
     session: string;
   }
+
+  //# mcp
+  // --- MCP servers
+
+  /**
+   * Makes an extension of an MCP server: `extension({ name: "linear", description: "...", ...mcp({ ... }) })`.
+   * Its tool `tools` lists what the server can do, and `call` does it. The user is asked before an agent uses
+   * something of it for the first time, and each time if it can destroy something.
+   */
+  export function mcp(server: McpServer): Mcp;
+  /** `why` is for the user: what they get from it. The rest has the same names as in `.mcp.json`. */
+  export type McpServer = { why: string } & (
+    | {
+        url: string;
+        /** A key is `{ Authorization: `Bearer ${secret("LINEAR_KEY")}` }`. */
+        headers?: Record<string, string>;
+      }
+    | {
+        /** It starts in a folder of its own. So if it needs the project, give it the whole path. */
+        command: string;
+        args?: readonly string[];
+        /** A key is `{ LINEAR_KEY: secret("LINEAR_KEY") }`. Both have the same name. */
+        env?: Record<string, string>;
+        /** It ends when nobody has used it for so long, 10 if you leave it out. Then it forgets everything. */
+        minutes?: number;
+      }
+  );
 
   //# tool
   // --- Tools
@@ -273,12 +302,13 @@ declare module "sepulkit" {
     progress(text: string): void;
   }
 
+  /** An object without `properties` can have any. */
   export type Parameter = { description?: string; optional?: true } & (
     | { type: "string"; enum?: readonly string[] }
     | { type: "number" | "integer"; minimum?: number; maximum?: number }
     | { type: "boolean" }
     | { type: "array"; items: Parameter }
-    | { type: "object"; properties: Record<string, Parameter> }
+    | { type: "object"; properties?: Record<string, Parameter> }
   );
 
   //# panel hook
@@ -714,6 +744,22 @@ declare module "sepulkit" {
 
   export interface Extension {
     readonly kind: "extension";
+  }
+
+  export interface Mcp {
+    needs: Needs;
+    sharedState: { allowed: string[]; asksAlways: string[] };
+    tools: {
+      tools: Tool<{ names: { type: "array"; items: { type: "string" }; optional: true } }, any>;
+      call: Tool<
+        {
+          tool: { type: "string" };
+          arguments: { type: "object"; optional: true };
+          answers: { type: "object"; optional: true };
+        },
+        any
+      >;
+    };
   }
 
   /** What `run` gets for these parameters. */

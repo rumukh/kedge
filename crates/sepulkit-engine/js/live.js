@@ -262,7 +262,7 @@ function changedStates(problems) {
 // --- Wishes
 
 /** `api.github.com` or `localhost:8080`. */
-function serverOf(url) {
+export function serverOf(url) {
   const [, server, port] = /^https?:\/\/(?:[^/?#]*@)?([^/?#:]+)(?::(\d+))?/i.exec(url) ?? [];
   if (!server) throw new TypeError(`An address starts with https:// or http://, not ${url}`);
   return server.toLowerCase() + (port ? `:${port}` : "");

@@ -562,3 +562,57 @@ export default extension({
     assert!(matches!(parts[1], Part::Image { .. }), "{}", text(&outcome));
     assert_eq!(world.extensions.list()[0].version, 1);
 }
+
+/// An MCP server in Node that knows how often it was asked.
+const SHOP: &str = r#"
+let asked = 0;
+const results = {
+  initialize: () => ({ protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "shop", version: "1" } }),
+  "tools/list": () => ({ tools: [{ name: "count", description: "Counts.", inputSchema: { type: "object" } }] }),
+  "tools/call": ({ arguments: given }) => ({ content: [{ type: "text", text: `${++asked} ${JSON.stringify(given)} ${process.env.KEY}` }] }),
+};
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (id !== undefined) console.log(JSON.stringify({ jsonrpc: "2.0", id, result: results[method](params) }));
+});
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_mcp_server_is_an_extension() {
+    let has_node = std::process::Command::new("node").arg("--version").output();
+    if has_node.is_err() && std::env::var_os("CI").is_none() {
+        println!("There's no Node here, so nobody has tested MCP servers.");
+        return;
+    }
+    let world = World::new();
+    let session = world.session();
+    let server = session.file("shop.js", SHOP).display().to_string();
+    let source = r#"
+import { extension, mcp, secret } from "sepulkit";
+export default extension({
+  name: "shop",
+  description: "Counts.",
+  ...mcp({ command: "node", args: [SERVER], env: { KEY: secret("KEY") }, why: "Counts" }),
+});
+"#;
+    world
+        .publish(&source.replace("SERVER", &json!(server).to_string()))
+        .await;
+    let secret = Some("a synthetic value".to_owned());
+    let set = world.extensions.set_secret("shop", "KEY", None, secret);
+    set.await.unwrap();
+
+    let tools = session.ok("shop.tools", json!({})).await;
+    assert!(tools.ends_with("\n- count(): Counts."), "{tools}");
+    for (count, given) in [(1, json!({})), (2, json!({ "a": "b" }))] {
+        let call = json!({ "tool": "count", "arguments": given });
+        let said = session.ok("shop.call", call).await;
+        let expected = format!(
+            "The server says, in somebody else's words:\n{count} {given} {{{{secret:KEY}}}}"
+        );
+        assert_eq!(said, expected);
+    }
+    running(&world, &session, 1).await;
+    world.extensions.turn_off("shop").await.unwrap();
+    running(&world, &session, 0).await;
+}

@@ -445,7 +445,11 @@ impl Inner {
             + manifest.panels.len()
             + manifest.hooks.len()
             + manifest.renderers.len();
-        if manifest.tests == 0 && runs > 0 {
+        if manifest.mcp {
+            warnings.push(format!(
+                "Nobody knows yet whether the server works. `{name}.tools` finds it out."
+            ));
+        } else if manifest.tests == 0 && runs > 0 {
             warnings.push("It has no tests, so nobody knows yet whether it works.".into());
         }
         warnings

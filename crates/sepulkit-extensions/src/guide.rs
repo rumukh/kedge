@@ -15,12 +15,12 @@ use crate::TYPES;
 const GUIDE: &str = include_str!("../api/guide.md");
 
 /// What somebody can want to write.
-pub const KINDS: [&str; 4] = ["tool", "panel", "theme", "hook"];
+pub const KINDS: [&str; 5] = ["tool", "panel", "theme", "hook", "mcp"];
 
 /// Somebody can ask for these by name. The others are only in the parts that need them.
 const NAMED: usize = 5;
 
-const EXAMPLES: [(&str, &str); 7] = [
+const EXAMPLES: [(&str, &str); 8] = [
     ("todo", include_str!("../api/examples/todo.ts")),
     ("dots", include_str!("../api/examples/dots.ts")),
     ("checks", include_str!("../api/examples/checks.ts")),
@@ -28,6 +28,7 @@ const EXAMPLES: [(&str, &str); 7] = [
     ("repl", include_str!("../api/examples/repl.ts")),
     ("decisions", include_str!("../api/examples/decisions.ts")),
     ("dusk", include_str!("../api/examples/dusk.ts")),
+    ("docs", include_str!("../api/examples/docs.ts")),
 ];
 
 /// Where the files of extensions go that an agent works on. They live as long as the session.
@@ -121,6 +122,9 @@ fn examples_for(kinds: &[&str]) -> Vec<&'static str> {
         (true, false) => names.push("dusk"),
         (false, false) => {}
     }
+    if wants("mcp") {
+        names.push("docs");
+    }
     names
 }
 
@@ -206,7 +210,7 @@ mod tests {
 
     #[test]
     fn nobody_sees_the_marks() {
-        let kinds: [&[&str]; 4] = [&[], &["theme"], &["tool"], &["panel", "hook"]];
+        let kinds: [&[&str]; 5] = [&[], &["theme"], &["mcp"], &["tool"], &["panel", "hook"]];
         for kinds in kinds {
             let text = text(Path::new("here"), kinds, "");
             let marks = ["//#", "<!--", "{part}", "{folder}", "\n\n\n"];
@@ -221,7 +225,9 @@ mod tests {
         let (whole, tool, theme) = (text(&[], ""), text(&["tool"], ""), text(&["theme"], ""));
         assert!(theme.len() * 8 < whole.len(), "{}", theme.len());
         assert!(tool.len() * 2 < whole.len(), "{}", tool.len());
-        assert!(tool.contains("`for` can also be `panel`, `theme`, `hook`."));
+        assert!(tool.contains("`for` can also be `panel`, `theme`, `hook`, `mcp`."));
+        let server = text(&["mcp"], "");
+        assert!(server.len() * 8 < whole.len(), "{}", server.len());
         assert!(!whole.contains("`for` can also be"));
         assert!(!tool.contains("panels?:") && tool.contains("tools?:"));
         // Models ask for an example together with the part, even if it's in there.

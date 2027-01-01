@@ -128,9 +128,9 @@ static OWN_TOOLS: LazyLock<Vec<(Own, ExtensionTool)>> = LazyLock::new(|| {
             Own::Guide,
             "guide",
             true,
-            "How to write an extension. It's one TypeScript file and can add tools for you, and for \
-             the user commands, panels, hooks, ways to draw code blocks, and themes. It goes live \
-             while everything keeps running. Read this before you write one.",
+            "How to write an extension. It's one TypeScript file and can add tools for you, MCP \
+             servers, and for the user commands, panels, hooks, ways to draw code blocks, and themes. \
+             It goes live while everything keeps running. Read this before you write one.",
             json!([
                 { "name": "for", "type": "array", "items": { "type": "string", "enum": guide::KINDS },
                   "optional": true,
@@ -208,7 +208,7 @@ impl Ext {
                 description:
                     "Extends Sepulkit, the program that you run in and that the user sees. \
                               If they want something new there, such as a panel, a command, a \
-                              theme or a tool for you, call `sepulkit.guide` and write it. It's \
+                              theme, an MCP server or a tool for you, call `sepulkit.guide` and write it. It's \
                               live at once, while everything keeps running. This is also how you \
                               use the tools that extensions have added. They can come and go at \
                               any time. Without `tool`, this lists all of them with their \

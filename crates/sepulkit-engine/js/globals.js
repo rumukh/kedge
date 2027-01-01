@@ -8,6 +8,7 @@ import { clean } from "sepulkit:parts";
 const { toBase64, fromBase64, takeBreak } = globalThis.sepulkitNative;
 delete globalThis.sepulkitNative;
 
+export { toBase64 };
 /** The time until the engine stops the code begins again. Only for tests. */
 export { takeBreak };
 

@@ -165,9 +165,22 @@ async fn an_agent_gets_the_part_that_it_needs() {
     assert!(published.contains("The user can choose the theme dusk"));
     // The guide says that it needs none.
     assert!(!published.contains("no tests"), "{published}");
+
+    let guide = session
+        .ok("sepulkit.guide", json!({ "for": ["mcp"] }))
+        .await;
+    let (_, example) = guide.split_once("## An example: docs\n\n```ts\n").unwrap();
+    let (example, _) = example.split_once("```").unwrap();
+    session.file("docs.ts", example);
+    let publish = json!({ "path": "docs.ts" });
+    let published = session.ok("sepulkit.publish", publish).await;
+    assert!(
+        published.contains("`docs.tools` finds it out.") && !published.contains("no tests"),
+        "{published}"
+    );
     let game = json!({ "for": ["game"] });
     let problem = session.err("sepulkit.guide", game).await;
-    let expected = "one of: tool, panel, theme, hook";
+    let expected = "one of: tool, panel, theme, hook, mcp";
     assert!(problem.contains(expected), "{problem}");
 }
 

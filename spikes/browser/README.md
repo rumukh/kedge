@@ -1,6 +1,6 @@
 # A browser for agents, and MCP as extensions
 
-A design with a prototype. Everything here was tried with Sepulkit 0.7.2. The browser is in the product by now, and [the design](../../docs/design.md#a-browser) says how it works there. MCP isn't.
+A design with a prototype. Everything here was tried with Sepulkit 0.7.2. Both are in the product by now, and the design says how [the browser](../../docs/design.md#a-browser) and [MCP servers](../../docs/design.md#extensions) work there.
 
 ## In short
 

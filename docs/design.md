@@ -549,7 +549,7 @@ AHP has automations, too, so other clients can see and change these. [ahp.md](ah
 
 ## Extensions
 
-Extensions can add agent tools, loop hooks, commands with keys, panels, ways to draw code blocks, and themes. Each one is a single TypeScript file.
+Extensions can add agent tools, MCP servers, loop hooks, commands with keys, panels, ways to draw code blocks, and themes. Each one is a single TypeScript file.
 
 1. The agent saves the file and publishes it with one call. A user can do the same with `sepulkit extension add`.
 2. Sepulkit type-checks and compiles it in a contained process, then loads it in a throwaway process, runs its tests and draws its panels, also with the states that are already there. It has no file, network or process access except what was granted, both here and once live. The answer has everything that's wrong, with its place and what to do about it, and pictures of the panels.
@@ -559,9 +559,9 @@ Extensions can add agent tools, loop hooks, commands with keys, panels, ways to 
 
 `tsrs` checks and compiles the TypeScript. Microsoft's compiler is the fallback, and tests compare the two.
 
-**What an agent knows about it.** The tool list never changes, so all of this is behind `ext`: the tools of extensions, and Sepulkit's own such as `sepulkit.publish`. `sepulkit.guide` returns a short guide, the types and two examples, in 10,000 to 15,500 tokens, depending on the model. Until an agent asks for that, extensions cost it only the description of `ext`, and a sentence in the system prompt that says what belongs in Sepulkit and not in the project. With the next prompt, it hears which tools have come, changed or gone, and what has become of its own versions.
+**What an agent knows about it.** The tool list never changes, so all of this is behind `ext`: the tools of extensions, and Sepulkit's own such as `sepulkit.publish`. `sepulkit.guide` returns a short guide, the types and two examples, in 10,500 to 16,000 tokens, depending on the model. Until an agent asks for that, extensions cost it only the description of `ext`, and a sentence in the system prompt that says what belongs in Sepulkit and not in the project. With the next prompt, it hears which tools have come, changed or gone, and what has become of its own versions.
 
-**Only what it needs.** With `{"for": ["tool"]}`, the guide only has what's needed for a tool. That's less than half of it, and for a theme a tenth. Marks in the same files say who needs what, so there's nothing to maintain twice. In 36 trials with GPT-6 Luna, tools and themes then cost about 45% less and a small game 13%, and nothing was missing. It hardly got faster, because nearly all of the time is the model's own. That's why an agent that doesn't say what it wants to write gets everything: asking back would take a large model three more seconds.
+**Only what it needs.** With `{"for": ["tool"]}`, the guide only has what's needed for a tool. That's less than half of it, and for a theme or an MCP server less than a tenth. Marks in the same files say who needs what, so there's nothing to maintain twice. In 36 trials with GPT-6 Luna, tools and themes then cost about 45% less and a small game 13%, and nothing was missing. It hardly got faster, because nearly all of the time is the model's own. That's why an agent that doesn't say what it wants to write gets everything: asking back would take a large model three more seconds.
 
 **From a wish to a panel.** The first thing that somebody wanted from an installed Sepulkit was a sudoku. It took the agent 31 minutes and seven versions. Boards had to be made of 81 buttons, which were too many. Nobody said what the limits are, so it tried them out. It couldn't see its panel, so it took pictures of the user's screen. And it tested in Node how fast its code is. In a trial with the same model, effort and words, there was now a sudoku to play after two minutes, and it was finished after three and a half, with one version. Nearly all of that is the model's own time, so what counts is how little it has to find out and to plan:
 
@@ -614,6 +614,15 @@ Extensions can add agent tools, loop hooks, commands with keys, panels, ways to 
 - **It ends when nobody needs it:** when nothing has used it for ten minutes, or for as long as the extension wants, with its session, with each new version, when the extension is switched off, and with the host. When a device loses its rights, all of them end, because nobody knows what it has asked of them. First, a program hears that nothing more comes, and most of them end then and clean up. They have ten seconds for that, or two if somebody waits for it. Then it's killed with everything that it has started. The user sees it until it's really gone, and the next version only starts its own after that, because two at once could want the same port or the same file.
 - **It has limits.** An extension can have five of them in a session. What one writes waits until somebody reads it, but with 4 MB of that, the program has to wait, too.
 - **It can have a folder that belongs to the extension.** In a project, `npx` and the like would rather run what they find there than what the user has agreed to. This folder stays until the extension is removed.
+
+**MCP servers.** Each one is an extension with a few lines, `extension({ name, description, ...mcp({ ... }) })`. What goes into `mcp` has the same names as in files such as `.mcp.json`. So nothing about a server is new for the user: they agree to exactly this one, its keys are where all keys are, each version stays, and they can switch it off.
+
+- **A whole server has two tools.** `docs.tools` lists what it can do, and `docs.call` does it. So the list of tools never changes, and a server costs next to nothing until an agent wants something from it. What it can do is told in as much detail as fits into 12,000 characters. For more, the agent asks by name.
+- **Nothing starts because a folder is open.** Sepulkit never looks for the files of other programs. An agent or the user makes an extension of what's in there, and then comes the question.
+- **The user is asked before an agent uses a tool of a server for the first time,** and each time if the server says that it can destroy something. Nobody but the server knows what a tool does, so its own words only ever lead to more questions.
+- **A program starts in the folder of its extension,** see above. A package needs its version, or somebody else would decide every day what runs.
+- **Whatever a server says begins with whose words they are,** because some of them could be meant for the agent.
+- **Both ways to talk to one work,** for programs and for addresses: since 2026, each request stands for itself, and before, a handshake came first. If a server wants to know something, the agent asks the user and calls again. Signing in with OAuth is missing. Servers that also take a key work without it.
 
 **Speed,** measured through the protocol with release builds on a busy PC, see `sepulkit-tests/tests/all/speed.rs`:
 
@@ -1034,7 +1043,7 @@ The first complete run, after the warm-up and at the end:
 
 ## Not in v1
 
-Other model providers, other import sources, OS sandbox, direct connections without a private network, MCP, sub-agents, worktree management and signed installers. The [Android app](#android-app) comes when it's ready, and v1 doesn't wait for it.
+Other model providers, other import sources, OS sandbox, direct connections without a private network, sub-agents, worktree management and signed installers. The [Android app](#android-app) comes when it's ready, and v1 doesn't wait for it.
 
 The OS sandbox comes first after v1. Until then, the check for irreversible commands is a seat belt, not a security boundary: a script can get around it.
 
