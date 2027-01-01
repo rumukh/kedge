@@ -6,6 +6,7 @@ use std::{
     io,
     net::IpAddr,
     path::{Path, PathBuf},
+    pin::pin,
     process::Stdio,
     thread,
     time::{Duration, Instant},
@@ -45,6 +46,9 @@ const USER_PATIENCE: Duration = Duration::from_secs(10 * 60);
 
 /// How long everything may take to end.
 pub const LONGEST_END: Duration = Duration::from_secs(15);
+
+/// How far apart several programs may hear of the same Ctrl+C.
+const CTRL_C: Duration = Duration::from_millis(300);
 
 /// Node loads this before Playwright. Without it, Playwright wouldn't notice that this program is gone: it looks for
 /// the end of its input, but never reads it.
@@ -257,13 +261,17 @@ impl Open {
     /// Returns when the browser has ended, and nothing is left of it.
     async fn stay(mut self, owner: &Owner) -> Result<u8> {
         let playwright = &mut self.playwright.process;
-        let ended = tokio::select! {
-            ended = playwright.wait() => ended.is_ok(),
-            _ = tokio::signal::ctrl_c() => {
-                let _ = self.browser.stop().await;
-                timeout(LONGEST_END, playwright.wait()).await.is_ok()
-            }
+        let mut ctrl_c = pin!(tokio::signal::ctrl_c());
+        let is_interrupted = tokio::select! {
+            _ = &mut ctrl_c => true,
+            // In a terminal, Ctrl+C reaches Playwright as well, and that may be faster.
+            _ = playwright.wait() => timeout(CTRL_C, ctrl_c).await.is_ok(),
         };
+        if is_interrupted {
+            let _ = self.browser.stop().await;
+            let _ = timeout(LONGEST_END, playwright.wait()).await;
+            return Ok(INTERRUPTED);
+        }
         let folder = &self.room.folder;
         let is_closed = folder.join(CLOSED).exists();
         let last_use = fs::metadata(folder.join(USED)).and_then(|used| used.modified());
@@ -278,7 +286,7 @@ impl Open {
         drop(self);
         if is_forgotten && !is_closed {
             line("Nobody has used the browser for an hour, so it has closed itself.");
-        } else if ended && !is_closed {
+        } else if !is_closed {
             return Err(
                 "The browser has ended by itself. Maybe it has crashed, or somebody has ended it."
                     .into(),

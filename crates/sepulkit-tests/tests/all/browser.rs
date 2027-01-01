@@ -364,6 +364,40 @@ fn nothing_is_left_of_a_browser() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
+/// In a terminal, no host looks after the browser.
+#[cfg(unix)]
+#[test]
+fn nothing_is_left_of_a_browser_of_the_user() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
+    };
+
+    let Some(rig) = prepare(Rig::new()) else {
+        return;
+    };
+    let address = serve(Duration::ZERO);
+    for has_crashed in [false, true] {
+        let mut open = rig.sepulkit(&["browser", "open", &address]);
+        let mut open = open.stdout(Stdio::piped()).spawn().unwrap();
+        let mut lines = BufReader::new(open.stdout.take().unwrap());
+        let mut said = String::new();
+        while !said.contains("It stays open until") {
+            assert!(lines.read_line(&mut said).unwrap() > 0, "{said}");
+        }
+        assert!(!programs(&rig).is_empty());
+        if has_crashed {
+            kill(&rig, |it| it.contains("cliDaemon.js"));
+        } else {
+            let mut ctrl_c = Command::new("kill");
+            ctrl_c.args(["-INT", &open.id().to_string()]);
+            assert!(ctrl_c.status().unwrap().success());
+        }
+        let code = if has_crashed { 1 } else { 130 };
+        assert_eq!(open.wait().unwrap().code(), Some(code));
+        assert_eq!(what_is_left(&rig), None);
+    }
+}
 /// Nobody else ever has what the user signs in with, and it only lasts as long as they want.
 #[test]
 fn the_user_signs_in_themselves() {
