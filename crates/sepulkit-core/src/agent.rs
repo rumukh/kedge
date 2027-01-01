@@ -204,8 +204,8 @@ pub use self::{
     machine::{Agent, MOST_REMINDERS, NoBeginning, Saved, UnderWay},
     output::{Action, DoneCall, Event, Matter, Moment, Output, Step, Work},
     record::{
-        CallEnd, CallEnded, Entry, Failure, FailureKind, LARGEST_SHOWN, LeftOut, NoteReason,
-        Pictures, Record, Stretch, StretchReason, Thinking, Thought, TurnEnd,
+        CallEnd, CallEnded, Changed, Entry, Failure, FailureKind, LARGEST_SHOWN, LeftOut,
+        NoteReason, Pictures, Record, Stretch, StretchReason, Thinking, Thought, TurnEnd,
     },
     state::{Carried, InBackground, KnownPrompt, Left},
     turn::{Call, CallResult, CallState, Ended, Item, PartId, Turn, TurnHead, texts_of},

@@ -11,6 +11,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use sepulkit_changes::{git::Git, others::Others};
 use sepulkit_contain::be_silent_if_ending;
 use sepulkit_core::{
     agent::{Limits, ModelChoice, Setup, Trust},
@@ -96,6 +97,10 @@ pub struct Host {
     pub warm_up: WarmUp,
     limits: Limits,
     pub sessions: Sessions,
+    /// What the agents do in the same projects.
+    pub others: Others,
+    /// Only for looking at what has changed.
+    pub git: Git,
     /// See [`Parts::linger`].
     pub linger: Duration,
     /// See [`Parts::forget`].
@@ -182,6 +187,7 @@ impl Host {
         let extensions = Extensions::new(&store, folder, hub.clone(), work.clone(), extensions)?;
         let mut tools = parts.tools;
         tools.push(Arc::new(Ext::new(extensions.all.clone())));
+        let commands = parts.commands.clone();
         let allows_all = memory.allow_all;
         let allows_all = allows_all.is_some_and(|said| devices.check(said.by).is_ok());
         Ok(Self {
@@ -225,6 +231,8 @@ impl Host {
             warm_up: parts.warm_up,
             limits: parts.limits,
             sessions: Sessions::default(),
+            others: Others::default(),
+            git: Arc::new(move || commands.program("git")),
             linger: parts.linger,
             forget: parts.forget,
             silence: parts.silence,

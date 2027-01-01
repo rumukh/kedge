@@ -12,6 +12,7 @@ use std::{
 };
 
 use futures_util::{FutureExt, StreamExt};
+use sepulkit_changes::watch::{Call, Watcher};
 use sepulkit_contain::be_silent_if_ending;
 use sepulkit_core::{
     agent::{Input, Moment, Work},
@@ -280,6 +281,14 @@ impl Drop for Running {
     }
 }
 
+/// For whoever looks after what changes.
+pub struct Seen {
+    pub watcher: Watcher,
+    /// `None` if the call changes nothing.
+    pub call: Option<Call>,
+}
+
+#[expect(clippy::too_many_arguments, reason = "each of them is something else")]
 pub fn run(
     host: &Host,
     work: Work,
@@ -288,8 +297,10 @@ pub fn run(
     scratch: PathBuf,
     cancel: CancellationToken,
     reports: Inbox,
+    seen: Seen,
 ) -> Running {
-    let call = work.call;
+    let Seen { watcher, mut call } = seen;
+    let (mut seen, call) = (call.take(), work.call);
     let output = Arc::new(LiveOutput {
         call,
         text: Mutex::default(),
@@ -316,10 +327,17 @@ pub fn run(
         tracing::debug!(%call, tool = work.tool, "a call starts");
         let start = Instant::now();
         let run = async {
+            let work = Arc::new(work);
+            if let Some(seen) = &mut seen {
+                seen.begins(&work, &context.place).await;
+            }
             match tool {
                 // The user was faster than the disk.
                 _ if context.cancel.is_cancelled() => failed("It never started.".into()),
-                Some(tool) => tool.run(work.arguments, context).await,
+                Some(tool) => {
+                    let arguments = Arc::unwrap_or_clone(work).arguments;
+                    tool.run(arguments, context).await
+                }
                 None => failed(format!("There's no tool called \"{}\".", work.tool)),
             }
         };
@@ -335,9 +353,12 @@ pub fn run(
         }
         let goes_on = outcome.background.is_some();
         tracing::debug!(%call, took = ?start.elapsed(), goes_on, "a call has ended");
+        if let Some(seen) = seen {
+            seen.ends(&outcome).await;
+        }
         reports.send(Job::Report(Input::Ran { call, outcome }));
         if goes_on {
-            report_end(ongoing, call, reports).await;
+            report_end(ongoing, call, reports, watcher).await;
         }
     });
     Running {
@@ -350,13 +371,18 @@ pub fn run(
 }
 
 /// Waits for the end of what this call has left in the background.
-pub fn follow(host: &Host, call: ExecutionId, reports: Inbox) {
+pub fn follow(host: &Host, call: ExecutionId, reports: Inbox, watcher: Watcher) {
     host.work
-        .spawn(report_end(host.ongoing.clone(), call, reports));
+        .spawn(report_end(host.ongoing.clone(), call, reports, watcher));
 }
 
-async fn report_end(ongoing: Ongoing, call: ExecutionId, reports: Inbox) {
-    let outcome = ongoing.end_of(call).await.unwrap_or_default();
+async fn report_end(ongoing: Ongoing, call: ExecutionId, reports: Inbox, watcher: Watcher) {
+    let outcome = ongoing.end_of(call).await;
+    // Otherwise, it may go on somewhere else.
+    if let Some(outcome) = &outcome {
+        watcher.background_ended(call, outcome);
+    }
+    let outcome = outcome.unwrap_or_default();
     tracing::debug!(%call, "what a call had left in the background has ended");
     reports.send(Job::Report(Input::BackgroundEnded { call, outcome }));
 }

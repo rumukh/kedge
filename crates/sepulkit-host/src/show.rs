@@ -28,8 +28,8 @@ use ahp_types::{
 };
 use sepulkit_core::{
     agent::{
-        self, Call, CallEnd, CallResult, CallState, Delivery, Event, Failure, FailureKind, Item,
-        ModelChoice, NoteReason, PartId, StretchReason, TurnEnd, TurnHead,
+        self, Call, CallEnd, CallResult, CallState, Changed, Delivery, Event, Failure, FailureKind,
+        Item, ModelChoice, NoteReason, PartId, StretchReason, TurnEnd, TurnHead,
     },
     id::{ExecutionId, PromptId},
     message::{Cost, CostUnit, InText, Part, Picture, Usage, UserMessage},
@@ -50,6 +50,7 @@ use std::time::Duration;
 use crate::{
     content::{Content, Talk},
     names, prompts,
+    session::changes,
 };
 
 /// Inputs of more bytes than this are only referenced.
@@ -114,6 +115,7 @@ fn parts(talk: Talk, turn: &agent::Turn) -> Vec<ResponsePart> {
                 parts.push(tool_call(show.state(is_over)));
             }
             Item::Text { id, text, pictures } => parts.extend(text_parts(*id, text, pictures)),
+            Item::Changed(changed) => parts.extend(changes(talk, changed)),
             other => parts.extend(part(other)),
         }
     }
@@ -190,6 +192,16 @@ fn tool_call(tool_call: ToolCallState) -> ResponsePart {
     ResponsePart::ToolCall(Box::new(ToolCallResponsePart { tool_call }))
 }
 
+/// One line about what has changed in a turn. Whoever doesn't know that kind sees it like any other note.
+fn changes(talk: Talk, changed: &Changed) -> Option<ResponsePart> {
+    let summary = changes::summary(talk, changed)?;
+    let text = match &*summary.note {
+        "" => summary.title.clone(),
+        note => format!("{} · {note}", summary.title),
+    };
+    Some(notification(text, NoteExtra::Changes(summary)))
+}
+
 /// Everything but texts and calls. `None` if nobody needs to see it.
 fn part(item: &Item) -> Option<ResponsePart> {
     Some(match item {
@@ -244,7 +256,7 @@ fn part(item: &Item) -> Option<ResponsePart> {
             summarised,
         } => fresh_stretch(*why, (*cleared, *images), *summarised),
         Item::Failed(failure) => ResponsePart::Error(error(failure)),
-        Item::Text { .. } | Item::Call(_) => return None,
+        Item::Text { .. } | Item::Call(_) | Item::Changed(_) => return None,
     })
 }
 
@@ -818,6 +830,7 @@ impl Show<'_> {
             other => {
                 let parts = match &other {
                     Item::Text { id, text, pictures } => text_parts(*id, text, pictures),
+                    Item::Changed(changed) => changes(self.talk, changed).into_iter().collect(),
                     other => part(other).into_iter().collect(),
                 };
                 let parts = parts.into_iter();

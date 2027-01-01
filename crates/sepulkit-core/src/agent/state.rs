@@ -726,6 +726,7 @@ impl State {
                 usage,
                 failure,
             } => self.take_refresh(sent_at(*request, at), usage.as_ref(), *failure),
+            Record::Changed(_) => {}
             Record::RequestFailed {
                 failure,
                 retry_at,

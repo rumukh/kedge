@@ -705,6 +705,10 @@ impl Agent {
                 self.live.wake = None;
                 Ok(Taken::Done)
             }
+            Input::Changed(changed) => {
+                self.save(fx, Record::Changed(changed));
+                Ok(Taken::Done)
+            }
         }
     }
 
@@ -1954,7 +1958,7 @@ impl Agent {
     }
 
     fn check(&mut self, fx: &mut Effects, planned: &PlannedCall) -> Next {
-        let Some(work) = self.work(planned.id, &planned.call, None) else {
+        let Some(work) = self.work(planned.id, &planned.call, None, None) else {
             let text = words::TOOL_IS_GONE.to_owned();
             self.end_unrun_call(fx, planned.id, CallEnd::NotRun, text);
             return Next::Again;
@@ -1966,7 +1970,13 @@ impl Agent {
 
     /// `None` if the call can't run, because the tool was there when the model got the list, but
     /// isn't any more.
-    fn work(&self, id: ExecutionId, call: &ToolCall, approved: Option<String>) -> Option<Work> {
+    fn work(
+        &self,
+        id: ExecutionId,
+        call: &ToolCall,
+        about: Option<&About>,
+        approved: Option<String>,
+    ) -> Option<Work> {
         let mut tools = self.setup.tools.iter();
         tools.find(|tool| tool.name == call.name)?;
         Some(Work {
@@ -1975,6 +1985,8 @@ impl Agent {
             arguments: parse_arguments(&call.arguments).ok()?,
             state: self.state.carried.tool_states.get(&call.name).cloned(),
             approved,
+            title: about.map(|about| about.title.clone()).unwrap_or_default(),
+            read_only: about.is_some_and(|about| about.read_only),
         })
     }
 
@@ -2012,7 +2024,7 @@ impl Agent {
         about: About,
         approved: Option<String>,
     ) -> bool {
-        let Some(work) = self.work(id, call, approved) else {
+        let Some(work) = self.work(id, call, Some(&about), approved) else {
             let text = words::TOOL_IS_GONE.to_owned();
             self.end_unrun_call(fx, id, CallEnd::NotRun, text);
             return false;

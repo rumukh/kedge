@@ -8,9 +8,9 @@ use std::{
 
 use sepulkit_core::{
     agent::{
-        Action, Agent, CallState, Decision, Delivery, Event, FailureKind, InBackground, Input,
-        Item, Limits, ModelChoice, NoteReason, Output, Prompt, Record, Refusal, Setup, Status,
-        Stopped, Taken, Turn, TurnEnd, Work,
+        Action, Agent, CallState, Changed, Decision, Delivery, Event, FailureKind, InBackground,
+        Input, Item, Limits, ModelChoice, NoteReason, Output, Prompt, Record, Refusal, Setup,
+        Status, Stopped, Taken, Turn, TurnEnd, Work,
     },
     id::{ExecutionId, GrantId, PromptId, RequestId},
     message::{AssistantMessage, Author, Part, StopReason, UserMessage},
@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::{
     checks::{Checks, Client},
-    disk::{Disk, SavedSession},
+    disk::{Disk, SavedSession, knows_it_late, what_has_changed},
     fakes::{self, Kinds, Model, Rng},
 };
 
@@ -405,10 +405,18 @@ impl<D: Disk> World<D> {
         let mut seen = seen.clone();
         let mut saved = self.disk.turn(seen.head.id);
         for item in seen.items.iter_mut().chain(&mut saved.items) {
-            if let Item::Call(call) = item
-                && let CallState::Ended(result) = &mut call.state
-            {
-                result.leave_out_large();
+            match item {
+                Item::Call(call) => {
+                    if let CallState::Ended(result) = &mut call.state {
+                        result.leave_out_large();
+                    }
+                }
+                // The host may have said more since then.
+                Item::Changed(changed) => {
+                    assert_eq!(changed.turn, seen.head.id);
+                    (changed.is_late, changed.extra, changed.all) = (false, Value::Null, "".into());
+                }
+                _ => {}
             }
         }
         assert_eq!(seen, saved);
@@ -786,6 +794,14 @@ impl<D: Disk> World<D> {
                     && let Some(host) = &mut self.host
                 {
                     host.not_before = None;
+                }
+                if let Some(late) = what_has_changed(*turn).filter(|_| knows_it_late(*turn)) {
+                    let late = Changed {
+                        is_late: true,
+                        ..late
+                    };
+                    let time = self.rng.below(20_000);
+                    self.report(time, self.life, Input::Changed(late.into()));
                 }
                 let seen = self.client.turns.last().unwrap().clone();
                 assert_eq!(seen.head.id, *turn);

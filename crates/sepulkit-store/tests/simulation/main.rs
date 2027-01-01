@@ -159,6 +159,7 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             woken,
             apart,
             beside,
+            late,
         } = counts;
         let least = [
             crashes,
@@ -204,6 +205,7 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             woken,
             apart,
             beside,
+            late,
         ];
         assert!(least.iter().all(|count| *count > 100), "{least:?}");
         // At most once in each run, because the host remembers it.

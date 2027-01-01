@@ -55,11 +55,21 @@ impl Tone {
     }
 }
 
+/// The address of the [`Changes`] in the last turn of a session, or of all of them up to now. If that turn is still
+/// running, somebody looks at the files before they answer. That's only possible while no call runs. So if an agent
+/// wants to know it, `call` says which one of its calls that is.
+pub fn latest(session: &str, is_whole: bool, call: Option<&str>) -> Uri {
+    let what = if is_whole { "session" } else { "turn" };
+    let call = call.map(|call| format!("/{call}")).unwrap_or_default();
+    format!("x-sepulkit-content:/latest-changes/{session}/{what}{call}")
+}
+
 /// Everything that's behind a [`Summary`]. People see it in this order.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Changes {
-    /// It's only another one than in the turn if that one [was still looking](Summary::is_looking).
+    /// It's only another one than in the turn if that one [was still looking](Summary::is_looking), or if this is about
+    /// the whole session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<Summary>,
     /// What the agent has changed, or tried to change.

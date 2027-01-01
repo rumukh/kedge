@@ -4,9 +4,10 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use sepulkit_core::{
     agent::{
-        Action, Agent, Entry, Event, Input, Output, Record, Refusal, Setup, Step, Taken, Turn,
+        Action, Agent, Changed, Entry, Event, Input, Output, Record, Refusal, Setup, Step, Taken,
+        Turn, TurnEnd,
     },
-    id::GrantId,
+    id::{GrantId, PromptId},
     time::Timestamp,
 };
 use serde_json::Value;
@@ -84,7 +85,19 @@ impl Session {
         now: Timestamp,
         input: Input,
     ) -> Result<Output, StoreError> {
-        let step = self.agent.handle_for(by, now, input);
+        self.handle_and_say(by, now, input, |_, _| None)
+    }
+
+    /// The same. If this ends a turn, `say` can add something to it, see [`Step::say_at_end`].
+    pub fn handle_and_say(
+        &mut self,
+        by: Option<GrantId>,
+        now: Timestamp,
+        input: Input,
+        say: impl FnMut(PromptId, &TurnEnd) -> Option<Changed>,
+    ) -> Result<Output, StoreError> {
+        let mut step = self.agent.handle_for(by, now, input);
+        step.say_at_end(say);
         self.save(step)
     }
 
@@ -126,8 +139,10 @@ impl Session {
         let has_moved = self.held_back.has_moved;
         if has_moved || !self.held_back.records.is_empty() {
             let mut info = self.info.clone();
-            // Nobody has done anything if it was only kept in the server's cache.
-            let is_change = |entry: &&Entry| !matches!(entry.record, Record::Refreshed { .. });
+            // Nobody has done anything if it was only kept in the server's cache, or if the host has found out more.
+            let is_change = |entry: &&Entry| {
+                !matches!(entry.record, Record::Refreshed { .. } | Record::Changed(_))
+            };
             let mut changes = self.held_back.records.iter().filter(is_change);
             info.changed = changes.next_back().map_or(info.changed, |last| last.at);
             info.status = self.agent.status();

@@ -5,7 +5,7 @@ use std::{fmt, time::Duration};
 use serde_json::Value;
 
 use super::record::{
-    CallEnd, CallEnded, Entry, Failure, LeftOut, NoteReason, Pictures, Record, Stretch,
+    CallEnd, CallEnded, Changed, Entry, Failure, LeftOut, NoteReason, Pictures, Record, Stretch,
     StretchReason, Thinking, Thought, TurnEnd,
 };
 use crate::{
@@ -82,6 +82,9 @@ pub enum Item {
     /// The turn failed here, and later the user resumed it. There's no event for this, because
     /// clients already know it from [`Event::TurnEnded`](super::Event::TurnEnded).
     Failed(Failure),
+    /// See [`Record::Changed`]. It comes last. If the turn was resumed after that, there's another one later. If it was
+    /// said late, there's no event for it, and only whoever opens the session after that has it here.
+    Changed(Box<Changed>),
 }
 
 /// Names a piece of text or thinking. Unique within a session.
@@ -204,10 +207,11 @@ impl Call {
 impl Turn {
     /// Puts a turn together from its records.
     ///
-    /// Takes everything from [`TurnStarted`](super::Record::TurnStarted) on, up to the next
-    /// turn. `None` if this turn isn't in there.
+    /// Takes everything from [`TurnStarted`](super::Record::TurnStarted) on, up to the next turn. After that, it only
+    /// takes what came [late](Changed::is_late). `None` if this turn isn't in there.
     pub fn from_entries(id: PromptId, entries: impl IntoIterator<Item = Entry>) -> Option<Turn> {
         let mut turn: Option<Turn> = None;
+        let mut is_over = false;
         for Entry { at, record } in entries {
             match (&mut turn, record) {
                 (
@@ -237,8 +241,12 @@ impl Turn {
                     });
                 }
                 (None, _) => {}
-                (Some(_), Record::TurnStarted { .. }) => break,
-                (Some(turn), record) => turn.add(at, record),
+                (Some(turn), Record::Changed(changed)) if changed.is_late => {
+                    turn.replace_changed(changed);
+                }
+                (Some(_), Record::TurnStarted { .. }) => is_over = true,
+                (Some(turn), record) if !is_over => turn.add(at, record),
+                _ => {}
             }
         }
         turn
@@ -315,7 +323,19 @@ impl Turn {
                 };
             }),
             Record::CallEnded(ended) => self.change(ended.call, |call| call.end(at, ended)),
+            Record::Changed(changed) => self.items.push(Item::Changed(changed)),
             _ => {}
+        }
+    }
+
+    /// It's about this turn or about another one.
+    fn replace_changed(&mut self, late: Box<Changed>) {
+        let changed = self.items.iter_mut().rev().find_map(|item| match item {
+            Item::Changed(changed) => Some(changed),
+            _ => None,
+        });
+        if let Some(changed) = changed.filter(|changed| changed.turn == late.turn) {
+            *changed = late;
         }
     }
 

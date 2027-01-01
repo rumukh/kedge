@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::{
     input::{Delivery, ModelChoice, Prompt, Refusal, Taken},
-    record::{Entry, Failure, TurnEnd},
+    record::{Changed, Entry, Failure, Record, TurnEnd},
     turn::{Call, Item, PartId},
 };
 use crate::{
@@ -23,6 +23,34 @@ pub struct Step {
     /// Save these in one transaction before you use `output`.
     pub records: Vec<Entry>,
     pub output: Output,
+}
+
+impl Step {
+    /// For each turn that this step ends, somebody may have something to add. That gets its place right before the end.
+    /// The agent never looks at it, so nothing else follows from it.
+    pub fn say_at_end(&mut self, mut say: impl FnMut(PromptId, &TurnEnd) -> Option<Changed>) {
+        let mut at = 0;
+        while at < self.records.len() {
+            if let Record::TurnEnded { turn, end } = &self.records[at].record
+                && let Some(changed) = say(*turn, end)
+            {
+                let (turn, changed) = (*turn, Box::new(changed));
+                let is_end = |event: &Event| matches!(event, Event::TurnEnded { turn: it, .. } if *it == turn);
+                if let Some(place) = self.output.events.iter().position(is_end) {
+                    let item = Item::Changed(changed.clone());
+                    let event = Event::ItemAdded { turn, item };
+                    self.output.events.insert(place, event);
+                }
+                let entry = Entry {
+                    at: self.records[at].at,
+                    record: Record::Changed(changed),
+                };
+                self.records.insert(at, entry);
+                at += 1;
+            }
+            at += 1;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -132,6 +160,9 @@ pub struct Work {
     pub state: Option<Value>,
     /// See [`ToolContext::approved`](crate::tool::ToolContext::approved).
     pub approved: Option<String>,
+    /// What the tool has said about it, see [`CallCheck`](crate::tool::CallCheck). Before it's asked, nobody knows that.
+    pub title: String,
+    pub read_only: bool,
 }
 
 /// A change that clients can show. The [module documentation](super) has the matching AHP

@@ -34,6 +34,9 @@ const READERS: usize = 8;
 /// The folder for files that don't count yet.
 const UNFINISHED: &str = "unfinished";
 
+/// See [`Store::looks_path`].
+const LOOKS: &str = "looks";
+
 /// A folder with sessions. Only one can be open for a folder at a time, on the whole machine.
 ///
 /// Cheap to clone.
@@ -81,6 +84,7 @@ impl Store {
         remove_folder(&folder.join(UNFINISHED))?;
         let blobs = BlobFiles::open(&folder.join("blobs"))?;
         let files = session_files(&sessions)?;
+        remove_old_looks(&folder.join(LOOKS), &files);
         let index = Index::open(&folder.join("index.db"), &files, safety)?;
         Ok(Store(Arc::new(Inner {
             folder: folder.to_owned(),
@@ -232,6 +236,7 @@ impl Store {
         self.leave_content_behind();
         remove_folder(&self.scratch_path(id))?;
         remove_folder(&self.branches_folder(id))?;
+        remove_file(&self.looks_path(id))?;
         remove_database(&path)?;
         sync_folder(&self.0.folder.join("sessions"))?;
         self.index().remove(id)
@@ -263,6 +268,12 @@ impl Store {
     /// Where that folder is, whether it exists or not.
     pub fn scratch_path(&self, id: SessionId) -> PathBuf {
         self.0.folder.join("scratch").join(id.to_string())
+    }
+
+    /// The host can remember there what it has seen of the project in the last turn, until that's in the session. It goes
+    /// with the session.
+    pub fn looks_path(&self, id: SessionId) -> PathBuf {
+        self.0.folder.join(LOOKS).join(format!("{id}.log"))
     }
 
     fn seed(&self) -> u64 {
@@ -426,6 +437,27 @@ fn remove_folder(folder: &Path) -> Result<(), StoreError> {
         retry(|| fs::remove_dir_all(folder))?;
     }
     Ok(())
+}
+
+fn remove_file(file: &Path) -> Result<(), StoreError> {
+    if file.exists() {
+        retry(|| fs::remove_file(file))?;
+    }
+    Ok(())
+}
+
+/// An earlier version doesn't know these, so it leaves them behind when it deletes a session.
+fn remove_old_looks(folder: &Path, sessions: &HashSet<SessionId>) {
+    for file in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = file.file_name();
+        let id = name.to_str().and_then(|name| name.strip_suffix(".log"));
+        let id = id.and_then(parse_session_id);
+        if id.is_none_or(|id| !sessions.contains(&id))
+            && let Err(error) = remove_file(&file.path())
+        {
+            tracing::warn!(%error, "couldn't remove what was seen in a session that's gone");
+        }
+    }
 }
 
 fn session_files(folder: &Path) -> Result<HashSet<SessionId>, StoreError> {
