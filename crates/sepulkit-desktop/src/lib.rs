@@ -32,6 +32,8 @@ pub mod sessions;
 pub mod settings;
 #[cfg(feature = "view")]
 pub mod single;
+#[cfg(feature = "view")]
+pub mod sound;
 pub mod store;
 pub mod theme;
 pub mod update;

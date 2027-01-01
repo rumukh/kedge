@@ -29,7 +29,8 @@
 //! | [`Timing`] in the messages of new prompts | AHP has prompts that steer and prompts that wait. But mostly, people just send one, and what fits then depends on what the agent does by the time that it arrives |
 //! | [`ImageExtra`] in the attachments of messages | How large an image is, so that a client can keep the right place for it |
 //! | [`CallExtra`] in tool calls | How long a command has been running, whether it was cancelled or lost, which privileges an extension wants, and images that are for the user and not for the model |
-//! | [`ImageInText`] in the `contentRef`s of answers | Where in the text an image belongs, and how large it is |
+//! | [`ImageInText`] in the `contentRef`s of answers | Where in the text an image or a recording belongs, and how large or long it is |
+//! | [`recording`] in the addresses of recordings | How long one is, so that nobody has to load it for that |
 //! | [`UsageExtra`] in the usage of turns | What a turn costs |
 //! | [`ASK`](crate::ask::ASK) | One question to a model. AHP only has chats, and those stay in the user's list |
 //! | Everything in [`attention`](crate::attention) | What needs the user, without everything else that happens |
@@ -1096,8 +1097,8 @@ impl ThrownAway {
     }
 }
 
-/// An image that an answer shows, as in `![A chart](out/chart.png)`. The host keeps a copy of that
-/// file, and a `contentRef` after the text says where. AHP has no place there for anything else that a
+/// An image or a recording that an answer shows, as in `![A chart](out/chart.png)`. The host keeps a copy of
+/// that file, and a `contentRef` after the text says where. AHP has no place there for anything else that a
 /// client has to know. So the address of the content says it, too, and reading it works all the same.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageInText {
@@ -1106,6 +1107,8 @@ pub struct ImageInText {
     /// What the text calls it. In the example, that's `out/chart.png`.
     pub address: String,
     pub size: Option<ImageExtra>,
+    /// The same as in [`recording`].
+    pub millis: Option<u64>,
 }
 
 impl ImageInText {
@@ -1114,6 +1117,9 @@ impl ImageInText {
         files::encode(self.address.as_bytes(), &mut uri);
         if let Some(ImageExtra { width, height }) = self.size {
             uri.push_str(&format!("&width={width}&height={height}"));
+        }
+        if let Some(millis) = self.millis {
+            uri.push_str(&format!("&millis={millis}"));
         }
         uri
     }
@@ -1127,22 +1133,41 @@ impl ImageInText {
 
     /// `None` if it's another content.
     pub fn from_uri(uri: &str) -> Option<Self> {
-        let (content, fields) = uri.split_once('?')?;
-        let field = |name: &str| {
-            let mut fields = fields.split('&').filter_map(|field| field.split_once('='));
-            fields.find(|(it, _)| *it == name).map(|(_, value)| value)
-        };
-        let side = |name| field(name)?.parse().ok();
+        let (content, _) = uri.split_once('?')?;
+        let side = |name| field(uri, name)?.parse().ok();
         let size = side("width").zip(side("height"));
         Some(Self {
             content: content.to_owned(),
-            address: String::from_utf8(files::decode(field("address")?)?).ok()?,
+            address: String::from_utf8(files::decode(field(uri, "address")?)?).ok()?,
             size: size.map(|(width, height)| ImageExtra { width, height }),
+            millis: millis(uri),
         })
     }
 }
 
-/// What the address of an image or a recording starts with. The rest is the hash of its content.
+/// The address of a recording that the host has at `content`, if it takes so many milliseconds to hear all of
+/// it. A client can say that before it loads any of it. Reading it works all the same.
+pub fn recording(content: Uri, millis: Option<u64>) -> Uri {
+    match millis {
+        Some(millis) => format!("{content}?millis={millis}"),
+        None => content,
+    }
+}
+
+/// How long the recording at this address is, in milliseconds. `None` if the host doesn't know it.
+pub fn millis(uri: &str) -> Option<u64> {
+    field(uri, "millis")?.parse().ok()
+}
+
+/// What an address says about its content.
+fn field<'a>(uri: &'a str, name: &str) -> Option<&'a str> {
+    let (_, fields) = uri.split_once('?')?;
+    let mut fields = fields.split('&').filter_map(|field| field.split_once('='));
+    fields.find(|(it, _)| *it == name).map(|(_, value)| value)
+}
+
+/// What the address of an image or a recording starts with. The hash of its content follows, and then maybe more
+/// about it, behind a `?`.
 pub const BLOB: &str = "x-sepulkit-content:/blob/";
 
 /// In bytes, for each file in a message. Model servers don't take more either.
@@ -1396,6 +1421,7 @@ mod tests {
             content: "x-sepulkit-content:/blob/ab12".into(),
             address: address.into(),
             size,
+            millis: None,
         };
         let size = ImageExtra {
             width: 640,
@@ -1410,6 +1436,13 @@ mod tests {
             (image("C:\\é\\my%20cat.png", None), "my cat.png"),
             (image("100%.png", None), "100%.png"),
             (image("", None), ""),
+            (
+                ImageInText {
+                    millis: Some(61_500),
+                    ..image("out/end.ogg", None)
+                },
+                "end.ogg",
+            ),
         ] {
             assert_eq!(image.name(), name);
             assert_eq!(ImageInText::from_uri(&image.uri()), Some(image));
@@ -1420,6 +1453,18 @@ mod tests {
             "x:/a?address=%",
         ] {
             assert_eq!(ImageInText::from_uri(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_address_of_a_recording_says_how_long_it_is() {
+        let content = || "x-sepulkit-content:/blob/ab12".to_owned();
+        let address = recording(content(), Some(61_500));
+        assert_eq!(address, "x-sepulkit-content:/blob/ab12?millis=61500");
+        assert_eq!(millis(&address), Some(61_500));
+        assert_eq!(recording(content(), None), content());
+        for other in [&*content(), "x:/a?millis=long", "x:/a?width=5"] {
+            assert_eq!(millis(other), None, "{other}");
         }
     }
 

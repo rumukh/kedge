@@ -1,4 +1,4 @@
-//! The pictures that an answer names, as in `![A chart](out/chart.png)`.
+//! The pictures that an answer names, as in `![A chart](out/chart.png)`. It can also be a recording.
 //!
 //! The file can change, or be gone tomorrow, and clients on other devices can't read it anyway. So the
 //! session keeps a copy of what it was when the agent wrote about it.
@@ -57,13 +57,11 @@ impl Pictures {
             let (name, is_image) = (image.name(), image.is_image());
             let blobs = self.blobs.clone();
             let look = tokio::task::spawn_blocking(move || {
-                let mut places = places.iter();
-                let file =
-                    places.find_map(|path| pictures::find(path, |path| std::fs::read(path)))?;
+                let file = places.iter().find_map(|path| pictures::find_shown(path))?;
                 let blob = blobs.write(&file.content).inspect_err(|error| {
                     tracing::warn!(%error, "couldn't keep a picture of an answer");
                 });
-                Some((blob.ok()?, file.media_type, file.size))
+                Some((blob.ok()?, file.media_type, file.size, file.millis))
             });
             let Ok(file) = timeout(PATIENCE, look).await else {
                 tracing::warn!("a picture of an answer takes too long");
@@ -72,11 +70,12 @@ impl Pictures {
                 break;
             };
             let picture = match file.ok().flatten() {
-                Some((blob, media_type, size)) => Picture {
+                Some((blob, media_type, size, millis)) => Picture {
                     name,
                     blob: Some(blob),
                     media_type: media_type.into(),
-                    size: Some(size),
+                    size,
+                    millis,
                 },
                 // The user should know that there was something to see.
                 None if is_image => Picture {
@@ -84,6 +83,7 @@ impl Pictures {
                     blob: None,
                     media_type: String::new(),
                     size: None,
+                    millis: None,
                 },
                 None => continue,
             };

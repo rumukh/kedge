@@ -32,6 +32,7 @@ pub mod pane;
 pub mod preferences;
 #[cfg(windows)]
 mod rest;
+pub mod sound;
 mod squares;
 pub mod start;
 #[cfg(not(windows))]
@@ -48,8 +49,8 @@ impl gpui_kit::Global for Settings {}
 impl gpui_kit::Global for Store {}
 
 /// Whether somebody may be using this computer for something else in the meantime. Then nothing
-/// touches the clipboard, there are no notifications, no window comes to the front, and no other
-/// program is started.
+/// touches the clipboard, there are no notifications and no sounds, no window comes to the front, and no
+/// other program is started.
 pub struct IsTest(pub bool);
 
 impl gpui_kit::Global for IsTest {}

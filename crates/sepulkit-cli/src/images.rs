@@ -48,7 +48,7 @@ pub struct Image {
 /// The ID of the image at this address, which is the name of its content. `None` if Sepulkit doesn't have
 /// that.
 fn id(uri: &str) -> Option<&str> {
-    uri.strip_prefix(BLOB)
+    uri.strip_prefix(BLOB)?.split('?').next()
 }
 
 /// Whether this could be the start of an ID, as an agent sees it.
@@ -187,9 +187,21 @@ fn returned_recordings(part: &ResponsePart) -> Vec<&str> {
     ids.collect()
 }
 
+/// The recording that a part of an answer has for the user: its ID, and what the answer calls it.
+fn shown_recording(part: &ResponsePart) -> Option<(&str, String)> {
+    let ResponsePart::ContentRef(it) = part else {
+        return None;
+    };
+    let id = attach::short_id(&it.uri).filter(|_| is_recording(it.content_type.as_deref()))?;
+    let name = ImageInText::from_uri(&it.uri).map(|about| about.name());
+    Some((id, name.unwrap_or_default()))
+}
+
 /// What a part of an answer has, in lines.
 pub fn describe(part: &ResponsePart) -> Vec<String> {
     let mut lines: Vec<String> = shown(part).iter().map(Image::describe).collect();
+    let recording = shown_recording(part);
+    lines.extend(recording.map(|(id, name)| format!("Recording {id}: {name}")));
     let images = returned(part);
     let images: Vec<&str> = images.iter().filter_map(|it| short_id(&it.uri)).collect();
     lines.extend(describe_returned(&images, "an image", "images"));
@@ -220,11 +232,11 @@ pub fn has_recording(message: &Message, parts: &[ResponsePart]) -> bool {
         MessageAttachment::Resource(it) => is_recording(it.content_type.as_deref()),
         _ => false,
     };
+    let has_some = |part: &ResponsePart| {
+        shown_recording(part).is_some() || !returned_recordings(part).is_empty()
+    };
     let mut attachments = message.attachments.iter().flatten();
-    attachments.any(is_one)
-        || parts
-            .iter()
-            .any(|part| !returned_recordings(part).is_empty())
+    attachments.any(is_one) || parts.iter().any(has_some)
 }
 
 fn is_image(content_type: Option<&str>) -> bool {

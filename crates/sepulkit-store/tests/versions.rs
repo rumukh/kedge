@@ -495,6 +495,7 @@ fn write_everything(folder: &Path) -> Vec<String> {
             blob: Some(BlobId("fedcba9876543210".repeat(4))),
             media_type: "image/png".into(),
             size: Some((640, 480)),
+            millis: None,
         },
     });
     player.send(Input::Stop { turn: id(3) });

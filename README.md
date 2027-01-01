@@ -73,7 +73,7 @@ It's made for Windows. On Linux and macOS, it's a preview that nobody has worked
 - **Your other devices:** **Ctrl+Shift+D** pairs them with this one. Then their sessions are in the same list, and **Ctrl+Shift+N** starts one there.
 - **While an agent works,** Enter gives it your prompt before its next step, and Alt+Enter after it's done. Escape, twice, stops it.
 - **Images** are in the conversation: yours, and those that an agent has made or shows in its answer. A click shows one large, and from there you can copy it, save it or open it in another program.
-- **Recordings:** if you add one, such as a song or a voice, the agent can hear it, if its model can. Of Copilot's models, that's GPT-6.3 Astra for now. All others can ask that one.
+- **Recordings:** if you add one, such as a song or a voice, the agent can hear it, if its model can. Of Copilot's models, that's GPT-6.3 Astra for now. All others can ask that one. You hear each recording in the conversation with a click: yours, and those that an agent has made or shows in its answer.
 - **Trust:** Sepulkit asks for each new folder whether the agent may work there without asking. Even then, it asks before things that can't be undone.
 - **Allow all:** if you're tired of saying yes, **Alt+A** or the button in a question lets the agent do everything in this session without asking, also what can't be undone. If an automation has started it, that's for all of its runs. The settings have a switch for all sessions. As long as it's on, the line below the prompt says so, and a click there changes it.
 - **Deleted files come back:** if an agent deletes or replaces a file that nobody has anywhere else, Sepulkit saves it for 14 days. Ask the agent to bring it back, or run `sepulkit saved`.

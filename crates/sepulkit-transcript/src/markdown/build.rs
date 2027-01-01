@@ -12,6 +12,7 @@ use super::{
 use crate::{
     code,
     link::{self, Link},
+    recording::Recording,
     rich::{Rich, Style, Writer},
     safe,
 };
@@ -209,8 +210,13 @@ struct OpenLink {
     image: Option<String>,
 }
 
-/// What comes before the name of an image.
-const IMAGE: &str = "Image: ";
+/// What comes before the name of an image or a recording with this address.
+fn what(address: &str) -> &'static str {
+    match Recording::named(address) {
+        Some(_) => "Recording: ",
+        None => "Image: ",
+    }
+}
 
 struct OpenCode {
     text: String,
@@ -349,8 +355,10 @@ impl Builder<'_> {
                 let address = self.address(&dest_url, &range);
                 let leads_somewhere = link::target(&address).is_some();
                 self.open(range.start, 2, |style| style.link = leads_somewhere);
-                self.remember_link(&address, &title, Some(written(&dest_url).into_owned()));
-                self.writer(range.start).add(IMAGE);
+                let image = written(&dest_url).into_owned();
+                let what = what(&image);
+                self.remember_link(&address, &title, Some(image));
+                self.writer(range.start).add(what);
             }
             Tag::Link { .. } | Tag::Image { .. } => self.show_literally(range),
             _ => {}
@@ -517,18 +525,19 @@ impl Builder<'_> {
             title,
             image,
         } = link;
+        let what = image.as_deref().map_or("", what);
         let after = &self.text[range.end.min(self.real)..self.real];
         let writer = self.writer(range.start);
         let image = image.filter(|_| !is_unfinished).map(|address| {
             let text = writer.text(start..writer.end());
-            let text = text.strip_prefix(IMAGE).unwrap_or(text).trim().to_owned();
+            let text = text.strip_prefix(what).unwrap_or(text).trim().to_owned();
             Named { address, text }
         });
         match link::target(&address) {
             _ if is_unfinished => {}
             Some(target) => {
                 let text = writer.text(0..writer.end());
-                let words = text[start..].strip_prefix(IMAGE);
+                let words = text[start..].strip_prefix(what);
                 if words.unwrap_or(&text[start..]).trim().is_empty() {
                     writer.add(&target.short());
                 } else if let Some(real) = match word(text, start, after) {

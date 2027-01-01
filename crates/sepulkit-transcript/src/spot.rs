@@ -26,6 +26,8 @@ pub enum Spot {
     LoadOlder,
     /// Shows an image large, by its number in the row.
     Image(usize),
+    /// Plays a recording or pauses it, by its number among all that the row stands for.
+    Recording(usize),
     /// A row of a list that an extension has drawn, by its number in the view.
     Entry(usize),
     /// The same for a button or a field.
@@ -42,9 +44,19 @@ pub fn spots(content: &Content) -> Vec<Spot> {
         Content::Older(Older::Failed(_)) => spots.push(Spot::LoadOlder),
         Content::Prompt(prompt) => {
             spots.extend((0..prompt.images.len()).map(Spot::Image));
+            spots.extend((0..prompt.recordings.len()).map(Spot::Recording));
             spots.extend(prompt.fold.is_some().then_some(Spot::Toggle));
         }
-        Content::Block { images, .. } => spots.extend((0..images.len()).map(Spot::Image)),
+        Content::Block {
+            images, recordings, ..
+        } => {
+            spots.extend((0..images.len()).map(Spot::Image));
+            spots.extend((0..recordings.len()).map(Spot::Recording));
+        }
+        Content::Recordings { recordings, hidden } => {
+            spots.extend((*hidden > 0).then_some(Spot::Toggle));
+            spots.extend((*hidden..hidden + recordings.len()).map(Spot::Recording));
+        }
         Content::Images(gallery) => {
             let last = gallery.images.len().saturating_sub(1);
             spots.extend(

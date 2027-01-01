@@ -29,7 +29,7 @@ use super::{
     next::Here,
     pane::{self, Pane},
     preferences::Preferences,
-    rest,
+    rest, sound,
     system::Painter,
 };
 use crate::{
@@ -701,6 +701,9 @@ impl Frame {
         if self.stays_new.as_ref() != Some(&key) {
             self.stays_new = None;
         }
+        let transcript = self.pane().and_then(|pane| pane.read(cx).transcript());
+        let transcript = transcript.map(Entity::entity_id);
+        sound::only_in(transcript, cx);
         self.tell_current(cx);
         self.with_pane(cx, Pane::try_again);
         self.tell_unsent(cx);
@@ -932,6 +935,7 @@ impl Frame {
             || self.picker.is_some()
             || self.viewer.is_some()
             || self.renaming.is_some()
+            || sound::is_on(cx)
             || window.has_active_dialog(cx)
             || self.pane().is_some_and(|pane| pane.read(cx).is_finding())
             // The next window couldn't say how a command has ended, or a click in a panel.

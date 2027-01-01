@@ -11,6 +11,7 @@ use crate::{
     gallery::{Gallery, Image, Kind},
     markdown::Block,
     parts::View,
+    recording::Recording,
     rich::Rich,
 };
 
@@ -36,6 +37,9 @@ pub(super) enum Place {
     Images,
     /// Those of all calls in a group.
     Strip,
+    /// The same two for recordings.
+    Recordings,
+    AllRecordings,
     /// Something that an extension has drawn, see `parts`. If that's a block of code in a text, this
     /// has its number.
     Drawn(u32, u64),
@@ -148,12 +152,20 @@ pub enum Content {
         is_thought: bool,
         /// Those that it names, as far as the host has found them. They're below its text, and large.
         images: Vec<Image>,
+        /// The same, below the images.
+        recordings: Vec<Recording>,
     },
     Line(Line),
     /// A part of an open call, or of what the user is asked about.
     Detail(Detail),
     /// What calls have returned that can be seen.
     Images(Gallery),
+    /// The same for what can be heard.
+    Recordings {
+        recordings: Vec<Recording>,
+        /// How many came before these. Whoever opens the calls sees all.
+        hidden: usize,
+    },
     /// The start of something that an extension has drawn.
     Drawn(Drawn),
     /// Something in there. It can have several texts.
@@ -189,6 +201,8 @@ pub struct Prompt {
     pub code: Option<(bool, bool)>,
     /// They're below the text of this piece, and large.
     pub images: Vec<Image>,
+    /// All of them, in the last piece.
+    pub recordings: Vec<Recording>,
     /// The names of everything else that came with it, in the last piece.
     pub attachments: Vec<String>,
     /// If it's long: what a click on its last line does.
@@ -399,6 +413,7 @@ impl Content {
             Self::View(_)
             | Self::Drawn(_)
             | Self::Images(_)
+            | Self::Recordings { .. }
             | Self::Older(_)
             | Self::Choice(_)
             | Self::Footer(_)
@@ -419,13 +434,37 @@ impl Content {
         }
     }
 
-    /// Whether its text only stands for the images that are there. Then nobody has to see it.
+    /// The recordings in there.
+    pub fn recordings(&self) -> &[Recording] {
+        match self {
+            Self::Recordings { recordings, .. }
+            | Self::Prompt(Prompt { recordings, .. })
+            | Self::Block { recordings, .. } => recordings,
+            _ => &[],
+        }
+    }
+
+    /// How many others came before these.
+    pub fn hidden_recordings(&self) -> usize {
+        match self {
+            Self::Recordings { hidden, .. } => *hidden,
+            _ => 0,
+        }
+    }
+
+    /// Whether its text only stands for the images and recordings that are there. Then nobody has to see it.
     pub fn is_only_images(&self) -> bool {
         match self {
-            Self::Block { block, images, .. } => {
-                block.is_images && images.len() == block.images.len() && block.markers.is_empty()
+            Self::Block {
+                block,
+                images,
+                recordings,
+                ..
+            } => {
+                let found = images.len() + recordings.len();
+                block.is_images && found == block.images.len() && block.markers.is_empty()
             }
-            Self::Images(_) => true,
+            Self::Images(_) | Self::Recordings { .. } => true,
             _ => false,
         }
     }

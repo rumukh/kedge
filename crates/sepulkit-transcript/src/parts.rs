@@ -423,6 +423,7 @@ impl Divider<'_> {
                         block: block.clone(),
                         is_thought: false,
                         images: Vec::new(),
+                        recordings: Vec::new(),
                     };
                     self.add(inside(place, index), gap, content);
                 }

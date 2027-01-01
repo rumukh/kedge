@@ -34,6 +34,7 @@ mod drawings;
 mod find;
 mod images;
 mod outcome;
+mod recordings;
 
 /// What an app has around the transcript.
 struct Frame {
@@ -117,6 +118,8 @@ impl<'a> User<'a> {
                         | Want::LoadOlder { .. }
                         | Want::Open(_)
                         | Want::Look(_)
+                        | Want::Play { .. }
+                        | Want::Pause
                 );
                 let is_view_only = transcript.read(cx).document.is_view_only();
                 assert!(is_reading || !is_view_only, "{want:?}");

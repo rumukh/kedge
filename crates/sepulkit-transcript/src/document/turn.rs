@@ -11,7 +11,7 @@ use sepulkit_link::extension::{self, UsageExtra};
 use super::{
     Around, Models, Sent, Wish,
     copy::Copy,
-    item::{self, About, Context, Item, Kind, Opened},
+    item::{self, About, Context, Group, Item, Kind, Opened},
     outcome::Outcome,
     prompt,
     row::{Content, End, Footer, Frame, Gap, Key, Line, Place, Row, Time, What, Working},
@@ -20,6 +20,7 @@ use crate::{
     call::{Status, Tool},
     drawings::Subject,
     gallery::{self, Gallery, Image},
+    recording::Recording,
     rich::Rich,
     safe, words,
 };
@@ -29,6 +30,9 @@ const LEAST_IN_GROUP: usize = 3;
 
 /// How many failures of a closed group are shown. The others are only counted.
 const MOST_PROBLEMS: usize = 3;
+
+/// The same for recordings.
+const MOST_RECORDINGS: usize = 3;
 
 /// A turn, whether it's over or not.
 pub struct View<'a> {
@@ -124,6 +128,8 @@ struct Head {
     line: Row,
     /// The images that the agent has looked at.
     images: Option<Row>,
+    /// The recordings that it has heard, if the group is closed.
+    recordings: Option<Row>,
 }
 
 impl Turn {
@@ -389,22 +395,32 @@ impl Turn {
                 let line = group(&self.items[at..end], is_last);
                 head = line.map(|line| {
                     let key = self.items[at].key(self.number, Place::Group);
-                    let is_open = Some(context.open.contains(&key));
-                    let line = Content::Line(Line { is_open, ..line });
+                    let is_open = context.open.contains(&key);
+                    let line = Content::Line(Line {
+                        is_open: Some(is_open),
+                        ..line
+                    });
                     let old = || old.iter().filter_map(|chunk| chunk.head.as_ref());
                     let images = self.strip(at..end).map(|images| {
                         let key = self.items[at].key(self.number, Place::Strip);
                         other(key, images, old().filter_map(|head| head.images.as_ref()))
                     });
+                    let recordings = self.heard(at..end).filter(|_| !is_open);
+                    let recordings = recordings.map(|heard| {
+                        let key = self.items[at].key(self.number, Place::AllRecordings);
+                        let old = old().filter_map(|head| head.recordings.as_ref());
+                        other(key, heard, old)
+                    });
                     Head {
                         line: other(key, line, old().map(|head| &head.line)),
                         images,
+                        recordings,
                     }
                 });
                 self.lay_out_steps(at..end, head.as_ref(), is_last, context, &mut rows);
             } else {
                 // It may have been a step until it returned something for the user.
-                self.items[at].set_grouped(false);
+                self.items[at].set_group(Group::None);
                 let (made, same) = self.items[at].rows(context);
                 match before {
                     Some(_) if same > 0 => {
@@ -447,6 +463,19 @@ impl Turn {
         (!images.is_empty()).then_some(Content::Images(Gallery { kind, images }))
     }
 
+    /// The same for the recordings that it has heard. There can be a hundred, so these are only the newest ones.
+    fn heard(&self, items: Range<usize>) -> Option<Content> {
+        let all: Vec<&Recording> = self.items[items]
+            .iter()
+            .flat_map(Item::recordings)
+            .collect();
+        let hidden = all.len().saturating_sub(MOST_RECORDINGS);
+        (!all.is_empty()).then(|| Content::Recordings {
+            recordings: all[hidden..].iter().map(|it| (*it).clone()).collect(),
+            hidden,
+        })
+    }
+
     /// The rows of several steps in a row, below what stands for their group, if they are one.
     fn lay_out_steps(
         &mut self,
@@ -459,15 +488,21 @@ impl Turn {
         if let Some(head) = head {
             rows.add(slice::from_ref(&head.line), 0);
             rows.add(head.images.as_slice(), 1);
+            rows.add(head.recordings.as_slice(), 1);
         }
         let is_open = head.is_none_or(|head| context.open.contains(&head.line.key));
         let level = head.is_some().into();
+        let group = match head {
+            None => Group::None,
+            Some(_) if is_open => Group::Open,
+            Some(_) => Group::Closed,
+        };
         let visible = match is_open {
             true => vec![true; items.len()],
             false => outstanding(&self.items[items.clone()], self.number, context, is_last),
         };
         for (item, is_visible) in self.items[items].iter_mut().zip(visible) {
-            item.set_grouped(head.is_some());
+            item.set_group(group);
             if is_visible && !item.is_invisible() {
                 rows.add(item.rows(context).0, level);
             } else {
@@ -593,7 +628,9 @@ fn gap(before: &Row, row: &Row) -> Gap {
         }
         (Content::Line(_), Content::Line(_)) => Gap::Tiny,
         // They're about the line above them.
-        (Content::Line(_), Content::Images(_)) => Gap::Small,
+        (Content::Line(_), Content::Images(_) | Content::Recordings { .. }) => Gap::Small,
+        (Content::Images(_), Content::Recordings { .. }) => Gap::Small,
+        (Content::Recordings { .. }, Content::Line(_)) => Gap::Small,
         (Content::Images(gallery), Content::Line(_)) if gallery.kind == gallery::Kind::Strip => {
             Gap::Small
         }
