@@ -183,9 +183,13 @@ async fn a_page_without_an_end_ends_anyway() {
 
 #[tokio::test]
 async fn a_server_that_is_slow_or_silent_only_costs_some_time() {
-    let limits = Limits {
+    // Each of them only reaches one of the limits, also if the computer is busy.
+    let little_time = Limits {
+        all: Duration::from_secs(4),
+        ..Limits::default()
+    };
+    let little_patience = Limits {
         silence: Duration::from_secs(1),
-        all: Duration::from_secs(2),
         ..Limits::default()
     };
     let start =
@@ -208,15 +212,15 @@ async fn a_server_that_is_slow_or_silent_only_costs_some_time() {
         Ok(())
     });
     let (slow, silent, broken, mute) = tokio::join!(
-        slow.open_within("/", limits),
-        silent.open_within("/", limits),
-        broken.open_within("/", limits),
-        mute.open_within("/", limits),
+        slow.open_within("/", little_time),
+        silent.open_within("/", little_patience),
+        broken.open_within("/", little_patience),
+        mute.open_within("/", little_time),
     );
     let slow = slow.unwrap();
     assert!(slow.text.starts_with("Start word word"), "{}", slow.text);
     let missing = slow.missing.unwrap();
-    assert_eq!(missing, "after 2 seconds, there was still more to come");
+    assert_eq!(missing, "after 4 seconds, there was still more to come");
     let silent = silent.unwrap();
     assert_eq!(silent.text, "Start");
     let missing = silent.missing.unwrap();

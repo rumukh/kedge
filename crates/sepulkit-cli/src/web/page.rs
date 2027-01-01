@@ -342,7 +342,7 @@ async fn receive(mut response: Response, until: Instant, limits: Limits) -> Resu
             Ok(Err(error)) => {
                 break Some(format!("the connection broke: {}", reason_of(&error)));
             }
-            Err(_) if Instant::now() >= until => {
+            Err(_) if patience == until => {
                 let seconds = limits.all.as_secs();
                 break Some(format!(
                     "after {seconds} seconds, there was still more to come"
