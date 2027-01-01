@@ -634,6 +634,12 @@ impl Host {
         }
         let copilot = self.sources.copilot();
         self.remember_models(copilot, Vec::new()).await;
+        // Whatever was wrong with the last sign-in doesn't matter any more.
+        self.about.change(&self.hub, |state| {
+            if let SignIn::SignedOut { problem } = &mut state.sign_in {
+                *problem = None;
+            }
+        });
         !self.wants_copilot()
     }
 
@@ -791,7 +797,7 @@ impl Host {
             let is_signed_in = matches!(self.about.get().sign_in, SignIn::SignedIn { .. });
             if self.sources.has_others() && !is_signed_in {
                 self.remember_copilot(false).await;
-                self.sources.copilot().ask.notify_one();
+                self.look_who_is_signed_in().await;
             }
             return Ok(());
         }

@@ -136,9 +136,9 @@ pub struct Memory {
     /// file.
     #[serde(skip)]
     pub sources: Vec<String>,
-    /// Whether somebody was signed in to GitHub the last time that the host has looked, also with another
-    /// program, and hasn't signed out here since then. Only matters if there are other sources, because then,
-    /// not everybody wants Copilot.
+    /// Whether the host has found somebody signed in to GitHub, also with another program, and they haven't
+    /// signed out here since then. Only matters if there are other sources, because then, not everybody wants
+    /// Copilot.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub wants_copilot: bool,
     /// Whether everything that other programs had was imported once. Since then, hardly anything is

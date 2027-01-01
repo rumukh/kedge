@@ -319,8 +319,25 @@ async fn copilot_stays_when_the_sign_in_of_another_program_ends() {
         until_models(&mut client, &both).await;
     }
     let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    let small = json!({ "id": COPILOTS[1] });
+    client.use_model(&talk.chat, small).await.unwrap();
+    let step = Step {
+        error: Some(Failure::SignInNeeded),
+        ..Step::default()
+    };
+    client.ask(&talk, &prompt("Hi", &[step])).await;
+    let until_problem = async |client: &mut Follower, expected: Option<&str>| {
+        let is_it = |it: &Follower| match sign_in(it)? {
+            SignIn::SignedOut { problem } => (problem.as_deref() == expected).then_some(()),
+            _ => None,
+        };
+        client.until("what's wrong with the sign-in", is_it).await;
+    };
+    until_problem(&mut client, Some("Sign in first.")).await;
     ask_host(&client, extension::SIGN_OUT).await;
     until_models(&mut client, &OTHERS).await;
+    until_problem(&mut client, None).await;
 }
 /// As it always was for those who have nothing else.
 #[tokio::test(flavor = "multi_thread")]
