@@ -6774,6 +6774,7 @@ dependencies = [
  "sepulkit-core",
  "sepulkit-link",
  "sepulkit-paths",
+ "sepulkit-saved",
  "sepulkit-tools",
  "serde",
  "serde_json",

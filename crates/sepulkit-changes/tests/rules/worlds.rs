@@ -18,7 +18,10 @@ use sepulkit_changes::{
 use sepulkit_core::{id::PromptId, time::Timestamp};
 use tempfile::TempDir;
 
-use crate::world::{Git, STEP, World};
+use crate::{
+    fake::is_compiled,
+    world::{Git, STEP, World},
+};
 
 /// SplitMix64. The same seed always gives the same world.
 pub struct Dice(u64);
@@ -249,7 +252,7 @@ impl<W: World> Random<W> {
         let names = self.world.names();
         let names: Vec<Name> = names
             .into_iter()
-            .filter(|it| **it != *".gitignore")
+            .filter(|it| **it != *".gitignore" && !is_compiled(it))
             .collect();
         if self.dice.chance(new) || names.is_empty() {
             self.count += 1;
@@ -259,8 +262,10 @@ impl<W: World> Random<W> {
         names[self.dice.below(names.len())].clone()
     }
 
+    /// Without what nobody should hear of.
     fn files(&self) -> Files {
         let names = self.world.names().into_iter();
+        let names = names.filter(|name| !is_compiled(name));
         let files = names.filter_map(|name| Some((name.clone(), self.world.text(&name)?)));
         files.collect()
     }
@@ -487,6 +492,12 @@ impl<W: World> Random<W> {
         let begun = self.world.now();
         self.at_check.push((begun, self.files()));
         self.wait();
+        if self.dice.chance(30) {
+            let folder = ["", "src/", "docs/"][self.dice.below(3)];
+            let text = self.lines(1);
+            self.world
+                .replace(&format!("{folder}__pycache__/x.pyc"), &text);
+        }
         self.meddle(20);
         self.wait();
         // Only the last run of each has all of its files.

@@ -20,6 +20,7 @@ use sepulkit_core::time::Timestamp;
 use sepulkit_paths::{self as paths, git};
 
 use crate::{
+    caches::{has_just_come, is_compiled, without_caches},
     look::{Commit, Name, OnDisk, Project, Status, Times, Written, path_of},
     rules::Blind,
     state::{File, LARGEST_TEXT, State},
@@ -224,7 +225,8 @@ impl Checkout {
     /// All files that Git knows.
     fn known_files(&self) -> Result<Vec<String>, Problem> {
         let answer = self.ask_for_names(&["ls-files", "-z"])?;
-        Ok(names(&answer).map(str::to_owned).collect())
+        let names = names(&answer).filter(|name| !is_compiled(name));
+        Ok(names.map(str::to_owned).collect())
     }
 }
 
@@ -288,6 +290,7 @@ impl Project for Checkout {
             "--ignore-submodules=all",
         ])?;
         let mut status = Status::default();
+        let mut new = Vec::new();
         for line in names(&answer) {
             if let Some(commit) = line.strip_prefix("# branch.oid ") {
                 status.commit = Some(commit).filter(|it| *it != "(initial)").map(Into::into);
@@ -303,9 +306,16 @@ impl Project for Checkout {
             let is_submodule = !line.starts_with('?')
                 && line.split(' ').nth(2).is_some_and(|it| it.starts_with('S'));
             // With `/` at its end, it's another repository.
-            let name = name.filter(|name| !is_submodule && !name.ends_with('/'));
-            status.files.extend(name.map(Name::from));
+            let is_file = |name: &&str| !is_submodule && !name.ends_with('/');
+            let Some(name) = name.filter(|name| is_file(name) && !is_compiled(name)) else {
+                continue;
+            };
+            match line.starts_with('?') {
+                true => new.push(name.into()),
+                false => status.files.push(name.into()),
+            }
         }
+        status.files.extend(without_caches(new, &self.top));
         Ok(status)
     }
 
@@ -348,7 +358,10 @@ impl Project for Checkout {
             (None, None) => return Ok(Vec::new()),
         };
         match answer {
-            Ok(answer) => Ok(names(&answer).map(Name::from).collect()),
+            Ok(answer) => {
+                let names = names(&answer).filter(|name| !is_compiled(name));
+                Ok(names.map(Name::from).collect())
+            }
             Err(Problem::Stopped) => Err(Problem::Stopped),
             // The old one may be gone for good.
             Err(Problem::Failed(problem)) => {
@@ -403,7 +416,8 @@ impl Project for Checkout {
             self.stop.check()?;
             let path = self.path(folder);
             let about = fs::metadata(&path).ok();
-            if let Some(at) = about.as_ref().and_then(written).filter(is_later) {
+            let at = about.as_ref().and_then(written).filter(is_later);
+            if let Some(at) = at.filter(|at| !has_just_come(&path, *at)) {
                 found.folders.insert(folder.into(), at);
             }
             let in_folder = system::written_in(&path, &files);

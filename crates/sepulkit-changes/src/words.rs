@@ -8,9 +8,11 @@ use ahp_types::state::ContentRef;
 use sepulkit_link::changes::{self, ChangedFile, Changes, Tone};
 
 use crate::{
+    kinds::is_test,
     look::Name,
     net::net,
     rules::{Blind, Check, Checked, Difference, Evidence, Gap, Piece, Place, Since, Who},
+    state::Hash,
 };
 
 /// The line at the end of a turn.
@@ -36,6 +38,9 @@ pub struct Surroundings<'a> {
 
 /// How many names a sentence has at most. All others are counted.
 const MOST_NAMES: usize = 2;
+
+/// A line with more letters than this is hard to read. So what's less important is only in the list then.
+const LONG_LINE: usize = 140;
 
 /// How many files a list names for a check.
 const MOST_SINCE: usize = 20;
@@ -127,11 +132,61 @@ pub fn line(evidence: &Evidence) -> Option<Line> {
     if misses_some {
         parts.push("some changes may be missing".into());
     }
+    if let Some(about_tests) = about_tests(own.len(), changed_tests(&own).len()) {
+        // With what's between them.
+        let length = |part: &String| part.chars().count() + 3;
+        if parts.iter().map(length).sum::<usize>() + length(&about_tests) <= LONG_LINE {
+            parts.insert(1, about_tests);
+        }
+    }
     Some(Line {
         title: parts.remove(0),
         note: parts.join(" · "),
         has_failed: !failed.is_empty() || one_has_failed,
     })
+}
+
+/// An agent can also make a test pass by changing that one. So the line says how many of the files are tests that were
+/// there before.
+fn about_tests(files: usize, tests: usize) -> Option<String> {
+    let is = if tests == 1 {
+        "is an existing test"
+    } else {
+        "are existing tests"
+    };
+    Some(match (files, tests) {
+        (_, 0) => return None,
+        (1, 1) => "it's an existing test".into(),
+        (2, 2) => format!("both of them {is}"),
+        (all, tests) if all == tests => format!("all of them {is}"),
+        (_, tests) => format!("{} of them {is}", number(tests as u64)),
+    })
+}
+
+/// The tests among these files that were there before the turn, and in which lines are different or gone now. If there are
+/// only new lines, everything still counts that was there.
+fn changed_tests<'a>(own: &[(&'a Name, &'a Vec<Piece>)]) -> BTreeSet<&'a Name> {
+    let new = own.iter().filter_map(|(_, pieces)| {
+        let is_new = pieces.first()?.before.is_none();
+        let now = pieces.last()?.after.as_ref().filter(|_| is_new)?;
+        now.hash.as_ref()
+    });
+    let new: BTreeSet<&Hash> = new.collect();
+    let is_it = |(name, pieces): &&(&Name, &Vec<Piece>)| {
+        let before = pieces.first().and_then(|piece| piece.before.as_ref());
+        let Some(before) = before.filter(|_| is_test(name)) else {
+            return false;
+        };
+        let is_gone = pieces.last().is_some_and(|piece| piece.after.is_none());
+        let mut known = before.hash.iter().chain(&before.on_windows);
+        if is_gone && known.any(|hash| new.contains(hash)) {
+            // It only has another name or another folder now.
+            return false;
+        }
+        let sum = Sum::of([pieces.as_slice()].into_iter(), true);
+        sum.removed > 0 || sum.unknown > 0
+    };
+    own.iter().filter(is_it).map(|(name, _)| *name).collect()
 }
 
 /// The part of the line that's about checks, and whether one has failed.
@@ -259,10 +314,15 @@ pub fn list(evidence: &Evidence, around: &Surroundings) -> Changes {
     }
     // What Git has brought comes before everything that's less certain.
     let mut others = (Vec::new(), Vec::new());
+    let tests = changed_tests(&evidence.own());
     for (name, pieces) in &evidence.files {
         let is_own = pieces.iter().any(|piece| piece.who.is_own());
         let is_brought = pieces.iter().any(|piece| matches!(piece.who, Who::Git(_)));
         let mut file = changed_file(around.name(name), pieces, is_own);
+        if tests.contains(name) {
+            let after = if file.note.is_empty() { "" } else { ", " };
+            file.note = format!("existing test{after}{}", file.note);
+        }
         if is_own && failed.remove(name) == Some(true) {
             let before = if file.note.is_empty() { "" } else { ", " };
             file.note += &format!("{before}an edit failed");
