@@ -4,7 +4,7 @@ use sepulkit_core::message::{AssistantPart, StopReason, ToolCall, Usage};
 use sepulkit_models::Api::{ChatCompletions, Messages, Responses};
 use serde_json::{Value, value::RawValue};
 
-use super::{server::*, *};
+use super::{requests::with_results, server::*, *};
 
 macro_rules! streams {
     ($($name:literal)*) => {
@@ -388,6 +388,73 @@ async fn strict_mode_notices_lost_thinking() {
 
         assert_eq!(reason.kind, ModelErrorKind::Rejected);
         assert!(reason.message.contains("Lost thoughts"), "{reason}");
+    }
+}
+
+/// What this thread says in the log, apart from small details.
+#[derive(Clone, Default)]
+struct Heard(Arc<Mutex<String>>);
+
+impl io::Write for Heard {
+    fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+        *self.0.lock().unwrap() += str::from_utf8(line).unwrap();
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The server says it again with each request until the next fresh stretch.
+#[tokio::test]
+async fn lost_thoughts_are_only_news_once() {
+    let first = replay(Responses, "gpt-tools").await;
+    let mut second = first.clone();
+    let native = second.native.as_mut().unwrap();
+    let body = native.body.get().replace("\"id_3\"", "\"another\"");
+    native.body = RawValue::from_string(body).unwrap().into();
+    let prompt = vec![says(Author::User, "Compare the files.")];
+    let old = [prompt, with_results(first)].concat();
+    let history = [old.clone(), with_results(second)].concat();
+
+    let removed = |id: &str| {
+        json!({ "action": "removed", "id": id, "reason": "prefix_mismatch", "type": "reasoning" })
+            .to_string()
+    };
+    let lost = stream("gpt-lost-thinking");
+    let both = [removed("id_3"), removed("another")].join(",");
+    let more = &*lost.replace(&removed("id_3"), &both);
+    // How much the stretch has started with, and what the log says.
+    let (older, all) = (old.len(), history.len());
+    let steps = [
+        ("one", older, lost, "INFO session=one count=1"),
+        ("two", all, more, "INFO session=two count=2"),
+        ("one", older, lost, ""),
+        ("one", older, more, "WARN session=one count=2 unexpected=1"),
+        ("one", older, more, ""),
+        // An update could do that if it didn't send the same bytes any more.
+        ("three", 1, lost, "WARN session=three count=1 unexpected=1"),
+    ];
+    let server = Server::start(steps.map(|(_, _, answer, _)| Answer::stream(answer))).await;
+    let provider = provider(&server.url);
+    let heard = Heard::default();
+    let writer = heard.clone();
+    let log = tracing_subscriber::fmt().with_writer(move || writer.clone());
+    let _log = tracing::subscriber::set_default(log.with_ansi(false).finish());
+    for (session, started_with, _, expected) in steps {
+        let request = ModelRequest {
+            started_with,
+            cache_key: session.into(),
+            ..request(Responses, history.clone())
+        };
+        ask(&provider, request).await.unwrap();
+
+        let line = std::mem::take(&mut *heard.0.lock().unwrap());
+        let kinds = ["INFO", "WARN", "session=", "count=", "unexpected="];
+        let words = line.split_whitespace();
+        let words = words.filter(|word| kinds.iter().any(|kind| word.starts_with(kind)));
+        assert_eq!(words.collect::<Vec<_>>().join(" "), expected, "{line}");
     }
 }
 

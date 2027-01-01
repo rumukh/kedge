@@ -2311,6 +2311,7 @@ impl Agent {
             system: head.system.clone(),
             tools: head.tools.clone(),
             history: context::readable(history, &self.state.carried.model),
+            started_with: head.messages.min(history.len()),
             cache_key: self.session.to_string(),
             max_output_tokens: None,
             once: false,
