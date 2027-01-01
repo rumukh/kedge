@@ -9,7 +9,7 @@ use std::{
     io::{self, Write as _},
     panic::Location,
     path::{Path, PathBuf},
-    process::{Command, Stdio, exit},
+    process::{Command, Output, Stdio, exit},
     sync::{
         Mutex, PoisonError,
         mpsc::{RecvTimeoutError, Sender, channel},
@@ -134,8 +134,9 @@ impl Phone {
     }
 
     fn adb<S: AsRef<OsStr>>(&self, arguments: impl IntoIterator<Item = S>) -> String {
-        let answer = self.try_adb(PATIENCE, arguments);
-        answer.unwrap_or_else(|problem| panic!("{problem}"))
+        let output = self.try_adb(PATIENCE, arguments);
+        let output = output.unwrap_or_else(|problem| panic!("{problem}"));
+        String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
     /// Some commands wait for something that may never happen. The error says which one that was.
@@ -143,7 +144,7 @@ impl Phone {
         &self,
         time: Duration,
         arguments: impl IntoIterator<Item = S>,
-    ) -> Result<String, String> {
+    ) -> Result<Output, String> {
         let name = format!("adb{}", std::env::consts::EXE_SUFFIX);
         let folder = std::env::var_os("ANDROID_HOME").map(PathBuf::from);
         let program = folder.map(|folder| folder.join("platform-tools").join(&name));
@@ -162,20 +163,36 @@ impl Phone {
         let adb = command.spawn();
         let adb =
             adb.map_err(|error| format!("no adb, which is a part of Android's SDK: {error}"))?;
-        let output = output_of(Path::new(&name), adb, time);
-        let output = output.map_err(|problem| format!("`adb {words}` doesn't end: {problem}"))?;
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        output_of(Path::new(&name), adb, time).map_err(|problem| {
+            let problem = format!("`adb {words}` doesn't end: {problem}");
+            note(&*problem);
+            problem
+        })
     }
 
     fn shell<const N: usize>(&self, arguments: [&str; N]) -> String {
         self.adb(["shell"].into_iter().chain(arguments))
     }
 
-    /// The same for whoever tidies up. A test that has failed can't fail once more.
-    fn try_shell<const N: usize>(&self, arguments: [&str; N]) -> String {
-        let arguments = ["shell"].into_iter().chain(arguments);
-        let answer = self.try_adb(LITTLE_PATIENCE, arguments);
-        answer.unwrap_or_else(|problem| problem)
+    /// Runs all of them, also if one doesn't end. A test that has failed already can't fail once more.
+    fn tidy_up(&self, commands: &[&[&str]]) {
+        let run = |command: &&[&str]| {
+            let arguments = ["shell"].iter().chain(*command);
+            self.try_adb(LITTLE_PATIENCE, arguments).err()
+        };
+        let problems: Vec<_> = commands.iter().filter_map(run).collect();
+        let is_fine = problems.is_empty() || thread::panicking();
+        assert!(is_fine, "{}", problems.join("\n"));
+    }
+
+    /// An answer for a report. The error says why there's none.
+    fn ask<const N: usize>(&self, arguments: [&str; N]) -> Result<String, String> {
+        let output = self.try_adb(LITTLE_PATIENCE, arguments)?;
+        let [answer, problem] = [output.stdout, output.stderr];
+        match answer.trim_ascii().is_empty() {
+            true => Err(String::from_utf8_lossy(&problem).trim().to_owned()),
+            false => Ok(String::from_utf8_lossy(&answer).into_owned()),
+        }
     }
 
     fn start(&self) {
@@ -274,26 +291,25 @@ impl Phone {
 
     /// What the phone knows about it, for whoever wants to find out why a tour has failed.
     fn report(&self) -> String {
-        let screen = self.try_adb(LITTLE_PATIENCE, SCREEN);
-        let screen = screen.unwrap_or_else(|problem| problem);
-        let words: Vec<_> = nodes_in(&screen)
-            .into_iter()
-            .map(|node| node.text)
-            .collect();
-        // Without any words, it says why there are none.
-        let screen = match words.is_empty() {
-            true => screen,
-            false => format!("{words:?}"),
+        let screen = self.ask(SCREEN).map(|screen| {
+            let words = nodes_in(&screen).into_iter().map(|node| node.text);
+            let words: Vec<_> = words.collect();
+            // Without any words, it says why there are none.
+            match words.is_empty() {
+                true => screen,
+                false => format!("{words:?}"),
+            }
+        });
+        let last = |answer: Result<String, String>, count: usize, is_it: &dyn Fn(&str) -> bool| {
+            answer.map(|answer| {
+                let lines: Vec<_> = answer.lines().filter(|line| is_it(line)).collect();
+                lines[lines.len().saturating_sub(count)..].join("\n")
+            })
         };
-        let last = |lines: Vec<&str>, count: usize| {
-            let from = lines.len().saturating_sub(count);
-            lines[from..].join("\n")
-        };
-        let log = self.try_shell(["logcat", "-d", "-v", "time", "phone:V", "*:S"]);
-        let log = last(log.lines().collect(), 100);
+        let log = self.ask(["shell", "logcat", "-d", "-v", "time", "phone:V", "*:S"]);
+        let log = last(log, 100, &|_| true);
         // When the app was started and ended, what Android has opened, and which notification somebody has
         // tapped on.
-        let events = self.try_shell(["logcat", "-b", "events", "-d", "-v", "time"]);
         let kinds = [
             "am_proc_start",
             "am_proc_died",
@@ -304,9 +320,11 @@ impl Phone {
             "create_activity",
             "new_intent",
         ];
-        let is_ours =
-            |line: &&str| line.contains(APP) && kinds.iter().any(|kind| line.contains(kind));
-        let events = last(events.lines().filter(is_ours).collect(), 30);
+        let events = self.ask(["shell", "logcat", "-b", "events", "-d", "-v", "time"]);
+        let events = last(events, 30, &|line| {
+            line.contains(APP) && kinds.iter().any(|kind| line.contains(kind))
+        });
+        let [screen, log, events] = [screen, log, events].map(|it| it.unwrap_or_else(|it| it));
         format!(
             "----- on the screen: {screen}\n----- the end of the app's log -----\n{log}\n\
              ----- what has happened to the app -----\n{events}"
@@ -412,9 +430,8 @@ impl<'a> Asleep<'a> {
         let asleep = Self(phone);
         // Only Android may sleep. If Linux does it as well, nobody hears `adb` any more. The emulator takes this
         // lock when it starts, but now and then it isn't there.
-        let lock = "'echo emulator_wake_lock > /sys/power/wake_lock'";
-        phone.shell(["su", "0", "sh", "-c", lock]);
-        let locks = phone.shell(["su", "0", "cat", "/sys/power/wake_lock"]);
+        let lock = "'echo emulator_wake_lock > /sys/power/wake_lock; cat /sys/power/wake_lock'";
+        let locks = phone.shell(["su", "0", "sh", "-c", lock, "2>&1"]);
         assert!(locks.contains("emulator_wake_lock"), "{locks}");
         phone.shell(["dumpsys", "battery", "unplug"]);
         phone.shell(["input", "keyevent", "KEYCODE_SLEEP"]);
@@ -429,10 +446,12 @@ impl<'a> Asleep<'a> {
 
 impl Drop for Asleep<'_> {
     fn drop(&mut self) {
-        self.0.try_shell(["dumpsys", "deviceidle", "unforce"]);
-        self.0.try_shell(["dumpsys", "battery", "reset"]);
-        self.0.try_shell(["input", "keyevent", "KEYCODE_WAKEUP"]);
-        self.0.try_shell(["wm", "dismiss-keyguard"]);
+        self.0.tidy_up(&[
+            &["dumpsys", "deviceidle", "unforce"],
+            &["dumpsys", "battery", "reset"],
+            &["input", "keyevent", "KEYCODE_WAKEUP"],
+            &["wm", "dismiss-keyguard"],
+        ]);
     }
 }
 
@@ -467,9 +486,8 @@ impl Networks<'_> {
 
 impl Drop for Networks<'_> {
     fn drop(&mut self) {
-        for name in ["wifi", "data"] {
-            self.0.try_shell(["svc", name, "enable"]);
-        }
+        self.0
+            .tidy_up(&[&["svc", "wifi", "enable"], &["svc", "data", "enable"]]);
     }
 }
 
