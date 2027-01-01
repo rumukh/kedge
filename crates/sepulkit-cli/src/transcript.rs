@@ -683,9 +683,18 @@ fn describe(
             let extra: CallExtra = extension::from_meta(done.meta.as_ref()).unwrap_or_default();
             let time = extra.duration.unwrap_or_default();
             if done.success {
-                if time >= QUICK {
+                let details = done.structured_content.as_ref();
+                let goes_on =
+                    details.and_then(|details| details.get("ended")) == Some(&"goes_on".into());
+                if goes_on || time >= QUICK {
                     let name = if is_below { "It" } else { &short };
-                    screen.note(&format!("  {name} is done after {}.", duration(time)));
+                    // Only the call is over then.
+                    let how = if goes_on {
+                        "goes on in the background"
+                    } else {
+                        "is done"
+                    };
+                    screen.note(&format!("  {name} {how} after {}.", duration(time)));
                     *last_call = None;
                 }
                 let thrown_away = ThrownAway::of(done.structured_content.as_ref());
@@ -1078,6 +1087,19 @@ mod tests {
         let mut paper = Paper::default();
         show_turn(&turn, &mut paper);
         assert_eq!(paper.0, "> prompt 1\n[- Run quick]\n");
+    }
+
+    #[test]
+    fn a_command_that_goes_on_isnt_done() {
+        let mut call = long_call("completed", "Run it", 75_100, true);
+        call["toolCall"]["structuredContent"] = json!({ "ended": "goes_on" });
+        let turn: Turn = serde_json::from_value(turn("1", "complete", json!([call]))).unwrap();
+        let mut paper = Paper::default();
+        show_turn(&turn, &mut paper);
+        assert_eq!(
+            paper.0,
+            "> prompt 1\n[- Run it]\n[  It goes on in the background after 1 min 15 s.]\n"
+        );
     }
 
     #[test]
