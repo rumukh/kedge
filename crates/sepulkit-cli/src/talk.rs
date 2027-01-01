@@ -44,7 +44,7 @@ use crate::{
     },
     running,
     screen::{self, Above, Console},
-    terminal,
+    terminal::{self, CtrlC},
     transcript::{self, Progress, Screen, question, show_turn},
     versions,
     work::{self, End, Prompt},
@@ -1179,8 +1179,12 @@ async fn read_terminal(ask: String) -> Result<(Input, Option<Above>)> {
     let (ready, above) = oneshot::channel();
     let (interrupt, interrupts) = unbounded_channel();
     let (key, last_key) = watch::channel(Instant::now());
+    let mut ctrl_c = CtrlC::hear()?;
     tokio::spawn(async move {
-        while tokio::signal::ctrl_c().await.is_ok() && interrupt.send(()).is_ok() {}
+        ctrl_c.is_pressed().await;
+        while interrupt.send(()).is_ok() {
+            ctrl_c.is_pressed().await;
+        }
     });
     thread::spawn(move || {
         let history = Place::from_env()

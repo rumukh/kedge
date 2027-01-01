@@ -6,7 +6,6 @@ use std::{
     io,
     net::IpAddr,
     path::{Path, PathBuf},
-    pin::pin,
     process::Stdio,
     thread,
     time::{Duration, Instant},
@@ -32,6 +31,7 @@ use crate::{
     link::{Result, program},
     once::{DONE, INTERRUPTED, line},
     screen::note,
+    terminal::CtrlC,
 };
 
 /// After so long without a command, the browser closes itself. Nobody should pay with memory for what an agent
@@ -149,13 +149,14 @@ pub async fn run(sepulkit: &Path, owner: &Owner, words: &[String]) -> Result<u8>
         }
         None => folders(sepulkit).join(Uuid::now_v7().to_string()),
     };
+    let mut ctrl_c = CtrlC::hear()?;
     let open = tokio::select! {
         open = Open::new(sepulkit, owner, &wish, folder) => open?,
         // Nothing stays of what has begun.
-        _ = tokio::signal::ctrl_c() => return Ok(INTERRUPTED),
+        () = ctrl_c.is_pressed() => return Ok(INTERRUPTED),
     };
     match open {
-        Some(open) => open.stay(owner).await,
+        Some(open) => open.stay(owner, ctrl_c).await,
         None => Ok(DONE),
     }
 }
@@ -259,13 +260,12 @@ impl Open {
     }
 
     /// Returns when the browser has ended, and nothing is left of it.
-    async fn stay(mut self, owner: &Owner) -> Result<u8> {
+    async fn stay(mut self, owner: &Owner, mut ctrl_c: CtrlC) -> Result<u8> {
         let playwright = &mut self.playwright.process;
-        let mut ctrl_c = pin!(tokio::signal::ctrl_c());
         let is_interrupted = tokio::select! {
-            _ = &mut ctrl_c => true,
+            () = ctrl_c.is_pressed() => true,
             // In a terminal, Ctrl+C reaches Playwright as well, and that may be faster.
-            _ = playwright.wait() => timeout(CTRL_C, ctrl_c).await.is_ok(),
+            _ = playwright.wait() => timeout(CTRL_C, ctrl_c.is_pressed()).await.is_ok(),
         };
         if is_interrupted {
             let _ = self.browser.stop().await;

@@ -27,7 +27,6 @@ use sepulkit_link::{
 };
 use serde_json::{Value, json};
 use tokio::{
-    signal::ctrl_c,
     task::{JoinSet, spawn_blocking},
     time::timeout,
 };
@@ -38,6 +37,7 @@ use crate::{
     link::{self, Link, Result, Talk},
     once::{DONE, INTERRUPTED, line, print_json},
     screen::{has_user, note, print_squares},
+    terminal::CtrlC,
     work::{ago, clock, only_for_users, short_id},
 };
 
@@ -77,11 +77,12 @@ pub async fn show_code(link: &mut Link, view_only: bool, json: bool) -> Result<u
         print_json(&code);
         return Ok(DONE);
     }
+    let mut ctrl_c = CtrlC::hear()?;
     explain(link, &code, rights)?;
 
     tokio::select! {
         biased;
-        Ok(()) = ctrl_c() => {
+        () = ctrl_c.is_pressed() => {
             let params = StopPairing {
                 channel: DEVICES.into(),
                 id: code.id,

@@ -8,9 +8,38 @@
 //!
 //! On Windows, everything waits until the editor asks for it.
 
-use std::env;
+use std::{env, future::pending};
 
 pub use self::system::{keep_keys, keep_on, press_ctrl_c, remember};
+use crate::link::Result;
+
+/// Hears each Ctrl+C from the moment it's made. `tokio::signal::ctrl_c` only hears one while somebody waits for it. So if
+/// that's done twice, one in between would be lost, and nothing would happen.
+pub struct CtrlC(
+    #[cfg(unix)] tokio::signal::unix::Signal,
+    #[cfg(windows)] tokio::signal::windows::CtrlC,
+);
+
+impl CtrlC {
+    pub fn hear() -> Result<Self> {
+        #[cfg(unix)]
+        let heard = {
+            use tokio::signal::unix::{SignalKind, signal};
+            signal(SignalKind::interrupt())
+        };
+        #[cfg(windows)]
+        let heard = tokio::signal::windows::ctrl_c();
+        let heard = heard.map_err(|error| format!("Nobody hears Ctrl+C here: {error}."))?;
+        Ok(Self(heard))
+    }
+
+    /// Returns at once if that was before.
+    pub async fn is_pressed(&mut self) {
+        if self.0.recv().await.is_none() {
+            pending().await
+        }
+    }
+}
 
 /// When this is dropped, the terminal is as it was before the first line. The editor may still wait
 /// for a key then, so it can't do that itself.
