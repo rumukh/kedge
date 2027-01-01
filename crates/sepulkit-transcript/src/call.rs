@@ -680,7 +680,10 @@ impl Call {
                         before = Some(edit.path);
                     }
                     if edit.is_everywhere {
-                        body.add(Section::Input, note("Everywhere in this file:"));
+                        body.add(
+                            Section::Input,
+                            note("Everywhere in this file, but only as a whole word:"),
+                        );
                     }
                     let language = details.and_then(|_| Language::of_file(edit.path));
                     body.add_edit(edit.old, edit.new, language);
