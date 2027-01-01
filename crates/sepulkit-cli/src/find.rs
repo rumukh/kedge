@@ -100,11 +100,14 @@ pub async fn run(
         Script.note("`--in SESSION` shows all places in a session.");
     }
     if !is_complete {
-        let left = count(left, "session", "sessions");
-        Script.note(&format!(
-            "Something may be missing, because Sepulkit still has to read {left}. That only happens \
-             once, so ask again in a minute."
-        ));
+        Script.note(&match left {
+            0 => "Something may be missing, because Sepulkit couldn't read all sessions.".to_owned(),
+            left => format!(
+                "Something may be missing, because Sepulkit still has to read {}. That only happens \
+                 once, so ask again in a minute.",
+                count(left, "session", "sessions")
+            ),
+        });
     }
     Ok(())
 }
