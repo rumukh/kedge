@@ -330,10 +330,14 @@ pub(super) const NO_IMAGES: &str = "[An image. You can't see images.]";
 pub(super) const IMAGE_CLEARED: &str = "[An image was here. It was cleared to save space.]";
 
 /// Where an image was that the agent has seen. It's still saved, like an [output](output_cleared).
+///
+/// Both sentences are needed. With "An old image was cleared. To see it:" and the command, GPT-6 Luna looked in
+/// other places first, or asked the user for the image. And when nothing said that it had been there, Claude
+/// Haiku 5.5 told the user that it had never seen it, and that its earlier answers had no basis.
 pub(super) fn image_cleared(blob: &BlobId) -> String {
     format!(
-        "[An old image was cleared. To see it: {IMAGE} {}]",
-        start(blob)
+        "[You saw an image here. To see it again, {}]",
+        get_image(blob)
     )
 }
 
@@ -344,19 +348,18 @@ pub(super) fn content_cleared(part: &Part, is_new: bool) -> String {
         Part::Text(text) => text.clone(),
         Part::Image { blob, .. } if is_new => format!(
             "[There was no room for this image, so you haven't seen it. If that happens again, make it \
-             smaller. To see it: {IMAGE} {}]",
-            start(blob)
+             smaller. To see it, {}]",
+            get_image(blob)
         ),
         Part::Image { blob, .. } => image_cleared(blob),
     }
 }
 
-/// The command with which an agent gets an image of its conversation as a file.
-const IMAGE: &str = "sepulkit image";
-
-/// As much of an ID as that command needs. Two images never have the same start in practice.
-fn start(blob: &BlobId) -> &str {
-    blob.0.get(..8).unwrap_or(&blob.0)
+/// How an agent gets an image of its conversation as a file. The command needs 8 digits of the ID. Two images
+/// never have the same start in practice.
+fn get_image(blob: &BlobId) -> String {
+    let id = blob.0.get(..8).unwrap_or(&blob.0);
+    format!("run `sepulkit image {id}` in your shell.")
 }
 
 /// What was there is still saved. If it's a file, it may look different by now, so reading it again is no

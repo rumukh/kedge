@@ -159,8 +159,9 @@ fn next_step(request: &Value) -> Step {
             && command.contains(AS_IT_SAYS)
         {
             let all = messages.iter().map(text).collect::<String>();
-            let (_, rest) = all.split_once("cleared. To see it: ").unwrap();
-            let found = rest.split_once(']').unwrap().0;
+            let (_, rest) = all.split_once("To see it").unwrap();
+            let rest = &rest[rest.find("sepulkit").unwrap()..];
+            let found = rest.split(['`', ']']).next().unwrap();
             call.arguments["command"] = command.replace(AS_IT_SAYS, found).into();
         }
         if call.arguments["path"] == AS_IT_SAYS {

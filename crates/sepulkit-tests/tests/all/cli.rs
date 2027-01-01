@@ -1051,11 +1051,19 @@ fn an_agent_sees_again_what_a_call_has_returned() {
     let name = name.strip_suffix("]\n").unwrap();
     let save = format!("`sepulkit image {session} {name}` saves the image as a file.\n");
     assert_eq!(image.err, save);
-    // An agent only wants to read it, so it isn't left in the project.
-    for arguments in [&["image", name][..], &["image", &session, name]] {
-        let saved = agent(arguments).out;
-        let saved = Path::new(saved.trim_end());
-        assert!(saved.is_absolute() && !saved.starts_with(rig.project()));
+    // An agent only wants to read it, so it isn't left in the project. In the list, it has only seen the ID of
+    // the call.
+    let of_call = list.out.lines().find(|line| line.ends_with("Read cat.png"));
+    let of_call = of_call.unwrap().split("  ").next().unwrap();
+    for (arguments, file) in [
+        (&["image", name][..], "cat.png"),
+        (&["image", &session, name], "cat (2).png"),
+        (&["image", of_call], "cat (3).png"),
+    ] {
+        let saved = agent(arguments);
+        assert_eq!(saved.err, "To see it, read this file.\n");
+        let saved = Path::new(saved.out.trim_end());
+        assert_eq!(saved, temporary.join(file));
         assert_eq!(fs::read(saved).unwrap(), drawn(40, 30));
     }
     let none = agent(&["image", "abcdef01"]);
@@ -1063,8 +1071,10 @@ fn an_agent_sees_again_what_a_call_has_returned() {
     for hint in ["no such image in this session", "no session \"abcdef01\""] {
         assert!(none.err.contains(hint), "{none:?}");
     }
-    let saved = fine(&rig, &["image", &session, name]);
-    assert!(rig.project().join(saved.trim_end()).is_file());
+    // There's a `cat.png` already.
+    let saved = sepulkit(&rig, &["image", &session, name]);
+    assert_eq!((&*saved.out, &*saved.err), ("cat (2).png\n", ""));
+    assert!(rig.project().join("cat (2).png").is_file());
 
     // Everybody else has to say which session they mean.
     assert_eq!(fine(&rig, &["output", &session, id]), seen);
