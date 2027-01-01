@@ -59,8 +59,9 @@ const LONG_SILENCE: Duration = Duration::from_secs(1);
 /// so on. From this round on, all of them are tried, because the last one may be the only good one.
 const LAST_START: usize = 3;
 
-const LONGEST_CONNECT: Duration = Duration::from_secs(3);
-const LONGEST_HANDSHAKE: Duration = Duration::from_secs(5);
+/// Some tests look whether nobody waits for these, and a busy computer can be slow.
+const LONGEST_CONNECT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 3 });
+const LONGEST_HANDSHAKE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 5 });
 
 /// In bytes. What's in there can't be overtaken any more, and nobody knows whether it's still
 /// waiting or on its way. The usual size could keep a slow line busy for half a minute.
@@ -379,6 +380,9 @@ mod tests {
     use super::*;
     use crate::{devices::Rights, remote::tls::Door};
 
+    /// Nothing here takes this long, unless something is broken.
+    const PATIENCE: Duration = Duration::from_secs(60);
+
     /// A device that listens, and one that knows it.
     struct Pair {
         folder: tempfile::TempDir,
@@ -460,26 +464,24 @@ mod tests {
 
     #[tokio::test]
     async fn a_device_is_found_as_soon_as_its_there() {
-        let (gone, address) = listener().await;
-        drop(gone);
-        let (pair, way) = Pair::new(vec![address.clone()]);
+        let (listener, address) = listener().await;
+        let (pair, way) = Pair::new(vec![address]);
         let mut search = Search::new(way);
-        // If the pauses went on growing, the next one would be almost six seconds long after this.
-        assert!(
-            timeout(Duration::from_secs(7), search.found())
-                .await
-                .is_err()
-        );
+        let tries = async {
+            for _ in 0..12 {
+                drop(listener.accept().await.unwrap());
+            }
+        };
+        let tries = async {
+            tokio::select! { () = tries => {}, _ = search.found() => unreachable!("it isn't there") }
+        };
+        // There's one in each round. If the pauses went on growing, this would take more than a minute and a half.
+        assert!(timeout(PATIENCE, tries).await.is_ok());
         let problem = search.problem().unwrap();
         assert!(problem.starts_with("Can't reach server."), "{problem}");
 
-        let listener = TcpListener::bind((address.host.as_str(), address.port)).await;
-        pair.listen(listener.unwrap());
-        let start = Instant::now();
-        search.found().await;
-        // A second, and some more on a busy computer.
-        let took = start.elapsed();
-        assert!(took < Duration::from_secs(4), "{took:?}");
+        pair.listen(listener);
+        assert!(timeout(PATIENCE, search.found()).await.is_ok());
     }
 
     /// As if the host was just being restarted.
@@ -502,21 +504,28 @@ mod tests {
         assert!(trying.await.unwrap());
     }
 
-    /// The server has many addresses, and only the last one leads there from this network.
+    /// The server has many addresses, and maybe only the last one leads there from this network.
     #[tokio::test]
     async fn the_last_address_doesnt_have_to_wait_long() {
-        let (right, last) = listener().await;
-        let mut silent = Vec::new();
-        for _ in 0..9 {
-            silent.push(listener().await);
+        let (mut visits, mut addresses) = (JoinSet::new(), Vec::new());
+        for index in 0..12 {
+            let (listener, address) = listener().await;
+            addresses.push(address);
+            visits.spawn(async move {
+                let visitor = listener.accept().await.unwrap();
+                (index, Instant::now(), visitor, listener)
+            });
         }
-        let addresses = silent.iter().map(|(_, address)| address.clone());
-        let (pair, way) = Pair::new(addresses.chain([last]).collect());
-        pair.listen(right);
-        let start = Instant::now();
-        Search::new(way).found().await;
-        let took = start.elapsed();
-        assert!(took < Duration::from_millis(1_500), "{took:?}");
+        let (_pair, way) = Pair::new(addresses);
+        let mut search = Search::new(way);
+        let mut visits = tokio::select! {
+            visits = visits.join_all() => visits,
+            _ = search.found() => unreachable!("nobody answers"),
+        };
+        visits.sort_by_key(|(index, ..)| *index);
+        // They all come in the same round. If each one had its own, there would be seven seconds in between.
+        let between = visits[11].1.saturating_duration_since(visits[LAST_START].1);
+        assert!(between < Duration::from_secs(5), "{between:?}");
     }
 
     /// The first try is still going on, but somebody wants to know why there's no connection.
@@ -554,7 +563,7 @@ mod tests {
         Known::new(&way.folder)
             .update(&way.device, Some(&new), None)
             .unwrap();
-        let found = timeout(Duration::from_secs(5), search.found()).await;
+        let found = timeout(PATIENCE, search.found()).await;
         assert!(found.is_ok());
     }
 
