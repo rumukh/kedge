@@ -513,6 +513,9 @@ pub enum Command {
     /// Without anything else, this prints a short guide. The browser is the Chrome or Edge of this computer, but
     /// it starts empty each time: nobody is signed in anywhere. Playwright controls it. The first time, Sepulkit
     /// downloads that (4 MB), and it needs Node.js.
+    ///
+    /// For a site where you have to sign in, a window of its own opens for you. To do that in advance, for all agents
+    /// on this computer: `sign-in ADDRESS --keep NAME`. `forget NAME` deletes it again.
     #[command(disable_help_flag = true)]
     Browser {
         /// A command such as `open http://localhost:3000/`, `click e12`, `look NAME` or `close`. `help` lists all.

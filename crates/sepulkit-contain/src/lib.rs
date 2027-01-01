@@ -70,7 +70,8 @@ pub fn be_silent_if_ending() {
     platform::be_silent_if_ending();
 }
 
-/// Ends every program that has something from this folder in its arguments.
+/// Ends every program that has something from this folder in its arguments. Only the name of the folder counts, so it
+/// has to be one that nobody else has, such as a random number.
 ///
 /// On macOS, a browser outlives a crash of whoever controls it: it has a process group of its own, and nobody
 /// adopts it. But its profile is in a folder that was made for it alone.

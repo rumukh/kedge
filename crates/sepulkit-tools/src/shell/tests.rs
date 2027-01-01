@@ -1192,7 +1192,7 @@ async fn a_server_can_say_when_it_is_ready_and_has_a_folder_of_its_own() {
         // It says so much earlier.
         shell.ongoing().look_after(Duration::from_secs(120));
         let serve = on(
-            "$own = $env:SEPULKIT_SERVER; mkdir $own/a/b | Out-Null; echo 1 > $own/starting; 'one'; \
+            "$own = $env:SEPULKIT_SERVER; mkdir $own/a/b | Out-Null; New-Item $own/starting | Out-Null; 'one'; \
              Start-Sleep 2; 'two'; rm $own/starting; Start-Sleep 600",
             "own=$SEPULKIT_SERVER; mkdir -p $own/a/b; touch $own/starting; echo one; sleep 2; echo two; \
              rm $own/starting; sleep 600",

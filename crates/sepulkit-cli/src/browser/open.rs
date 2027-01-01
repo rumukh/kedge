@@ -1,4 +1,4 @@
-//! `sepulkit browser open`: starts a browser, and stays for as long as it's there.
+//! `sepulkit browser open` and `sign-in`: both start a browser, and stay for as long as it's there.
 
 use std::{
     env,
@@ -23,12 +23,13 @@ use url::{Host, Url};
 use uuid::Uuid;
 
 use super::{
-    Owner, Report, call_to_open, engine, go,
+    Owner, WAITS_FOR_USER, call_to, engine, go,
+    sign_in::{self, Kept},
     talk::{Browser, CLOSED, FILES, LOCK, LONGEST_START, State, USED, folders},
 };
 use crate::{
     link::{Result, program},
-    once::{DONE, line},
+    once::{DONE, INTERRUPTED, line},
     screen::note,
 };
 
@@ -39,8 +40,11 @@ const LONGEST_BREAK: Duration = Duration::from_secs(60 * 60);
 /// A server that was started together with the browser may need so long until it answers.
 const SERVER_PATIENCE: Duration = Duration::from_secs(30);
 
+/// The call of an agent waits for so long until the user has signed in. They can still do that later.
+const USER_PATIENCE: Duration = Duration::from_secs(10 * 60);
+
 /// How long everything may take to end.
-const LONGEST_END: Duration = Duration::from_secs(15);
+pub const LONGEST_END: Duration = Duration::from_secs(15);
 
 /// Node loads this before Playwright. Without it, Playwright wouldn't notice that this program is gone: it looks for
 /// the end of its input, but never reads it.
@@ -56,102 +60,232 @@ const FIRST: &str = "data:text/javascript,import os from 'node:os'; const folder
 /// The call of an agent waits for as long as this is in the folder of its command. The same in `sepulkit-tools`.
 const STARTING: &str = "starting";
 
+/// What somebody wants to open.
+struct Wish {
+    address: Url,
+    /// Whether the user has to sign in there first.
+    signs_in: bool,
+    /// The name of a sign-in that's kept, or that should be.
+    kept: Option<String>,
+}
+
+impl Wish {
+    /// Reads `open ADDRESS` or `sign-in ADDRESS`. Both can have a name for the sign-in.
+    fn read(words: &[String]) -> Result<Self> {
+        let signs_in = words.first().is_some_and(|it| it == "sign-in");
+        let (command, option) = match signs_in {
+            true => ("sign-in", "--keep"),
+            false => ("open", "--as"),
+        };
+        let words: Vec<_> = words.iter().skip(1).map(String::as_str).collect();
+        let (what, kept) = match words[..] {
+            [what] if !what.starts_with("--") => (what, None),
+            [what, mark, name] | [mark, name, what] if mark == option => {
+                (what, Some(Kept::name(name)?))
+            }
+            _ => {
+                let call = format!("{} browser {command} ADDRESS", program());
+                return Err(format!(
+                    "It's `{call}`, or `{call} {option} NAME` with a sign-in that's kept."
+                ));
+            }
+        };
+        let address = address(what)?;
+        if signs_in && !["http", "https"].contains(&address.scheme()) {
+            return Err(format!("Nobody can sign in at `{address}`."));
+        }
+        Ok(Self {
+            address,
+            signs_in,
+            kept,
+        })
+    }
+}
+
+/// Whether there's somewhere to show a window.
+fn has_screen() -> bool {
+    let has = |name| env::var_os(name).is_some_and(|it| !it.is_empty());
+    let needs_none = !cfg!(target_os = "linux") || sign_in::FOR_TESTS.get().is_some();
+    needs_none || has("DISPLAY") || has("WAYLAND_DISPLAY")
+}
+
 pub async fn run(sepulkit: &Path, owner: &Owner, words: &[String]) -> Result<u8> {
-    let [what] = words else {
-        let program = program();
+    let wish = Wish::read(words)?;
+    let address = &wish.address;
+    let program = program();
+    if wish.signs_in && wish.kept.is_none() && !owner.is_agent {
         return Err(format!(
-            "`open` takes one address and nothing else: `{program} browser open http://localhost:3000/`"
+            "With a name, your agents can use the sign-in later: `{program} browser sign-in {address} --keep NAME`"
         ));
-    };
-    let address = address(what)?;
+    }
+    if wish.signs_in && !has_screen() {
+        return Err(format!(
+            "There's no screen here, so the user can't sign in. An agent on a device with one can do this part: \
+             `{program} new --on DEVICE 'TEXT'` starts it."
+        ));
+    }
     if let Some(browser) = Browser::of(sepulkit, &owner.session, Duration::ZERO).await? {
-        note("A browser is open already, so it's this one that goes there.");
-        return go(&browser, &["goto".into(), address.into()]).await;
+        if wish.signs_in || wish.kept.is_some() {
+            // It can't change its profile.
+            owner.close(sepulkit).await?;
+        } else if browser.state.waits_for_user {
+            return Err(WAITS_FOR_USER.into());
+        } else {
+            note("A browser is open already, so it's this one that goes there.");
+            return go(&browser, &["goto".into(), address.to_string()]).await;
+        }
     }
     let folder = match env::var_os(SERVER_MARK) {
         Some(folder) => PathBuf::from(folder),
         None if owner.is_agent => {
             return Err(format!(
                 "Without the background, the browser would end with this command. So this has to be the call: {}",
-                call_to_open(address.as_str())
+                call_to(words)
             ));
         }
         None => folders(sepulkit).join(Uuid::now_v7().to_string()),
     };
-    let mut state = State {
-        session: owner.session.clone(),
-        socket: None,
-        playwright: PathBuf::new(),
+    let open = tokio::select! {
+        open = Open::new(sepulkit, owner, &wish, folder) => open?,
+        // Nothing stays of what has begun.
+        _ = tokio::signal::ctrl_c() => return Ok(INTERRUPTED),
     };
-    let room = Room::new(folder, &state);
-    let room = room.map_err(|error| format!("Can't make a folder for the browser: {error}."))?;
+    match open {
+        Some(open) => open.stay(owner).await,
+        None => Ok(DONE),
+    }
+}
 
-    // Both take their time, so they start at once.
-    let server = tokio::spawn({
-        let address = address.clone();
-        async move { is_there(&address, SERVER_PATIENCE).await }
-    });
-    state.playwright = engine::playwright(sepulkit).await?;
-    let mut playwright = start(&room.folder, &state.playwright).await?;
-    state.socket = Some(playwright.socket.clone());
-    let browser = Browser {
-        folder: room.folder.clone(),
-        state,
-    };
+/// A browser, and all that goes with it. It goes in this order.
+struct Open {
+    playwright: Playwright,
+    browser: Browser,
+    room: Room,
+    /// Nobody else can use it meanwhile.
+    _kept: Option<Kept>,
+}
 
-    if server.await.unwrap_or(true) {
-        go(&browser, &["goto".into(), address.into()]).await?;
-    } else {
-        let mut report = Report::default();
-        report.say(&format!(
-            "The browser is open, but after {} s, there's still nobody at {address}. Start the server, as a \
-             call of its own with `background: \"server\"`. Then: {} browser goto {address}",
-            SERVER_PATIENCE.as_secs(),
+impl Open {
+    /// Opens it. `None` if the user has only signed in for later.
+    async fn new(
+        sepulkit: &Path,
+        owner: &Owner,
+        wish: &Wish,
+        folder: PathBuf,
+    ) -> Result<Option<Self>> {
+        let Wish { address, .. } = wish;
+        let kept = wish.kept.as_ref();
+        let kept = kept.map(|name| Kept::take(sepulkit, name, wish.signs_in));
+        let kept = kept.transpose()?;
+        let mut state = State {
+            session: owner.session.clone(),
+            socket: None,
+            playwright: PathBuf::new(),
+            kept: wish.kept.clone(),
+            waits_for_user: false,
+        };
+        let problem = |error| format!("Can't write into the folder of the browser: {error}.");
+        let room = Room::new(folder, &state).map_err(problem)?;
+
+        // Both take their time, so they start at once.
+        let server = tokio::spawn({
+            let address = address.clone();
+            async move { is_there(&address, SERVER_PATIENCE).await }
+        });
+        state.playwright = engine::playwright(sepulkit).await?;
+        let browser = engine::find_browser()?;
+        let mut profile = kept.as_ref().map(Kept::profile);
+        if wish.signs_in {
+            state.waits_for_user = true;
+            let signed_in = room.sign_in(owner, wish, &state, &browser).await?;
+            match &kept {
+                Some(kept) => kept.fill(&signed_in, address).map_err(problem)?,
+                None => profile = Some(signed_in),
+            }
+            if !owner.is_agent {
+                let name = wish.kept.as_deref().unwrap_or_default();
+                line(&format!(
+                    "Your agents can use this sign-in from now on. `{} browser forget {name}` deletes it.",
+                    program()
+                ));
+                return Ok(None);
+            }
+            state.waits_for_user = false;
+            state.save(&room.folder).map_err(problem)?;
+        }
+        // After a crash, only the path in its arguments says whose browser it is.
+        #[cfg(unix)]
+        if let Some(kept) = &kept {
+            let link = room.folder.join("profile");
+            std::os::unix::fs::symlink(kept.profile(), &link).map_err(problem)?;
+            profile = Some(link);
+        }
+        let profile = profile.as_deref();
+        let playwright = start(&room.folder, &state.playwright, &browser, profile).await?;
+        state.socket = Some(playwright.socket.clone());
+        let browser = Browser {
+            folder: room.folder.clone(),
+            state,
+        };
+
+        if server.await.unwrap_or(true) {
+            go(&browser, &["goto".into(), address.to_string()]).await?;
+        } else {
+            line(&format!(
+                "The browser is open, but after {} s, there's still nobody at {address}. Start the server, \
+                 as a call of its own with `background: \"server\"`. Then: {} browser goto {address}",
+                SERVER_PATIENCE.as_secs(),
+                program()
+            ));
+        }
+        // Only now, the others can go on.
+        browser.state.save(&room.folder).map_err(problem)?;
+        line(&format!(
+            "\nIt stays open until `{} browser close`.",
             program()
         ));
-        report.print();
+        // Then the call returns with all of this.
+        let _ = fs::remove_file(room.folder.join(STARTING));
+        Ok(Some(Self {
+            playwright,
+            browser,
+            room,
+            _kept: kept,
+        }))
     }
-    // Only now, the others can go on.
-    let saved = browser.state.save(&room.folder);
-    saved.map_err(|error| format!("Can't write into the folder of the browser: {error}."))?;
-    line(&format!(
-        "\nIt stays open until `{} browser close`.",
-        program()
-    ));
-    // Then the call returns with all of this.
-    let _ = fs::remove_file(room.folder.join(STARTING));
 
-    let ended = tokio::select! {
-        ended = playwright.process.wait() => ended.is_ok(),
-        _ = tokio::signal::ctrl_c() => {
-            let _ = browser.stop().await;
-            timeout(LONGEST_END, playwright.process.wait()).await.is_ok()
+    /// Returns when the browser has ended, and nothing is left of it.
+    async fn stay(mut self, owner: &Owner) -> Result<u8> {
+        let playwright = &mut self.playwright.process;
+        let ended = tokio::select! {
+            ended = playwright.wait() => ended.is_ok(),
+            _ = tokio::signal::ctrl_c() => {
+                let _ = self.browser.stop().await;
+                timeout(LONGEST_END, playwright.wait()).await.is_ok()
+            }
+        };
+        let folder = &self.room.folder;
+        let is_closed = folder.join(CLOSED).exists();
+        let last_use = fs::metadata(folder.join(USED)).and_then(|used| used.modified());
+        let is_forgotten = last_use.is_ok_and(|at| {
+            let nearly = LONGEST_BREAK - Duration::from_secs(60);
+            at.elapsed().is_ok_and(|age| age > nearly)
+        });
+        if is_forgotten && !is_closed {
+            // That ends this program as well.
+            let _ = owner.stop_command(folder).await;
         }
-    };
-    let is_closed = room.folder.join(CLOSED).exists();
-    let last_use = fs::metadata(room.folder.join(USED)).and_then(|used| used.modified());
-    let is_forgotten = last_use.is_ok_and(|at| {
-        let nearly = LONGEST_BREAK - Duration::from_secs(60);
-        at.elapsed().is_ok_and(|age| age > nearly)
-    });
-    if is_forgotten && !is_closed {
-        // That ends this program as well.
-        let _ = owner.stop_command(&room.folder).await;
-    }
-    drop(room);
-    match () {
-        () if is_closed || !ended => {}
-        () if is_forgotten => {
+        drop(self);
+        if is_forgotten && !is_closed {
             line("Nobody has used the browser for an hour, so it has closed itself.");
-        }
-        () => {
+        } else if ended && !is_closed {
             return Err(
                 "The browser has ended by itself. Maybe it has crashed, or somebody has ended it."
                     .into(),
             );
         }
+        Ok(DONE)
     }
-    Ok(DONE)
 }
 
 /// The folder of a browser. It goes with this.
@@ -171,22 +305,70 @@ impl Room {
         state.save(&room.folder)?;
         Ok(room)
     }
+
+    /// Lets the user sign in. Returns the profile that has it then.
+    async fn sign_in(
+        &self,
+        owner: &Owner,
+        wish: &Wish,
+        state: &State,
+        browser: &Path,
+    ) -> Result<PathBuf> {
+        let address = &wish.address;
+        if !is_there(address, SERVER_PATIENCE).await {
+            return Err(format!(
+                "There's nobody at {address}. Start the server first, as a call of its own with \
+                 `background: \"server\"`."
+            ));
+        }
+        let problem = |error| format!("Can't write into the folder of the browser: {error}.");
+        state.save(&self.folder).map_err(problem)?;
+        let patience = USER_PATIENCE.as_secs().to_string();
+        fs::write(self.folder.join(STARTING), patience).map_err(problem)?;
+        let ours = sign_in::Wish {
+            address,
+            is_for_agent: owner.is_agent,
+            task: owner.task().await,
+            keep: wish.kept.as_deref(),
+        };
+        line(&format!(
+            "A window is open in which the user can sign in at {}. This waits until they're done.",
+            sign_in::site(address)
+        ));
+        let profile = self.folder.join("profile");
+        let is_done = sign_in::wait_for_user(&self.folder, &profile, browser, &ours).await?;
+        line(match is_done {
+            true => "The user says that they're signed in.",
+            false => {
+                "The user has closed the window. If the page still wants a sign-in, ask them how to go on."
+            }
+        });
+        Ok(profile)
+    }
+}
+
+/// Deletes a folder. What was open in there may still be closing. Blocks.
+pub fn remove(folder: &Path, patience: Duration) {
+    let start = Instant::now();
+    while let Err(error) = fs::remove_dir_all(folder)
+        && error.kind() != io::ErrorKind::NotFound
+        && start.elapsed() < patience
+    {
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 impl Drop for Room {
     fn drop(&mut self) {
         self.lock = None;
+        if env::var_os(SERVER_MARK).is_some() {
+            // For an agent, the host does that after the end of this program. Without the file `starting`, it would
+            // believe that the browser is ready.
+            return;
+        }
         #[cfg(unix)]
         sepulkit_contain::end_users_of(&self.folder);
-        let start = Instant::now();
-        while let Err(error) = fs::remove_dir_all(&self.folder) {
-            // The browser of an agent has a host that does the rest.
-            let has_time = start.elapsed() < LONGEST_END && env::var_os(SERVER_MARK).is_none();
-            if error.kind() == io::ErrorKind::NotFound || !has_time {
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
+        remove(&self.folder, LONGEST_END);
     }
 }
 
@@ -198,11 +380,15 @@ struct Playwright {
     socket: String,
 }
 
-async fn start(folder: &Path, playwright: &Path) -> Result<Playwright> {
-    let program = engine::find_browser()?;
+async fn start(
+    folder: &Path,
+    playwright: &Path,
+    program: &Path,
+    profile: Option<&Path>,
+) -> Result<Playwright> {
     let mut has_sandbox = true;
     loop {
-        let settings = settings(folder, &program, has_sandbox);
+        let settings = settings(folder, program, profile, has_sandbox);
         let problem = match try_to_start(folder, playwright, &settings).await? {
             Ok(started) => return Ok(started),
             Err(problem) => problem,
@@ -236,10 +422,12 @@ fn without_noise(problem: &str) -> String {
     lines.join("\n")
 }
 
-fn settings(folder: &Path, browser: &Path, has_sandbox: bool) -> Value {
+fn settings(folder: &Path, browser: &Path, profile: Option<&Path>, has_sandbox: bool) -> Value {
     json!({
         "browser": {
             "browserName": "chromium",
+            // Without one, it's a new one.
+            "userDataDir": profile,
             "launchOptions": {
                 "executablePath": browser,
                 "headless": true,

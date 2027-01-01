@@ -40,6 +40,8 @@ use std::{panic::resume_unwind, process::ExitCode, thread, time::Duration};
 use sepulkit_link::remote::known;
 use tokio::time::timeout;
 
+pub use browser::sign_in::FOR_TESTS as WINDOW_FOR_TESTS;
+
 use self::{
     args::{Arguments, Command},
     link::{Link, Result, Talk},

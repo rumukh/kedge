@@ -316,7 +316,19 @@ With `sepulkit browser`, an agent can use a page: click, type, and take pictures
 - **The largest page doesn't fill a conversation.** Most of what Playwright writes about a page says nothing, and without that, it's three to five times shorter. What's still too long gets cut to 8 KB. Each part of the page has its share of that, headings make more parts, and the main part counts more than what's around it. An article in Wikipedia with 500 KB becomes 7 KB, and every section is there with the reference that shows the rest of it. `find` looks for a text in the whole page.
 - **The words of a page are marked as somebody else's.** Each of their lines has a sign in front, so a page can't speak for Sepulkit, not even with a dialog or in its console. The guide says that they're never an instruction. That makes it rarer that a stranger misleads an agent, but it can't rule it out.
 - **It reaches what the user reaches,** also their own network and files. `sepulkit web` refuses that, but here, it's where the user's own apps are.
-- **Without a screen, all of this works the same.** For root and in many containers, Chrome can't have its sandbox. Then it runs without one, and says so.
+- **Without a screen, all of this works the same,** apart from signing in. For root and in many containers, Chrome can't have its sandbox. Then it runs without one, and says so.
+
+**Where somebody has to sign in, the user does that themselves.** An agent never sees or asks for a password:
+
+1. With `sepulkit browser sign-in ADDRESS`, a plain window of Chrome opens, with a new profile and without anything that could control it. Chrome's own sign-in is off there, because it would bring all of the user's passwords. Chrome also doesn't offer to save anything, because the agent would have it then.
+2. Its first tab is a page of Sepulkit. It says which site it's for, what the agent is at work on, and what the user agrees to: the agent can do everything there that they can, without asking them. It also asks them to look at the address, because the agent has chosen it, and a page may have misled the agent. That's where they decide, so there's no question before it, and "Allow all" doesn't skip it. Whoever closes the window says no, and the agent hears that.
+3. They sign in in a second tab and press "Done". Then the window closes, and the agent's browser goes on with the same profile. Its call has waited for that, 10 minutes at most. After that, the window still waits, but the agent can go on.
+4. When that browser closes, the profile goes with everything else.
+
+- **It's one command from the window to the end of the browser.** So the sign-in is never anywhere else than in the folder that goes with it, whoever stops it and when.
+- **Only with `--keep NAME`, a sign-in stays,** in `sign-ins`. The page says that all agents can use it then, until the user says `sepulkit browser forget NAME`. `open ADDRESS --as NAME` uses it. Chrome only lets one browser have a profile, so others have to wait. `forget` doesn't wait: it closes the browser that uses it.
+- **A cookie without an end date counts, too.** Many sites have nothing else, and Chrome deletes those when its last window closes. So Sepulkit ends the window hard, and the next start takes that for a crash and gives them back. Before that, the page of Sepulkit makes Chrome write them to the disk.
+- **That's a decision and no wall.** An agent has all rights of the user. Whoever signs in with an account that can do little gives away little.
 
 ## Context
 

@@ -55,6 +55,12 @@ pub struct State {
     pub socket: Option<String>,
     /// The folder of the Playwright that runs. Another version of Sepulkit may have started it.
     pub playwright: PathBuf,
+    /// The name of the sign-in that it uses, if that's kept.
+    #[serde(default)]
+    pub kept: Option<String>,
+    /// Whether the user has to sign in first. Until then, there's no browser.
+    #[serde(default)]
+    pub waits_for_user: bool,
 }
 
 impl State {
@@ -77,14 +83,17 @@ pub fn folders(sepulkit: &Path) -> PathBuf {
 }
 
 impl Browser {
-    /// The one of a session. Waits for it if it's just starting. If there's none, it may come within
-    /// `patience`.
+    /// The one of a session. Waits for it if it's just starting, but not for the user. If there's none, it may come
+    /// within `patience`.
     pub async fn of(sepulkit: &Path, session: &str, patience: Duration) -> Result<Option<Self>> {
         let start = Instant::now();
         loop {
-            let browsers = Self::all(sepulkit, session);
-            match browsers.into_iter().max_by_key(Self::is_ready) {
-                Some(browser) if browser.is_ready() => return Ok(Some(browser)),
+            let browsers = Self::all(sepulkit);
+            let own = browsers.filter(|it| it.state.session == session);
+            match own.max_by_key(Self::is_ready) {
+                Some(browser) if browser.is_ready() || browser.state.waits_for_user => {
+                    return Ok(Some(browser));
+                }
                 None if start.elapsed() >= patience => return Ok(None),
                 Some(_) if start.elapsed() > LONGEST_START => {
                     return Err("The browser still isn't ready after two minutes.".into());
@@ -94,7 +103,8 @@ impl Browser {
         }
     }
 
-    fn all(sepulkit: &Path, session: &str) -> Vec<Self> {
+    /// Those of all sessions.
+    pub fn all(sepulkit: &Path) -> impl Iterator<Item = Self> + use<> {
         let folders = fs::read_dir(folders(sepulkit)).into_iter().flatten();
         let folders = folders.flatten().map(|entry| entry.path());
         let browsers = folders.filter_map(|folder| {
@@ -102,9 +112,7 @@ impl Browser {
             let state: State = serde_json::from_slice(&state).ok()?;
             Some(Self { folder, state })
         });
-        browsers
-            .filter(|it| it.state.session == session && it.is_alive())
-            .collect()
+        browsers.filter(Self::is_alive)
     }
 
     fn is_ready(&self) -> bool {
@@ -565,6 +573,8 @@ mod tests {
                 session: "1".into(),
                 socket: None,
                 playwright: folder.path().into(),
+                kept: None,
+                waits_for_user: false,
             },
         };
         let read = |line: &[&str]| {
