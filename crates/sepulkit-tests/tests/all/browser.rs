@@ -17,7 +17,7 @@ use std::{
 
 use sepulkit_link::{AGENT_MARK, SESSION_MARK};
 use sepulkit_tests::{
-    Flavour, REAL_TOOLS, WINDOW,
+    FIRST_LOOK, Flavour, REAL_TOOLS, WINDOW,
     script::{Step, call, prompt, say},
 };
 use serde_json::{Value, json};
@@ -130,6 +130,9 @@ const open = async () => {
   process.exit(0);
 })();
 "#;
+
+/// Variables for the host. On a busy computer, it can take a while until the browser says that it's starting.
+const REAL: [(&str, &str); 2] = [(REAL_TOOLS, "1"), (FIRST_LOOK, "60000")];
 
 /// A rig that has Playwright. `None` if a browser can't run here.
 fn prepare(rig: Rig) -> Option<Rig> {
@@ -264,7 +267,7 @@ fn an_agent_tries_out_its_own_app() {
     let Some(rig) = prepare(Rig::new()) else {
         return;
     };
-    rig.start_host_with(&[(REAL_TOOLS, "1")]);
+    rig.start_host_with(&REAL);
     let session = new_session(&rig);
     // The server was started in the same reply, so it isn't there yet.
     let address = serve(Duration::from_secs(2));
@@ -337,7 +340,7 @@ fn nothing_is_left_of_a_browser() {
         return;
     };
     let address = serve(Duration::from_secs(1));
-    let start_host = || rig.start_host_with(&[(REAL_TOOLS, "1")]);
+    let start_host = || rig.start_host_with(&REAL);
     start_host();
     let mut problems = Vec::new();
     for why in [
@@ -433,10 +436,8 @@ fn the_user_signs_in_themselves() {
     let Some(rig) = prepare(Rig::new()) else {
         return;
     };
-    rig.start_host_with(&[
-        (REAL_TOOLS, "1"),
-        (WINDOW, "--headless=new --remote-debugging-port=0"),
-    ]);
+    let window = (WINDOW, "--headless=new --remote-debugging-port=0");
+    rig.start_host_with(&[&REAL[..], &[window]].concat());
     let user = rig.project().join("user.js");
     fs::write(&user, USER).unwrap();
     let playwright = fs::read_dir(rig.place.folder.join("playwright"));
@@ -535,8 +536,7 @@ async fn a_browser_goes_on_in_the_next_version() {
     let Some(rig) = prepare(Rig::supervised()) else {
         return;
     };
-    let variables = [(REAL_TOOLS, "1")];
-    let listed = rig.sepulkit(&["list"]).envs(variables).output().unwrap();
+    let listed = rig.sepulkit(&["list"]).envs(REAL).output().unwrap();
     assert!(listed.status.success(), "{listed:?}");
     let mut client = rig.client().await;
     client.until("the host", |it| it.mirror.host.clone()).await;

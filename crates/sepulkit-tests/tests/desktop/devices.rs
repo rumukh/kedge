@@ -13,8 +13,10 @@ use sepulkit_desktop::{
     host::Host,
     link::Connection,
     sessions::State,
+    store::Saved,
     view::{frame::Frame, pane::Pane},
 };
+use sepulkit_editor::Outgoing;
 use sepulkit_link::{
     client::{NOT_WELCOME, Target},
     devices::{
@@ -84,8 +86,8 @@ pub const ALL: &[Test] = &[
             pair.laptop.wait_for_file("open");
             pair.line.set(Weather::Gone);
             pair.laptop.wait_for_file("written");
-            // It takes this long at most until a draft is safe.
-            std::thread::sleep(Duration::from_secs(1));
+            let is_last = |it: &Saved| it.draft.prompt().plain_text() == "And then";
+            pair.laptop.wait_for_draft(is_last);
             part.kill();
             let part = Part::start(&pair.laptop, "devices/arrive");
             pair.laptop.wait_for_file("shown");
@@ -101,8 +103,10 @@ pub const ALL: &[Test] = &[
             assert!(pair.server.ledger().contains_key("mark"));
             pair.line.set(Weather::Gone);
             pair.laptop.wait_for_file("sent");
-            // It takes this long at most until a draft is safe.
-            std::thread::sleep(Duration::from_secs(1));
+            pair.laptop.wait_for_draft(|it| {
+                let is_last = |it: &Outgoing| it.prompt.plain_text().starts_with("Begin later");
+                it.start.is_some() && it.draft.sent().iter().any(is_last)
+            });
             part.kill();
             let part = Part::start(&pair.laptop, "devices/begun");
             pair.laptop.wait_for_file("shown");

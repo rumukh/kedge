@@ -14,8 +14,9 @@ use sepulkit_instructions::UserFolders;
 use sepulkit_link::place::Place;
 use sepulkit_supervisor::run::own_folder;
 use sepulkit_tests::{
-    COPILOT, FORGET, FakeAccount, FakeSearch, Flavour, KEEP_CONTENT, LINGER, PATIENCE, REAL_TOOLS,
-    RETRIES, SILENCE, allocated, hosts, leaks::Leak, needs_a_folder, script::ScriptedModel, tools,
+    COPILOT, FIRST_LOOK, FORGET, FakeAccount, FakeSearch, Flavour, KEEP_CONTENT, LINGER, PATIENCE,
+    REAL_TOOLS, RETRIES, SILENCE, allocated, hosts, leaks::Leak, needs_a_folder,
+    script::ScriptedModel, tools,
 };
 use sepulkit_tools::Tools;
 
@@ -117,6 +118,9 @@ fn main() -> ExitCode {
             tools.extend(real.all().iter().cloned());
         } else {
             ongoing.look_after(Duration::from_millis(300));
+        }
+        if let Some(time) = duration(FIRST_LOOK) {
+            ongoing.look_after(time);
         }
         // Tests that need them say where they are.
         let find =
