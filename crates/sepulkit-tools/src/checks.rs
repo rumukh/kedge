@@ -567,8 +567,17 @@ fn parts(name: &str) -> Vec<&str> {
 }
 
 fn is_no_check(name: &str, arguments: &[String]) -> bool {
-    let is_about_version =
-        matches!(arguments, [only] if ["-v", "-V", "version", "help"].contains(&&**only));
+    /// With these, `-v` alone is no question about their version. They say more then.
+    const TALKATIVE: &str = "pytest py.test unittest nose2 behave prove busted ginkgo tox nox ninja just mypy flake8 \
+         pylint bandit";
+    let is_about_version = match arguments {
+        [only] => match &**only {
+            "-v" => !TALKATIVE.split_whitespace().any(|it| it == name),
+            "-V" => name != "ctest",
+            only => ["version", "help"].contains(&only),
+        },
+        _ => false,
+    };
     let only_lists = match name {
         "ctest" => find_option(arguments, "-N").is_some(),
         "make" | "gmake" | "just" | "ninja" => find_option(arguments, "-n").is_some(),
@@ -649,6 +658,10 @@ mod tests {
             ("cargo xtask test-all", "!>cargo xtask test-all"),
             ("python -m pytest -q tests", "!pytest -q tests"),
             ("python3.12 -X dev -m unittest a", "!python -m unittest a"),
+            ("python -m unittest -v", "!python -m unittest -v"),
+            ("pytest -v", "!pytest -v"),
+            ("tox -v", "!>tox -v"),
+            ("ctest -V", "!ctest -V"),
             ("python manage.py test", "!manage.py test"),
             ("uv run --with x pytest a.py", "!pytest a.py"),
             ("uvx ruff check .", "ruff check ."),
@@ -864,6 +877,8 @@ mod tests {
             "tsc -w",
             "pytest --collect-only",
             "pytest -V",
+            "jest -v",
+            "gradle -v",
             "ctest -N",
             "make -n test",
             "make install",

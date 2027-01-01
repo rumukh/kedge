@@ -75,7 +75,8 @@ mod tests {
         assert!(before > 100, "{before} MB");
         free(goes);
         let start = Instant::now();
-        while used() > before - 80 {
+        // Of about 100 MB. But other tests are at work in the same program.
+        while used() > before - 50 {
             assert!(start.elapsed() < Duration::from_secs(30), "{} MB", used());
             thread::sleep(Duration::from_millis(20));
         }

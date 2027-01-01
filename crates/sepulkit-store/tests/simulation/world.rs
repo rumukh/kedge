@@ -420,6 +420,12 @@ impl<D: Disk> World<D> {
     fn compare(&self, seen: &Turn) {
         let mut seen = seen.clone();
         let mut saved = self.disk.turn(seen.head.id);
+        for both in seen.items.iter().zip(&saved.items) {
+            if let (Item::Changed(seen), Item::Changed(saved)) = both {
+                let is_gone = seen.is_late && !saved.is_late;
+                assert!(!is_gone, "what the host has found out later is gone");
+            }
+        }
         for item in seen.items.iter_mut().chain(&mut saved.items) {
             match item {
                 Item::Call(call) => {

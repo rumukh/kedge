@@ -144,10 +144,12 @@ Ask a model something that needs no tools, also about images and recordings:
   and with `1=…`, they don't tell it what you expect. But it isn't a measuring device, and some prefer
   whatever comes last. So if you compare, ask again in the other order, and measure what can be measured.
 
-See again what one of your calls has returned, also if it isn't in your conversation any more:
+See one of your calls again and what it has returned, also if it isn't in your conversation any more:
   sepulkit output                   lists your calls and their IDs, one per line, the latest first
   sepulkit output | rg 'npm test'   lists only those with this in their title
-  sepulkit output 2b68b7            prints what this one has returned, as it was then
+  sepulkit output 2b68b7            prints this one, and what it has returned then
+  sepulkit output 2b68b7 --call     prints only its command, so you can put a long one into a file,
+                                    change it there and run it again
   sepulkit image 5c3c1f0a           saves an image, and prints where. Then read that file. This is
                                     the ID of the image, or of the call that has returned it
 
@@ -333,7 +335,7 @@ pub enum Command {
         #[arg(help = SESSION_HELP)]
         session: String,
     },
-    /// Print everything that a call has returned to the agent.
+    /// Print a call and everything that it has returned to the agent.
     ///
     /// That's what the agent saw then, and not what's in the file today, for example. Agents can use
     /// this for what isn't in their conversation any more. `sepulkit output ID` is enough for a call
@@ -347,6 +349,10 @@ pub enum Command {
         /// List the calls that have ended, the latest first, with the end of each ID.
         #[arg(short, long, conflicts_with = "call")]
         list: bool,
+        /// Only print what was called, and not what came of it. For a command, that's all of it as it was,
+        /// so it can go into a file. Everything else is JSON.
+        #[arg(long = "call", conflicts_with = "list")]
+        only_call: bool,
     },
     /// Print everything that somebody has told the agent, word for word.
     ///
@@ -1362,6 +1368,7 @@ mod tests {
                 "browser",
                 "ask",
                 "ask",
+                "output",
                 "output",
                 "output",
                 "output",

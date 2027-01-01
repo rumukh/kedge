@@ -7,6 +7,7 @@ use sepulkit_tests::script::{call, prompt, say};
 use serde_json::json;
 
 use crate::{
+    automations::block_saving,
     cli::{self, end, fine, new_session, sepulkit, start},
     pair::Pair,
     raw::Raw,
@@ -372,6 +373,29 @@ fn whoever_waits_for_a_run_sees_all_of_it() {
     let done = end(running);
     let expected = (0, "I'm testing.\n\nAll are green.\n\n");
     assert_eq!((done.code, &*done.out), expected, "{done:?}");
+}
+
+/// The host only tells everybody that a run is over when it has saved that. Until then, another one couldn't begin.
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_waits_for_a_run_can_start_the_next_one() {
+    let rig = Rig::with_host();
+    rig.hold("work");
+    let steps = [call("run", json!({ "id": "work" })), say("Done.")];
+    let work = prompt("Work", &steps);
+    automation(&rig, &["add", "Work", "--when", "every hour", &work]);
+    let running = start(&mut rig.sepulkit(&["automation", "run", "Work"]));
+    rig.command("work").await;
+    let in_the_way = block_saving(&rig).await;
+    rig.release("work");
+    let session = all(&rig)[0].runs[0].primary_session.clone().unwrap();
+    let session = session.strip_prefix("ahp-session:/").unwrap();
+    fine(&rig, &["wait", session]);
+    let at_work = automation(&rig, &[]);
+    assert!(at_work.contains("It's at work"), "{at_work}");
+    std::fs::remove_dir(in_the_way).unwrap();
+    let done = end(running);
+    assert_eq!((done.code, &*done.out), (0, "Done.\n\n"), "{done:?}");
+    assert_eq!(automation(&rig, &["run", "Work"]), "Done.\n\n");
 }
 
 /// An agent tries out what it has set up for later. That goes on in its own session, and there, its own

@@ -6,8 +6,8 @@ use std::{
 
 use sepulkit_core::{
     agent::{
-        CallEnd, CallEnded, Delivery, Entry, Input, LeftOut, Limits, ModelChoice, Prompt, Record,
-        Setup, Status, Stretch, TurnEnd,
+        CallEnd, CallEnded, Delivery, Entry, Input, Item, LeftOut, Limits, ModelChoice, Prompt,
+        Record, Setup, Status, Stretch, TurnEnd,
     },
     id::{ExecutionId, PromptId, RequestId, SessionId},
     message::{
@@ -222,6 +222,9 @@ fn a_call_is_found_by_the_end_of_its_id() {
         let calls = reader.calls(end, before, newest).unwrap().into_iter();
         let calls = calls.map(|call| {
             let seconds = call.ended.since(NOW).as_secs();
+            let turn = reader.turn(call.turn.unwrap()).unwrap().unwrap();
+            let is_it = |item: &Item| matches!(item, Item::Call(it) if it.id == call.id);
+            assert!(turn.items.iter().any(is_it), "it wasn't in that turn");
             (call.id.0.as_u128(), call.title, seconds)
         });
         calls.collect::<Vec<_>>()

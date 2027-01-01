@@ -858,8 +858,10 @@ pub(crate) fn read_turn(db: &Connection, id: PromptId) -> Result<Option<Turn>, S
     let Some(range) = turn_range(db, id)? else {
         return Ok(None);
     };
+    // What was said late belongs to no turn. It's in between if the turn had failed and then went on.
     let mut statement = db.prepare_cached(
-        "SELECT at, kind, body FROM log WHERE seq BETWEEN ?1 AND ?2 AND turn = ?3 ORDER BY seq",
+        "SELECT at, kind, body FROM log WHERE seq BETWEEN ?1 AND ?2
+         AND (turn = ?3 OR turn IS NULL AND kind = 'changed') ORDER BY seq",
     )?;
     let mut rows = statement.query([range.first, range.last, range.number])?;
     let mut entries = Vec::new();
@@ -1042,7 +1044,7 @@ fn newest_call_heads(
     newest: usize,
 ) -> Result<Vec<CallHead>, StoreError> {
     let mut statement = db.prepare_cached(
-        "SELECT at, kind, body FROM log
+        "SELECT at, kind, body, (SELECT id FROM turns WHERE number = log.turn) FROM log
          WHERE seq < ?1 AND kind IN ('call_ended', 'call_started', 'approval_wanted', 'replied')
          ORDER BY seq DESC",
     )?;
@@ -1076,6 +1078,7 @@ fn newest_call_heads(
                 untitled.insert(id, heads.len());
                 heads.push(CallHead {
                     id,
+                    turn: self::id(row, 3).ok().map(PromptId),
                     title: String::new(),
                     ended: timestamp(row, 0)?,
                 });

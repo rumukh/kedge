@@ -300,10 +300,12 @@ impl Progress {
                 1
             }
             ResponsePart::SystemNotification(note) if before == 0 => {
-                let looking = changes::summary_in(part).filter(|summary| summary.is_looking);
-                if looking.is_some() {
-                    self.looking = looking;
-                    return 1;
+                if let Some(summary) = changes::summary_in(part) {
+                    // There can be several if the turn went on after a failure. Then only the last one counts.
+                    self.looking = Some(summary).filter(|summary| summary.is_looking);
+                    if self.looking.is_some() {
+                        return 1;
+                    }
                 }
                 self.end_text(screen);
                 self.last_call = None;
@@ -518,6 +520,24 @@ fn describe_input(input: &str, lines: &mut Vec<String>) {
     let texts: Vec<&str> = texts.iter().map(|text| &**text).collect();
     warn(&texts, arguments.get(COMMAND).and_then(Value::as_str));
     describe_fields(&arguments, "  ", lines);
+}
+
+/// What a call was, as far as its title doesn't say it. The one of a command only has its first line.
+pub fn describe_rest(title: &str, input: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    match serde_json::from_str::<Map<String, Value>>(input) {
+        Ok(mut arguments) => {
+            let is_said = |name: &str, value: &Value| {
+                let text = value.as_str().filter(|_| [COMMAND, "path"].contains(&name));
+                text.is_some_and(|text| title.contains(text.trim()))
+            };
+            arguments.retain(|name, value| !is_said(name, value));
+            describe_fields(&arguments, "", &mut lines);
+        }
+        // It never ran, and this is why.
+        Err(_) => lines.extend(safe::code(input).lines().map(str::to_owned)),
+    }
+    lines
 }
 
 /// All names and values, also those of the objects in a list.
@@ -846,16 +866,20 @@ mod tests {
         } })
     }
 
+    fn note(about: Value) -> Value {
+        let text = about["title"].as_str().unwrap_or("Note").to_owned();
+        let meta = json!({ "sepulkit": about });
+        json!({ "kind": "systemNotification", "content": text, "_meta": meta })
+    }
+
+    fn changes() -> Value {
+        note(json!({ "kind": "changes", "title": "1 file changed", "list": "x:/1" }))
+    }
+
     /// Or whoever waits for the end of the work would go on in the middle of it.
     #[test]
     fn what_has_come_of_a_turn_doesnt_hide_that_it_was_steered() {
-        let note = |about: Value| {
-            let meta = json!({ "sepulkit": about });
-            json!({ "kind": "systemNotification", "content": "Note", "_meta": meta })
-        };
         let steered = || note(json!({ "kind": "steered" }));
-        let changes =
-            || note(json!({ "kind": "changes", "title": "1 file changed", "list": "x:/1" }));
         for (parts, expected) in [
             (json!([steered(), changes()]), true),
             (json!([changes()]), false),
@@ -863,6 +887,30 @@ mod tests {
         ] {
             let turn = serde_json::from_value(turn("1", "complete", parts)).unwrap();
             assert_eq!(was_steered(&turn), expected, "{turn:?}");
+        }
+    }
+
+    /// If it went on after a failure, it can be that nobody has ever found out what had come of it until then.
+    #[test]
+    fn only_the_last_word_counts_about_what_has_come_of_a_turn() {
+        let looking = || {
+            let title = "Looking at what has changed";
+            note(json!({ "kind": "changes", "title": title, "list": "x:/1", "isLooking": true }))
+        };
+        for (parts, expected) in [
+            (
+                json!([looking(), text("a", "Done."), changes()]),
+                "Done.\n\n[1 file changed]\n",
+            ),
+            (
+                json!([changes(), text("a", "Done."), looking()]),
+                "[1 file changed]\nDone.\n\n[Looking at what has changed]\n",
+            ),
+        ] {
+            let turn = serde_json::from_value(turn("1", "complete", parts)).unwrap();
+            let mut paper = Paper::default();
+            show_turn(&turn, &mut paper);
+            assert_eq!(paper.0, format!("> prompt 1\n{expected}"));
         }
     }
 

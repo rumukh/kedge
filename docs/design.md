@@ -476,6 +476,7 @@ Within a stretch, requests only grow, so nearly all of each one comes from the s
 - **Tokens are only estimated** until a server has counted them. For the same text, Claude Opus 5.6 counts 1.5 times as many as GPT-6. The estimate assumes the most, unless this conversation has already shown how that family of models counts.
 - **A note says what was cleared and why,** without any alarm, because it's normal upkeep.
 - **What was cleared can be seen again.** The session keeps every output, and in its place is the command that prints it, such as `[22 KB of old output cleared. To see it: sepulkit output 2b68b7]`. That's what the agent saw then, and not what's in the file today. The ID is the end of the call's own one. It has six digits, or more if two calls in the conversation end the same. If only the middle of a long output is missing, the place says the same.
+- **It also shows what was called.** A cleared output still has its call, but after a summary, both are gone. Agents then wrote a script of several KB a second time, because the command only gave them its output. With `--call`, it prints nothing else, so they can put an old script into a file, change it there and run it again.
 - **Without an ID, `sepulkit output` lists all calls,** the latest first, also those that a summary has replaced, and those from before an import. The system prompt says so, because a summary can't know what somebody will look for. An agent doesn't have to know which session it's in.
 - **If the server says that a request is too long,** the next one has half of its size at most, and so on, up to four times in a row.
 - **A request can also have [too many bytes](#bytes),** although it has few tokens.
@@ -517,7 +518,7 @@ An output can be looked up again, and work can be summarised. But only the user 
 
 In a replay of 302 real sessions, an agent that only keeps the newest prompts had lost 234 of 4,834 in the end. Now it has all of them, and that costs 0.1% more.
 
-Only if a small model takes over, some have to go. In another replay, that model took 100,000 tokens, and 3% of all prompts were missing then, but none of the short ones. When length didn't count, it was 7%, and 11% of the short ones. A third of those hadn't even been in the request for the summary. With 30,000 tokens, it's 19% instead of 33%, and the requests for summaries have a third more tokens.
+Only if a small model takes over, some have to go. In another replay, that model took 100,000 tokens, and 4% of all prompts were missing then, but none of the short ones. When length didn't count, it was 7%, and 11% of the short ones. A third of those hadn't even been in the request for the summary. With 30,000 tokens, it's 21% instead of 33%, and the requests for summaries have a third more tokens.
 
 ## Storage
 

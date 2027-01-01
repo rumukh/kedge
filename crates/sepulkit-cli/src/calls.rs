@@ -6,16 +6,16 @@ use ahp_types::{
     commands::ResourceReadResult,
     common::ROOT_RESOURCE_URI,
     errors::{ahp_error_codes::SESSION_NOT_FOUND, json_rpc_error_codes::METHOD_NOT_FOUND},
-    state::{ResponsePart, ToolCallState, ToolResultContent},
+    state::{ResponsePart, ToolCallState, ToolInput, ToolResultContent},
 };
 use sepulkit_link::extension::{FIND_CALLS, FindCalls, FoundCall, FoundCalls};
 use sepulkit_text::safe;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
     attach, images,
     link::{Link, Result, Talk, is_word},
-    transcript::{call_id, title},
+    transcript::{self, call_id, title},
     work::{SHORT_ID, SHORTEST_PART, end_of_id},
 };
 
@@ -31,11 +31,15 @@ const LONGEST_TITLE: usize = 200;
 /// How the host names a recording in an output. The start of its ID follows.
 const RECORDING: &str = "[recording ";
 
-/// What a call has returned to its agent.
+/// A call and what it has returned to its agent.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Output {
-    /// The title of the call, and then all of it. Images and recordings are only named.
+    /// The title of the call, whatever else it was, and then everything that it has returned. Images and
+    /// recordings are only named.
     pub text: String,
+    /// Only what was called: a command as it was, or the arguments as JSON. `None` if the host can't say that,
+    /// mostly because it's an older version.
+    pub call: Option<String>,
     /// The first image, by the start of its ID.
     pub image: Option<String>,
     /// The same for a recording.
@@ -43,9 +47,13 @@ pub struct Output {
 }
 
 impl Output {
-    fn new(title: &str) -> Self {
+    fn new(title: &str, input: Option<&str>) -> Self {
+        let rest = input.map(|input| transcript::describe_rest(title, input));
+        let rest = rest.filter(|lines| !lines.is_empty());
+        let rest = rest.map(|lines| lines.join("\n") + "\n\n");
         Self {
-            text: format!("{title}\n\n"),
+            text: format!("{title}\n\n{}", rest.unwrap_or_default()),
+            call: input.map(as_it_was),
             image: None,
             recording: None,
         }
@@ -72,6 +80,17 @@ impl Output {
     fn add_image(&mut self, id: &str) {
         self.text.push_str(&format!("[image {id}]\n"));
         self.image.get_or_insert_with(|| id.to_owned());
+    }
+}
+
+/// A command can go into a file like this, and run again.
+fn as_it_was(input: &str) -> String {
+    let arguments: Value = serde_json::from_str(input).unwrap_or_default();
+    match (arguments["command"].as_str(), &arguments) {
+        (Some(command), _) => command.to_owned(),
+        // Nobody could read it.
+        (None, Value::Null) => input.to_owned(),
+        (None, arguments) => format!("{arguments:#}"),
     }
 }
 
@@ -126,7 +145,12 @@ pub async fn find_output(link: &mut Link, talk: &Talk, end: &str) -> Result<Opti
 }
 
 async fn read(link: &mut Link, call: &FoundCall) -> Result<Output> {
-    let mut output = Output::new(&call.title);
+    let input = match &call.input {
+        // What it has returned is still worth something without this.
+        Some(uri) => content(link, uri).await.ok(),
+        None => None,
+    };
+    let mut output = Output::new(&call.title, input.as_deref());
     output.add(&content(link, &call.output).await?);
     Ok(output)
 }
@@ -179,12 +203,17 @@ pub async fn output(link: &mut Link, talk: &Talk, name: Option<&str>) -> Result<
             });
         }
     };
-    let parts = match &call {
-        ToolCallState::Completed(call) => call.content.as_deref(),
-        ToolCallState::Running(call) => call.content.as_deref(),
+    let (parts, input) = match &call {
+        ToolCallState::Completed(call) => (call.content.as_deref(), &call.tool_input),
+        ToolCallState::Running(call) => (call.content.as_deref(), &call.tool_input),
+        _ => (None, &None),
+    };
+    let input = match input {
+        Some(ToolInput::Inline(input)) => Some(input.clone()),
+        Some(ToolInput::ContentRef(input)) => content(link, &input.uri).await.ok(),
         _ => None,
     };
-    let mut output = Output::new(title(&call));
+    let mut output = Output::new(title(&call), input.as_deref());
     for part in parts.unwrap_or_default() {
         match part {
             ToolResultContent::Text(part) => output.add(&part.text),
@@ -273,6 +302,7 @@ mod tests {
             title: title.into(),
             ended_at: "2026-12-30T12:00:00.000Z".into(),
             output: String::new(),
+            input: None,
         }
     }
 
@@ -308,9 +338,48 @@ mod tests {
     }
 
     #[test]
+    fn what_the_title_leaves_out_is_shown() {
+        let script = "cd sub\n  npm test > \"a b\"\n";
+        for (title, input, rest, call) in [
+            (
+                "Run npm test",
+                json!({ "command": "npm test" }),
+                "",
+                "npm test",
+            ),
+            (
+                "Run cd sub ...",
+                json!({ "command": script, "timeout": 60 }),
+                "command:\n  cd sub\n    npm test > \"a b\"\ntimeout: 60\n\n",
+                script,
+            ),
+            (
+                "Edit src/a.rs",
+                json!({ "path": "src/a.rs", "old_text": "a", "new_text": "" }),
+                "old_text: a\nnew_text: \n\n",
+                "{\n  \"path\": \"src/a.rs\",\n  \"old_text\": \"a\",\n  \"new_text\": \"\"\n}",
+            ),
+            // The model was cut off here.
+            (
+                "shell",
+                json!("{\"command\": \"np"),
+                "{\"command\": \"np\n\n",
+                "{\"command\": \"np",
+            ),
+        ] {
+            let input = input
+                .as_str()
+                .map_or_else(|| input.to_string(), str::to_owned);
+            let output = Output::new(title, Some(&input));
+            assert_eq!(output.text, format!("{title}\n\n{rest}"));
+            assert_eq!(output.call.as_deref(), Some(call));
+        }
+    }
+
+    #[test]
     fn images_are_named_where_they_were() {
         let (cat, dog) = ("0a".repeat(32), "1b".repeat(32));
-        let mut output = Output::new("Look");
+        let mut output = Output::new("Look", None);
         output.add(&format!(
             "one\n[{BLOB}{cat}]\n[{BLOB}{dog}]\nsee [{BLOB}{cat}]\n[{BLOB}HASH]\n\
              [recording of a cat]\n[recording 6fa1b2c3d4e5]\n[recording 2c]"

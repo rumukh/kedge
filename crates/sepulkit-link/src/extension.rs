@@ -379,6 +379,9 @@ pub struct FoundCall {
     pub ended_at: String,
     /// `resourceRead` has everything that the agent got to see of it.
     pub output: Uri,
+    /// The same for what the agent has called, as JSON. Hosts up to 0.9.0 don't say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Uri>,
 }
 
 /// A request with [`FindPrompts`], answered with [`FoundPrompts`]. It's for everything that somebody has told
