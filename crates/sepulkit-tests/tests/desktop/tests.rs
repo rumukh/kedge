@@ -24,7 +24,7 @@ use sepulkit_desktop::{
     folder::Folder,
     sessions::{Background, State},
     settings::{Appearance, Settings, TextSize},
-    store::Store,
+    store::{self, Saved, Store},
     view::{frame::Frame, next::Here, pane::Pane},
 };
 #[cfg(windows)]
@@ -213,8 +213,7 @@ pub const ALL: &[Test] = &[
         let rig = Rig::with_host();
         let before = Process::start(&rig, "crash/before");
         rig.wait_for_file("typed");
-        // It takes this long at most until a draft is safe.
-        std::thread::sleep(Duration::from_secs(1));
+        rig.wait_for_draft(|it| it.draft.prompt().plain_text() == "Half a sen");
         before.kill();
         Process::start(&rig, "crash/after").finish();
     }),
@@ -418,6 +417,20 @@ impl Rig {
     /// Leaves one for the part.
     pub fn tell(&self, name: &str) {
         std::fs::write(self.marks().join(name), "").unwrap();
+    }
+
+    /// Waits until the app has saved such a draft, and that it's the one on the screen. From then on, it can crash.
+    /// Mostly that takes less than a second, but on a busy disk, nobody knows.
+    pub fn wait_for_draft(&self, is_it: impl Fn(&Saved) -> bool) {
+        let folder = self.place.folder.join("desktop");
+        crate::rig::wait_until("a draft on the disk", || {
+            let loaded = store::look(&folder);
+            let Some((session, chat)) = &loaded.state.shown else {
+                return false;
+            };
+            let mut drafts = loaded.drafts.iter();
+            drafts.any(|it| it.belongs_to(session, chat) && is_it(it))
+        });
     }
 }
 
@@ -1948,9 +1961,20 @@ async fn change_settings(app: &mut Driver) {
     for list in ["ctrl-m", "f1"] {
         app.press(list);
         app.until_there(first).await;
+        // It stays open if the user only goes to another window. But something else can take the keys meanwhile, such as
+        // a click on a notification.
+        #[cfg(windows)]
+        if list == "f1" {
+            app.leave().await;
+            assert!(app.is_there(first));
+        }
         app.press("ctrl-,");
         app.until_dialog(true).await;
-        assert!(!app.is_there(first), "{list} is still open");
+        app.until_gone(first).await;
+        #[cfg(windows)]
+        if list == "f1" {
+            app.come_back().await;
+        }
         let middle = app.window(|window, _| window.viewport_size().width) * 0.5;
         app.click_at(point(middle, px(45.0)), MouseButton::Left, 1);
         app.press("escape");

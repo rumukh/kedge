@@ -32,7 +32,7 @@ use crate::{
     rig::{Rig, Talk, wait_until},
     tests::{
         asked, choose_folder, hold, install, is_called, release, send, start, state_of,
-        tell_the_rig, waiting_prompts,
+        tell_the_rig, until_told, waiting_prompts,
     },
 };
 
@@ -257,6 +257,10 @@ pub const ALL: &[Test] = &[
             pair.line.set(Weather::Gone);
             pair.laptop.wait_for_file("alone");
             pair.line.set(Weather::Fine);
+            pair.laptop.wait_for_file("paused");
+            pair.line
+                .set(Weather::Slow(Duration::from_millis(500), 1_000_000));
+            pair.laptop.tell("far");
             part.finish();
         });
     }),
@@ -1007,4 +1011,14 @@ async fn use_it_there(app: &mut Driver) {
     app.until_there(pause.clone()).await;
     app.click(pause);
     app.until_there(button(app, "resume", "Backups")).await;
+
+    // The question is gone long before the answer is there. The keys still come to where they belong.
+    tell_the_rig("paused");
+    until_told(app, "far").await;
+    app.click(button(app, "remove", "Backups"));
+    app.until_there("ok").await;
+    app.wait(MOVE).await;
+    app.click("ok");
+    app.until_gone("automations").await;
+    until_focus(app, "new-automation".into()).await;
 }

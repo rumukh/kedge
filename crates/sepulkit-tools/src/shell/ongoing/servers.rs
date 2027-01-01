@@ -32,9 +32,8 @@ const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 5_000
 /// But never more often than this.
 const SHORTEST_PAUSE: Duration = Duration::from_millis(50);
 
-/// So much processor time within a [pause](PAUSE) doesn't count as work. Every server does a little all the time, and
-/// Windows counts in ticks of 16 ms.
-const IDLE: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 100 });
+/// So much processor time within a [pause](PAUSE) doesn't count as work. Every server does a little all the time.
+const IDLE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 100 });
 
 /// If none of them has been at work for this long, none is in the middle of anything. Parts of a build can wait
 /// for others, but those are at work then.
@@ -309,12 +308,15 @@ impl Servers {
             !servers.is_empty()
         });
         for kept in &mut self.kept {
-            let used = kept.left.used(&overview);
+            let (used, time) = (kept.left.used(&overview), now - kept.measured);
             let more = used.saturating_sub(kept.used);
-            if more > IDLE {
+            // On a busy computer, or after it was asleep, the last look was long ago, and the little of each pause has
+            // added up.
+            let pauses = time.as_secs_f64() / PAUSE.as_secs_f64();
+            if more > IDLE.mul_f64(pauses.max(1.0)) {
                 kept.at_work = now;
                 self.at_work = Some(now);
-            } else if now - kept.measured < PAUSE {
+            } else if time < PAUSE {
                 // That says nothing yet.
                 continue;
             }

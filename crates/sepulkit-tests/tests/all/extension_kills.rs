@@ -179,7 +179,7 @@ impl World {
         for _ in 0..count {
             tokio::time::sleep(Duration::from_millis(dice.below(2_500))).await;
             self.rig.kill_host();
-            self.rig.start_host();
+            self.rig.begin_host(&[]);
         }
         // The last one has time to go on with everything.
         tokio::time::sleep(Duration::from_secs(1)).await;

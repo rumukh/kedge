@@ -70,8 +70,19 @@ fn mount(folder: &Path, megabytes: usize) {
 
 #[cfg(target_os = "macos")]
 fn unmount(folder: &Path) {
-    let detach = ["detach", "-quiet", "-force"];
-    run("hdiutil", &detach, &[&folder.join("drive")]);
+    use std::{os::unix::fs::MetadataExt, thread::sleep, time::Duration};
+    let drive = folder.join("drive");
+    let own = fs::metadata(folder).unwrap().dev();
+    let is_there = || fs::metadata(&drive).is_ok_and(|it| it.dev() != own);
+    // macOS looks at new drives by itself, and while it does, it may not let go of them.
+    let mut tries = 0;
+    while is_there() {
+        if let Err(problem) = try_to_run("hdiutil", &["detach", "-quiet", "-force"], &[&drive]) {
+            tries += 1;
+            assert!(tries < 30, "{problem}");
+            sleep(Duration::from_secs(1));
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -105,8 +116,17 @@ fn run_diskpart(folder: &Path, script: &str) {
 }
 
 fn run(program: &str, arguments: &[&str], paths: &[&Path]) {
+    if let Err(problem) = try_to_run(program, arguments, paths) {
+        panic!("{problem}");
+    }
+}
+
+fn try_to_run(program: &str, arguments: &[&str], paths: &[&Path]) -> Result<(), String> {
     let done = Command::new(program).args(arguments).args(paths).output();
     let done = done.unwrap();
     let said = String::from_utf8_lossy(&done.stdout) + String::from_utf8_lossy(&done.stderr);
-    assert!(done.status.success(), "{program} {arguments:?}: {said}");
+    match done.status.success() {
+        true => Ok(()),
+        false => Err(format!("{program} {arguments:?}: {}, {said}", done.status)),
+    }
 }

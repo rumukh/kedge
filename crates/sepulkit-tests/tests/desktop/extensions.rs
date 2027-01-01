@@ -764,8 +764,8 @@ async fn manage(app: &mut Driver) {
     app.picture("9-remove");
     app.click_label("Remove it");
     app.until_there("about-counter").await;
+    app.until_gone("about-vault").await;
     app.wait(Duration::from_millis(300)).await;
-    assert!(!app.is_there("about-vault"));
     app.picture("10-gone");
 
     // The user comes from a panel and removes it. Before the question is out of the way, they also
@@ -829,8 +829,9 @@ async fn long_command(app: &mut Driver) {
     app.until_editor().await;
     app.type_in(LONG);
     app.press("enter");
+    app.until_pane("no text", |pane, cx| draft(pane, cx).is_empty())
+        .await;
     app.wait(Duration::from_secs(1)).await;
-    assert!(app.look(|pane, cx| pane.editor.read(cx).is_empty()));
     app.picture("works");
 }
 
@@ -1120,8 +1121,8 @@ async fn gallery_again(app: &mut Driver) {
     app.press("ctrl-enter");
     app.until_it("notes", |frame, cx| says(frame, cx, "notes 12,"))
         .await;
-    app.wait(Duration::from_secs(1)).await;
-    assert!(!is_saved(), "the extension has it now");
+    // The extension has it now.
+    app.until_it("disk without it", |_, _| !is_saved()).await;
 }
 
 /// The numbers of the visible rows.

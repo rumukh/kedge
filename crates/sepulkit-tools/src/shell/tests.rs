@@ -1199,8 +1199,13 @@ async fn a_task_goes_on_after_its_call_and_says_how_it_ended() {
             id = &id[id.len() - 6..],
         );
         assert_eq!(text(&outcome), expected);
+        // PowerShell writes the end of a line on its own, so the call may have returned just before that.
+        let so_far = || shell.ongoing().look(call).unwrap().output;
+        while so_far() == "first" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(so_far(), "first\n");
         assert_eq!(fs::read_to_string(&file).unwrap().trim(), "first");
-        assert_eq!(shell.ongoing().look(call).unwrap().output, "first\n");
         let silence = shell.ongoing().silence_of(call).unwrap();
         let [Part::Text(silence)] = &silence[..] else {
             panic!("{silence:?}");
@@ -1220,7 +1225,9 @@ async fn a_task_goes_on_after_its_call_and_says_how_it_ended() {
             start.starts_with("This has ended after ") && start.ends_with(" s with exit code 3")
         );
         let expected = format!(": `{command}`\nsecond\nIts output: {}", file.display());
-        assert_eq!(said.strip_prefix(start), Some(&*expected));
+        // See above.
+        let rest = said.replacen("\n\nsecond", "\nsecond", 1);
+        assert_eq!(rest.strip_prefix(start), Some(&*expected));
         assert!(end.is_error && end.state.is_none());
         assert_eq!(
             (&details["ended"], &details["exit_code"]),

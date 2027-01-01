@@ -55,6 +55,9 @@ pub const OVERTIME: &str = "SEPULKIT_TEST_OVERTIME";
 /// A limit below so many milliseconds is kept, also if the command is still at work.
 pub const SHORT_LIMIT: &str = "SEPULKIT_TEST_SHORT_LIMIT";
 
+/// How many milliseconds a call waits for a server that doesn't say when it's ready.
+pub const FIRST_LOOK: &str = "SEPULKIT_TEST_FIRST_LOOK";
+
 /// How often an agent asks once more if it can't reach the model.
 pub const RETRIES: &str = "SEPULKIT_TEST_RETRIES";
 

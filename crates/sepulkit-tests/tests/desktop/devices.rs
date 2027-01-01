@@ -7,14 +7,16 @@ use std::{
 };
 
 use ahp_types::state::{SessionStatus, SessionSummary};
-use gpui_kit::App;
+use gpui_kit::{App, test::TestWindowExt as _};
 use sepulkit_desktop::{
     folder::Folder,
     host::Host,
     link::Connection,
     sessions::State,
+    store::Saved,
     view::{frame::Frame, pane::Pane},
 };
+use sepulkit_editor::Outgoing;
 use sepulkit_link::{
     client::{NOT_WELCOME, Target},
     devices::{
@@ -84,8 +86,8 @@ pub const ALL: &[Test] = &[
             pair.laptop.wait_for_file("open");
             pair.line.set(Weather::Gone);
             pair.laptop.wait_for_file("written");
-            // It takes this long at most until a draft is safe.
-            std::thread::sleep(Duration::from_secs(1));
+            let is_last = |it: &Saved| it.draft.prompt().plain_text() == "And then";
+            pair.laptop.wait_for_draft(is_last);
             part.kill();
             let part = Part::start(&pair.laptop, "devices/arrive");
             pair.laptop.wait_for_file("shown");
@@ -101,8 +103,10 @@ pub const ALL: &[Test] = &[
             assert!(pair.server.ledger().contains_key("mark"));
             pair.line.set(Weather::Gone);
             pair.laptop.wait_for_file("sent");
-            // It takes this long at most until a draft is safe.
-            std::thread::sleep(Duration::from_secs(1));
+            pair.laptop.wait_for_draft(|it| {
+                let is_last = |it: &Outgoing| it.prompt.plain_text().starts_with("Begin later");
+                it.start.is_some() && it.draft.sent().iter().any(is_last)
+            });
             part.kill();
             let part = Part::start(&pair.laptop, "devices/begun");
             pair.laptop.wait_for_file("shown");
@@ -621,12 +625,14 @@ fn is_on(name: &str) -> impl Fn(&Pane, &App) -> bool {
 /// Waits until so many folders have come. Before that, the list still has the ones from before, or
 /// nothing if it takes longer.
 async fn until_folders(app: &mut Driver, count: usize) {
-    let start = Instant::now();
-    while !app.is_there(("found", count - 1)) || app.is_there(("found", count)) {
-        let has_time = start.elapsed() < app.patience;
-        assert!(has_time, "there aren't {count} folders");
-        app.wait(Duration::from_millis(5)).await;
-    }
+    app.until_drawn(|window, _| {
+        let is_there = |place: usize| window.try_find(("found", place)).is_some();
+        match is_there(count - 1) && !is_there(count) {
+            true => Ok(()),
+            false => Err(format!("there aren't {count} folders")),
+        }
+    })
+    .await;
 }
 
 /// The user is faster than the first connection to the device, so nobody here knows yet where its user is at
