@@ -586,6 +586,7 @@ impl<W: World> Random<W> {
     pub fn play(mut self, tally: &mut Tally) -> Vec<String> {
         let (start, mut wrong) = (self.first_look, Vec::new());
         for _ in 0..3 + self.dice.below(10) {
+            self.now();
             let is_right = !self.clock.was_set_back();
             if self.remembered.is_none() && is_right && self.dice.chance(8) {
                 wrong.extend(self.next_turn(tally));
