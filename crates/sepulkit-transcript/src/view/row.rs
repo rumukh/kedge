@@ -4,6 +4,7 @@
 use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
 
 use gpui_kit::{
+    base::TestSupportExt as _,
     component::{
         Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
@@ -373,7 +374,7 @@ impl RowView {
                 let shown = self.shown(window, cx);
                 grown(self.block(block, 0, *is_thought, space, width, shown))
             }
-            Content::Line(line) => grown(self.line(line, window)),
+            Content::Line(line) => grown(self.line(line, window).test_support()),
             Content::Detail(detail) => grown(self.detail(detail)),
             Content::Images(_) | Content::Recordings { .. } => {
                 grown(self.shown(window, cx).unwrap_or_else(div))

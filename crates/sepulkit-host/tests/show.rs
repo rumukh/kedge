@@ -12,7 +12,7 @@ use ahp_types::state::{
 };
 use sepulkit_core::{
     agent::{
-        Action, Agent, CallState, Decision, Delivery, Entry, Event, Input, Item, Limits,
+        Action, Agent, CallState, Changed, Decision, Delivery, Entry, Event, Input, Item, Limits,
         ModelChoice, NoteReason, Prompt, Record, Setup, Turn,
     },
     blob::BlobId,
@@ -94,6 +94,23 @@ fn choice(model: &str) -> ModelChoice {
     }
 }
 
+/// At the end of a turn, the host may have something to say about it.
+fn what_has_changed(dice: &mut Dice, turn: PromptId) -> Option<Changed> {
+    let extra = dice.pick(&[
+        Value::Null,
+        json!({ "is_silent": true }),
+        json!({ "title": "Looking at what has changed", "is_looking": true }),
+        json!({ "title": "1 file changed +1 −0", "note": "no check seen", "from": "first" }),
+    ]);
+    (!extra.is_null()).then(|| Changed {
+        turn,
+        from: None,
+        extra,
+        is_late: false,
+        all: "".into(),
+    })
+}
+
 const DELIVERIES: [Delivery; 4] = [
     Delivery::Queue,
     Delivery::Queue,
@@ -152,7 +169,9 @@ impl Conversation {
 
     fn give(&mut self, input: Input) {
         let shown = format!("{input:?}");
-        let step = self.agent.handle(self.now, input);
+        let mut step = self.agent.handle(self.now, input);
+        let dice = &mut self.dice;
+        step.say_at_end(|turn, _| what_has_changed(dice, turn));
         self.log.extend(step.records);
         for action in step.output.actions {
             match action {

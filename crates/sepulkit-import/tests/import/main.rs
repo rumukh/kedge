@@ -141,6 +141,7 @@ fn show_turn(turn: &Turn) -> Vec<String> {
         Item::Note { message, why } => format!("  {why:?}: {}", show_message(message)),
         Item::FreshStretch { why, .. } => format!("  fresh: {why:?}"),
         Item::Failed(failure) => format!("  failed: {}", failure.message),
+        Item::Changed(changed) => panic!("nobody has looked at this: {changed:?}"),
         Item::Call(call) => {
             let CallState::Ended(result) = &call.state else {
                 panic!("{call:?} hasn't ended");

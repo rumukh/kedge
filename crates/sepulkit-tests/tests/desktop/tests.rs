@@ -48,7 +48,7 @@ use crate::{
     copilot::Copilot,
     devices,
     driver::{Driver, Part as Process, Test, play as play_with},
-    endurance, extensions, finding, pictures,
+    endurance, extensions, finding, outcome, pictures,
     rig::{Rig, calls},
 };
 #[cfg(windows)]
@@ -254,6 +254,10 @@ pub const ALL: &[Test] = &[
     (
         "each_device_has_its_own_extensions",
         extensions::each_device_has_its_own,
+    ),
+    (
+        "a_turn_ends_with_what_it_has_changed",
+        outcome::a_turn_ends_with_what_it_has_changed,
     ),
     ("what_was_written_outlives_its_session", || {
         let rig = Rig::with_host();
@@ -488,6 +492,7 @@ pub fn play(part: &str) {
         "live/before" => play_with(live_before),
         "live/after" => play_with(live_after),
         part if part.starts_with("boards/") => boards::play(part),
+        part if part.starts_with("outcome/") => outcome::play(part),
         part => extensions::play(part),
     }
 }

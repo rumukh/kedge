@@ -210,6 +210,7 @@ fn any_outcome(chat: &Chat, random: &mut Random) -> Summary {
         note: ["", "then `cargo test` passed, and that's a long sentence"][random.below(2)].into(),
         tone: [Tone::Quiet, Tone::Failed][random.below(2)],
         is_looking: random.below(3) == 0,
+        is_empty: false,
         from,
         list: format!("x:/list/{}", random.below(3)),
     }

@@ -11,9 +11,9 @@ use std::{
     collections::VecDeque,
     ffi::{OsStr, OsString},
     io, mem,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use serde::{Deserialize, Serialize};
@@ -68,8 +68,47 @@ pub struct Watch<'a> {
     /// Hears now and then how much processor time all of it has used until then. Not on macOS, because
     /// nobody knows there what belongs to a program.
     pub used: &'a dyn Fn(Duration),
+    /// See [`Finished::programs`].
+    #[cfg_attr(unix, expect(dead_code, reason = "nobody tells who they are"))]
+    pub interests: Option<Interests>,
     /// If somebody talks to it while it runs. Only for a [plain](Launch) one.
     pub talk: Option<Talk<'a>>,
+}
+
+/// What a program that somebody has started means to whoever looks after that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Interest {
+    /// It counts, and what it starts itself doesn't any more.
+    Itself,
+    /// It may only be there to start others. So both can count.
+    Both,
+}
+
+/// Says that for a program by its name and its arguments. `None` if it's like any other.
+pub type Interests = fn(&[String]) -> Option<Interest>;
+
+/// A program that somebody has an [interest](Interests) in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Program {
+    /// Its name and its arguments.
+    pub line: Vec<String>,
+    /// Where it was started. `None` if nobody could see that.
+    pub folder: Option<PathBuf>,
+    pub interest: Interest,
+    /// Where the nearest one is in the same list that has started it, maybe through others.
+    pub within: Option<usize>,
+    pub begun: SystemTime,
+    /// When it has ended, and with which exit code. `None` if it was still there.
+    pub ended: Option<(SystemTime, i32)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Programs {
+    /// In the order in which they were started.
+    pub all: Vec<Program>,
+    /// There may have been more.
+    pub has_gaps: bool,
 }
 
 pub struct Talk<'a> {
@@ -310,6 +349,9 @@ pub struct Finished {
     /// All of it was stopped. Bash knows this by itself, so it's only here on Windows.
     #[cfg(windows)]
     pub left_running: Vec<String>,
+    /// What has run in there, whoever has started it. `None` if the system doesn't tell, or if nobody has
+    /// asked for it.
+    pub programs: Option<Programs>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

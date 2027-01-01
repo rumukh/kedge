@@ -14,6 +14,7 @@ fn summary(title: &str, note: &str) -> Summary {
         note: note.into(),
         tone: Tone::Quiet,
         is_looking: false,
+        is_empty: false,
         from: None,
         list: format!("x:/{title}"),
     }

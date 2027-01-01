@@ -422,6 +422,7 @@ fn run(
         stop,
         output: &mut take,
         used: &|_| {},
+        interests: None,
         talk: None,
     };
     let finished = running.and_then(|running| follow(running, input, watch));
@@ -842,6 +843,7 @@ mod tests {
             stop: &Stop::new().unwrap(),
             output: &mut |bytes| output.extend_from_slice(bytes.unwrap_or_default()),
             used: &|_| {},
+            interests: None,
             talk: None,
         };
         let finished = follow(running, b"", watch).unwrap();

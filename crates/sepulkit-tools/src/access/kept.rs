@@ -143,6 +143,7 @@ impl Inner {
             stop: &self.stop,
             output: &mut take,
             used: &|_| {},
+            interests: None,
             talk: Some(Talk {
                 input: &self.input,
                 errors: &mut take_errors,

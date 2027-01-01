@@ -7,6 +7,7 @@ pub mod allow_all;
 mod background;
 mod carry_out;
 pub mod chain;
+pub mod changes;
 mod coming;
 pub mod giving;
 mod open;
@@ -22,7 +23,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        mpsc::{Receiver, RecvTimeoutError},
+        mpsc::{self, Receiver, RecvTimeoutError},
     },
     time::{Duration, Instant},
 };
@@ -35,6 +36,7 @@ use ahp_types::{
     notifications::{SessionAddedParams, SessionRemovedParams},
     state::{ModelSelection, SessionActiveClient, Snapshot, SnapshotState},
 };
+use sepulkit_changes::watch::{Found, UntilNow};
 use sepulkit_core::{
     agent::{Input, ModelChoice, NoteReason, Prompt, Stopped},
     id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
@@ -223,6 +225,18 @@ pub enum Job {
     Imported,
     /// From the import of this session.
     Arrived(Arrival),
+    /// What has come of a turn.
+    Found(Found),
+    /// Somebody wants to know that, too, as soon as all of it is saved.
+    WaitForChanges {
+        turn: PromptId,
+        answer: mpsc::Sender<()>,
+    },
+    /// The same at any time in the running turn. `call` is the one that wants to know it.
+    ShowChanges {
+        call: Option<ExecutionId>,
+        answer: mpsc::Sender<Option<UntilNow>>,
+    },
     /// The agent may have something left to do. Counts how often that didn't work.
     GoOn {
         failures: u32,
@@ -260,6 +274,7 @@ impl Job {
             | Self::GiveWork(_)
             | Self::Prompt { .. }
             | Self::Run(_)
+            | Self::WaitForChanges { .. }
             | Self::About(..) => true,
             _ => false,
         }
@@ -852,6 +867,25 @@ impl Actor {
                     open.has_output(call);
                 }
             }
+            Job::Found(found) => {
+                if let Some(open) = &mut self.open {
+                    open.take_found(found);
+                }
+            }
+            Job::WaitForChanges { turn, answer } => {
+                // If it can't be opened, dropping this says so.
+                if let Ok(open) = self.open() {
+                    open.wait_for_changes(turn, answer);
+                }
+            }
+            Job::ShowChanges { call, answer } => {
+                // Otherwise, everything is saved. Dropping the sender says so.
+                let is_running = |open: &&Open| open.agent.agent().turn().is_some();
+                if let Some(open) = self.open.as_ref().filter(is_running) {
+                    let answer = move |found| _ = answer.send(found);
+                    open.changes.watcher.show(call, answer);
+                }
+            }
             Job::TakeBack { grant, answer } => {
                 let _ = answer.send(self.find_taken_back(grant));
             }
@@ -968,6 +1002,7 @@ impl Actor {
         // What clients see comes from the disk, so it already has the events.
         open.act(output.actions);
         open.follow(&alive);
+        open.go_on_watching(&alive);
         self.taken_back.extend(open.take_back());
         // Before the agent goes on.
         if open.marks.runs_of().is_some() {
@@ -1159,7 +1194,9 @@ impl Actor {
         if !is_at_rest {
             tracing::warn!(session = %self.id, "closed a session although something is running");
         }
-        self.open = None;
+        if let Some(open) = self.open.take() {
+            open.changes.close();
+        }
         let Ending::Delete { name, replies, .. } = ending else {
             return;
         };

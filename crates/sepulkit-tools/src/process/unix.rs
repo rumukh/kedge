@@ -198,6 +198,8 @@ impl Running {
             stop,
             output,
             used,
+            // Nobody tells us who they are.
+            interests: _,
             talk,
         } = watch;
         let (input, mut errors) = match talk {
@@ -409,6 +411,7 @@ impl Running {
             return Err(io::Error::other("the process that watches it was killed"));
         };
         Ok(Outcome::Finished(Finished {
+            programs: None,
             end,
             notes,
             survivors,

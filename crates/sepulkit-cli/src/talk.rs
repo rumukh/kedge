@@ -16,6 +16,7 @@ use ahp_types::state::{ChatState, SessionStatus, Turn, TurnState};
 use clap::ValueEnum;
 use rustyline::{ColorMode, Config, Editor, error::ReadlineError, history::DefaultHistory};
 use sepulkit_link::{
+    changes::Summary,
     client::Event,
     devices::Rights,
     extension::InBackground,
@@ -36,7 +37,7 @@ use uuid::Uuid;
 use crate::{
     allow_all,
     args::{Allow, PanelAction},
-    automations, calls, choices, editor, extensions, images,
+    automations, calls, changes, choices, editor, extensions, images,
     link::{IMPORTING, LOOKING, Link, NOT_ALL, Result, Sessions, Talk},
     once::{
         self, DONE, INTERRUPTED, NEEDS_APPROVAL, NO_KEYRING, TOO_SOON, describe_answer, read_answer,
@@ -63,6 +64,8 @@ Write a prompt and press Enter. If the agent is working, it starts nothing else 
   /remove N       take one of them back
   /model [NAME]   show the models, or choose one: name, name:high or name:high:long
   /output [ID]    show everything that the last call has returned, or another one
+  /changes [all]  show what the agent has changed since your last prompt, and what was checked after
+                  that. /changes diff also shows what's different
   /image [ID]     save an image as a file in the current folder, or the last one
   /more           show older turns
   /sessions       list the latest sessions
@@ -150,6 +153,8 @@ struct Chatting {
     background: Vec<InBackground>,
     /// The last turn that was stopped, if the user has heard what still goes on.
     stopped: Option<String>,
+    /// What the host still finds out about a turn that has ended.
+    late: Option<JoinHandle<Option<Summary>>>,
     seen: Seen,
     /// What the user has to say yes to first.
     unsure: Option<(Unsure, Confirmation)>,
@@ -261,6 +266,7 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
         extensions: ExtensionsState::default(),
         background: Vec::new(),
         stopped: None,
+        late: None,
         seen: Seen::default(),
         unsure: None,
         has_failed: false,
@@ -324,6 +330,12 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
             }
             // The user is back.
             Ok(()) = input.last_key.changed(), if is_news => Flow::GoOn,
+            Some(found) = arrives(&mut chatting.late) => {
+                if !found.is_empty {
+                    chatting.progress.add(&found.text(), &mut chatting.console);
+                }
+                Flow::GoOn
+            }
             event = chatting.link.next() => {
                 if let Some(event) = event? {
                     chatting.notice(&event);
@@ -340,6 +352,16 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
             return Ok(DONE);
         }
     }
+}
+
+/// Waits for what somebody is still finding out. `None` if they can't. Without anybody, this never returns.
+async fn arrives<T>(late: &mut Option<JoinHandle<Option<T>>>) -> Option<T> {
+    let Some(task) = late else {
+        return pending().await;
+    };
+    let found = task.await.ok().flatten();
+    *late = None;
+    found
 }
 
 /// Returns when something still isn't done after a moment, and the user presses Ctrl+C.
@@ -472,6 +494,10 @@ impl Chatting {
             return;
         };
         self.progress.follow(chat, &mut self.console);
+        if let Some(looking) = self.progress.take_looking() {
+            let looks = changes::look(self.link.client(), looking.list);
+            self.late = Some(tokio::spawn(looks));
+        }
         // The session was empty when it was opened.
         if self.oldest.is_none() {
             self.oldest = first_turn(chat);
@@ -712,6 +738,14 @@ impl Chatting {
                 // The output may look like a question of its own.
                 self.progress.ask_again();
                 self.asked = None;
+            }
+            "changes" => {
+                let is = |word: &str| rest.split_whitespace().any(|it| it == word);
+                let mut list = changes::list(link, talk, is("all"), None).await?;
+                if is("diff") {
+                    changes::add_differences(link, &mut list).await?;
+                }
+                self.console.say(&list.to_text(is("diff")));
             }
             "image" => {
                 let id = Some(rest).filter(|id| !id.is_empty());
@@ -1003,6 +1037,12 @@ impl Chatting {
     async fn wait(mut self) -> Result<u8> {
         let (progress, console) = (&mut self.progress, &mut self.console);
         let end = work::wait(&mut self.link, &self.talk, None, false, progress, console).await?;
+        if let Some(looking) = self.progress.take_looking() {
+            let settled = changes::settled(&self.link, looking).await;
+            if !settled.is_empty {
+                self.progress.add(&settled.text(), &mut self.console);
+            }
+        }
         Ok(match end {
             End::Turn(turn) if once::code_of(&turn) != DONE => once::code_of(&turn),
             End::Question(_) => NEEDS_APPROVAL,

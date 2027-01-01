@@ -9,14 +9,16 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Output, Stdio},
+    process::{Command, Output, Stdio},
     sync::{Arc, Mutex},
     thread,
+    time::Duration,
 };
 
 use sepulkit_link::names::id_of;
 use sepulkit_tests::{
     Flavour,
+    hosts::Hosts,
     script::{Step, call, prompt, say},
 };
 use serde_json::{Value, json};
@@ -93,6 +95,14 @@ fn serve(stream: TcpStream, seen: &Requests) {
     }
     seen.lock().unwrap().push(body.clone());
     let step = next_step(&body);
+    thread::sleep(Duration::from_millis(step.pause));
+    while step
+        .held
+        .as_ref()
+        .is_some_and(|file| !Path::new(file).exists())
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
     let size = tokens(&body.to_string());
     let mut events = Vec::new();
     if !step.say.is_empty() {
@@ -153,7 +163,13 @@ fn next_step(request: &Value) -> Step {
     // A shell on Windows may have made other line ends of them.
     let prompt = text(&messages[at]).replace("\r\n", "\n");
     let script = prompt.split_once("```script\n").unwrap().1;
-    let steps: Vec<Step> = serde_json::from_str(script.split_once("\n```").unwrap().0).unwrap();
+    let script = script.split_once("\n```").unwrap().0;
+    // A very long one is in a file, because nobody passes on such a prompt as it is.
+    let script = match script.strip_prefix('@') {
+        Some(file) => fs::read_to_string(file).unwrap(),
+        None => script.into(),
+    };
+    let steps: Vec<Step> = serde_json::from_str(&script).unwrap();
     let mut step = steps[replies.count()].clone();
     for call in &mut step.calls {
         if let Some(command) = call.arguments["command"].as_str()
@@ -220,8 +236,8 @@ fn runtime(folder: &Path, url: &str, most: u32) -> PathBuf {
     program
 }
 
-struct Real {
-    rig: Rig,
+pub struct Real {
+    pub rig: Rig,
     runtime: PathBuf,
     requests: Requests,
     /// More of them for hosts, and so for the commands of agents.
@@ -229,7 +245,7 @@ struct Real {
 }
 
 impl Real {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self::with(Rig::new(), vec![("SEPULKIT_HOST", REAL_HOST.into())])
     }
 
@@ -249,7 +265,7 @@ impl Real {
     }
 
     /// For users, `sepulkit` is next to the host, so agents find it. Cargo doesn't put it there.
-    fn and_sepulkit(mut self) -> Self {
+    pub fn and_sepulkit(mut self) -> Self {
         let folder = self.rig.project().with_file_name("bin");
         fs::create_dir(&folder).unwrap();
         let program = format!("sepulkit{}", env::consts::EXE_SUFFIX);
@@ -266,6 +282,10 @@ impl Real {
     }
 
     fn run(&self, arguments: &[&str]) -> Result<Output, &'static str> {
+        output_within(PATIENCE, self.command(arguments).spawn().unwrap())
+    }
+
+    pub fn command(&self, arguments: &[&str]) -> Command {
         let mut command = self.rig.sepulkit(arguments);
         command
             .envs(self.variables.iter().cloned())
@@ -274,11 +294,11 @@ impl Real {
             .env("COPILOT_HOME", self.user_folder())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        output_within(PATIENCE, command.spawn().unwrap())
+        command
     }
 
     /// Returns the exit code, the output and everything else that was shown.
-    fn sepulkit(&self, arguments: &[&str]) -> (i32, String, String) {
+    pub fn sepulkit(&self, arguments: &[&str]) -> (i32, String, String) {
         let output = self.run(arguments);
         let output = output.unwrap_or_else(|problem| {
             panic!("{arguments:?}: {problem}\n{}", self.rig.log());
@@ -288,14 +308,21 @@ impl Real {
         (code, text(&output.stdout), text(&output.stderr))
     }
 
-    fn fine(&self, arguments: &[&str]) -> String {
+    pub fn fine(&self, arguments: &[&str]) -> String {
         let (code, out, err) = self.sepulkit(arguments);
         assert_eq!(code, 0, "{arguments:?}: {out}{err}\n{}", self.rig.log());
         out
     }
 
+    /// Kills it without a warning.
+    pub fn kill_host(&self) {
+        let folder = &self.rig.place.folder;
+        let killed = Hosts::default().kill_all(folder, REAL_HOST.as_ref());
+        assert_eq!(killed, 1);
+    }
+
     /// What the calls have returned that are in the last request.
-    fn results(&self) -> Vec<String> {
+    pub fn results(&self) -> Vec<String> {
         let requests = self.requests.lock().unwrap().clone();
         let messages = requests.last().unwrap()["messages"].as_array().unwrap();
         let results = messages.iter().filter(|it| it["role"] == "tool");
@@ -309,7 +336,6 @@ impl Real {
 
 impl Drop for Real {
     fn drop(&mut self) {
-        // The rig can only end hosts that say which process they are.
         let _ = self.run(&["stop-host"]);
     }
 }

@@ -478,6 +478,22 @@ impl Rig {
         self.folder.path().join("project")
     }
 
+    /// Makes that folder a repository of Git, with a commit of everything in there.
+    pub fn commit_project(&self) {
+        let steps = [
+            &["init", "--quiet"][..],
+            &["add", "."],
+            &["commit", "--quiet", "--message", "Start"],
+        ];
+        for step in steps {
+            let mut git = Command::new("git");
+            git.args(["-c", "user.name=Test", "-c", "user.email=test@example.com"]);
+            git.args(["-c", "commit.gpgsign=false"]).args(step);
+            let end = git.current_dir(self.project()).status();
+            assert!(end.unwrap().success(), "{step:?}");
+        }
+    }
+
     pub fn options(&self) -> Options {
         options(Target::Here {
             place: self.place.clone(),

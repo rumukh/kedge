@@ -167,7 +167,8 @@ impl Open {
             let looks = self.host.ongoing.remembered(*call);
             let looks = looks.and_then(|looks| serde_json::from_value(looks).ok());
             self.watch.goes_on(*call, looks.unwrap_or_default());
-            work::follow(&self.host, *call, self.reports.clone());
+            let watcher = self.changes.watcher.clone();
+            work::follow(&self.host, *call, self.reports.clone(), watcher);
         }
     }
 
