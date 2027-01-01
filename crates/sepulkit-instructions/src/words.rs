@@ -55,8 +55,10 @@ const WORK: [&str; 16] = [
     "Change files with `edit`, also when something gets a new name in many of them, and not with text \
      functions of the shell: it checks that the text is there, and the user sees the difference.",
     // Small models otherwise call a change done that they've never run.
+    // And in 17 tasks, 10 of 42 long checks by Opus 5.6 only repeated one that had passed before, for 35 minutes.
     "Before you call something done, run a real check: the tests, the build or the changed program \
-     itself. If you can't, say what you haven't checked and why.",
+     itself. If you can't, say what you haven't checked and why. Once a long check has passed, run it \
+     again later only if something has changed that it could notice.",
     // It says near the end where that is. With "Then remove files that only you needed" instead, a small model put
     // them into the project in 8 of 11 tries, and with this in 1 of 10. What the user wants to have still goes there.
     // A variable instead of the path didn't work as well.

@@ -700,6 +700,18 @@ async fn folder_and_variables_carry_over() {
     }
 }
 
+/// Unless the one that has started Sepulkit says something else.
+#[tokio::test]
+async fn programs_know_that_an_agent_reads_their_output() {
+    let _turn = turn().await;
+    let agent = std::env::var("AI_AGENT").unwrap_or("sepulkit".into());
+    for shell in shells() {
+        let command = on("$env:AI_AGENT", "echo \"$AI_AGENT\"");
+        let outcome = run(&mut Session::new(), &shell, command).await;
+        assert_eq!(text(&outcome), format!("{agent}\nExit code: 0"));
+    }
+}
+
 #[tokio::test]
 async fn a_command_knows_its_session_and_its_user_and_nothing_can_change_that() {
     let _turn = turn().await;
