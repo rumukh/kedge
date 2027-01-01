@@ -15,6 +15,8 @@
 //! | Ends with the host | Job object | The process watches the host | The process watches the host |
 //!
 //! A control group needs a host that runs as a systemd user service or scope with `Delegate=yes`.
+//!
+//! For programs that only have to end together with everything that they've started, there's a [`Family`].
 
 use std::{
     io,
@@ -25,6 +27,7 @@ use std::{
 #[cfg(unix)]
 use std::{thread, time::Instant};
 
+mod family;
 pub mod inside;
 #[cfg(windows)]
 pub mod sleepers;
@@ -34,6 +37,7 @@ pub mod sleepers;
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
 mod platform;
 
+pub use family::{Family, Priority};
 pub use platform::{prepare, thread_cpu_time};
 
 #[derive(Clone, Copy, Debug)]

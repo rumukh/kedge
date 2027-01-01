@@ -9,6 +9,7 @@ use std::{
     time::Instant,
 };
 
+use sepulkit_contain::{Family, Priority};
 use sepulkit_paths as paths;
 
 /// Longer arguments don't fit into a command on Windows.
@@ -76,15 +77,11 @@ fn with_slashes(name: &str) -> String {
 
 /// What a program prints, if it does so in time and has no complaints.
 fn answer(mut program: Command, until: Instant) -> Option<Vec<u8>> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        program.creation_flags(CREATE_NO_WINDOW);
-    }
     program.stdin(Stdio::null()).stderr(Stdio::null());
-    let mut child = program.stdout(Stdio::piped()).spawn().ok()?;
-    let mut output = child.stdout.take()?;
+    program.stdout(Stdio::piped());
+    let mut program = Family::spawn(program, Priority::Usual).ok()?;
+    let (_, output, _) = program.pipes();
+    let mut output = output?;
     let (sender, answer) = mpsc::channel();
     let read = move || {
         let mut text = Vec::new();
@@ -97,7 +94,7 @@ fn answer(mut program: Command, until: Instant) -> Option<Vec<u8>> {
         .ok()
         .and_then(|_| answer.recv_timeout(left).ok()?.ok());
     if text.is_none() {
-        let _ = child.kill();
+        program.end();
     }
-    child.wait().ok().filter(|it| it.success()).and(text)
+    program.wait().ok().filter(|it| it.success()).and(text)
 }

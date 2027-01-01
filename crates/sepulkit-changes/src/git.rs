@@ -9,12 +9,13 @@ use std::{
     fs::{self, File as RealFile, Metadata},
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdout, Command, Stdio},
+    process::{ChildStdout, Command, Stdio},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, SystemTime},
 };
 
+use sepulkit_contain::{Family, Priority};
 use sepulkit_core::time::Timestamp;
 use sepulkit_paths::{self as paths, git};
 
@@ -22,7 +23,7 @@ use crate::{
     look::{Commit, Name, OnDisk, Project, Status, Times, Written, path_of},
     rules::Blind,
     state::{File, LARGEST_TEXT, State},
-    system::{self, Family},
+    system,
 };
 
 /// Larger files aren't read. Their size and their time have to do.
@@ -63,22 +64,7 @@ pub struct Stop(Arc<Mutex<Looking>>);
 #[derive(Default)]
 struct Looking {
     has_to_stop: bool,
-    git: Option<Running>,
-}
-
-struct Running {
-    child: Child,
-    family: Option<Family>,
-}
-
-impl Running {
-    /// It may just have ended.
-    fn end(&mut self) {
-        match &self.family {
-            Some(family) => family.end(),
-            None => _ = self.child.kill(),
-        }
-    }
+    git: Option<Family>,
 }
 
 impl Stop {
@@ -153,18 +139,13 @@ impl Checkout {
         };
         git.args(arguments).stdin(stdin);
         git.stdout(Stdio::piped()).stderr(Stdio::piped());
-        system::stay_in_background(&mut git);
         let (given, output, complaints) = {
             let mut looking = self.stop.looking();
             if looking.has_to_stop {
                 return Err(Problem::Stopped);
             }
-            let mut child = git.spawn().map_err(|problem| failed(&problem))?;
-            let family = Family::of(&child);
-            system::take_it_easy(&child);
-            let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-            looking.git = Some(Running { child, family });
-            pipes
+            let git = Family::spawn(git, Priority::Low).map_err(|problem| failed(&problem))?;
+            looking.git.insert(git).pipes()
         };
         let (has_read, why) = thread::scope(|scope| {
             if let Some(mut given) = given {
@@ -176,8 +157,8 @@ impl Checkout {
             let has_read = output.map_or(Ok(()), |mut output| read(&mut output));
             (has_read, why.join().unwrap_or_default())
         });
-        let running = self.stop.looking().git.take();
-        let ended = running.map(|mut running| running.child.wait());
+        let git = self.stop.looking().git.take();
+        let ended = git.map(|mut git| git.wait());
         self.stop.check()?;
         match (has_read, ended) {
             (Err(problem), _) | (_, Some(Err(problem))) => Err(failed(&problem)),

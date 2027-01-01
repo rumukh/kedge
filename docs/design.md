@@ -69,7 +69,7 @@ A native agent harness that can extend itself while it runs, including its own U
 | `sepulkit-extensions` | Extensions in the host: versions, checks, approvals, going live and back, and what agents get to read about them |
 | `sepulkit-builder` | A program that checks and compiles the TypeScript of an extension. It has a workspace of its own, because it needs another version of a library than the desktop app |
 | `sepulkit-engine` | A program that runs one extension, with QuickJS |
-| `sepulkit-contain` | Starts such a program so that it can only compute, with a limit for its memory |
+| `sepulkit-contain` | Starts such a program so that it can only compute, with a limit for its memory. Also ends others together with everything that they've started |
 | `sepulkit-extension-messages` | What these programs, the host and clients tell each other about extensions |
 | `sepulkit-link` | How host and clients find each other and talk, and what every client needs |
 | `sepulkit-host` | The host program: runs the loop and serves clients over AHP |
