@@ -532,11 +532,19 @@ fn the_user_is_asked_once_or_each_time() {
         "{asked}"
     );
     let asked = confirm(&mut host, "look");
-    assert!(
-        asked.contains("From then on, agents can do that without asking."),
-        "{asked}"
-    );
+    let more = "From then on, agents can do that without asking. /example.ask takes that back.";
+    assert!(asked.ends_with(more), "{asked}");
     let mut server = Server::new(shop);
+    server.text(&mut host, "call", json!({ "tool": "look" }));
+    assert_eq!(confirm(&mut host, "look"), "");
+    let task = json!({ "task": "command", "name": "ask", "text": "" });
+    let reply = host.start(1, task);
+    let said = reply["ended"][0]["result"]["done"].as_str().unwrap();
+    assert!(
+        said.starts_with("From now on, you're asked again"),
+        "{said}"
+    );
+    assert_eq!(confirm(&mut host, "look"), asked);
     server.text(&mut host, "call", json!({ "tool": "look" }));
     assert_eq!(confirm(&mut host, "look"), "");
     // Only now, it has heard what the server says about this one.

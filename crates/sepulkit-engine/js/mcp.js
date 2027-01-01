@@ -4,7 +4,7 @@
 // There are two ways to talk to one. Since 2026, each request stands for itself. Before, a handshake came first.
 
 import { toBase64 } from "sepulkit:globals";
-import { commandLine, isReadable, serverOf } from "sepulkit:live";
+import { commandLine, isReadable, itself, serverOf } from "sepulkit:live";
 
 const { parse, stringify } = JSON;
 const { entries, fromEntries } = Object;
@@ -424,7 +424,10 @@ export function mcp({ why, ...server }) {
         return `${use} It says that this can destroy something, so you're asked each time.`;
       }
       if (allowed.includes(name)) return undefined;
-      return `${use} From then on, agents can do that without asking.`;
+      const { name: extension, commands } = itself();
+      // The author could have others instead.
+      const back = commands?.ask === ask ? ` /${extension}.ask takes that back.` : "";
+      return `${use} From then on, agents can do that without asking.${back}`;
     },
     async run({ tool: name, arguments: given = {}, answers }, { session, sharedState }) {
       const link = await connect(session);
@@ -461,5 +464,14 @@ export function mcp({ why, ...server }) {
     },
   };
 
-  return { mcp: true, needs, sharedState: { allowed: [], asksAlways: [] }, tools: { tools, call } };
+  const ask = {
+    title: "Ask again before agents use its tools",
+    run(_, { sharedState }) {
+      sharedState.allowed = [];
+      return "From now on, you're asked again before an agent uses a tool of this server.";
+    },
+  };
+
+  const sharedState = { allowed: [], asksAlways: [] };
+  return { mcp: true, needs, sharedState, commands: { ask }, tools: { tools, call } };
 }

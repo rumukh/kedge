@@ -621,7 +621,7 @@ Extensions can add agent tools, MCP servers, loop hooks, commands with keys, pan
 
 - **A whole server has two tools.** `docs.tools` lists what it can do, and `docs.call` does it. So the list of tools never changes, and a server costs next to nothing until an agent wants something from it. What it can do is told in as much detail as fits into 12,000 characters. For more, the agent asks by name.
 - **Nothing starts because a folder is open.** Sepulkit never looks for the files of other programs. An agent or the user makes an extension of what's in there, and then comes the question.
-- **The user is asked before an agent uses a tool of a server for the first time,** and each time if the server says that it can destroy something. Nobody but the server knows what a tool does, so its own words only ever lead to more questions.
+- **The user is asked before an agent uses a tool of a server for the first time,** and each time if the server says that it can destroy something. Nobody but the server knows what a tool does, so its own words only ever lead to more questions. A yes counts for all later calls, and `/docs.ask` takes all of them back.
 - **A program starts in the folder of its extension,** see above. A package needs its version, or somebody else would decide every day what runs.
 - **Whatever a server says begins with whose words they are,** because some of them could be meant for the agent.
 - **Both ways to talk to one work,** for programs and for addresses: since 2026, each request stands for itself, and before, a handshake came first. If a server wants to know something, the agent asks the user and calls again.

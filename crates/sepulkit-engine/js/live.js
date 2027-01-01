@@ -27,6 +27,8 @@ const PROJECT = "project:";
 const SHARED = "";
 
 let definition;
+/** The extension that's running, as its author has written it. */
+export const itself = () => definition;
 /** By their owner. */
 const states = new Map();
 /** The panels that the user sees. */
