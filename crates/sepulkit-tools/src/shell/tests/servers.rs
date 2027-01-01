@@ -191,7 +191,9 @@ pub fn serve(folder: &Path) {
     let end = Instant::now() + Duration::from_secs(180);
     let mut all = Vec::new();
     while Instant::now() < end {
-        thread::sleep(Duration::from_millis(20));
+        // Windows counts what a program does in steps of 16 ms, and on a busy computer, each look can cost a whole one.
+        // With a second look within `PAUSE`, this would seem to be at work.
+        thread::sleep(Duration::from_millis(100));
         let Ok(order) = fs::read_to_string(file("order")) else {
             continue;
         };

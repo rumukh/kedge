@@ -88,6 +88,8 @@ async fn an_agent_goes_on_in_the_version_that_it_has_brought_in() {
     let (id, turn) = improve(&rig, &mut client, &talk, "second").await;
     assert!(is_complete(&turn), "{turn:?}");
     assert_eq!(text(&turn), "Done.");
+    // Only this also says which version runs now.
+    let end = client.end(id).await;
     assert_eq!(client.version(), "second");
     assert_ne!(client.host().identity.process, first);
     let heard = heard(&turn);
@@ -98,7 +100,6 @@ async fn an_agent_goes_on_in_the_version_that_it_has_brought_in() {
     assert_eq!(ledger["build-second"], (1, 1));
     assert_eq!(ledger["look-second"], (1, 1));
 
-    let end = client.end(id).await;
     assert_eq!((&*end.from, &*end.to), ("first", "second"));
     assert_eq!(end.problem, None);
     client.settles("second").await;
@@ -193,8 +194,9 @@ async fn ten_changes_in_a_row_disturb_nobody() {
     for number in 0..10 {
         let name = format!("v{number}");
         rig.add_version(&name, Flavour::Good);
-        let (_, turn) = improve(&rig, &mut client, &talk, &name).await;
+        let (id, turn) = improve(&rig, &mut client, &talk, &name).await;
         assert!(is_complete(&turn), "{turn:?}");
+        assert_eq!(client.end(id).await.problem, None);
         assert_eq!(client.version(), name);
         assert_eq!(heard(&turn).len(), 1);
         assert_eq!(rig.ledger()[&format!("look-{name}")], (1, 1));

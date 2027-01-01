@@ -4,7 +4,7 @@ use std::{
     fs,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use gpui_kit::{
@@ -118,24 +118,14 @@ fn listen(app: &mut Driver, trouble: Option<Trouble>) -> Played {
 
 /// Waits until a screen reader says something that fits to this. Returns all of it.
 async fn until_label(app: &mut Driver, what: &str, is_it: impl Fn(&str) -> bool) -> String {
-    let start = Instant::now();
-    loop {
-        let labels: Vec<String> = app.window(|window, cx| {
-            window.render_frame(cx);
-            let elements = window.elements().into_iter();
-            elements
-                .filter_map(|it| it.label().map(str::to_owned))
-                .collect()
-        });
-        if let Some(label) = labels.iter().find(|label| is_it(label)) {
-            return label.clone();
-        }
-        if start.elapsed() > app.patience {
-            app.picture("in-vain");
-            panic!("nothing says {what:?}: {labels:?}");
-        }
-        app.wait(Duration::from_millis(5)).await;
-    }
+    app.until_drawn(|window, _| {
+        let elements = window.elements().into_iter();
+        let labels = elements.filter_map(|it| it.label().map(str::to_owned));
+        let labels: Vec<String> = labels.collect();
+        let found = labels.iter().find(|label| is_it(label)).cloned();
+        found.ok_or_else(|| format!("nothing says {what:?}: {labels:?}"))
+    })
+    .await
 }
 
 /// Clicks on the button of this recording. What's in the middle is the track, once it has started.

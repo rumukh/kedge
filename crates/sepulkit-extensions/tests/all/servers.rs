@@ -12,7 +12,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::world::{LINGER, Session, World, text};
 
-/// Counts what it has heard, and repeats it. At the end, it leaves a file behind.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Counts what it has heard, and repeats it, except for `quiet`. At the end, it leaves a file behind.
 const PARROT: &str = if cfg!(windows) {
     "@echo off\r\n\
      setlocal enabledelayedexpansion\r\n\
@@ -22,7 +24,7 @@ const PARROT: &str = if cfg!(windows) {
      set line=\r\n\
      set /p line=\r\n\
      if errorlevel 1 goto end\r\n\
-     if \"%line%\"==\"quiet\" goto next\r\n\
+     if \"%line%\"==\"quiet\" goto quiet\r\n\
      if \"%line%\"==\"die\" goto die\r\n\
      if \"%line%\"==\"key\" goto key\r\n\
      set /a count+=1\r\n\
@@ -30,6 +32,9 @@ const PARROT: &str = if cfg!(windows) {
      goto next\r\n\
      :key\r\n\
      if \"%KEY%\"==\"a synthetic value\" (echo right: %KEY%) else (echo wrong)\r\n\
+     goto next\r\n\
+     :quiet\r\n\
+     >&2 echo I won't say that\r\n\
      goto next\r\n\
      :die\r\n\
      >&2 echo I can't go on\r\n\
@@ -41,7 +46,7 @@ const PARROT: &str = if cfg!(windows) {
      echo ready\n\
      while read -r line; do\n\
        case \"$line\" in\n\
-         quiet) continue;;\n\
+         quiet) echo \"I won't say that\" >&2; continue;;\n\
          die) echo \"I can't go on\" >&2; exit 3;;\n\
          key) [ \"$KEY\" = 'a synthetic value' ] && echo \"right: $KEY\" || echo wrong; continue;;\n\
        esac\n\
@@ -131,9 +136,22 @@ async fn running(world: &World, session: &Session<'_>, count: usize) {
         }
         let lines: Vec<_> = running.iter().map(|it| it.line()).collect();
         assert!(
-            begun.elapsed() < Duration::from_secs(60),
+            begun.elapsed() < PATIENCE,
             "{count} wanted, but there are {lines:?}"
         );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Waits until a program of this session has written that.
+async fn says(world: &World, session: &Session<'_>, words: &str) {
+    let begun = Instant::now();
+    let has_said_it = || {
+        let running = world.extensions.running(session.place.session);
+        running.iter().any(|it| it.recent().contains(words))
+    };
+    while !has_said_it() {
+        assert!(begun.elapsed() < PATIENCE, "nobody says {words:?}");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
@@ -215,7 +233,8 @@ async fn a_program_ends_with_the_call_that_was_stopped() {
     let context = session.context(None, cancel.clone());
     let calling = session.ext.run(arguments, context);
     let stop = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Until then, the call doesn't use the program, so that one would stay.
+        says(&world, &session, "I won't say that").await;
         cancel.cancel();
         Instant::now()
     };

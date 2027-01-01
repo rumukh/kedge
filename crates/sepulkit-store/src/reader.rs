@@ -14,7 +14,7 @@ use crate::{
     AllChanged, Branch, CallHead, SessionInfo, Since, Spent, StoreError,
     file::{
         SessionFile, read_all_changed, read_branches, read_call, read_call_heads, read_changed,
-        read_cost, read_heads, read_info, read_kept, read_said, read_turn,
+        read_cost, read_heads, read_info, read_kept, read_said, read_starts, read_turn,
     },
     import::since,
 };
@@ -129,5 +129,11 @@ impl Reader {
     /// out.
     pub fn said(&self, after: i64, most: usize) -> Result<Vec<(i64, Entry)>, StoreError> {
         read_said(self.0.db(), after, most)
+    }
+
+    /// The numbers of the records with which these turns start: the first and the last one whose ID ends like
+    /// this. `None` if there's none.
+    pub fn starts_of_turns(&self, id_ends_with: &str) -> Result<Option<(i64, i64)>, StoreError> {
+        read_starts(self.0.db(), id_ends_with)
     }
 }

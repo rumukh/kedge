@@ -17,10 +17,10 @@ use std::{collections::HashMap, sync::Arc};
 
 use super::{
     Limits, Trust,
-    context::{LARGEST_WHOLE, cut, message_tokens, shorten, tokens, whole},
+    context::{LARGEST_WHOLE, cut, cut_parts, message_tokens, shorten, tokens, whole},
     input::ModelChoice,
-    record::{CallEnd, CallEnded, Entry, Record, Stretch, StretchReason, TurnEnd},
-    said::{Said, is_prompt, keep_question, may_be_answer},
+    record::{CallEnd, CallEnded, Entry, Origin, Record, Saying, Stretch, StretchReason, TurnEnd},
+    said::{Said, Sayings, is_prompt, keep_question, may_be_answer},
     state::{Carried, RunningTurn, tool_calls},
     words::{self, Older},
 };
@@ -85,12 +85,15 @@ pub struct Adoption<'a> {
     is_full: bool,
     /// That, and what it answers, the newest first.
     older: Vec<Arc<Message>>,
+    sayings: Sayings,
+    /// Answers of the user, and when they came. Their turn begins with a record that is still to come.
+    answers: Vec<(Arc<Message>, Timestamp)>,
     is_cut: bool,
 }
 
 #[derive(Debug)]
 enum Piece {
-    Message(Message),
+    Message(Arc<Message>),
     /// What the tools did after one or more replies.
     Done {
         text: String,
@@ -100,10 +103,12 @@ enum Piece {
 
 impl Piece {
     /// `from` is the name of the other program.
-    fn into_message(self, from: &str) -> Message {
+    fn into_message(self, from: &str) -> Arc<Message> {
         match self {
             Self::Message(message) => message,
-            Self::Done { text, images } => done(words::adopted_calls(from, &text), images),
+            Self::Done { text, images } => {
+                Arc::new(done(words::adopted_calls(from, &text), images))
+            }
         }
     }
 }
@@ -139,6 +144,8 @@ impl<'a> Adoption<'a> {
             titles: HashMap::new(),
             is_full: false,
             older: Vec::new(),
+            sayings: Sayings::default(),
+            answers: Vec::new(),
             is_cut: false,
         }
     }
@@ -178,16 +185,20 @@ impl<'a> Adoption<'a> {
             self.is_cut = true;
         }
         if self.is_full {
-            return self.add_said(entry.record);
+            return self.add_said(entry);
         }
+        let at = entry.at;
         match entry.record {
             Record::CallEnded(ended) => drop(self.ended.insert(ended.call, ended)),
             Record::CallStarted { call, title, .. } => drop(self.titles.insert(call, title)),
-            Record::Replied { reply, calls, .. } => self.add_step(&reply, &calls, is_recent),
-            Record::CutShort { reply, .. } => self.add_step(&reply, &[], is_recent),
-            Record::TurnStarted { mut message, .. } => {
+            Record::Replied { reply, calls, .. } => self.add_step(&reply, &calls, at, is_recent),
+            Record::CutShort { reply, .. } => self.add_step(&reply, &[], at, is_recent),
+            Record::TurnStarted {
+                turn, mut message, ..
+            } => {
                 self.limit_images(&mut message.parts, is_recent);
-                self.push(Message::User(message));
+                let message = self.push(Message::User(message));
+                self.hear(message, turn, at);
             }
             Record::Noted { mut message, .. } => {
                 self.limit_images(&mut message.parts, is_recent);
@@ -217,27 +228,36 @@ impl<'a> Adoption<'a> {
     }
 
     /// The same once there's no room for everything.
-    fn add_said(&mut self, record: Record) {
-        let mut push = |message| self.older.push(Arc::new(message));
+    fn add_said(&mut self, Entry { at, record }: Entry) {
         match record {
             Record::CallEnded(ended) => drop(self.ended.insert(ended.call, ended)),
-            Record::TurnStarted { mut message, .. } => {
+            Record::TurnStarted {
+                turn, mut message, ..
+            } => {
                 // More than this never has room, and people paste megabytes.
                 let longest = usize::try_from(self.whole / 5 * 7 / 3).unwrap_or(usize::MAX);
-                shorten_all(&mut message.parts, longest);
-                push(Message::User(message));
+                let how = words::read_prompt(turn);
+                cut_parts(&mut message.parts, longest, Some(&how));
+                let message = Arc::new(Message::User(message));
+                self.older.push(message.clone());
+                self.hear(message, turn, at);
             }
             Record::TurnEnded {
                 end: TurnEnd::Stopped,
                 ..
-            } => push(Message::User(words::note(words::STOPPED))),
+            } => {
+                let note = Message::User(words::note(words::STOPPED));
+                self.older.push(Arc::new(note));
+            }
             Record::Replied { reply, calls, .. } => {
                 let ended = std::mem::take(&mut self.ended);
                 let calls = tool_calls(&reply).zip(calls);
                 let answers = calls.filter_map(|(call, id)| self.answer(call, ended.get(&id)?));
                 let answers: Vec<_> = answers.collect();
                 for (question, answer) in answers.into_iter().rev() {
-                    self.older.extend([Arc::new(answer), Arc::new(question)]);
+                    let answer = Arc::new(answer);
+                    self.answers.push((answer.clone(), at));
+                    self.older.extend([answer, Arc::new(question)]);
                 }
                 self.add_last_words(&reply);
             }
@@ -246,10 +266,30 @@ impl<'a> Adoption<'a> {
         }
     }
 
+    /// A turn began with this message, and the answers after it belong to that turn.
+    fn hear(&mut self, message: Arc<Message>, turn: PromptId, at: Timestamp) {
+        let answers = std::mem::take(&mut self.answers);
+        let prompt = Some((message, at)).filter(|(message, _)| is_prompt(message));
+        for (message, at) in answers.into_iter().chain(prompt) {
+            // They get their numbers once all of them are there.
+            let origin = Origin {
+                number: 0,
+                turn,
+                at,
+            };
+            let saying = Saying {
+                place: 0,
+                origin,
+                missing: None,
+            };
+            self.sayings.add(&message, saying);
+        }
+    }
+
     /// If the user's next prompt is short, it may be the answer to what this reply says.
     fn add_last_words(&mut self, reply: &AssistantMessage) {
         let pieces = self.pieces.iter().rev().filter_map(|piece| match piece {
-            Piece::Message(message) => Some(message),
+            Piece::Message(message) => Some(&**message),
             Piece::Done { .. } => None,
         });
         let mut later = self.older.iter().rev().map(|it| &**it).chain(pieces);
@@ -281,11 +321,12 @@ impl<'a> Adoption<'a> {
     pub fn finish(mut self, turn: Option<(PromptId, Timestamp)>) -> Stretch {
         let older = self.take_older();
         let pieces = std::mem::take(&mut self.pieces).into_iter().rev();
-        let recent = pieces.map(|piece| Arc::new(piece.into_message(&self.from)));
+        let recent = pieces.map(|piece| piece.into_message(&self.from));
         let mut recent: Vec<_> = recent.collect();
+        self.sayings.count(older.iter().chain(&recent));
         keep_question(&older, &mut recent);
 
-        let said = said_in(&older);
+        let said = self.said_in(&older);
         let has_newer = recent.iter().any(|message| is_prompt(message));
         let older = Older::new(!said.is_empty(), has_newer);
         let summary = self.summary.as_deref();
@@ -293,11 +334,13 @@ impl<'a> Adoption<'a> {
         let about = Arc::new(Message::User(words::note(about)));
         let others = message_tokens(&about) + tokens(&recent);
         let free = self.most.saturating_sub(others);
-        let mut history = said.fit_into_stretch(self.whole, free).into_history();
+        let said = said.fit_into_stretch(self.whole, free);
+        let mut history = said.into_history(&mut self.sayings);
         let summary_at = summary.map(|_| history.len());
         history.push(about);
         history.extend(recent);
-        let history = cut(history, self.most);
+        let sayings = self.sayings.in_history(&history);
+        let history = cut(history, &self.sayings, self.most);
         let mut carried = Carried::new(self.model);
         carried.turn = turn.map(|(id, started)| RunningTurn {
             id,
@@ -325,6 +368,7 @@ impl<'a> Adoption<'a> {
             summary: None,
             summary_at,
             against: Vec::new(),
+            sayings,
             short_cache: false,
             carried,
         }
@@ -335,27 +379,40 @@ impl<'a> Adoption<'a> {
     fn take_older(&mut self) -> Vec<Arc<Message>> {
         let mut older = std::mem::take(&mut self.older);
         older.reverse();
-        let mut needed = said_in(&older).tokens_without_long_ones();
+        let mut needed = self.said_in(&older).tokens_without_long_ones();
         while self.size + needed.min(self.whole / 5) > self.most
             && self.pieces.len() > self.recent
             && let Some(piece) = self.pieces.pop()
         {
-            let message = Arc::new(piece.into_message(&self.from));
+            let message = piece.into_message(&self.from);
             self.size = self.size.saturating_sub(message_tokens(&message));
             self.is_cut = true;
-            needed += said_in(std::slice::from_ref(&message)).tokens_without_long_ones();
+            let said = self.said_in(std::slice::from_ref(&message));
+            needed += said.tokens_without_long_ones();
             older.push(message);
         }
         older
     }
 
-    fn push(&mut self, message: Message) {
+    fn said_in(&self, history: &[Arc<Message>]) -> Said {
+        Said::in_history(history, &[], &self.sayings, words::cleared)
+    }
+
+    fn push(&mut self, message: Message) -> Arc<Message> {
+        let message = Arc::new(message);
         self.size += message_tokens(&message);
-        self.pieces.push(Piece::Message(message));
+        self.pieces.push(Piece::Message(message.clone()));
+        message
     }
 
     /// A reply, and before it in this order, what its calls did.
-    fn add_step(&mut self, reply: &AssistantMessage, calls: &[ExecutionId], is_recent: bool) {
+    fn add_step(
+        &mut self,
+        reply: &AssistantMessage,
+        calls: &[ExecutionId],
+        at: Timestamp,
+        is_recent: bool,
+    ) {
         self.steps += 1;
         let (mut text, mut images) = (String::new(), Vec::new());
         let mut answers = Vec::new();
@@ -380,7 +437,8 @@ impl<'a> Adoption<'a> {
             images.extend(parts.into_iter().filter(|part| part.blob().is_some()));
         }
         for (question, answer) in answers.into_iter().rev() {
-            self.push(answer);
+            let answer = self.push(answer);
+            self.answers.push((answer, at));
             self.push(question);
         }
         if !text.is_empty() {
@@ -427,10 +485,6 @@ impl<'a> Adoption<'a> {
             }
         }
     }
-}
-
-fn said_in(history: &[Arc<Message>]) -> Said {
-    Said::in_history(history, &[], words::cleared)
 }
 
 /// A reply without its calls and its thinking. `None` if there's nothing else.
@@ -504,6 +558,7 @@ impl Stretch {
             summary: Some(usage),
             summary_at: Some(0),
             against: Vec::new(),
+            sayings: Vec::new(),
             short_cache: false,
             carried: Carried::new(model),
         }

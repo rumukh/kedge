@@ -4,6 +4,7 @@
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
+    mem,
     path::Path,
     process::Child,
 };
@@ -60,12 +61,17 @@ impl Hosts {
     /// Kills all of them without a warning, like a crash or a power failure. Returns how many
     /// were still alive.
     pub fn kill_all(&mut self, folder: &Path, program: &Path) -> usize {
-        let hosts = read(folder);
-        let new = hosts[self.dead.min(hosts.len())..].iter();
+        let new = self.take(folder).into_iter();
         let killed = new.filter(|(number, start)| kill(*number, Some(*start), program));
-        let killed = killed.count();
-        self.dead = hosts.len();
-        killed
+        killed.count()
+    }
+
+    /// The numbers of those that may still be alive, and when they were started. Whoever takes them has to
+    /// [`kill`] them, because from now on, they count as dead.
+    pub fn take(&mut self, folder: &Path) -> Vec<(u32, u64)> {
+        let mut hosts = read(folder);
+        let dead = mem::replace(&mut self.dead, hosts.len());
+        hosts.split_off(dead.min(hosts.len()))
     }
 }
 

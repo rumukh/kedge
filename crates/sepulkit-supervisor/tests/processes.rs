@@ -14,10 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sepulkit_link::{client::start_host, place::Place};
+use sepulkit_link::{client::start_host, pipe::Listener, place::Place};
 use sepulkit_supervisor::{
     client,
-    message::{Heir, Phase, ToClient, ToSupervisor},
+    message::{self, Heir, Phase, ToClient, ToSupervisor},
     platform, start,
     state::{self, Outcome, Process, Request, Stage, State, StateFile, Version},
     version::{Manifest, Source, Versions, program},
@@ -938,6 +938,38 @@ fn a_build_that_runs_where_it_was_built_can_be_kept() {
     assert_eq!(rig.outcome(rig.want(&second)).problem, None);
     rig.settle(&second);
     assert_eq!(rig.state().before, [copy]);
+}
+
+/// Somebody removes Sepulkit while another program still wants a host, such as an installer in another window.
+#[test]
+fn nobody_brings_back_what_is_just_being_removed() {
+    let rig = Rig::new();
+    let _first = rig.start();
+    rig.settle(&rig.first);
+    rig.stop();
+    let release = PathBuf::from(rig.place.folder.parent().unwrap()).join("release");
+    // Windows needs a moment until the files of a program are closed and its locks are free.
+    until("its programs are closed", || {
+        fs::rename(rig.versions.folder(&rig.first), &release).is_ok()
+    });
+    let mut removing = None;
+    until("nobody else has the locks", || {
+        removing = rig.place.occupy().unwrap();
+        removing.is_some()
+    });
+
+    let runtime = rig.runtime.enter();
+    let door = message::pipe(&rig.place.pipe);
+    let mut door = rig.runtime.block_on(Listener::bind(&door)).unwrap();
+    let late = program::path(&release, program::SUPERVISOR);
+    let late = start_host(&late, &rig.place).unwrap();
+    // It has to wait, so it asks who's there.
+    drop(rig.runtime.block_on(door.accept()).unwrap());
+    drop((door, runtime));
+    fs::remove_dir_all(rig.versions.state().parent().unwrap()).unwrap();
+    drop(removing);
+    assert!(!rig.ended(late).success());
+    until("nobody is there", || !rig.is_running());
 }
 
 #[test]

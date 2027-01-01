@@ -854,7 +854,7 @@ async fn every_reply_counts_once_whenever_the_host_dies() {
         for kill in 0..3 {
             sleep(Duration::from_millis(40 + (round * 53 + kill * 211) % 600)).await;
             rig.kill_host();
-            rig.start_host();
+            rig.begin_host(&[]);
         }
         client = follow(&rig).await;
         let run = ran(&mut client, "check", 1).await;

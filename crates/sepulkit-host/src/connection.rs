@@ -50,9 +50,9 @@ use sepulkit_link::{
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{
         self, AddFile, AllowAll, AskBuildServers, BuildServer, BuildServers, Dispatched, FindCalls,
-        FindFiles, FindText, FoundFiles, FoundText, GiveWork, ImportSessions, Introduction,
-        MoveSession, NewSession, ReadBackground, ReadImage, Resume, StartSignIn, StopBackground,
-        StopHost, TrustFolder, UseModel, Welcome, ZoneChanged,
+        FindFiles, FindPrompts, FindText, FoundFiles, FoundText, GiveWork, ImportSessions,
+        Introduction, MoveSession, NewSession, ReadBackground, ReadImage, Resume, StartSignIn,
+        StopBackground, StopHost, TrustFolder, UseModel, Welcome, ZoneChanged,
     },
     files::STYLE,
     frugal::Frugal,
@@ -102,7 +102,7 @@ use crate::{
 };
 
 /// What a device can ask that may only watch.
-const FOR_VIEWERS: [&str; 13] = [
+const FOR_VIEWERS: [&str; 14] = [
     "fetchAutomationRuns",
     "fetchTurns",
     "initialize",
@@ -113,6 +113,7 @@ const FOR_VIEWERS: [&str; 13] = [
     "resourceRead",
     "subscribe",
     extension::FIND_CALLS,
+    extension::FIND_PROMPTS,
     extension::FIND_TEXT,
     extension::READ_BACKGROUND,
     extension::READ_IMAGE,
@@ -807,6 +808,13 @@ impl Client {
                 let session = names::talk(&params.channel).map(|talk| talk.session);
                 answer_when_here(&self.host, session, reply, move || {
                     catalogue::find_calls(&host, &params)
+                });
+            }
+            extension::FIND_PROMPTS => {
+                let params: FindPrompts = rpc::params(params)?;
+                let session = names::talk(&params.channel).map(|talk| talk.session);
+                answer_when_here(&self.host, session, reply, move || {
+                    catalogue::find_prompts(&host, &params)
                 });
             }
             "resourceRead" => {

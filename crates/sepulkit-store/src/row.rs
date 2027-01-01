@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use sepulkit_core::{
-    agent::{CallEnd, Carried, LeftOut, Record, Stretch, StretchReason, TurnEnd},
+    agent::{CallEnd, Carried, LeftOut, Record, Saying, Stretch, StretchReason, TurnEnd},
     message::{
         AssistantPart, Author, Cost, Message, NativeReply, Part, StopReason, Usage, UserMessage,
     },
@@ -154,6 +154,8 @@ fn read_stretch(json: &str) -> Result<Stretch> {
         #[serde(default)]
         against: Vec<usize>,
         #[serde(default)]
+        sayings: Vec<Saying>,
+        #[serde(default)]
         short_cache: bool,
         #[serde(borrow)]
         carried: &'a RawValue,
@@ -178,6 +180,7 @@ fn read_stretch(json: &str) -> Result<Stretch> {
         },
         summary_at: raw.summary_at,
         against: raw.against,
+        sayings: raw.sayings,
         short_cache: raw.short_cache,
         carried: strict_or_soft::<Carried>(raw.carried.get())?,
     })

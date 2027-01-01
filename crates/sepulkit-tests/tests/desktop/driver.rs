@@ -32,7 +32,7 @@ use gpui_kit::{
     MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, Window,
     component::WindowExt as _,
     point, px,
-    test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
+    test::{ElementSnapshot, TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use sepulkit_desktop::{
     program,
@@ -563,24 +563,64 @@ impl Driver {
         .await;
     }
 
-    /// Waits until so many images of the conversation are on the screen, and can be seen.
-    pub async fn until_images(&mut self, count: usize) {
+    /// Draws the window and looks at it, again and again, until `look` finds what it wants. Before that, it says
+    /// what's missing.
+    ///
+    /// Without a graphics card, each of these pictures takes up to two processors, and the app comes before other
+    /// programs. So two windows that never stop looking let nobody else get on, and that could be what they wait for:
+    /// GitHub's computers with Windows have stood still for three minutes because of that. So there's always a longer
+    /// rest in between.
+    pub async fn until_drawn<T>(
+        &mut self,
+        look: impl Fn(&mut Window, &mut App) -> Result<T, String>,
+    ) -> T {
+        const LONGEST_REST: Duration = Duration::from_millis(200);
         let start = Instant::now();
         loop {
-            // Only what's drawn is loaded.
-            self.window(Window::render_frame);
-            let transcript = self.look(|pane, _| pane.transcript().cloned());
-            let transcript = transcript.expect("a conversation");
-            let found = transcript.update(&mut self.cx, |it, cx| it.images_on_screen(cx));
-            if found == (count, count) {
-                return;
+            let begun = Instant::now();
+            let found = self.window(|window, cx| {
+                window.render_frame(cx);
+                look(window, cx)
+            });
+            match found {
+                Ok(found) => return found,
+                Err(problem) if start.elapsed() > self.patience => {
+                    self.picture("trouble");
+                    panic!("{problem}");
+                }
+                Err(_) => self.wait(LONGEST_REST.min(begun.elapsed() * 10)).await,
             }
-            assert!(
-                start.elapsed() < self.patience,
-                "{found:?} instead of {count} images"
-            );
-            self.wait(Duration::from_millis(5)).await;
         }
+    }
+
+    /// Waits until the window shows something with this name that's as it should be. `problem` says what it is like
+    /// before that.
+    async fn until_shown(
+        &mut self,
+        id: ElementId,
+        problem: &str,
+        is_right: impl Fn(&ElementSnapshot) -> bool,
+    ) {
+        self.until_drawn(|window, _| match window.try_find(id.clone()) {
+            Some(it) if is_right(&it) => Ok(()),
+            Some(_) => Err(format!("{id} {problem}")),
+            None => Err(format!("there was no {id}")),
+        })
+        .await;
+    }
+
+    /// Waits until so many images of the conversation are on the screen, and can be seen.
+    pub async fn until_images(&mut self, count: usize) {
+        let frame = self.frame.clone();
+        self.until_drawn(|_, cx| {
+            let pane = frame.read(cx).pane().expect("a session").read(cx);
+            let transcript = pane.transcript().cloned().expect("a conversation");
+            match transcript.update(cx, |it, cx| it.images_on_screen(cx)) {
+                found if found == (count, count) => Ok(()),
+                found => Err(format!("{found:?} instead of {count} images")),
+            }
+        })
+        .await;
     }
 
     /// The same for all that are there, if there are any.
@@ -601,61 +641,42 @@ impl Driver {
 
     /// Waits until all of an image is there, over the whole window.
     pub async fn until_large_image(&mut self) -> Seen {
-        let start = Instant::now();
-        loop {
-            self.window(Window::render_frame);
-            let viewer = self.frame_now(|frame, _| frame.open_viewer().cloned());
-            let seen = viewer.map(|it| self.window(|window, cx| it.read(cx).seen(window, cx)));
-            match seen {
-                Some(seen) if seen.is_whole => return seen,
-                seen => assert!(start.elapsed() < self.patience, "{seen:?}"),
+        let frame = self.frame.clone();
+        self.until_drawn(|window, cx| {
+            let viewer = frame.read(cx).open_viewer();
+            match viewer.map(|it| it.read(cx).seen(window, cx)) {
+                Some(seen) if seen.is_whole => Ok(seen),
+                seen => Err(format!("{seen:?}")),
             }
-            self.wait(Duration::from_millis(5)).await;
-        }
+        })
+        .await
     }
 
     /// Waits until the window shows something with this name.
     pub async fn until_there(&mut self, id: impl Into<ElementId>) {
-        let (id, start) = (id.into(), Instant::now());
-        while !self.is_there(id.clone()) {
-            assert!(start.elapsed() < self.patience, "there was no {id}");
-            self.wait(Duration::from_millis(5)).await;
-        }
+        self.until_shown(id.into(), "", |_| true).await;
     }
 
     pub async fn until_gone(&mut self, id: impl Into<ElementId>) {
-        let (id, start) = (id.into(), Instant::now());
-        while self.is_there(id.clone()) {
-            assert!(start.elapsed() < self.patience, "{id} doesn't go away");
-            self.wait(Duration::from_millis(5)).await;
-        }
+        let id = id.into();
+        self.until_drawn(|window, _| match window.try_find(id.clone()) {
+            Some(_) => Err(format!("{id} doesn't go away")),
+            None => Ok(()),
+        })
+        .await;
     }
 
     /// Some buttons only count after a pause.
     pub async fn until_enabled(&mut self, id: impl Into<ElementId>) {
-        let (id, start) = (id.into(), Instant::now());
-        self.until_there(id.clone()).await;
-        let is_disabled = |window: &mut Window, cx: &mut App| {
-            window.render_frame(cx);
-            window.find(id.clone()).disabled() == Some(true)
-        };
-        while self.window(is_disabled) {
-            assert!(start.elapsed() < self.patience, "{id} never counts");
-            self.wait(Duration::from_millis(5)).await;
-        }
+        let is_enabled = |it: &ElementSnapshot| it.disabled() != Some(true);
+        self.until_shown(id.into(), "never counts", is_enabled)
+            .await;
     }
 
     /// Waits until it has the keys.
     pub async fn until_focused(&mut self, id: impl Into<ElementId>) {
-        let (id, start) = (id.into(), Instant::now());
-        let is_focused = |window: &mut Window, cx: &mut App| {
-            window.render_frame(cx);
-            window.find(id.clone()).focused() == Some(true)
-        };
-        while !self.window(is_focused) {
-            assert!(start.elapsed() < self.patience, "{id} has no focus");
-            self.wait(Duration::from_millis(5)).await;
-        }
+        let has_focus = |it: &ElementSnapshot| it.focused() == Some(true);
+        self.until_shown(id.into(), "has no focus", has_focus).await;
     }
 
     /// What a screen reader would say about it.
@@ -678,15 +699,9 @@ impl Driver {
     }
 
     pub async fn until_label(&mut self, id: impl Into<ElementId>, label: &str) {
-        let (id, start) = (id.into(), Instant::now());
-        self.until_there(id.clone()).await;
-        while self.label(id.clone()) != label {
-            assert!(
-                start.elapsed() < self.patience,
-                "{id} doesn't say {label:?}"
-            );
-            self.wait(Duration::from_millis(5)).await;
-        }
+        let problem = format!("doesn't say {label:?}");
+        self.until_shown(id.into(), &problem, |it| it.label() == Some(label))
+            .await;
     }
 
     pub fn is_there(&mut self, id: impl Into<ElementId>) -> bool {
@@ -699,13 +714,8 @@ impl Driver {
     /// Waits until this one of several buttons is the chosen one.
     #[cfg(windows)]
     pub async fn until_chosen(&mut self, id: impl Into<ElementId>) {
-        let (id, start) = (id.into(), Instant::now());
-        self.until_there(id.clone()).await;
-        while self.window(|window, _| window.find(id.clone()).checked()) != Some(true) {
-            assert!(start.elapsed() < self.patience, "{id} isn't chosen");
-            self.wait(Duration::from_millis(5)).await;
-            self.window(Window::render_frame);
-        }
+        let is_chosen = |it: &ElementSnapshot| it.checked() == Some(true);
+        self.until_shown(id.into(), "isn't chosen", is_chosen).await;
         // The page may still be opening.
         self.wait(Duration::from_millis(400)).await;
     }
@@ -947,22 +957,11 @@ impl Driver {
 
     /// Waits until this is in the field with this label.
     pub async fn until_field(&mut self, label: &str, text: &str) {
-        let start = Instant::now();
-        loop {
-            let found = self.window(|window, cx| {
-                window.render_frame(cx);
-                let field = window.find_by_label(label);
-                field.value().map(str::to_owned)
-            });
-            if found.as_deref() == Some(text) {
-                return;
-            }
-            assert!(
-                start.elapsed() < self.patience,
-                "{label} has {found:?} instead of {text:?}"
-            );
-            self.wait(Duration::from_millis(5)).await;
-        }
+        self.until_drawn(|window, _| match window.find_by_label(label).value() {
+            Some(found) if found == text => Ok(()),
+            found => Err(format!("{label} has {found:?} instead of {text:?}")),
+        })
+        .await;
     }
 
     /// Comes with files from somewhere else, and lets go of them at this place.

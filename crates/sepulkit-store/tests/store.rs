@@ -223,6 +223,17 @@ fn what_was_said_is_read_from_any_place_on() {
         assert_eq!(read(*number, 100), all[place + 1..]);
         assert_eq!(read(number - 1, 1), [all[place].clone()]);
     }
+
+    // It can also begin with a turn, and so much of its ID is enough.
+    session.handle(later, prompt(0x1001, "And now?")).unwrap();
+    let new = read(all.last().unwrap().0, 100);
+    assert!(new.len() == 1 && new[0].1.contains("And now?"), "{new:?}");
+    let (first, last) = (all[0].0, new[0].0);
+    let starts = |end: &str| reader.starts_of_turns(end).unwrap();
+    assert_eq!(starts("0001"), Some((first, first)));
+    assert_eq!(starts("1001"), Some((last, last)));
+    assert_eq!(starts("001"), Some((first, last)));
+    assert_eq!((starts("2001"), starts("")), (None, None));
 }
 
 /// The sum of what's known and an estimate is an estimate. And it still says what was paid in dollars.

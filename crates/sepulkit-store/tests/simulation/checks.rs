@@ -14,7 +14,7 @@ use sepulkit_core::{
     },
     blob::BlobId,
     id::{ExecutionId, GrantId, PromptId, RequestId},
-    message::{AssistantMessage, AssistantPart, Message, Part, StopReason, Usage},
+    message::{AssistantMessage, AssistantPart, Author, Message, Part, StopReason, Usage},
     model::{Asked, ModelRequest},
     time::Timestamp,
     tool::Background,
@@ -135,6 +135,10 @@ pub struct Checks {
     is_short: bool,
     /// What the next request has to contain.
     expected: Vec<String>,
+    /// Everything that the user has said, in this order.
+    said: Vec<Said>,
+    /// How many of these a model has answered.
+    heard: usize,
     /// How the images and recordings of the conversation are called.
     images: HashSet<String>,
     /// A server has refused a request with so many bytes, so every later one has fewer.
@@ -170,6 +174,9 @@ pub struct Counts {
     pub found_again: usize,
     /// The same for images and recordings.
     pub images_found_again: usize,
+    /// Prompts that were cut in a request, and those that weren't in there. Both say how to see them.
+    pub prompts_cut: usize,
+    pub prompts_missing: usize,
     /// Conversations that got smaller only because of their images and recordings.
     pub lighter: usize,
     /// Requests that had more bytes than a server takes. It hadn't said that before.
@@ -283,6 +290,8 @@ impl Counts {
         self.stretches += more.stretches;
         self.found_again += more.found_again;
         self.images_found_again += more.images_found_again;
+        self.prompts_cut += more.prompts_cut;
+        self.prompts_missing += more.prompts_missing;
         self.lighter += more.lighter;
         self.too_large += more.too_large;
         self.breaks += more.breaks;
@@ -469,6 +478,11 @@ impl Checks {
                 self.starts(*turn);
                 assert_eq!(message, &self.accepted[turn].message);
                 self.expected.extend(first_text(&message.parts));
+                if let (Author::User, Some(Part::Text(text))) =
+                    (message.author, message.parts.first())
+                {
+                    self.said.push(Said::new(*turn, text));
+                }
                 self.turn = Some(*turn);
                 self.turn_by = self.accepted[turn].by.into_iter().collect();
                 assert!(!self.has_lost_turn(), "a lost device goes on");
@@ -585,6 +599,14 @@ impl Checks {
                 let made_way = reply.stop.is_made_way();
                 self.is_ending = calls.is_empty() && !made_way;
                 self.refused = reply.stop == StopReason::Refusal;
+                match self.refused {
+                    true => {
+                        let new = self.said[self.heard..].iter_mut();
+                        new.for_each(|said| said.was_refused = true);
+                    }
+                    false if leaves_something(reply) => self.heard = self.said.len(),
+                    false => {}
+                }
                 if made_way {
                     self.counts.made_way += 1;
                     self.counts.for_nothing += usize::from(!self.works.is_steered());
@@ -714,6 +736,12 @@ impl Checks {
                 assert!(!ended.parts.is_empty());
                 let images = ended.parts.iter().filter_map(Part::blob);
                 self.images.extend(images.map(|image| image.0[..8].into()));
+                if let (CallEnd::Denied, Some(Part::Text(text))) = (ended.end, ended.parts.first())
+                    && let Some(start) = text.find("Don't do ")
+                {
+                    let turn = self.turn.expect("no turn has this call");
+                    self.said.push(Said::new(turn, &text[start..]));
+                }
                 // What a model refuses may go out, together with its answer.
                 if !self.refused {
                     self.expected.extend(first_text(&ended.parts));
@@ -1000,6 +1028,7 @@ impl Checks {
             "it follows the wrong rules"
         );
         self.leads_to_outputs(request);
+        self.leads_to_prompts(&lines);
         self.tells_whom(request);
         assert!(request.asked.starts_with(&self.last_asked));
         self.last_asked.clone_from(&request.asked);
@@ -1085,6 +1114,30 @@ impl Checks {
                 };
                 assert!(found.any(is_same), "{end} is another call: {call:?}");
                 self.counts.found_again += 1;
+            }
+        }
+    }
+
+    /// Everything that the user has said is still there, or something says how to see it.
+    fn leads_to_prompts(&mut self, lines: &[String]) {
+        let missing = lines.iter().find_map(|line| {
+            let (_, note) = line.split_once("[Before the user's next prompt")?;
+            let (_, command) = note.split_once("run `sepulkit said ")?;
+            let turns = command.split('`').next()?;
+            let (first, last) = turns.split_once("..").unwrap_or((turns, turns));
+            let first = self.said.iter().position(|said| said.is_in(first));
+            let last = self.said.iter().rposition(|said| said.is_in(last));
+            Some(first.expect("nobody has said that")..=last.expect("nobody has said that"))
+        });
+        for (place, said) in self.said.iter().enumerate() {
+            if lines.iter().any(|line| line.contains(&said.text)) {
+                continue;
+            } else if lines.iter().any(|line| said.is_cut_in(line)) {
+                self.counts.prompts_cut += 1;
+            } else if missing.as_ref().is_some_and(|it| it.contains(&place)) {
+                self.counts.prompts_missing += 1;
+            } else {
+                assert!(said.was_refused, "nothing leads to \"{}\"", said.start());
             }
         }
     }
@@ -1283,6 +1336,49 @@ fn first_text(parts: &[Part]) -> Option<String> {
     match parts.first()? {
         Part::Text(text) => Some(text.chars().take(60).collect()),
         Part::Image { .. } | Part::File { .. } => None,
+    }
+}
+
+/// Whether this reply is in the next requests. Nobody can take a thought for an answer.
+fn leaves_something(reply: &AssistantMessage) -> bool {
+    let has_content = reply.parts.iter().any(|part| match part {
+        AssistantPart::Text(text) => !text.trim().is_empty(),
+        AssistantPart::ToolCall(_) => true,
+        AssistantPart::Thinking(_) => false,
+    });
+    has_content || reply.stop.is_made_way() && reply.native.is_some()
+}
+
+/// A prompt, or what the user has said when they didn't allow a call.
+struct Said {
+    turn: PromptId,
+    text: String,
+    /// By a model. Then it may be gone.
+    was_refused: bool,
+}
+
+impl Said {
+    fn new(turn: PromptId, text: &str) -> Self {
+        Self {
+            turn,
+            text: text.into(),
+            was_refused: false,
+        }
+    }
+
+    /// Whether this is the end of the ID of its turn.
+    fn is_in(&self, turn: &str) -> bool {
+        self.turn.to_string().ends_with(turn)
+    }
+
+    fn start(&self) -> &str {
+        &self.text[..self.text.len().min(60)]
+    }
+
+    fn is_cut_in(&self, line: &str) -> bool {
+        let command = line.split_once(" left out. To read it, run `sepulkit said ");
+        let turn = command.and_then(|(_, command)| command.split('`').next());
+        line.contains(self.start()) && turn.is_some_and(|turn| self.is_in(turn))
     }
 }
 
