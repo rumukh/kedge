@@ -749,6 +749,7 @@ declare module "sepulkit" {
   export interface Mcp {
     needs: Needs;
     sharedState: { allowed: string[]; asksAlways: string[] };
+    commands: { ask: Command<any> };
     tools: {
       tools: Tool<{ names: { type: "array"; items: { type: "string" }; optional: true } }, any>;
       call: Tool<

@@ -76,7 +76,7 @@ impl<'a> Server<'a> {
                 json!({ "text": line, "stderr": "" })
             }
             "fetch" => {
-                assert_eq!(text("url"), "https://shop.example/mcp");
+                assert!(text("url").starts_with("https://shop.example/"));
                 let answer = self.hear(text("body"), want["headers"].clone());
                 let mut answer = answer.unwrap_or_default();
                 let http = answer
@@ -434,6 +434,15 @@ fn a_server_that_refuses_says_what_is_missing() {
         // It may be different the next time, for example with a key.
         assert_eq!(server.methods(), ["server/discover"]);
     }
+    for (end, hint) in [("/mcp", ""), ("/sse", " Most servers have `/mcp`")] {
+        let mut host = Host::load(&ADDRESS.replace("/mcp", end));
+        let http = json!({ "status": 405, "headers": {}, "text": "No" });
+        let mut server = Server::new(|_| json!({ "http": http }));
+        let problem = server.call(&mut host, "tools", json!({})).unwrap_err();
+        let expected = format!("There's no MCP server at this address.{hint}");
+        assert!(problem.contains(&expected), "{problem}");
+        assert!(problem.contains("says 405"), "{problem}");
+    }
 }
 
 #[test]
@@ -523,11 +532,19 @@ fn the_user_is_asked_once_or_each_time() {
         "{asked}"
     );
     let asked = confirm(&mut host, "look");
-    assert!(
-        asked.contains("From then on, agents can do that without asking."),
-        "{asked}"
-    );
+    let more = "From then on, agents can do that without asking. /example.ask takes that back.";
+    assert!(asked.ends_with(more), "{asked}");
     let mut server = Server::new(shop);
+    server.text(&mut host, "call", json!({ "tool": "look" }));
+    assert_eq!(confirm(&mut host, "look"), "");
+    let task = json!({ "task": "command", "name": "ask", "text": "" });
+    let reply = host.start(1, task);
+    let said = reply["ended"][0]["result"]["done"].as_str().unwrap();
+    assert!(
+        said.starts_with("From now on, you're asked again"),
+        "{said}"
+    );
+    assert_eq!(confirm(&mut host, "look"), asked);
     server.text(&mut host, "call", json!({ "tool": "look" }));
     assert_eq!(confirm(&mut host, "look"), "");
     // Only now, it has heard what the server says about this one.

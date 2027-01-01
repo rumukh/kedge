@@ -133,6 +133,11 @@ impl Extensions {
         self.state.problem.as_deref()
     }
 
+    /// See [`ExtensionsState::has_plain_secrets`].
+    pub fn has_plain_secrets(&self) -> bool {
+        self.state.has_plain_secrets
+    }
+
     /// The ones whose panels, commands and themes count.
     fn live(&self) -> impl Iterator<Item = &Listed> {
         let all = self.state.extensions.iter();

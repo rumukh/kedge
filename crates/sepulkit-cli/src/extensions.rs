@@ -35,7 +35,10 @@ pub async fn follow(link: &mut Link) -> Result<&ExtensionsState> {
 
 /// Finds one by its name.
 pub async fn find(link: &mut Link, name: &str) -> Result<Listed> {
-    let state = follow(link).await?;
+    find_in(follow(link).await?, name)
+}
+
+fn find_in(state: &ExtensionsState, name: &str) -> Result<Listed> {
     if let Some(listed) = state.get(name) {
         return Ok(listed.clone());
     }
@@ -353,12 +356,14 @@ pub async fn describe_conflict(link: &mut Link, name: &str, newest: u32) -> Resu
 }
 
 /// The server or the program that gets this secret of an extension.
-pub async fn receiver_of(link: &mut Link, name: &str, secret: &str) -> Result<String> {
-    let listed = find(link, name).await?;
+/// Who gets a secret, and whether it's plain text on the device that keeps it.
+pub async fn receiver_of(link: &mut Link, name: &str, secret: &str) -> Result<(String, bool)> {
+    let state = follow(link).await?;
+    let listed = find_in(state, name)?;
     let mut needs = listed.manifest.needs.secrets.iter();
     let need = needs.find(|need| need.name == secret);
     let need = need.ok_or_else(|| format!("{name} doesn't need a secret called {secret}."))?;
-    Ok(need.receiver().to_owned())
+    Ok((need.receiver().to_owned(), state.has_plain_secrets))
 }
 
 /// Without a value, the host forgets it.

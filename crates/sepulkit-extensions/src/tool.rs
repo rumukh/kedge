@@ -464,10 +464,10 @@ impl Ext {
                 tool,
                 input,
             } => {
-                let name = format!("{}.{}", version.name, tool.name);
-                let title = match input.as_object().is_none_or(|input| input.is_empty()) {
+                let (name, given) = shown(&version, &tool.name, &input);
+                let title = match given.as_object().is_none_or(|given| given.is_empty()) {
                     true => format!("Use {name}"),
-                    false => format!("Use {name} {input}"),
+                    false => format!("Use {name} {given}"),
                 };
                 let question = match tool.confirms {
                     true => {
@@ -591,6 +591,23 @@ fn read_view(json: &str) -> Result<Value, String> {
     }
     parts::Part::read(json)?;
     serde_json::from_str(json).map_err(|error| format!("This can't be drawn: {error}."))
+}
+
+/// What the user sees of a call: the name of the tool, and what it gets. A tool of an MCP server looks like one
+/// of its extension, although the agent has used `call` for it.
+fn shown(version: &Version, tool: &str, input: &Value) -> (String, Value) {
+    let called = || {
+        let (tool, given) = called_tool(input)?;
+        let is_fine = |char: char| char.is_ascii_alphanumeric() || "_-./".contains(char);
+        // A server could have one whose name is a sentence for the user.
+        let is_name = tool.len() <= 100 && !tool.is_empty() && tool.chars().all(is_fine);
+        is_name.then_some((tool, given))
+    };
+    let called = (version.manifest.mcp && tool == "call").then(called);
+    let (tool, given) = called
+        .flatten()
+        .unwrap_or_else(|| (tool.into(), input.clone()));
+    (format!("{}.{tool}", version.name), given)
 }
 
 fn title(text: &str) -> String {
