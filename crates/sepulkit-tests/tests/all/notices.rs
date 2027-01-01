@@ -41,6 +41,12 @@ pub fn said(it: &Follower) -> Vec<Attention> {
     said.collect()
 }
 
+/// How often it has said something. Right after its start, a host says that it doesn't know everything yet. That
+/// doesn't count, because whoever is there a moment later never hears it.
+pub fn times(it: &Follower) -> usize {
+    said(it).iter().filter(|it| it.is_complete).count()
+}
+
 fn needs(it: &Follower) -> Option<Vec<Need>> {
     let last = said(it).pop()?;
     last.is_complete.then_some(last.needs)
@@ -119,7 +125,7 @@ async fn everything_that_needs_the_user_is_said_once() {
     read(&client, &talk).await;
     until(&mut phone, &[]).await;
     // The answer, the end of the turn, two failures, and that somebody has seen it.
-    let count = said(&phone).len();
+    let count = times(&phone);
     assert!(count <= 8, "it has said {count} things");
 }
 
@@ -141,7 +147,7 @@ async fn an_agent_that_waits_for_something_isnt_done() {
     ];
     client.ask(&talk, &prompt("Test it", &steps)).await;
     sleep(LATER).await;
-    assert_eq!(said(&phone).len(), 1, "only the start");
+    assert_eq!(times(&phone), 1, "only the start");
     rig.release("tests");
     until(&mut phone, &[(NeedKind::Done, "They've passed.")]).await;
 }
@@ -180,7 +186,7 @@ async fn nobody_rings_for_what_another_agent_has_asked_for() {
         })
         .await;
     sleep(LATER).await;
-    assert_eq!(said(&phone).len(), 1, "only the start");
+    assert_eq!(times(&phone), 1, "only the start");
     let status = SessionStatus(client.list().await[0].status);
     assert!(!status.contains(SessionStatus::IsRead), "it's still new");
 
@@ -244,7 +250,7 @@ async fn nobody_hears_of_what_was_seen_at_once() {
         .ask(&other, &prompt("Another one", &[say("Hi.")]))
         .await;
     until(&mut phone, &[(NeedKind::Done, "Hi.")]).await;
-    assert_eq!(said(&phone).len(), 2, "only the start and the last one");
+    assert_eq!(times(&phone), 2, "only the start and the last one");
 }
 
 /// Sepulkit changes to another version. Nobody has seen what was there before, so the phone keeps its

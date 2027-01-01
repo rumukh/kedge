@@ -54,7 +54,7 @@ mod sent;
 
 use crate::{
     cli::{end, start},
-    notices::{phone, said, until as until_needed},
+    notices::{phone, said, times, until as until_needed},
     pair::{self, Pair, Weather},
     raw::Raw,
     remote::as_json,
@@ -605,7 +605,7 @@ async fn an_outage_disturbs_nobody() {
     let run = ran(&mut client, "issues", 1).await;
     assert_eq!(about(&run).said, "Two new issues");
     until_needed(&mut phone, &[(NeedKind::Done, "Two new issues")]).await;
-    assert_eq!(said(&phone).len(), 2, "only the start and the end");
+    assert_eq!(times(&phone), 2, "only the start and the end");
     // After that, everything is as before.
     set_clock(&rig, &at("09:59:59"));
     ran(&mut client, "issues", 2).await;
@@ -1248,7 +1248,7 @@ async fn a_run_lasts_until_nothing_of_it_goes_on() {
     let of_day = EntryExtra::of(find(&client, "tests").unwrap()).cost_of_day;
     assert_eq!(of_day, Some(cost));
     until_needed(&mut phone, &[(NeedKind::Done, "All are green.")]).await;
-    assert_eq!(said(&phone).len(), 2, "only the start and the end");
+    assert_eq!(times(&phone), 2, "only the start and the end");
 }
 
 /// What goes on in the background ends with its host, and the agent has to hear that. The next host knows
