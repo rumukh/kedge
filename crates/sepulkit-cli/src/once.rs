@@ -917,6 +917,8 @@ async fn print_prompts(
     let (mut are_any, mut are_whole) = (false, true);
     loop {
         let found = said::page(link, talk, turns, next).await?;
+        // Nobody knows what another device says. Without this, it could go on forever.
+        next = found.next.filter(|_| !found.prompts.is_empty());
         are_any |= !found.prompts.is_empty();
         match turns {
             _ if json => all.extend(found.prompts),
@@ -927,7 +929,6 @@ async fn print_prompts(
                 print(&list);
             }
         }
-        next = found.next;
         if next.is_none() {
             break;
         }
