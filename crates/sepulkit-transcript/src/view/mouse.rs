@@ -69,6 +69,7 @@ impl Transcript {
         window.focus(&self.focus, cx);
         base::GlobalState::suppress_text_selection(cx);
         self.set_current(None, cx);
+        self.forget_mention(cx);
         let mut is_selecting = event.click_count > 1;
         if let Some(place) = self.shared.texts.nearest(event.position) {
             let unit = match event.click_count {

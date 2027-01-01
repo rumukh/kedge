@@ -11,7 +11,8 @@
 //! per frame. It never does anything itself, but says what the user wants with [`Want`].
 //!
 //! Before a restart, [`Transcript::position`] says where the user is, and afterwards
-//! [`Transcript::go_to`] goes back there.
+//! [`Transcript::go_to`] goes back there. [`Transcript::go_to_mention`] leads to what a search in all
+//! conversations has found.
 //!
 //! It fills the space that it gets. Don't put it into a cached view, because GPUI would draw all
 //! rows again whenever one of them changes. Each row is a cached view already.
@@ -36,7 +37,7 @@ use sepulkit_link::memory;
 
 use crate::{
     contents::{self, Read},
-    document::{Change, Content, Document, Key, Models, Older, Position, Row},
+    document::{Change, Content, Document, Key, Mention, Models, Older, Position, Row},
     drawings::{self, Order, Painters, Subject},
     guard::{Guard, Presses, Ready},
     link::Link,
@@ -56,6 +57,7 @@ mod images;
 mod keys;
 mod layout;
 mod list;
+mod mention;
 mod mouse;
 mod palette;
 pub mod parts;
@@ -71,6 +73,7 @@ use find::Finding;
 pub use find::{Progress, Progressed};
 use layout::{estimate, widest};
 use list::List;
+use mention::Mentioned;
 use mouse::{PressedMouse, link_at};
 use palette::Class;
 use parts::Controls;
@@ -200,7 +203,7 @@ pub struct Transcript {
     scale: f32,
     /// Where to go as soon as that's loaded, unless the user has gone somewhere else by then: the
     /// second one is [`Scroll::moves`].
-    going_to: Option<(Position, usize)>,
+    going_to: Option<(Target, usize)>,
     /// What the user has opened last. Until they go somewhere else, which the second one says in the same
     /// way, they also want to see what's still being loaded for that.
     opened: Option<(Key, usize)>,
@@ -216,6 +219,8 @@ pub struct Transcript {
     behind: Option<Behind>,
     /// The user looks for something.
     finding: Option<Box<Finding>>,
+    /// They've found it in a search of all conversations, and that has led them here.
+    mentioned: Option<Box<Mentioned>>,
     clock: Option<Task<()>>,
     /// Until the buttons of a question count.
     pause: Option<Task<()>>,
@@ -232,6 +237,22 @@ pub struct Transcript {
     _release: Subscription,
     /// They're there as soon as there's a window.
     window: Option<[Subscription; 2]>,
+}
+
+/// Where the view should go.
+enum Target {
+    Position(Position),
+    Mention(Mention),
+}
+
+impl Target {
+    /// The same for somebody who comes back later.
+    fn position(&self) -> Position {
+        match self {
+            Self::Position(position) => position.clone(),
+            Self::Mention(mention) => Position::start_of(&mention.turn),
+        }
+    }
 }
 
 /// The host has sent the chat anew, and maybe not the turn that the user reads.
@@ -323,6 +344,7 @@ impl Transcript {
             next_look: None,
             behind: None,
             finding: None,
+            mentioned: None,
             clock: None,
             pause: None,
             answers: Presses::default(),
@@ -588,7 +610,7 @@ impl Transcript {
             }
         }
         self.current = self.current.and_then(|current| self.follow(current));
-        self.go_on();
+        self.go_on(cx);
         self.look_through_soon(cx);
         self.go_on_to_hit(cx);
         self.selection_changed(cx);
@@ -717,6 +739,7 @@ impl Transcript {
 
     /// Shows the end, and follows it from now on. Call this when the user sends a prompt.
     pub fn go_to_end(&mut self, cx: &mut Context<Self>) {
+        self.mentioned = None;
         self.scroll.go_to_end();
         cx.notify();
     }
@@ -725,7 +748,7 @@ impl Transcript {
     /// Asking takes no time worth mentioning, and [`Scrolled`] says when it can be different.
     pub fn position(&self) -> Option<Position> {
         match &self.going_to {
-            Some((position, _)) if self.is_going() => Some(position.clone()),
+            Some((target, _)) if self.is_going() => Some(target.position()),
             _ => {
                 let (row, share) = self.scroll.place()?;
                 self.document.position(row, share)
@@ -737,10 +760,15 @@ impl Transcript {
     /// right after [`Self::new`]. If it isn't, the transcript wants older turns until it's there or
     /// until there are no more, unless the user goes somewhere else in the meantime.
     pub fn go_to(&mut self, position: Position, cx: &mut Context<Self>) {
+        self.go_to_target(Target::Position(position), cx);
+    }
+
+    fn go_to_target(&mut self, target: Target, cx: &mut Context<Self>) {
+        self.mentioned = None;
         // As far as anybody knows, it's above everything that's there.
         self.scroll.go_to(0);
-        self.going_to = Some((position, self.scroll.moves()));
-        self.go_on();
+        self.going_to = Some((target, self.scroll.moves()));
+        self.go_on(cx);
         cx.notify();
     }
 
@@ -751,15 +779,25 @@ impl Transcript {
     }
 
     /// Goes to the place that wasn't loaded, if it is now.
-    fn go_on(&mut self) {
+    fn go_on(&mut self, cx: &mut Context<Self>) {
         let is_going = self.is_going();
-        let Some((position, moves)) = self.going_to.take().filter(|_| is_going) else {
+        let Some((target, moves)) = self.going_to.take().filter(|_| is_going) else {
             return;
         };
-        if let Some((row, share)) = self.document.find_position(&position) {
-            self.scroll.go_to_place(row, share);
-        } else if self.document.older_cursor().is_some() || self.document.rows().is_empty() {
-            self.going_to = Some((position, moves));
+        match &target {
+            Target::Position(position) => {
+                if let Some((row, share)) = self.document.find_position(position) {
+                    return self.scroll.go_to_place(row, share);
+                }
+            }
+            Target::Mention(mention) => {
+                if let Some(found) = self.document.find_mention(mention) {
+                    return self.show_mention(mention, found, cx);
+                }
+            }
+        }
+        if self.document.older_cursor().is_some() || self.document.rows().is_empty() {
+            self.going_to = Some((target, moves));
         } else {
             // The chat doesn't have this turn any more.
             self.scroll.go_to_end();

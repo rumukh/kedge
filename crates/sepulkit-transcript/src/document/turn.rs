@@ -10,7 +10,7 @@ use sepulkit_link::extension::{self, UsageExtra};
 
 use super::{
     Around, Models, Sent, Wish,
-    copy::Copy,
+    copy::{Copy, Piece},
     item::{self, About, Context, Item, Kind, Opened},
     outcome::Outcome,
     prompt,
@@ -156,6 +156,20 @@ impl Turn {
     pub fn copy(&mut self) -> Copy {
         self.is_copied = true;
         Copy::new(self.number, self.message.clone(), &self.items)
+    }
+
+    /// The part that AHP calls that, or else the prompt.
+    pub fn piece(&self, part: Option<&str>) -> Piece {
+        let item = part.and_then(|part| self.items.iter().find(|item| item.is_called(part)));
+        match item {
+            Some(item) => Piece::of_item(self.number, item),
+            None => Piece::of_prompt(self.number, self.message.clone()),
+        }
+    }
+
+    /// Where it begins.
+    pub fn start(&self) -> Key {
+        prompt::key(self.number, 0)
     }
 
     /// The line that stands for this item and its neighbours, if they are a group.

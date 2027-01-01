@@ -297,6 +297,11 @@ impl Item {
         }
     }
 
+    /// Whether AHP calls it that.
+    pub fn is_called(&self, name: &str) -> bool {
+        matches!(&self.id, Id::Named(id) if id == name)
+    }
+
     /// The same part for another thread, without its rows. It takes no time, because it shares what's
     /// long in there.
     pub fn copy(&self) -> Self {

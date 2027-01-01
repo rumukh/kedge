@@ -28,6 +28,17 @@ pub struct Position {
 }
 
 impl Position {
+    /// The start of a turn.
+    pub(crate) fn start_of(turn: &str) -> Self {
+        Self {
+            turn: turn.to_owned(),
+            part: 0,
+            row: 0,
+            drawn: None,
+            share: 0.0,
+        }
+    }
+
     /// Whether a chat has the turn of this place. After a long break, a host sends only the newest
     /// turns again.
     pub fn is_in(&self, chat: &ChatState) -> bool {

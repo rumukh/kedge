@@ -59,18 +59,20 @@ impl Query {
 
     /// Whether it's at this place of a row.
     pub fn is_at(&self, content: &Content, at: &Range<usize>) -> bool {
-        texts(content).iter().any(|(start, text)| {
-            let text = at
-                .start
-                .checked_sub(*start)
-                .and_then(|from| text.text().get(from..at.end - start));
-            Plain::of(text.unwrap_or_default()).text() == self.0
-        })
+        text_at(content, at).is_some_and(|text| Plain::of(text).text() == self.0)
     }
 }
 
+/// What's at this place of a row.
+pub(crate) fn text_at<'a>(content: &'a Content, at: &Range<usize>) -> Option<&'a str> {
+    texts(content).into_iter().find_map(|(start, text)| {
+        let from = at.start.checked_sub(start)?;
+        text.text().get(from..at.end - start)
+    })
+}
+
 /// What people read in a row, and where that starts.
-fn texts(content: &Content) -> Vec<(usize, &Rich)> {
+pub(crate) fn texts(content: &Content) -> Vec<(usize, &Rich)> {
     match content {
         // They only say what comes below them.
         Content::Line(line) if !matches!(line.what, What::Call(_)) => Vec::new(),

@@ -59,29 +59,11 @@ impl Source {
 
 impl Copy {
     pub fn new(turn: u32, prompt: Arc<Message>, items: &[Item]) -> Self {
-        let prompt = Piece {
-            number: 0,
-            source: Source::Prompt(prompt),
-            turn,
-            item: None,
-            drawn: Vec::new(),
-        };
+        let prompt = Piece::of_prompt(turn, prompt);
         // What has come of a turn only counts what's in the turn already.
         let is_worth_it = |item: &&Item| !item.is_invisible() && item.outcome().is_none();
         let items = items.iter().filter(is_worth_it);
-        let items = items.map(|item| {
-            let drawn: Vec<Row> = item.drawn().cloned().collect();
-            Piece {
-                number: item.part,
-                source: match &item.kind {
-                    Kind::Call(call) if drawn.is_empty() => Source::Call(call.clone()),
-                    _ => Source::Other,
-                },
-                turn,
-                item: Some(item.copy()),
-                drawn,
-            }
-        });
+        let items = items.map(|item| Piece::of_item(turn, item));
         Self {
             turn,
             parts: [prompt].into_iter().chain(items).collect(),
@@ -90,6 +72,30 @@ impl Copy {
 }
 
 impl Piece {
+    pub fn of_prompt(turn: u32, prompt: Arc<Message>) -> Self {
+        Self {
+            number: 0,
+            source: Source::Prompt(prompt),
+            turn,
+            item: None,
+            drawn: Vec::new(),
+        }
+    }
+
+    pub fn of_item(turn: u32, item: &Item) -> Self {
+        let drawn: Vec<Row> = item.drawn().cloned().collect();
+        Self {
+            number: item.part,
+            source: match &item.kind {
+                Kind::Call(call) if drawn.is_empty() => Source::Call(call.clone()),
+                _ => Source::Other,
+            },
+            turn,
+            item: Some(item.copy()),
+            drawn,
+        }
+    }
+
     /// All rows that it would have if everything in there was open, and the names of the large contents
     /// that they're made of. If one of those isn't there, `contents` wants it from then on. For a long
     /// output, this takes a moment.
