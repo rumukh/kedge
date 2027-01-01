@@ -136,9 +136,18 @@ async fn whatever_is_wrong_with_a_version_the_last_one_goes_on() {
         // The agent doesn't have to do anything again, and gets to know why it's back.
         assert!(is_complete(&turn), "{flavour:?}: {turn:?}");
         assert_eq!(text(&turn), "Done.", "{flavour:?}");
-        for command in ["build", "look"] {
-            let ran = rig.ledger()[&format!("{command}-{name}")];
-            assert_eq!(ran, (1, 1), "{flavour:?}: {command}");
+        // If it crashes later, that can also be in the middle of the second command. Then nobody runs it again, and the
+        // agent hears of it.
+        let is_unknown = flavour == Flavour::CrashesLater
+            && json!(turn).to_string().contains("Outcome unknown: ");
+        for (command, is_unknown) in [("build", false), ("look", is_unknown)] {
+            let ledger = rig.ledger();
+            let (begun, ended) = ledger
+                .get(&format!("{command}-{name}"))
+                .copied()
+                .unwrap_or_default();
+            let has_run = (begun, ended) == (1, 1) || is_unknown && begun <= 1;
+            assert!(has_run, "{flavour:?}: {command}: {begun}, {ended}");
         }
         client.settles("first").await;
         // If the flaw only shows later, that can be after the turn. Then it's in the next one.
