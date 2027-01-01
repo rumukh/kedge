@@ -106,7 +106,7 @@ const LONGEST_TROUBLE: Duration = Duration::from_secs(5);
 
 /// The same for a host that takes the connection and then drops it, because that one is about to
 /// end, and on a busy computer the next one needs some time.
-const LONGEST_CHANGE: Duration = Duration::from_secs(30);
+const LONGEST_CHANGE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 
 /// After this long, the user should know why another device isn't there. The search goes on.
 const LONGEST_SEARCH: Duration = Duration::from_secs(3);
@@ -1370,18 +1370,23 @@ impl Driver {
 
     async fn connect_here(&mut self) -> Result<Connection, Problem> {
         let start = Instant::now();
+        let mut dropped = None;
         let mut pause = Duration::from_millis(10);
         loop {
             let problem = match self.try_connect_here().await {
                 Ok(connection) => return Ok(connection),
                 Err(problem) => problem,
             };
-            let patience = match problem.kind {
-                Kind::Dropped => LONGEST_CHANGE,
-                Kind::Unclear => LONGEST_TROUBLE,
-                Kind::Clear => return Err(problem),
+            let is_late = match problem.kind {
+                // If somebody has killed a host, the system can take a long time until it drops the connection, and the
+                // next one only comes after that.
+                Kind::Dropped => {
+                    dropped.get_or_insert_with(Instant::now).elapsed() > LONGEST_CHANGE
+                }
+                Kind::Unclear => start.elapsed() > LONGEST_TROUBLE,
+                Kind::Clear => true,
             };
-            if start.elapsed() > patience {
+            if is_late {
                 return Err(problem);
             }
             sleep(pause).await;
@@ -2385,6 +2390,28 @@ mod tests {
         line.say_hello(Uuid::nil()).await;
         while line.hear().await["method"] != extension::STOP_HOST {}
         assert!(!stopping.is_finished());
+    }
+
+    /// Somebody has killed the host, and the system isn't done with it yet.
+    #[tokio::test]
+    async fn the_next_host_gets_its_time_after_a_slow_end() {
+        let folder = tempfile::tempdir().unwrap();
+        let place = Place::new(folder.path()).unwrap();
+        let mut listener = pipe::Listener::bind(&place.pipe).await.unwrap();
+        let (_client, mut events) = Client::start(Options {
+            to: Target::Here { place, host: None },
+            name: "a test".into(),
+            version: "1".into(),
+            patience: Patience::HERE,
+        });
+        let dying = listener.accept().await.unwrap();
+        sleep(LONGEST_CHANGE * 2).await;
+        drop(dying);
+        let (read, write) = tokio::io::split(listener.accept().await.unwrap());
+        let mut next = Line(Lines::new(read, LONGEST_REQUEST), write);
+        next.say_hello(Uuid::now_v7()).await;
+        let first = events.recv().await;
+        assert!(matches!(first, Some(Event::Connected { .. })), "{first:?}");
     }
 
     /// The host keeps the connection busy, but never says anything.
