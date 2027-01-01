@@ -160,7 +160,9 @@ pub fn finish(folder: &Path) -> Vec<String> {
             });
         }
         let drafts = plan.moves.iter().map(|it| &it.draft);
-        for draft in drafts.chain(&plan.unneeded) {
+        // Before that, the last plan still counts, and it may need them.
+        let unneeded = plan.unneeded.iter().filter(|_| is_decided);
+        for draft in drafts.chain(unneeded) {
             let _ = fs::remove_file(draft);
         }
         let _ = fs::remove_file(&path);
@@ -171,6 +173,44 @@ pub fn finish(folder: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One of the files couldn't be replaced, so the others get their old content back. If this process dies before
+    /// that's decided, the first plan still counts, and it needs all of its drafts.
+    #[test]
+    fn a_plan_that_is_not_decided_takes_nothing_away() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let plans = folder.join("plans");
+        fs::create_dir(&plans).unwrap();
+        let write = |name: &str, text: &str| {
+            let path = folder.join(name);
+            fs::write(&path, text).unwrap();
+            path
+        };
+        let [a, b] = [write("a", "new"), write("b", "old")];
+        let (old_a, new_b) = (write(".old a", "old"), write(".new b", "new"));
+        let look = |path: &Path| fs::metadata(path).ok();
+        let first = Plan {
+            moves: vec![
+                Move::new(&folder.join(".new a"), &a, None),
+                Move::new(&new_b, &b, look(&b).as_ref()),
+            ],
+            unneeded: Vec::new(),
+        };
+        let back = Plan {
+            moves: vec![Move::new(&old_a, &a, look(&a).as_ref())],
+            unneeded: vec![new_b],
+        };
+        // Windows lists them in this order. Elsewhere, it can be any.
+        for (name, plan) in [("1.new", back), ("2.json", first)] {
+            fs::write(plans.join(name), serde_json::to_vec(&plan).unwrap()).unwrap();
+        }
+        let notes = finish(&plans);
+        let now = [a, b].map(|path| fs::read_to_string(path).unwrap());
+        assert_eq!(now, ["new", "new"], "{notes:?}");
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 3, "no draft is left");
+        assert_eq!(fs::read_dir(&plans).unwrap().count(), 0);
+    }
 
     /// If nothing has happened yet, it still can be all or nothing. If it has begun, only the rest can be done, but
     /// never over something that somebody else has written since.
