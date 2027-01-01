@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 pub(crate) use history::Files;
 use sepulkit_core::{
-    message::{AssistantMessage, Cost, CostUnit, Usage},
+    message::{AssistantMessage, Cost, Usage},
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     tool::ToolSpec,
 };
@@ -268,11 +268,7 @@ struct Bill {
 
 impl Bill {
     fn cost(&self) -> Cost {
-        Cost {
-            nanos: self.total_nano_aiu.max(0.0) as u64,
-            unit: CostUnit::CopilotAiCredit,
-            is_estimate: false,
-        }
+        Cost::credits(self.total_nano_aiu.max(0.0) as u64)
     }
 }
 

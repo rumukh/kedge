@@ -4,7 +4,10 @@
 //! rename or remove anything. The enums use serde's default form on purpose, because [`RawValue`]
 //! doesn't survive the other ones.
 
-use std::{ops::AddAssign, sync::Arc};
+use std::{
+    ops::{Add, AddAssign},
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -222,28 +225,97 @@ impl AddAssign for Usage {
         self.cache_write += more.cache_write;
         self.output += more.output;
         self.cost = match (self.cost, more.cost) {
-            (Some(cost), Some(more)) if cost.unit == more.unit => Some(Cost {
-                nanos: cost.nanos + more.nanos,
-                unit: cost.unit,
-                is_estimate: cost.is_estimate || more.is_estimate,
-            }),
-            // Different units don't add up, so only the last one counts.
-            (cost, more) => more.or(cost),
+            (Some(cost), Some(more)) => Some(cost + more),
+            (cost, more) => cost.or(more),
         };
     }
 }
 
+/// What something has cost, or what it would.
+///
+/// Sepulkit counts in AI credits, and GitHub sells one for a cent. So whatever the user pays to somebody
+/// else in dollars is counted here as well, with [a hundred credits](Self::CREDITS_FOR_A_DOLLAR) for each
+/// of them. Then one limit is enough for everything. People want to know whom they pay, so
+/// [`in_dollars`](Self::in_dollars) says how much of it that was.
+///
+/// It's on purpose that this is one sum and not two: whoever doesn't know about dollars still counts them,
+/// such as an earlier version of Sepulkit that reads what this one has saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cost {
     /// Billionths of one `unit`.
     pub nanos: u64,
     pub unit: CostUnit,
+    /// So much of `nanos` isn't paid in credits, but in dollars.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub in_dollars: u64,
     /// Nobody has said what all of it, or a part of it, really was. A server only does that when a
     /// reply is complete, and not if it has [made way](StopReason::made_way).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_estimate: bool,
 }
 
+fn is_zero(nanos: &u64) -> bool {
+    *nanos == 0
+}
+
+impl Cost {
+    /// This is a part of what's saved. So it stays, even if GitHub's price changes one day.
+    pub const CREDITS_FOR_A_DOLLAR: u64 = 100;
+
+    /// In billionths of a credit.
+    pub const fn credits(nanos: u64) -> Self {
+        Self {
+            nanos,
+            unit: CostUnit::CopilotAiCredit,
+            in_dollars: 0,
+            is_estimate: false,
+        }
+    }
+
+    /// Something that the user pays in dollars.
+    pub fn dollars(dollars: f64) -> Self {
+        let nanos = (dollars * 1e9 * Self::CREDITS_FOR_A_DOLLAR as f64).round() as u64;
+        Self {
+            in_dollars: nanos,
+            ..Self::credits(nanos)
+        }
+    }
+
+    /// What so many of them cost.
+    pub fn times(self, count: f64) -> Self {
+        let times = |nanos: u64| (nanos as f64 * count) as u64;
+        Self {
+            nanos: times(self.nanos),
+            in_dollars: times(self.in_dollars),
+            ..self
+        }
+    }
+
+    /// What this is more than `other`, or nothing.
+    pub fn saturating_sub(self, other: Self) -> Self {
+        Self {
+            nanos: self.nanos.saturating_sub(other.nanos),
+            in_dollars: self.in_dollars.saturating_sub(other.in_dollars),
+            ..self
+        }
+    }
+}
+
+impl Add for Cost {
+    type Output = Self;
+
+    fn add(self, more: Self) -> Self {
+        Self {
+            nanos: self.nanos + more.nanos,
+            in_dollars: self.in_dollars + more.in_dollars,
+            is_estimate: self.is_estimate || more.is_estimate,
+            ..self
+        }
+    }
+}
+
+/// There's only this one, and it has to stay like that: no earlier version could open a session with
+/// another one in it. That's why dollars are [counted in credits](Cost).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CostUnit {
@@ -252,7 +324,43 @@ pub enum CostUnit {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    #[test]
+    fn dollars_count_as_credits_and_stay_dollars() {
+        let of = |cost| Usage {
+            cost: Some(cost),
+            ..Usage::default()
+        };
+        let mut all = of(Cost::credits(2_500_000_000));
+        all += Usage::default();
+        all += of(Cost::dollars(0.42));
+        let sum = all.cost.unwrap();
+        assert_eq!(
+            (sum.nanos, sum.in_dollars),
+            (44_500_000_000, 42_000_000_000)
+        );
+        assert_eq!(
+            sum.saturating_sub(Cost::dollars(0.42)),
+            Cost::credits(2_500_000_000)
+        );
+        // The cheapest models cost far less than a billionth of a dollar for each token.
+        let token = Cost::dollars(0.028 / 1e6);
+        assert_eq!(token.times(1e6), Cost::dollars(0.028));
+
+        // Earlier versions only know the first two, and refuse any other unit.
+        let saved = serde_json::to_value(sum).unwrap();
+        let expected = json!({
+            "nanos": 44_500_000_000_u64,
+            "unit": "copilot_ai_credit",
+            "in_dollars": 42_000_000_000_u64,
+        });
+        assert_eq!(saved, expected);
+        let saved = serde_json::to_string(&Cost::credits(5)).unwrap();
+        assert_eq!(saved, r#"{"nanos":5,"unit":"copilot_ai_credit"}"#);
+    }
 
     #[test]
     fn a_native_reply_survives_storage_byte_for_byte() {

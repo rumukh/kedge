@@ -183,17 +183,12 @@ fn keeping(memory: &Memory) -> Option<Keeping> {
     let (info, prices) = models.min_by_key(|(info, _)| Some(&info.id) != next.as_ref())?;
     let longest = ModelChoice::new(info, None, None).context_limit();
     let tokens = TOKENS.min(longest) / 10_000 * 10_000;
-    let cost = |nanos: u64| {
-        show::cost(Cost {
-            nanos: nanos * tokens,
-            ..prices.found
-        })
-    };
+    let cost = |price: Cost| show::cost(price.times(tokens as f64));
     Some(Keeping {
         model: info.name.clone(),
         tokens,
-        cost: cost(prices.found.nanos),
-        saved: cost(prices.forgotten.nanos.saturating_sub(prices.found.nanos)),
+        cost: cost(prices.found),
+        saved: cost(prices.forgotten.saturating_sub(prices.found)),
     })
 }
 

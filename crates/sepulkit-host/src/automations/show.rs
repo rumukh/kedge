@@ -1,6 +1,7 @@
 //! Automations the way clients see them: AHP's `ahp-automations://` and `ahp-automation-run:`.
 
 use std::{
+    ops::Bound,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant},
@@ -21,7 +22,7 @@ use ahp_types::{
     },
 };
 use jiff::{Timestamp, ToSpan as _};
-use sepulkit_core::message::{Cost, CostUnit};
+use sepulkit_core::message::Cost;
 use sepulkit_link::{
     automations::{AUTOMATIONS, EntryExtra, LeftOut, LostSession, RunExtra},
     extension::{self, to_meta},
@@ -232,13 +233,7 @@ fn entry(it: &Automation, all: &[Automation], now: Timestamp) -> AutomationEntry
     });
     let today = plan.map(|plan| plan.day(now));
     let month = today.and_then(|today| today.checked_sub(MONTH.days()).ok());
-    let of_month = month.map_or(0, |start| {
-        let days = it.costs.iter().filter(|(day, _)| **day > start);
-        days.map(|(_, cost)| cost).sum()
-    });
-    let mut estimated = it.estimated.iter();
-    let is_estimate = month.is_some_and(|start| estimated.any(|day| *day > start));
-    let is_estimate_today = today.is_some_and(|today| it.estimated.contains(&today));
+    let of_month = month.map(|start| it.cost_of((Bound::Excluded(start), Bound::Unbounded)));
     // If it goes on in a session of the user, that's where this is.
     let runs = Some(it.as_runs()).filter(|runs| runs.kind != Kind::Over);
     let said = runs.and_then(|runs| runs.allow_all.next());
@@ -262,8 +257,8 @@ fn entry(it: &Automation, all: &[Automation], now: Timestamp) -> AutomationEntry
             problem: it.problem.clone(),
             looked_at: it.looked.map(time),
             left_out,
-            cost_of_day: cost(it.cost_of_day(now), is_estimate_today),
-            cost_of_month: cost(of_month, is_estimate),
+            cost_of_day: cost(it.cost_today(now)),
+            cost_of_month: of_month.and_then(cost),
             is_at_limit: it.is_held_up(now),
             paid_by: payer.map(|it| it.definition.title.clone()),
             only_time: it.only_time.map(time),
@@ -323,7 +318,7 @@ fn summary(it: &Automation, run: &Run) -> AutomationRunSummary {
         primary_session: session,
         meta: to_meta(&RunExtra {
             turn: run.prompt.to_string(),
-            cost: cost(run.cost, run.is_estimate),
+            cost: cost(run.price()),
             said: ended.map(|it| it.said.clone()).unwrap_or_default(),
             is_quiet: ended.is_some_and(|it| it.is_quiet),
             waits: run.waits,
@@ -378,13 +373,9 @@ fn lifecycle(run: &Run) -> AutomationRunLifecycle {
     }
 }
 
-fn cost(nanos: u64, is_estimate: bool) -> Option<extension::Cost> {
-    let cost = Cost {
-        nanos,
-        unit: CostUnit::CopilotAiCredit,
-        is_estimate,
-    };
-    (nanos > 0).then(|| show::cost(cost))
+/// `None` if that's nothing.
+fn cost(cost: Cost) -> Option<extension::Cost> {
+    (cost.nanos > 0).then(|| show::cost(cost))
 }
 
 fn time(at: Timestamp) -> String {

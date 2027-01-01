@@ -7,12 +7,7 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
-use sepulkit_core::{
-    agent::TurnHead,
-    id::SessionId,
-    message::{Cost as Price, CostUnit},
-    time::Timestamp,
-};
+use sepulkit_core::{agent::TurnHead, id::SessionId, message::Cost as Price, time::Timestamp};
 use sepulkit_extensions::Cost;
 use sepulkit_link::files;
 use sepulkit_store::{Listed, Store, StoreError};
@@ -137,8 +132,7 @@ fn read(store: &Store, session: &Listed, since: Timestamp) -> Result<Known, Stor
     })
 }
 
+/// With a hundred of them for each dollar, if that's how it was paid.
 fn credits(price: Price) -> f64 {
-    match price.unit {
-        CostUnit::CopilotAiCredit => price.nanos as f64 / 1e9,
-    }
+    price.nanos as f64 / 1e9
 }

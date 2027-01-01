@@ -17,8 +17,8 @@ use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
 use sepulkit_core::{
     message::{
-        AssistantMessage, AssistantPart, Author, Cost, CostUnit, Message, NativeReply, Part,
-        StopReason, ToolCall, Usage,
+        AssistantMessage, AssistantPart, Author, Cost, Message, NativeReply, Part, StopReason,
+        ToolCall, Usage,
     },
     model::{
         CachePrices, MakeWay, ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest,
@@ -220,15 +220,10 @@ impl ModelProvider for ScriptedModel {
             output: 2.0,
         };
         let forgets = self.log.with_file_name(SHORT_CACHE).exists();
-        let of_token = |nanos| Cost {
-            nanos,
-            unit: CostUnit::CopilotAiCredit,
-            is_estimate: false,
-        };
         let has_prices = self.log.with_file_name(CACHE_PRICES).exists();
-        let cache_prices = has_prices.then(|| CachePrices {
-            found: of_token(20_000),
-            forgotten: of_token(800_000),
+        let cache_prices = has_prices.then_some(CachePrices {
+            found: Cost::credits(20_000),
+            forgotten: Cost::credits(800_000),
         });
         let model = |id: &str, name: &str, efforts: &[&str], price_step| ModelInfo {
             id: id.into(),
@@ -246,7 +241,7 @@ impl ModelProvider for ScriptedModel {
             cache_minutes_from_start: None,
             cache_renews: true,
             short_cache_minutes: Some(if forgets { 1 } else { 5 }),
-            new_effort_price: (!efforts.is_empty()).then_some(of_token(1_000)),
+            new_effort_price: (!efforts.is_empty()).then_some(Cost::credits(1_000)),
             cache_prices,
         };
         let mut models = vec![
@@ -369,9 +364,8 @@ fn make_way(
                 cache_read: tokens - 100,
                 output: 5,
                 cost: Some(Cost {
-                    nanos: 10_000_000,
-                    unit: CostUnit::CopilotAiCredit,
                     is_estimate: true,
+                    ..Cost::credits(10_000_000)
                 }),
                 ..Usage::default()
             }),
@@ -482,14 +476,10 @@ fn write(
                 input: step.tokens,
                 cache_read: step.tokens - 100,
                 output: 10,
-                cost: Some(Cost {
-                    nanos: match step.credits {
-                        0 => 20_000_000,
-                        credits => credits * 1_000_000_000,
-                    },
-                    unit: CostUnit::CopilotAiCredit,
-                    is_estimate: false,
-                }),
+                cost: Some(Cost::credits(match step.credits {
+                    0 => 20_000_000,
+                    credits => credits * 1_000_000_000,
+                })),
                 ..Usage::default()
             }),
         }))));

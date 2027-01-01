@@ -431,19 +431,13 @@ mod models {
 
 #[cfg(test)]
 mod tests {
-    use sepulkit_core::message::CostUnit;
-
     use super::*;
 
     #[test]
     fn the_host_remembers_across_starts() {
         let folder = tempfile::tempdir().unwrap();
         let trusted = real_path(folder.path()).unwrap();
-        let price = Cost {
-            nanos: 400_000,
-            unit: CostUnit::CopilotAiCredit,
-            is_estimate: false,
-        };
+        let price = Cost::credits(400_000);
         let model = ModelInfo {
             id: "m".into(),
             name: "M".into(),

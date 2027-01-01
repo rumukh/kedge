@@ -28,7 +28,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use sepulkit_core::{
     blob::{BlobId, Blobs},
-    message::{AssistantMessage, Author, Cost, CostUnit, Message, Part, UserMessage},
+    message::{AssistantMessage, Author, Cost, Message, Part, UserMessage},
     model::{
         Asked, CachePrices, Expected, MakeWay, ModelError, ModelErrorKind, ModelInfo,
         ModelProvider, ModelRequest, PriceStep, ReplyEvent, ReplyStream,
@@ -76,11 +76,7 @@ impl TestAccess {
 
 /// The price of a token that costs this many credits for a million of them.
 fn credits(count: u64) -> Cost {
-    Cost {
-        nanos: count * 1_000,
-        unit: CostUnit::CopilotAiCredit,
-        is_estimate: false,
-    }
+    Cost::credits(count * 1_000)
 }
 
 fn model_id(api: Api) -> &'static str {

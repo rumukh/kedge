@@ -27,8 +27,8 @@ use sepulkit_core::{
     blob::BlobId,
     id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
     message::{
-        AssistantMessage, AssistantPart, Author, Cost, CostUnit, Message, NativeReply, Part,
-        Picture, StopReason, ToolCall, Usage, UserMessage,
+        AssistantMessage, AssistantPart, Author, Cost, Message, NativeReply, Part, Picture,
+        StopReason, ToolCall, Usage, UserMessage,
     },
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
@@ -225,9 +225,8 @@ impl Player {
                 cache_write: 50,
                 output: 70,
                 cost: Some(Cost {
-                    nanos: 5,
-                    unit: CostUnit::CopilotAiCredit,
                     is_estimate,
+                    ..Cost::credits(5)
                 }),
             }),
         };
@@ -493,11 +492,7 @@ fn write_everything(folder: &Path) -> Vec<String> {
         usage: Usage {
             input: 300,
             output: 20,
-            cost: Some(Cost {
-                nanos: 7,
-                unit: CostUnit::CopilotAiCredit,
-                is_estimate: false,
-            }),
+            cost: Some(Cost::credits(7)),
             ..Usage::default()
         },
     });
