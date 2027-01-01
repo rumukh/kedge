@@ -152,9 +152,9 @@ impl Checkout {
             Stdio::piped()
         };
         git.args(arguments).stdin(stdin);
-        git.stdout(Stdio::piped()).stderr(Stdio::null());
+        git.stdout(Stdio::piped()).stderr(Stdio::piped());
         system::stay_in_background(&mut git);
-        let (given, output) = {
+        let (given, output, complaints) = {
             let mut looking = self.stop.looking();
             if looking.has_to_stop {
                 return Err(Problem::Stopped);
@@ -162,24 +162,28 @@ impl Checkout {
             let mut child = git.spawn().map_err(|problem| failed(&problem))?;
             let family = Family::of(&child);
             system::take_it_easy(&child);
-            let pipes = (child.stdin.take(), child.stdout.take());
+            let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
             looking.git = Some(Running { child, family });
             pipes
         };
-        let has_read = thread::scope(|scope| {
+        let (has_read, why) = thread::scope(|scope| {
             if let Some(mut given) = given {
                 // It may answer before it has heard everything.
                 scope.spawn(move || _ = given.write_all(input));
             }
+            let why = scope.spawn(|| complaints.map(first_complaint).unwrap_or_default());
             // Dropping its output ends it, if nobody wants to know the rest.
-            output.map_or(Ok(()), |mut output| read(&mut output))
+            let has_read = output.map_or(Ok(()), |mut output| read(&mut output));
+            (has_read, why.join().unwrap_or_default())
         });
         let running = self.stop.looking().git.take();
         let ended = running.map(|mut running| running.child.wait());
         self.stop.check()?;
         match (has_read, ended) {
             (Err(problem), _) | (_, Some(Err(problem))) => Err(failed(&problem)),
-            (_, Some(Ok(status))) if !status.success() => Err(failed(&status)),
+            (_, Some(Ok(status))) if !status.success() => {
+                Err(failed(&format_args!("{status}: {why}")))
+            }
             (Ok(()), _) => Ok(()),
         }
     }
@@ -241,6 +245,16 @@ impl Checkout {
         let answer = self.ask_for_names(&["ls-files", "-z"])?;
         Ok(names(&answer).map(str::to_owned).collect())
     }
+}
+
+/// The first line of what Git says about its problem, for the log. It goes on until Git is done, or else Git would wait.
+fn first_complaint(mut from: impl Read) -> String {
+    const LONGEST: u64 = 2_000;
+    let mut text = Vec::new();
+    let _ = from.by_ref().take(LONGEST).read_to_end(&mut text);
+    let _ = io::copy(&mut from, &mut io::sink());
+    let text = String::from_utf8_lossy(&text);
+    text.lines().next().unwrap_or_default().into()
 }
 
 /// `None` if that's not possible at the moment.
