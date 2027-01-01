@@ -826,9 +826,12 @@ pub(crate) fn read_turn(db: &Connection, id: PromptId) -> Result<Option<Turn>, S
     Ok(Turn::from_entries(id, entries))
 }
 
-pub(crate) fn read_call(db: &Connection, id: ExecutionId) -> Result<Option<CallEnded>, StoreError> {
+pub(crate) fn read_call(
+    db: &Connection,
+    id: ExecutionId,
+) -> Result<Option<(Timestamp, CallEnded)>, StoreError> {
     let mut statement = db.prepare_cached(
-        "SELECT log.kind, log.body, log.bulk FROM calls
+        "SELECT log.kind, log.body, log.bulk, log.at FROM calls
          JOIN log ON log.seq = calls.seq WHERE calls.id = ?1",
     )?;
     let mut rows = statement.query([id.to_string()])?;
@@ -837,7 +840,7 @@ pub(crate) fn read_call(db: &Connection, id: ExecutionId) -> Result<Option<CallE
     };
     let bulk = row.get_ref(2)?.as_str_or_null()?;
     match from_row(text(row, 0)?, text(row, 1)?, bulk) {
-        Ok(Some(Record::CallEnded(ended))) => Ok(Some(ended)),
+        Ok(Some(Record::CallEnded(ended))) => Ok(Some((timestamp(row, 3)?, ended))),
         Ok(_) => Ok(None),
         Err(error) => Err(StoreError::Damaged(format!(
             "a result can't be read: {error}"
@@ -945,6 +948,32 @@ fn newest_call_heads(
         }
     }
     Ok(heads)
+}
+
+/// See [`Reader::said`](crate::Reader::said).
+pub(crate) fn read_said(
+    db: &Connection,
+    after: i64,
+    most: usize,
+) -> Result<Vec<(i64, Entry)>, StoreError> {
+    let mut statement = db.prepare_cached(
+        "SELECT seq, at, kind, body FROM log
+         WHERE seq > ?1 AND (
+             kind IN ('turn_started', 'replied', 'cut_short')
+             OR kind = 'call_ended' AND instr(body, '\"end\":\"denied\"') > 0
+         ) ORDER BY seq",
+    )?;
+    let mut rows = statement.query([after])?;
+    let mut entries = Vec::new();
+    while entries.len() < most
+        && let Some(row) = rows.next()?
+    {
+        if let Ok(Some(record)) = from_row(text(row, 2)?, text(row, 3)?, None) {
+            let at = timestamp(row, 1)?;
+            entries.push((row.get(0)?, Entry { at, record }));
+        }
+    }
+    Ok(entries)
 }
 
 /// The oldest first. Leaves out those that only a newer version understands.

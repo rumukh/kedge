@@ -6,6 +6,7 @@ use sepulkit_core::{
     agent::{CallEnded, Entry, Turn, TurnHead},
     id::{ExecutionId, PromptId},
     message::Cost,
+    time::Timestamp,
 };
 use serde_json::Value;
 
@@ -13,7 +14,7 @@ use crate::{
     Branch, CallHead, SessionInfo, Since, Spent, StoreError,
     file::{
         SessionFile, read_branches, read_call, read_call_heads, read_cost, read_heads, read_info,
-        read_kept, read_turn,
+        read_kept, read_said, read_turn,
     },
     import::since,
 };
@@ -101,6 +102,21 @@ impl Reader {
 
     /// Everything a call has returned. `None` if it hasn't ended.
     pub fn call(&self, id: ExecutionId) -> Result<Option<CallEnded>, StoreError> {
+        Ok(self.end_of_call(id)?.map(|(_, ended)| ended))
+    }
+
+    /// The same, and when that was.
+    pub fn end_of_call(
+        &self,
+        id: ExecutionId,
+    ) -> Result<Option<(Timestamp, CallEnded)>, StoreError> {
         read_call(self.0.db(), id)
+    }
+
+    /// The next records after this one in which somebody has said something, with their numbers: the
+    /// starts of turns, replies, and calls that the user didn't allow. Records that can't be read are left
+    /// out.
+    pub fn said(&self, after: i64, most: usize) -> Result<Vec<(i64, Entry)>, StoreError> {
+        read_said(self.0.db(), after, most)
     }
 }

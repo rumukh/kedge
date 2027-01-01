@@ -4,8 +4,8 @@ use std::{fs, path::Path, sync::Arc, time::Duration};
 
 use sepulkit_core::{
     agent::{
-        Action, CallEnd, CallState, Delivery, Event, Input, Item, Limits, ModelChoice, Output,
-        Prompt, Refusal, Setup, Status, Taken, TurnEnd, Work,
+        Action, CallEnd, CallState, Decision, Delivery, Event, Input, Item, Limits, ModelChoice,
+        Output, Prompt, Record, Refusal, Setup, Status, Taken, TurnEnd, Work,
     },
     id::{GrantId, PromptId, RequestId, SessionId},
     message::{
@@ -157,6 +157,72 @@ fn end(session: &mut Session, work: &Work, text: &str) -> Output {
     };
     let call = work.call;
     session.handle(NOW, Input::Ran { call, outcome }).unwrap()
+}
+
+/// Nobody has to read the outputs of all calls for that.
+#[test]
+fn what_was_said_is_read_from_any_place_on() {
+    let folder = temporary_folder();
+    let store = open(folder.path());
+    let mut session = create(&store, 1);
+    let output = session.handle(NOW, prompt(1, "Tidy up.")).unwrap();
+    let mut parts = say("First I look around.");
+    parts.push(shell(r#"{"command":"ls"}"#));
+    let output = answer(&mut session, the_request(&output).0, parts);
+    let listing = start(&mut session, &output);
+    let output = end(&mut session, &listing, "a\nb");
+    let mut parts = say("Now I delete a.");
+    parts.push(shell(r#"{"command":"rm a"}"#));
+    let output = answer(&mut session, the_request(&output).0, parts);
+    let call = the_call(&output).call;
+    let check = Ok(CallCheck {
+        title: "Delete a".into(),
+        read_only: false,
+        needs_approval: Some("It can't be undone.".into()),
+        details: Default::default(),
+    });
+    session.handle(NOW, Input::Checked { call, check }).unwrap();
+    let message = Some("Rather move it.".into());
+    let decision = Decision::Deny { message };
+    let later = NOW + Duration::from_secs(60);
+    let deny = Input::Decide { call, decision };
+    let output = session.handle(later, deny).unwrap();
+    answer(&mut session, the_request(&output).0, say("It's moved."));
+
+    let reader = store.read(session_id(1)).unwrap();
+    let read = |after, most| {
+        let said = reader.said(after, most).unwrap();
+        let texts = said.into_iter().map(|(number, entry)| {
+            let text = match entry.record {
+                Record::TurnStarted { message, .. } => format!("{:?}", message.parts),
+                Record::Replied { reply, .. } => format!("{:?}", reply.parts[0]),
+                Record::CallEnded(ended) => {
+                    assert_eq!(
+                        reader.end_of_call(call).unwrap(),
+                        Some((later, ended.clone()))
+                    );
+                    ended.objection().unwrap().to_owned()
+                }
+                record => panic!("{record:?}"),
+            };
+            (number, text)
+        });
+        texts.collect::<Vec<_>>()
+    };
+    let all = read(0, 100);
+    let texts: Vec<&str> = all.iter().map(|(_, text)| &**text).collect();
+    let expected = [
+        r#"[Text("Tidy up.")]"#,
+        r#"Text("First I look around.")"#,
+        r#"Text("Now I delete a.")"#,
+        "Rather move it.",
+        r#"Text("It's moved.")"#,
+    ];
+    assert_eq!(texts, expected);
+    for (place, (number, _)) in all.iter().enumerate() {
+        assert_eq!(read(*number, 100), all[place + 1..]);
+        assert_eq!(read(number - 1, 1), [all[place].clone()]);
+    }
 }
 
 /// The sum of what's known and an estimate is an estimate.
