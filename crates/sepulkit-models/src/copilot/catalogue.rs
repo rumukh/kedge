@@ -289,7 +289,10 @@ impl Candidate {
         };
         let has_cache_options = has_cache_options(&self.info.id);
         Ok(Model {
+            name_there: self.info.id.clone(),
+            origin: None,
             endpoint: Endpoint::new(api, &endpoint.base_url, headers, secrets)?,
+            system_role: "developer",
             adaptive_thinking: adaptive_thinking.is_some_and(|support| support != "unsupported"),
             can_change_effort: can_change_effort(&self.info.id),
             has_cache_options,

@@ -146,11 +146,11 @@ pub enum AssistantPart {
 
 /// The reply exactly as the server sent it.
 ///
-/// Every model with the same API gets `body` back unchanged. A model with another API gets the
-/// text and the tool calls from [`AssistantMessage::parts`] instead.
+/// Every model with the same `api` gets `body` back unchanged. All others get the text and the tool calls
+/// from [`AssistantMessage::parts`] instead.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NativeReply {
-    /// The provider's name for the API, for example `anthropic-messages`.
+    /// Who can read it. Only its provider knows what that means, for example `anthropic-messages`.
     pub api: String,
     pub body: Arc<RawValue>,
 }

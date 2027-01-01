@@ -32,7 +32,17 @@ pub trait Access: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct Model {
     pub info: ModelInfo,
+    /// What its server calls it. Its [ID](ModelInfo::id) can have more in it, such as where it's from.
+    pub name_there: String,
+    /// Whose thoughts it can read, beside its own. They're sealed, so no other company can, and sometimes
+    /// not even another model of the same one. `None` stands for Copilot.
+    ///
+    /// It's stored with every reply, so for the same model, it must never change.
+    pub origin: Option<String>,
     pub endpoint: Endpoint,
+    /// In which role it gets the system prompt over [`Api::Responses`]. OpenAI wants `developer`. Some others
+    /// don't know that one, and the model never sees what it says.
+    pub system_role: &'static str,
     /// A Claude model that decides by itself how much to think. The effort only guides it.
     pub adaptive_thinking: bool,
     /// What counts if a request says no effort.
@@ -53,6 +63,19 @@ pub struct Model {
     /// What a token costs that the server has to put into its cache, but only
     /// [for a short time](ModelInfo::short_cache_minutes).
     pub short_cache_price: Option<Cost>,
+}
+
+impl Model {
+    /// What its replies are marked with, see
+    /// [`NativeReply::api`](sepulkit_core::message::NativeReply::api). It gets those back exactly as they
+    /// came that have the same mark.
+    pub(crate) fn mark(&self) -> String {
+        let api = self.endpoint.api.name();
+        match &self.origin {
+            None => api.into(),
+            Some(origin) => format!("{api}@{origin}"),
+        }
+    }
 }
 
 /// Where a model is and what has to be sent with every request, including the credential.

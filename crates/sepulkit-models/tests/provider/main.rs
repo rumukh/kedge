@@ -51,6 +51,8 @@ struct TestAccess {
     has_prices: bool,
     price_step: Option<PriceStep>,
     max_request_bytes: Option<u64>,
+    /// Where the models are from if that's not Copilot.
+    origin: Option<&'static str>,
 }
 
 impl TestAccess {
@@ -70,7 +72,14 @@ impl TestAccess {
             has_prices: false,
             price_step: None,
             max_request_bytes: None,
+            origin: None,
         }
+    }
+
+    fn id(&self, api: Api) -> String {
+        let name = model_id(api);
+        self.origin
+            .map_or(name.into(), |origin| format!("{origin}/{name}"))
     }
 }
 
@@ -103,7 +112,7 @@ impl Access for TestAccess {
             ];
             Arc::new(Model {
                 info: ModelInfo {
-                    id: model_id(api).into(),
+                    id: self.id(api),
                     name: "Test".into(),
                     vendor: "Test".into(),
                     max_input_tokens: 100_000,
@@ -123,7 +132,10 @@ impl Access for TestAccess {
                         forgotten: credits(20),
                     }),
                 },
+                name_there: model_id(api).into(),
+                origin: self.origin.map(str::to_owned),
                 endpoint: Endpoint::new(api, &self.url, headers, vec![token.into()]).unwrap(),
+                system_role: self.origin.map_or("developer", |_| "system"),
                 adaptive_thinking: true,
                 default_effort: Some("medium".into()),
                 can_change_effort: !self.is_old,
