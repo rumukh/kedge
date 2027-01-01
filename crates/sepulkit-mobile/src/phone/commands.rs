@@ -8,7 +8,6 @@ use sepulkit_link::{
     client::Failure,
     extensions::{CommandDone, Confirmation, RUN_COMMAND, RunCommand, confirmation, quoted},
 };
-use sepulkit_panels::door::Door;
 use sepulkit_transcript::safe;
 use uuid::Uuid;
 
@@ -60,11 +59,10 @@ impl Core {
             let text = "This device isn't paired any more.".into();
             return self.tell(Show::Problem { text });
         };
-        // Unlike a prompt, it doesn't wait for a connection. By then, nobody would expect it any more.
         if let Some(text) = host.refusal(Instant::now()) {
             return self.give_back(&command, text);
         }
-        let door = Door::new(host.link.clone());
+        let link = host.link.clone();
         let request = RunCommand {
             id: Uuid::new_v4(),
             channel: command.session.session.clone(),
@@ -73,7 +71,13 @@ impl Core {
             text: command.text.clone(),
             confirmed,
         };
-        let work = async move { door.ask::<CommandDone>(RUN_COMMAND, &request).await };
+        // Unlike a prompt, it doesn't wait for a connection. By then, nobody would expect it any more.
+        let work = async move {
+            let done = link.request_now(RUN_COMMAND, &request).await;
+            // Whatever has changed because of it comes first.
+            link.arrived().await;
+            done
+        };
         self.begin(work, |core, done| core.has_run(command, done));
     }
 
