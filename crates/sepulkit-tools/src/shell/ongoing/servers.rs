@@ -8,6 +8,7 @@
 #[cfg(windows)]
 use std::path::Path;
 use std::{
+    collections::BTreeMap,
     mem,
     sync::{
         Arc, MutexGuard, PoisonError, Weak,
@@ -31,8 +32,9 @@ const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 5_000
 /// But never more often than this.
 const SHORTEST_PAUSE: Duration = Duration::from_millis(50);
 
-/// So much processor time within a [pause](PAUSE) doesn't count as work. Every server does a little all the time.
-const IDLE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 100 });
+/// So much processor time within a [pause](PAUSE) doesn't count as work. Every server does a little all the time, and
+/// Windows counts in ticks of 16 ms.
+const IDLE: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 100 });
 
 /// If none of them has been at work for this long, none is in the middle of anything. Parts of a build can wait
 /// for others, but those are at work then.
@@ -54,9 +56,12 @@ pub struct Servers {
     kept: Vec<Kept>,
     /// When one of them has last been at work.
     at_work: Option<Instant>,
-    /// How much processor time all of them have used since this host looks after them.
-    used: Duration,
+    used: Used,
 }
+
+/// How much processor time they have used since this host looks after them. What one command has left can be several
+/// servers, and only all of them together are measured. So this is for each such group of names.
+pub type Used = BTreeMap<Vec<&'static str>, Duration>;
 
 /// What another host has to know about them. It can be another version, so this may only grow.
 #[derive(Serialize, Deserialize)]
@@ -70,6 +75,8 @@ struct Package {
 
 struct Kept {
     left: Left,
+    /// What the servers in there are called, each once.
+    names: Vec<&'static str>,
     session: SessionId,
     /// Until when it has to end. `None` as long as it may stay.
     leaves: Option<Instant>,
@@ -154,6 +161,7 @@ impl Ongoing {
         servers.at_work = Some(now);
         servers.kept.push(Kept {
             left,
+            names: Vec::new(),
             session,
             leaves: None,
             used,
@@ -232,10 +240,9 @@ impl Ongoing {
         }
     }
 
-    /// How much processor time all of them have used so far. Most of the work of a build is done in there, and
-    /// nobody can always tell for whom it is.
-    pub(super) fn used_by_servers(&self) -> Duration {
-        self.servers().used
+    /// Most of the work of a build is done in there, and nobody can always tell for whom it is.
+    pub(super) fn used_by_servers(&self) -> Used {
+        self.servers().used.clone()
     }
 
     /// Ends what servers have started for this command, because it's over. Nobody has to wait for that. If somebody
@@ -254,10 +261,12 @@ impl Ongoing {
             kept.for_each(|kept| kept.left.end_work_for(&overview, &call));
             servers.look(&about);
             // It may have waited for a server that doesn't answer any more. The next one shouldn't.
+            let work = command.work();
             servers.kept.retain(|kept| {
                 end != End::TimedOut
                     || kept.session != command.session
                     || kept.at_work < command.since
+                    || !work.may_ask(&kept.names)
                     || kept.left.is_at_work(&overview, &about)
             });
         }
@@ -292,8 +301,13 @@ impl Servers {
             return;
         }
         let (now, overview) = (Instant::now(), Overview::now());
-        let is_there = |kept: &mut Kept| !kept.left.servers(&overview, about).is_empty();
-        self.kept.retain_mut(is_there);
+        self.kept.retain_mut(|kept| {
+            let servers = kept.left.servers(&overview, about);
+            kept.names = servers.iter().map(|server| server.name).collect();
+            kept.names.sort_unstable();
+            kept.names.dedup();
+            !servers.is_empty()
+        });
         for kept in &mut self.kept {
             let used = kept.left.used(&overview);
             let more = used.saturating_sub(kept.used);
@@ -304,7 +318,7 @@ impl Servers {
                 // That says nothing yet.
                 continue;
             }
-            self.used += more;
+            *self.used.entry(kept.names.clone()).or_default() += more;
             (kept.used, kept.measured) = (used, now);
         }
         let is_quiet = self.at_work.is_none_or(|at| now - at >= QUIET);

@@ -14,10 +14,11 @@ use sepulkit_instructions::UserFolders;
 use sepulkit_link::place::Place;
 use sepulkit_supervisor::run::own_folder;
 use sepulkit_tests::{
-    COPILOT, FORGET, FakeAccount, FakeSearch, Flavour, KEEP_CONTENT, LINGER, PATIENCE, REAL_TOOLS,
-    RETRIES, SILENCE, allocated, hosts, leaks::Leak, needs_a_folder, script::ScriptedModel, tools,
+    COPILOT, FORGET, FakeAccount, FakeSearch, Flavour, KEEP_CONTENT, LINGER, OVERTIME, PATIENCE,
+    REAL_TOOLS, RETRIES, SHORT_LIMIT, SILENCE, allocated, hosts, leaks::Leak, needs_a_folder,
+    script::ScriptedModel, tools,
 };
-use sepulkit_tools::Tools;
+use sepulkit_tools::{Tools, keep_limits_up_to};
 
 fn number(name: &str) -> Option<u32> {
     let number = std::env::var(name).ok()?;
@@ -85,6 +86,10 @@ fn main() -> ExitCode {
     if Flavour::own() == Flavour::TakesNoCommands {
         block_the_way();
     }
+    // It takes over commands long before it has its own tools.
+    duration(SHORT_LIMIT)
+        .into_iter()
+        .for_each(keep_limits_up_to);
     let stay_in_background = hosts::stay_in_background();
     sepulkit_host::main_with_check(check, |place, _| {
         stay_in_background();
@@ -171,6 +176,7 @@ fn main() -> ExitCode {
             patience: duration(PATIENCE).unwrap_or(sepulkit_host::PATIENCE),
             forget: duration(FORGET).unwrap_or(sepulkit_host::FORGET),
             silence: duration(SILENCE).unwrap_or(sepulkit_host::SILENCE),
+            overtime: duration(OVERTIME).unwrap_or(sepulkit_host::OVERTIME),
             keep_content: duration(KEEP_CONTENT).unwrap_or(sepulkit_host::KEEP_CONTENT),
         })
     })

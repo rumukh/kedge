@@ -101,7 +101,7 @@ impl Left {
 
     /// How much processor time all of it has used so far.
     pub fn used(&self, _: &Overview) -> Duration {
-        self.jobs.iter().map(Job::used).sum()
+        self.jobs.iter().map(|job| job.effort().time).sum()
     }
 
     fn processes(&self) -> impl Iterator<Item = OwnedHandle> {
@@ -170,6 +170,15 @@ impl Drop for Left {
 
 pub fn is_server(process: &OwnedHandle) -> bool {
     what_is(process).is_some()
+}
+
+/// The servers that may be at work for this process.
+pub fn asks(process: &OwnedHandle) -> &'static [&'static str] {
+    let program = path(process).unwrap_or_default();
+    match known::asks(&program) {
+        all if all.is_empty() || is_server(process) => &[],
+        all => all,
+    }
 }
 
 fn what_is(process: &OwnedHandle) -> Option<&'static str> {

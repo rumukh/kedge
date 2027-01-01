@@ -132,9 +132,9 @@ pub enum Input {
         call: ExecutionId,
         outcome: ToolOutcome,
     },
-    /// A [task](crate::tool::Background::Task) has done hardly anything for a long time. It may hang, or
-    /// it never comes to an end, so the agent has to look. This only counts once: from then on, it
-    /// doesn't wait for the task any more.
+    /// A [task](crate::tool::Background::Task) has done hardly anything for a long time, or it goes on for
+    /// much longer than it should. It may hang, or it never comes to an end, so the agent has to look. This
+    /// only counts once: from then on, it doesn't wait for the task any more.
     BackgroundSilent {
         call: ExecutionId,
         /// What the agent gets to know.

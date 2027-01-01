@@ -159,6 +159,11 @@ impl Output {
         self.last.elapsed()
     }
 
+    /// The same. `None` if it has never said anything.
+    pub fn last_came(&self) -> Option<Duration> {
+        (!self.recent.is_empty()).then(|| self.silence())
+    }
+
     /// The latest of it, up to [`RECENT`] bytes. A progress bar that starts its line again gets a new
     /// line instead.
     pub fn latest(&self, most: usize) -> String {

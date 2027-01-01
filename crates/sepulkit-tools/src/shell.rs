@@ -54,8 +54,8 @@ mod output;
 mod own_programs;
 mod places;
 pub use commands::Commands;
-use ongoing::Watched;
-pub use ongoing::{Held, Look, Offered, Ongoing};
+pub use ongoing::{Held, Look, Offered, Ongoing, keep_limits_up_to};
+use ongoing::{SHORT_LIMIT, Watched};
 use output::{Collected, Output};
 pub use own_programs::OwnPrograms;
 
@@ -273,8 +273,10 @@ impl Shell {
                         "timeout": {
                             "type": "integer",
                             "description": format!(
-                                "Seconds until the command is stopped. {} if left out, and no limit \
-                                 with `background`. It doesn't count for a `server`.",
+                                "Seconds until the command is stopped. One that's still at work by then goes \
+                                 on in the background instead, if this is at least {}. {} if left out, and \
+                                 no limit with `background`. It doesn't count for a `server`.",
+                                SHORT_LIMIT.as_secs(),
                                 DEFAULT_LIMIT.as_secs()
                             ),
                         },
@@ -334,9 +336,10 @@ impl Shell {
         let mut output = Vec::new();
         let watch = Watch {
             limit: &Limit::new(Some(LONGEST_TRY)),
+            goes_on: None,
             stop: &stop,
             output: &mut |bytes| output.extend_from_slice(bytes.unwrap_or_default()),
-            used: &|_| {},
+            effort: &|_, _| {},
             interests: None,
             talk: None,
             stays: None,
@@ -549,10 +552,11 @@ impl Shell {
             Background::Server => "It stays until somebody stops it.".into(),
         };
         let place = command.output().place();
+        let (so_it_goes, to_stop) = command.how_it_goes_on();
         // The description of the tool promises that they do, and that's right for all other commands.
         let text = format!(
-            "{}It goes on in the background. Its folder and variables don't carry over. {about}\n\
-             To stop it: sepulkit running --stop {id}\n{place}",
+            "{}{so_it_goes} Its folder and variables don't carry over. {about}\n\
+             {to_stop}: sepulkit running --stop {id}\n{place}",
             with_line_end(so_far.text)
         );
         ToolOutcome {
@@ -982,7 +986,7 @@ impl Call {
         notes += ran.about_shell.unwrap_or_default();
         let meaning = ran.meaning(&self.command, &collected.text);
         let inside = ran.inside(meaning, took, &collected, command);
-        notes += &ran.how_it_ended(meaning, inside.but, command.limit.get());
+        notes += &ran.how_it_ended(meaning, inside.but, command);
         let mut details = ran.details(meaning, took, &collected, &inside.checks);
         let folder = state.folder.as_ref().unwrap_or(&self.session_folder);
         details["folder"] = json!(folder.to_string_lossy());
@@ -1044,6 +1048,9 @@ fn go_on(command: Arc<Watched>, paused: Paused) {
     }
 }
 
+/// Nobody can see what happens in a container, in WSL or on another computer.
+const ELSEWHERE: &str = "If it was only waiting for something elsewhere, that may still go on.";
+
 const NO_FOLDER: &str =
     "The command didn't run, because its folder doesn't exist or can't be entered";
 
@@ -1076,18 +1083,31 @@ fn end_of(command: &Watched, over: Over) -> ToolOutcome {
             let but = but.unwrap_or_default();
             format!("has ended after {after} with exit code {code}{but}")
         }
-        End::TimedOut => {
-            let limit = command.limit.get().unwrap_or(took);
-            format!("was stopped after its limit of {} s", limit.as_secs_f64())
-        }
+        End::TimedOut => format!(
+            "was stopped after its limit of {} s",
+            command.expected_seconds()
+        ),
         // The agent hears why from somebody who knows that.
         End::Stopped => format!("was stopped after {after}"),
     };
+    let why = || {
+        if let Some(waited) = command.waited_in_vain() {
+            return Some(format!("{waited}\n"));
+        }
+        command
+            .why_stopped()
+            .map(|why| match command.did_nothing() {
+                true => format!("{why} {ELSEWHERE}\n"),
+                false => format!("{why}\n"),
+            })
+    };
+    let why = (ran.end == End::TimedOut).then(why).flatten();
     let more = ran.what_else().map(|more| format!("{more}\n"));
     let mut details = ran.details(meaning, took, &rest, &inside.checks);
     add_to(&mut details, news.details);
     let text = format!(
-        "This {how}: {name}\n{}{}{}{}",
+        "This {how}: {name}\n{}{}{}{}{}",
+        why.unwrap_or_default(),
         with_line_end(rest.text),
         with_line_end(news.text),
         more.unwrap_or_default(),
@@ -1189,23 +1209,30 @@ impl Ran {
         &self,
         meaning: Option<&str>,
         but: Option<String>,
-        limit: Option<Duration>,
+        command: &Watched,
     ) -> String {
-        let how = match self.end {
+        let more = self.what_else().map(|more| format!("\n{more}"));
+        let rest = || " Everything it had started was stopped, too.".into();
+        match self.end {
             End::Exited(code) => {
                 let but = but.map(|but| format!(". But {but}.")).unwrap_or_default();
-                format!("Exit code: {}{but}", exit_code(code, meaning))
+                let code = exit_code(code, meaning);
+                format!("Exit code: {code}{but}{}", more.unwrap_or_default())
             }
+            End::Stopped => format!("The command was interrupted.{}", more.unwrap_or_else(rest)),
             End::TimedOut => {
-                let limit = limit.unwrap_or_default().as_secs_f64();
-                format!("The command was stopped after its limit of {limit} s.")
+                let limit = command.expected_seconds();
+                let how = format!("The command was stopped after its limit of {limit} s.");
+                if let Some(waited) = command.waited_in_vain() {
+                    return format!("{how} {waited}");
+                }
+                let why = command.why_stopped().map(|why| format!(" {why}"));
+                let elsewhere = command.did_nothing().then(|| format!(" {ELSEWHERE}"));
+                [Some(how), why, Some(more.unwrap_or_else(rest)), elsewhere]
+                    .into_iter()
+                    .flatten()
+                    .collect()
             }
-            End::Stopped => "The command was interrupted.".into(),
-        };
-        match (self.what_else(), self.end) {
-            (Some(more), _) => format!("{how}\n{more}"),
-            (None, End::Exited(_)) => how,
-            (None, _) => format!("{how} Everything it had started was stopped, too."),
         }
     }
 

@@ -132,8 +132,8 @@ pub struct InBackground {
     /// the work of somebody else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_by: Option<GrantId>,
-    /// It has done hardly anything for a long time, and the agent was told. Nobody waits for it any
-    /// more, but its end still wakes the agent.
+    /// It has done hardly anything for a long time, or it goes on for much too long, and the agent was
+    /// told. Nobody waits for it any more, but its end still wakes the agent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_silent: bool,
 }

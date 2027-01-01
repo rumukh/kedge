@@ -49,6 +49,12 @@ pub const FORGET: &str = "SEPULKIT_TEST_FORGET";
 /// The same for something that the agent waits for, until the agent has to look at it.
 pub const SILENCE: &str = "SEPULKIT_TEST_SILENCE";
 
+/// The same for something that goes on after its limit, whatever it does.
+pub const OVERTIME: &str = "SEPULKIT_TEST_OVERTIME";
+
+/// A limit below so many milliseconds is kept, also if the command is still at work.
+pub const SHORT_LIMIT: &str = "SEPULKIT_TEST_SHORT_LIMIT";
+
 /// How often an agent asks once more if it can't reach the model.
 pub const RETRIES: &str = "SEPULKIT_TEST_RETRIES";
 

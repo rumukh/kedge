@@ -9,7 +9,8 @@
 //! who has it from now on, because somebody may have stopped it in the meantime. The command doesn't
 //! notice. At most, it has to wait for a moment until somebody reads what it writes.
 //!
-//! When a command is over, the [servers of build tools](servers) can stay.
+//! When a command is over, the [servers of build tools](servers) can stay. And when it reaches its limit, it only
+//! has to end if it does [nothing any more](limits).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -43,10 +44,13 @@ use super::{
 };
 use crate::{
     checks,
-    process::{Call, End, Limit, Packed, Paused, Stays, Stop, Thing, ThingRef, Watch},
+    process::{Call, Effort, End, Limit, Packed, Paused, Stays, Stop, Thing, ThingRef, Watch},
 };
 
+mod limits;
 mod servers;
+pub use limits::{SHORT_LIMIT, keep_limits_up_to};
+use limits::{Verdict, Work};
 use servers::Servers;
 
 /// How many of them a session can have. The user sees all of them, and each one takes memory.
@@ -123,10 +127,14 @@ pub struct Look {
     pub output: String,
     /// How long it hasn't written anything.
     pub silence: Duration,
-    /// How much processor time it has used, together with everything that it has started, and with all
-    /// servers of build tools, because they work for it. So this can also be less after a while. `None`
-    /// if nobody can say that.
+    /// How much processor time it has used, together with everything that it has started, and with the
+    /// servers of build tools that may work for it. The next host doesn't know what those have done before,
+    /// so this can also be less after a while. `None` if nobody can say that.
     pub used: Option<Duration>,
+    /// How many bytes it has read and written, without those servers. The same goes for this.
+    pub moved: Option<u64>,
+    /// Whether it should have ended by now, because it was given less time.
+    pub is_over_time: bool,
 }
 
 impl Ongoing {
@@ -257,13 +265,19 @@ impl Ongoing {
 
     pub fn look(&self, call: ExecutionId) -> Option<Look> {
         let command = self.get(call)?;
+        let (used, moved) = {
+            let work = command.work();
+            (work.used, work.moved)
+        };
         let output = command.output();
         Some(Look {
             command: command.text.clone(),
             file: output.file().to_owned(),
             output: output.latest(RECENT),
             silence: output.silence(),
-            used: command.used().map(|used| used + self.used_by_servers()),
+            used,
+            moved,
+            is_over_time: command.is_over_time(),
         })
     }
 
@@ -348,11 +362,21 @@ impl Ongoing {
         self.join_servers(other);
     }
 
-    /// Why this session can't have another one.
-    pub(super) fn are_too_many(&self, session: SessionId) -> Option<String> {
+    /// Those of a session that haven't ended.
+    fn running(&self, session: SessionId) -> Vec<ExecutionId> {
         let has_ended = |call| self.get(call).is_none_or(|it| it.end.borrow().is_some());
         let mut calls = self.of(session);
         calls.retain(|call| !has_ended(*call));
+        calls
+    }
+
+    fn has_room(&self, session: SessionId) -> bool {
+        self.running(session).len() < MOST
+    }
+
+    /// Why this session can't have another one.
+    pub(super) fn are_too_many(&self, session: SessionId) -> Option<String> {
+        let calls = self.running(session);
         if calls.len() < MOST {
             return None;
         }
@@ -513,6 +537,9 @@ struct Package {
     /// See [`Watched::is_server`].
     #[serde(default)]
     is_server: bool,
+    /// See [`Watched::expected`].
+    #[serde(default)]
+    expected: Option<Duration>,
 }
 
 /// A command, from its start to its end.
@@ -523,7 +550,14 @@ pub(super) struct Watched {
     session: SessionId,
     text: String,
     pub stop: Stop,
+    /// When somebody has to decide whether it may go on.
     pub limit: Limit,
+    /// The limit that it was started with, even if it has none any more.
+    expected: Option<Duration>,
+    /// What has become of it then.
+    verdict: Mutex<Option<Verdict>>,
+    /// Whether its call should return because of that.
+    is_past_limit: watch::Sender<bool>,
     /// When it was started, maybe by another host.
     since: Instant,
     output: Mutex<Output>,
@@ -533,8 +567,7 @@ pub(super) struct Watched {
     end: watch::Sender<Option<ToolOutcome>>,
     /// Whoever wants to [hold](Ongoing::hold) it.
     holder: Mutex<Option<oneshot::Sender<Paused>>>,
-    /// In milliseconds, see [`Look::used`].
-    used: AtomicU64,
+    work: Mutex<Work>,
     /// See [`Ongoing::programs`].
     programs: Vec<PathBuf>,
     /// See [`Ongoing::remember`].
@@ -546,8 +579,6 @@ pub(super) struct Watched {
     /// Whether it stays until somebody stops it.
     pub is_server: bool,
 }
-
-const UNKNOWN: u64 = u64::MAX;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -572,6 +603,7 @@ impl Watched {
         programs: Vec<PathBuf>,
         folder: Option<PathBuf>,
     ) -> io::Result<Self> {
+        let now = Instant::now();
         Ok(Self {
             belongs_to: Mutex::default(),
             call,
@@ -579,13 +611,16 @@ impl Watched {
             text,
             stop: Stop::new()?,
             limit: Limit::new(limit),
-            since: Instant::now(),
+            expected: limit,
+            verdict: Mutex::default(),
+            is_past_limit: watch::Sender::new(false),
+            since: now,
             output: Mutex::new(output),
             phase: Mutex::new(Phase::Attached),
             has_begun: watch::Sender::new(false),
             end: watch::Sender::new(None),
             holder: Mutex::default(),
-            used: AtomicU64::new(UNKNOWN),
+            work: Mutex::new(Work::new(now)),
             programs,
             remembered: Mutex::default(),
             place: None,
@@ -617,6 +652,7 @@ impl Watched {
             place: self.place.clone(),
             folder: self.folder.clone(),
             is_server: self.is_server,
+            expected: self.expected,
         }
     }
 
@@ -635,6 +671,7 @@ impl Watched {
             place,
             folder,
             is_server,
+            expected,
         } = package;
         let now = Instant::now();
         let output = Output::unpack(output);
@@ -645,10 +682,11 @@ impl Watched {
             remembered: Mutex::new(remembered),
             is_server,
             place,
+            expected: expected.or(limit),
+            // It takes a moment until somebody measures that again.
+            work: Mutex::new(Work::taken_over(used, now)),
             ..Self::new(call, session, command, limit, output, programs, folder)?
         };
-        // It takes a moment until somebody measures that again.
-        used.into_iter().for_each(|used| command.has_used(used));
         Ok((command, program))
     }
 
@@ -678,6 +716,14 @@ impl Watched {
 
     fn phase(&self) -> MutexGuard<'_, Phase> {
         self.phase.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn work(&self) -> MutexGuard<'_, Work> {
+        self.work.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn verdict(&self) -> MutexGuard<'_, Option<Verdict>> {
+        self.verdict.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn holder(&self) -> MutexGuard<'_, Option<oneshot::Sender<Paused>>> {
@@ -728,9 +774,10 @@ impl Watched {
         };
         let mut went = work(Watch {
             limit: &self.limit,
+            goes_on: Some(&|| self.goes_on_after_its_limit()),
             stop: &self.stop,
             output: &mut output,
-            used: &|time| self.has_used(time),
+            effort: &|effort, asks| self.has_done(effort, asks),
             interests: Some(checks::interest),
             talk: None,
             stays: Some(Stays {
@@ -770,15 +817,15 @@ impl Watched {
         self.has_begun.send_replace(true);
     }
 
-    fn has_used(&self, time: Duration) {
-        let time = u64::try_from(time.as_millis()).unwrap_or(UNKNOWN);
-        self.used.store(time, Ordering::Relaxed);
+    fn has_done(&self, effort: Effort, asks: &[&'static str]) {
+        let servers = self.all().map(|all| all.used_by_servers());
+        let servers = servers.unwrap_or_default();
+        self.work().is_now(effort, servers, asks, Instant::now());
     }
 
     /// See [`Look::used`].
     pub fn used(&self) -> Option<Duration> {
-        let used = self.used.load(Ordering::Relaxed);
-        (used != UNKNOWN).then(|| Duration::from_millis(used))
+        self.work().used
     }
 
     /// Waits until its call should return without it, and says as what it goes on.
@@ -805,9 +852,15 @@ impl Watched {
             sleep(LAST_CHANCE).await;
             wanted.unwrap_or(Background::Task)
         };
+        let past_its_limit = async {
+            let mut is_past = self.is_past_limit.subscribe();
+            let _ = is_past.wait_for(|is_past| *is_past).await;
+            wanted.unwrap_or(Background::Task)
+        };
         tokio::select! {
             kind = after_a_look => kind,
             kind = when_told => kind,
+            kind = past_its_limit => kind,
         }
     }
 

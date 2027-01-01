@@ -5,7 +5,7 @@ use std::{cell::Cell, process::Child, time::Duration};
 
 use ahp_types::{
     actions::{SessionIsArchivedChangedAction, StateAction},
-    state::{BackgroundWork, MessageKind, PendingMessageKind, ToolCallState},
+    state::{BackgroundWork, MessageKind, PendingMessageKind, ToolCallState, Turn},
 };
 use sepulkit_link::{
     AGENT_MARK, SESSION_MARK,
@@ -16,7 +16,7 @@ use sepulkit_link::{
     names,
 };
 use sepulkit_tests::{
-    FORGET, REAL_TOOLS, SILENCE,
+    FORGET, OVERTIME, REAL_TOOLS, SHORT_LIMIT, SILENCE,
     script::{Step, call, calls, prompt, say},
 };
 use serde_json::{Value, json};
@@ -683,6 +683,153 @@ fn an_agent_hears_that_its_task_hangs() {
     assert_eq!(notes, 1, "{shown}");
     assert_eq!(rig.ledger()[&name], (1, 0));
     assert_eq!(listed(&rig, &session).background, []);
+}
+
+/// A command that's waited for, with a limit of two seconds.
+fn run_for_two_seconds(id: &str) -> Step {
+    call("run", json!({ "id": id, "shell": true, "timeout": 2 }))
+}
+
+/// The same, and until its test [holds](Rig::hold) or releases it, it's at work. Returns its session, and
+/// `sepulkit prompt`, which waits for the agent.
+fn start_a_long_build(rig: &Rig, then: &[Step], variables: &[(&str, &str)]) -> (String, Child) {
+    rig.start_host_with(&[&[(SHORT_LIMIT, "1000")], variables].concat());
+    wait_until("the host", || rig.place.had_host());
+    let session = new_session(rig);
+    rig.hold_aloud("build");
+    let steps = [&[run_for_two_seconds("build")], then].concat();
+    let asking = start(&mut rig.sepulkit(&["prompt", &session, &prompt("Build it", &steps)]));
+    (session, asking)
+}
+
+/// Stopping it would throw away everything that it has done.
+#[test]
+fn a_command_that_is_at_work_goes_on_after_its_limit() {
+    let rig = Rig::new();
+    let (session, asking) =
+        start_a_long_build(&rig, &[say("It takes longer."), say("It's built.")], &[]);
+    wait_until("the end of the turn", || {
+        fine(&rig, &["list"]).contains("  waits  ")
+    });
+    let [it] = &listed(&rig, &session).background[..] else {
+        panic!("only one is there");
+    };
+    assert_eq!(
+        (it.kind, it.awaited, it.silent, it.ended),
+        (BackgroundKind::Task, true, false, RUNS)
+    );
+    rig.release("build");
+    let done = end(asking);
+    assert_eq!(
+        (done.code, &*done.out),
+        (0, "It takes longer.\n\nIt's built.\n\n"),
+        "{done:?}"
+    );
+    assert_eq!(rig.ledger()["build"], (1, 1));
+    let shown = json(&rig, &["show", &session, "--all"]);
+    let turns = shown["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2, "{shown}");
+    let first = turns[0].to_string();
+    let said = "It's still at work after its limit of 2 s: its last output came ";
+    let (_, rest) = first.split_once(said).unwrap();
+    // On macOS, nobody knows more than that.
+    let knows_more = rest.contains(" s ago, and in the last ");
+    assert_eq!(knows_more, !cfg!(target_os = "macos"), "{first}");
+    let second = turns[1]["message"]["text"].as_str().unwrap();
+    assert!(second.contains(" with exit code 0: "), "{second}");
+    assert_eq!(
+        shown.to_string().matches("This has ended after ").count(),
+        1
+    );
+}
+
+/// It's at work all the time, so nobody would ever notice that there's no end to it.
+#[test]
+fn nobody_waits_forever_for_a_task_that_never_ends() {
+    let rig = Rig::new();
+    let steps = [
+        say("It takes longer."),
+        say("It never ends."),
+        say("It's gone."),
+    ];
+    let (session, asking) = start_a_long_build(&rig, &steps, &[(OVERTIME, "4800")]);
+    let done = end(asking);
+    assert_eq!(
+        (done.code, &*done.out),
+        (0, "It takes longer.\n\nIt never ends.\n\n"),
+        "{done:?}"
+    );
+    assert_eq!(rig.ledger()["build"], (1, 0), "it still runs");
+    let [it] = &listed(&rig, &session).background[..] else {
+        panic!("only one is there");
+    };
+    assert_eq!((it.awaited, it.silent, it.ended), (false, true, RUNS));
+    // Once is enough.
+    std::thread::sleep(Duration::from_secs(7));
+    let shown = json(&rig, &["show", &session, "--all"]);
+    let turns = shown["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2, "{shown}");
+    let said = turns[1]["message"]["text"].as_str().unwrap();
+    let first = said.lines().next().unwrap();
+    assert!(first.starts_with("This has been running for "), "{said}");
+    assert!(first.contains(", and its limit was 2 s: "), "{said}");
+    let how = format!("stop it: sepulkit running --stop {}", &it.id[30..]);
+    assert!(said.contains(&how), "{said}");
+
+    rig.release("build");
+    wait_until("its end", || {
+        let shown = json(&rig, &["show", &session, "--all"]);
+        shown["turns"].as_array().unwrap().len() == 3
+    });
+    fine(&rig, &["wait", &session]);
+    let shown = fine(&rig, &["show", &session]);
+    assert!(shown.contains("It's gone."), "{shown}");
+    assert_eq!(rig.ledger()["build"], (1, 1));
+}
+
+/// Just then, the result of the call may be saved or not, and the agent may know it or not. In any case, it hears
+/// once that nobody knows what has come of it, and nothing starts again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_can_die_just_after_a_limit() {
+    for after in [1_900, 2_020, 2_060, 2_100, 2_200, 2_500] {
+        let rig = Rig::new();
+        rig.start_host_with(&[(SHORT_LIMIT, "1000")]);
+        let mut client = rig.client().await;
+        let talk = client.new_session(&rig).await;
+        rig.hold_aloud("build");
+        let steps = [run_for_two_seconds("build"), say("One."), say("Two.")];
+        let steps = prompt("Build it", &steps);
+        client.prompt(&talk, "build", &steps).await.unwrap();
+        rig.command("build").await;
+        sleep(Duration::from_millis(after)).await;
+        rig.kill_host();
+        rig.start_host();
+        let is_over = |it: &Follower| {
+            let (chat, extra) = (it.chat(&talk), it.extra(&talk));
+            let rests = chat.active_turn.is_none() && extra.background.is_empty();
+            (rests && times_read(&chat.turns, "Outcome unknown: ") > 0).then_some(())
+        };
+        client.until("what the agent hears of it", is_over).await;
+        // If it heard it twice, that would be soon.
+        sleep(Duration::from_secs(1)).await;
+        let turns = |it: &Follower| Some(it.chat(&talk).turns.clone());
+        let turns = client.until("all of it", turns).await;
+        let times = times_read(&turns, "Outcome unknown: ");
+        assert_eq!(times, 1, "{after}: {}", json!(turns));
+        assert_eq!(rig.ledger()["build"], (1, 0), "{after}");
+    }
+}
+
+/// How often the agent has read this. A call that has failed has it twice: as its result, and as its error.
+fn times_read(turns: &[Turn], words: &str) -> usize {
+    let turns = json!(turns);
+    let read = turns.as_array().unwrap().iter().map(|turn| {
+        let parts = turn["responseParts"].as_array().unwrap().iter();
+        let results = parts.map(|part| &part["toolCall"]["content"]);
+        let read = std::iter::once(&turn["message"]).chain(results);
+        read.filter(|it| it.to_string().contains(words)).count()
+    });
+    read.sum()
 }
 
 /// An agent uses the same commands, and hears nothing twice.

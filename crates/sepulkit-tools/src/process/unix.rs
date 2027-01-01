@@ -202,9 +202,10 @@ impl Running {
     ) -> io::Result<Outcome> {
         let Watch {
             limit,
+            goes_on,
             stop,
             output,
-            used,
+            effort,
             // Nobody tells us who they are.
             interests: _,
             talk,
@@ -235,8 +236,16 @@ impl Running {
         let started = Instant::now();
         #[cfg(target_os = "linux")]
         let mut next_measure = super::next_measure(started, started);
+        #[cfg(target_os = "linux")]
+        let measure = |guardian| {
+            let overview = Overview::now();
+            effort(
+                overview.effort_below(guardian),
+                &overview.asks_below(guardian),
+            );
+        };
         #[cfg(not(target_os = "linux"))]
-        let _ = used;
+        let _ = effort;
         let [mut notes_open, mut output_open] = [true, true];
 
         loop {
@@ -253,6 +262,13 @@ impl Running {
                 poll(&mut status, Duration::ZERO).is_ok_and(|ready| ready > 0)
             };
             if until <= now && !has_news() {
+                if let Some(goes_on) = goes_on.filter(|_| patience.is_none()) {
+                    #[cfg(target_os = "linux")]
+                    measure(self.guardian.0);
+                    if goes_on() {
+                        continue;
+                    }
+                }
                 if self.control.take().is_none() {
                     survivors = true;
                     break;
@@ -264,7 +280,7 @@ impl Running {
             #[cfg(target_os = "linux")]
             if next_measure <= now {
                 next_measure = super::next_measure(started, now);
-                used(Overview::now().used_below(self.guardian.0));
+                measure(self.guardian.0);
             }
             if is_due(next_output) {
                 next_output = None;
