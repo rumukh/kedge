@@ -22,7 +22,7 @@ pub struct Mention {
 impl Document {
     /// The first word in the row that has the most of them, and how it's written there. If nobody can read any
     /// of them, it's the start of the part. `None` if the turn isn't there.
-    pub(crate) fn find_mention(&self, mention: &Mention) -> Option<(Hit, String)> {
+    pub fn find_mention(&self, mention: &Mention) -> Option<(Hit, String)> {
         let turn = self.turns.iter().find(|turn| turn.id == mention.turn)?;
         let mut piece = turn.piece(mention.part.as_deref());
         let (rows, _) = piece.rows(&mut Contents::default());

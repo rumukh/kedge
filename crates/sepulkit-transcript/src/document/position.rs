@@ -29,7 +29,7 @@ pub struct Position {
 
 impl Position {
     /// The start of a turn.
-    pub(crate) fn start_of(turn: &str) -> Self {
+    pub fn start_of(turn: &str) -> Self {
         Self {
             turn: turn.to_owned(),
             part: 0,
