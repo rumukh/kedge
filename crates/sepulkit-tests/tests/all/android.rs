@@ -410,6 +410,12 @@ struct Asleep<'a>(&'a Phone);
 impl<'a> Asleep<'a> {
     fn new(phone: &'a Phone) -> Self {
         let asleep = Self(phone);
+        // Only Android may sleep. If Linux does it as well, nobody hears `adb` any more. The emulator takes this
+        // lock when it starts, but now and then it isn't there.
+        let lock = "'echo emulator_wake_lock > /sys/power/wake_lock'";
+        phone.shell(["su", "0", "sh", "-c", lock]);
+        let locks = phone.shell(["su", "0", "cat", "/sys/power/wake_lock"]);
+        assert!(locks.contains("emulator_wake_lock"), "{locks}");
         phone.shell(["dumpsys", "battery", "unplug"]);
         phone.shell(["input", "keyevent", "KEYCODE_SLEEP"]);
         // Some emulators don't do this by themselves.
