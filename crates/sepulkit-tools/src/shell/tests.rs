@@ -111,7 +111,8 @@ async fn while_the_shell_is_elsewhere_the_other_tools_name_the_whole_path() {
     for file in ["a.txt", "sub/a.txt"] {
         fs::write(folder.join(file), format!("{file}\n")).unwrap();
     }
-    let (edit, write) = (Edit::new(Arc::default()), WriteFile::new(Arc::default()));
+    let edit = Edit::new(Arc::default(), Arc::default());
+    let write = WriteFile::new(Arc::default());
     let whole = |file: &str| folder.join(file).display().to_string();
     let (a, b) = (whole("a.txt"), whole("b.txt"));
     for (command, [read, missing, edited, written]) in [

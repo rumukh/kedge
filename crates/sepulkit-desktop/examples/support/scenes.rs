@@ -116,6 +116,12 @@ fn finished_with(details: Value) -> Vec<Update> {
 }
 
 /// Something goes on next to the agent, or has ended.
+fn edited() -> Vec<Update> {
+    let title = "A better name for `save`";
+    let session = world::session(title, world::details(true, 31_000));
+    with(host(), [session, world::chat(&world::with_edits())])
+}
+
 fn in_background(all: &[Value], is_stopped: bool) -> Vec<Update> {
     let mut details = world::details(true, 82_400);
     details["background"] = all.into();
@@ -250,6 +256,33 @@ const SCENES: &[Scene] = &[
         there: nothing,
         then: open,
         typed: "Use the same thread as for drafts",
+        keys: &[],
+    },
+    Scene {
+        name: "edits",
+        updates: edited,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f6", "home", "tab", "enter", "tab", "tab", "enter"],
+    },
+    Scene {
+        name: "edits-narrow",
+        updates: edited,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f6", "home", "tab", "enter", "tab", "tab", "enter"],
+    },
+    Scene {
+        name: "edits-question",
+        updates: || {
+            let session = world::session("Another port", world::details(true, 9_000));
+            with(host(), [session, world::chat(&world::asking_for_edits())])
+        },
+        there: nothing,
+        then: open,
+        typed: "",
         keys: &[],
     },
     Scene {

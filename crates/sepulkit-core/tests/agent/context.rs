@@ -485,6 +485,47 @@ fn new_tools_are_no_reason_to_clear_anything() {
     }
 }
 
+/// A fresh stretch costs as much as the whole conversation once more. A tool that can do more than before isn't worth
+/// that, as long as everything that the model knows about it still holds.
+#[test]
+fn a_session_goes_on_with_what_it_knows_about_its_tools() {
+    let before = setup().tools.to_vec();
+    let better = |place: usize| ToolSpec {
+        description: "Does it better.".into(),
+        ..before[place].clone()
+    };
+    let now = vec![before[0].clone(), before[1].clone(), better(2)];
+    let without_one = now[1..].to_vec();
+    let another = ToolSpec {
+        name: "write".into(),
+        ..before[0].clone()
+    };
+    let with_another = [&now[..], &[another]].concat();
+    let in_another_order = vec![before[1].clone(), before[0].clone(), better(2)];
+    for (tools, earlier, goes_on) in [
+        (now.clone(), before[2..].to_vec(), true),
+        (now, Vec::new(), false),
+        (
+            vec![better(0), before[1].clone(), better(2)],
+            before[2..].to_vec(),
+            false,
+        ),
+        (without_one, before.clone(), false),
+        (with_another, before.clone(), false),
+        (in_another_order, before.clone(), false),
+    ] {
+        let mut rig = Rig::at_work(claude());
+        rig.run(1, "ok");
+        rig.setup.tools = tools.clone().into();
+        rig.setup.earlier = earlier.into();
+        rig.crash();
+        let known = if goes_on { &before } else { &tools };
+        assert_eq!(rig.asked().request.tools.to_vec(), *known);
+        let fresh = [(StretchReason::NewTools, 0, 0, false)];
+        assert_eq!(rig.stretches(), fresh[usize::from(goes_on)..]);
+    }
+}
+
 /// Whoever changes their mind about a folder has decided whether its instructions count.
 #[test]
 fn a_change_of_trust_counts_with_the_next_request() {

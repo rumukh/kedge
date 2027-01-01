@@ -123,10 +123,11 @@ impl Access {
         let access = self.clone();
         blocking(cancel, move |permit| {
             let target = access.target(&path, &reach, true)?;
-            files::change(&target, &path, permit, |old| {
+            let changed = files::change(&target, &path, permit, |old| {
                 let encoding = old.as_deref().map_or(Encoding::Utf8, Encoding::of);
                 Ok((Some(encoding.encode(text.clone().into_bytes())), ()))
-            })
+            });
+            changed.map_err(|trouble| trouble.text)
         })
         .await
     }

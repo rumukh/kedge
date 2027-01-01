@@ -827,6 +827,19 @@ async fn results_say_what_the_agent_could_get_wrong() {
         "[A change to value before this wasn't made, so this ran without it.]\nPASS\nExit code: 0"
     );
 
+    // If one of its changes doesn't fit, a call makes none of them.
+    let other = rig.project().join("other");
+    fs::write(&other, "OLD").unwrap();
+    let change = |path, old| json!({ "path": path, "old_text": old, "new_text": "NEW" });
+    let both = json!({ "changes": [change("other", "OLD"), change("value", "missing")] });
+    let steps = [calls([("edit", both), shell("echo PASS")]), repeat()];
+    let turn = client.ask(&talk, &prompt("Change both", &steps)).await;
+    assert_eq!(
+        text(&turn),
+        "[Changes to other, value before this weren't made, so this ran without them.]\nPASS\nExit code: 0"
+    );
+    assert_eq!(fs::read_to_string(&other).unwrap(), "OLD");
+
     // The shell is in another folder, and `read` isn't.
     let read = ("read", json!({ "path": "value" }));
     let steps = [calls([shell("cd sub"), read]), repeat()];

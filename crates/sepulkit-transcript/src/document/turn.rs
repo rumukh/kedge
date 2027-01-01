@@ -617,6 +617,7 @@ fn group(items: &[Item], is_last: bool) -> Option<Line> {
         tool: Tool::Other,
         title: Rich::title(&title),
         code: None,
+        keeps_end: false,
         note,
         time: (!is_live && took > 0).then_some(Time::Took(took)),
         is_open: Some(false),

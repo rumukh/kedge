@@ -1,5 +1,6 @@
 use std::{
-    ffi::{CString, OsStr, OsString},
+    collections::BTreeSet,
+    ffi::{CString, OsStr},
     fs::{self, File, Metadata, OpenOptions},
     io,
     os::unix::fs::{MetadataExt, OpenOptionsExt, fchown},
@@ -14,8 +15,7 @@ use rustix::fs::{XattrFlags, fgetxattr, flistxattr, fsetxattr};
 /// file system can do that. Where it can't, a killed process may leave the draft behind.
 pub struct Draft {
     file: File,
-    folder: PathBuf,
-    temporary: OsString,
+    path: PathBuf,
     has_name: bool,
 }
 
@@ -23,13 +23,12 @@ impl Draft {
     /// `is_private` hides the content from others until the right permissions are set.
     pub fn new(folder: &Path, name: &OsStr, is_private: bool) -> io::Result<Draft> {
         let mode = if is_private { 0o600 } else { 0o666 };
-        let temporary = super::temporary_name(name);
+        let path = folder.join(super::temporary_name(name));
         #[cfg(target_os = "linux")]
         if let Ok(file) = nameless(folder, mode) {
             return Ok(Draft {
                 file,
-                folder: folder.into(),
-                temporary,
+                path,
                 has_name: false,
             });
         }
@@ -38,13 +37,26 @@ impl Draft {
             .write(true)
             .create_new(true)
             .mode(mode)
-            .open(folder.join(&temporary))?;
+            .open(&path)?;
         Ok(Draft {
             file,
-            folder: folder.into(),
-            temporary,
+            path,
             has_name: true,
         })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// From now on, it's still there if this process is killed.
+    pub fn stay(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if !self.has_name {
+            give_name(&self.file, &self.path)?;
+            self.has_name = true;
+        }
+        Ok(())
     }
 
     pub fn file(&mut self) -> &mut File {
@@ -70,15 +82,10 @@ impl Draft {
 
     /// Can be tried again if it fails.
     pub fn put_in_place(&mut self, path: &Path, _guard: Option<File>) -> io::Result<()> {
-        let temporary = self.folder.join(&self.temporary);
-        #[cfg(target_os = "linux")]
-        if !self.has_name {
-            // From here until the end of this function, a killed process leaves the draft behind.
-            // It's complete by now.
-            give_name(&self.file, &temporary)?;
-            self.has_name = true;
-        }
-        fs::rename(&temporary, path)?;
+        // From here until the end of this function, a killed process leaves the draft behind. It's
+        // complete by now.
+        self.stay()?;
+        fs::rename(&self.path, path)?;
         self.has_name = false;
         Ok(())
     }
@@ -87,8 +94,21 @@ impl Draft {
 impl Drop for Draft {
     fn drop(&mut self) {
         if self.has_name {
-            let _ = fs::remove_file(self.folder.join(&self.temporary));
+            let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+/// Makes sure that these are still in their places after a power failure.
+pub fn settle<'a>(drafts: impl Iterator<Item = &'a Draft>) {
+    sync_folders(drafts.map(Draft::path));
+}
+
+/// Makes sure that these files still have their names after a power failure. Not every file system can do that.
+pub fn sync_folders<'a>(files: impl Iterator<Item = &'a Path>) {
+    let folders: BTreeSet<_> = files.filter_map(Path::parent).collect();
+    for folder in folders {
+        let _ = File::open(folder).and_then(|folder| folder.sync_all());
     }
 }
 

@@ -10,7 +10,7 @@ use std::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use windows_sys::Win32::{
@@ -35,9 +35,13 @@ const POSIX_SEMANTICS: u32 = 2;
 
 /// A new file that isn't in its place yet. Until then, Windows deletes it when it's closed, also
 /// because this process was killed. Only at the very beginning and at the very end there are a few
-/// microseconds in which it would stay, empty or complete.
+/// microseconds in which it would stay, empty or complete. [`stay`](Self::stay) makes that longer.
 pub struct Draft {
     file: File,
+    path: PathBuf,
+    /// Whether it outlives this process. Once it's in its place, that has to be so.
+    stays: bool,
+    is_in_place: bool,
 }
 
 impl Draft {
@@ -56,9 +60,25 @@ impl Draft {
             Err(problem) if problem.kind() == io::ErrorKind::PermissionDenied => create(0)?,
             result => result?,
         };
-        let draft = Draft { file };
+        let draft = Draft {
+            file,
+            path,
+            stays: false,
+            is_in_place: false,
+        };
         draft.keep(false)?;
         Ok(draft)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// From now on, it's still there if this process is killed.
+    pub fn stay(&mut self) -> io::Result<()> {
+        self.keep(true)?;
+        self.stays = true;
+        Ok(())
     }
 
     /// Whether the file stays when it's closed. There's a newer way to do this, but only NTFS
@@ -115,7 +135,8 @@ impl Draft {
         // complete by now.
         self.keep(true)?;
         let renamed = self.rename(path, guard);
-        if renamed.is_err() {
+        self.is_in_place = renamed.is_ok();
+        if renamed.is_err() && !self.stays {
             let _ = self.keep(false);
         }
         renamed
@@ -171,6 +192,25 @@ impl Draft {
         })
     }
 }
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        if self.stays && !self.is_in_place {
+            let _ = self.keep(false);
+        }
+    }
+}
+
+/// Makes sure that these are still in their places after a power failure.
+pub fn settle<'a>(drafts: impl Iterator<Item = &'a Draft>) {
+    // Windows writes down in one list what happens to names, and this takes along all of it so far.
+    if let Some(last) = drafts.last() {
+        let _ = last.file.sync_all();
+    }
+}
+
+/// Only necessary elsewhere.
+pub fn sync_folders<'a>(_: impl Iterator<Item = &'a Path>) {}
 
 /// Who may do what with a file, in the form that Windows uses.
 fn access_list(file: &File) -> io::Result<Vec<u8>> {

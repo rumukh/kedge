@@ -44,7 +44,19 @@ fn call(status: &str, more: Value) -> Call {
 }
 
 fn show(details: &Details) -> Vec<String> {
-    let rows = details.iter().map(|(section, number, detail)| {
+    let rows = details.iter().map(|(section, number, content)| {
+        let detail = match content {
+            document::Content::Detail(detail) => detail,
+            document::Content::Line(line) => {
+                let sign = match line.is_open {
+                    None => "",
+                    Some(true) => "v ",
+                    Some(false) => "> ",
+                };
+                return format!("{section:?} {sign}{} ({})", line.title.text(), line.note);
+            }
+            other => panic!("{other:?}"),
+        };
         let (what, text) = match detail {
             Detail::Caption(text) => ("caption".to_owned(), text.text()),
             Detail::Code {
@@ -228,6 +240,110 @@ fn an_edit_shows_what_has_changed() {
     assert_eq!(known, Known::All);
 }
 
+/// Three files, and one of them can't be compared.
+fn several_files() -> Value {
+    let diff = "@@ -1,2 +1,2 @@\n x\n-one\n+two\n";
+    json!({ "files": [
+        { "path": "/work/a.rs", "name": "a.rs", "diff": diff, "is_new": false, "added": 1, "removed": 1 },
+        { "path": "/work/b.rs", "diff": "@@ -0,0 +1,1 @@\n+new\n", "is_new": true, "added": 1_200, "removed": 0 },
+        { "path": "/work/c.bin", "name": "c.bin", "diff": null, "is_new": false, "added": null, "removed": null },
+    ] })
+}
+
+fn several_changes(more: Value) -> Value {
+    let mut changes = json!([
+        { "path": "a.rs", "old_text": "one\n", "new_text": "two\n" },
+        { "path": "a.rs", "old_text": "x", "new_text": "y", "all": true },
+        { "path": "b.rs", "old_text": "same", "new_text": "same", "all": false },
+    ]);
+    changes
+        .as_array_mut()
+        .unwrap()
+        .extend(more.as_array().unwrap().clone());
+    json!({ "changes": changes })
+}
+
+#[test]
+fn an_edit_of_several_files_has_a_line_for_each() {
+    let title = "Edit a.rs and 2 more files";
+    let arguments = several_changes(json!([]));
+    let call = done("edit", title, arguments, "Edited them.", several_files());
+    let lines = [
+        "File(0) > a.rs (+1 −1)",
+        "File(1) > /work/b.rs (+1,200, new)",
+        "File(2) c.bin ()",
+    ];
+    assert_eq!(body(&call), lines);
+    let open = call.body(&mut Contents::default(), |section| {
+        section == Section::File(0)
+    });
+    let expected = [
+        "File(0) v a.rs (+1 −1)",
+        "File(0) 1 diff: x\none\ntwo",
+        lines[1],
+        lines[2],
+    ];
+    assert_eq!(show(&open), expected);
+}
+
+/// Nothing has changed then. But if something couldn't be put back, people have to see what.
+#[test]
+fn a_failed_edit_only_shows_changes_that_are_still_there() {
+    let failed = |details: Value| {
+        let arguments = several_changes(json!([]));
+        call(
+            "completed",
+            json!({
+                "toolName": "edit",
+                "toolInput": arguments.to_string(),
+                "content": [{ "type": "text", "text": "b.rs: it's locked" }],
+                "structuredContent": details,
+            }),
+        )
+    };
+    let wanted = [
+        "Place 0 caption: a.rs",
+        "Diff 0 diff: one\ntwo",
+        "Input 0 note: Everywhere in this file:",
+        "Diff 1 diff: x\ny",
+        "Place 1 caption: b.rs",
+        "Input 1 note: The old and the new text are the same.",
+    ];
+    let why = "Start 0 Output[]: b.rs: it's locked";
+    assert_eq!(body(&failed(json!({}))), [&wanted[..], &[why]].concat());
+    let rows = body(&failed(several_files()));
+    assert_eq!(
+        (rows.len(), &*rows[0], &*rows[3]),
+        (4, "File(0) > a.rs (+1 −1)", why)
+    );
+}
+
+#[test]
+fn a_question_shows_every_change() {
+    let rows = question("edit", &several_changes(json!([])));
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[2], "Input 0 note: Everywhere in this file:");
+    // Nobody knows what that means, so all of it is there as it is.
+    let unknown = json!([{ "path": "c.rs", "old_text": "a", "new_text": "b", "mode": "all" }]);
+    let rows = question("edit", &several_changes(unknown));
+    assert_eq!(rows.len(), 1);
+    for part in ["a.rs", "\"all\": true", "b.rs", "c.rs", "\"mode\": \"all\""] {
+        assert!(rows[0].contains(part), "{rows:?}");
+    }
+    let wish = |title: &str| {
+        let call = call(
+            "pending-confirmation",
+            json!({ "toolName": "edit", "invocationMessage": title }),
+        );
+        call.wish()
+    };
+    assert_eq!(wish("Edit a.rs"), "The agent wants to change a file");
+    assert_eq!(
+        wish("Edit a.rs and 1 more file"),
+        "The agent wants to change several files"
+    );
+}
+
 fn question(tool: &str, arguments: &Value) -> Vec<String> {
     let input = json!({ "toolName": tool, "toolInput": arguments.to_string() });
     let call = call("pending-confirmation", input);
@@ -271,7 +387,7 @@ fn a_path_is_shown_as_it_is() {
         let details = json!({ "path": path });
         let call = done("read", "Read it", json!({ "path": path }), "", details);
         let body = call.body(&mut Contents::default(), closed);
-        let Some((.., Detail::Caption(caption))) = body.first() else {
+        let Some((.., document::Content::Detail(Detail::Caption(caption)))) = body.first() else {
             panic!("{body:?}");
         };
         assert_eq!(caption.text(), shown);
@@ -303,8 +419,8 @@ fn nothing_is_too_long_for_a_row() {
         json!({ "toolInput": arguments.to_string() }),
     );
     let (rows, _) = call.question(&mut Contents::default(), closed);
-    let texts = rows.iter().map(|(.., detail)| match detail {
-        Detail::Code { text, .. } => text.text(),
+    let texts = rows.iter().map(|(.., content)| match content {
+        document::Content::Detail(Detail::Code { text, .. }) => text.text(),
         other => panic!("{other:?}"),
     });
     let lengths: Vec<usize> = texts.map(str::len).collect();
@@ -465,8 +581,8 @@ fn a_command_cant_hide_in_a_comment() {
                 .unwrap()
                 .contains("problem: Some of this has characters")
         );
-        let mut texts = details.iter().filter_map(|(.., detail)| match detail {
-            Detail::Code { text, .. } => Some(text),
+        let mut texts = details.iter().filter_map(|(.., content)| match content {
+            document::Content::Detail(Detail::Code { text, .. }) => Some(text),
             _ => None,
         });
         let text = texts.next_back().unwrap();
@@ -609,8 +725,8 @@ fn a_quote_in_a_sentence_of_sepulkit_stays_a_quote() {
 
 /// Whether some of these rows have colours, as code does.
 fn has_colors(details: &Details) -> bool {
-    let mut diffs = details.iter().filter_map(|(_, _, detail)| match detail {
-        Detail::Diff { piece, .. } => Some(piece.text.styles()),
+    let mut diffs = details.iter().filter_map(|(_, _, content)| match content {
+        document::Content::Detail(Detail::Diff { piece, .. }) => Some(piece.text.styles()),
         _ => None,
     });
     diffs.any(|styles| styles.iter().any(|(_, style)| style.kind.is_some()))

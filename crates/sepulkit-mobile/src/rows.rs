@@ -144,6 +144,9 @@ pub enum Content {
         title: Text,
         /// The rest of the title, from this place on, is code.
         code: Option<u32>,
+        /// If there's no room for all of it, it loses its beginning. The name of a file is at the end of its path.
+        #[serde(default, skip_serializing_if = "is_false")]
+        keeps_end: bool,
         /// Why it isn't just done.
         note: String,
         /// In milliseconds.
@@ -746,6 +749,7 @@ fn from_line(line: &document::Line) -> Content {
         },
         title,
         code,
+        keeps_end: line.keeps_end,
         note: line.note.clone(),
         took,
         since,

@@ -36,7 +36,7 @@ pub use access::{Access, Ended, Program, Reach};
 use automations::KnownAutomations;
 pub use automations::{AutomationCall, AutomationEffect, Automations, WorkCall};
 use edit::{Edit, Write};
-use files::Permit;
+use files::{Journal, Permit};
 pub use process::{Thing, ThingRef};
 use read::Read;
 pub use shell::{Commands, Held, Look, Offered, Ongoing, folder as shell_folder};
@@ -49,6 +49,7 @@ pub struct Tools {
     all: Arc<[Arc<dyn Tool>]>,
     own_programs: OwnPrograms,
     own_settings: Arc<CurrentSettings>,
+    journal: Arc<Journal>,
 }
 
 impl Tools {
@@ -68,10 +69,11 @@ impl Tools {
         let own_programs = OwnPrograms::new(folders);
         let shell = Shell::new(own_programs.clone(), own_settings.clone())?;
         let shell = Arc::new(shell);
+        let journal = Arc::<Journal>::default();
         let all: [Arc<dyn Tool>; 4] = [
             shell.clone(),
             Arc::new(Read::new()),
-            Arc::new(Edit::new(own_settings.clone())),
+            Arc::new(Edit::new(own_settings.clone(), journal.clone())),
             Arc::new(Write::new(own_settings.clone())),
         ];
         Ok(Self {
@@ -79,7 +81,19 @@ impl Tools {
             all: all.into(),
             own_programs,
             own_settings,
+            journal,
         })
+    }
+
+    /// If this process dies while an agent changes several files at once, the next one finishes it. What it has to know
+    /// for that is in this folder, and nobody else may write there.
+    ///
+    /// First, this finishes what the last process has left, so nobody else may use the folder any more. Returns what
+    /// it has done, in words. Without this, such a change can end in the middle.
+    pub fn finish_changes(&self, folder: PathBuf) -> Vec<String> {
+        let done = files::finish(&folder);
+        self.journal.open(folder);
+        done
     }
 
     /// Replaces the list of own settings, for all sessions at once. From then on, every check goes

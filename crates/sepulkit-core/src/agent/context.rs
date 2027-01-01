@@ -154,13 +154,21 @@ pub(super) fn plan(
     }
     // The stretch of an adopted conversation has nothing but its history.
     let is_adopted = head.system.is_empty() && !setup.system.is_empty();
-    if is_adopted || head.tools != setup.tools {
+    if is_adopted || !still_true(&head.tools, setup) {
         return start(StretchReason::NewTools, accepted(state));
     }
     if has_changed(trust, &setup.trust) && head.system != setup.system {
         return start(StretchReason::NewTrust, accepted(state));
     }
     Plan::Ask
+}
+
+/// Whether these are the tools, and everything that the model has heard about them still holds.
+fn still_true(known: &[ToolSpec], setup: &Setup) -> bool {
+    let same = |(known, now): (&ToolSpec, &ToolSpec)| {
+        known == now || known.name == now.name && setup.earlier.contains(known)
+    };
+    known.len() == setup.tools.len() && known.iter().zip(&*setup.tools).all(same)
 }
 
 /// Whether the user has changed their mind about a folder. One that's only in one of the two says

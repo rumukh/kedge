@@ -34,6 +34,9 @@ pub const HOST_FOLDER: &str = "host";
 /// What's known about a version, in its folder.
 pub const ABOUT_VERSION: &str = "version.json";
 
+/// The folder for what an agent is just changing in several files at once. The next host finishes it if this one dies.
+pub const CHANGES: &str = "changes";
+
 /// Something of Sepulkit in its folder. Whatever is written there has to be in one of the two lists
 /// below. Agents can't change it without a question, and it's gone when Sepulkit is removed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,8 +50,9 @@ pub enum Own {
 }
 
 /// What the programs need. If all of it is gone, the next installation brings it back.
-pub const PROGRAMS: [Own; 11] = [
+pub const PROGRAMS: [Own; 12] = [
     Own::Folder("bin"),
+    Own::Folder(CHANGES),
     Own::Folder("copilot/runtime"),
     Own::Folder(HOST_FOLDER),
     Own::File("host.sock"),

@@ -203,6 +203,9 @@ pub struct Line {
     pub title: Rich,
     /// The rest of the title, from this place on, is code.
     pub code: Option<usize>,
+    /// If there's no room for all of the title, it loses its beginning. The name of a file is at the end of its
+    /// path.
+    pub keeps_end: bool,
     /// Why it isn't just done.
     pub note: String,
     pub time: Option<Time>,

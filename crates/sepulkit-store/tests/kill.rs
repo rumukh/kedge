@@ -64,6 +64,7 @@ fn setup() -> Setup {
             description: "Runs a command.".into(),
             parameters: json!({"type": "object"}),
         }]),
+        earlier: Arc::default(),
         limits: Limits {
             // Small, so that fresh stretches and summaries are part of it.
             context: 4_000,

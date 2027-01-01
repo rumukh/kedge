@@ -949,6 +949,8 @@ sealed interface Content {
         val what: Doing,
         val title: Rich,
         val code: Int?,
+        /** If there's no room for all of the title, it loses its beginning. */
+        val keepsEnd: Boolean = false,
         val note: String,
         val took: Long?,
         val since: Long?,

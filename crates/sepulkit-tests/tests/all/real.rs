@@ -328,7 +328,10 @@ fn an_agent_changes_files_with_the_real_tools() {
         ),
         call(
             "edit",
-            json!({ "path": "greeting.txt", "old_text": "Hello", "new_text": "Ahoy" }),
+            json!({ "changes": [
+                { "path": "greeting.txt", "old_text": "Hello", "new_text": "Ahoi" },
+                { "path": "greeting.txt", "old_text": "oi", "new_text": "oy" },
+            ] }),
         ),
         call("shell", json!({ "command": show })),
         say("It says Ahoy."),
@@ -357,6 +360,39 @@ fn an_agent_changes_files_with_the_real_tools() {
     wait_until("the account", || {
         status().contains("signed in as octocat through the GitHub CLI")
     });
+}
+
+/// A host can die while it changes several files. The next one may be another version, and it has to understand what
+/// the last one has written down.
+#[test]
+fn half_a_change_is_finished_before_an_agent_looks() {
+    let real = Real::new();
+    real.fine(&["trust"]);
+    real.fine(&["stop-host"]);
+    let files = ["a", "b"].map(|name| real.rig.project().join(name));
+    let moves = files.iter().map(|file| {
+        fs::write(file, "old").unwrap();
+        let look = fs::metadata(file).unwrap();
+        let before = json!({ "length": look.len(), "modified": look.modified().unwrap() });
+        json!({ "draft": file.with_extension("draft"), "file": file, "before": before })
+    });
+    let plan = json!({ "moves": moves.collect::<Vec<_>>(), "unneeded": [] });
+    // The first one is in its place already.
+    fs::write(&files[0], "new").unwrap();
+    fs::write(files[1].with_extension("draft"), "new").unwrap();
+    let plans = real.rig.place.folder.join("changes");
+    fs::create_dir_all(&plans).unwrap();
+    fs::write(plans.join("1-0.json"), plan.to_string()).unwrap();
+
+    let steps = [
+        call("read", json!({ "path": "a" })),
+        call("read", json!({ "path": "b" })),
+        say("Both are new."),
+    ];
+    real.fine(&["new", "--id", "after", &prompt("Look", &steps)]);
+    assert_eq!(real.results(), ["new", "new"]);
+    assert_eq!(fs::read_dir(&plans).unwrap().count(), 0);
+    assert!(!files[1].with_extension("draft").exists());
 }
 
 #[test]
