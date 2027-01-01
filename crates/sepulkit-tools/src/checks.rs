@@ -14,11 +14,14 @@ use crate::{
 };
 
 mod count;
+mod failed;
 mod text;
 
 pub(crate) use count::tests as count_tests;
+pub(crate) use failed::{Script, words as what_has_failed};
 pub use text::About;
 pub(crate) use text::End;
+
 /// A program that checks something.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Check {
@@ -55,34 +58,54 @@ pub struct Run {
     pub tests: Option<u64>,
 }
 
-/// The checks among the programs of a command that has ended just now. If Windows has left out some,
-/// `named` are those that its text [names](About::runs).
-pub(crate) fn runs(
+/// What a command has run.
+#[derive(Debug, Default)]
+pub(crate) struct Seen {
+    pub checks: Vec<Run>,
+    /// Only those that the shell itself has started. Whatever others start is up to them.
+    pub scripts: Vec<Script>,
+}
+
+/// The checks and scripts among the programs of a command that has ended just now. For `was_cut`, see
+/// [`About::was_cut`]. If Windows has left out some, `named` are the checks that its text [names](About::runs).
+pub(crate) fn seen(
     programs: &Programs,
     about: &About,
+    was_cut: bool,
     named: impl FnOnce() -> Vec<Run>,
-) -> Vec<Run> {
+) -> Seen {
     let now: Timestamp = SystemTime::now().into();
     let all = &programs.all;
-    // What's known about those that each of them has started: whether there are any, and whether one has failed.
+    // What's known about the checks in each of them: whether there are any, and whether one has failed.
     let mut inside = vec![(false, false); all.len()];
-    let mut runs = Vec::new();
+    let (mut runs, mut scripts) = (Vec::new(), Vec::new());
     for (at, program) in all.iter().enumerate().rev() {
         let (has_some, some_have_failed) = inside[at];
         let code = program.ended.map(|(_, code)| code);
-        let was_stopped = code.is_none_or(|code| is_stopped(code, about.may_cut()));
-        let has_failed = !was_stopped && code != Some(0);
+        let was_stopped = code.is_none_or(|code| is_stopped(code, was_cut));
+        // If nobody has read the rest, it may have failed because of that.
+        let code = code.filter(|code| !was_stopped && (*code == 0 || !was_cut));
+        let check = check(&program.line);
+        let has_failed = check.is_some() && code.is_some_and(|code| code != 0);
         if let Some(above) = program.within.filter(|above| *above < at) {
-            inside[above].0 = true;
+            inside[above].0 |= check.is_some() || has_some;
             inside[above].1 |= has_failed || some_have_failed;
         }
+        let Some(check) = check else {
+            // If a check in there has failed, that says it all.
+            if !some_have_failed && let Some(name) = failed::script(&program.line) {
+                scripts.push(Script {
+                    name,
+                    code: code
+                        .filter(|code| !about.ends_others() && !failed::is_from_outside(*code)),
+                });
+            }
+            continue;
+        };
         // Whoever only starts others is no check of its own, unless something else in there has failed.
         if has_some && (some_have_failed || !has_failed) {
             continue;
         }
-        let Some(check) = check(&program.line) else {
-            continue;
-        };
         let folder = program.folder.as_ref();
         runs.push(Run {
             name: check.name,
@@ -90,12 +113,13 @@ pub(crate) fn runs(
             folder: folder.map(|folder| folder.to_string_lossy().into_owned()),
             begun: program.begun.into(),
             ended: program.ended.map_or(now, |(at, _)| at.into()),
-            code: code.filter(|_| !was_stopped),
+            code,
             was_stopped,
             tests: None,
         });
     }
     runs.reverse();
+    scripts.reverse();
     if programs.has_gaps {
         // Those from the Store run somewhere else at first.
         let program = |name: &str| name.split(' ').next().map(str::to_owned);
@@ -104,15 +128,19 @@ pub(crate) fn runs(
         let is_new = |run: &Run| !known.contains(&program(&run.name));
         runs.extend(named().into_iter().filter(is_new));
     }
-    runs
+    Seen {
+        checks: runs,
+        scripts,
+    }
 }
 
-/// Whether that's the exit code of a program on Windows that somebody has ended. `may_cut`: PowerShell ends
-/// those before `Select-Object -First` in that way.
-fn is_stopped(code: i32, may_cut: bool) -> bool {
-    /// By Ctrl+C, or because its window was closed.
-    const INTERRUPTED: i32 = 0xc000_013a_u32.cast_signed();
-    code == INTERRUPTED || code == -1 && may_cut
+/// The exit code of a program on Windows that somebody has ended with Ctrl+C, or by closing its window.
+const INTERRUPTED: i32 = 0xc000_013a_u32.cast_signed();
+
+/// Whether that's the exit code of a program on Windows that somebody has ended. `was_cut`: before version 7.7,
+/// PowerShell ends those before `Select-Object -First` in that way.
+fn is_stopped(code: i32, was_cut: bool) -> bool {
+    code == INTERRUPTED || code == -1 && was_cut
 }
 
 /// Each line is a program and the words that it has to begin with. Options can be anywhere.
@@ -335,18 +363,20 @@ const NO_CHECK: &str = "--help -h --version --list --list-tests --listtests --co
 /// Nobody needs more of a command than this to know it again.
 const LONGEST_NAME: usize = 100;
 
+/// How many programs can only be there to start the next one. Nobody nests more of them.
+const DEEPEST: usize = 8;
+
 /// Whether a program should be followed while a command runs.
 pub(crate) fn interest(line: &[String]) -> Option<Interest> {
-    check(line).map(|check| match check.is_runner {
-        true => Interest::Both,
-        false => Interest::Itself,
-    })
+    match check(line) {
+        Some(check) if check.is_runner => Some(Interest::Both),
+        Some(_) => Some(Interest::Itself),
+        None => failed::script(line).map(|_| Interest::OfShell),
+    }
 }
 
 /// What this program checks, if it's known. The first word is the program, also with its folder.
 pub fn check(line: &[String]) -> Option<Check> {
-    // Nobody nests more of them.
-    const DEEPEST: usize = 8;
     let mut line = line.to_vec();
     for _ in 0..DEEPEST {
         let (program, arguments) = line.split_first()?;
@@ -586,8 +616,9 @@ fn cut(text: &str, longest: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::Program;
 
-    fn line(text: &str) -> Vec<String> {
+    pub fn line(text: &str) -> Vec<String> {
         text.split(' ').map(ToString::to_string).collect()
     }
 
@@ -673,6 +704,115 @@ mod tests {
         assert_eq!(about(&quoted).unwrap(), "!jest -t \"a 'b' c\" \"\"");
         let long = check(&line(&format!("pytest {}", "a".repeat(500)))).unwrap();
         assert_eq!(long.name.chars().count(), LONGEST_NAME + 1);
+    }
+
+    /// Each program with the one that has started it, if that's in the list, and with its exit code.
+    #[test]
+    fn exit_codes_belong_to_the_program_that_says_the_most() {
+        let pytest = ("pytest a", None, Some(5));
+        let none: &[&str] = &[];
+        for (programs, was_cut, checks, scripts) in [
+            (&[pytest][..], false, &["pytest a: 5"][..], none),
+            (
+                &[
+                    ("npm test", None, Some(1)),
+                    ("node test.js", Some(0), Some(1)),
+                ],
+                false,
+                &["npm test: 1"],
+                &["node test.js: 1"],
+            ),
+            (
+                &[
+                    ("python run.py", None, Some(1)),
+                    ("pytest a", Some(0), Some(5)),
+                ],
+                false,
+                &["pytest a: 5"],
+                none,
+            ),
+            (
+                &[
+                    ("python run.py", None, Some(1)),
+                    ("pytest a", Some(0), Some(0)),
+                ],
+                false,
+                &["pytest a: 0"],
+                &["python run.py: 1"],
+            ),
+            (
+                &[
+                    ("npm test", None, Some(0)),
+                    ("node run.js", Some(0), Some(0)),
+                    ("pytest a", Some(1), Some(5)),
+                ],
+                false,
+                &["pytest a: 5"],
+                none,
+            ),
+            // PowerShell has ended it, or it has failed because nobody has read the rest.
+            (
+                &[("pytest a", None, Some(-1))],
+                true,
+                &["pytest a: stopped"],
+                none,
+            ),
+            (&[pytest], true, &["pytest a: ?"], none),
+            (
+                &[("python x.py", None, Some(120))],
+                true,
+                none,
+                &["python x.py: ?"],
+            ),
+            (
+                &[("python x.py", None, Some(0))],
+                true,
+                none,
+                &["python x.py: 0"],
+            ),
+            (
+                &[("python x.py", None, Some(-1))],
+                false,
+                none,
+                &["python x.py: ?"],
+            ),
+            (
+                &[("python x.py", None, None)],
+                false,
+                none,
+                &["python x.py: ?"],
+            ),
+        ] {
+            let now = SystemTime::now();
+            let all = programs.iter().map(|(text, within, code)| Program {
+                line: line(text),
+                folder: None,
+                interest: interest(&line(text)).unwrap(),
+                within: *within,
+                begun: now,
+                ended: code.map(|code| (now, code)),
+            });
+            let all = Programs {
+                all: all.collect(),
+                has_gaps: false,
+            };
+            let seen = seen(&all, &About::new(""), was_cut, Vec::new);
+            let show = |name: &str, code: Option<i32>, was_stopped| match code {
+                Some(code) => format!("{name}: {code}"),
+                None if was_stopped => format!("{name}: stopped"),
+                None => format!("{name}: ?"),
+            };
+            let of_checks = seen.checks.iter();
+            let of_checks: Vec<_> = of_checks
+                .map(|it| show(&it.name, it.code, it.was_stopped))
+                .collect();
+            let of_scripts = seen.scripts.iter();
+            let of_scripts: Vec<_> = of_scripts
+                .map(|it| show(&it.name, it.code, false))
+                .collect();
+            assert_eq!(of_checks, checks, "{programs:?}");
+            assert_eq!(of_scripts, scripts, "{programs:?}");
+        }
     }
 
     /// They only say something about themselves, they change what they find, or they go on for ever.

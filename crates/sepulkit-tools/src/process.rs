@@ -83,6 +83,8 @@ pub enum Interest {
     Itself,
     /// It may only be there to start others. So both can count.
     Both,
+    /// The same, but it only counts if the shell itself has started it.
+    OfShell,
 }
 
 /// Says that for a program by its name and its arguments. `None` if it's like any other.

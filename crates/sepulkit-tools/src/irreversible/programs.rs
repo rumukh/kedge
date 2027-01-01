@@ -535,6 +535,11 @@ const INTERPRETERS: &[(&str, &str)] = &[
     ("php", "-d"),
 ];
 
+pub fn is_interpreter(name: &str) -> bool {
+    let mut all = INTERPRETERS.iter().flat_map(|(names, _)| names.split(' '));
+    all.any(|it| it == name)
+}
+
 /// What these package managers can do themselves. They take everything else for a program or a
 /// script of the project.
 const PACKAGE_MANAGERS: &[(&str, &str)] = &[

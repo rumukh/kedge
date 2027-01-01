@@ -1,5 +1,7 @@
 //! The programs in a command, without following what they do.
 
+use std::mem;
+
 use super::{
     Command, Language, Piece, Step, Word, bash, cmd, powershell,
     programs::{self, Script, joined, name},
@@ -14,6 +16,9 @@ pub struct Pipe {
     pub programs: Vec<Vec<String>>,
     /// Files that get the output, such as `> a.txt`.
     pub files: Vec<String>,
+    /// Whether what it prints is a part of what the command prints, unless it's sent somewhere else. It isn't if
+    /// it's a value, as in `$x = a | b`. Only `while (a | b)` in PowerShell isn't recognised.
+    pub is_shown: bool,
     /// How to get to its folder from where the command starts, one step after the other. `None` if that's not
     /// certain.
     pub folder: Option<Vec<String>>,
@@ -33,6 +38,7 @@ pub fn pipes(command: &str, language: Language) -> Vec<Pipe> {
         all: Vec::new(),
         folder: Some(Vec::new()),
         depth: 0,
+        is_shown: true,
     };
     all.script(command, language);
     all.all
@@ -44,6 +50,8 @@ struct Collector {
     folder: Option<Vec<String>>,
     /// How many scripts there are around this one.
     depth: usize,
+    /// See [`Pipe::is_shown`].
+    is_shown: bool,
 }
 
 impl Collector {
@@ -80,10 +88,11 @@ impl Collector {
                 }
                 Step::Scope(steps) => self.apart(steps, language),
                 Step::Went(steps) => self.add(steps, language),
+
                 Step::While(steps) | Step::Maybe(steps) | Step::Else(steps) => {
                     self.maybe(steps, language)
                 }
-                Step::Function(_, steps) => self.maybe(steps, language),
+                Step::Function(_, steps) => self.hidden(|it| it.maybe(steps, language)),
                 Step::Parameters(_) | Step::Unclear(_) => {}
             }
         }
@@ -96,6 +105,13 @@ impl Collector {
         if self.folder != before {
             self.folder = None;
         }
+    }
+
+    /// Nobody knows who gets to see what comes out of that.
+    fn hidden(&mut self, add: impl FnOnce(&mut Self)) {
+        let before = mem::replace(&mut self.is_shown, false);
+        add(self);
+        self.is_shown = before;
     }
 
     /// It has a current folder of its own.
@@ -126,12 +142,14 @@ impl Collector {
             language,
             programs: Vec::new(),
             files: Vec::new(),
+            is_shown: self.is_shown,
             folder: self.folder.clone(),
         };
+
         for command in commands {
             self.words(&command.words, language);
             for block in &command.blocks {
-                self.apart(block, language);
+                self.hidden(|it| it.apart(block, language));
             }
             let files = command.outputs.iter().map(|file| ("> ", file));
             let files = files.chain(command.additions.iter().map(|file| (">> ", file)));
@@ -155,7 +173,9 @@ impl Collector {
     fn words(&mut self, words: &[Word], language: Language) {
         for piece in words.iter().flat_map(|word| &word.pieces) {
             match piece {
-                Piece::Output(steps) | Piece::File(steps) => self.apart(steps, language),
+                Piece::Output(steps) | Piece::File(steps) => {
+                    self.hidden(|it| it.apart(steps, language));
+                }
                 _ => {}
             }
         }
@@ -182,7 +202,7 @@ impl Collector {
                     line => joined(line, '"'),
                 });
                 self.depth += 1;
-                self.apart(&steps, Language::PowerShell);
+                self.hidden(|it| it.apart(&steps, Language::PowerShell));
                 self.depth -= 1;
                 return true;
             }
@@ -193,7 +213,7 @@ impl Collector {
         };
         let before = self.folder.clone();
         self.depth += 1;
-        self.script(&text, other);
+        self.hidden(|it| it.script(&text, other));
         self.depth -= 1;
         self.folder = before;
         true
@@ -290,6 +310,62 @@ mod tests {
             ("pwsh -NoProfile -Command \"a; b\"", "a\nb"),
         ] {
             assert_eq!(show(command, Language::PowerShell), expected, "{command}");
+        }
+    }
+
+    #[test]
+    fn only_what_is_surely_shown_counts_as_shown() {
+        let is_shown = |command: &str, language| {
+            let pipes = pipes(command, language);
+            let mut those = pipes.iter().filter(|it| it.programs[0][0] == "a");
+            let first = those.next().unwrap_or_else(|| panic!("{command}"));
+            assert!(those.all(|it| it.is_shown == first.is_shown), "{command}");
+            first.is_shown
+        };
+        for (command, language) in [
+            ("a | b", Language::Bash),
+            ("cd x && a 2>&1 | b || c", Language::Bash),
+            ("if x; then a; fi; for x in 1 2; do a; done", Language::Bash),
+            ("a | b; c > /dev/null", Language::Bash),
+            ("a 2>$null | b", Language::PowerShell),
+            ("if ($x) { a } else { a | b }", Language::PowerShell),
+            (
+                "try { a } catch { c }; foreach ($y in $x) { a }",
+                Language::PowerShell,
+            ),
+        ] {
+            assert!(is_shown(command, language), "{command}");
+        }
+        for command in [
+            "x=$(a | b)",
+            "echo \"`a`\"",
+            "(a; b) | head",
+            "for x in 1 2; do a; done | head",
+            "f() { a; }; f",
+            "diff <(a) b",
+            "bash -c 'a' | head",
+        ] {
+            assert!(!is_shown(command, Language::Bash), "{command}");
+        }
+        for command in [
+            "$x = a | b; $x",
+            "$null = a",
+            "$x = @(a)",
+            "$x = if ($y) { a }",
+            "$x = foreach ($y in $z) { a }",
+            "$x = & { a }",
+            "if (a) { b }",
+            "foreach ($x in a) { b }",
+            "switch (a) { 1 { b } }",
+            "[void](a)",
+            "\"$(a)\"",
+            "b (a)",
+            "& { a } | b",
+            "1..3 | % { a }",
+            "function f { a }; f",
+            "cmd /c \"a\"",
+        ] {
+            assert!(!is_shown(command, Language::PowerShell), "{command}");
         }
     }
 

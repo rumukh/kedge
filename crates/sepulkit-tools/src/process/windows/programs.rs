@@ -89,6 +89,8 @@ struct Alive {
     within: Option<usize>,
     /// Nothing that it starts counts any more.
     is_enough: bool,
+    /// Nobody in the job has started it.
+    is_shell: bool,
 }
 
 struct Seen {
@@ -114,6 +116,8 @@ struct AliveParts {
     own: Option<usize>,
     within: Option<usize>,
     is_enough: bool,
+    #[serde(default)]
+    is_shell: bool,
     has_handle: bool,
 }
 
@@ -217,10 +221,15 @@ impl State {
             own: None,
             within: parent.and_then(|it| it.within),
             is_enough: parent.is_some_and(|it| it.is_enough),
+            is_shell: parent.is_none(),
+        };
+        let counts = |interest: &Interest| {
+            *interest != Interest::OfShell || parent.is_some_and(|it| it.is_shell)
         };
         if !alive.is_enough
             && let Some(line) = line_of(&process)
             && let Some(interest) = self.interests.and_then(|interests| interests(&line))
+            && counts(&interest)
         {
             alive.own = Some(self.seen.len());
             alive.is_enough = interest == Interest::Itself;
@@ -352,6 +361,7 @@ impl Watched {
                 own: it.own,
                 within: it.within,
                 is_enough: it.is_enough,
+                is_shell: it.is_shell,
                 has_handle,
             }
         });
@@ -419,6 +429,7 @@ impl Before {
                 own,
                 within,
                 is_enough: it.is_enough,
+                is_shell: it.is_shell,
             };
             state.alive.insert(it.id, alive);
         }
