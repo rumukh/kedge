@@ -418,7 +418,14 @@ fn changed_file(name: String, pieces: &[Piece], is_own: bool) -> ChangedFile {
             notes.push(text);
         }
     }
-    let who = notes.join(", then ");
+    let who = match &notes[..] {
+        // How it began and how it ended says the most.
+        [first, between @ .., last] if between.len() > 1 => {
+            let steps = number(between.len() as u64);
+            format!("{first}, then in {steps} more steps, then {last}")
+        }
+        _ => notes.join(", then "),
+    };
     let note = match (is_new, is_gone, &*who) {
         (true, _, "edited") => "new".into(),
         (_, true, "edited") => "gone".into(),

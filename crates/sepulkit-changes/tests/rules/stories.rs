@@ -831,6 +831,21 @@ pub fn tell<W: World>(new: &(dyn Fn(bool) -> W + Sync), with_restarts: bool) -> 
         &[],
     );
     told.with(
+        "Five commands change the same file, one after the other",
+        move || {
+            let mut story = start();
+            for n in ["1", "2", "3", "4", "5"] {
+                story.run(&format!("python {n}.py"), |run| {
+                    run.does(|s| s.add(PARSE, n))
+                });
+            }
+            story.end()
+        },
+        "1 file changed +5 −0 · no check seen",
+        &["while `python 1.py` ran, then in 3 more steps, then while `python 5.py` ran"],
+        &["2.py"],
+    );
+    told.with(
         "It fails, passes, fails and passes",
         move || {
             start()
