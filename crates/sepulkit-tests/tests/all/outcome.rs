@@ -3,7 +3,7 @@
 
 use std::{
     env, fs,
-    io::{Read, Write},
+    io::Read,
     process::Stdio,
     thread,
     time::{Duration, Instant},
@@ -245,13 +245,12 @@ fn a_long_turn_stays_quick() {
         let host = hosts::newest(&real.rig.place.folder).unwrap();
         let before = used(host).unwrap();
         let start = Instant::now();
-        // It's too long for an argument.
-        let mut waiting = real.command(&["new", "--id", "long", "-"]);
-        waiting.stdin(Stdio::piped()).stdout(Stdio::null());
-        let mut waiting = waiting.stderr(Stdio::piped()).spawn().unwrap();
-        let mut given = waiting.stdin.take().unwrap();
-        given.write_all(prompt("Work", &steps).as_bytes()).unwrap();
-        drop(given);
+        let script = real.rig.project().with_file_name("script.json");
+        fs::write(&script, serde_json::to_string(&steps).unwrap()).unwrap();
+        let text = format!("Work\n```script\n@{}\n```", script.display());
+        let mut waiting = real.command(&["new", "--id", "long", &text]);
+        waiting.stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut waiting = waiting.spawn().unwrap();
         let mut progress = waiting.stderr.take().unwrap();
         let notes = thread::spawn(move || {
             let mut notes = String::new();
@@ -262,7 +261,8 @@ fn a_long_turn_stays_quick() {
         while waiting.try_wait().unwrap().is_none() {
             let looks = real.rig.place.folder.join("looks");
             let logs = fs::read_dir(looks).into_iter().flatten().flatten();
-            let logs = logs.filter_map(|log| Some(log.metadata().ok()?.len()));
+            // On Windows, the folder itself doesn't know how large an open file is.
+            let logs = logs.filter_map(|log| Some(fs::metadata(log.path()).ok()?.len()));
             largest = largest.max(logs.sum::<u64>());
             most = most.max(used(host).unwrap().memory);
             thread::sleep(Duration::from_millis(200));

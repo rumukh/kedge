@@ -163,7 +163,13 @@ fn next_step(request: &Value) -> Step {
     // A shell on Windows may have made other line ends of them.
     let prompt = text(&messages[at]).replace("\r\n", "\n");
     let script = prompt.split_once("```script\n").unwrap().1;
-    let steps: Vec<Step> = serde_json::from_str(script.split_once("\n```").unwrap().0).unwrap();
+    let script = script.split_once("\n```").unwrap().0;
+    // A very long one is in a file, because nobody passes on such a prompt as it is.
+    let script = match script.strip_prefix('@') {
+        Some(file) => fs::read_to_string(file).unwrap(),
+        None => script.into(),
+    };
+    let steps: Vec<Step> = serde_json::from_str(&script).unwrap();
     let mut step = steps[replies.count()].clone();
     for call in &mut step.calls {
         if let Some(command) = call.arguments["command"].as_str()
