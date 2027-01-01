@@ -765,6 +765,14 @@ pub fn chat(chat: &Chat) -> Update {
     }
 }
 
+/// Its agent lets others work for it, and nothing asks the user.
+pub fn details_with_others() -> Value {
+    let mut details = details(true, 82_400);
+    details["allowsAll"] = true.into();
+    details["together"] = json!({ "cost": credits(3_412), "others": 4 });
+    details
+}
+
 /// Another level isn't free with this model.
 pub fn details_with_price() -> Value {
     json!({

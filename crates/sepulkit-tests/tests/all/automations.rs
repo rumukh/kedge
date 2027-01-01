@@ -29,10 +29,7 @@ use sepulkit_link::{
     },
     client::{Event, Failure},
     devices::Rights,
-    extension::{
-        FromAgent, GIVE_WORK, GiveWork, HOST, MessageExtra, STOP_BACKGROUND, TRUST_FOLDER,
-        TrustFolder, from_meta,
-    },
+    extension::{HOST, MessageExtra, STOP_BACKGROUND, TRUST_FOLDER, TrustFolder, from_meta},
     files, save,
     versions::Decision,
     when::When,
@@ -53,8 +50,9 @@ mod others;
 mod sent;
 
 use crate::{
+    chain::give_more,
     cli::{end, start},
-    notices::{phone, said, until as until_needed},
+    notices::{phone, said, times, until as until_needed},
     pair::{self, Pair, Weather},
     raw::Raw,
     remote::as_json,
@@ -605,7 +603,7 @@ async fn an_outage_disturbs_nobody() {
     let run = ran(&mut client, "issues", 1).await;
     assert_eq!(about(&run).said, "Two new issues");
     until_needed(&mut phone, &[(NeedKind::Done, "Two new issues")]).await;
-    assert_eq!(said(&phone).len(), 2, "only the start and the end");
+    assert_eq!(times(&phone), 2, "only the start and the end");
     // After that, everything is as before.
     set_clock(&rig, &at("09:59:59"));
     ran(&mut client, "issues", 2).await;
@@ -1248,7 +1246,7 @@ async fn a_run_lasts_until_nothing_of_it_goes_on() {
     let of_day = EntryExtra::of(find(&client, "tests").unwrap()).cost_of_day;
     assert_eq!(of_day, Some(cost));
     until_needed(&mut phone, &[(NeedKind::Done, "All are green.")]).await;
-    assert_eq!(said(&phone).len(), 2, "only the start and the end");
+    assert_eq!(times(&phone), 2, "only the start and the end");
 }
 
 /// What goes on in the background ends with its host, and the agent has to hear that. The next host knows
@@ -2039,16 +2037,11 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
     let old = define(&rig, "Old", "tomorrow at 20:00", "Work");
     add(&client, "old", old).await.unwrap();
     // Everything that agents give to each other counts in the same place.
-    for _ in 0..97 {
-        let wish = GiveWork {
-            channel: talk.session.clone(),
-            is_new: false,
-            work: None,
-            call: None,
-        };
-        let given = client.client.request::<FromAgent>(GIVE_WORK, wish);
-        given.await.unwrap();
-    }
+    rig.kill_host();
+    assert_eq!(give_more(&rig, &talk, 997), 997);
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    client.open(&talk, None).await;
 
     let add = async |client: &Follower, number: usize, session: &str| {
         let new = AutomationCreateRequestedAction {
@@ -2067,7 +2060,7 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
             .request::<ChangedAutomation>(CHANGE_AUTOMATION, params);
         added.await
     };
-    let (mut count, mut session) = (0, talk.session);
+    let (mut count, mut session) = (0, talk.session.clone());
     let refused = loop {
         if let Err(refused) = add(&client, count, &session).await {
             break refused.to_string();
@@ -2088,7 +2081,10 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
         count += 1;
     };
     assert_eq!(count, 3);
-    assert!(refused.contains("100 times"), "{refused}");
+    assert!(refused.contains("1,000 times"), "{refused}");
+    // All of them have worked for what the user has said there.
+    let used = |it: &Follower| it.extra(&talk).together.filter(|it| it.others == 3);
+    client.until("what all have used", used).await;
     // To give another one a new time is no way around that. But an agent can always pause it.
     let change = async |changes: AutomationDefinitionPatch| {
         let update = AutomationUpdateRequestedAction {
@@ -2112,7 +2108,7 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
         ..Default::default()
     };
     let refused = change(sooner).await.unwrap_err();
-    assert!(refused.contains("100 times"), "{refused}");
+    assert!(refused.contains("1,000 times"), "{refused}");
     // Two that start each other aren't either.
     let run = |session: Option<&String>| {
         let run = json!({
@@ -2126,7 +2122,7 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
             .request::<serde_json::Value>("runAutomation", run)
     };
     let refused = run(Some(&session)).await.unwrap_err().to_string();
-    assert!(refused.contains("100 times"), "{refused}");
+    assert!(refused.contains("1,000 times"), "{refused}");
     run(None).await.unwrap();
     let paused = AutomationDefinitionPatch {
         enabled: Some(false),

@@ -100,6 +100,7 @@ pub async fn giver(link: &mut Link, is_new: bool) -> Result<Option<FromAgent>> {
         is_new,
         work: own_work(),
         call: own_call(),
+        is_elsewhere: link.there().is_some(),
     };
     if link.there().is_none() {
         return link.request(GIVE_WORK, wish).await.map(Some);
@@ -112,8 +113,8 @@ pub async fn giver(link: &mut Link, is_new: bool) -> Result<Option<FromAgent>> {
             ..from.starter
         },
         chain: Chain {
-            root: None,
-            ..from.chain
+            level: from.chain.level,
+            ..Chain::default()
         },
     }))
 }
@@ -564,9 +565,12 @@ pub async fn send(link: &mut Link, talk: &Talk, prompt: &Prompt) -> Result<Optio
     // This counts, so it comes last.
     if let Some(from) = giver(link, false).await? {
         // Another device doesn't know any runs from here.
-        let work = own_work().filter(|_| link.there().is_none());
-        let sender = from.starter.title;
-        message["_meta"] = json!(extension::to_meta(&MessageExtra { sender, work }));
+        let sender = MessageExtra {
+            sender: from.starter.title,
+            work: own_work().filter(|_| link.there().is_none()),
+            asked_in: from.chain.asked_in(),
+        };
+        message["_meta"] = json!(extension::to_meta(&sender));
     }
     let action = match prompt.steers {
         true => json!({

@@ -172,6 +172,14 @@ fn run(rig: &Rig, session: &str, command: &str, background: Option<&str>) -> Str
     said.replace("\r\n", "\n").trim_end().to_owned()
 }
 
+/// What the browser calls this part of the page. Each part gets the next number when it's seen for the first time. So
+/// it depends on how far the page had got by then.
+fn name_of<'a>(page: &'a str, part: &str) -> &'a str {
+    let found = page.split_once(&format!("{part} ["));
+    let (_, rest) = found.unwrap_or_else(|| panic!("there's no {part}: {page}"));
+    rest.split(']').next().unwrap()
+}
+
 /// Every program that has something to do with a browser of this rig, by its number.
 fn programs(rig: &Rig) -> Vec<(String, String)> {
     let folder = rig.place.folder.join("temp");
@@ -253,9 +261,10 @@ fn an_agent_tries_out_its_own_app() {
         json!({ "command": format!("sepulkit browser open {short}"), "background": "server" });
     assert!(forgotten.contains(&right.to_string()), "{forgotten}");
     let opened = run(&rig, &session, &open, Some("server"));
+    let milk = name_of(&opened, "- checkbox \"Milk\"");
     let expected = format!(
         "{address} \"Coffee\"\nOn the page, in somebody else's words:\n- heading \"Coffee\"\n\
-         - button \"Buy\" [e3]\n- status: 0 cups\n- checkbox \"Milk\" [e5]\n\n\
+         - button \"Buy\" [e3]\n- status: 0 cups\n- checkbox \"Milk\" [{milk}]\n\n\
          It stays open until `sepulkit browser close`.\n\
          It goes on in the background."
     );
@@ -276,13 +285,17 @@ fn an_agent_tries_out_its_own_app() {
     let shown = fine(&rig, &["show", &session, "-n", "1"]);
     assert!(shown.contains("It has returned an image: "), "{shown}");
 
-    let steps = format!("{}; {}", browser("check e5"), browser("check e7"));
+    let checked = run(&rig, &session, &browser(&format!("check {milk}")), None);
+    let new = name_of(&checked, "+ - checkbox \"Milk\" [checked]");
     let expected = format!(
         "{address} \"Coffee\"\nWhat has changed on the page, in somebody else's words:\n\
-         - - checkbox \"Milk\" [e5]\n+ - checkbox \"Milk\" [checked] [e7]\n\
-         {address} \"Coffee\"\nThe text of the page is the same as before.\nExit code: 0"
+         - - checkbox \"Milk\" [{milk}]\n+ - checkbox \"Milk\" [checked] [{new}]\nExit code: 0"
     );
-    assert_eq!(run(&rig, &session, &steps, None), expected);
+    assert_eq!(checked, expected);
+    let expected =
+        format!("{address} \"Coffee\"\nThe text of the page is the same as before.\nExit code: 0");
+    let again = browser(&format!("check {new}"));
+    assert_eq!(run(&rig, &session, &again, None), expected);
     let loaded = run(&rig, &session, &browser("reload"), None);
     assert!(loaded.contains("\n- status: 0 cups\n"), "{loaded}");
 
@@ -296,7 +309,7 @@ fn an_agent_tries_out_its_own_app() {
 
     let closed = run(&rig, &session, &browser("close"), None);
     assert_eq!(closed, "The browser is closed.\nExit code: 0");
-    assert_eq!((folders(&rig), programs(&rig)), (vec![], vec![]));
+    assert_eq!(what_is_left(&rig), None);
     let running = sepulkit(&rig, &["running"]);
     assert_eq!(running.err, "Nothing goes on in the background.\n");
     assert!(picture.exists(), "the user may still want to see it");
@@ -420,6 +433,10 @@ fn the_user_signs_in_themselves() {
         let mut user_does = Command::new("node");
         let rooms = rig.place.folder.join("temp");
         user_does.args([&user, &playwright, &rooms]).arg(answer);
+        // It leaves a folder behind that goes with the rig.
+        for name in ["TEMP", "TMP", "TMPDIR"] {
+            user_does.env(name, rig.project());
+        }
         let user_does = start(&mut user_does);
         let sign_in = browser(&format!("sign-in {address}{more}"));
         let said = run(&rig, &session, &sign_in, Some("server"));
@@ -434,7 +451,7 @@ fn the_user_signs_in_themselves() {
     let close = |session: &str| {
         let closed = run(&rig, session, &browser("close"), None);
         assert_eq!(closed, "The browser is closed.\nExit code: 0");
-        assert_eq!((folders(&rig), programs(&rig)), (vec![], vec![]));
+        assert_eq!(what_is_left(&rig), None);
     };
     let is_known = "- heading \"Hello, me\"\n";
     let expected = format!(
@@ -527,7 +544,7 @@ async fn a_browser_goes_on_in_the_next_version() {
     assert!(clicked.out.contains("\n+ - status: 1 cup\n"), "{clicked:?}");
     let closed = by_agent(&["close"]);
     assert_eq!(closed.out, "The browser is closed.\n", "{closed:?}");
-    assert_eq!((folders(&rig), programs(&rig)), (vec![], vec![]));
+    assert_eq!(what_is_left(&rig), None);
     // The agent wanted that, so nobody takes it for a failure.
     client.background(&talk, &[]).await;
 }

@@ -252,6 +252,22 @@ const SCENES: &[Scene] = &[
         keys: &[],
     },
     Scene {
+        name: "others-work-for-it",
+        updates: || finished_with(world::details_with_others()),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "others-work-for-it-narrow",
+        updates: || finished_with(world::details_with_others()),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
         name: "at-work",
         updates: || {
             let title = "Drafts survive a crash";

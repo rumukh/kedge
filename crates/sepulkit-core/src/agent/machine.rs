@@ -6,7 +6,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fmt,
+    fmt, iter,
     path::Path,
     sync::Arc,
     time::Duration,
@@ -1629,7 +1629,12 @@ impl Agent {
             Phase::Ended(ended) => ended.is_error && is_one_of(call, CHANGES),
             _ => false,
         });
-        let files: Vec<String> = failed.map(|call| file_of(&call.call)).collect();
+        let mut files = Vec::new();
+        for file in failed.flat_map(|call| files_of(&call.call)) {
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
         (!files.is_empty()).then(|| words::without_changes(&files))
     }
 
@@ -1833,6 +1838,14 @@ impl Agent {
                 work: prompt.work,
             },
         );
+        let goes_on_from = match (&prompt.ended, prompt.silent) {
+            (Some(ended), _) => ended.what.turn,
+            (None, Some(call)) => {
+                let silent = self.background().iter().find(|it| it.call == call);
+                silent.and_then(|it| it.turn)
+            }
+            (None, None) => None,
+        };
         fx.events.push(Event::TurnStarted {
             turn: prompt.id,
             at: fx.now,
@@ -1840,6 +1853,7 @@ impl Agent {
             model,
             extra: prompt.extra,
             work: prompt.work,
+            goes_on_from,
             waited: fx.arrived != Some(prompt.id) && !prompt.delivery.is_note(),
         });
         if let Some(message) = prompt.missing {
@@ -2399,11 +2413,17 @@ fn parse_arguments(arguments: &str) -> Result<Value, String> {
     }
 }
 
-/// Which file a call is about, as the model has written it.
-fn file_of(call: &ToolCall) -> String {
+/// Which files a change is about, as the model has written them. One call can have several.
+fn files_of(call: &ToolCall) -> Vec<String> {
     let arguments = parse_arguments(&call.arguments).unwrap_or_default();
-    let path = arguments["path"].as_str().unwrap_or("a file");
-    context::shorten(path, 300)
+    let changes = arguments["changes"].as_array().into_iter().flatten();
+    let paths = iter::once(&arguments).chain(changes);
+    let paths = paths.filter_map(|it| it["path"].as_str());
+    let files: Vec<_> = paths.map(|path| context::shorten(path, 300)).collect();
+    match files.is_empty() {
+        true => vec!["a file".into()],
+        false => files,
+    }
 }
 
 fn is_over(now: Timestamp, since: Timestamp, until: Timestamp) -> bool {

@@ -17,12 +17,10 @@ use ahp_types::{
     actions::{ChatIsReadChangedAction, StateAction},
     common::Uri,
     errors::{ahp_error_codes as ahp, json_rpc_error_codes as rpc},
-    state::{ResponsePart, SessionStatus, Turn, TurnState},
+    state::{ModelSelection, ResponsePart, SessionStatus, Turn, TurnState},
 };
 use sepulkit_core::{
-    agent::{
-        Delivery, Event, Input, Left, ModelChoice, Prompt, Status, Stopped, TurnEnd, TurnHead,
-    },
+    agent::{Delivery, Event, Input, Left, Prompt, Status, Stopped, TurnEnd, TurnHead},
     id::{ExecutionId, GrantId, PromptId, SessionId},
     message::Usage,
     tool::Background,
@@ -112,7 +110,7 @@ pub struct NewSession {
     pub name: String,
     pub title: String,
     pub folder: Option<PathBuf>,
-    pub model: Option<ModelChoice>,
+    pub model: Option<ModelSelection>,
     pub automation: String,
     pub run: Uuid,
     pub set_up_in: SetUpIn,
@@ -267,10 +265,18 @@ impl Actor {
         });
         let like = like.unwrap_or_default();
         if let Some(new) = new {
+            let model = new.model.as_ref();
+            let model = model.map(|model| self.host.choose_model(model, None));
+            let model = match model.transpose() {
+                Ok(model) => model,
+                // The session says so. If somebody lets it go on there all the same, that's with another one.
+                Err(_) if prompt.missing.is_some() => None,
+                Err(fault) => return vec![refused(&fault)],
+            };
             let created = self.create(Create {
                 may_lack_folder: prompt.missing.is_some(),
                 title: new.title,
-                model: new.model,
+                model,
                 run: run.clone(),
                 zone: Some(new.zone),
                 chain,

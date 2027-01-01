@@ -6,7 +6,10 @@
 use std::collections::HashSet;
 
 use jiff::{Timestamp, tz::TimeZone};
-use sepulkit_core::agent::{Prompt, from_automation};
+use sepulkit_core::{
+    agent::{Prompt, from_automation},
+    id::SessionId,
+};
 use sepulkit_link::{automations::NOTHING, when};
 
 use super::machine::{Automation, Cause, End, Ended, Run};
@@ -132,7 +135,15 @@ pub fn of(automation: &Automation, run: &Run) -> Option<Prompt> {
             Some(("What the command has printed".into(), printed))
         }
     };
-    let prompt = prompts::from_automation(run.prompt, &plan.name, parts, attached, plan.once);
+    let asked_in = run.chain.and_then(|chain| chain.asked_in());
+    let prompt = prompts::from_automation(
+        run.prompt,
+        &plan.name,
+        parts,
+        attached,
+        plan.once,
+        asked_in.map(SessionId),
+    );
     Some(Prompt {
         missing: run.missing.clone(),
         ..prompt

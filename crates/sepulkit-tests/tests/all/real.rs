@@ -14,6 +14,7 @@ use std::{
     thread,
 };
 
+use sepulkit_link::names::id_of;
 use sepulkit_tests::{
     Flavour,
     script::{Step, call, prompt, say},
@@ -329,7 +330,10 @@ fn an_agent_changes_files_with_the_real_tools() {
         ),
         call(
             "edit",
-            json!({ "path": "greeting.txt", "old_text": "Hello", "new_text": "Ahoy" }),
+            json!({ "changes": [
+                { "path": "greeting.txt", "old_text": "Hello", "new_text": "Ahoi" },
+                { "path": "greeting.txt", "old_text": "oi", "new_text": "oy" },
+            ] }),
         ),
         call("shell", json!({ "command": show })),
         say("It says Ahoy."),
@@ -358,6 +362,39 @@ fn an_agent_changes_files_with_the_real_tools() {
     wait_until("the account", || {
         status().contains("signed in as octocat through the GitHub CLI")
     });
+}
+
+/// A host can die while it changes several files. The next one may be another version, and it has to understand what
+/// the last one has written down.
+#[test]
+fn half_a_change_is_finished_before_an_agent_looks() {
+    let real = Real::new();
+    real.fine(&["trust"]);
+    real.fine(&["stop-host"]);
+    let files = ["a", "b"].map(|name| real.rig.project().join(name));
+    let moves = files.iter().map(|file| {
+        fs::write(file, "old").unwrap();
+        let look = fs::metadata(file).unwrap();
+        let before = json!({ "length": look.len(), "modified": look.modified().unwrap() });
+        json!({ "draft": file.with_extension("draft"), "file": file, "before": before })
+    });
+    let plan = json!({ "moves": moves.collect::<Vec<_>>(), "unneeded": [] });
+    // The first one is in its place already.
+    fs::write(&files[0], "new").unwrap();
+    fs::write(files[1].with_extension("draft"), "new").unwrap();
+    let plans = real.rig.place.folder.join("changes");
+    fs::create_dir_all(&plans).unwrap();
+    fs::write(plans.join("1-0.json"), plan.to_string()).unwrap();
+
+    let steps = [
+        call("read", json!({ "path": "a" })),
+        call("read", json!({ "path": "b" })),
+        say("Both are new."),
+    ];
+    real.fine(&["new", "--id", "after", &prompt("Look", &steps)]);
+    assert_eq!(real.results(), ["new", "new"]);
+    assert_eq!(fs::read_dir(&plans).unwrap().count(), 0);
+    assert!(!files[1].with_extension("draft").exists());
 }
 
 #[test]
@@ -470,7 +507,8 @@ fn an_agent_cleans_up_after_itself() {
     assert!(others.exists());
 }
 
-/// Nobody has to say that. The commands of an agent know for which run they are.
+/// Nobody has to say that. The commands of an agent know for which run they are, and where the user has asked for
+/// what they do.
 #[test]
 fn what_an_agent_of_an_automation_gives_to_another_one_is_the_same_run() {
     let real = Real::new().and_sepulkit();
@@ -487,16 +525,20 @@ fn what_an_agent_of_an_automation_gives_to_another_one_is_the_same_run() {
     let session = |name: &str| -> Value {
         serde_json::from_str(&real.fine(&["show", name, "--json"])).unwrap()
     };
-    let turn = session("last")["turns"][0].take();
+    let run = session("last");
+    let turn = &run["turns"][0];
     let about = session("other")["turns"][0]["message"]["_meta"]["sepulkit"].take();
     assert_eq!(turn["message"]["origin"]["kind"], "automation", "{turn}");
-    assert_eq!(about, json!({ "sender": "Check", "work": turn["id"] }));
+    let (work, asked_in) = (&turn["id"], &run["session"]);
+    let expected = json!({ "sender": "Check", "work": work, "askedIn": asked_in });
+    assert_eq!(about, expected);
     // What the user asks an agent to do has nothing to do with it.
     let ask = "cat other.txt | sepulkit new --id third -";
     let steps = [call("shell", json!({ "command": ask })), say("It's fine.")];
     real.fine(&["new", "--id", "own", &prompt("Ask them", &steps)]);
     let about = session("third")["turns"][0]["message"]["_meta"]["sepulkit"].take();
-    assert_eq!(about, json!({ "sender": "Ask them" }));
+    let expected = json!({ "sender": "Ask them", "askedIn": id_of("own").to_string() });
+    assert_eq!(about, expected);
 }
 
 /// Agents have no tool for it, only a command. What ends by itself needs no question. What goes on for

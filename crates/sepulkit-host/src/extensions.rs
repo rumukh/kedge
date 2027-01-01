@@ -244,6 +244,15 @@ impl sepulkit_extensions::Host for Outlet {
         let costs = self.costs.since(&host.store, since);
         costs.map_err(|error| format!("Sepulkit can't find out what agents have cost: {error}"))
     }
+
+    fn running_changed(&self, session: SessionId) {
+        let Some(host) = self.host() else { return };
+        let is_told = host.sessions.tell(session, Job::RunningChanged);
+        // The user has to see what runs, also if nobody has opened the session yet.
+        if !is_told && !host.extensions.all.running(session).is_empty() {
+            host.sessions.send(&host, session, Job::RunningChanged);
+        }
+    }
 }
 
 /// A panel, and a client that has come back to it.
@@ -745,8 +754,15 @@ pub async fn consult(
     place: &Place,
     cancel: &CancellationToken,
 ) -> (Vec<(NoteReason, UserMessage)>, Option<News>) {
-    let ask = async |hook, event| {
-        let said = all.hook(hook, event, place, cancel).await;
+    let ask = async |hook, events: &[Value]| {
+        let mut said = all.hook(hook, events, place, cancel).await;
+        // It may say the same about each change of an `edit`.
+        let mut before = Vec::new();
+        said.retain(|it| {
+            let is_new = !before.contains(it);
+            before.extend(is_new.then(|| it.clone()));
+            is_new
+        });
         let said = said.into_iter();
         said.filter_map(|(extension, note)| Some(advice(&extension, note.as_str()?)))
             .collect::<Vec<_>>()
@@ -756,12 +772,10 @@ pub async fn consult(
             let mut notes = Vec::new();
             if let Some(prompt) = prompt {
                 let event = json!({ "prompt": texts(&prompt.parts) });
-                notes.extend(ask(HookName::BeforePrompt, event).await);
+                notes.extend(ask(HookName::BeforePrompt, &[event]).await);
             }
             for call in calls {
-                if let Some(event) = ended(call) {
-                    notes.extend(ask(HookName::AfterCall, event).await);
-                }
+                notes.extend(ask(HookName::AfterCall, &ended(call)).await);
             }
             let news = match moment.memory {
                 Some(memory) => all.news(place.session, &memory.0.to_string()).await,
@@ -775,7 +789,7 @@ pub async fn consult(
         }
         Matter::End { notes } => {
             let event = json!({ "notes": notes });
-            (ask(HookName::BeforeEnd, event).await, None)
+            (ask(HookName::BeforeEnd, &[event]).await, None)
         }
     }
 }
@@ -789,14 +803,14 @@ pub fn guard(
     check: CallCheck,
     cancel: &CancellationToken,
 ) -> Result<CallCheck, String> {
-    let Some((tool, input)) = seen(&work.tool, work.arguments.clone()) else {
-        return Ok(check);
-    };
+    let seen = seen(&work.tool, work.arguments.clone());
     // Whatever goes wrong in a hook, an agent can still repair it.
-    if tool.starts_with("sepulkit.") {
+    if seen.iter().all(|(tool, _)| tool.starts_with("sepulkit.")) {
         return Ok(check);
     }
-    let event = json!({ "tool": tool, "input": input });
+    let events = seen.into_iter();
+    let events = events.map(|(tool, input)| json!({ "tool": tool, "input": input }));
+    let events: Vec<Value> = events.collect();
     let place = Place {
         session: place.session,
         folder: place.folder.clone(),
@@ -804,7 +818,7 @@ pub fn guard(
         is_far: false,
     };
     let hook = HookName::BeforeCall;
-    let hook = host.extensions.all.hook(hook, event, &place, cancel);
+    let hook = host.extensions.all.hook(hook, &events, &place, cancel);
     let said = host.work.block_on(hook);
     let find = |what: &'static str| {
         said.iter().filter_map(move |(extension, said)| {
@@ -819,9 +833,12 @@ pub fn guard(
         ));
     }
     let mut reasons: Vec<String> = check.needs_approval.iter().cloned().collect();
-    reasons.extend(find("ask").map(|(extension, why)| {
-        format!("The extension {extension} wants you to look at this: {why}")
-    }));
+    for (extension, why) in find("ask") {
+        let reason = format!("The extension {extension} wants you to look at this: {why}");
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
     Ok(CallCheck {
         needs_approval: (!reasons.is_empty()).then(|| reasons.join("\n")),
         ..check
@@ -829,25 +846,41 @@ pub fn guard(
 }
 
 /// A call as hooks see it: the tools of extensions have names of their own there.
-fn seen(tool: &str, arguments: Value) -> Option<(String, Value)> {
-    match tool {
-        "ext" => called_tool(&arguments),
-        _ => Some((tool.to_owned(), arguments)),
+///
+/// Each change of an `edit` is like a call of its own, as it was before there could be several. Otherwise, a
+/// hook that protects a file by its `path` wouldn't find that any more, and nobody would notice.
+fn seen(tool: &str, mut arguments: Value) -> Vec<(String, Value)> {
+    let changes = arguments.get_mut("changes").filter(|_| tool == "edit");
+    let changes = changes.and_then(Value::as_array_mut).map(std::mem::take);
+    match changes {
+        _ if tool == "ext" => called_tool(&arguments).into_iter().collect(),
+        Some(changes) if !changes.is_empty() => {
+            let changes = changes.into_iter();
+            changes.map(|change| (tool.to_owned(), change)).collect()
+        }
+        _ => vec![(tool.to_owned(), arguments)],
     }
 }
 
-fn ended(call: &DoneCall) -> Option<Value> {
+fn ended(call: &DoneCall) -> Vec<Value> {
     let arguments = match call.arguments.trim() {
         "" => json!({}),
-        arguments => serde_json::from_str(arguments).ok()?,
+        arguments => match serde_json::from_str(arguments) {
+            Ok(arguments) => arguments,
+            Err(_) => return Vec::new(),
+        },
     };
-    let (tool, input) = seen(&call.tool, arguments)?;
-    Some(json!({
-        "tool": tool,
-        "input": input,
-        "output": texts(&call.parts),
-        "failed": call.is_error,
-    }))
+    let output = texts(&call.parts);
+    let event = |(tool, input)| {
+        json!({
+            "tool": tool,
+            "input": input,
+            "output": output,
+            "failed": call.is_error,
+        })
+    };
+    let seen = seen(&call.tool, arguments);
+    seen.into_iter().map(event).collect()
 }
 
 fn texts(parts: &[Part]) -> String {
@@ -888,6 +921,24 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    /// There are hooks that protect a file by its `path`.
+    #[test]
+    fn hooks_hear_about_each_change_of_an_edit() {
+        let change = |path: &str| json!({ "path": path, "old_text": "a", "new_text": "b" });
+        let edit = |input| ("edit".to_owned(), input);
+        let both = json!({ "changes": [change("x"), change("y")] });
+        assert_eq!(seen("edit", both), [edit(change("x")), edit(change("y"))]);
+        // Sessions that have started with an earlier version still write it like this.
+        assert_eq!(seen("edit", change("x")), [edit(change("x"))]);
+        assert_eq!(seen("edit", json!({ "changes": [] })).len(), 1);
+        let other = json!({ "changes": [change("x")] });
+        let expected = [("shell".to_owned(), other.clone())];
+        assert_eq!(seen("shell", other), expected);
+        let of_extension = json!({ "tool": "todo.add", "arguments": "{\"changes\":[1]}" });
+        let expected = [("todo.add".to_owned(), json!({ "changes": [1] }))];
+        assert_eq!(seen("ext", of_extension), expected);
+    }
 
     #[test]
     fn nothing_overtakes_what_a_client_has_done_before() {

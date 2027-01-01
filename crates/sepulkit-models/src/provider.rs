@@ -88,7 +88,7 @@ impl<A: Access> Provider<A> {
             }
             let prepared = self.prepare(model, request, lacks).await?;
             let is_plain = prepared.plain;
-            let reader = reader(model, self.strict);
+            let reader = reader(model, &request.tools, self.strict);
             let (way, expected) = (way.clone(), request.expected);
             // None of these is a second attempt at the same request, and one that's refused costs nothing.
             match self.http.ask(model, prepared, reader, way, expected).await {

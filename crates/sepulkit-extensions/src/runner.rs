@@ -7,6 +7,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -14,16 +15,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+use sepulkit_contain::be_silent_if_ending;
 use sepulkit_core::{
-    id::{GrantId, SessionId},
+    id::{ExecutionId, GrantId, SessionId},
     time::Timestamp,
 };
 use sepulkit_extension_messages::{
     Answer, Confirmation, Ended, Event, Failure, FailureKind, Finish, Late, Manifest, NewPanel,
-    NewState, Order, Reply, Saved, Session, Task, Thrown, Want, Wish, WishId, WorkId, parts::Part,
+    NewState, Order, ProgramId, Reply, Saved, Session, Task, Thrown, Want, Wish, WishId, WorkId,
+    parts::Part,
 };
 use sepulkit_store::extensions::{Care, Change, Term};
-use serde_json::value::RawValue;
+use serde_json::{Value, json, value::RawValue};
 use tokio::sync::{
     Semaphore,
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -32,11 +35,12 @@ use tokio::sync::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    manager::{Inner, PanelKey, now},
+    manager::{Inner, PanelKey, Running, now},
     owner::Owner,
     positions::Positions,
     process::{Patience, Process},
-    wishes::Asking,
+    servers::{Server, Servers, Step, Waiting, Wanted, longest_break},
+    wishes::{self, Asking, DEFAULT_RUN},
 };
 
 pub const MEMORY: u64 = 160 << 20;
@@ -270,6 +274,14 @@ enum Report {
         sent: Result<(), String>,
     },
     Cancelled(WorkId),
+    /// Something that the code wants from a program that keeps running.
+    AboutProgram {
+        wish: WishId,
+        work: WorkId,
+        want: Want,
+    },
+    /// A program has written something, or it has ended, or it's free for the next one.
+    Program(ProgramId),
 }
 
 struct Work {
@@ -328,6 +340,9 @@ struct Actor {
     /// be a click on one of them.
     questions: BTreeMap<PanelOf, BTreeMap<String, String>>,
     wishes: Arc<Semaphore>,
+    /// The programs that it keeps running. As long as there are some, this process stays, too, because its
+    /// code may know something about them.
+    servers: Servers,
     is_retired: bool,
     last_used: Instant,
 }
@@ -363,6 +378,7 @@ impl Actor {
             shown: BTreeMap::new(),
             questions: BTreeMap::new(),
             wishes: Arc::new(Semaphore::new(MOST_WISHES)),
+            servers: Servers::default(),
             is_retired: false,
             last_used: Instant::now(),
         };
@@ -416,7 +432,7 @@ impl Actor {
     }
 
     fn is_needed(&self) -> bool {
-        !self.works.is_empty() || !self.shown.is_empty()
+        !self.works.is_empty() || !self.shown.is_empty() || !self.servers.is_empty()
     }
 
     fn next_time(&self) -> Instant {
@@ -429,7 +445,8 @@ impl Actor {
             let soon = Instant::now() + Duration::from_millis(100);
             soon.max(self.last_used + self.owner.linger)
         });
-        let next = ends.chain(refreshes).chain(leave).min();
+        let servers = self.servers.next_time();
+        let next = ends.chain(refreshes).chain(leave).chain(servers).min();
         next.unwrap_or_else(|| Instant::now() + REFRESH)
     }
 
@@ -446,6 +463,9 @@ impl Actor {
         let due: Vec<_> = due.map(|(panel, _)| panel.clone()).collect();
         for panel in due {
             self.refresh(panel, Vec::new()).await?;
+        }
+        for program in self.servers.on_time(now) {
+            self.look_at_program(program).await?;
         }
         Ok(())
     }
@@ -533,6 +553,7 @@ impl Actor {
         self.is_retired = true;
         self.shown.clear();
         self.stop_refreshes();
+        self.servers.retire();
     }
 
     async fn begin(&mut self, start: Start, refreshes: Option<PanelOf>) -> Result<(), End> {
@@ -642,15 +663,9 @@ impl Actor {
                 self.stop(work, Trouble::Stopped);
                 Ok(())
             }
-            Report::Answered { wish, work, answer } => {
-                if let Some(work) = self.works.get_mut(&work) {
-                    work.open -= 1;
-                }
-                self.order_for(work, &Order::Answer { wish, answer })
-                    .await?;
-                self.settle(work);
-                Ok(())
-            }
+            Report::Answered { wish, work, answer } => self.answer(wish, work, answer).await,
+            Report::AboutProgram { wish, work, want } => self.about_program(wish, work, want).await,
+            Report::Program(program) => self.look_at_program(program).await,
             Report::Prompted { work: id, sent } => {
                 if let Some(work) = self.works.get_mut(&id) {
                     work.open -= 1;
@@ -667,11 +682,33 @@ impl Actor {
         }
     }
 
+    /// Gives the code what has come of one of its wishes.
+    async fn answer(&mut self, wish: WishId, work: WorkId, answer: Answer) -> Result<(), End> {
+        self.is_done(work, 1);
+        self.order_for(work, &Order::Answer { wish, answer })
+            .await?;
+        self.settle(work);
+        Ok(())
+    }
+
+    /// So much of what this work wants is done.
+    fn is_done(&mut self, work: WorkId, count: usize) {
+        if let Some(work) = self.works.get_mut(&work) {
+            work.open -= count;
+        }
+    }
+
     /// Ends whatever a piece of work has started. It gets its answer once that's over.
     fn stop(&mut self, id: WorkId, why: Trouble) {
         if let Some(work) = self.works.get_mut(&id)
             && work.stopped.is_none()
         {
+            work.open -= self.servers.forget_all(id);
+            // After an error, the next one goes on with the same program. But if somebody has stopped this, the
+            // program would still be busy with it.
+            if !matches!(why, Trouble::Threw(_)) {
+                work.open += self.servers.end_with(id);
+            }
             work.stopped = Some(why);
             work.cancel.cancel();
             self.settle(id);
@@ -697,6 +734,9 @@ impl Actor {
         let Some(work) = self.works.remove(&id) else {
             return;
         };
+        for program in self.servers.release(id) {
+            let _ = self.report.send(Report::Program(program));
+        }
         work.cancel.cancel();
         if work.stopped.is_some() {
             self.stopped.push(id);
@@ -717,6 +757,174 @@ impl Actor {
             }
         }
         answer_all(work.answers, &result);
+    }
+
+    // --- Programs that keep running
+
+    async fn about_program(&mut self, wish: WishId, number: WorkId, want: Want) -> Result<(), End> {
+        let Some(work) = self.works.get(&number) else {
+            return Ok(());
+        };
+        // In the meantime, it may have come to its end.
+        let is_over = work.result.is_some() && matches!(want, Want::Read { .. });
+        if work.stopped.is_some() || is_over {
+            self.is_done(number, 1);
+            self.settle(number);
+            return Ok(());
+        }
+        let asking = work.asking.clone();
+        let (program, wanted) = match want {
+            Want::Start {
+                program,
+                args,
+                env,
+                own_folder,
+                minutes,
+            } => {
+                let command = wishes::Command { program, args, env };
+                let folder = match own_folder {
+                    true => self.owner.outside.own_folder(&asking.extension),
+                    false => asking.folder.clone(),
+                };
+                if let Some(last) = self.owner.ending(&asking, &command, &folder) {
+                    // Two at once could want the same port or the same file.
+                    last.stop();
+                    let wishes::Command { program, args, env } = command;
+                    let want = Want::Start {
+                        program,
+                        args,
+                        env,
+                        own_folder,
+                        minutes,
+                    };
+                    let report = self.report.clone();
+                    tokio::spawn(async move {
+                        last.wait_for_end().await;
+                        let work = number;
+                        let _ = report.send(Report::AboutProgram { wish, work, want });
+                    });
+                    return Ok(());
+                }
+                let started = self.start_program(number, &asking, command, folder, minutes);
+                let answer = match started.await {
+                    Ok(started) => Answer::Done(started),
+                    Err(problem) => {
+                        be_silent_if_ending();
+                        Answer::Failed(problem)
+                    }
+                };
+                return self.answer(wish, number, answer).await;
+            }
+            Want::Write { id, text } => (id, Wanted::Write(text)),
+            Want::Read { id, line, seconds } => {
+                let usual = if line { DEFAULT_RUN } else { 0.0 };
+                let limit = wishes::limit(seconds, usual);
+                let until = None;
+                (id, Wanted::Read { line, limit, until })
+            }
+            Want::Stop { id } => (id, Wanted::Stop),
+            _ => return Ok(()),
+        };
+        let waiting = Waiting {
+            wish,
+            work: number,
+            wanted,
+        };
+        match self.want_of_program(program, &asking, waiting).await {
+            Ok(()) => self.look_at_program(program).await,
+            Err(problem) => self.answer(wish, number, Answer::Failed(problem)).await,
+        }
+    }
+
+    async fn want_of_program(
+        &mut self,
+        program: ProgramId,
+        asking: &Asking,
+        waiting: Waiting,
+    ) -> Result<(), String> {
+        let outside = &self.owner.outside;
+        asking.may_run()?;
+        if let Wanted::Write(text) = &waiting.wanted
+            && let Some(command) = self.servers.command(program)
+        {
+            outside.check(&command, text, asking).await?;
+        }
+        self.servers.want(program, asking.session, waiting)
+    }
+
+    /// Starts a program for the session of this work, or finds the one that it has already.
+    async fn start_program(
+        &mut self,
+        work: WorkId,
+        asking: &Asking,
+        command: wishes::Command,
+        folder: PathBuf,
+        minutes: Option<f64>,
+    ) -> Result<Value, String> {
+        let (outside, session) = (&self.owner.outside, asking.session);
+        let allowed = outside.allow(&command, "", folder.clone(), asking).await?;
+        let about = |id: ProgramId, is_new: bool| json!({ "id": id, "isNew": is_new, "folder": folder.to_string_lossy() });
+        if let Some(known) = self.servers.find(session, &command, &folder) {
+            return Ok(about(known, false));
+        }
+        let id = self.servers.make_room(session, &command, &folder)?;
+        if folder == outside.own_folder(&asking.extension) {
+            outside.make_own_folder(&asking.extension).await?;
+        }
+        let (program, hidden) = allowed;
+        let (report, owner, listed) = (
+            self.report.clone(),
+            Arc::downgrade(&self.owner),
+            ExecutionId::new(),
+        );
+        let started = outside.access.start(program, move |is_over| {
+            if is_over && let Some(owner) = owner.upgrade() {
+                owner.has_ended(listed);
+            }
+            let _ = report.send(Report::Program(id));
+        });
+        let started = started.await.map_err(|problem| hidden.hide_in(problem))?;
+        let program = Arc::new(started);
+        self.owner.list_running(Running {
+            id: listed,
+            session,
+            extension: self.version.name.clone(),
+            since: now(),
+            command: command.clone(),
+            folder: folder.clone(),
+            program: program.clone(),
+            hidden: hidden.clone(),
+        });
+        let answer = about(id, true);
+        let server = Server {
+            session,
+            command,
+            folder,
+            program,
+            hidden,
+            is_over: false,
+            longest_break: longest_break(minutes),
+            user: Some(work),
+            free_since: Instant::now(),
+            waiting: Vec::new(),
+            ends_with: None,
+        };
+        self.servers.add(id, server);
+        Ok(answer)
+    }
+
+    /// Passes on what a program has written, and whatever else can happen with it now.
+    async fn look_at_program(&mut self, program: ProgramId) -> Result<(), End> {
+        while let Some(step) = self.servers.next(program) {
+            match step {
+                Step::Answer { wish, work, answer } => self.answer(wish, work, answer).await?,
+                Step::Ended(work) => {
+                    self.is_done(work, 1);
+                    self.settle(work);
+                }
+            }
+        }
+        Ok(())
     }
 
     // --- Panels
@@ -1054,6 +1262,7 @@ impl Actor {
             match result {
                 Finish::Done(value) => {
                     if let Some(known) = self.works.get_mut(&work) {
+                        known.open -= self.servers.forget_reads(work);
                         known.result = Some(value);
                         self.settle(work);
                     }
@@ -1104,6 +1313,15 @@ impl Actor {
                 }
             }
             Want::Prompt { .. } => {}
+            Want::Start { .. } | Want::Write { .. } | Want::Read { .. } | Want::Stop { .. } => {
+                work.open += 1;
+                // Not right here, because what comes of it can lead to the next wish.
+                let _ = self.report.send(Report::AboutProgram {
+                    wish: id,
+                    work: number,
+                    want,
+                });
+            }
             want => {
                 work.open += 1;
                 let (owner, asking) = (self.owner.clone(), work.asking.clone());

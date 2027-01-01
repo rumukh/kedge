@@ -20,6 +20,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use base64::{Engine, prelude::BASE64_STANDARD};
 use futures_util::future::join_all;
 use sepulkit_core::{
     id::SessionId,
@@ -32,6 +33,7 @@ use sepulkit_extension_messages::{
     parts::{self, Part as PanelPart},
     quoted,
 };
+use sepulkit_tools::pictures::for_models;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use similar::TextDiff;
@@ -56,6 +58,9 @@ const LONGEST_TITLE: usize = 120;
 
 /// What the user sees of a call is saved with the session. A picture needs the most space.
 const LARGEST_VIEW: usize = 5_000_000;
+
+/// An agent gets so many from one call. All of them stay in its conversation.
+const MOST_IMAGES: usize = 4;
 
 /// So long, an agent waits until a panel has its data.
 const LOADING: Duration = Duration::from_secs(10);
@@ -123,9 +128,9 @@ static OWN_TOOLS: LazyLock<Vec<(Own, ExtensionTool)>> = LazyLock::new(|| {
             Own::Guide,
             "guide",
             true,
-            "How to write an extension. It's one TypeScript file and can add tools for you, and for \
-             the user commands, panels, hooks, ways to draw code blocks, and themes. It goes live \
-             while everything keeps running. Read this before you write one.",
+            "How to write an extension. It's one TypeScript file and can add tools for you, MCP \
+             servers, and for the user commands, panels, hooks, ways to draw code blocks, and themes. \
+             It goes live while everything keeps running. Read this before you write one.",
             json!([
                 { "name": "for", "type": "array", "items": { "type": "string", "enum": guide::KINDS },
                   "optional": true,
@@ -203,7 +208,7 @@ impl Ext {
                 description:
                     "Extends Sepulkit, the program that you run in and that the user sees. \
                               If they want something new there, such as a panel, a command, a \
-                              theme or a tool for you, call `sepulkit.guide` and write it. It's \
+                              theme, an MCP server or a tool for you, call `sepulkit.guide` and write it. It's \
                               live at once, while everything keeps running. This is also how you \
                               use the tools that extensions have added. They can come and go at \
                               any time. Without `tool`, this lists all of them with their \
@@ -651,7 +656,7 @@ impl Ext {
         let details = |view: Value| json!({ "extension": name, "version": number, "tool": tool_name, "view": view });
         Some(match called {
             Ok(outcome) => {
-                let Outcome { text, view } = read(outcome.get());
+                let Outcome { text, view, images } = read(outcome.get());
                 let view = match view {
                     Some(view) => inner.block(move || read_view(view.get())).await,
                     None => Ok(Value::Null),
@@ -662,9 +667,18 @@ impl Ext {
                     let _ = write!(text, "\n\nThe user can't see the `view` of this. {problem}");
                     Value::Null
                 });
+                let images = self.images(images, context).await;
+                let (images, problems): (Vec<_>, Vec<_>) =
+                    images.into_iter().partition(Result::is_ok);
+                for problem in problems.into_iter().filter_map(Result::err) {
+                    let _ = write!(text, "\n\n{problem}");
+                }
+                let text = Some(text).filter(|text| !text.is_empty() || images.is_empty());
+                let parts = text.map(Part::Text).into_iter();
                 ToolOutcome {
+                    parts: parts.chain(images.into_iter().flatten()).collect(),
                     details: details(view),
-                    ..done(text)
+                    ..ToolOutcome::default()
                 }
             }
             Err(Trouble::Replaced(_)) => return None,
@@ -673,6 +687,46 @@ impl Ext {
                 ..failed(shorten(trouble.to_string(), context))
             },
         })
+    }
+
+    /// What a tool has for the agent to look at. An error says why it can't see one.
+    async fn images(
+        &self,
+        images: Vec<String>,
+        context: &ToolContext,
+    ) -> Vec<Result<Part, String>> {
+        if images.is_empty() {
+            return Vec::new();
+        }
+        let (blobs, left) = (
+            context.blobs.clone(),
+            images.len().saturating_sub(MOST_IMAGES),
+        );
+        let make = move |image: String| {
+            let bytes = from_base64(&image).ok_or("it isn't Base64")?;
+            let picture = for_models(bytes)?;
+            let blob = blobs.write(&picture.bytes);
+            Ok::<_, String>(Part::Image {
+                blob: blob.map_err(|error| format!("it can't be saved: {error}"))?,
+                media_type: picture.media_type.into(),
+            })
+        };
+        let make = move || {
+            let images = images.into_iter().take(MOST_IMAGES).enumerate();
+            let made = images.map(|(at, image)| {
+                let number = at + 1;
+                make(image)
+                    .map_err(|problem| format!("Image {number} of this is missing: {problem}."))
+            });
+            made.collect::<Vec<_>>()
+        };
+        let mut made = self.inner().block(make).await;
+        if left > 0 {
+            made.push(Err(format!(
+                "{left} more images are missing here, because {MOST_IMAGES} are the most for one call."
+            )));
+        }
+        made
     }
 
     // --- Sepulkit's own entries
@@ -1348,6 +1402,16 @@ fn diff(old: &str, new: &str) -> String {
         text.push_str("\n(There's more. sepulkit.source has the whole file.)");
     }
     text
+}
+
+/// Also if it's written as in a page of the web.
+fn from_base64(text: &str) -> Option<Vec<u8>> {
+    let start = text
+        .strip_prefix("data:")
+        .and_then(|it| it.split_once(";base64,"));
+    let text = start.map_or(text, |(_, text)| text);
+    let text: String = text.split_ascii_whitespace().collect();
+    BASE64_STANDARD.decode(text).ok()
 }
 
 /// Leaves out the middle of something long, and keeps all of it in a file.

@@ -1,36 +1,71 @@
 //! What the code of an extension can only do through the host: files, programs, the network.
 
 use std::{
+    collections::BTreeMap,
+    fs, io,
     path::{Component, Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 use reqwest::Client;
 use sepulkit_contain::be_silent_if_ending;
-use sepulkit_extension_messages::{Answer, FolderAccess, Needs, Want};
+use sepulkit_core::id::SessionId;
+use sepulkit_extension_messages::{Answer, FolderAccess, Needs, SecretNeed, Want, command_line};
 use sepulkit_tools::{Access, Program, Reach};
 use serde_json::json;
+use tokio::task::spawn_blocking;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    fetch::{self, Asker, Request},
+    fetch::{self, Asker, Hidden, Request},
     secrets::Secrets,
 };
 
-const DEFAULT_RUN: f64 = 60.0;
+const DEFAULT_FETCH: f64 = 30.0;
+pub const DEFAULT_RUN: f64 = 60.0;
 const LONGEST_RUN: f64 = 600.0;
+
+/// In bytes. Nobody writes a longer command, and everything else that a program gets to read takes too long to
+/// look at.
+const LONGEST_INPUT: usize = 20_000;
 
 pub struct Outside {
     pub access: Access,
     pub client: Client,
     pub secrets: Arc<Secrets>,
+    /// Where extensions can have folders of their own.
+    pub folders: PathBuf,
+}
+
+/// What an extension wants to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Command {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+impl Command {
+    /// For people. If it has something strange in it, that's only the program.
+    pub fn line(&self) -> String {
+        let line = command_line::command_line(&self.env, &self.program, &self.args);
+        line.unwrap_or_else(|| format!("{} …", self.program))
+    }
+}
+
+/// How long something may take that an extension wants, in seconds.
+pub fn limit(wanted: Option<f64>, usual: f64) -> Duration {
+    let seconds = wanted.filter(|it| !it.is_nan()).unwrap_or(usual);
+    Duration::from_secs_f64(seconds.clamp(0.0, LONGEST_RUN))
 }
 
 /// Who wants something, and what the user has agreed to.
 #[derive(Clone, Debug)]
 pub struct Asking {
     pub extension: Arc<str>,
+    pub session: SessionId,
     pub needs: Arc<Needs>,
     /// The one of the session.
     pub folder: PathBuf,
@@ -47,12 +82,28 @@ pub struct Asking {
 
 const ONLY_ASKS: &str = "`confirm` only says what the user is asked, and they haven't agreed yet. So \
                          it can't use servers and programs or change files. `run` can do that.";
+const UNCHECKED: &str = "Sepulkit couldn't check this.";
 const UNTRUSTED: &str = "This folder isn't trusted. So only a tool can do this here, after the \
                          user has approved the call.";
 const FAR: &str = "This session was imported, and its folder is on another computer. So files and \
                    programs can't be used before the user goes on with it.";
 
 impl Asking {
+    /// Fails if it can't have anything to do with programs here.
+    pub fn may_run(&self) -> Result<(), String> {
+        let why_not = match self {
+            Self {
+                only_asks: true, ..
+            } => ONLY_ASKS,
+            Self { is_far: true, .. } => FAR,
+            Self {
+                may_change: false, ..
+            } => UNTRUSTED,
+            _ => return Ok(()),
+        };
+        Err(why_not.into())
+    }
+
     fn reach(&self) -> Reach {
         let mut reach = Reach {
             folder: self.folder.clone(),
@@ -103,13 +154,10 @@ impl Outside {
     ) -> Result<serde_json::Value, String> {
         const STOPPED: &str = "This was stopped.";
         match want {
-            Want::Fetch { .. } | Want::WriteFile { .. } | Want::Run { .. } if asking.only_asks => {
+            Want::Fetch { .. } | Want::WriteFile { .. } if asking.only_asks => {
                 Err(ONLY_ASKS.into())
             }
-            Want::ReadFile { .. }
-            | Want::WriteFile { .. }
-            | Want::FindFiles { .. }
-            | Want::Run { .. }
+            Want::ReadFile { .. } | Want::WriteFile { .. } | Want::FindFiles { .. }
                 if asking.is_far =>
             {
                 Err(FAR.into())
@@ -123,17 +171,19 @@ impl Outside {
                 method,
                 headers,
                 body,
+                seconds,
             } => {
                 let request = Request {
                     url,
                     method,
                     headers,
                     body,
+                    limit: limit(seconds, DEFAULT_FETCH),
                 };
                 let asker = Asker {
                     extension: &asking.extension,
                     needs: &asking.needs,
-                    secret: &|name, server| self.secret(&asking.extension, name, server),
+                    secret: &|need| self.secret(&asking.extension, need),
                 };
                 tokio::select! {
                     answer = fetch::fetch(&self.client, request, &asker) => answer,
@@ -158,71 +208,133 @@ impl Outside {
             Want::Run {
                 program,
                 args,
+                env,
                 input,
                 seconds,
             } => {
-                self.run(program, args, input, seconds, asking, cancel)
-                    .await
+                let (command, input) = (Command { program, args, env }, input.unwrap_or_default());
+                let folder = asking.folder.clone();
+                let (program, hidden) = self.allow(&command, &input, folder, asking).await?;
+                let limit = limit(seconds, DEFAULT_RUN);
+                let ended = self.access.run(program, input, limit, cancel).await;
+                let ended = ended.map_err(|problem| hidden.hide_in(problem))?;
+                Ok(json!({
+                    "exitCode": ended.exit_code,
+                    "stdout": hidden.hide_in(ended.output),
+                    "stderr": hidden.hide_in(ended.errors),
+                }))
             }
             // Whoever runs the engine takes care of these.
-            Want::Costs { .. } | Want::Progress { .. } | Want::Prompt { .. } => Ok(json!(null)),
+            Want::Costs { .. }
+            | Want::Progress { .. }
+            | Want::Prompt { .. }
+            | Want::Start { .. }
+            | Want::Write { .. }
+            | Want::Read { .. }
+            | Want::Stop { .. } => Ok(json!(null)),
         }
     }
 
-    async fn run(
+    /// What it takes to run something in this folder, if the user has agreed to it. What comes back from
+    /// it must not have any secrets.
+    pub async fn allow(
         &self,
-        name: String,
-        arguments: Vec<String>,
-        input: Option<String>,
-        seconds: Option<f64>,
+        command: &Command,
+        input: &str,
+        folder: PathBuf,
         asking: &Asking,
-        cancel: &CancellationToken,
-    ) -> Result<serde_json::Value, String> {
-        if !asking.needs.programs.iter().any(|need| need.name == name) {
-            return Err(format!("`needs.programs` doesn't have {name}."));
-        }
-        if !asking.may_change {
-            return Err(UNTRUSTED.into());
-        }
-        if !asking.is_confirmed {
-            let (access, folder) = (self.access.clone(), asking.folder.clone());
-            let command = (name.clone(), arguments.clone(), input.clone());
-            // It looks at files.
-            let why = tokio::task::spawn_blocking(move || {
-                let input = command.2.as_deref().unwrap_or_default();
-                access.why_ask(&command.0, &command.1, input, &folder)
-            });
-            let why = why.await;
-            let why = why.unwrap_or_else(|_| Some("Sepulkit couldn't check this.".into()));
-            if let Some(why) = why {
-                return Err(format!(
-                    "{why} That can't be undone, so the user has to be asked first. Give the tool, \
-                     the command or the button a `confirm` that says what's about to happen."
-                ));
+    ) -> Result<(Program, Hidden), String> {
+        let Command { program, args, env } = command;
+        let need = command_line::allowing(&asking.needs.programs, env, program, args);
+        let need = need.ok_or_else(|| format!("`needs.programs` doesn't have {program}."))?;
+        asking.may_run()?;
+        self.check(command, input, asking).await?;
+        let mut variables: Vec<(String, String)> = env.clone().into_iter().collect();
+        for secret in &asking.needs.secrets {
+            if secret.program.as_ref() == Some(&need.name) {
+                let value = self.secret(&asking.extension, secret)?;
+                variables.push((secret.name.clone(), value));
             }
         }
-        let seconds = seconds.unwrap_or(DEFAULT_RUN).clamp(0.0, LONGEST_RUN);
+        let hidden = Hidden::of(&Asker {
+            extension: &asking.extension,
+            needs: &asking.needs,
+            secret: &|need| self.secret(&asking.extension, need),
+        });
         let program = Program {
-            name,
-            arguments,
-            input: input.unwrap_or_default(),
-            folder: asking.folder.clone(),
-            limit: Duration::from_secs_f64(if seconds.is_nan() {
-                DEFAULT_RUN
-            } else {
-                seconds
-            }),
+            name: program.clone(),
+            arguments: args.clone(),
+            variables,
+            folder,
         };
-        let ended = self.access.run(program, cancel).await?;
-        Ok(json!({
-            "exitCode": ended.exit_code,
-            "stdout": ended.output,
-            "stderr": ended.errors,
-        }))
+        Ok((program, hidden))
     }
 
-    fn secret(&self, extension: &str, name: &str, server: &str) -> Result<String, String> {
-        match self.secrets.get(extension, name, server) {
+    /// Fails if the user would have to be asked about this and hasn't agreed to it, as with commands of an
+    /// agent. Some programs take commands from what they read, so that counts, too.
+    pub async fn check(
+        &self,
+        command: &Command,
+        input: &str,
+        asking: &Asking,
+    ) -> Result<(), String> {
+        if asking.is_confirmed {
+            return Ok(());
+        }
+        let Command { program, args, env } = command.clone();
+        let program = Program {
+            name: program,
+            arguments: args,
+            variables: env.into_iter().collect(),
+            folder: asking.folder.clone(),
+        };
+        let input = Some(input).filter(|input| input.len() <= LONGEST_INPUT);
+        let input = input.unwrap_or_default().to_owned();
+        let access = self.access.clone();
+        // It looks at files.
+        let why = spawn_blocking(move || access.why_ask(&program, &input));
+        match why.await.unwrap_or_else(|_| Some(UNCHECKED.into())) {
+            None => Ok(()),
+            Some(why) => Err(format!(
+                "{why} So the user has to be asked first. Give the tool, the command or the button a \
+                 `confirm` that says what's about to happen."
+            )),
+        }
+    }
+
+    /// The one that this extension has for programs that shouldn't start in a project.
+    pub fn own_folder(&self, extension: &str) -> PathBuf {
+        self.folders.join(extension)
+    }
+
+    pub async fn make_own_folder(&self, extension: &str) -> Result<(), String> {
+        let folder = self.own_folder(extension);
+        let made = spawn_blocking(move || {
+            fs::create_dir_all(&folder)
+                .map_err(|error| format!("{} can't be created: {error}", folder.display()))
+        });
+        made.await.unwrap_or_else(|_| Err(UNCHECKED.into()))
+    }
+
+    /// Nobody needs it any more. Blocks for a moment, because what has just ended in there can still have it
+    /// open.
+    pub fn remove_folder(&self, extension: &str) {
+        const PATIENCE: Duration = Duration::from_secs(5);
+        let (folder, begun) = (self.own_folder(extension), Instant::now());
+        while let Err(error) = fs::remove_dir_all(&folder)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            if begun.elapsed() > PATIENCE {
+                tracing::warn!(%error, extension, "the folder of an extension stays");
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn secret(&self, extension: &str, need: &SecretNeed) -> Result<String, String> {
+        let name = &need.name;
+        match self.secrets.get(extension, need) {
             Ok(Some(value)) => Ok(value),
             Ok(None) => Err(format!(
                 "The user hasn't entered {name} yet. That's done with `sepulkit extension secret \

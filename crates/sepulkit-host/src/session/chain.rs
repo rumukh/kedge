@@ -8,7 +8,8 @@
 //! So there are two. An agent that was started by an agent can start another one, and that one can't
 //! start any. And the session where the user has had the last word counts how often agents have given
 //! work to each other since then. Beyond that, everything is refused, with a sentence that says what
-//! to do instead. With the next word of the user, it begins anew.
+//! to do instead. With the next word of the user, it begins anew. What all of them cost since then is
+//! [somewhere else](super::together).
 //!
 //! This is for accidents. A program that talks to the host itself can claim what it likes.
 
@@ -18,7 +19,7 @@ use sepulkit_core::{
     id::{ExecutionId, GrantId, PromptId, SessionId},
     message::{Author, UserMessage},
 };
-use sepulkit_link::extension::{Chain, FromAgent, Starter};
+use sepulkit_link::extension::{self, Chain, FromAgent, Starter};
 use serde_json::Value;
 
 use super::{Actor, Job, open::Open};
@@ -27,9 +28,8 @@ use crate::{prompts, rpc::Fault};
 /// The user's agent can start others, and those can have their work checked. Nobody needs more.
 const MOST_LEVELS: u32 = 2;
 
-/// Nobody notices this in normal work. While a dozen agents were building Sepulkit, it was about 60
-/// times in the busiest night.
-const MOST_GIVEN: u32 = 100;
+/// This only ends what goes back and forth for ever. In good work that took days, it was a few hundred times.
+const MOST_GIVEN: u32 = 1_000;
 
 const TOO_DEEP: &str = "You can't start another agent. One has started you, and another one has \
                         started that one. So do this yourself. If somebody else should look at \
@@ -52,6 +52,8 @@ pub struct Wish {
     pub starts_agent: bool,
     /// Whether it counts. Otherwise this only finds out whether it's fine.
     pub counts: bool,
+    /// Whoever gets it is on another device.
+    pub is_elsewhere: bool,
     /// The run that it's for, if that's one of an automation. If that has reached its limit, its agent can't go
     /// on by giving its work to anybody else.
     pub work: Option<PromptId>,
@@ -80,7 +82,13 @@ impl Actor {
             return host.sessions.send(host, root, Job::GiveWork(wish));
         }
         let counted = match root {
-            Some(_) => self.open().and_then(|open| open.count_work(wish.counts)),
+            Some(_) => self.open().and_then(|open| {
+                open.count_work(wish.counts)?;
+                if wish.counts && wish.is_elsewhere {
+                    open.note_elsewhere(giver.from.chain.asked_in().map(SessionId));
+                }
+                Ok(())
+            }),
             None => Ok(()),
         };
         (wish.answer)(match counted {
@@ -125,8 +133,8 @@ impl Actor {
                 let from = FromAgent {
                     starter: Starter::default(),
                     chain: Chain {
-                        root: None,
                         level: MOST_LEVELS,
+                        ..Chain::default()
                     },
                 };
                 return Ok(Giver { from, by: None });
@@ -137,14 +145,17 @@ impl Actor {
         if starts_agent && own.level >= MOST_LEVELS {
             return Err(Fault::invalid(TOO_DEEP));
         }
+        let root = own.root.or(Some(id.0));
+        let asked_in = open.marks.asked_in.unwrap_or(id).0;
         let from = FromAgent {
             starter: Starter {
                 session: Some(open.session_uri.clone()),
                 title: open.agent.info().title.clone(),
             },
             chain: Chain {
-                root: own.root.or(Some(id.0)),
+                root,
                 level: own.level + u32::from(starts_agent),
+                asked_in: Some(asked_in).filter(|it| root != Some(*it)),
             },
         };
         let by = open.right_of_agent(wish.call);
@@ -157,6 +168,7 @@ impl Open {
         let given = self.marks.given;
         if given >= MOST_GIVEN {
             tracing::warn!(session = %self.id, given, "agents have given each other too much work");
+            let given = extension::grouped(given as usize);
             return Err(Fault::invalid(format!(
                 "Agents have given work to each other {given} times without a word from the user. So \
                  nothing more starts until they say something. Ask them in your answer whether this \
@@ -201,6 +213,7 @@ impl Open {
 
     /// They know what's going on here, so agents can give work to each other again.
     pub fn user_has_spoken(&mut self) {
+        self.begin_to_count();
         if self.marks.chain.take().is_some() || self.marks.given > 0 {
             self.marks.given = 0;
             self.marks_have_changed();

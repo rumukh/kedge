@@ -20,7 +20,7 @@ use std::{
 use futures_util::future::{BoxFuture, join_all};
 use sepulkit_contain::be_silent_if_ending;
 use sepulkit_core::{
-    id::{GrantId, SessionId},
+    id::{ExecutionId, GrantId, SessionId},
     time::Timestamp,
 };
 use sepulkit_extension_messages::{
@@ -28,7 +28,7 @@ use sepulkit_extension_messages::{
     ListedVersion, Manifest, Needs, PanelSpec, PanelState, Setback, Task, parts::Part, quoted,
 };
 use sepulkit_store::extensions::{Care, Extensions as Store, Installed, SavedState, VersionInfo};
-use sepulkit_tools::Access;
+use sepulkit_tools::{Access, Kept};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use tokio::{runtime::Handle, sync::oneshot};
@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     changes::describe_changes,
-    fetch,
+    fetch::{self, Hidden},
     process::Process,
     publish::{Prepared, Unfit},
     runner::{
@@ -44,7 +44,7 @@ use crate::{
         Trouble, Version,
     },
     secrets::Secrets,
-    wishes::{Asking, Outside},
+    wishes::{self, Asking, Outside},
 };
 
 /// For this long after a version was published, a single failure is enough to go back. Afterwards
@@ -66,6 +66,13 @@ const MOST_DAYS: f64 = 366.0;
 const FIRST_ROWS: u32 = 100;
 /// How many rows of a list can be described at once.
 const MOST_ROWS: usize = 500;
+
+const NOT_WITH_THIS: &str = "It doesn't work with this version of Sepulkit: ";
+/// What 0.8.0 and earlier ones say if they don't know what a version needs.
+const OF_ANOTHER: [&str; 2] = [
+    "It doesn't work with the new version of Sepulkit",
+    "Could not find export",
+];
 
 /// Sepulkit's own programs for extensions.
 #[derive(Clone, Debug)]
@@ -138,6 +145,44 @@ pub trait Host: Send + Sync {
     fn project(&self, session: SessionId) -> Option<PathBuf>;
     /// What agents have cost since then, the newest first. This asks the disk.
     fn costs(&self, since: Timestamp) -> Result<Vec<Cost>, String>;
+    /// Something has come or gone that extensions [keep running](Extensions::running) for this session.
+    fn running_changed(&self, session: SessionId);
+}
+
+/// A program that an extension keeps running for a session, until it has really ended.
+#[derive(Clone)]
+pub struct Running {
+    pub id: ExecutionId,
+    pub session: SessionId,
+    pub extension: Arc<str>,
+    pub since: Timestamp,
+    pub(crate) command: wishes::Command,
+    pub(crate) folder: PathBuf,
+    pub(crate) program: Arc<Kept>,
+    pub(crate) hidden: Hidden,
+}
+
+impl Running {
+    /// How it was started.
+    pub fn line(&self) -> String {
+        self.command.line()
+    }
+    /// The end of what it has written.
+    pub fn recent(&self) -> String {
+        self.hidden.hide_in(self.program.recent())
+    }
+
+    /// It ends in a moment, with everything that it has started. The extension hears that when it uses it
+    /// the next time.
+    pub fn stop(&self) {
+        self.program.stop();
+    }
+
+    pub(crate) async fn wait_for_end(&self) {
+        while self.program.end().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 }
 
 /// What a prompt has cost, as extensions get it.
@@ -212,6 +257,9 @@ pub struct Inner {
     pub unfit: Mutex<Option<(String, Unfit)>>,
     /// Whether some agent has been told something about extensions, also about earlier ones.
     pub is_known: AtomicBool,
+    running: Mutex<BTreeMap<ExecutionId, Running>>,
+    /// See [`Parts::are_off`].
+    are_off: bool,
 }
 
 #[derive(Default)]
@@ -334,6 +382,7 @@ impl Extensions {
                 access,
                 client: fetch::client(),
                 secrets,
+                folders: folder.join("extension-folders"),
             },
             host,
             runtime,
@@ -347,15 +396,17 @@ impl Extensions {
             prepared: Mutex::default(),
             unfit: Mutex::default(),
             is_known: is_known.into(),
+            running: Mutex::default(),
+            are_off,
         };
         Self(Arc::new(inner), User::default())
     }
 
-    /// Checks everything that's on once more if Sepulkit was updated since the last time. Whatever
-    /// doesn't work any more goes back to a version that does, or is off. That takes a while, and
-    /// the host doesn't have to wait for it.
+    /// Checks everything that's on once more if this is another Sepulkit than the last time. Whatever
+    /// doesn't work any more goes back to a version that does, or is off. What only didn't work with
+    /// another one counts again. That takes a while, and the host doesn't have to wait for it.
     pub async fn check_again(&self) {
-        if !self.are_there() {
+        if self.0.are_off || !self.are_there() {
             return;
         }
         let fingerprint = match self.0.programs.fingerprint() {
@@ -365,6 +416,7 @@ impl Extensions {
                 return;
             }
         };
+        self.0.try_broken_again(&fingerprint).await;
         for name in self.0.names() {
             // Going back leads to another version that may have the same problem.
             while self.0.check_one_again(&name, &fingerprint).await {}
@@ -466,26 +518,44 @@ impl Extensions {
         let need = need
             .ok_or_else(|| format!("{name} doesn't need a secret called {secret}."))?
             .clone();
-        if let Some(server) = server.filter(|server| *server != need.server) {
-            let now = &need.server;
+        let now = need.receiver();
+        if let Some(server) = server.filter(|server| *server != now) {
             return Err(format!(
                 "{name} uses {secret} for {now} by now, and not for {server}. So nothing was saved."
             ));
         }
-        let (secrets, name) = (self.0.outside.secrets.clone(), name.to_owned());
+        let (secrets, owner) = (self.0.outside.secrets.clone(), name.to_owned());
         let saved = self
             .0
-            .block(move || secrets.set(&name, &need.name, &need.server, value.as_deref()));
+            .block(move || secrets.set(&owner, &need, value.as_deref()));
         saved
             .await
             .map_err(|error| format!("The secret couldn't be saved: {error}"))?;
+        // They still have the old one.
+        self.0.stop_running(|it| *it.extension == *name);
         self.0.host.changed();
         Ok(())
+    }
+
+    // --- Programs that keep running
+
+    /// Those of a session, in the order in which they were started.
+    pub fn running(&self, session: SessionId) -> Vec<Running> {
+        let running = self.0.running();
+        let of_session = running.values().filter(|it| it.session == session);
+        of_session.cloned().collect()
+    }
+
+    /// Ends those of a session, or of all of them. If an extension needs one again, it starts it again.
+    pub fn stop_running(&self, session: Option<SessionId>) {
+        self.0
+            .stop_running(|it| session.is_none_or(|session| it.session == session));
     }
 
     /// The session has been deleted. Blocks for some milliseconds.
     pub fn forget_session(&self, session: SessionId) {
         self.0.close_panels(session);
+        self.stop_running(Some(session));
         if let Err(error) = self.0.store.forget_session(session) {
             tracing::warn!(%session, %error, "extensions couldn't forget a session");
         }
@@ -694,10 +764,13 @@ impl Extensions {
 
     /// Tells all extensions that want to know about something in the loop. Returns what they have to
     /// say, by the name of the extension. If one fails or takes too long, it has nothing to say.
+    ///
+    /// A single call can have several events. Each extension gets them one after the other. Once one has
+    /// taken too long, it doesn't get the rest, because the agent would have to wait again and again.
     pub async fn hook(
         &self,
         hook: HookName,
-        event: Value,
+        events: &[Value],
         place: &Place,
         cancel: &CancellationToken,
     ) -> Vec<(String, Value)> {
@@ -713,29 +786,35 @@ impl Extensions {
             ..Manner::default()
         };
         let results = names.into_iter().map(async |name| {
-            let task = Task::Hook {
-                name: hook,
-                event: event.clone(),
-            };
-            let begun = self
-                .0
-                .begin(&name, place, task, HOOK, place.trusted, &manner, has_it);
-            let version = begun.as_ref().ok().map(|begun| begun.version.clone());
-            match result(begun).await {
-                Ok(value) => {
-                    let value: Value = serde_json::from_str(value.get()).ok()?;
-                    (!value.is_null()).then_some((name, value))
-                }
-                Err(Trouble::Stopped) => None,
-                Err(trouble) => {
-                    self.0
-                        .log(&name, vec![format!("{} failed: {trouble}", hook.as_str())]);
-                    if let (Trouble::TooLong(_), Some(version)) = (trouble, version) {
-                        self.0.hangs(&version, hook).await;
+            let mut said = Vec::new();
+            for event in events {
+                let task = Task::Hook {
+                    name: hook,
+                    event: event.clone(),
+                };
+                let begun = self
+                    .0
+                    .begin(&name, place, task, HOOK, place.trusted, &manner, has_it);
+                let version = begun.as_ref().ok().map(|begun| begun.version.clone());
+                match result(begun).await {
+                    Ok(value) => {
+                        let value = serde_json::from_str(value.get()).unwrap_or(Value::Null);
+                        if !value.is_null() {
+                            said.push((name.clone(), value));
+                        }
                     }
-                    None
+                    Err(Trouble::Stopped) => break,
+                    Err(trouble) => {
+                        self.0
+                            .log(&name, vec![format!("{} failed: {trouble}", hook.as_str())]);
+                        if let (Trouble::TooLong(_), Some(version)) = (trouble, version) {
+                            self.0.hangs(&version, hook).await;
+                            break;
+                        }
+                    }
                 }
             }
+            said
         });
         join_all(results).await.into_iter().flatten().collect()
     }
@@ -799,7 +878,7 @@ impl Entry {
         let name = &self.version.name;
         Some(match self.off.as_deref()? {
             "" => format!("The extension {name} is off."),
-            why => format!("The extension {name} is off, because it doesn't work. {why}"),
+            why => format!("The extension {name} is off. {}", read::<Setback>(why).why),
         })
     }
 
@@ -847,6 +926,52 @@ impl Inner {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn running(&self) -> MutexGuard<'_, BTreeMap<ExecutionId, Running>> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Shows the user that this runs, until it [has ended](Self::has_ended).
+    pub fn list_running(&self, running: Running) {
+        let (id, session, program) = (running.id, running.session, running.program.clone());
+        self.running().insert(id, running);
+        self.host.running_changed(session);
+        // Nobody could take it out again before it was there.
+        if program.end().is_some() {
+            self.has_ended(id);
+        }
+    }
+
+    pub fn has_ended(&self, id: ExecutionId) {
+        let gone = self.running().remove(&id);
+        if let Some(gone) = gone {
+            self.host.running_changed(gone.session);
+        }
+    }
+
+    /// The same program for the same session, if it was told to end and hasn't yet.
+    pub fn ending(
+        &self,
+        asking: &Asking,
+        command: &wishes::Command,
+        folder: &Path,
+    ) -> Option<Running> {
+        let running = self.running();
+        let is_it = |it: &&Running| {
+            (&it.extension, it.session) == (&asking.extension, asking.session)
+                && (&it.command, &*it.folder) == (command, folder)
+                && !it.program.is_going()
+        };
+        running.values().find(is_it).cloned()
+    }
+
+    fn stop_running(&self, is_it: impl Fn(&Running) -> bool) {
+        let running = self.running();
+        running
+            .values()
+            .filter(|it| is_it(it))
+            .for_each(Running::stop);
+    }
+
     /// Runs something that waits for the disk or for a program.
     pub async fn block<T: Send + 'static>(&self, act: impl FnOnce() -> T + Send + 'static) -> T {
         match self.runtime.spawn_blocking(act).await {
@@ -868,10 +993,7 @@ impl Inner {
     fn list(&self) -> Vec<Listed> {
         let state = self.state();
         let listed = state.entries.iter().map(|(name, entry)| {
-            let known = self.outside.secrets.names(name);
-            let is_missing = |secret: &(String, String)| !known.contains(secret);
-            let secrets = entry.version.manifest.needs.secrets.iter();
-            let secrets = secrets.map(|need| (need.name.clone(), need.server.clone()));
+            let secrets = &entry.version.manifest.needs.secrets;
             Listed {
                 manifest: Manifest::clone(&entry.version.manifest),
                 version: entry.version.number,
@@ -884,7 +1006,7 @@ impl Inner {
                 created: entry.created.0,
                 author: entry.author.clone(),
                 setback: entry.setback.clone(),
-                missing_secrets: secrets.filter(is_missing).map(|(name, _)| name).collect(),
+                missing_secrets: self.outside.secrets.missing(name, secrets),
             }
         });
         listed.collect()
@@ -1326,16 +1448,8 @@ impl Inner {
             return false;
         };
         let number = version.number;
-        let Ok(source) = self.source(name, number).await else {
-            return false;
-        };
-        let file = format!("{name}.ts");
-        let checked = match self.prepare(&source, &file).await {
-            Err(unfit) if unfit.is_only_in_tests => Ok(()),
-            checked => checked.map(drop),
-        };
-        let unfit = match checked {
-            Ok(()) => {
+        let why = match self.fits(name, number).await {
+            Some(Ok(())) => {
                 let (inner, name) = (self.clone(), name.to_owned());
                 let checked = fingerprint.to_owned();
                 let saved = self.block(move || inner.store.set_checked(&name, number, &checked));
@@ -1344,21 +1458,101 @@ impl Inner {
                 }
                 return false;
             }
-            Err(unfit) if unfit.is_wrong => unfit,
-            Err(unfit) => {
-                let problems = unfit.problems;
-                tracing::warn!(name, ?problems, "couldn't check an extension again");
-                return false;
-            }
+            Some(Err(why)) => why,
+            None => return false,
         };
-        let why = format!(
-            "It doesn't work with the new version of Sepulkit:\n{}",
-            unfit.problems.join("\n")
-        );
         tracing::warn!(name, number, why, "an extension is broken since an update");
         // It has worked for a while, so nothing that it has done is wrong.
         self.go_back(&version, &why, false).await;
         self.current(name).is_ok_and(|now| now.number != number)
+    }
+
+    /// Whether a version works with this Sepulkit, or why not. `None` if nobody can tell at the moment.
+    async fn fits(self: &Arc<Self>, name: &str, number: u32) -> Option<Result<(), String>> {
+        let source = self.source(name, number).await.ok()?;
+        let unfit = match self.prepare(&source, &format!("{name}.ts")).await {
+            Ok(_) => return Some(Ok(())),
+            Err(unfit) if unfit.is_only_in_tests => return Some(Ok(())),
+            Err(unfit) => unfit,
+        };
+        let problems = unfit.problems.join("\n");
+        if !unfit.is_wrong {
+            tracing::warn!(name, problems, "couldn't check an extension again");
+            return None;
+        }
+        Some(Err(format!("{NOT_WITH_THIS}{problems}")))
+    }
+
+    /// Tries everything again that only didn't work with another Sepulkit. Somebody may have gone back to
+    /// an older one for a while, and that didn't know yet what these versions need.
+    async fn try_broken_again(self: &Arc<Self>, fingerprint: &str) {
+        let inner = self.clone();
+        let broken = match self.block(move || inner.store.broken()).await {
+            Ok(broken) => broken,
+            Err(error) => {
+                tracing::error!(%error, "can't read which extensions are broken");
+                return;
+            }
+        };
+        let mut mended: BTreeMap<String, Vec<Setback>> = BTreeMap::new();
+        for (name, number, setback) in broken {
+            let setback = read::<Setback>(&setback);
+            if !is_about_another(&setback, fingerprint) {
+                continue;
+            }
+            let Some(fits) = self.fits(&name, number).await else {
+                continue;
+            };
+            let why = fits.err().map(|why| Setback {
+                why,
+                with: Some(fingerprint.to_owned()),
+                ..setback.clone()
+            });
+            let (inner, of, checked) = (self.clone(), name.clone(), fingerprint.to_owned());
+            let works = why.is_none();
+            let saved = self.block(move || match why {
+                Some(why) => inner.store.set_broken(&of, number, &json(&why)),
+                None => inner.store.mend(&of, number, &checked),
+            });
+            match saved.await {
+                Ok(()) if works => mended.entry(name).or_default().push(setback),
+                Ok(()) => {}
+                Err(error) => tracing::warn!(name, %error, "couldn't note how a broken version is"),
+            }
+        }
+        for (name, mended) in mended {
+            self.bring_back(&name, &mended).await;
+        }
+    }
+
+    /// Goes on with what counted before another Sepulkit went back, unless somebody has decided
+    /// something since then.
+    async fn bring_back(self: &Arc<Self>, name: &str, mended: &[Setback]) {
+        let _changing = self.changing.lock().await;
+        let Some(last) = self.setback(name) else {
+            return;
+        };
+        let Some(mut version) = mended.iter().find(|it| it.version == last.version) else {
+            return;
+        };
+        // It went back from one to the next until one worked. Each of them is older than the one before.
+        loop {
+            let before = mended.iter().filter(|it| it.now == Some(version.version));
+            match before.max_by_key(|it| it.at) {
+                Some(before) => version = before,
+                None => break,
+            }
+        }
+        let number = version.version;
+        let (inner, wanted) = (self.clone(), name.to_owned());
+        let switched = self.block(move || inner.store.switch(&wanted, number, None, now()));
+        match switched.await {
+            Ok(()) => {
+                tracing::info!(name, number, "works with this Sepulkit, so it counts again");
+                self.reload(name).await;
+            }
+            Err(error) => tracing::error!(name, %error, "couldn't go on with a version"),
+        }
     }
 
     /// Goes from a version that doesn't work to the last one that did. Returns what has happened, in
@@ -1408,12 +1602,15 @@ impl Inner {
     ) -> Result<Option<Setback>, String> {
         let words = |error: sepulkit_store::StoreError| error.to_string();
         let versions = self.store.versions(name).map_err(words)?;
+        let version = versions.iter().find(|it| it.number == broken);
+        let this = self.programs.fingerprint().ok();
         let mut setback = Setback {
             version: broken,
             why,
             now: last_good_before(&versions, broken),
             at: now().0,
             lost: None,
+            with: this.filter(|this| version.is_some_and(|it| it.checked != *this)),
         };
         let lost = self
             .store
@@ -1508,6 +1705,12 @@ impl Inner {
         });
         removed.await.map_err(|error| error.to_string())?;
         self.reload(name).await;
+        // Its programs may still be in there for a moment.
+        self.stop_running(|it| *it.extension == *name);
+        let (inner, gone) = (self.clone(), name.to_owned());
+        self.runtime.spawn_blocking(move || {
+            inner.outside.remove_folder(&gone);
+        });
         Ok(())
     }
 
@@ -1728,13 +1931,16 @@ impl Watched {
     /// Says what there is to say before a version draws this panel. Returns whether one can do that.
     fn announce(&mut self, entry: Option<&Entry>, key: &PanelKey) -> bool {
         let name = &key.extension;
+        let panel = entry.and_then(|entry| entry.panel(&key.panel));
+        if let Some(panel) = panel {
+            self.state.title.clone_from(&panel.title);
+        }
         let why = match entry {
             None => format!("There's no extension called {name} any more."),
-            Some(entry) => match (entry.why_off(), entry.panel(&key.panel)) {
+            Some(entry) => match (entry.why_off(), panel) {
                 (Some(why), _) => why,
                 (None, None) => format!("{name} doesn't have this panel any more."),
                 (None, Some(panel)) => {
-                    self.state.title.clone_from(&panel.title);
                     self.state.keys = panel.keys;
                     return true;
                 }
@@ -1770,6 +1976,7 @@ fn show_command(key: &PanelKey, watched: &Watched, version: &Version) -> Command
 fn asking(version: &Version, place: &Place, may_change: bool) -> Asking {
     Asking {
         extension: version.name.clone(),
+        session: place.session,
         needs: Arc::new(Needs::clone(&version.manifest.needs)),
         folder: place.folder.clone(),
         is_far: place.is_far,
@@ -1803,6 +2010,15 @@ fn last_good_before(versions: &[VersionInfo], number: u32) -> Option<u32> {
         version = before;
     }
     None
+}
+
+/// Whether it says nothing about this Sepulkit, because another one is to blame.
+fn is_about_another(setback: &Setback, fingerprint: &str) -> bool {
+    match &setback.with {
+        Some(with) => with != fingerprint,
+        // Up to 0.8.0, only the words say so.
+        None => OF_ANOTHER.iter().any(|words| setback.why.contains(words)),
+    }
 }
 
 /// Why a version has failed, for its author.

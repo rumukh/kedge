@@ -3247,7 +3247,12 @@ fn the_next_host_asks_what_has_come_of_the_last_failure() {
 fn a_run_goes_back_to_whoever_wanted_it() {
     let chain = |level| {
         let root = Some(Uuid::from_u128(1));
-        Some(Chain { root, level })
+        let asked_in = None;
+        Some(Chain {
+            root,
+            level,
+            asked_in,
+        })
     };
     let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
     let new = world.new_one("a", "every hour", |_| {});

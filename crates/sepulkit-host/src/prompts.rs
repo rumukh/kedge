@@ -11,7 +11,7 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use sepulkit_core::{
     agent::{Delivery, ModelChoice, Prompt},
     blob::{BlobId, Blobs},
-    id::PromptId,
+    id::{PromptId, SessionId},
     message::{Author, Part, UserMessage},
 };
 use sepulkit_link::{
@@ -21,6 +21,7 @@ use sepulkit_link::{
 use sepulkit_tools::media;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use crate::{
     content::{Content, image_type},
@@ -47,6 +48,9 @@ struct Extra {
     /// See [`brings_back`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     brings_back: bool,
+    /// See [`asked_in`]. Only automations have this. Agents say it in `message`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asked_in: Option<SessionId>,
 }
 
 /// Who has written a prompt, if it wasn't the user.
@@ -82,6 +86,18 @@ pub fn is_from_agent(extra: &Value) -> bool {
     message
         .get("origin")
         .is_some_and(|origin| origin["kind"] == "agent")
+}
+
+/// If this comes from another agent: the session where the user has asked for that, see
+/// [`MessageExtra::asked_in`].
+pub fn asked_in(extra: &Value) -> Option<SessionId> {
+    let Extra {
+        message, asked_in, ..
+    } = Extra::read(extra);
+    asked_in.or_else(|| {
+        let asked_in = message.get("_meta")?.get(extension::META)?.get("askedIn")?;
+        Uuid::deserialize(asked_in).ok().map(SessionId)
+    })
 }
 
 /// Whether its session comes back from the archive for this. A reminder has to come in any case. What
@@ -149,13 +165,14 @@ pub fn from_extension(name: &str, text: &str) -> Prompt {
 
 /// An automation starts an agent with this. The first part is what it was told to say. What the model
 /// has to know about that follows, see [`automations`](crate::automations), and people see the last
-/// part of it as an attachment with this label. For the last one, see [`brings_back`].
+/// part of it as an attachment with this label. For the last two, see the functions with these names.
 pub fn from_automation(
     id: PromptId,
     name: &str,
     parts: Vec<String>,
     attached: Option<(String, String)>,
     brings_back: bool,
+    asked_in: Option<SessionId>,
 ) -> Prompt {
     let attached = attached.map(
         |(label, text)| json!([{ "type": "simple", "label": label, "modelRepresentation": text }]),
@@ -169,6 +186,7 @@ pub fn from_automation(
         }),
         only_first: true,
         brings_back,
+        asked_in,
         ..Extra::default()
     };
     let parts = parts.iter().map(|part| Part::Text(without_notes(part)));
@@ -627,8 +645,11 @@ pub fn show(message: &UserMessage, extra: &Value, model: Option<ModelSelection>)
     let origin = json!({ "kind": origin });
     fields.entry("origin").or_insert(origin);
     if let Some(sender) = from.and_then(|from| from.name) {
-        let work = None;
-        let meta = extension::to_meta(&MessageExtra { sender, work });
+        let sender = MessageExtra {
+            sender,
+            ..MessageExtra::default()
+        };
+        let meta = extension::to_meta(&sender);
         fields.insert("_meta".into(), json!(meta));
     }
     let shown = serde_json::from_value(fields.into());
@@ -777,10 +798,11 @@ mod tests {
 
     #[test]
     fn a_client_cant_speak_for_sepulkit_or_an_extension() {
-        let run = PromptId::new();
+        let (run, asked_in) = (PromptId::new(), SessionId::new());
         let sender = MessageExtra {
             sender: "tidy".into(),
             work: Some(run.0),
+            asked_in: Some(asked_in.0),
         };
         for kind in ["systemNotification", "tool", "user"] {
             let message = json!({
@@ -793,8 +815,10 @@ mod tests {
             assert_eq!(shown["origin"], json!({ "kind": "user" }), "{kind}");
             assert_eq!(shown["_meta"], Value::Null, "{kind}");
             assert_eq!(prompt.work, None, "{kind}");
+            assert_eq!(super::asked_in(&prompt.extra), None, "{kind}");
         }
-        // An agent is called like its session, and it knows for which run of an automation it works.
+        // An agent is called like its session, and it knows for which run of an automation it works, and where
+        // the user has asked for that.
         let agent = json!({
             "text": "hi",
             "origin": { "kind": "agent" },
@@ -802,9 +826,11 @@ mod tests {
         });
         let agent = read_json("turn-1", agent).unwrap();
         assert_eq!(agent.work, Some(run));
+        assert_eq!(super::asked_in(&agent.extra), Some(asked_in));
         let agent = shown(&agent);
         assert_eq!(agent["origin"], json!({ "kind": "agent" }));
-        let known = json!({ "sender": "tidy", "work": run.to_string() });
+        let (run, asked_in) = (run.to_string(), asked_in.to_string());
+        let known = json!({ "sender": "tidy", "work": run, "askedIn": asked_in });
         assert_eq!(agent["_meta"], json!({ "sepulkit": known }));
         // Where something is in the text stays.
         let chips =
@@ -898,7 +924,8 @@ mod tests {
             let mut parts = vec!["Look at it".to_owned(), "(It's from an automation.)".into()];
             parts.extend(printed.map(|printed| format!("It has printed this: {printed}")));
             let attached = printed.map(|printed| ("Printed".to_owned(), printed.to_owned()));
-            let waiting = from_automation(id, "Issues", parts, attached, true);
+            let asked_in = Some(SessionId::new());
+            let waiting = from_automation(id, "Issues", parts, attached, true, asked_in);
             let shown_first = shown(&waiting);
             let change = |change: &dyn Fn(&mut Value)| {
                 let mut message = shown_first.clone();
@@ -906,6 +933,7 @@ mod tests {
                 let mut prompt = read_json(&id.to_string(), message).unwrap();
                 keep_sender(&mut prompt, &waiting);
                 assert!(prompt.work == Some(id) && brings_back(&prompt.extra));
+                assert_eq!(super::asked_in(&prompt.extra), asked_in);
                 prompt
             };
             let texts = |prompt: &Prompt| {

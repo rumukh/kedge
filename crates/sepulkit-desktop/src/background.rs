@@ -64,11 +64,12 @@ pub fn was_stopped(chat: &ChatState) -> bool {
 
 impl Command {
     fn new(it: &InBackground) -> Self {
-        let about = match (it.ended, it.kind) {
-            (Some(how), _) => ended(how),
-            (None, BackgroundKind::Server) => "server".into(),
-            (None, BackgroundKind::Task) if it.awaited => "the agent waits for it".into(),
-            (None, BackgroundKind::Task) => String::new(),
+        let about = match (it.ended, it.kind, &it.extension) {
+            (Some(how), ..) => ended(how),
+            (None, _, Some(extension)) => format!("for the extension {extension}"),
+            (None, BackgroundKind::Server, None) => "server".into(),
+            (None, BackgroundKind::Task, None) if it.awaited => "the agent waits for it".into(),
+            (None, BackgroundKind::Task, None) => String::new(),
         };
         Self {
             id: it.id.clone(),
@@ -105,6 +106,7 @@ mod tests {
             awaited: kind == BackgroundKind::Task,
             silent: false,
             ended,
+            extension: None,
         }
     }
 
@@ -129,6 +131,12 @@ mod tests {
         assert_eq!(show(&[], &[], true), [""; 0]);
         let one = std::slice::from_ref(&server);
         assert_eq!(show(one, &[], false), ["run a server"]);
+        let of_extension = InBackground {
+            extension: Some("browser".into()),
+            ..server.clone()
+        };
+        let shown = show(&[of_extension], &[], false);
+        assert_eq!(shown, ["run a for the extension browser"]);
         let both = [server.clone(), task.clone()];
         assert_eq!(
             show(&both, &[], false),

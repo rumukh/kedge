@@ -43,6 +43,7 @@ mod releases;
 mod remote;
 mod rig;
 mod saved;
+mod servers;
 #[cfg(unix)]
 mod service;
 mod sessions;

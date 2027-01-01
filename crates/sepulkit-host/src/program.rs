@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use sepulkit_core::{agent::Limits, model::ModelErrorKind};
 use sepulkit_instructions::UserFolders;
 use sepulkit_link::{
-    place::{DATA, Own, PROGRAMS, Place},
+    place::{CHANGES, DATA, Own, PROGRAMS, Place},
     web::{Found, FoundPage},
 };
 use sepulkit_models::{
@@ -48,6 +48,10 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     let user_folders = UserFolders::of_current_user(place.folder.clone());
     let own_settings = protected(user_folders.files());
     let tools = Tools::with_programs(own_settings, &own_programs(), Some(place.saved()))?;
+    // Before any session opens. The store is open, so there's no other host.
+    for note in tools.finish_changes(place.folder.join(CHANGES)) {
+        tracing::warn!("the last host died while it changed files: {note}");
+    }
     let tools = Arc::new(tools);
     Ok(Parts {
         programs: programs(),

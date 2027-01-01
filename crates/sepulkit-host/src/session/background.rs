@@ -4,6 +4,9 @@
 //! the commands. This brings the two together, and shows clients what's there. It also stops what
 //! nobody wants any more: whatever is left in an archived session, and what everybody has forgotten.
 //! And if the agent waits for something that does nothing, it has to look.
+//!
+//! Extensions can keep programs running, too. The user sees and stops them in the same way, but their
+//! extension looks after them, and the agent doesn't know them.
 
 use std::{
     collections::HashMap,
@@ -20,6 +23,7 @@ use sepulkit_core::{
     id::ExecutionId,
     tool::Background,
 };
+use sepulkit_extensions::Running;
 use sepulkit_link::{
     extension::{BackgroundEnd, BackgroundKind, BackgroundOutput, InBackground},
     files,
@@ -125,19 +129,23 @@ impl Round {
 #[serde(default)]
 struct Quiet {
     looks: u32,
-    /// How much processor time it had used before that.
-    used: Duration,
+    /// How much processor time it had used before that. `None` as long as nobody has measured it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    used: Option<Duration>,
 }
 
 impl Quiet {
     /// Counts looks and not hours, because a computer that sleeps leaves nobody the time to do
     /// anything. Returns whether that was long enough.
     fn look(&mut self, look: &Look, pause: Duration, is_needed: bool) -> bool {
-        let computes = |used: Duration| used.saturating_sub(self.used) >= pause;
-        if is_needed || look.silence < pause || look.used.is_some_and(computes) {
+        // The first measurement only comes after a while. What it has used until then was for its start.
+        self.used = self.used.or(look.used);
+        let used = look.used.zip(self.used);
+        let computes = used.is_some_and(|(now, before)| now.saturating_sub(before) >= pause);
+        if is_needed || look.silence < pause || computes {
             *self = Self {
                 looks: 0,
-                used: look.used.unwrap_or_default(),
+                used: look.used,
             };
             return false;
         }
@@ -181,7 +189,10 @@ impl Open {
         let calls: Vec<ExecutionId> = all
             .filter(|call| only.is_none_or(|only| only == *call))
             .collect();
-        let mut done = match calls.is_empty() {
+        let mut running = self.host.extensions.all.running(self.id);
+        running.retain(|it| only.is_none_or(|only| only == it.id));
+        running.iter().for_each(Running::stop);
+        let mut done = match calls.is_empty() && running.is_empty() {
             true => Ok(Accepted::Already),
             false => Ok(Accepted::Done),
         };
@@ -202,6 +213,11 @@ impl Open {
 
     /// What one of them has printed lately. It may have ended, and its agent doesn't know that yet.
     pub fn read_background(&self, call: ExecutionId) -> Result<BackgroundOutput, Fault> {
+        let running = self.host.extensions.all.running(self.id);
+        if let Some(it) = running.iter().find(|it| it.id == call) {
+            let (text, note) = (it.recent(), None);
+            return Ok(BackgroundOutput { text, note });
+        }
         let agent = self.agent.agent();
         let is_running = agent.background().iter().any(|it| it.call == call);
         let look = self.host.ongoing.look(call).filter(|_| is_running);
@@ -229,7 +245,7 @@ impl Open {
         let awaited = agent.waits_for().filter(|it| !it.is_silent);
         let awaited: Vec<ExecutionId> = awaited.map(|it| it.call).collect();
         let is_archived = SessionStatus(self.state.status).contains(SessionStatus::IsArchived);
-        if is_archived && !is_working && !all.is_empty() {
+        if is_archived && !is_working && (!all.is_empty() || self.has_running()) {
             let _ = self.stop_background(None, Stopped::Archived);
         }
 
@@ -273,13 +289,27 @@ impl Open {
             awaited: waits_for.contains(&it.call),
             silent: it.is_silent,
             ended,
+            extension: None,
         };
         let ended = agent.waiting().iter().filter_map(|note| {
             let end = note.ended.as_ref()?;
             Some(show(&end.what, Some(how_it_ended(end)?)))
         });
         let running = agent.background().iter().map(|it| show(it, None));
-        let mut all: Vec<InBackground> = ended.chain(running).collect();
+        let of_extensions = self.host.extensions.all.running(self.id).into_iter();
+        let of_extensions = of_extensions.map(|it| InBackground {
+            id: it.id.to_string(),
+            kind: BackgroundKind::Server,
+            command: first_line(&it.line()),
+            started_at: names::time(it.since),
+            turn: None,
+            file: None,
+            awaited: false,
+            silent: false,
+            ended: None,
+            extension: Some(it.extension.to_string()),
+        });
+        let mut all: Vec<InBackground> = ended.chain(running).chain(of_extensions).collect();
         // They keep their places when they end. The IDs say in which order they were started.
         all.sort_by(|a, b| a.id.cmp(&b.id));
         all
@@ -289,7 +319,8 @@ impl Open {
     pub fn sync_background(&mut self) {
         let old = self.chat.background_work.iter().flatten();
         let old: Vec<String> = old.filter_map(id_of).map(str::to_owned).collect();
-        let new = in_ahp(self.agent.agent());
+        let running = self.host.extensions.all.running(self.id);
+        let new = in_ahp(self.agent.agent(), &running);
         for id in &old {
             if !new.iter().any(|it| id_of(it) == Some(id)) {
                 let action = ChatBackgroundWorkRemovedAction { id: id.clone() };
@@ -305,19 +336,25 @@ impl Open {
     }
 }
 
-/// What goes on, as AHP has it in the state of a chat.
-pub fn in_ahp(agent: &Agent) -> Vec<BackgroundWork> {
-    let all = agent.background().iter().map(|it| {
+/// What goes on, as AHP has it in the state of a chat. The second ones are those of extensions.
+pub fn in_ahp(agent: &Agent, running: &[Running]) -> Vec<BackgroundWork> {
+    let show = |id: ExecutionId, label: String, since, command: &str| {
         BackgroundWork::Shell(BackgroundShellWork {
-            id: it.call.to_string(),
-            label: it.title.clone(),
-            started_at: names::time(it.since),
+            id: id.to_string(),
+            label,
+            started_at: names::time(since),
             meta: None,
-            command: command(it).to_owned(),
+            command: command.to_owned(),
             terminal: None,
         })
+    };
+    let all = agent.background().iter();
+    let all = all.map(|it| show(it.call, it.title.clone(), it.since, command(it)));
+    let running = running.iter().map(|it| {
+        let label = format!("{} (extension {})", it.line(), it.extension);
+        show(it.id, label, it.since, &it.line())
     });
-    all.collect()
+    all.chain(running).collect()
 }
 
 fn id_of(work: &BackgroundWork) -> Option<&str> {
@@ -397,6 +434,13 @@ mod tests {
         assert_eq!(after(&mut |hour| (slow(hour), false)), Some(24));
         let busy = |hour| look(long, Some(HOUR * hour / 20));
         assert_eq!(after(&mut |hour| (busy(hour), false)), None);
+        // It has needed nearly an hour to start, but nobody knew that at first, so it counted as busy.
+        let starts = |hour| match hour {
+            1..4 => (look(long, None), true),
+            4..14 => (look(long, Some(HOUR * 9 / 10)), false),
+            _ => (look(long, Some(HOUR * 11 / 10)), false),
+        };
+        assert_eq!(after(&mut |hour| starts(hour)), Some(27));
         // If nobody knows what it computes, only its silence counts.
         assert_eq!(after(&mut |_| (look(long, None), false)), Some(24));
         let talks = |hour: u32| look(if hour % 20 == 0 { HOUR / 2 } else { long }, Some(HOUR / 2));

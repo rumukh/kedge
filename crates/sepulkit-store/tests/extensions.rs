@@ -153,6 +153,15 @@ fn a_broken_version_takes_its_changes_with_it() {
     assert_eq!(versions[1].broken, None);
     // It doesn't count any more, so there's nothing to take back.
     assert_eq!(take_back(true).unwrap(), None);
+
+    // Somebody tries it again, and in the end, it works.
+    let broken = |why: &str| [("todo".to_owned(), 2, why.to_owned())];
+    assert_eq!(extensions.broken().unwrap(), broken("It crashed."));
+    extensions.set_broken("todo", 2, "It's too new.").unwrap();
+    assert_eq!(extensions.broken().unwrap(), broken("It's too new."));
+    extensions.mend("todo", 2, "2").unwrap();
+    assert_eq!(extensions.broken().unwrap(), []);
+    assert_eq!(extensions.versions("todo").unwrap()[0].checked, "2");
 }
 
 #[test]

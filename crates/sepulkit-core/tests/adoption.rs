@@ -223,6 +223,7 @@ fn the_model_gets_notes_instead_of_calls() {
             system: "You are Sepulkit.".into(),
             trust: Default::default(),
             tools: Arc::from(tools),
+            earlier: Arc::default(),
             limits: Limits::default(),
         };
         let request = go_on(stretch.clone(), &setup);
@@ -675,6 +676,7 @@ fn a_smaller_model_can_go_on_with_it() {
         system: "You are Sepulkit.".into(),
         trust: Default::default(),
         tools: Arc::from([]),
+        earlier: Arc::default(),
         limits,
     };
     let (_, request) = go_on_with(stretch, &setup, Some(model(136_000)));
@@ -702,6 +704,7 @@ fn it_stays_as_it_is_after_a_long_break() {
         system: "You are Sepulkit.".into(),
         trust: Default::default(),
         tools: Arc::from([]),
+        earlier: Arc::default(),
         limits,
     };
     let request = go_on(stretch, &setup);

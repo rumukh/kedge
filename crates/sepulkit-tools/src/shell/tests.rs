@@ -126,10 +126,8 @@ async fn while_the_shell_is_elsewhere_the_other_tools_name_the_whole_path() {
     for file in ["a.txt", "sub/a.txt"] {
         fs::write(folder.join(file), format!("{file}\n")).unwrap();
     }
-    let (edit, write) = (
-        Edit::new(Arc::default(), Arc::default()),
-        WriteFile::new(Arc::default(), Arc::default()),
-    );
+    let edit = Edit::new(Arc::default(), Arc::default(), Arc::default());
+    let write = WriteFile::new(Arc::default(), Arc::default());
     let whole = |file: &str| folder.join(file).display().to_string();
     let (a, b) = (whole("a.txt"), whole("b.txt"));
     for (command, [read, missing, edited, written]) in [
@@ -138,7 +136,7 @@ async fn while_the_shell_is_elsewhere_the_other_tools_name_the_whole_path() {
             [
                 "a.txt\n",
                 "b.txt: it doesn't exist",
-                "Edited a.txt at line 1.",
+                "Edited a.txt at line 1:\nb",
                 "Created b.txt with 1 line.",
             ]
             .map(str::to_owned),
@@ -148,7 +146,7 @@ async fn while_the_shell_is_elsewhere_the_other_tools_name_the_whole_path() {
             [
                 format!("a.txt\n[From {a}]"),
                 format!("{b}: it doesn't exist"),
-                format!("Edited {a} at line 1."),
+                format!("Edited {a} at line 1:\nb"),
                 format!("Created {b} with 1 line."),
             ],
         ),
@@ -157,7 +155,7 @@ async fn while_the_shell_is_elsewhere_the_other_tools_name_the_whole_path() {
             [
                 "a.txt\n",
                 "b.txt: it doesn't exist",
-                "Edited a.txt at line 1.",
+                "Edited a.txt at line 1:\nb",
                 "Created b.txt with 1 line.",
             ]
             .map(str::to_owned),
@@ -974,7 +972,9 @@ async fn a_command_says_what_was_stopped_with_it() {
             let outcome = run(&mut session, &shell, command).await;
             let text = text(&outcome);
             if expected.is_empty() {
-                assert_eq!(text, "Exit code: 0", "{command}");
+                // If bash notices an end before its own, it says so itself.
+                let says_nothing = text.ends_with("Exit code: 0") && !text.contains("Stopped");
+                assert!(says_nothing, "{command}: {text}");
                 continue;
             }
             let expected =
@@ -1620,6 +1620,7 @@ async fn a_pause_after_the_limit_comes_too_late() {
                 }
             },
             used: &|_| {},
+            talk: None,
         };
         let Ok(Went::Ended(ran)) = shell.interpreter.run(&command, watch, &|| {}) else {
             panic!("it doesn't end");

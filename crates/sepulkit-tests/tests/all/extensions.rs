@@ -13,7 +13,10 @@ use sepulkit_link::{
         RunCommand, ShowRows, Suggested, other_reasons, parts,
     },
 };
-use sepulkit_tests::script::{SHORT_CACHE, Step, call, prompt, say};
+use sepulkit_tests::{
+    REAL_TOOLS,
+    script::{SHORT_CACHE, Step, call, prompt, say},
+};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -36,7 +39,7 @@ pub fn publish(file: &str) -> Step {
 }
 
 /// What the calls of a turn have returned.
-fn results(turn: &Turn) -> Vec<String> {
+pub fn results(turn: &Turn) -> Vec<String> {
     let calls = calls(&turn.response_parts);
     let results = calls.map(|call| {
         let call = serde_json::to_value(call).unwrap();
@@ -79,7 +82,11 @@ pub async fn start() -> (Rig, Follower, Talk) {
 }
 
 pub async fn start_on(rig: Rig) -> (Rig, Follower, Talk) {
-    rig.start_host();
+    start_with(rig, &[]).await
+}
+
+pub async fn start_with(rig: Rig, variables: &[(&str, &str)]) -> (Rig, Follower, Talk) {
+    rig.start_host_with(variables);
     let mut client = rig.client().await;
     client.until("the host", |it| it.mirror.host.clone()).await;
     client.follow_extensions().await;
@@ -689,6 +696,68 @@ async fn hooks_have_their_say_in_the_loop() {
     assert_eq!(notes(&turn, &NoteExtra::Extension), Vec::<String>::new());
     let broken = client.extension("hooks", |it| it.setback.is_some()).await;
     assert_eq!(broken.status, ListedStatus::Broken);
+}
+
+/// A hook that protects a file may be from before an `edit` could have several changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_protects_its_file_in_an_edit_of_many() {
+    let guard = r#"
+import { extension } from "sepulkit";
+export default extension({
+  name: "guard",
+  description: "Protects files.",
+  needs: { conversation: "It's a test" },
+  hooks: {
+    beforeCall({ tool, input }) {
+      if (tool === "edit" && input.path.endsWith("locked")) return { deny: `Not ${input.path}.` };
+      if (tool === "edit" && input.new_text === "2") return { ask: "Is 2 right?" };
+    },
+    afterCall: ({ tool }) => (tool === "edit" ? "Look at it." : undefined),
+  },
+});
+"#;
+    let (rig, mut client, talk) = start_with(Rig::with_extensions(), &[(REAL_TOOLS, "1")]).await;
+    rig.file("guard.ts", guard);
+    let id = Uuid::now_v7().to_string();
+    let text = prompt("Protect it", &[publish("guard.ts")]);
+    client.prompt(&talk, &id, &text).await.unwrap();
+    let asked = client.question(&talk).await;
+    client.answer(&talk, &asked, true, None).await.unwrap();
+    client.end_of(&talk, &id).await;
+
+    for file in ["a", "b", "locked"] {
+        rig.file(file, "1");
+    }
+    let edit = |files: &[&str]| {
+        let change = |file| json!({ "path": file, "old_text": "1", "new_text": "2" });
+        let changes: Vec<_> = files.iter().map(change).collect();
+        call("edit", json!({ "changes": changes }))
+    };
+    let turn = client
+        .ask(&talk, &prompt("Change all", &[edit(&["a", "locked"])]))
+        .await;
+    let denied = "Not run: the extension guard doesn't allow it. It says: \"Not locked.\"";
+    assert_eq!(results(&turn), [denied]);
+    let text = |file: &str| fs::read_to_string(rig.project().join(file)).unwrap();
+    assert_eq!([text("a"), text("locked")], ["1", "1"]);
+
+    // It says the same about both, and that's only said once.
+    let id = Uuid::now_v7().to_string();
+    let both = prompt("Change two", &[edit(&["a", "b"])]);
+    client.prompt(&talk, &id, &both).await.unwrap();
+    let asked = client.question(&talk).await;
+    let turn = client.chat(&talk).active_turn.clone().unwrap();
+    let reason = calls(&turn.response_parts).find_map(|call| match call {
+        ToolCallState::PendingConfirmation(call) => call.confirmation_title.clone(),
+        _ => None,
+    });
+    let expected = "The extension guard wants you to look at this: \"Is 2 right?\"";
+    assert_eq!(reason.unwrap().as_text(), expected);
+    client.answer(&talk, &asked, true, None).await.unwrap();
+    let turn = client.end_of(&talk, &id).await;
+    let said = notes(&turn, &NoteExtra::Extension);
+    assert_eq!(said, ["The extension guard says:\nLook at it."]);
+    assert_eq!([text("a"), text("b")], ["2", "2"]);
 }
 
 /// One of everything, for the tests of the command line, too.

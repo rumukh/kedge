@@ -1,4 +1,5 @@
-//! Reads files, and replaces them in one step.
+//! Reads files, and replaces them in one step. If somebody wants to change several at once, all of them change or
+//! none.
 
 use std::{
     collections::BTreeSet,
@@ -14,16 +15,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod journal;
 #[cfg_attr(windows, path = "files/windows.rs")]
 #[cfg_attr(unix, path = "files/unix.rs")]
 mod system;
+use journal::{Decided, Move, Plan};
+pub use journal::{Journal, finish};
 use system::Draft;
 
 /// How long to wait for a file that another program has locked. Virus scanners do that for a
 /// moment after a file was written, and on a busy computer the moment can be long.
 const PATIENCE: Duration = Duration::from_secs(5);
 
-/// Files are changed in memory, several copies at once.
+/// Files are changed in memory, several copies at once. That's for all files of one change together.
 const LARGEST: u64 = 100 << 20;
 
 /// Opens a file to read it. Folders, devices and the like are errors.
@@ -48,15 +52,13 @@ pub struct Permit {
 }
 
 impl Permit {
-    /// Does something that returns whether it has changed the file.
-    fn spend(&self, change: impl FnOnce() -> io::Result<bool>) -> io::Result<bool> {
+    /// Does something, and that says `true` as soon as a file has changed.
+    fn spend<T>(&self, change: impl FnOnce(&mut bool) -> io::Result<T>) -> io::Result<T> {
         let mut is_used = self.is_used.lock().unwrap_or_else(PoisonError::into_inner);
         if self.is_withdrawn.load(Ordering::SeqCst) {
             return Err(io::Error::other("the call was interrupted"));
         }
-        let has_changed = change()?;
-        *is_used |= has_changed;
-        Ok(has_changed)
+        change(&mut is_used)
     }
 
     /// From now on nothing changes any more, except for what's changing right now.
@@ -86,28 +88,58 @@ impl Permit {
 
 /// Two sessions may work on the same file. Neither may undo what the other one has done, so they
 /// take turns.
-struct Turn<'a>(&'a Path);
+struct Turn<'a>(Vec<&'a Path>);
 
 static BUSY: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 static NEXT: Condvar = Condvar::new();
 
 impl<'a> Turn<'a> {
-    fn wait(path: &'a Path) -> Self {
+    /// For all of these at once. Each of them may be in there only once. Whoever waited for one of them with another
+    /// one in hand could wait for ever.
+    fn wait(paths: impl Iterator<Item = &'a Path>) -> Self {
+        let paths: Vec<_> = paths.collect();
         let mut busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
-        while !busy.insert(path.into()) {
+        while paths.iter().any(|path| busy.contains(*path)) {
             busy = NEXT.wait(busy).unwrap_or_else(PoisonError::into_inner);
         }
-        Self(path)
+        busy.extend(paths.iter().map(|path| path.to_path_buf()));
+        Self(paths)
     }
 }
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         let mut busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
-        busy.remove(self.0);
+        for path in &self.0 {
+            busy.remove(*path);
+        }
         NEXT.notify_all();
     }
 }
+
+/// A file that somebody wants to change.
+#[derive(Debug)]
+pub struct Target {
+    /// Must be a [`target`](crate::paths::target). A link would be replaced by a file.
+    pub path: PathBuf,
+    /// What it's called when somebody talks about it.
+    pub name: String,
+}
+
+/// Why nothing has changed. The files have the numbers that they have among all [targets](Target).
+#[derive(Debug, Default)]
+pub struct Trouble {
+    /// For the model.
+    pub text: String,
+    /// Those that are the reason, if it's about any.
+    pub failed: Vec<usize>,
+    /// Those that have changed all the same, because it wasn't possible to put them back.
+    pub changed: Vec<usize>,
+}
+
+/// What's in each of the files. Before a change, `None` means that there's no such file, and after it, that nothing
+/// is different.
+pub type Contents = Vec<Option<Vec<u8>>>;
 
 /// Changes a file, or creates it. `make` gets the old content, if there is any, and returns the new
 /// one, or `None` to leave the file alone. Errors start with `name`.
@@ -117,38 +149,104 @@ pub fn change<T>(
     path: &Path,
     name: &str,
     permit: &Permit,
-    make: impl Fn(Option<Vec<u8>>) -> Result<(Option<Vec<u8>>, T), String>,
-) -> Result<T, String> {
-    let explain = |problem| format!("{name}: {}", explain(problem));
-    let _turn = Turn::wait(path);
+    make: impl Fn(Option<Vec<u8>>) -> Result<(Option<Vec<u8>>, T), Trouble>,
+) -> Result<T, Trouble> {
+    let target = Target {
+        path: path.into(),
+        name: name.into(),
+    };
+    change_all(&[target], permit, &Journal::default(), |mut old| {
+        let (new, result) = make(old.pop().flatten())?;
+        Ok((vec![new], result))
+    })
+}
+
+/// The same for several files. Either all of them change or none, also if this process dies in between. No file may be
+/// in there twice.
+pub fn change_all<T>(
+    targets: &[Target],
+    permit: &Permit,
+    journal: &Journal,
+    make: impl Fn(Contents) -> Result<(Contents, T), Trouble>,
+) -> Result<T, Trouble> {
+    let trouble = |at: usize, problem: &str| Trouble {
+        text: format!("{}: {problem}", targets[at].name),
+        failed: vec![at],
+        ..Trouble::default()
+    };
+    let _turn = Turn::wait(targets.iter().map(|target| &*target.path));
+    let mut stale = 0;
     for _ in 0..3 {
-        let old = match open(path) {
-            Ok((_, metadata)) if metadata.len() > LARGEST => {
-                return Err(format!(
-                    "{name}: it's too large: {} MB",
-                    metadata.len() >> 20
-                ));
-            }
-            Ok((mut file, metadata)) => {
-                let mut content = Vec::with_capacity(metadata.len() as usize);
-                file.read_to_end(&mut content).map_err(explain)?;
-                Some((content, metadata))
-            }
-            Err(problem) if problem.kind() == io::ErrorKind::NotFound => None,
-            Err(problem) => return Err(explain(problem)),
+        let (mut old, mut seen, mut size) = (Vec::new(), Vec::new(), 0);
+        for (at, target) in targets.iter().enumerate() {
+            let found = read_all(&target.path, &mut size);
+            let found = found.map_err(|problem| trouble(at, &problem))?;
+            let (content, metadata) = found.unzip();
+            old.push(content);
+            seen.push(metadata);
+        }
+        // They may have to be put back.
+        let mut before = match targets.len() {
+            1 => vec![None],
+            _ => old.clone(),
         };
-        let (content, seen) = old.unzip();
-        let (new, result) = make(content)?;
-        let Some(new) = new else {
-            return Ok(result);
-        };
-        // Someone else, such as an editor, may have been faster. Then start over.
-        let is_expected = |now: Option<&Metadata>| is_same(seen.as_ref(), now);
-        if replace(path, &new, permit, is_expected).map_err(explain)? {
-            return Ok(result);
+        let (new, result) = make(old)?;
+        let mut steps = Vec::new();
+        for (at, new) in new.iter().enumerate() {
+            let Some(new) = new else { continue };
+            let step = Step::new(at, &targets[at].path, new, permit);
+            let mut step = step.map_err(|problem| trouble(at, &explain(problem)))?;
+            (step.seen, step.old) = (seen[at].take(), before[at].take());
+            steps.push(step);
+        }
+        match put_in_place(&mut steps, permit, journal) {
+            Put::Done => return Ok(result),
+            // Someone else, such as an editor, was faster. So start over.
+            Put::Stale(at) => stale = at,
+            Put::Failed(at, problem, left) => {
+                let problem = explain(problem);
+                let mut trouble = match at {
+                    Some(at) => trouble(at, &problem),
+                    None => Trouble {
+                        text: problem,
+                        ..Trouble::default()
+                    },
+                };
+                if targets.len() > 1 && left.is_empty() {
+                    trouble.text.push_str("\nSo none of the files has changed.");
+                }
+                for (at, problem) in left {
+                    let (name, problem) = (&targets[at].name, explain(problem));
+                    let more = format!(
+                        "\n{name} still has its change, because it couldn't be put back: {problem}"
+                    );
+                    trouble.text.push_str(&more);
+                    trouble.changed.push(at);
+                }
+                return Err(trouble);
+            }
         }
     }
-    Err(format!("{name}: something else keeps changing it"))
+    Err(trouble(stale, "something else keeps changing it"))
+}
+
+/// The content of a file, if there is one. Adds to the size of all of them.
+fn read_all(path: &Path, size: &mut u64) -> Result<Option<(Vec<u8>, Metadata)>, String> {
+    let (mut file, metadata) = match open(path) {
+        Err(problem) if problem.kind() == io::ErrorKind::NotFound => return Ok(None),
+        found => found.map_err(explain)?,
+    };
+    *size += metadata.len();
+    if *size > LARGEST {
+        let why = match *size == metadata.len() {
+            true => "it's too large",
+            false => "together with the ones before it, it's too large",
+        };
+        return Err(format!("{why}: {} MB", *size >> 20));
+    }
+    let mut content = Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut content).map_err(explain)?;
+    Ok(Some((content, metadata)))
 }
 
 fn is_same(one: Option<&Metadata>, other: Option<&Metadata>) -> bool {
@@ -156,55 +254,193 @@ fn is_same(one: Option<&Metadata>, other: Option<&Metadata>) -> bool {
     one.map(look) == other.map(look)
 }
 
-/// Puts `content` in the place of a file, or creates it. Everybody sees either the old file or the
-/// new one, whatever happens to this process or to the computer. Permissions stay as they were.
-///
-/// At the last moment, `is_expected` gets what's there now, if anything. If it returns `false`, so
-/// does this, and nothing has happened.
-fn replace(
-    path: &Path,
-    content: &[u8],
-    permit: &Permit,
-    is_expected: impl Fn(Option<&Metadata>) -> bool,
-) -> io::Result<bool> {
-    let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let old = match fs::metadata(path) {
-        Ok(metadata) if metadata.is_dir() => return Err(io::ErrorKind::IsADirectory.into()),
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(io::Error::other("this isn't an ordinary file"));
-        }
-        Ok(metadata) => {
-            // A file that can't be written to can often still be replaced. That's not what anyone
-            // wants who has protected it.
-            patiently(|| system::check_writable(path, &metadata))?;
-            Some(metadata)
-        }
-        Err(problem) if problem.kind() == io::ErrorKind::NotFound => {
-            permit.spend(|| fs::create_dir_all(folder).map(|()| false))?;
-            None
-        }
-        Err(problem) => return Err(problem),
-    };
+/// A new content that's ready to be put in the place of a file, or where there was none. Everybody sees either the old
+/// file or the new one, whatever happens to this process or to the computer. Permissions stay as they were.
+struct Step<'a> {
+    /// Which of the files it is.
+    at: usize,
+    path: &'a Path,
+    draft: Draft,
+    /// What the file looked like and what was in it, if there was one.
+    seen: Option<Metadata>,
+    old: Option<Vec<u8>>,
+    /// What it looked like right after it was replaced.
+    after: Option<Metadata>,
+}
 
-    let mut draft = Draft::new(folder, name, old.is_some())?;
-    draft.file().write_all(content)?;
-    if let Some(old) = &old {
-        draft.copy_permissions(path, old)?;
-    }
-    // Without this, the file could be empty after a power failure.
-    draft.file().sync_data()?;
-    patiently(|| {
-        permit.spend(|| {
-            // Every time, because others can change it while we wait.
-            let guard = system::keep_writers_out(path)?;
-            let is_expected = is_expected(fs::metadata(path).ok().as_ref());
-            if is_expected {
-                draft.put_in_place(path, guard)?;
+impl<'a> Step<'a> {
+    fn new(at: usize, path: &'a Path, content: &[u8], permit: &Permit) -> io::Result<Self> {
+        let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let there = match fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => return Err(io::ErrorKind::IsADirectory.into()),
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(io::Error::other("this isn't an ordinary file"));
             }
-            Ok(is_expected)
+            Ok(metadata) => {
+                // A file that can't be written to can often still be replaced. That's not what anyone
+                // wants who has protected it.
+                patiently(|| system::check_writable(path, &metadata))?;
+                Some(metadata)
+            }
+            Err(problem) if problem.kind() == io::ErrorKind::NotFound => {
+                permit.spend(|_| fs::create_dir_all(folder))?;
+                None
+            }
+            Err(problem) => return Err(problem),
+        };
+        let mut draft = Draft::new(folder, name, there.is_some())?;
+        draft.file().write_all(content)?;
+        if let Some(there) = &there {
+            draft.copy_permissions(path, there)?;
+        }
+        // Without this, the file could be empty after a power failure.
+        draft.file().sync_data()?;
+        Ok(Self {
+            at,
+            path,
+            draft,
+            seen: None,
+            old: None,
+            after: None,
         })
-    })
+    }
+
+    fn put(&mut self, mut guard: Option<File>) -> io::Result<()> {
+        patiently(|| {
+            #[cfg(test)]
+            tests::before_replacing(self.path)?;
+            self.draft.put_in_place(self.path, guard.take())
+        })
+    }
+
+    /// The old content, ready to be put back.
+    fn back(self) -> io::Result<Self> {
+        // On Windows, nobody can write to the file as long as we have the new content open.
+        drop(self.draft);
+        let now = fs::metadata(self.path).ok();
+        if !is_same(self.after.as_ref(), now.as_ref()) {
+            return Err(io::Error::other("something else has changed it since"));
+        }
+        let old = self.old.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        let mut back = Self::new(self.at, self.path, old, &Permit::default())?;
+        if let Some(time) = self.seen.as_ref().and_then(|it| it.modified().ok()) {
+            back.draft.file().set_modified(time)?;
+        }
+        back.seen = now;
+        Ok(back)
+    }
+}
+
+/// What has become of the files.
+enum Put {
+    Done,
+    /// This one isn't what it was when it was read, so nothing has happened.
+    Stale(usize),
+    /// This one couldn't be replaced, or it wasn't about any of them. So the ones before it have their old content
+    /// again, except for these.
+    Failed(Option<usize>, io::Error, Vec<(usize, io::Error)>),
+}
+
+fn put_in_place(steps: &mut Vec<Step>, permit: &Permit, journal: &Journal) -> Put {
+    let mut at = None;
+    let put = patiently(|| {
+        at = None;
+        permit.spend(|is_used| {
+            // Every time, because others can change them while we wait.
+            let mut guards = Vec::with_capacity(steps.len());
+            for step in &*steps {
+                at = Some(step.at);
+                guards.push(system::keep_writers_out(step.path)?);
+            }
+            let is_stale = |step: &&Step| {
+                let now = fs::metadata(step.path).ok();
+                !is_same(step.seen.as_ref(), now.as_ref())
+            };
+            if let Some(step) = steps.iter().find(is_stale) {
+                return Ok(Put::Stale(step.at));
+            }
+            if let [step] = &mut **steps {
+                let guard = guards.pop().flatten();
+                step.draft.put_in_place(step.path, guard)?;
+                *is_used = true;
+                return Ok(Put::Done);
+            }
+            at = None;
+            let put = put_all_in_place(steps, guards, journal)?;
+            *is_used = match &put {
+                Put::Failed(_, _, left) => !left.is_empty(),
+                _ => true,
+            };
+            Ok(put)
+        })
+    });
+    put.unwrap_or_else(|problem| Put::Failed(at, problem, Vec::new()))
+}
+
+/// An error means that nothing has happened, and all steps are still there.
+fn put_all_in_place(
+    steps: &mut Vec<Step>,
+    guards: Vec<Option<File>>,
+    journal: &Journal,
+) -> io::Result<Put> {
+    let moves = steps
+        .iter()
+        .map(|it| Move::new(it.draft.path(), it.path, it.seen.as_ref()));
+    let plan = Plan {
+        moves: moves.collect(),
+        unneeded: Vec::new(),
+    };
+    let stay = || steps.iter_mut().try_for_each(|step| step.draft.stay());
+    let decided = journal.decide(&plan, stay)?;
+    let mut steps = std::mem::take(steps);
+    for (index, guard) in guards.into_iter().enumerate() {
+        let step = &mut steps[index];
+        if let Err(problem) = step.put(guard) {
+            let at = Some(step.at);
+            let rest = steps.split_off(index);
+            let left = put_back(steps, &rest, decided.as_ref());
+            decided.into_iter().for_each(Decided::end);
+            return Ok(Put::Failed(at, problem, left));
+        }
+        step.after = fs::metadata(step.path).ok();
+    }
+    system::settle(steps.iter().map(|step| &step.draft));
+    decided.into_iter().for_each(Decided::end);
+    Ok(Put::Done)
+}
+
+/// Gives the files that are `done` their old content back, and says for which ones that wasn't possible. The drafts
+/// of the `rest` aren't needed any more.
+fn put_back(done: Vec<Step>, rest: &[Step], decided: Option<&Decided>) -> Vec<(usize, io::Error)> {
+    let (mut back, mut left) = (Vec::new(), Vec::new());
+    for step in done {
+        let at = step.at;
+        match step.back() {
+            Ok(step) => back.push(step),
+            Err(problem) => left.push((at, problem)),
+        }
+    }
+    let moves = back
+        .iter()
+        .map(|it| Move::new(it.draft.path(), it.path, it.seen.as_ref()));
+    let plan = Plan {
+        moves: moves.collect(),
+        unneeded: rest.iter().map(|it| it.draft.path().into()).collect(),
+    };
+    if let Some(decided) = decided {
+        // If this fails, it's only a problem for whoever kills this process right now.
+        let _ = decided.replace(&plan, || {
+            back.iter_mut().try_for_each(|step| step.draft.stay())
+        });
+    }
+    for step in &mut back {
+        if let Err(problem) = step.put(None) {
+            left.push((step.at, problem));
+        }
+    }
+    system::settle(back.iter().map(|step| &step.draft));
+    left
 }
 
 /// What a model should know about an error. The system's own words are often about something else.
@@ -248,10 +484,30 @@ fn temporary_name(name: &OsStr) -> std::ffi::OsString {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
 
+    type Hook = Box<dyn Fn(&Path) -> io::Result<()>>;
+
+    thread_local! {
+        /// Tests can decide here what happens right before one of several files is replaced.
+        static BEFORE: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub fn before_replacing(path: &Path) -> io::Result<()> {
+        BEFORE.with_borrow(|before| before.as_ref().map_or(Ok(()), |before| before(path)))
+    }
+
+    /// Whatever is there.
     fn replace(path: &Path, content: &[u8]) -> io::Result<()> {
-        super::replace(path, content, &Permit::default(), |_| true).map(|done| assert!(done))
+        let mut step = Step::new(0, path, content, &Permit::default())?;
+        step.seen = fs::metadata(path).ok();
+        match put_in_place(&mut vec![step], &Permit::default(), &Journal::default()) {
+            Put::Done => Ok(()),
+            Put::Stale(_) => panic!("nobody else is there"),
+            Put::Failed(_, problem, _) => Err(problem),
+        }
     }
 
     fn names(folder: &Path) -> Vec<String> {
@@ -334,6 +590,165 @@ mod tests {
         println!("drafts left behind: {left_behind} of 30");
     }
 
+    const NAMES: [&str; 3] = ["a", "b", "c"];
+
+    fn all(folder: &Path) -> Vec<Target> {
+        let targets = NAMES.map(|name| Target {
+            path: folder.join(name),
+            name: name.into(),
+        });
+        targets.into()
+    }
+
+    fn numbers(folder: &Path) -> [u32; 3] {
+        let number = |name| fs::read_to_string(folder.join(name)).unwrap();
+        NAMES.map(|name| number(name).trim().parse().unwrap())
+    }
+
+    /// Adds one to the number in each of them.
+    fn count(folder: &Path, journal: &Journal) -> Result<(), Trouble> {
+        change_all(&all(folder), &Permit::default(), journal, |old| {
+            let more = old.into_iter().map(|old| {
+                let old = String::from_utf8(old.unwrap()).unwrap();
+                let number: u32 = old.trim().parse().unwrap();
+                Some(format!("{:>9}", number + 1).into_bytes())
+            });
+            Ok((more.collect(), ()))
+        })
+    }
+
+    fn with_numbers() -> tempfile::TempDir {
+        let folder = tempfile::tempdir().unwrap();
+        for name in NAMES {
+            fs::write(folder.path().join(name), "0").unwrap();
+        }
+        folder
+    }
+
+    #[test]
+    fn several_files_change_or_none() {
+        let folder = with_numbers();
+        let folder = folder.path();
+        let journal = Journal::default();
+        journal.open(folder.join("plans"));
+        count(folder, &journal).unwrap();
+        assert_eq!(numbers(folder), [1; 3]);
+
+        // The last one can't be replaced.
+        let looks =
+            || NAMES.map(|name| fs::metadata(folder.join(name)).unwrap().modified().unwrap());
+        let before = looks();
+        let fail = |path: &Path| match path.ends_with("c") {
+            true => Err(io::Error::other("no")),
+            false => Ok(()),
+        };
+        BEFORE.set(Some(Box::new(fail)));
+        let trouble = count(folder, &journal).unwrap_err();
+        assert_eq!(trouble.text, "c: no\nSo none of the files has changed.");
+        assert_eq!(trouble.failed, [2]);
+        assert!(trouble.changed.is_empty());
+        assert_eq!((numbers(folder), looks()), ([1; 3], before));
+
+        // Meanwhile, somebody else changes the first one. That has to stay.
+        let (first, new) = (folder.join("a"), folder.join("new"));
+        BEFORE.set(Some(Box::new(move |path| {
+            if path.ends_with("b") {
+                fs::write(&new, "from someone else")?;
+                fs::rename(&new, &first)?;
+            }
+            fail(path)
+        })));
+        let trouble = count(folder, &journal).unwrap_err();
+        assert_eq!((trouble.failed, trouble.changed), (vec![2], vec![0]));
+        assert!(
+            trouble.text.contains("a still has its change"),
+            "{}",
+            trouble.text
+        );
+        let first = fs::read_to_string(folder.join("a")).unwrap();
+        assert_eq!(first, "from someone else");
+        assert_eq!(fs::read_to_string(folder.join("b")).unwrap().trim(), "1");
+        BEFORE.set(None);
+        assert_eq!(names(folder), ["a", "b", "c", "plans"]);
+        assert!(names(&folder.join("plans")).is_empty());
+    }
+
+    #[test]
+    #[ignore = "only does something when another test starts it"]
+    fn count_forever() {
+        let Some(folder) = std::env::var_os("SEPULKIT_COUNT").map(PathBuf::from) else {
+            return;
+        };
+        let fails = std::env::var_os("SEPULKIT_COUNT_FAILS").is_some();
+        let journal = Journal::default();
+        journal.open(folder.join("plans"));
+        // Then it's likely that somebody ends it just here.
+        BEFORE.set(Some(Box::new(move |path| {
+            thread::sleep(Duration::from_millis(30));
+            match fails && path.ends_with("c") {
+                true => Err(io::Error::other("no")),
+                false => Ok(()),
+            }
+        })));
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_secs(60) {
+            let done = count(&folder, &journal);
+            assert_eq!(done.is_err(), fails);
+        }
+    }
+
+    /// Whatever it was doing at that moment, the next one can tell.
+    #[test]
+    fn a_killed_process_leaves_no_half_change() {
+        for fails in [false, true] {
+            let folder = with_numbers();
+            let folder = folder.path();
+            let plans = folder.join("plans");
+            let mut halves = 0;
+            for round in 0..15 {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["files::tests::count_forever", "--exact", "--ignored"])
+                    .env("SEPULKIT_COUNT", folder)
+                    .stdout(std::process::Stdio::null());
+                if fails {
+                    child.env("SEPULKIT_COUNT_FAILS", "1");
+                }
+                let mut child = child.spawn().unwrap();
+                let mut wait_until = |is_so: &dyn Fn() -> bool| {
+                    while !is_so() {
+                        assert!(
+                            child.try_wait().unwrap().is_none(),
+                            "it has ended by itself"
+                        );
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                };
+                wait_until(&|| fs::read_dir(&plans).is_ok_and(|mut all| all.next().is_some()));
+                thread::sleep(Duration::from_millis(20 + round * 17));
+                // Any moment will do for half of them, and the others are in the middle of it.
+                if round % 2 == 1 {
+                    let read = |name| fs::read(folder.join(name)).ok();
+                    wait_until(&|| read("a") != read("c"));
+                }
+                child.kill().unwrap();
+                child.wait().unwrap();
+                let left = numbers(folder);
+                halves += usize::from(left[0] != left[2] || left[1] != left[2]);
+                let notes = finish(&plans);
+                let now = numbers(folder);
+                assert_eq!(now, [now[0]; 3], "round {round}: {left:?}, {notes:?}");
+                assert!(names(&plans).is_empty());
+                // Where a draft has a name from the beginning, one from before the plan can stay behind.
+                if cfg!(not(target_os = "macos")) {
+                    assert_eq!(names(folder), ["a", "b", "c", "plans"]);
+                }
+            }
+            assert!(halves > 0, "nobody was killed in between");
+            println!("{halves} of 15 were killed in between");
+        }
+    }
+
     #[test]
     fn nobody_elses_change_is_lost() {
         let folder = tempfile::tempdir().unwrap();
@@ -412,7 +827,7 @@ mod tests {
                 Ok((Some(b"1".to_vec()), ()))
             });
             end.send(result.is_ok()).unwrap();
-            result
+            result.map_err(|trouble| trouble.text)
         });
         tokio::select! {
             _ = call => panic!("it can't be done yet"),
@@ -643,11 +1058,11 @@ mod tests {
                 used.write_all(b"from someone else").unwrap();
                 drop(used);
             });
-            let seen = fs::metadata(&path).unwrap();
-            let done = super::replace(&path, b"newer", &Permit::default(), |now| {
-                is_same(Some(&seen), now)
-            });
-            assert!(!done.unwrap());
+            let seen = fs::metadata(&path).ok();
+            let mut step = Step::new(0, &path, b"newer", &Permit::default()).unwrap();
+            step.seen = seen;
+            let put = put_in_place(&mut vec![step], &Permit::default(), &Journal::default());
+            assert!(matches!(put, Put::Stale(0)));
         });
         assert_eq!(fs::read(&path).unwrap(), b"from someone else");
         assert_eq!(names(folder.path()), ["a"]);

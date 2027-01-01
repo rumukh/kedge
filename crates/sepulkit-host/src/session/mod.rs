@@ -14,6 +14,7 @@ mod pictures;
 pub mod run;
 pub mod sent;
 pub mod summary;
+mod together;
 mod work;
 
 use std::{
@@ -58,6 +59,7 @@ use self::{
     run::{About, RunJob},
     sent::SentFrom,
     summary::{Marks, RunOf},
+    together::OfOthers,
 };
 pub use self::{carry_out::Part, open::now};
 use crate::{
@@ -139,6 +141,8 @@ pub enum Job {
     },
     /// What this has printed in the background.
     ReadBackground(ExecutionId, Reply),
+    /// An extension has started a program for this session that keeps running, or one has ended.
+    RunningChanged,
     /// Something that needs all of the session on the disk. It mustn't block.
     Then(Box<dyn FnOnce() + Send>),
     /// The same for something that has to know where the session works.
@@ -154,6 +158,8 @@ pub enum Job {
     },
     /// What that has used, see [`Input::Spent`].
     Spent(Input),
+    /// Others work for what the user has said here. That's no reason to import a session.
+    HearOfOthers(OfOthers),
     /// The user has done something in an extension that sends this.
     Prompt {
         prompt: Prompt,
@@ -728,6 +734,13 @@ impl Actor {
             Job::ReadBackground(call, reply) => {
                 reply.send(self.open().and_then(|open| open.read_background(call)));
             }
+            // If it's open, that comes after every job.
+            Job::RunningChanged => {
+                let is_running = || !self.host.extensions.all.running(self.id).is_empty();
+                if self.open.is_none() && self.coming.is_none() && is_running() {
+                    let _ = self.open();
+                }
+            }
             Job::Then(work) => work(),
             Job::Where(work) => {
                 let open = self.open();
@@ -744,6 +757,12 @@ impl Actor {
                     tracing::warn!(%session, "couldn't save what an agent has asked: {}", fault.message);
                 }
             },
+            Job::HearOfOthers(news) => {
+                // If it doesn't exist any more, nobody looks at it either.
+                if let Ok(open) = self.open() {
+                    open.hear_of_others(news);
+                }
+            }
             Job::Prompt { prompt, answer } => {
                 let done = match self.open() {
                     Ok(open) => {
@@ -1127,7 +1146,10 @@ impl Actor {
 
     fn go_on_ending(&mut self) {
         let is_at_rest = match (&self.open, &self.ending) {
-            (Some(open), Some((Ending::Stop, _))) => open.is_at_rest() && open.is_saved(),
+            // Programs of extensions have a moment to clean up.
+            (Some(open), Some((Ending::Stop, _))) => {
+                open.is_at_rest() && open.is_saved() && !open.has_running()
+            }
             (Some(open), _) => open.is_at_rest(),
             (None, _) => true,
         };
