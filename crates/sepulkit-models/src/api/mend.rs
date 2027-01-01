@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use sepulkit_core::tool::ToolSpec;
 use serde_json::{Map, Value, value::RawValue};
 
-/// Puts in the backslashes that are missing. Returns `None` if they're all there, if something else is wrong, or if it
+/// Puts in the backslashes that quotes lack. Returns `None` if none is missing, if something else is wrong, or if it
 /// isn't certain what the model has meant.
 pub(super) fn mend(arguments: &str, tools: &[ToolSpec]) -> Option<String> {
     if serde_json::from_str::<&RawValue>(arguments).is_ok() {
@@ -37,43 +37,79 @@ pub(super) fn mend(arguments: &str, tools: &[ToolSpec]) -> Option<String> {
     (count_names(&all) == names).then_some(mended)
 }
 
-/// Copies a string that begins right before this, and returns what comes after it. `None` if it never ends, because
-/// then the rest of the call is missing.
+/// What matters in a text for whether it's certain what the model has meant.
+#[derive(Clone, Copy, PartialEq)]
+enum Mark {
+    /// A quote that lacks its backslash.
+    Bare,
+    /// A quote that has one.
+    Quote,
+    Apostrophe,
+    Backtick,
+    LineEnd,
+    /// Anything else with a backslash.
+    Other,
+}
+
+/// Copies a string that begins right before this, and returns what comes after it. `None` if it isn't certain what it
+/// means, or if it never ends, because then the rest of the call is missing.
 fn copy<'a>(text: &'a str, to: &mut String, is_end: impl Fn(&str) -> bool) -> Option<&'a str> {
     to.push('"');
+    let mut marks = Vec::new();
     let mut chars = text.chars();
     while let Some(char) = chars.next() {
-        let after = chars.as_str();
         match char {
-            '"' if is_end(after) => {
+            '"' if is_end(chars.as_str()) => {
                 to.push('"');
-                return Some(after);
+                return is_certain(&marks).then_some(chars.as_str());
             }
-            '"' => to.push_str("\\\""),
-            '\\' => match after.chars().next()? {
-                // Nobody knows whether this should be one character or two. JSON doesn't have it, so it stays broken.
-                '\'' => to.push('\\'),
-                'u' if has_number(after) => to.push('\\'),
-                next @ ('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't') => {
-                    to.extend(['\\', next]);
-                    chars.next();
+            '"' => {
+                marks.push(Mark::Bare);
+                to.push_str("\\\"");
+            }
+            '\\' => {
+                let next = chars.next()?;
+                match next {
+                    '"' => marks.push(Mark::Quote),
+                    'n' => marks.push(Mark::LineEnd),
+                    // Without a quote before it, it's in front of the code and not in a string.
+                    't' if matches!(marks.last(), None | Some(Mark::LineEnd)) => {}
+                    _ => marks.push(Mark::Other),
                 }
-                // Such as `\d`, or a folder of Windows.
-                _ => to.push_str("\\\\"),
-            },
-            '\n' => to.push_str("\\n"),
-            '\r' => to.push_str("\\r"),
-            '\t' => to.push_str("\\t"),
-            char => to.push(char),
+                to.extend(['\\', next]);
+            }
+            char => {
+                match char {
+                    '\'' => marks.push(Mark::Apostrophe),
+                    '`' => marks.push(Mark::Backtick),
+                    _ => {}
+                }
+                to.push(char);
+            }
         }
     }
     None
 }
 
-/// Whether this is the rest of something like `\u00e4`.
-fn has_number(after: &str) -> bool {
-    let digits = after.get(1..5);
-    digits.is_some_and(|it| it.bytes().all(|digit| digit.is_ascii_hexdigit()))
+/// Where a quote lacks its backslash, the model may have written the whole string as it is in the code, such as
+/// `"a\n"`. Then everything else in it lacks one, too, but there's nothing to see: `\n` just becomes the end of a line.
+///
+/// So these quotes have to be in one line, and nothing else in there may have a backslash, except for other quotes before
+/// them. And if each kind of quote comes in pairs, the line doesn't end in the middle of a string.
+fn is_certain(marks: &[Mark]) -> bool {
+    let mut lines = marks
+        .split(|mark| *mark == Mark::LineEnd)
+        .filter(|line| line.contains(&Mark::Bare));
+    let Some(line) = lines.next() else {
+        return true;
+    };
+    let mut from_the_first = line.iter().skip_while(|mark| **mark != Mark::Bare);
+    let comes_in_pairs = |kind| line.iter().filter(|mark| **mark == kind).count() % 2 == 0;
+    let kinds = [Mark::Bare, Mark::Quote, Mark::Apostrophe, Mark::Backtick];
+    lines.next().is_none()
+        && !line.contains(&Mark::Other)
+        && !from_the_first.any(|mark| *mark == Mark::Quote)
+        && kinds.into_iter().all(comes_in_pairs)
 }
 
 /// Whether a long text ends right before this. What follows then are brackets, and either nothing else or the name of
@@ -135,19 +171,20 @@ mod tests {
         }]
     }
 
-    /// What the model has written, and what it has meant.
+    fn call(new: &str) -> String {
+        let first = r#"{"path":"a.py","old_text":"x","new_text":""#;
+        let second = r#"{"path":"b.py","old_text":"\"y\"","new_text":"z","all":true}"#;
+        format!(r#"{{"changes": [{first}{new}"}}, {second}]}}"#)
+    }
+
     #[test]
     fn missing_backslashes_are_put_in() {
-        let call = |new: &str| {
-            let first = r#"{"path":"a.py","old_text":"x","new_text":""#;
-            let second = r#"{"path":"b.py","old_text":"\"y\"","new_text":"z","all":true}"#;
-            format!(r#"{{"changes": [{first}{new}"}}, {second}]}}"#)
-        };
+        // What the model has written, and what it has meant.
         for (written, meant) in [
             // This one is from Opus 5.6.
             (
-                r#"[([], False), (["--follow"], True)]\n"#,
-                "[([], False), ([\"--follow\"], True)]\n",
+                r#"    \"options,expected\", [([], False), (["--follow-symlinks"], True)]\n)\n"#,
+                "    \"options,expected\", [([], False), ([\"--follow-symlinks\"], True)]\n)\n",
             ),
             (r#"say("hi")"#, r#"say("hi")"#),
             (r#""a""#, r#""a""#),
@@ -156,12 +193,11 @@ mod tests {
                 r#"[{"a": "b"}, {"c": ["d", "e"]}]"#,
                 r#"[{"a": "b"}, {"c": ["d", "e"]}]"#,
             ),
+            // The other lines are as they should be.
             (
-                r#"re.sub("\d+\\.", "ä\u00e4\n")"#,
-                "re.sub(\"\\d+\\.\", \"ää\n\")",
+                r#"f(\"\\n\")\n\t\tg("a")\n\th(\"\\d\")"#,
+                "f(\"\\n\")\n\t\tg(\"a\")\n\th(\"\\d\")",
             ),
-            (r#"C:\users\Ada"#, r#"C:\users\Ada"#),
-            ("one\n\ttwo\r\n", "one\n\ttwo\r\n"),
         ] {
             let mended = mend(&call(written), &tools()).unwrap_or_else(|| panic!("{written}"));
             let mended: Value = serde_json::from_str(&mended).unwrap();
@@ -169,7 +205,13 @@ mod tests {
             assert_eq!(mended["changes"][1]["old_text"], "\"y\"");
         }
         // Nothing is wrong, or it's something else. If the rest of a call is missing, it must never run.
-        for written in ["fine", r#"don\'t say "no""#, "\u{1}\""] {
+        for written in [
+            "fine",
+            r#"don\'t say "no""#,
+            r"C:\users",
+            "\u{1}\"\"",
+            "\"a\"\n",
+        ] {
             assert_eq!(mend(&call(written), &tools()), None, "{written}");
         }
         let whole = call(r#"say("hi")"#);
@@ -179,18 +221,66 @@ mod tests {
         let without_comma = whole.replace("}, {", "} {");
         assert_eq!(mend(&without_comma, &tools()), None);
         // This looks like the next parameter, so nobody knows.
-        assert_eq!(
-            mend(&call(r#"{"path": "a", "old_text": "b"}"#), &tools()),
-            None
-        );
+        let parameter = call(r#"{"path": "a", "old_text": "b"}"#);
+        assert_eq!(mend(&parameter, &tools()), None);
     }
 
-    /// With real code, which has many more quotes than most texts.
+    /// Here, something with a backslash can also be meant as it is, because the model may have written everything around
+    /// it like that.
+    #[test]
+    fn nobody_guesses_what_a_backslash_means() {
+        for written in [
+            r#"print("a\n")\n"#,
+            r#"split("\\")"#,
+            r#"split("\t")"#,
+            r#"find("\d+\n")"#,
+            r#"find("\d+\\.", "ä\u00e4\n")"#,
+            r#"say("\"a\"")"#,
+            r##"r#"say("a\n")"#"##,
+            // Only one quote of a string lacks it.
+            r#"say("a\n\")\n"#,
+            r#"say(\"a\n")\n"#,
+            r#"say("a\")\n"#,
+            r#"say(\"a", "b\n\")\n"#,
+            // The model may have gone on like that until the line was over, or begun before.
+            r#"split("a", '\n')\n"#,
+            r#"split('\n', "a")\n"#,
+            r#"split(`\n`, "a")\n"#,
+        ] {
+            assert_eq!(mend(&call(written), &tools()), None, "{written}");
+        }
+    }
+
+    fn json(text: &str) -> String {
+        let text = serde_json::to_string(text).unwrap();
+        text[1..text.len() - 1].to_owned()
+    }
+
+    /// A text in JSON, as a model could write it. In one of four, some quotes lack their backslash, or a whole stretch
+    /// between two of them is as it is in the code.
+    fn write(text: &str, roll: &mut impl FnMut(usize) -> usize) -> String {
+        let quotes: Vec<usize> = text.match_indices('"').map(|(at, _)| at).collect();
+        if quotes.is_empty() || roll(4) > 0 {
+            return json(text);
+        }
+        let first = roll(quotes.len());
+        let last = (first + [0, 1, 1, 3, 9][roll(5)]).min(quotes.len() - 1);
+        let (before, rest) = text.split_at(quotes[first]);
+        let (stretch, after) = rest.split_at(quotes[last] + 1 - quotes[first]);
+        let stretch = match roll(3) {
+            0 => json(stretch).replace("\\\"", "\""),
+            1 => stretch.to_owned(),
+            _ => stretch.replace('\n', "\\n"),
+        };
+        json(before) + &stretch + &json(after)
+    }
+
+    /// Real code has many more quotes and backslashes than most texts.
     #[test]
     fn what_comes_out_is_what_was_meant() {
         let others = [include_str!("messages.rs"), include_str!("responses.rs")].concat();
-        // In this one, many texts look like the rest of a call. Then it may give up, but it's never wrong.
-        for (code, is_clear) in [(&*others, true), (include_str!("mend.rs"), false)] {
+        // In this one, many texts look like the rest of a call, and strings have code with strings in them.
+        for code in [&others, include_str!("mend.rs")] {
             let code: Vec<&str> = code.lines().collect();
             let mut state = 7_u64;
             let mut roll = |most: usize| {
@@ -200,45 +290,32 @@ mod tests {
                 (state >> 33) as usize % most
             };
             let mut mended = 0;
-            for _ in 0..2_000 {
-                let mut lines = || {
+            for _ in 0..4_000 {
+                let texts = [(); 4].map(|()| {
                     let start = roll(code.len() - 12);
                     code[start..=start + roll(12)].join("\n")
+                });
+                let space = ["", " ", "\n  "][roll(3)];
+                let call = |texts: [String; 4]| {
+                    let changes = texts.chunks(2).map(|it| {
+                        let [old, new] = [&it[0], &it[1]];
+                        format!(
+                            r#"{{{space}"path":{space}"a.rs",{space}"old_text":{space}"{old}",{space}"new_text":{space}"{new}"}}"#
+                        )
+                    });
+                    let changes: Vec<String> = changes.collect();
+                    format!(r#"{{"changes":{space}[{}]}}"#, changes.join(","))
                 };
-                let changes = [(); 3]
-                    .map(|()| json!({ "path": "a.rs", "old_text": lines(), "new_text": lines() }));
-                let meant = json!({ "changes": changes });
-                let mut written = match roll(2) {
-                    0 => meant.to_string(),
-                    _ => serde_json::to_string_pretty(&meant).unwrap(),
-                };
-                let mut backslashes = Vec::new();
-                let mut bytes = written.bytes().enumerate();
-                while let Some((at, byte)) = bytes.next() {
-                    if byte == b'\\' && bytes.next().is_some_and(|(_, next)| next == b'"') {
-                        backslashes.push(at);
-                    }
-                }
-                if backslashes.is_empty() {
+                let written = call(texts.each_ref().map(|text| write(text, &mut roll)));
+                let Some(found) = mend(&written, &tools()) else {
                     continue;
-                }
-                // One or two are missing, or all from some place on.
-                let missing = &backslashes[roll(backslashes.len())..];
-                let count = [1, 2, missing.len()][roll(3)];
-                for at in missing.iter().take(count).rev() {
-                    written.remove(*at);
-                }
-                let found = mend(&written, &tools());
-                assert!(found.is_some() || !is_clear, "{written}");
-                let Some(found) = found else { continue };
-                assert_eq!(
-                    serde_json::from_str::<Value>(&found).unwrap(),
-                    meant,
-                    "{written}"
-                );
+                };
+                let meant = call(texts.each_ref().map(|text| json(text)));
+                let [found, meant] = [found, meant].map(|it| serde_json::from_str::<Value>(&it));
+                assert_eq!(found.unwrap(), meant.unwrap(), "{written}");
                 mended += 1;
             }
-            assert!(mended > 1_000, "{mended}");
+            assert!(mended > 100, "{mended}");
         }
     }
 }
