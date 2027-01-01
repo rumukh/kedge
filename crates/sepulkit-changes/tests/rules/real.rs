@@ -133,6 +133,11 @@ impl World for Real {
         thread::sleep(Duration::from_millis(millis));
     }
 
+    fn rest(&mut self) {
+        // Long enough to notice whoever takes an old time for a new one.
+        self.wait(1_500);
+    }
+
     fn text(&self, name: &str) -> Option<String> {
         fs::read_to_string(self.path(name)).ok()
     }

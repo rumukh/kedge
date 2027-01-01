@@ -9,7 +9,8 @@ use sepulkit_link::changes::{self, ChangedFile, Changes, Tone};
 
 use crate::{
     look::Name,
-    rules::{Blind, Check, Checked, Evidence, Gap, Piece, Place, Since, Who},
+    net::net,
+    rules::{Blind, Check, Checked, Difference, Evidence, Gap, Piece, Place, Since, Who},
 };
 
 /// The line at the end of a turn.
@@ -393,26 +394,37 @@ fn changed_file(name: String, pieces: &[Piece], is_own: bool) -> ChangedFile {
         _ => who,
     };
     let counts = sum.known > 0 && sum.unknown == 0;
-    let has_several = pieces.len() > 1;
-    let differences = pieces.iter().flat_map(|piece| {
-        let by = match has_several {
-            true => upper(&by(&piece.who)),
-            false => String::new(),
-        };
-        let texts = piece.differences.iter().filter_map(|it| it.text.as_ref());
-        texts.map(move |text| changes::Difference {
-            by: by.clone(),
-            diff: Some(text.to_string()),
+    let shown = |by: String, difference: &Difference| {
+        let diff = difference.text.as_ref()?.to_string();
+        Some(changes::Difference {
+            by,
+            diff: Some(diff),
             content: None,
         })
-    });
+    };
+    let has_several = pieces.len() > 1;
+    let differences: Vec<changes::Difference> = match net(pieces) {
+        // Nobody wants to read each step of the same agent.
+        Some(net) => shown(String::new(), &net).into_iter().collect(),
+        None => {
+            let each = pieces.iter().flat_map(|piece| {
+                let by = match has_several {
+                    true => upper(&by(&piece.who)),
+                    false => String::new(),
+                };
+                let differences = piece.differences.iter();
+                differences.filter_map(move |it| shown(by.clone(), it))
+            });
+            each.collect()
+        }
+    };
     ChangedFile {
         name,
         added: (counts && !is_gone).then_some(sum.added),
         removed: (counts && !is_new).then_some(sum.removed),
         note,
         tone: Tone::Quiet,
-        differences: differences.collect(),
+        differences,
     }
 }
 
@@ -680,7 +692,13 @@ impl Sum {
                 continue;
             }
             sum.known += 1;
-            for difference in counted().flat_map(|piece| &piece.differences) {
+            let net = net(pieces);
+            let each = counted().flat_map(|piece| &piece.differences);
+            let each: Vec<&Difference> = match &net {
+                Some(net) => vec![net],
+                None => each.collect(),
+            };
+            for difference in each {
                 sum.added += difference.added;
                 sum.removed += difference.removed;
             }

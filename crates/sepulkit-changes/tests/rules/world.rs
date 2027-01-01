@@ -19,6 +19,8 @@ pub const STEP: u64 = 30;
 /// A project in which something can happen.
 pub trait World: Project<Error: Debug> {
     fn wait(&mut self, millis: u64);
+    /// Nobody does anything for a long time.
+    fn rest(&mut self);
     fn text(&self, name: &str) -> Option<String>;
     fn names(&self) -> Vec<Name>;
     /// Writes into the file that's there.
@@ -142,6 +144,11 @@ impl<W: World> Story<W> {
 
     pub fn wait(&mut self) -> &mut Self {
         self.world.wait(STEP);
+        self
+    }
+
+    pub fn rest(&mut self) -> &mut Self {
+        self.world.rest();
         self
     }
 

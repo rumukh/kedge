@@ -143,7 +143,11 @@ struct Looking {
 
 enum Job {
     Turn(Turn),
-    Begins(Command),
+    /// If the shell runs it, its text says more about it.
+    Begins {
+        command: Command,
+        is_shell: bool,
+    },
     Ended(Ended),
     BackgroundEnded {
         call: ExecutionId,
@@ -399,18 +403,14 @@ impl Known {
 /// What somebody finds out about a call before it begins.
 #[derive(Default)]
 struct Before {
-    about: Option<(About, String)>,
     files: BTreeMap<PathBuf, Known>,
     scratch: Option<PathBuf>,
 }
 
 impl Before {
     fn find(work: &Work, place: &Workplace) -> Self {
-        let text = work.arguments["command"].as_str();
-        let text = text.filter(|_| work.tool == "shell").map(str::to_owned);
         let paths = paths_in(&work.tool, &work.arguments).unwrap_or_default();
         Self {
-            about: text.map(|text| (About::new(&text), text)),
             files: Known::all(paths.iter().filter_map(|path| file_at(path, place))),
             scratch: paths::scratch(&place.scratch),
         }
@@ -444,24 +444,22 @@ impl Call {
         let Some(ended) = &mut self.ended else { return };
         ended.begun = now();
         (ended.before, ended.scratch) = (before.files, before.scratch);
-        let command = match before.about {
-            Some((about, text)) => Command {
-                name: about.name.into(),
-                text: text.into(),
-                brings: about.brings,
-                changes_nothing: about.changes_nothing,
-                ..ended.as_command()
-            },
-            None => Command {
-                // A file that's gone may be named in there.
-                text: match ended.is_edit {
-                    true => Box::default(),
-                    false => work.arguments.to_string().into(),
-                },
-                ..ended.as_command()
-            },
+        let shell = work.arguments["command"].as_str();
+        let shell = shell.filter(|_| work.tool == "shell");
+        let text = match shell {
+            Some(text) => text.into(),
+            None if ended.is_edit => Box::default(),
+            // A file that's gone may be named in there.
+            None => work.arguments.to_string().into(),
         };
-        self.shared.push(Job::Begins(command));
+        let command = Command {
+            text,
+            ..ended.as_command()
+        };
+        self.shared.push(Job::Begins {
+            command,
+            is_shell: shell.is_some(),
+        });
     }
 
     /// Nobody should tell the agent about it before this is done.
@@ -547,7 +545,18 @@ impl Desk {
     fn take(&mut self, shared: &Shared, job: Job) {
         match job {
             Job::Turn(turn) => self.begin(shared, turn),
-            Job::Begins(command) => self.command(command),
+            Job::Begins { command, is_shell } => {
+                let about = is_shell.then(|| About::new(&command.text));
+                self.command(match about {
+                    Some(about) => Command {
+                        name: about.name.into(),
+                        brings: about.brings,
+                        changes_nothing: about.changes_nothing,
+                        ..command
+                    },
+                    None => command,
+                });
+            }
             Job::Ended(ended) => self.end(&ended),
             Job::BackgroundEnded { call, at, details } => self.end_background(call, at, &details),
             Job::Finish(turn) => self.finish(shared, turn),

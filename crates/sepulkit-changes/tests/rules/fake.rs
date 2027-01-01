@@ -147,6 +147,10 @@ impl World for Fake {
         self.now += millis;
     }
 
+    fn rest(&mut self) {
+        self.now += 3_600_000;
+    }
+
     fn text(&self, name: &str) -> Option<String> {
         self.files.get(name).map(|file| file.text.clone())
     }

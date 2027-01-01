@@ -262,7 +262,7 @@ fn a_turn_says_what_has_come_of_it() {
     let (found, line, list) = session.finish(turn);
     assert_eq!(
         line,
-        "2 files changed +5 −2 · then `rustfmt --check main.rs ugly.rs` passed"
+        "2 files changed +4 −1 · then `rustfmt --check main.rs ugly.rs` passed"
     );
     assert!(list.contains("main.rs +3 −1\n"), "{list}");
     assert!(list.contains("while `rustfmt ugly.rs` ran"), "{list}");

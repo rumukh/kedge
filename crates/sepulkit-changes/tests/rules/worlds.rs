@@ -535,6 +535,9 @@ impl<W: World> Random<W> {
                 self.meddle(60);
             }
             self.wait();
+            if self.dice.chance(30) {
+                self.world.rest();
+            }
             let begun = Begun {
                 at: self.now(),
                 ..self.span.begun.clone()
@@ -587,6 +590,9 @@ impl<W: World> Random<W> {
             if is_command {
                 self.look(30);
                 self.restart();
+            }
+            if self.dice.chance(2) {
+                self.world.rest();
             }
             self.wait();
             self.meddle(12);

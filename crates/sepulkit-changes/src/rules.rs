@@ -608,11 +608,13 @@ impl Seen {
         let (mut since, mut is_old) = (first.begun, first.is_old);
         let (mut before, mut pieces) = (None, Vec::new());
         for (time, event) in events {
+            let mut born = None;
             let (state, mut at, until) = match &event {
                 Event::Edit(edit) => (&edit.before, edit.found_at, edit.begun),
                 Event::Look(index, look) => {
                     let change = look.changes.get(name);
                     let at = change.and_then(|change: &Change| change.at);
+                    born = change.and_then(|change| change.born);
                     match looks.state(*index, name) {
                         Some(state) => (state, at, look.ended),
                         // It's the same as ever.
@@ -643,6 +645,7 @@ impl Seen {
                         since,
                         until,
                         is_old,
+                        born,
                     };
                     pieces.push(piece(self.who(name, &known, state, at, &window)));
                 }
@@ -733,12 +736,11 @@ impl Seen {
             let mut commands = self.other_commands.iter().filter(|it| !it.goes_on);
             commands.any(|it| it.ran_at(at)) || self.other_edits.iter().any(edited)
         };
-        if others()
-            || was_absent
-            || is_early
-            || window.is_old
-            || self.idle(&calls, window.since, at) > LONGEST_GAP
-        {
+        // Since the last look, somebody else can have changed it, too. But not if it only exists since then.
+        let is_from_then = |born| before.is_none() && can_be.iter().any(|it| it.ran_at(born));
+        let has_gap = window.is_old || self.idle(&calls, window.since, at) > LONGEST_GAP;
+        let has_gap = has_gap && !window.born.is_some_and(is_from_then);
+        if others() || was_absent || is_early || has_gap {
             return Who::Maybe(name);
         }
         match can_be.iter().all(|it| it.brings) {
@@ -893,6 +895,8 @@ struct Window {
     until: Timestamp,
     /// It began before the turn did.
     is_old: bool,
+    /// When the file was made, if it's new.
+    born: Option<Timestamp>,
 }
 
 fn folder_of(name: &str) -> &str {

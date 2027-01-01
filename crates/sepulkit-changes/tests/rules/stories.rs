@@ -130,6 +130,12 @@ pub fn tell<W: World>(new: &(dyn Fn(bool) -> W + Sync), with_restarts: bool) -> 
         story.user(|s| s.add(LIB, "u")).begin_without_a_look();
         story
     };
+    let after_an_hour = &|| {
+        let mut story = start();
+        story.edit(LIB, &["a"]).end();
+        story.rest().begin_without_a_look();
+        story
+    };
     let in_a_hurry = &|| {
         let mut story = plain();
         story.begin_without_a_look();
@@ -618,6 +624,21 @@ pub fn tell<W: World>(new: &(dyn Fn(bool) -> W + Sync), with_restarts: bool) -> 
         "1 file changed, maybe by this turn",
         &["while `sed -i s/a/b/ x` ran, by that or by somebody else"],
         &[],
+    );
+    told.with(
+        "The user comes back after an hour, and the first command makes a file before anybody has looked",
+        move || {
+            let make = |s: &mut Story<W>| s.world.write("new.txt", "new\n");
+            after_an_hour().run("echo new > new.txt", |run| run.does(make)).end()
+        },
+        "1 file changed +1 −0 · no check seen",
+        &["new.txt +1  (new, while `echo new > new.txt` ran)"],
+        &["clock"],
+    );
+    told.story(
+        "After that hour, it edits something and tests it",
+        move || after_an_hour().edit(PARSE, &["a"]).test(TEST, 0).end(),
+        "1 file changed +1 −0 · then `cargo test` passed",
     );
     told.story(
         "The same, and this turn does nothing to it",

@@ -85,12 +85,12 @@ impl Span {
         let mut span = Self::blank(begun);
         span.remembered = log.map_or(Remembered::Never, |it| Remembered::Later(it.into()));
         if let Some(last) = observer.last_look() {
-            // Until there's a newer one.
+            // Until there's a newer one. Its time is from before this, and that says nothing about the clock.
             let old = Look {
                 is_old: true,
                 ..last
             };
-            span.look(old, observer);
+            span.add_look(old, observer);
         }
         running.into_iter().for_each(|it| span.command(it));
         span

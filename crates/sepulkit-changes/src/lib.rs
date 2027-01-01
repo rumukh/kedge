@@ -12,6 +12,7 @@ pub mod compare;
 pub mod git;
 pub mod log;
 pub mod look;
+mod net;
 pub mod others;
 pub mod report;
 pub mod rules;
