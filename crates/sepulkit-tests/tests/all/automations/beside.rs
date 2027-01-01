@@ -1,6 +1,6 @@
 //! A run and the user work with the same agent, and neither has to know of the other.
 
-use ahp_types::state::{PendingMessageKind, Turn};
+use ahp_types::state::{PendingMessageKind, ToolCallState, Turn};
 use sepulkit_tests::LINGER;
 
 use super::{
@@ -8,7 +8,10 @@ use super::{
     others::{agent, fine},
     *,
 };
-use crate::cli::{end, start};
+use crate::{
+    cli::{end, start},
+    rig::calls,
+};
 
 /// There's no connection to the model, once.
 fn fails(step: Step) -> Step {
@@ -395,6 +398,83 @@ async fn whoever_steers_a_run_has_stopped_it() {
     assert!(is_cancelled, "{run:?}");
     settle(&mut client).await;
     assert_eq!(client.chat(&talk).turns.len(), 2);
+}
+
+/// Somebody only presses Enter, and by the time that this arrives, the agent may do something else than what they
+/// saw. In their own turn, it gets the prompt before its next step. But a run only ends if they've answered its
+/// question, and nobody has answered one that they couldn't see.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_enter_means_depends_on_what_the_agent_does_by_then() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let talk = client.new_session(&rig).await;
+    // Each time, the client has taken something else for likely.
+    let enter = async |client: &Follower, kind: &str, id: &str, asked: Option<&str>| {
+        let message = json!({
+            "text": prompt(id, &[say("Sure.")]), "origin": { "kind": "user" },
+            "_meta": { "sepulkit": { "undecided": true, "asked": asked } },
+        });
+        let send = json!({
+            "type": "chat/pendingMessageSet", "kind": kind, "id": id, "message": message,
+        });
+        act(client, &talk.chat, send).await;
+    };
+    rig.hold("slow");
+    let mine = prompt("Mine", &[runs("slow"), say("Never.")]);
+    client.prompt(&talk, "mine", &mine).await.unwrap();
+    rig.command("slow").await;
+    enter(&client, "queued", "more", None).await;
+    rig.release("slow");
+    assert_eq!(turn(&mut client, &talk, 2).await, "Sure.");
+    assert_eq!(text(&client.chat(&talk).turns[0]), "");
+
+    let asks = |id: &str| call("run", json!({ "id": id, "ask": true }));
+    let look = prompt("Look", &[asks("first"), asks("second"), say("Never.")]);
+    let look = define_in(&rig, &talk, "Look", "every hour", &look);
+    add(&client, "look", look).await.unwrap();
+    set_clock(&rig, &at("08:59:59"));
+    let first = client.question(&talk).await;
+    // The first time, its answer has got lost.
+    for _ in 0..2 {
+        enter(&client, "steering", "late", None).await;
+    }
+    settle(&mut client).await;
+    assert_eq!(client.question(&talk).await, first);
+    client.answer(&talk, &first, true, None).await.unwrap();
+    let next = |it: &Follower| {
+        let turn = it.chat(&talk).active_turn.as_ref()?;
+        calls(&turn.response_parts).find_map(|call| match call {
+            ToolCallState::PendingConfirmation(call) if call.tool_call_id != first.1 => {
+                Some(call.tool_call_id.clone())
+            }
+            _ => None,
+        })
+    };
+    let second = client.until("the next question", next).await;
+    // Their phone still showed the first one.
+    enter(&client, "steering", "old", Some(&first.1)).await;
+    settle(&mut client).await;
+    assert_eq!(client.question(&talk).await.1, second);
+    let waiting = client.chat(&talk).queued_messages.iter().flatten();
+    let waiting = waiting.map(|it| (&*it.id, it.kind.unwrap(), &it.message.meta));
+    let later = PendingMessageKind::Queued;
+    assert_eq!(
+        waiting.collect::<Vec<_>>(),
+        [("late", later, &None), ("old", later, &None)]
+    );
+
+    enter(&client, "queued", "now", Some(&second)).await;
+    assert_eq!(turn(&mut client, &talk, 6).await, "Sure.");
+    let turns = client.chat(&talk).turns.iter().map(|turn| &*turn.id);
+    let turns: Vec<&str> = turns.collect();
+    assert_eq!(turns[..2], ["mine", "more"]);
+    assert_eq!(turns[3..], ["now", "late", "old"]);
+    let run = ran(&mut client, "look", 1).await;
+    let is_cancelled = matches!(run.lifecycle, AutomationRunLifecycle::Cancelled(_));
+    assert!(is_cancelled, "{run:?}");
+    assert!(!rig.ledger().contains_key("second"));
 }
 
 /// A run with nothing to report goes into the archive once its server has ended. But by then, the user wants

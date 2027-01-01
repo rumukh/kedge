@@ -25,6 +25,7 @@
 //! | [`CHOOSE`](crate::choices::CHOOSE) | Whether the host does something by itself that costs disk space or credits |
 //! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, what goes on in the background, where an imported session comes from, which agent has started one, whether only other agents have asked for what's new, and what's wrong with one |
 //! | [`MessageExtra`] in messages | Which other agent has written one |
+//! | [`Timing`] in the messages of new prompts | AHP has prompts that steer and prompts that wait. But mostly, people just send one, and what fits then depends on what the agent does by the time that it arrives |
 //! | [`ImageExtra`] in the attachments of messages | How large an image is, so that a client can keep the right place for it |
 //! | [`CallExtra`] in tool calls | How long a command has been running, whether it was cancelled or lost, which privileges an extension wants, and images that are for the user and not for the model |
 //! | [`ImageInText`] in the `contentRef`s of answers | Where in the text an image belongs, and how large it is |
@@ -929,6 +930,34 @@ pub struct MessageExtra {
 impl MessageExtra {
     /// Under these, the fields are in there. Only the host and agents can say that.
     pub const FIELDS: [&str; 2] = ["sender", "work"];
+}
+
+/// Under [`META`] in the message of a `chat/pendingMessageSet`: what the client knows about when the agent
+/// should get it.
+///
+/// Mostly, people just send a prompt. What that means depends on what the agent does by the time that it
+/// arrives, and the client can't know that. It may have been without a connection for an hour. So it only says
+/// what it knows, and the host decides.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Timing {
+    /// The user hasn't said when, so the agent gets it before its next step. But if it works for an
+    /// automation, that would end the run, and mostly, the user means something else. So then, it comes after
+    /// this turn.
+    ///
+    /// The `kind` is only what the client takes for likely. Older hosts go by it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub undecided: bool,
+    /// The ID of the call that waited for the user's permission when they wrote this, if they could see that.
+    /// As long as it still waits, the prompt takes the place of the answer, also in a run. Whatever the
+    /// agent has asked since then, this isn't the answer to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
+}
+
+impl Timing {
+    /// Under these, the fields are in there. They're only for the way to the host, so nobody gets them back.
+    pub const FIELDS: [&str; 2] = ["undecided", "asked"];
 }
 
 /// Under [`META`] in an attachment that's an image: its size in pixels, if the host knows it. Then a
