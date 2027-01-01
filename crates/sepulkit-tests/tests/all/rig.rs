@@ -76,9 +76,17 @@ pub const SUPERVISOR: &str = env!("CARGO_BIN_EXE_sepulkit-test-supervisor");
 /// Nothing in these tests takes this long, unless something is broken or the computer is busy.
 pub const PATIENCE: Duration = Duration::from_secs(180);
 
+/// The stand-in for the server of a compiler, see [`Rig::start_build_server`].
+const BUILD_SERVER: &str = if cfg!(windows) {
+    "VBCSCompiler.exe"
+} else {
+    "VBCSCompiler"
+};
+
 /// What the tests and their own programs put into Sepulkit's folder.
-const OF_TESTS: [&str; 14] = [
+const OF_TESTS: [&str; 15] = [
     BLOCKS,
+    BUILD_SERVER,
     CACHE_PRICES,
     CLOCK,
     COUNTS,
@@ -586,7 +594,7 @@ impl Rig {
     /// nothing until somebody ends it.
     pub fn start_build_server(&self, id: &str) -> String {
         const TIME: u32 = 600_000;
-        let server = program::path(&self.place.folder, "VBCSCompiler");
+        let server = self.place.folder.join(BUILD_SERVER);
         if !server.exists() {
             #[cfg(windows)]
             fs::copy(PROBE, &server).unwrap();
