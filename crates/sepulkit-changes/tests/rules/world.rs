@@ -1,15 +1,17 @@
 //! What happens in a project, and what Sepulkit would know about it.
 
-use std::{collections::BTreeSet, fmt::Debug};
+use std::{fmt::Debug, path::PathBuf};
 
 use sepulkit_changes::{
-    compare::compare,
-    look::{Name, Observer, Project},
-    rules::{Check, Command, Edit, Evidence, Place, Seen, evidence},
+    log::Begun,
+    look::{Name, Project},
+    rules::{Blind, Check, Command, Edit, Evidence, Place},
+    span::{Span, Wanted},
     state::File,
 };
-use sepulkit_core::time::Timestamp;
+use sepulkit_core::{id::PromptId, time::Timestamp};
 use sepulkit_tools::checks::About;
+use tempfile::TempDir;
 
 /// Long enough for every clock.
 pub const STEP: u64 = 30;
@@ -25,7 +27,10 @@ pub trait World: Project<Error: Debug> {
     fn replace(&mut self, name: &str, text: &str);
     fn delete(&mut self, name: &str);
     fn git(&mut self, what: Git);
-    fn commits(&self) -> usize;
+    /// Fills an empty one. The next one with the same name may get a copy of it.
+    fn prepare(&mut self, _name: &'static str, fill: &dyn Fn(&mut Self)) {
+        fill(self);
+    }
 }
 
 pub enum Git<'a> {
@@ -43,49 +48,94 @@ pub enum Git<'a> {
 /// A turn, step by step.
 pub struct Story<W> {
     pub world: W,
-    pub seen: Seen,
-    observer: Observer,
+    /// `None` until somebody has sent a prompt.
+    span: Option<Span>,
+    /// What it's remembered in, if Sepulkit is restarted after each step.
+    log: Option<TempDir>,
     has_git: bool,
     end_of_line: &'static str,
-    /// Since the last look.
-    edited: BTreeSet<Name>,
-    first_check: Option<Timestamp>,
+    calls: usize,
 }
 
 impl<W: World> Story<W> {
     pub fn new(world: W, end_of_line: &'static str) -> Self {
         Self {
             world,
-            seen: Seen::default(),
-            observer: Observer::default(),
+            span: None,
+            log: None,
             has_git: true,
             end_of_line,
-            edited: BTreeSet::new(),
-            first_check: None,
+            calls: 0,
         }
     }
 
+    /// After each step, Sepulkit ends and begins again.
+    pub fn with_restarts(mut self) -> Self {
+        self.log = Some(TempDir::new().unwrap());
+        self
+    }
+
+    pub fn span(&mut self) -> &mut Span {
+        self.span.as_mut().unwrap()
+    }
+
+    fn log(&self) -> Option<PathBuf> {
+        self.log.as_ref().map(|folder| folder.path().join("log"))
+    }
+
+    fn restart(&mut self) {
+        if let Some(log) = self.log().filter(|log| log.exists()) {
+            let now = self.now();
+            self.span.take().unwrap().close(now);
+            self.span = Some(Span::restore(&log, &|_| true, now).unwrap());
+        }
+    }
+
+    /// The next prompt, before anybody has looked.
+    fn prompt(&mut self) {
+        let begun = Begun {
+            turn: PromptId::new(),
+            at: self.now(),
+            folder: "/project".into(),
+            top: None,
+            blind: Blind::NoRepository,
+        };
+        let before = self.span.take();
+        let observer = before.as_ref().map(|span| span.observer.clone());
+        let log = self.log();
+        let span = Span::new(
+            begun,
+            observer.unwrap_or_default(),
+            Vec::new(),
+            log.as_deref(),
+        );
+        self.span = Some(span);
+        self.restart();
+    }
     /// With some files and two commits, the second one of which is on the side.
     pub fn with_commits(mut self) -> Self {
-        for name in ["src/lib.rs", "src/parse.rs", "src/store.rs", "README.md"] {
-            let lines = (1..=20).map(|n| format!("{name} {n}{}", self.end_of_line));
-            self.world.write(name, &lines.collect::<String>());
-        }
-        for name in ["a/template.txt", "b/template.txt"] {
-            self.world.write(name, "the same\n");
-        }
-        self.world.write(".gitignore", "target/\n");
-        self.world.git(Git::Commit);
-        let next = |name: &str| {
-            let text = self.world.text(name).unwrap().replace("\r\n", "\n");
-            format!("from next\n{text}")
-        };
-        let files = [
-            ("src/parse.rs", next("src/parse.rs")),
-            ("README.md", next("README.md")),
-            ("src/new.rs", "new\n".into()),
-        ];
-        self.world.git(Git::Branch(&files));
+        let end_of_line = self.end_of_line;
+        self.world.prepare(end_of_line, &|world| {
+            for name in ["src/lib.rs", "src/parse.rs", "src/store.rs", "README.md"] {
+                let lines = (1..=20).map(|n| format!("{name} {n}{end_of_line}"));
+                world.write(name, &lines.collect::<String>());
+            }
+            for name in ["a/template.txt", "b/template.txt"] {
+                world.write(name, "the same\n");
+            }
+            world.write(".gitignore", "target/\n");
+            world.git(Git::Commit);
+            let next = |name: &str| {
+                let text = world.text(name).unwrap().replace("\r\n", "\n");
+                format!("from next\n{text}")
+            };
+            let files = [
+                ("src/parse.rs", next("src/parse.rs")),
+                ("README.md", next("README.md")),
+                ("src/new.rs", "new\n".into()),
+            ];
+            world.git(Git::Branch(&files));
+        });
         self
     }
 
@@ -105,28 +155,33 @@ impl<W: World> Story<W> {
 
     pub fn look(&mut self) -> &mut Self {
         if self.has_git {
-            let look = self
-                .observer
-                .look(&mut self.world, &self.edited, self.first_check);
-            self.seen.looks.push(look.unwrap());
-            self.edited.clear();
-            self.first_check = None;
+            let Wanted { edited, since } = self.span().wanted();
+            let mut observer = self.span().observer.clone();
+            let look = observer.look(&mut self.world, &edited, since).unwrap();
+            self.span().look(look, observer);
             self.wait();
+            self.restart();
         }
         self
     }
 
     pub fn begin(mut self) -> Self {
         self.wait();
+        self.prompt();
         self.look();
         self
     }
 
-    /// The first look of this turn was stopped, so the one from the turn before takes its place.
+    /// The next prompt. Its first look is stopped, so the last one takes its place.
     pub fn begin_without_a_look(&mut self) -> &mut Self {
-        self.seen.looks[0].is_old = true;
-        self.seen.begun = self.now();
+        self.prompt();
         self.wait()
+    }
+
+    /// The name of the next call.
+    fn call(&mut self) -> Box<str> {
+        self.calls += 1;
+        self.calls.to_string().into()
     }
 
     pub fn add(&mut self, name: &str, line: &str) {
@@ -157,8 +212,14 @@ impl<W: World> Story<W> {
             ended: self.now(),
             ..Edit::default()
         };
-        self.seen.edits.push(edit);
+        self.add_edit(edit);
         self.wait()
+    }
+
+    pub fn add_edit(&mut self, edit: Edit) {
+        let call = self.call();
+        self.span().edits(&call, vec![edit]);
+        self.restart();
     }
 
     pub fn edit_by(
@@ -197,11 +258,8 @@ impl<W: World> Story<W> {
             by: by.map(Into::into),
         };
         match by {
-            Some(_) => self.seen.other_edits.push(edit),
-            None => {
-                self.edited.insert(name.into());
-                self.seen.edits.push(edit);
-            }
+            Some(_) => self.span().others(vec![edit], Vec::new()),
+            None => self.add_edit(edit),
         }
         self.wait()
     }
@@ -225,8 +283,11 @@ impl<W: World> Story<W> {
             begun: self.now(),
             brings: about.brings,
             changes_nothing: about.changes_nothing,
+            call: Some(self.call()),
             ..Command::default()
         };
+        self.span().command(command.clone());
+        self.restart();
         self.wait();
         let mut running = Running {
             story: self,
@@ -236,9 +297,8 @@ impl<W: World> Story<W> {
         let mut command = running.command;
         self.wait();
         command.ended = Some(self.now());
-        let begun = command.checks.iter().map(|check| check.begun).min();
-        self.first_check = self.first_check.or(begun);
-        self.seen.commands.push(command);
+        self.span().command(command);
+        self.restart();
         self
     }
 
@@ -255,8 +315,7 @@ impl<W: World> Story<W> {
     pub fn end(&mut self) -> Evidence {
         self.wait();
         self.look();
-        let mut evidence = evidence(&self.seen);
-        compare(&mut evidence, &self.seen);
+        let evidence = self.span().evidence();
         // It's saved in between.
         let saved = serde_json::to_string(&evidence).unwrap();
         serde_json::from_str(&saved).unwrap()

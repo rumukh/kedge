@@ -4,14 +4,18 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
+    fs,
 };
 
 use sepulkit_changes::{
+    log::Begun,
     look::{BLUR, Commit, Name, Observer, OnDisk, Project, Status, Times, Written},
-    rules::{Check, Command, Edit, Piece, Seen, Who, evidence},
+    rules::{Blind, Check, Command, Edit, Evidence, Piece, Seen, Who, evidence, together},
+    span::{Span, Wanted},
     state::{File, State},
 };
-use sepulkit_core::time::Timestamp;
+use sepulkit_core::{id::PromptId, time::Timestamp};
+use tempfile::TempDir;
 
 use crate::world::{Git, STEP, World};
 
@@ -70,10 +74,20 @@ pub struct Random<W> {
     world: W,
     dice: Dice,
     log: Vec<Happened>,
+    /// What agents have really done.
     seen: Seen,
-    observer: Observer,
-    edited: BTreeSet<Name>,
-    first_check: Option<Timestamp>,
+    /// What Sepulkit knows about it.
+    span: Span,
+    /// What it's remembered in, if Sepulkit ends now and then.
+    remembered: Option<TempDir>,
+    restarts: usize,
+    /// What was found out about the turns before this one.
+    turns: Vec<Evidence>,
+    /// When each look has ended.
+    looks: Vec<Timestamp>,
+    /// When the first look was.
+    first_look: (Timestamp, Timestamp),
+    calls: usize,
     /// Files that somebody has only saved once more.
     saved_again: BTreeSet<(Actor, Name)>,
     /// The files as they were when each check began.
@@ -91,15 +105,29 @@ const NAMES: [&str; 6] = [
 ];
 
 impl<W: World> Random<W> {
-    pub fn new(seed: u64, world: W) -> Self {
+    /// `crashes`: Sepulkit ends now and then, and not always in an orderly way.
+    pub fn new(seed: u64, world: W, crashes: bool) -> Self {
+        let remembered = crashes.then(|| TempDir::new().unwrap());
+        let log = remembered.as_ref().map(|folder| folder.path().join("log"));
+        let begun = Begun {
+            turn: PromptId::new(),
+            at: world.now(),
+            folder: "/project".into(),
+            top: None,
+            blind: Blind::NoRepository,
+        };
         let mut this = Self {
             world,
             dice: Dice::new(seed),
             log: Vec::new(),
             seen: Seen::default(),
-            observer: Observer::default(),
-            edited: BTreeSet::new(),
-            first_check: None,
+            span: Span::new(begun, Observer::default(), Vec::new(), log.as_deref()),
+            remembered,
+            restarts: 0,
+            turns: Vec::new(),
+            looks: Vec::new(),
+            first_look: Default::default(),
+            calls: 0,
             saved_again: BTreeSet::new(),
             at_check: Vec::new(),
             count: 0,
@@ -123,8 +151,50 @@ impl<W: World> Random<W> {
             this.world.write(&name, &text);
         }
         this.world.wait(STEP);
-        this.look(0);
+        while this.span.seen().looks.is_empty() {
+            this.look_while(5);
+        }
+        let first = &this.span.seen().looks[0];
+        this.first_look = (first.begun, first.ended);
         this
+    }
+
+    fn call(&mut self) -> Box<str> {
+        self.calls += 1;
+        self.calls.to_string().into()
+    }
+
+    /// Sepulkit may end at any time.
+    fn restart(&mut self) {
+        let Some(folder) = self.remembered.as_ref().filter(|_| self.dice.chance(8)) else {
+            return;
+        };
+        let log = folder.path().join("log");
+        if !log.exists() {
+            return;
+        }
+        let (now, kind) = (self.now(), self.dice.below(3));
+        let nobody = Span::new(
+            self.span.begun.clone(),
+            Observer::default(),
+            Vec::new(),
+            None,
+        );
+        let before = std::mem::replace(&mut self.span, nobody);
+        if kind == 0 {
+            before.close(now);
+        }
+        if kind == 2 {
+            // The power was cut, and the last entries never got to the disk. At the end, there can be half of one.
+            let bytes = fs::read(&log).unwrap();
+            let first = bytes.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+            let some = bytes.len() - self.dice.below(3_000).min(bytes.len() - first);
+            fs::write(&log, &bytes[..some]).unwrap();
+        }
+        self.wait();
+        let now = self.now();
+        self.span = Span::restore(&log, &|_| false, now).unwrap();
+        self.restarts += 1;
     }
 
     fn now(&self) -> Timestamp {
@@ -258,14 +328,35 @@ impl<W: World> Random<W> {
             self.note(who, |it| it.put(who, &name, Some(&text), true));
             edit.after = state(self);
             (edit.ended, edit.has_worked) = (self.now(), true);
-            if who == Actor::Agent {
-                self.edited.insert(name);
-            }
         }
         match who {
-            Actor::Other => self.seen.other_edits.push(edit),
-            _ => self.seen.edits.push(edit),
+            Actor::Other => {
+                self.span.others(vec![edit.clone()], Vec::new());
+                self.seen.other_edits.push(edit);
+            }
+            _ => {
+                let call = self.call();
+                self.span.edits(&call, vec![edit.clone()]);
+                self.seen.edits.push(edit);
+            }
         }
+        self.restart();
+    }
+
+    /// A command of this agent begins.
+    fn begins(&mut self, command: &mut Command) {
+        command.call = Some(self.call());
+        self.span.command(command.clone());
+        self.restart();
+    }
+
+    fn ends(&mut self, mut command: Command) {
+        command.ended = Some(self.now());
+        self.span.command(command.clone());
+        self.seen.commands.push(command);
+        self.restart();
+        self.look(30);
+        self.restart();
     }
 
     fn command(&mut self, who: Actor) {
@@ -277,6 +368,7 @@ impl<W: World> Random<W> {
         };
         let is_own = who == Actor::Agent;
         if is_own {
+            self.begins(&mut command);
             self.meddle(12);
         }
         self.wait();
@@ -284,7 +376,7 @@ impl<W: World> Random<W> {
             for _ in 0..it.dice.below(4) {
                 let name = it.any(20);
                 let (text, whole) = (it.changed(&name), it.dice.chance(30));
-                let text = Some(&*text).filter(|_| !it.dice.chance(20));
+                let text = (!it.dice.chance(20)).then_some(&*text);
                 it.put(who, &name, text, whole);
             }
         });
@@ -292,11 +384,11 @@ impl<W: World> Random<W> {
         if is_own {
             self.meddle(12);
         }
-        command.ended = Some(self.now());
         if is_own {
-            self.seen.commands.push(command);
-            self.look(30);
+            self.ends(command);
         } else {
+            command.ended = Some(self.now());
+            self.span.others(Vec::new(), vec![command.clone()]);
             self.seen.other_commands.push(command);
         }
     }
@@ -311,6 +403,7 @@ impl<W: World> Random<W> {
             brings: what != "commit",
             ..Command::default()
         };
+        self.begins(&mut command);
         self.wait();
         let who = if what == "merge" {
             Actor::Git
@@ -331,9 +424,7 @@ impl<W: World> Random<W> {
             }
         });
         self.wait();
-        command.ended = Some(self.now());
-        self.seen.commands.push(command);
-        self.look(30);
+        self.ends(command);
     }
 
     fn check(&mut self) {
@@ -344,9 +435,13 @@ impl<W: World> Random<W> {
             changes_nothing: true,
             ..Command::default()
         };
-        if self.dice.chance(40) {
+        let formats = self.dice.chance(40);
+        if formats {
             (command.name, command.text) = ("cargo fmt".into(), "cargo fmt; cargo test".into());
             command.changes_nothing = false;
+        }
+        self.begins(&mut command);
+        if formats {
             let name = self.any(0);
             let text = self.changed(&name);
             self.note(Actor::Agent, |it| {
@@ -374,11 +469,8 @@ impl<W: World> Random<W> {
             self.meddle(30);
         }
         self.wait();
-        command.ended = Some(self.now());
         command.checks.push(check);
-        self.seen.commands.push(command);
-        self.first_check = self.first_check.or(Some(begun));
-        self.look(30);
+        self.ends(command);
     }
 
     /// In so many of 100 cases, the next call has begun, and that has stopped it.
@@ -391,20 +483,65 @@ impl<W: World> Random<W> {
 
     /// In so many of 100 cases, somebody does something in the middle of it.
     fn look_while(&mut self, chance: usize) {
-        let (mut observer, edited) = (self.observer.clone(), self.edited.clone());
-        let since = self.first_check;
+        let Wanted { edited, since } = self.span.wanted();
+        let (mut observer, restarts) = (self.span.observer.clone(), self.restarts);
         let busy = &mut Busy(self, chance);
         let look = observer.look(busy, &edited, since).unwrap();
-        self.observer = observer;
-        self.seen.looks.push(look);
-        // Somebody may have edited something while it looked. Then it's for the next one.
-        self.edited = &self.edited - &edited;
-        self.first_check = None;
+        // If Sepulkit has ended in the middle of it, nobody knows what it has seen.
+        if self.restarts == restarts {
+            self.looks.push(look.ended);
+            self.span.look(look, observer);
+        }
     }
 
-    /// Everything that happens in a turn. Returns what was claimed wrongly.
+    /// What happens after the last one isn't a part of the turn any more.
+    fn end_turn(&mut self, tally: &mut Tally) -> Vec<String> {
+        self.look_while(0);
+        let first = &self.span.seen().looks[0];
+        if self.remembered.is_none() && !first.is_old {
+            // It may have come late, when still nothing had happened.
+            self.first_look = (first.begun, first.ended);
+        }
+        // After a power cut, even the first look can be gone. Then nobody knows what was there before.
+        let has_start = first.is_old || first.begun == self.first_look.0;
+        assert!(has_start || !self.span.seen().absences.is_empty());
+        let evidence = evidence(self.span.seen());
+        let wrong = self.judge(tally, "", &evidence, self.first_look, has_start);
+        self.turns.push(evidence);
+        wrong
+    }
+
+    /// The turn ends, and the next one begins. In between, the user does something.
+    fn next_turn(&mut self, tally: &mut Tally) -> Vec<String> {
+        let wrong = self.end_turn(tally);
+        let end = self.now();
+        for _ in 0..self.dice.below(3) {
+            self.meddle(60);
+        }
+        self.wait();
+        let begun = Begun {
+            at: self.now(),
+            ..self.span.begun.clone()
+        };
+        let observer = self.span.observer.clone();
+        self.span = Span::new(begun, observer, Vec::new(), None);
+        self.look(30);
+        let first = &self.span.seen().looks[0];
+        self.first_look = match first.is_old {
+            // Nobody has seen what was there when the turn began.
+            true => (end, self.span.begun.at),
+            false => (first.begun, first.ended),
+        };
+        wrong
+    }
+
+    /// Everything that happens in a turn, or in several if Sepulkit doesn't crash. Returns what was claimed wrongly.
     pub fn play(mut self, tally: &mut Tally) -> Vec<String> {
+        let (start, mut wrong) = (self.first_look, Vec::new());
         for _ in 0..3 + self.dice.below(10) {
+            if self.remembered.is_none() && self.dice.chance(8) {
+                wrong.extend(self.next_turn(tally));
+            }
             self.meddle(12);
             self.wait();
             match self.dice.below(25) {
@@ -416,17 +553,26 @@ impl<W: World> Random<W> {
             self.wait();
         }
         self.wait();
-        // What happens after the last one isn't a part of the turn any more.
-        self.look_while(0);
-        self.judge(tally)
+        wrong.extend(self.end_turn(tally));
+        if self.turns.len() > 1 {
+            let all = together(self.turns.clone());
+            wrong.extend(self.judge(tally, "together: ", &all, start, true));
+        }
+        wrong
     }
 
-    fn judge(&self, tally: &mut Tally) -> Vec<String> {
+    /// `which`: what comes before everything that's counted.
+    fn judge(
+        &self,
+        tally: &mut Tally,
+        which: &str,
+        evidence: &Evidence,
+        (begun, first): (Timestamp, Timestamp),
+        has_start: bool,
+    ) -> Vec<String> {
         let mut wrong = Vec::new();
-        let mut never = |what: String| wrong.push(what);
-        let evidence = evidence(&self.seen);
-        let first = &self.seen.looks[0];
-        let turn: Vec<&Happened> = self.log.iter().filter(|it| it.at >= first.begun).collect();
+        let mut never = |what: String| wrong.push(format!("{which}{what}"));
+        let turn: Vec<&Happened> = self.log.iter().filter(|it| it.at >= begun).collect();
         let end = self.files();
         let mut start = end.clone();
         for it in turn.iter().rev() {
@@ -435,18 +581,25 @@ impl<W: World> Random<W> {
                 None => drop(start.remove(&it.name)),
             }
         }
-        let mut count = |what: String| *tally.entry(what).or_default() += 1;
+        let mut count = |what: String| *tally.entry(format!("{which}{what}")).or_default() += 1;
         // What somebody has changed while the first look was looking can be on either side.
         let is_during = |name: &str| {
             let mut all = turn.iter();
-            all.any(|it| &*it.name == name && it.at <= first.ended)
+            all.any(|it| &*it.name == name && it.at <= first)
         };
         let names: BTreeSet<&Name> = start.keys().chain(end.keys()).collect();
-        for name in names.into_iter().filter(|name| !is_during(name)) {
+        let names = names
+            .into_iter()
+            .filter(|name| has_start && !is_during(name));
+        for name in names {
+            // What has only changed between two turns has nothing to do with the agent.
+            let is_in_one = self.turns.iter().any(|turn| turn.files.contains_key(name));
+            let was_between = !which.is_empty() && !is_in_one;
             match (
                 start.get(name) != end.get(name),
                 evidence.files.contains_key(name),
             ) {
+                (true, false) if was_between => {}
                 (true, false) => never(format!("missing: {name}\n{}", self.tell(name))),
                 (false, true) => never(format!("not changed: {name}")),
                 (true, true) => count("changed files".into()),
@@ -456,11 +609,17 @@ impl<W: World> Random<W> {
         for (name, pieces) in &evidence.files {
             let mine: Vec<&&Happened> = turn.iter().filter(|it| it.name == *name).collect();
             let (one, last) = (&pieces[0], &pieces[pieces.len() - 1]);
-            if !is_during(name) && !is_it(&one.before, start.get(name)) {
-                never(format!("the start of {name} is wrong"));
+            if has_start && !is_during(name) && !is_it(&one.before, start.get(name)) {
+                never(format!(
+                    "the start of {name} is wrong: {pieces:?}\n{}",
+                    self.tell(name)
+                ));
             }
             if !is_it(&last.after, end.get(name)) {
-                never(format!("the end of {name} is wrong"));
+                never(format!(
+                    "the end of {name} is wrong: {pieces:?}\n{}",
+                    self.tell(name)
+                ));
             }
             for piece in pieces {
                 count(format!("pieces: {}", kind(&piece.who)));
@@ -528,7 +687,7 @@ impl<W: World> Random<W> {
                     && later.all(|it| it.at.0 <= check.ended.0 + STEP)
             };
             let own: Vec<&Name> = really.iter().copied().filter(is_own).collect();
-            own.iter().for_each(|name| drop(really.remove(*name)));
+            really.retain(|name| !own.contains(name));
             really.retain(|name| {
                 let folder = name.rsplit_once('/').map_or("", |(folder, _)| folder);
                 !since.contains_key(&*format!("{folder}/"))
@@ -583,13 +742,14 @@ impl<W: World> Random<W> {
                 let mut others = span.iter().filter(|it| it.who >= Actor::Other);
                 others.all(|it| ran(it.at))
             }
+            Who::Between => is_by(&[Actor::Other, Actor::User]),
             Who::Maybe(_) | Who::Unknown => true,
         }
     }
 
     /// Whether something else than checks ran since the last look before this one.
     fn others_ran_before(&self, check: &Check) -> bool {
-        let looks = self.seen.looks.iter().map(|it| it.ended);
+        let looks = self.looks.iter().copied();
         let last = looks.filter(|ended| *ended <= check.begun).max().unwrap();
         let (own, others) = (&self.seen.commands, &self.seen.other_commands);
         let mut all = own.iter().chain(others).filter(|it| !it.changes_nothing);
@@ -627,7 +787,11 @@ impl<W: World> Random<W> {
                 events.push((check.ended, "  the check ends".into()));
             }
         }
-        for (at, look) in self.seen.looks.iter().enumerate() {
+        for (since, until) in &self.span.seen().absences {
+            events.push((*since, "Sepulkit crashes".into()));
+            events.push((*until, "Sepulkit is back".into()));
+        }
+        for (at, look) in self.span.seen().looks.iter().enumerate() {
             let change = look.changes.get(name).map(|it| (it.at, it.born));
             events.push((look.begun, format!("LOOK {at} begins: {change:?}")));
             events.push((look.ended, format!("LOOK {at} ends")));
@@ -654,6 +818,7 @@ fn kind(who: &Who) -> &'static str {
         Who::Agent(_) => "another agent",
         Who::Other => "somebody else",
         Who::OtherAfter(_) => "somebody else after a command",
+        Who::Between => "between two turns",
         Who::Unknown => "unknown",
     }
 }

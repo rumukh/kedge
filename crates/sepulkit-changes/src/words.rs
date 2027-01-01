@@ -9,7 +9,7 @@ use sepulkit_link::changes::{self, ChangedFile, Changes, Tone};
 
 use crate::{
     look::Name,
-    rules::{Check, Checked, Evidence, Piece, Place, Since, Who},
+    rules::{Blind, Check, Checked, Evidence, Gap, Piece, Place, Since, Who},
 };
 
 /// The line at the end of a turn.
@@ -46,10 +46,9 @@ pub fn line(evidence: &Evidence) -> Option<Line> {
     let maybe = evidence.maybe_own().count();
     let mut parts = Vec::new();
     if !own.is_empty() {
-        let changed = if evidence.is_blind {
-            "edited"
-        } else {
-            "changed"
+        let changed = match evidence.blind {
+            Some(_) => "edited",
+            None => "changed",
         };
         let more = match maybe {
             0 => String::new(),
@@ -78,10 +77,10 @@ pub fn line(evidence: &Evidence) -> Option<Line> {
         if failed.is_empty() && evidence.checks.is_empty() {
             return None;
         }
-        let nothing = match (evidence.is_blind, evidence.files.is_empty()) {
-            (true, _) => "Nothing edited",
-            (false, true) => "Nothing changed",
-            (false, false) => "Nothing changed by this turn",
+        let nothing = match (evidence.blind, evidence.files.is_empty()) {
+            (Some(_), _) => "Nothing edited",
+            (None, true) => "Nothing changed",
+            (None, false) => "Nothing changed by this turn",
         };
         parts.push(nothing.into());
     }
@@ -100,7 +99,7 @@ pub fn line(evidence: &Evidence) -> Option<Line> {
     }
     let (about_checks, one_has_failed) = about_checks(evidence, &latest, &names, !own.is_empty());
     parts.extend(about_checks);
-    if evidence.is_blind {
+    if evidence.blind.is_some() {
         parts.push("without Git, nobody sees other changes".into());
     }
     Some(Line {
@@ -240,13 +239,25 @@ pub fn list(evidence: &Evidence, around: &Surroundings) -> Changes {
     list.others = [others.0, others.1].concat();
     for it in latest(evidence) {
         list.checks
-            .push(it.shown(&names, evidence.is_blind, around));
+            .push(it.shown(&names, evidence.blind.is_some(), around));
     }
-    if evidence.is_blind {
-        list.notes.push(
-            "This folder has no Git, so nobody knows what commands have changed in it.".into(),
-        );
-    }
+    let blind = evidence.blind.map(|why| match why {
+        Blind::NoRepository => {
+            "This folder has no Git, so nobody knows what commands have changed in it."
+        }
+        Blind::FarAway => {
+            "This folder is on another computer, so nobody knows what commands have changed in it."
+        }
+        Blind::Settings => {
+            "Git has settings for this folder that could start a program, so Sepulkit doesn't ask it. Nobody knows what \
+             commands have changed in there."
+        }
+        Blind::Failed => {
+            "Git can't say anything about this folder, so nobody knows what commands have changed in it."
+        }
+    });
+    list.notes.extend(blind.map(str::to_owned));
+    list.notes.extend(gaps(&evidence.gaps));
     let away = evidence.checks.iter().map(|it| &it.check);
     let away = away.filter(|check| check.place == Place::Elsewhere);
     let away: BTreeSet<String> = away.map(|check| code(&check.name)).collect();
@@ -263,6 +274,63 @@ pub fn list(evidence: &Evidence, around: &Surroundings) -> Changes {
         ));
     }
     list
+}
+
+/// One sentence for each thing that nobody knows.
+fn gaps(all: &[Gap]) -> Vec<String> {
+    let before = all.iter().filter_map(|gap| match gap {
+        Gap::Before(name) => Some(&**name),
+        _ => None,
+    });
+    let before: Vec<&str> = before.collect();
+    let mut notes = Vec::new();
+    if !before.is_empty() {
+        let more = match before.len().saturating_sub(MOST_NAMES) {
+            0 => String::new(),
+            more => format!(" and {} more", number(more as u64)),
+        };
+        let shown = before.iter().take(MOST_NAMES).map(|name| code(name));
+        let shown: Vec<String> = shown.collect();
+        let shown = match more.is_empty() {
+            true => and(&shown),
+            false => shown.join(", "),
+        };
+        let they = if before.len() == 1 {
+            "it has"
+        } else {
+            "they have"
+        };
+        notes.push(format!(
+            "Nobody had looked at the files before {shown}{more} ran, so what {they} changed may be missing."
+        ));
+    }
+    notes.extend(all.iter().filter_map(|gap| {
+        Some(match gap {
+            Gap::Before(_) => return None,
+            Gap::Clock => {
+                "Somebody has set the clock back, so nobody knows what has changed since a check.".into()
+            }
+            Gap::End => {
+                "Nobody could look at the files at the end, so the last changes may be missing.".into()
+            }
+            Gap::Restart => {
+                "Sepulkit has ended in the middle of this, so what happened right before that may be missing."
+                    .into()
+            }
+            Gap::Programs => {
+                "The system hasn't told about all programs, so a check may be missing.".into()
+            }
+            Gap::Elsewhere(folder) => {
+                format!("A command also worked in {}, and nobody has looked there.", code(folder))
+            }
+            Gap::Turns(count_) => {
+                let turns = count(*count_, "turn", "turns");
+                format!("In {turns}, nobody could look at the files, so what commands have changed there is missing.")
+            }
+            Gap::Other => "Only a newer version of Sepulkit can say what else isn't known.".into(),
+        })
+    }));
+    notes
 }
 
 fn changed_file(name: String, pieces: &[Piece], is_own: bool) -> ChangedFile {
@@ -324,6 +392,7 @@ fn by(who: &Who) -> String {
             let name = code(name);
             format!("by somebody else after {name} ran, which may have changed it, too")
         }
+        Who::Between => "between two turns".into(),
         Who::Unknown => "nobody knows by whom".into(),
     }
 }

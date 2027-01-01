@@ -1,13 +1,24 @@
 //! The rules against stories and against random worlds. Most of them need neither Git nor a disk.
 
+mod around;
 mod fake;
+mod real;
 mod stories;
 mod world;
 mod worlds;
 
-use std::env;
+use std::{
+    env,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+};
 
 use fake::Fake;
+use real::Real;
+use world::World;
 use worlds::{Random, Tally};
 
 fn number(name: &str) -> Option<u64> {
@@ -17,39 +28,90 @@ fn number(name: &str) -> Option<u64> {
 
 #[test]
 fn each_story_has_the_right_line() {
-    let count = stories::tell(&Fake::new);
+    let count = stories::tell(&Fake::new, false);
     assert!(count >= 61, "{count}");
+}
+
+#[test]
+fn a_restart_makes_no_difference() {
+    stories::tell(&Fake::new, true);
+}
+
+/// The same with the real Git and on a real disk, so this takes a while.
+#[test]
+fn it_has_the_same_line_with_the_real_git() {
+    stories::tell(&Real::new, false);
 }
 
 /// `SEPULKIT_RUNS` can be the number of worlds, and `SEPULKIT_SEED` a single one.
 #[test]
 fn what_is_claimed_has_happened() {
-    let seeds = match number("SEPULKIT_SEED") {
-        Some(seed) => seed..=seed,
-        None => 1..=number("SEPULKIT_RUNS").unwrap_or(2_000),
-    };
-    let (mut tally, mut all) = (Tally::new(), Vec::<String>::new());
-    for seed in seeds {
-        let wrong = Random::new(seed, Fake::new(false)).play(&mut tally);
-        all.extend(wrong.into_iter().map(|wrong| format!("{seed}: {wrong}")));
-    }
-    println!("{tally:#?}");
-    let shown = &all[..all.len().min(5)];
-    let (wrong, shown) = (all.len(), shown.join("\n"));
-    assert!(all.is_empty(), "{wrong} are wrong\n{shown}");
+    let runs = number("SEPULKIT_RUNS").unwrap_or(2_000);
+    let tally = play(runs, 1, false, &|| Fake::new(false));
     let sum = |start: &str| -> usize {
         let all = tally.iter().filter(|(what, _)| what.starts_with(start));
         all.map(|(_, count)| count).sum()
     };
     // These are known, and they have to stay rare. Here, somebody meddles at every eighth step.
-    let (pieces, checks) = (sum("pieces"), tally["checks"]);
+    let (pieces, checks) = (sum("pieces"), sum("checks"));
     for (what, most) in [
         ("pieces: two at the same file", pieces / 40),
         ("pieces: somebody has taken back", pieces / 50_000 + 1),
-        ("checks: one is missing", checks / 200 + 1),
-        ("checks: nothing since, and", checks / 3_000 + 1),
+        ("checks: one is missing", checks / 400 + 1),
+        ("checks: nothing since, and", checks / 6_000 + 1),
     ] {
         let count = sum(what);
         assert!(count <= most, "{what}: {count}, and not {most}");
     }
+}
+
+/// Sepulkit ends now and then, and not always in an orderly way. Sometimes, the last things that it has written down are
+/// lost. So it knows less after that, but what it says is still true.
+#[test]
+fn what_is_claimed_after_a_crash_has_happened() {
+    let runs = number("SEPULKIT_RUNS").unwrap_or(400);
+    play(runs, 2, true, &|| Fake::new(false));
+}
+
+/// A few of them with the real Git and on a real disk. `SEPULKIT_REAL_RUNS` can be another number.
+#[test]
+fn what_is_claimed_has_happened_with_the_real_git() {
+    let runs = number("SEPULKIT_REAL_RUNS").unwrap_or(8);
+    play(runs, 4, false, &|| Real::new(false));
+}
+
+/// Plays so many worlds side by side. Returns how often something has come out in some way.
+fn play<W: World>(runs: u64, threads: usize, crashes: bool, new: &(dyn Fn() -> W + Sync)) -> Tally {
+    let seed = number("SEPULKIT_SEED");
+    let (next, last) = match seed {
+        Some(seed) => (AtomicU64::new(seed), seed),
+        None => (AtomicU64::new(1), runs),
+    };
+    let all = Mutex::new((Tally::new(), Vec::<String>::new()));
+    let work = || {
+        loop {
+            let seed = next.fetch_add(1, Ordering::Relaxed);
+            if seed > last {
+                return;
+            }
+            let mut tally = Tally::new();
+            let wrong = Random::new(seed, new(), crashes).play(&mut tally);
+            let mut all = all.lock().unwrap();
+            for (what, count) in tally {
+                *all.0.entry(what).or_default() += count;
+            }
+            all.1
+                .extend(wrong.into_iter().map(|wrong| format!("{seed}: {wrong}")));
+        }
+    };
+    thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(work);
+        }
+    });
+    let (tally, wrong) = all.into_inner().unwrap();
+    println!("{tally:#?}");
+    let shown = wrong[..wrong.len().min(5)].join("\n");
+    assert!(wrong.is_empty(), "{} are wrong\n{shown}", wrong.len());
+    tally
 }

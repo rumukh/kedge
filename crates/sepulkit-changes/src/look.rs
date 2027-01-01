@@ -1,6 +1,9 @@
 //! What a project looks like at some moment, compared with the look before.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{MAIN_SEPARATOR_STR, Path, PathBuf},
+};
 
 use sepulkit_core::time::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -12,6 +15,24 @@ pub const BLUR: u64 = 20;
 
 /// The path of a file from the top of its project on, with `/`. If it's outside of that, it's the whole path.
 pub type Name = Box<str>;
+
+/// The path has to be the real one.
+pub fn name_of(path: &Path, top: &Path) -> Name {
+    let inside = path.strip_prefix(top).ok();
+    let inside = inside.filter(|path| !path.as_os_str().is_empty());
+    let name = inside.unwrap_or(path).to_string_lossy();
+    match cfg!(windows) {
+        true => name.replace('\\', "/").into(),
+        false => name.into(),
+    }
+}
+
+pub fn path_of(name: &str, top: &Path) -> PathBuf {
+    match cfg!(windows) {
+        true => top.join(name.replace('/', MAIN_SEPARATOR_STR)),
+        false => top.join(name),
+    }
+}
 
 /// The first one of a turn has nothing in it. It only says from when on all others know what has changed.
 ///
@@ -130,7 +151,8 @@ pub struct Status {
 }
 
 /// What a file is, and how to see that it's still the same.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OnDisk {
     pub state: State,
     pub size: u64,
@@ -160,16 +182,67 @@ pub struct Observer {
 
 #[derive(Clone, Debug)]
 struct Last {
+    begun: Timestamp,
+    ended: Timestamp,
     commit: Commit,
     /// Everything that was once different from the last commit. From then on, it's read from the disk and not from
     /// Git, which has its own form of a text.
     files: BTreeMap<Name, OnDisk>,
 }
 
+/// What an observer has learned with its last look. With all of these, another one knows the same.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Learned {
+    pub commit: Commit,
+    /// The files that it didn't know before, or not like this.
+    pub files: BTreeMap<Name, OnDisk>,
+}
+
 impl Observer {
     /// Whether there's something to compare the next look with.
     pub fn has_looked(&self) -> bool {
         self.last.is_some()
+    }
+
+    /// What it knows, and `before` didn't.
+    pub fn learned(&self, before: &Self) -> Learned {
+        let Some(last) = &self.last else {
+            return Learned::default();
+        };
+        let known = |name: &Name| before.last.as_ref()?.files.get(name);
+        let is_new = |(name, now): &(&Name, &OnDisk)| {
+            let is_it = |it: &OnDisk| {
+                let is_same = is_same(&it.state, &now.state);
+                is_same && (it.size, it.written) == (now.size, now.written)
+            };
+            !known(name).is_some_and(is_it)
+        };
+        let files = last.files.iter().filter(is_new);
+        Learned {
+            commit: last.commit.clone(),
+            files: files.map(|(name, it)| (name.clone(), it.clone())).collect(),
+        }
+    }
+
+    /// Takes over what another one has learned with this look.
+    pub fn learn(&mut self, learned: Learned, look: &Look) {
+        let mut files = self.last.take().map(|last| last.files).unwrap_or_default();
+        files.extend(learned.files);
+        self.last = Some(Last {
+            begun: look.begun,
+            ended: look.ended,
+            commit: learned.commit,
+            files,
+        });
+    }
+
+    /// When the last one was, without what it has found.
+    pub fn last_look(&self) -> Option<Look> {
+        self.last.as_ref().map(|last| Look {
+            begun: last.begun,
+            ended: last.ended,
+            ..Look::default()
+        })
     }
 
     /// Takes a look. If that fails, it's as if nobody had tried.
@@ -213,6 +286,15 @@ impl Observer {
         let known = |name: &Name| before.and_then(|before| before.files.get(name));
         let wanted: Vec<_> = names.iter().map(|name| (name, known(name))).collect();
         let found = project.on_disk(&wanted)?;
+        if before.is_none() {
+            // It came too late for these, but it still knows what has become of them.
+            let edited = names
+                .iter()
+                .zip(&found)
+                .filter(|(it, _)| edited.contains(*it));
+            let states = edited.map(|(name, now)| (name.clone(), now.state.clone()));
+            look.same.extend(states);
+        }
         if let Some(before) = before {
             let is_new = |name: &&Name| !before.files.contains_key(*name);
             let new: Vec<Name> = names.iter().filter(is_new).cloned().collect();
@@ -253,6 +335,8 @@ impl Observer {
         }
         look.ended = project.now();
         self.last = Some(Last {
+            begun: look.begun,
+            ended: look.ended,
             commit,
             files: names.into_iter().zip(found).collect(),
         });

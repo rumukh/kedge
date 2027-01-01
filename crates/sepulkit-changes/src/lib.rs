@@ -9,7 +9,11 @@
 //! something else would have been a wrong claim.
 
 pub mod compare;
+pub mod git;
+pub mod log;
 pub mod look;
 pub mod rules;
+pub mod span;
 pub mod state;
+mod system;
 pub mod words;

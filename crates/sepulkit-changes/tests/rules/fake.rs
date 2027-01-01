@@ -58,14 +58,14 @@ impl Fake {
             .unwrap_or_default()
     }
 
-    fn in_git(&self, text: &str) -> String {
+    fn as_kept(&self, text: &str) -> String {
         match self.on_windows {
             true => text.replace("\r\n", "\n"),
             false => text.into(),
         }
     }
 
-    fn from_git(&self, text: &str) -> String {
+    fn as_written(&self, text: &str) -> String {
         match self.on_windows {
             true => text.replace('\n', "\r\n"),
             false => text.into(),
@@ -100,7 +100,7 @@ impl Fake {
     /// Like Git does it: the old one goes, and a new one comes.
     fn check_out(&mut self, name: &str, text: Option<&String>) {
         let is_same = match (self.files.get(name), text) {
-            (Some(file), Some(text)) => self.in_git(&file.text) == *text,
+            (Some(file), Some(text)) => self.as_kept(&file.text) == *text,
             (None, None) => true,
             _ => false,
         };
@@ -109,7 +109,7 @@ impl Fake {
         }
         match text {
             Some(text) => {
-                let text = self.from_git(text);
+                let text = self.as_written(text);
                 self.replace(name, &text);
             }
             None => self.delete(name),
@@ -131,7 +131,7 @@ impl Fake {
     fn all(&self) -> Tree {
         let files = self.files.iter().filter(|(name, _)| !is_ignored(name));
         files
-            .map(|(name, file)| (name.clone(), self.in_git(&file.text)))
+            .map(|(name, file)| (name.clone(), self.as_kept(&file.text)))
             .collect()
     }
 }
@@ -195,7 +195,7 @@ impl World for Fake {
                 let tree = self.tree();
                 let mut stashed = BTreeMap::new();
                 for (name, text) in &tree {
-                    let now = self.files.get(name).map(|file| self.in_git(&file.text));
+                    let now = self.files.get(name).map(|file| self.as_kept(&file.text));
                     if now.as_ref() != Some(text) {
                         stashed.insert(name.clone(), now);
                         self.check_out(name, Some(text));
@@ -215,10 +215,6 @@ impl World for Fake {
                 self.check_out(name, tree.get(name));
             }
         }
-    }
-
-    fn commits(&self) -> usize {
-        self.commits.len()
     }
 }
 

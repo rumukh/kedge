@@ -6769,6 +6769,7 @@ name = "sepulkit-changes"
 version = "0.7.2"
 dependencies = [
  "ahp-types",
+ "rustix",
  "sepulkit-core",
  "sepulkit-link",
  "sepulkit-paths",

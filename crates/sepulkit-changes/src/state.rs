@@ -54,7 +54,9 @@ impl File {
 
     /// As it is in a commit.
     pub fn in_git(bytes: &[u8]) -> Self {
-        let text = text(bytes);
+        // Git only has the address of a large file that's kept somewhere else.
+        let is_address = bytes.starts_with(b"version https://git-lfs.github.com/spec/");
+        let text = text(bytes).filter(|_| !is_address);
         let on_windows = match &text {
             Some(text) if !text.contains('\r') => Hash::of(text.replace('\n', "\r\n").as_bytes()),
             _ => Hash::of(bytes),

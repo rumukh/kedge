@@ -15,6 +15,8 @@ use ignore::{
     gitignore::{Gitignore, GitignoreBuilder},
 };
 
+pub mod git;
+
 /// Makes a path from a model absolute. Relative ones start at `folder`, and `~` is the user's
 /// home folder.
 pub fn absolute(folder: &Path, path: &str) -> PathBuf {
@@ -204,6 +206,8 @@ fn computer(path: &Path) -> Option<String> {
 pub struct Repository {
     /// What all of its worktrees share, such as `/shop/.git`. It can still have links and `..` in it.
     pub common: PathBuf,
+    /// What only this worktree has. For the main one, that's the same.
+    pub own: PathBuf,
     /// Whether this is another worktree than the main one.
     pub is_worktree: bool,
 }
@@ -215,7 +219,8 @@ pub fn repository(folder: &Path) -> Option<Repository> {
     let own = git_folder(folder)?;
     if own == folder.join(".git") {
         return Some(Repository {
-            common: own,
+            common: own.clone(),
+            own,
             is_worktree: false,
         });
     }
@@ -225,13 +230,15 @@ pub fn repository(folder: &Path) -> Option<Repository> {
     }
     let Some(common) = short_text(&own.join("commondir")) else {
         return Some(Repository {
-            common: own,
+            common: own.clone(),
+            own,
             is_worktree: false,
         });
     };
     let common = own.join(common.trim());
     (!is_away(&common)).then_some(Repository {
         common,
+        own,
         is_worktree: true,
     })
 }
