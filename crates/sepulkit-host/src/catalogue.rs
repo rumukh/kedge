@@ -8,7 +8,9 @@ use ahp_types::{
     state::SessionSummary,
 };
 use sepulkit_core::id::ExecutionId;
-use sepulkit_link::extension::{self, FindCalls, FoundCall, FoundCalls, ListExtra, SessionExtra};
+use sepulkit_link::extension::{
+    self, FindCalls, FindPrompts, FoundCall, FoundCalls, FoundPrompts, ListExtra, SessionExtra,
+};
 use sepulkit_store::{Listed, SessionInfo};
 use serde::Serialize;
 use uuid::Uuid;
@@ -20,6 +22,7 @@ use crate::{
     hub::ConnectionId,
     names,
     rpc::Fault,
+    said,
     session::summary::{self, Marks},
 };
 
@@ -189,6 +192,21 @@ pub fn find_calls(host: &Host, params: &FindCalls) -> Result<FoundCalls, Fault> 
     });
     Ok(FoundCalls {
         calls: calls.collect(),
+    })
+}
+
+/// Answers [`FIND_PROMPTS`](extension::FIND_PROMPTS). Blocks.
+pub fn find_prompts(host: &Host, params: &FindPrompts) -> Result<FoundPrompts, Fault> {
+    let reader = talk(&params.channel)?.read(&host.store)?;
+    // If several turns end like that, it's better to have too many.
+    let starts = |end: &Option<String>| match end {
+        Some(end) => reader.starts_of_turns(&end.to_ascii_lowercase()),
+        None => Ok(Some((0, i64::MAX))),
+    };
+    let (first, last) = (starts(&params.first)?, starts(&params.last)?);
+    Ok(match first.zip(last) {
+        Some(((first, _), (_, last))) => said::find_prompts(&reader, first..=last)?,
+        None => FoundPrompts::default(),
     })
 }
 

@@ -18,8 +18,8 @@ use super::{
     input::{Delivery, ModelChoice, Prompt},
     output::DoneCall,
     record::{
-        CallEnd, CallEnded, Failure, FailureKind, NoteReason, Record, Stretch, StretchReason,
-        TurnEnd,
+        CallEnd, CallEnded, Failure, FailureKind, NoteReason, Origin, Record, Saying, Stretch,
+        StretchReason, TurnEnd,
     },
     turn::asked,
 };
@@ -441,6 +441,9 @@ pub(super) struct State {
     /// Which messages of it are results of calls that the user didn't allow. They may have said why,
     /// and that counts as much as a prompt, see [`said`](super::said).
     pub against: Vec<usize>,
+    /// Where the user's words in it come from, in their order. Those in a stretch of an earlier version are
+    /// missing.
+    pub sayings: Vec<Saying>,
     pub measured: Option<Measured>,
     /// Who was asked in this stretch, see [`ModelRequest::asked`]. There's also an entry if nothing
     /// has changed, but not in stretches of earlier versions before their next request.
@@ -604,6 +607,7 @@ impl State {
             stretch: None,
             history: Vec::new(),
             against: Vec::new(),
+            sayings: Vec::new(),
             measured: None,
             whom: Vec::new(),
             seen: 0,
@@ -679,6 +683,9 @@ impl State {
                     calls: std::mem::take(&mut self.fresh.calls),
                     ..Fresh::default()
                 };
+                if message.author == Author::User {
+                    self.hear(*turn, at);
+                }
                 self.tell(Message::User(message.clone()));
             }
             Record::TurnResumed { turn, by } => self.resume(*turn, *by, at),
@@ -859,7 +866,7 @@ impl State {
                 self.set_phase(ended.call, |_| Phase::Ended(ended.clone()));
                 self.remember(ended);
                 self.note_done(ended);
-                self.finish_calls();
+                self.finish_calls(at);
             }
             Record::BackgroundEnded { call, .. } => {
                 self.carried.background.retain(|it| it.call != *call);
@@ -1138,6 +1145,7 @@ impl State {
         });
         self.history = stretch.history.clone();
         self.against = stretch.against.clone();
+        self.sayings = stretch.sayings.clone();
         self.whom.clear();
         self.seen = 0;
         self.answered = None;
@@ -1282,8 +1290,12 @@ impl State {
     /// What was refused by the model that's asked now. Others may have no problem with it, and it can be
     /// the very task that they're at.
     pub fn refused(&self) -> Option<&Refused> {
+        self.refused_by(&self.carried.model.model)
+    }
+
+    pub fn refused_by(&self, model: &str) -> Option<&Refused> {
         let refused = self.refused.as_ref();
-        refused.filter(|refused| refused.model == self.carried.model.model)
+        refused.filter(|refused| refused.model == model)
     }
 
     /// If a model refuses now, that's probably because of something in here: everything after the last
@@ -1396,7 +1408,7 @@ impl State {
 
     /// Once all calls have ended, the model gets their results in the order of the calls, not in
     /// the order in which they happened to end.
-    fn finish_calls(&mut self) {
+    fn finish_calls(&mut self, at: Timestamp) {
         let all_ended = self
             .calls
             .iter()
@@ -1412,6 +1424,9 @@ impl State {
             self.carried.streak.count(&call, &ended);
             if ended.end == CallEnd::Denied {
                 self.against.push(self.history.len());
+                if let Some(turn) = self.carried.turn.as_ref().map(|turn| turn.id) {
+                    self.hear(turn, at);
+                }
             }
             self.tell(Message::ToolResult(ToolResult {
                 call_id: call.id,
@@ -1424,6 +1439,20 @@ impl State {
 
     fn tell(&mut self, message: Message) {
         self.history.push(Arc::new(message));
+    }
+
+    /// The next message has words of the user.
+    fn hear(&mut self, turn: PromptId, at: Timestamp) {
+        let last = self.sayings.iter().map(|it| match it.missing {
+            Some(missing) => missing.last.number.max(it.origin.number),
+            None => it.origin.number,
+        });
+        let number = last.max().unwrap_or(0) + 1;
+        self.sayings.push(Saying {
+            place: self.history.len(),
+            origin: Origin { number, turn, at },
+            missing: None,
+        });
     }
 
     /// Whether the results of the last calls have all of this in them, word for word.
@@ -1503,6 +1532,7 @@ impl State {
             "history": self.history.iter().map(serde_json::to_string)
                 .collect::<Result<Vec<_>, _>>().unwrap_or_default(),
             "against": self.against,
+            "sayings": self.sayings,
             "measured": self.measured.as_ref().map(|measured| format!("{measured:?}")),
             "whom": self.whom.iter().map(|asked| format!("{asked:?}")).collect::<Vec<_>>(),
             "seen": self.seen,

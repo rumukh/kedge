@@ -386,14 +386,14 @@ async fn nobody_gets_the_words_of_another_session_after_a_damage() {
     drop(blocked);
 }
 
-fn as_agent(rig: &Rig, session: &str, arguments: &[&str]) -> cli::Done {
+pub fn as_agent(rig: &Rig, session: &str, arguments: &[&str]) -> cli::Done {
     let mut command = rig.sepulkit(arguments);
     command.env(AGENT_MARK, "1").env(SESSION_MARK, session);
     end(start(&mut command))
 }
 
 /// The last 8 characters.
-fn short(id: &str) -> &str {
+pub fn short(id: &str) -> &str {
     &id[id.len() - 8..]
 }
 
@@ -469,10 +469,13 @@ fn people_and_agents_find_what_was_said_with_a_command() {
         !found.out.contains("mine") && found.out.contains("the user: Do we sell"),
         "{found:?}"
     );
-    assert!(
-        found.err.contains("not a request from the user"),
-        "{found:?}"
-    );
+    for hint in [
+        "not a request from the user",
+        // It may not be in its conversation any more.
+        "In your own session, it's in 2 places. `--in mine` shows them.",
+    ] {
+        assert!(found.err.contains(hint), "{found:?}");
+    }
     let help = as_agent(&rig, "mine", &["--help"]);
     assert!(
         help.out.contains("sepulkit find 'release notes'"),

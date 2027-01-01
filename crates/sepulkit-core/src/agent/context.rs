@@ -19,14 +19,18 @@
 //! So our own estimate is what Claude would count. It's only for what no server has counted yet, and
 //! it's corrected by [what they have counted before](ratio).
 
-use std::{ops::AddAssign, sync::Arc, time::Duration};
+use std::{
+    ops::{AddAssign, Range},
+    sync::Arc,
+    time::Duration,
+};
 
 use super::{
     ContextUse, Limits, Setup, Trust, bytes,
     input::ModelChoice,
     record::{Stretch, StretchReason},
-    retell::retell,
-    said::{Said, is_among, is_prompt, keep_question},
+    retell::{Beginning, Story, Told, retell},
+    said::{Said, Sayings, is_among, is_prompt, keep_question},
     state::{Counted, Measured, State, lose_originals, made_way},
     words::{self, Older},
 };
@@ -116,16 +120,58 @@ pub(super) enum Plan {
     /// Nothing. It fits.
     Ask,
     Start(Box<Stretch>),
-    /// Get a summary with this history, then call [`summarised`].
-    Summarise(Vec<Arc<Message>>),
+    /// Get a summary with this history, then call [`summarised`]. If there's a place, it's only about what comes
+    /// before that. Then make a [`Telling`] of it, and ask once more.
+    Summarise(Vec<Arc<Message>>, Option<usize>),
 }
 
-/// `trust` is what the user trusted when the current stretch started.
+/// A summary of how a conversation began. Whoever writes it couldn't be told everything at once.
+#[derive(Clone, Debug)]
+pub(super) struct Telling {
+    pub history: Whole,
+    /// It's about everything before this place in there.
+    pub until: usize,
+    pub summary: String,
+    /// How many there were for it so far.
+    pub requests: u32,
+}
+
+/// A history in which a place always means the same, although more can come at its end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Whole {
+    /// When its stretch has started.
+    began: Option<Timestamp>,
+    /// What isn't in there, because the model that gets it has refused that. See [`accepted`].
+    refused: Option<Range<usize>>,
+}
+
+impl Whole {
+    pub fn of(state: &State, model: &str) -> Self {
+        let refused = state.refused_by(model);
+        Self {
+            began: state.stretch.as_ref().map(|head| head.began),
+            refused: refused.map(|refused| refused.messages.clone()),
+        }
+    }
+}
+
+/// What somebody has written about the older part of a conversation.
+#[derive(Clone, Copy)]
+pub(super) enum Written<'a> {
+    Nothing,
+    All(&'a str),
+    /// Only about the beginning of it.
+    Some(&'a str),
+}
+
+/// `trust` is what the user trusted when the current stretch started, and `telling` is what somebody has written by
+/// now who can't be told everything at once.
 pub(super) fn plan(
     state: &State,
     setup: &Setup,
     trust: &Trust,
     size_of: &SizeOf,
+    telling: Option<&Telling>,
     now: Timestamp,
 ) -> Plan {
     let start = |why, material| {
@@ -139,7 +185,7 @@ pub(super) fn plan(
     if trouble.repair {
         let mut material = accepted(state);
         if state.refused().is_none() {
-            material.history = plain(&material.history);
+            material.change(|history| *history = plain(history));
         }
         return start(StretchReason::Repair, material);
     }
@@ -151,7 +197,9 @@ pub(super) fn plan(
         && head.made_for.as_ref() == Some(&state.carried.model);
     let is_full = !is_fine && used(state, setup) > limit_at(state, setup, now);
     if is_full || trouble.too_long > head.too_long {
-        return shrink(state, setup, size_of, now);
+        let history = Whole::of(state, &state.carried.model.model);
+        let telling = telling.filter(|telling| telling.history == history);
+        return shrink(state, setup, size_of, telling, now);
     }
     if bytes::are_too_many(state, size_of) {
         return start(StretchReason::Full, compact(state));
@@ -198,6 +246,8 @@ struct Material {
     history: Vec<Arc<Message>>,
     /// See [`State::against`]. These are the messages themselves, because their places change.
     against: Vec<Arc<Message>>,
+    /// See [`State::sayings`].
+    sayings: Sayings,
     /// See [`Stretch::summary_at`].
     summary: Option<usize>,
     /// How many outputs were cleared, and what went out with them or alone.
@@ -226,15 +276,18 @@ impl Material {
 
     /// See [`cut`].
     fn cut(&mut self, room: u64) {
-        self.change(|history| *history = cut(std::mem::take(history), room));
+        let sayings = self.sayings.clone();
+        self.change(|history| *history = cut(std::mem::take(history), &sayings, room));
     }
 
     /// Changes messages, but none of their places.
     fn change<T>(&mut self, change: impl FnOnce(&mut Vec<Arc<Message>>) -> T) -> T {
         let places = self.places_against();
+        let sayings = self.sayings.in_history(&self.history);
         let result = change(&mut self.history);
         let against = places.into_iter().map(|place| self.history[place].clone());
         self.against = against.collect();
+        self.sayings = Sayings::new(&self.history, &sayings);
         result
     }
 }
@@ -246,10 +299,12 @@ fn accepted(state: &State) -> Material {
     let summary = state.stretch.as_ref().and_then(|head| head.summary);
     let against = state.against.iter().filter_map(|place| history.get(*place));
     let against = against.cloned().collect();
+    let sayings = Sayings::new(history, &state.sayings);
     let Some(refused) = state.refused() else {
         return Material {
             history: history.clone(),
             against,
+            sayings,
             summary,
             cleared: 0,
             others: Others::default(),
@@ -282,6 +337,7 @@ fn accepted(state: &State) -> Material {
     Material {
         history: kept,
         against,
+        sayings,
         summary: summary.filter(|at| *at < refused.messages.start),
         cleared,
         others,
@@ -303,10 +359,21 @@ fn compact(state: &State) -> Material {
     material
 }
 
-fn shrink(state: &State, setup: &Setup, size_of: &SizeOf, now: Timestamp) -> Plan {
+fn shrink(
+    state: &State,
+    setup: &Setup,
+    size_of: &SizeOf,
+    telling: Option<&Telling>,
+    now: Timestamp,
+) -> Plan {
     let sizes = Sizes::new(state, setup);
     if state.carried.trouble.too_long >= DESPERATE {
-        let stretch = summarised(state, setup, size_of, now, None, None);
+        let (written, usage) = match telling {
+            // What it has used is already saved.
+            Some(telling) => (Written::Some(&telling.summary), Some(Usage::default())),
+            None => (Written::Nothing, None),
+        };
+        let stretch = summarised(state, setup, size_of, now, written, usage);
         return Plan::Start(Box::new(stretch));
     }
     let mut material = compact(state);
@@ -317,7 +384,7 @@ fn shrink(state: &State, setup: &Setup, size_of: &SizeOf, now: Timestamp) -> Pla
     let is_enough = sizes.fixed + old_size + tokens(recent) <= sizes.target();
     // Without anything old, a summary would only repeat what's there anyway.
     if !is_enough && old_size > sizes.whole / 20 {
-        return Plan::Summarise(to_summarise(state, now, &sizes, &material));
+        return to_summarise(state, now, &sizes, &material, telling);
     }
     // Every message is still in its place, and so is an older summary.
     material.history = [&cleared, recent].concat();
@@ -350,35 +417,41 @@ pub(super) fn summarised(
     setup: &Setup,
     size_of: &SizeOf,
     now: Timestamp,
-    summary: Option<&str>,
+    written: Written,
     usage: Option<Usage>,
 ) -> Stretch {
     let sizes = Sizes::new(state, setup);
     let mut material = compact(state);
     let before = material.summary.map(|at| material.history.remove(at));
-    let (old, recent) = material.history.split_at(sizes.recent(&material.history));
+    let start = sizes.recent(&material.history);
+    if state.carried.trouble.too_long >= DESPERATE {
+        material.change(|history| {
+            for message in &mut history[start..] {
+                *message = replace(message, words::cleared);
+            }
+        });
+    }
+    let (old, recent) = material.history.split_at(start);
     let mut recent = recent.to_vec();
     keep_question(old, &mut recent);
-    if state.carried.trouble.too_long >= DESPERATE {
-        for message in &mut recent {
-            *message = replace(message, words::cleared);
-        }
-    }
 
-    let said = Said::in_history(old, &material.against, words::cleared);
+    let said = Said::in_history(old, &material.against, &material.sayings, words::cleared);
     let has_newer = recent.iter().any(|message| is_prompt(message));
     let older = Older::new(!said.is_empty(), has_newer);
-    let summary = match (summary, before) {
-        (None, Some(before)) => without_the_rest(before),
-        _ => {
-            let text = summary.unwrap_or(words::NO_SUMMARY);
-            let text = words::summary(text, older, &state.carried.background);
-            Arc::new(Message::User(words::note(text)))
-        }
+    let summary = |text: &str| {
+        let text = words::summary(text, older, &state.carried.background);
+        Arc::new(Message::User(words::note(text)))
+    };
+    let summary = match (written, before) {
+        (Written::All(text), _) => summary(text),
+        (Written::Some(text), _) => without_the_rest(summary(text)),
+        (Written::Nothing, Some(before)) => without_the_rest(before),
+        (Written::Nothing, None) => summary(words::NO_SUMMARY),
     };
     let others = message_tokens(&summary) + tokens(&recent);
     let free = sizes.room().saturating_sub(others);
-    let mut history = said.fit_into_stretch(sizes.whole, free).into_history();
+    let said = said.fit_into_stretch(sizes.whole, free);
+    let mut history = said.into_history(&mut material.sayings);
     material.summary = Some(history.len());
     history.push(summary);
     history.extend(recent);
@@ -428,6 +501,7 @@ fn stretch(
         trust: setup.trust.clone(),
         tools: setup.tools.clone(),
         against: material.places_against(),
+        sayings: material.sayings.in_history(&material.history),
         history: material.history,
         cleared: material.cleared,
         cleared_images: material.others.images,
@@ -853,34 +927,52 @@ fn to_summarise(
     now: Timestamp,
     sizes: &Sizes,
     material: &Material,
-) -> Vec<Arc<Message>> {
+    telling: Option<&Telling>,
+) -> Plan {
     let (model, trouble) = (&state.carried.model, &state.carried.trouble);
     let was_too_much = trouble.too_long > 0 || trouble.too_large > 0;
     let is_accepted = !was_too_much && state.refused().is_none();
     let is_cached = !is_forgotten(state, now, cache_minutes(state));
     let last = state.measured.as_ref();
-    let last = last.filter(|_| is_accepted && is_cached);
+    let last = last.filter(|_| is_accepted && is_cached && telling.is_none());
     if let Some(last) = last.filter(|last| model.can_repeat(last)) {
         let mut history = state.history[..last.sent].to_vec();
         history.push(Arc::new(Message::User(words::note(words::SUMMARISE))));
-        return history;
+        return Plan::Summarise(history, None);
     }
     // Anything else costs the full price, and it has to fit. So it's only told what has happened.
     let room = sizes.told.saturating_sub(sizes.fixed);
-    let told = retell(&material.history, &material.against, material.summary, room);
-    let text = words::summarise_told(&told);
-    vec![Arc::new(Message::User(words::note(text)))]
+    let story = Story {
+        history: &material.history,
+        against: &material.against,
+        sayings: &material.sayings,
+        summary: material.summary,
+        told: telling.map(|telling| Beginning {
+            summary: &telling.summary,
+            until: telling.until,
+            requests: telling.requests,
+        }),
+    };
+    let Told { text, until } = retell(&story, room);
+    let text = words::summarise_told(&text, telling.is_some(), until.is_some());
+    let history = vec![Arc::new(Message::User(words::note(text)))];
+    Plan::Summarise(history, until)
 }
 
 /// Cuts the longest texts until everything fits, or until nothing long is left. What the model
 /// has written itself stays.
-pub(super) fn cut(mut history: Vec<Arc<Message>>, room: u64) -> Vec<Arc<Message>> {
+pub(super) fn cut(
+    mut history: Vec<Arc<Message>>,
+    sayings: &Sayings,
+    room: u64,
+) -> Vec<Arc<Message>> {
     let longest = usize::try_from(room.saturating_mul(2)).unwrap_or(usize::MAX);
     // Even if there's no room at all, for example because the system prompt is huge, this helps.
     let mut longest = longest.max(SHORTEST_CUT);
     let ends = Ends::of_calls(&history);
+    let of_user: Vec<_> = history.iter().map(|it| sayings.how_to_read(it)).collect();
     while tokens(&history) > room && longest >= SHORTEST_CUT {
-        for message in &mut history {
+        for (message, of_user) in history.iter_mut().zip(&of_user) {
             let parts = match &**message {
                 Message::User(message) => &message.parts,
                 Message::ToolResult(result) => &result.parts,
@@ -890,13 +982,15 @@ pub(super) fn cut(mut history: Vec<Arc<Message>>, room: u64) -> Vec<Arc<Message>
             if !parts.iter().any(too_long) {
                 continue;
             }
-            match Arc::make_mut(message) {
-                Message::User(UserMessage { parts, .. }) => cut_parts(parts, longest, None),
+            let how = match &**message {
                 Message::ToolResult(result) => {
                     let id = result.execution.map(|id| ends.of(id));
-                    cut_parts(&mut result.parts, longest, id.as_deref());
+                    id.map(|id| words::see_output(&id))
                 }
-                Message::Assistant(_) => {}
+                _ => of_user.clone(),
+            };
+            if let Some(parts) = Arc::make_mut(message).parts_mut() {
+                cut_parts(parts, longest, how.as_deref());
             }
         }
         longest /= 2;
@@ -904,11 +998,12 @@ pub(super) fn cut(mut history: Vec<Arc<Message>>, room: u64) -> Vec<Arc<Message>
     history
 }
 
-fn cut_parts(parts: &mut [Part], longest: usize, id: Option<&str>) {
+/// `how` says how to see all of it.
+pub(super) fn cut_parts(parts: &mut [Part], longest: usize, how: Option<&str>) {
     for part in parts {
         let Part::Text(text) = part else { continue };
         if text.len() > longest {
-            *text = without_middle(text, longest, id);
+            *text = without_middle(text, longest / 2, longest / 2, how);
         }
     }
 }
@@ -917,15 +1012,18 @@ fn cut_parts(parts: &mut [Part], longest: usize, id: Option<&str>) {
 pub(super) fn shorten(text: &str, longest: usize) -> String {
     match text.len() <= longest {
         true => text.to_owned(),
-        false => without_middle(text, longest, None),
+        false => without_middle(text, longest / 2, longest / 2, None),
     }
 }
 
-/// `id` is the call that has returned it.
-fn without_middle(text: &str, longest: usize, id: Option<&str>) -> String {
-    let start = text.floor_char_boundary(longest / 2);
-    let end = text.ceil_char_boundary(text.len() - longest / 2);
-    let note = words::left_out(end - start, id);
+/// Leaves so many bytes at the start of a text and at its end. `how` says how to see all of it.
+pub(super) fn without_middle(text: &str, start: usize, end: usize, how: Option<&str>) -> String {
+    let start = text.floor_char_boundary(start);
+    let end = text.ceil_char_boundary(text.len() - end);
+    // It may have been cut before.
+    let known = words::find_left_out(&text[start..end]);
+    let known = known.map_or(0, |(note, bytes)| bytes.saturating_sub(note.len()));
+    let note = words::left_out(end - start + known, how);
     format!("{}{note}{}", &text[..start], &text[end..])
 }
 

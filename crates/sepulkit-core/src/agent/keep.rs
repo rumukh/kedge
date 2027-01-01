@@ -117,6 +117,6 @@ pub(super) fn due(
     let is_short = state.stretch.as_ref()?.short_cache;
     let is_long = is_short || context::size(state) >= setup.limits.kept_from;
     // Otherwise, the next request has another beginning.
-    let plans = || context::plan(state, setup, trust, size_of, now);
+    let plans = || context::plan(state, setup, trust, size_of, None, now);
     (is_long && matches!(plans(), Plan::Ask)).then_some(due)
 }

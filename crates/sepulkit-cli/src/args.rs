@@ -153,6 +153,11 @@ See one of your calls again and what it has returned, also if it isn't in your c
   sepulkit image 5c3c1f0a           saves an image, and prints where. Then read that file. This is
                                     the ID of the image, or of the call that has returned it
 
+Read again what the user has told you, also if it isn't in your conversation any more:
+  sepulkit said                     lists all of it, one per line, the latest last
+  sepulkit said 3fa2c1ab            prints this one word for word. With 3fa2c1ab..7be01d22, it's all
+                                    from one to another
+
 Look up how something was done or decided before. This finds it in all sessions of the user, also in
 those of GitHub Copilot:
   sepulkit find 'release notes'     lists where somebody has said both words in the same prompt or
@@ -348,6 +353,18 @@ pub enum Command {
         /// so it can go into a file. Everything else is JSON.
         #[arg(long = "call", conflicts_with = "list")]
         only_call: bool,
+    },
+    /// Print everything that somebody has told the agent, word for word.
+    ///
+    /// That's every prompt as the agent got it, and what you've said when you didn't allow a call. A long
+    /// conversation has no room for all of that, so agents can use this to read the rest. For what was said
+    /// in other sessions, there's `sepulkit find`.
+    Said {
+        #[arg(help = session_help!("Not needed for an agent's own session. "))]
+        session: Option<String>,
+        /// The ID of a turn, or its end. `FIRST..LAST` is from one to another. Without it, this lists all, with
+        /// a line for each.
+        turns: Option<String>,
     },
     /// Show what the agent has changed, and what was checked since then.
     ///
@@ -1356,6 +1373,8 @@ mod tests {
                 "output",
                 "output",
                 "image",
+                "said",
+                "said",
                 "find",
                 "saved",
                 "saved",

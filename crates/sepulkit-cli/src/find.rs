@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use tokio::time::sleep;
 
 use crate::{
+    calls::in_command,
     link::{Link, Result, Talk, is_word},
     once::{line, print_json},
     screen::{Script, note},
@@ -64,10 +65,15 @@ pub async fn run(
         Some(_) => combine(&list, found.sessions, None),
         None => combine(&list, found.sessions, Some(&words)),
     };
+    // In how many places it's in the agent's own session, and which one that is.
+    let mut own_places = None;
     if within.is_none() {
-        // It knows that already, and its own prompt would always come first.
+        // It knows most of that already, and its own prompt would always come first.
         let own = work::own_talk(link).await?;
-        hits.retain(|hit| own.as_ref() != Some(&hit.talk));
+        let is_own = |hit: &Hit| own.as_ref() == Some(&hit.talk);
+        let place = hits.iter().position(is_own);
+        let hit = place.map(|place| hits.remove(place));
+        own_places = hit.map(|hit| (hit.count, hit.talk));
         let rest = hits.len().saturating_sub(limit as usize);
         hits.truncate(limit as usize);
         more += u32::try_from(rest).unwrap_or(u32::MAX);
@@ -89,7 +95,17 @@ pub async fn run(
         describe(&program, hit).iter().for_each(|it| line(it));
     }
     if hits.is_empty() {
-        Script.note("Nobody has said all of that in the same prompt or answer.");
+        let others = own_places.as_ref().map_or("", |_| " in another session");
+        Script.note(&format!(
+            "Nobody has said all of that in the same prompt or answer{others}."
+        ));
+    }
+    // One of them is what the user has just asked.
+    if let Some((places @ 2.., own)) = own_places {
+        let (places, own) = (count(places, "place", "places"), in_command(&own));
+        Script.note(&format!(
+            "In your own session, it's in {places}. `--in {own}` shows them."
+        ));
     }
     if more > 0 {
         let others = count(more, "other session", "other sessions");

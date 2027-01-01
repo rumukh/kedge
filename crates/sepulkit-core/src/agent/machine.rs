@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use super::{
     ContextUse, Setup, Status, Trust, bytes,
-    context::{self, Plan},
+    context::{self, Plan, Telling, Whole, Written},
     ids::{Ids, time_of},
     input::{
         BackgroundEnd, Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Stopped, Taken,
@@ -89,6 +89,8 @@ struct Live {
     allows_all: Option<Option<GrantId>>,
     refreshing: Option<Refreshing>,
     asking: Option<Asking>,
+    /// What a model has written about the beginning of the conversation. If that gets lost, it writes it again.
+    telling: Option<Telling>,
     /// Models whose server doesn't take back a reply that has made way. So theirs always come to their
     /// end.
     whole: HashSet<String>,
@@ -141,7 +143,8 @@ struct Asking {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Purpose {
     Reply,
-    Summary,
+    /// If there's a place, it's only about what comes before that.
+    Summary(Option<usize>),
 }
 
 #[derive(Debug)]
@@ -1090,7 +1093,12 @@ impl Agent {
                         self.try_without_refused(fx, turn, asking.draft, reply.usage);
                     }
                     Purpose::Reply => self.take_whole_reply(fx, turn, asking.draft, *reply),
-                    Purpose::Summary => self.take_summary(fx, turn, &reply),
+                    Purpose::Summary(until) => {
+                        // The user may have chosen another one in the meantime.
+                        let until =
+                            until.map(|until| (until, Whole::of(&self.state, &asking.model)));
+                        self.take_summary(fx, turn, &reply, until);
+                    }
                 }
             }
             piece if asking.purpose == Purpose::Reply => {
@@ -1345,17 +1353,52 @@ impl Agent {
             .collect()
     }
 
-    fn take_summary(&mut self, fx: &mut Effects, turn: PromptId, reply: &AssistantMessage) {
+    /// See [`Purpose::Summary`] for `until`. That's a place in the history that the model got.
+    fn take_summary(
+        &mut self,
+        fx: &mut Effects,
+        turn: PromptId,
+        reply: &AssistantMessage,
+        until: Option<(usize, Whole)>,
+    ) {
         let texts = reply.parts.iter().filter_map(|part| match part {
             AssistantPart::Text(text) => Some(text.trim()),
             _ => None,
         });
         let text = texts.collect::<Vec<_>>().join("\n");
         let is_summary = !text.is_empty() && reply.stop != StopReason::Refusal;
-        let text = is_summary.then_some(text.as_str());
-        let usage = Some(reply.usage.unwrap_or_default());
-        let size_of = &*self.live.sizes.0;
-        let stretch = context::summarised(&self.state, &self.setup, size_of, fx.now, text, usage);
+        let text = is_summary.then_some(text);
+        let before = self.live.telling.take();
+        if let (Some(summary), Some((until, history))) = (&text, until) {
+            // If that was about another one, this has started over.
+            let before = before.filter(|before| before.history == history);
+            self.live.telling = Some(Telling {
+                history,
+                until,
+                summary: summary.clone(),
+                requests: before.map_or(0, |before| before.requests) + 1,
+            });
+            if let Some(usage) = reply.usage {
+                // The rest may never come, because the user stops it or the host dies.
+                let record = Record::Spent {
+                    call: None,
+                    turn: None,
+                    model: reply.model.clone(),
+                    usage,
+                };
+                self.save(fx, record);
+                self.show_usage(fx, turn);
+            }
+            return;
+        }
+        let usage = reply.usage.unwrap_or_default();
+        let written = match (&text, &before) {
+            (Some(text), _) => Written::All(text),
+            (None, Some(before)) => Written::Some(&before.summary),
+            (None, None) => Written::Nothing,
+        };
+        let (state, setup, size_of) = (&self.state, &self.setup, &*self.live.sizes.0);
+        let stretch = context::summarised(state, setup, size_of, fx.now, written, Some(usage));
         self.start_stretch(fx, turn, stretch);
         self.show_usage(fx, turn);
     }
@@ -2193,7 +2236,7 @@ impl Agent {
         let running = self.live.asking.as_ref();
         let turn = match self.state.stretch.as_ref()?.short_cache {
             // After a summary, nothing of the conversation is in the cache anyway.
-            true if running.is_some_and(|it| it.purpose == Purpose::Summary) => return None,
+            true if running.is_some_and(|it| it.purpose != Purpose::Reply) => return None,
             true => Some(self.at_work()?),
             false if !self.live.keeps_cache || running.is_some() => return None,
             false => None,
@@ -2237,12 +2280,13 @@ impl Agent {
         }
 
         let (trust, size_of) = (self.trust_before(), &*self.live.sizes.0);
-        let plan = context::plan(&self.state, &self.setup, trust, size_of, fx.now);
+        let telling = self.live.telling.as_ref();
+        let plan = context::plan(&self.state, &self.setup, trust, size_of, telling, fx.now);
         let (purpose, history) = match plan {
             Plan::Ask => (Purpose::Reply, self.state.history.clone()),
-            Plan::Summarise(history) => {
+            Plan::Summarise(history, until) => {
                 fx.events.push(Event::Summarising { turn });
-                (Purpose::Summary, history)
+                (Purpose::Summary(until), history)
             }
             Plan::Start(stretch) => {
                 self.start_stretch(fx, turn, *stretch);
@@ -2277,7 +2321,7 @@ impl Agent {
             model: model.model.clone(),
             effort: model.effort.clone(),
         };
-        if purpose == Purpose::Summary && history.len() == 1 {
+        if purpose != Purpose::Reply && history.len() == 1 {
             // The model is only told what has happened, so that's a conversation of its own.
             return vec![now];
         }
@@ -2287,7 +2331,7 @@ impl Agent {
             self.save(fx, Record::Asked { model, effort });
         }
         let mut whom = self.state.whom.clone();
-        if purpose == Purpose::Summary {
+        if purpose != Purpose::Reply {
             // It has what the last request had, but not the reply, and then the instruction.
             let instruction = history.len() - 1;
             for asked in &mut whom {
@@ -2355,6 +2399,7 @@ impl Agent {
     }
 
     fn start_stretch(&mut self, fx: &mut Effects, turn: PromptId, stretch: Stretch) {
+        self.live.telling = None;
         let item = Item::fresh_stretch(&stretch);
         self.save(fx, Record::StretchStarted(Box::new(stretch)));
         let event = item.map(|item| Event::ItemAdded { turn, item });
