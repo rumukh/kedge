@@ -200,7 +200,7 @@ async fn a_missing_file_can_be_close_by() {
         "scratch/both",
         "temp/both",
         "temp/OWN",
-        "temp/shots/OWN",
+        "temp/shots/deep-OWN",
     ] {
         fs::create_dir_all(at(file).parent().unwrap()).unwrap();
         fs::write(at(file), "text").unwrap();
@@ -220,7 +220,10 @@ async fn a_missing_file_can_be_close_by() {
         (at("b"), &["scratch/b"]),
         ("both".into(), &["scratch/both", "temp/both"]),
         (usual.join(own), &["temp/OWN"]),
-        (usual.join("shots").join(own), &["temp/shots/OWN"]),
+        (
+            usual.join("shots").join(format!("deep-{own}")),
+            &["temp/shots/deep-OWN"],
+        ),
         ("none".into(), &[]),
     ];
     for (path, expected) in steps {
