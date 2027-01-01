@@ -46,8 +46,8 @@ pub const NO_KEYRING: &str = "This computer has no keyring for the token. Sepulk
 
 pub const DONE: u8 = 0;
 pub const NEEDS_APPROVAL: u8 = 3;
-const FAILED: u8 = 4;
-const STOPPED: u8 = 5;
+pub const FAILED: u8 = 4;
+pub const STOPPED: u8 = 5;
 pub const WAITING: u8 = 6;
 pub const INTERRUPTED: u8 = 130;
 
