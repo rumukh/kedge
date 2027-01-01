@@ -1419,7 +1419,7 @@ impl<D: Disk> World<D> {
                     id,
                     message: UserMessage {
                         author: match delivery {
-                            Delivery::Note => Author::Sepulkit,
+                            Delivery::Note | Delivery::Wake => Author::Sepulkit,
                             _ => Author::User,
                         },
                         parts: {
