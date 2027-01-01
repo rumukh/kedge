@@ -129,7 +129,8 @@ See again what one of your calls has returned, also if it isn't in your conversa
   sepulkit output                   lists your calls and their IDs, one per line, the latest first
   sepulkit output | rg 'npm test'   lists only those with this in their title
   sepulkit output 2b68b7            prints what this one has returned, as it was then
-  sepulkit image 5c3c1f0a           saves this image, and prints where. Then read that file
+  sepulkit image 5c3c1f0a           saves an image, and prints where. Then read that file. This is
+                                    the ID of the image, or of the call that has returned it
 
 Get back what a command has deleted or replaced. If it says that Sepulkit has saved something, you can
 have that for 14 days, also in later sessions:
@@ -295,7 +296,8 @@ pub enum Command {
     /// Save an image of a session as a file, and print where it is.
     ///
     /// Agents can use this for an image that isn't in their conversation any more. `sepulkit image ID` is
-    /// enough for one of their own session, and it's saved in the folder for temporary files.
+    /// enough for one of their own session, with the ID of the image or of the call that has returned it.
+    /// It's saved in the folder for temporary files.
     Image {
         #[arg(help = session_help!("Not needed for an agent's own session. "))]
         session: String,
