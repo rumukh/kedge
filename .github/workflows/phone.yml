@@ -106,12 +106,15 @@ jobs:
         run: |
           (cd android && ./gradlew --console=plain -Pabis=x86_64 :app:assembleRelease)
           cargo test -p sepulkit-tests --test all --locked --no-run
+      # It takes ten minutes. If something hangs, the tests notice that themselves and say where. Without
+      # `--no-capture`, they'd only say it after the last one.
       - name: Use the app
+        timeout-minutes: 30
         env:
           SEPULKIT_PHONE: emulator-5554
         run: |
           "$ANDROID_HOME/platform-tools/adb" -s emulator-5554 install android/app/build/outputs/apk/release/app-release.apk
-          cargo test -p sepulkit-tests --test all --locked -- --ignored --test-threads=1 android::
+          cargo test -p sepulkit-tests --test all --locked -- --ignored --no-capture --test-threads=1 android::
       - name: What the phone says about it
         if: failure()
         run: |
