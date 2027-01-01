@@ -6780,6 +6780,7 @@ dependencies = [
  "rustix",
  "rustyline",
  "semver",
+ "sepulkit-contain",
  "sepulkit-link",
  "sepulkit-supervisor",
  "sepulkit-text",

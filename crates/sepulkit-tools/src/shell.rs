@@ -20,6 +20,7 @@ use std::{
 
 use async_trait::async_trait;
 use sepulkit_core::{
+    blob::Blobs,
     id::{PromptId, SessionId},
     message::Part,
     tool::{
@@ -32,8 +33,8 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::{
-    AGENT_MARK, AutomationCall, CALL_MARK, KnownAutomations, SESSION_MARK, WORK_MARK, WorkCall,
-    ZONE_MARK, arguments, call_check, failure,
+    AGENT_MARK, AutomationCall, CALL_MARK, IMAGES_MARK, KnownAutomations, SERVER_MARK,
+    SESSION_MARK, WORK_MARK, WorkCall, ZONE_MARK, arguments, call_check, failure,
     irreversible::{Found, Situation, Start, in_time, project, read_settings, why_ask},
     paths,
     process::{self, End, Finished, Limit, Paused, Stop, Variables, Watch},
@@ -41,6 +42,7 @@ use crate::{
 };
 
 mod commands;
+mod folders;
 mod meaning;
 mod ongoing;
 mod output;
@@ -371,6 +373,7 @@ impl Tool for Shell {
             call.limit,
             Output::new(file, Arc::clone(&context.live_output)),
             self.own_programs.folders(),
+            self.ongoing.folder_of(context.execution),
         );
         let command = match command {
             Ok(command) => Arc::new(command),
@@ -387,12 +390,24 @@ impl Tool for Shell {
             let own_programs = self.own_programs.clone();
             let command = Arc::clone(&command);
             let instructions = Arc::clone(&context.instructions);
+            let blobs = Arc::clone(&context.blobs);
             // A thread of its own can wait for the process, its output and its time limit all at
             // once, and it keeps the time limit even if everything else is busy.
             thread::Builder::new().name("shell".into()).spawn(move || {
-                let run = || call.run(&interpreter, &own_programs, &command, &*instructions);
+                let run = || {
+                    call.run(
+                        &interpreter,
+                        &own_programs,
+                        &command,
+                        &*instructions,
+                        &*blobs,
+                    )
+                };
                 let ended = panic::catch_unwind(AssertUnwindSafe(run));
                 let ended = ended.unwrap_or_else(|_| Some((command.is_over(), failure(CRASHED))));
+                if ended.is_some() {
+                    command.remove_folder();
+                }
                 match ended {
                     Some((true, outcome)) => command.has_ended(outcome),
                     Some((false, outcome)) => drop(sender.send(outcome)),
@@ -714,6 +729,7 @@ impl Call {
         own_programs: &OwnPrograms,
         command: &Watched,
         instructions: &FindInstructions,
+        blobs: &dyn Blobs,
     ) -> Option<(bool, ToolOutcome)> {
         let mut variables = self.state.variables.clone();
         own_programs.add_to_changes(&mut variables);
@@ -723,6 +739,13 @@ impl Call {
         variables.insert(ZONE_MARK.into(), self.time_zone.clone());
         variables.insert(WORK_MARK.into(), self.work.map(|work| work.to_string()));
         variables.insert(CALL_MARK.into(), Some(command.call.to_string()));
+        let is_server = self.background == Some(Background::Server);
+        let text = |path: PathBuf| path.into_os_string().into_string().ok();
+        let own_folder = command.folder();
+        let for_server = own_folder.filter(|_| is_server).map(Path::to_owned);
+        variables.insert(SERVER_MARK.into(), for_server.and_then(text));
+        let for_images = own_folder.map(folders::list_of_images);
+        variables.insert(IMAGES_MARK.into(), for_images.and_then(text));
         let knows_other = Cell::new(self.state.knows_other);
         let shell_command = Command {
             text: &self.command,
@@ -756,6 +779,10 @@ impl Call {
                 let mut places = places::named(&self.command, &[self.folder(), &now]);
                 places.push(now);
                 outcome.instructions = instructions(&places);
+                let images = command
+                    .folder()
+                    .map(|folder| folders::images(folder, blobs));
+                outcome.parts.extend(images.unwrap_or_default());
                 outcome
             }
         };
@@ -864,6 +891,7 @@ fn go_on(command: Arc<Watched>, paused: Paused) {
             let ended = AssertUnwindSafe(|| look_after(&command, paused));
             let ended = panic::catch_unwind(ended).unwrap_or_else(|_| Some(failure(CRASHED)));
             if let Some(outcome) = ended {
+                command.remove_folder();
                 command.has_ended(outcome);
             }
         })

@@ -8,11 +8,13 @@ mod allow_all;
 mod args;
 mod automations;
 mod autostart;
+mod browser;
 mod calls;
 mod choices;
 #[cfg(windows)]
 mod console;
 mod devices;
+mod download;
 mod editor;
 mod extensions;
 mod handover;
@@ -129,6 +131,7 @@ async fn run(arguments: Arguments) -> Result<u8> {
         Some(Command::Web { all, what }) => {
             return web::run(on, &what, all, json).await.map(|()| once::DONE);
         }
+        Some(Command::Browser { what }) => return browser::run(on, &what, json).await,
         _ => {}
     }
     let is_talk = matches!(arguments.command, None | Some(Command::Open { .. }));

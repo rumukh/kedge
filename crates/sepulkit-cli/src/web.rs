@@ -15,11 +15,13 @@ use url::Url;
 mod markdown;
 mod network;
 mod page;
+pub use markdown::{one_line, visible};
 
 use crate::{
     link::{Link, Result, program},
     once::{line, print_json},
     screen::{note, print},
+    work::is_agent,
 };
 
 /// `what` is a question or an address. `all` also prints what's around the text of a page.
@@ -101,6 +103,10 @@ fn show_page(asked: &str, page: &Page, json: bool) {
     print(&format!("{}{end}", page.text));
     if let Some(missing) = &page.missing {
         note(&format!("That's not all: {missing}."));
+    }
+    // Otherwise, some believe that they've tried out an app.
+    if is_agent() {
+        note("This is only its text. Nobody has looked at the page or tried it.");
     }
 }
 

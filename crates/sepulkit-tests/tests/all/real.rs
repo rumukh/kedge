@@ -832,7 +832,8 @@ fn an_agent_looks_something_up_on_the_web() {
     let text = prompt("Open it", &[open, say("There's a clock.")]);
     let answer = real.fine(&["prompt", "web", &text]);
     assert_eq!(answer, "There's a clock.\n\n");
-    let page = "# News\n\nThere's a **clock** now.\nExit code: 0";
+    let page = "# News\n\nThere's a **clock** now.\n\
+                This is only its text. Nobody has looked at the page or tried it.\nExit code: 0";
     assert_eq!(real.results().last().unwrap(), page);
 }
 

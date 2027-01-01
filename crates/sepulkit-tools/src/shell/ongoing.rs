@@ -12,9 +12,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     future, io, mem,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -33,7 +33,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::output::{self, Collected, Output, RECENT};
+use super::{
+    folders::{self, STARTING},
+    output::{self, Collected, Output, RECENT},
+};
 use crate::process::{Limit, Packed, Paused, Stop, Thing, ThingRef, Watch};
 
 /// How many of them a session can have. The user sees all of them, and each one takes memory.
@@ -42,6 +45,9 @@ const MOST: usize = 10;
 /// How long a call waits for a command that should go on in the background. If a server can't start,
 /// it has said so by then.
 const FIRST_LOOK: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
+/// The same for a server that says when it's ready. A browser needs its time on a computer that's busy.
+const LONGEST_FIRST_LOOK: Duration = Duration::from_secs(60);
 
 /// How long it waits for any other command when nobody can wait any longer. Most commands end by
 /// themselves in that time.
@@ -60,6 +66,8 @@ struct All {
     commands: Mutex<BTreeMap<ExecutionId, Arc<Watched>>>,
     /// See [`FIRST_LOOK`]. In milliseconds.
     first_look: AtomicU64,
+    /// Where commands can have folders of their own.
+    folders: OnceLock<PathBuf>,
 }
 
 impl Default for All {
@@ -67,6 +75,7 @@ impl Default for All {
         Self {
             commands: Mutex::default(),
             first_look: AtomicU64::new(FIRST_LOOK.as_millis() as u64),
+            folders: OnceLock::new(),
         }
     }
 }
@@ -106,6 +115,20 @@ impl Ongoing {
     pub fn look_after(&self, time: Duration) {
         let time = time.as_millis() as u64;
         self.0.first_look.store(time, Ordering::Relaxed);
+    }
+
+    /// From now on, each command can have a [folder of its own](folders) in this one. Returns what removes
+    /// those of commands that are gone. That can take a while.
+    pub fn give_folders(&self, all: PathBuf) -> impl FnOnce() + Send + 'static {
+        let known = self.all();
+        let known = known.values().filter_map(|command| command.folder.clone());
+        let left = folders::left_in(&all, &known.collect::<Vec<_>>());
+        let _ = self.0.folders.set(all);
+        move || left.iter().for_each(|folder| folders::remove(folder))
+    }
+
+    pub(super) fn folder_of(&self, call: ExecutionId) -> Option<PathBuf> {
+        Some(folders::of(self.0.folders.get()?, call))
     }
 
     pub(super) fn first_look(&self) -> Duration {
@@ -409,6 +432,9 @@ struct Package {
     /// See [`Ongoing::remember`].
     #[serde(default)]
     remembered: Value,
+    /// See [`Ongoing::give_folders`].
+    #[serde(default)]
+    folder: Option<PathBuf>,
 }
 
 /// A command, from its start to its end.
@@ -433,6 +459,8 @@ pub(super) struct Watched {
     programs: Vec<PathBuf>,
     /// See [`Ongoing::remember`].
     remembered: Mutex<Value>,
+    /// See [`Ongoing::give_folders`]. It's only there if the command has made it.
+    folder: Option<PathBuf>,
 }
 
 const UNKNOWN: u64 = u64::MAX;
@@ -458,6 +486,7 @@ impl Watched {
         limit: Option<Duration>,
         output: Output,
         programs: Vec<PathBuf>,
+        folder: Option<PathBuf>,
     ) -> io::Result<Self> {
         Ok(Self {
             call,
@@ -474,6 +503,7 @@ impl Watched {
             used: AtomicU64::new(UNKNOWN),
             programs,
             remembered: Mutex::default(),
+            folder,
         })
     }
 
@@ -489,6 +519,7 @@ impl Watched {
             used: self.used(),
             programs: self.programs.clone(),
             remembered: self.remembered().clone(),
+            folder: self.folder.clone(),
         }
     }
 
@@ -504,6 +535,7 @@ impl Watched {
             used,
             programs,
             remembered,
+            folder,
         } = package;
         let now = Instant::now();
         let output = Output::unpack(output);
@@ -512,7 +544,7 @@ impl Watched {
             phase: Mutex::new(Phase::LetGo),
             has_begun: watch::Sender::new(true),
             remembered: Mutex::new(remembered),
-            ..Self::new(call, session, command, limit, output, programs)?
+            ..Self::new(call, session, command, limit, output, programs, folder)?
         };
         // It takes a moment until somebody measures that again.
         used.into_iter().for_each(|used| command.has_used(used));
@@ -539,6 +571,17 @@ impl Watched {
     fn remembered(&self) -> MutexGuard<'_, Value> {
         let remembered = self.remembered.lock();
         remembered.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
+    }
+
+    /// It has ended, and so has everything that it has started. Blocks.
+    pub fn remove_folder(&self) {
+        if let Some(folder) = &self.folder {
+            folders::remove(folder);
+        }
     }
 
     /// How long ago it was started.
@@ -602,7 +645,10 @@ impl Watched {
             };
             let mut begun = self.has_begun.subscribe();
             let _ = begun.wait_for(|has_begun| *has_begun).await;
-            sleep(first_look).await;
+            match kind {
+                Background::Server => self.first_look_at_server(first_look).await,
+                Background::Task => sleep(first_look).await,
+            }
             kind
         };
         let when_told = async {
@@ -613,6 +659,34 @@ impl Watched {
         tokio::select! {
             kind = after_a_look => kind,
             kind = when_told => kind,
+        }
+    }
+
+    /// Until it's ready, if it can say that. Nobody knows about all others, so they only get their time.
+    async fn first_look_at_server(&self, first_look: Duration) {
+        const PAUSE: Duration = Duration::from_millis(50);
+        let start = tokio::time::Instant::now();
+        let starting = self.folder.as_ref().map(|folder| folder.join(STARTING));
+        let mut was_starting = false;
+        loop {
+            let is_starting = match &starting {
+                Some(starting) => tokio::fs::try_exists(starting).await.unwrap_or(false),
+                None => false,
+            };
+            let is_ready = was_starting && !is_starting;
+            let longest = match is_starting {
+                true => LONGEST_FIRST_LOOK,
+                false => first_look,
+            };
+            if is_ready {
+                // What it has printed just before that may still be on its way.
+                return sleep(4 * PAUSE).await;
+            }
+            if start.elapsed() >= longest {
+                return;
+            }
+            was_starting = is_starting;
+            sleep(PAUSE).await;
         }
     }
 
@@ -649,6 +723,49 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// All others only get the usual time, because nobody knows about them.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_starts_gets_more_time() {
+        let folder = tempfile::tempdir().unwrap();
+        let starting = folder.path().join(STARTING);
+        let output = Output::new(folder.path().join("1.txt"), Arc::new(|_| {}));
+        let command = Watched::new(
+            ExecutionId::new(),
+            SessionId::new(),
+            "serve".into(),
+            None,
+            output,
+            Vec::new(),
+            Some(folder.path().into()),
+        );
+        let command = command.unwrap();
+        let usual = Duration::from_secs(5);
+        let look = async |starts_at: Option<u64>, ready_at: Option<u64>| {
+            let change = async {
+                if let Some(at) = starts_at {
+                    sleep(Duration::from_secs(at)).await;
+                    fs::write(&starting, "").unwrap();
+                }
+                if let Some(at) = ready_at {
+                    sleep(Duration::from_secs(at)).await;
+                    fs::remove_file(&starting).unwrap();
+                }
+            };
+            let begun = tokio::time::Instant::now();
+            let looked = async {
+                command.first_look_at_server(usual).await;
+                begun.elapsed().as_secs()
+            };
+            let (looked, ()) = tokio::join!(looked, change);
+            let _ = fs::remove_file(&starting);
+            looked
+        };
+        assert_eq!(look(None, None).await, 5);
+        assert_eq!(look(Some(1), Some(1)).await, 2);
+        assert_eq!(look(Some(2), Some(30)).await, 32);
+        assert_eq!(look(Some(0), None).await, 60);
+    }
 
     /// This is how the first version packs a command that could do it. All later ones have to
     /// understand that, and it has to understand them, because users can also go back.
