@@ -49,9 +49,12 @@ const STUCK_AFTER: Duration = Duration::from_secs(30);
 
 /// Returns the lock that only one supervisor can have. If there's one already, it has to let go if
 /// `must_ask`, or if it's stuck.
+///
+/// Whoever removes Sepulkit has this lock, too, and ends everybody who waits for it in Sepulkit's folder. But one from
+/// another folder, such as the one of a release, mustn't bring Sepulkit back after that.
 pub async fn enter(place: &Place, own: &Version, must_ask: bool) -> Result<File, Problem> {
     let start = Instant::now();
-    let mut stuck_since = None;
+    let (mut has_waited, mut stuck_since) = (false, None);
     loop {
         let has_let_go = must_ask && ask_to_leave(place, own).await;
         let lock = place.become_service().map_err(|error| {
@@ -59,8 +62,13 @@ pub async fn enter(place: &Place, own: &Version, must_ask: bool) -> Result<File,
             Problem::Other(format!("Can't write to {folder}: {error}."))
         })?;
         if let Some(lock) = lock {
-            return Ok(lock);
+            let is_removed = has_waited && !Versions::of(&place.folder).state().exists();
+            return match is_removed {
+                true => Err(Problem::Other("Somebody has just removed Sepulkit.".into())),
+                false => Ok(lock),
+            };
         }
+        has_waited = true;
         if !has_let_go {
             match client::ask(&place.pipe, &ToSupervisor::Status, PATIENCE).await {
                 // If the computer was asleep, it only needs a moment.
