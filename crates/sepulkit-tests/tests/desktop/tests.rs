@@ -1963,7 +1963,7 @@ async fn change_settings(app: &mut Driver) {
         app.until_there(first).await;
         app.press("ctrl-,");
         app.until_dialog(true).await;
-        assert!(!app.is_there(first), "{list} is still open");
+        app.until_gone(first).await;
         let middle = app.window(|window, _| window.viewport_size().width) * 0.5;
         app.click_at(point(middle, px(45.0)), MouseButton::Left, 1);
         app.press("escape");
