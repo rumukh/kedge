@@ -1,7 +1,10 @@
 //! What happens in the session of a run besides its first turn: something in the background ends, other
 //! work goes on next to it, the user puts something away or changes what waits, or the session is gone.
 
+use sepulkit_tests::BLOCKS;
+
 use super::*;
+use crate::rig::wait_until;
 
 /// What the model gets for a reply, unless a step says something else.
 const REPLY: u64 = 20_000_000;
@@ -396,16 +399,23 @@ async fn a_reminder_whose_session_is_gone_says_so() {
     let remind = define_in(&rig, &talk, "Anna", "at 9:00", &remind);
     add(&client, "anna", remind).await.unwrap();
     rig.hold("build");
-    let build = prompt("Build it", &[call("run", json!({ "id": "build" }))]);
+    let build = prompt("Build it", &[call("block", json!({ "hold": "build" }))]);
     client.prompt(&talk, "build", &build).await.unwrap();
-    rig.command("build").await;
+    wait_until("the build", || rig.place.folder.join(BLOCKS).exists());
     set_clock(&rig, &at("08:59:59"));
     waits_for(&mut client, "anna", Some(Waits::Turn)).await;
-    let delete = json!({ "channel": talk.session });
-    let deleted = client
-        .client
-        .request::<serde_json::Value>("disposeSession", delete);
-    deleted.await.unwrap();
+    let deleted = tokio::spawn({
+        let (client, delete) = (client.client.clone(), json!({ "channel": talk.session }));
+        async move {
+            client
+                .request::<serde_json::Value>("disposeSession", delete)
+                .await
+        }
+    });
+    // Its agent doesn't stop at once. Meanwhile, the automation asks every few seconds how its run is.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    rig.release("build");
+    deleted.await.unwrap().unwrap();
     let problem = "The session where this should have gone on was deleted.";
     until_needed(&mut phone, &[(NeedKind::Failed, problem)]).await;
     let run = ran(&mut client, "anna", 1).await;
@@ -799,7 +809,8 @@ async fn uncounted_work(rig: &Rig) -> (Follower, PathBuf) {
     set_clock(rig, &at("08:59:59"));
     rig.command("first").await;
     eventually("the cost of its first reply", || async {
-        saved(rig, "work")?["runs"][0]["cost"].as_u64()
+        let cost = saved(rig, "work")?["runs"][0]["cost"].as_u64();
+        cost.filter(|cost| *cost > 0)
     })
     .await;
     let in_the_way = block_saving(rig).await;

@@ -17,14 +17,20 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Nobody needs debug information here: a panic says its file and line without it. On Linux, it makes each program four
+  # times as large, and the tests copy them so often that they'd mostly wait for the disk.
+  CARGO_PROFILE_DEV_DEBUG: none
 
 jobs:
   build:
+    name: ${{ matrix.part }} (${{ matrix.os }})
     # Branches in this repo already run on push.
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     strategy:
       fail-fast: false
       matrix:
+        # Two machines share the work for each system, see `.github/tests.py`.
+        part: [app, rest]
         # GitHub has few machines with macOS, and when many branches wait for one, nobody gets any. So
         # only `main`, what's about to be merged, and branches with "mac" in their name use them.
         os: >-
@@ -34,7 +40,7 @@ jobs:
           && '["windows-latest", "ubuntu-latest", "macos-latest"]'
           || '["windows-latest", "ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
-    # Without a cache, for example under a new name, it takes about 45 minutes.
+    # Without a cache, for example under a new name, it takes much longer.
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,9 +51,23 @@ jobs:
       - name: Install what GPUI needs
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update --quiet
-          sudo apt-get install --quiet --yes --no-install-recommends \
-            libfontconfig-dev libxkbcommon-x11-dev mesa-vulkan-drivers openbox xvfb
+          packages=(libfontconfig-dev libxkbcommon-x11-dev mesa-vulkan-drivers openbox xvfb)
+          get() {
+            sudo timeout "$1" apt-get update --quiet &&
+              sudo timeout "$1" apt-get install --quiet --yes --no-install-recommends --download-only "${packages[@]}"
+          }
+          # Now and then, the mirror near GitHub's computers is a hundred times slower than usual.
+          get 60 || { sudo sed -i /priority:1/d /etc/apt/apt-mirrors.txt && get 600; }
+          sudo apt-get install --quiet --yes --no-install-recommends "${packages[@]}"
+      # The tests start hosts and windows all the time, and with this, they take a third less time. It costs nothing,
+      # because dependencies come from the cache. It isn't in `Cargo.toml`, because everybody would have to compile all
+      # of them once more. Our own code isn't optimized: compiling that would take longer than it gains.
+      - name: Optimize the dependencies a little
+        shell: bash
+        run: |
+          folder="${CARGO_HOME:-$HOME/.cargo}"
+          mkdir -p "$folder"
+          printf '[profile.dev.package."*"]\nopt-level = 1\n' >> "$folder/config.toml"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
@@ -55,12 +75,17 @@ jobs:
             crates/sepulkit-builder
           # Change this whenever a setting changes how everything is compiled. Otherwise, the files from
           # before would stay in the caches for a week.
-          prefix-key: v1-rust
+          prefix-key: v2-rust
           # GitHub has 10 GB for all branches together, and a few of them would fill that. So only
-          # those of `main` are saved. The other branches use them, too.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # those of `main` are saved. The other branches use them, too. `rest` builds everything.
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 'rest' }}
       # It has a workspace of its own, see its Cargo.toml. The tests of extensions need it.
+      - name: The builder of extensions
+        working-directory: crates/sepulkit-builder
+        shell: bash
+        run: cargo build --locked --message-format=json-render-diagnostics > "$RUNNER_TEMP/builder.json"
       - name: The builder of extensions, compared with Microsoft's compiler
+        if: matrix.part == 'rest'
         working-directory: crates/sepulkit-builder
         shell: bash
         run: |
@@ -68,18 +93,40 @@ jobs:
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        if: matrix.part == 'rest'
       # Whatever fails, all that follows runs as well. Otherwise, each run would only show one problem.
-      # Later steps say `--workspace`, too, although they only want a few tests: with `-p`, Cargo picks other
-      # features and builds half of everything once more.
-      # With SEPULKIT_WINDOWS, the desktop app may open its window, see crates/sepulkit-tests/tests/desktop.rs.
-      - run: cargo test --workspace --locked --no-fail-fast
-        if: ${{ !cancelled() && runner.os != 'Linux' }}
+      # Each step says `--workspace`, although some only want a few tests: with `-p`, Cargo picks other features and
+      # builds half of everything once more.
+      - name: Build the tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        # Extensions need the program that `engine` tests.
+        run: >-
+          cargo test --workspace --locked --no-run ${{ matrix.part == 'app' && '--test all --test desktop --test engine' || '' }}
+          --message-format=json-render-diagnostics > "$RUNNER_TEMP/tests.json"
+      # With SEPULKIT_WINDOWS, the desktop app may open its window, see crates/sepulkit-tests/tests/desktop.rs. Linux
+      # has no screen here, and without a window manager, no window would ever get the focus.
+      - name: Run them
+        if: ${{ !cancelled() }}
+        shell: bash
         env:
           SEPULKIT_WINDOWS: 1
+          SEPULKIT_WINDOWS_AT_ONCE: 4
+        run: |
+          python="$(command -v python3 || command -v python)"
+          run=("$python" .github/tests.py ${{ matrix.part }} "$RUNNER_TEMP/builder.json" "$RUNNER_TEMP/tests.json")
+          if [[ $RUNNER_OS = Linux ]]; then
+            xvfb-run --auto-servernum --server-args='-screen 0 1600x1200x24' bash -c "openbox & ${run[*]}"
+          else
+            "${run[@]}"
+          fi
+      - name: What the documentation shows
+        if: ${{ !cancelled() && matrix.part == 'rest' }}
+        run: cargo test --workspace --locked --doc
       # Most people with Windows have PowerShell from the Store. All programs of such a package share a job of their
       # own, so what runs commands is tested with that one, too. Windows checks who has signed it.
       - name: Install PowerShell from the Store
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        if: ${{ !cancelled() && runner.os == 'Windows' && matrix.part == 'rest' }}
         shell: powershell
         env:
           GH_TOKEN: ${{ github.token }}
@@ -91,7 +138,7 @@ jobs:
           Add-AppxPackage "$env:RUNNER_TEMP\$package" -ErrorAction Stop
           Remove-Item "$env:RUNNER_TEMP\$package"
       - name: What runs commands, with PowerShell from the Store
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        if: ${{ !cancelled() && runner.os == 'Windows' && matrix.part == 'rest' }}
         shell: bash
         run: |
           PATH="$(cygpath "$LOCALAPPDATA")/Microsoft/WindowsApps:$PATH"
@@ -106,26 +153,20 @@ jobs:
       - name: Nothing sleeps that nobody can wake up
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: >-
-          cargo test --workspace --lib --locked -- --ignored --exact
-          hosts::tests::nothing_sleeps_that_nobody_can_wake_up
-      # The runner has no screen, and without a window manager, no window would ever get the focus.
-      - name: cargo test --workspace --locked --no-fail-fast, with a screen
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
-        env:
-          SEPULKIT_WINDOWS: 1
-        run: |
-          xvfb-run --auto-servernum --server-args='-screen 0 1600x1200x24' \
-            bash -c 'openbox & cargo test --workspace --locked --no-fail-fast'
-      # The last line of the speed budgets in docs/design.md. One system is enough.
+          cargo test --workspace --test all --locked -- --ignored --exact
+          kills::nothing_sleeps_that_nobody_can_wake_up
+      # The last line of the speed budgets in docs/design.md. One system is enough. With a little optimization, it takes
+      # one minute instead of twelve, and it's worth compiling that.
       - name: 10,000 sessions with injected failures
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: ${{ !cancelled() && runner.os == 'Linux' && matrix.part == 'rest' }}
         env:
           SEPULKIT_RUNS: 10000
+          CARGO_PROFILE_DEV_OPT_LEVEL: 1
         run: cargo test -p sepulkit-store --test simulation --locked nothing_is_lost
       # It installs a service for the user and changes its version. Nobody wants that on their own
       # computer.
       - name: The service with a real systemd
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: ${{ !cancelled() && runner.os == 'Linux' && matrix.part == 'app' }}
         run: |
           sudo loginctl enable-linger "$USER"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"

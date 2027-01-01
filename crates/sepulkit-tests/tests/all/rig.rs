@@ -105,6 +105,8 @@ impl Rig {
         // A host waits for the disk at each step, so this shouldn't be a slow one.
         let folder = env::var_os("SEPULKIT_TEST_FOLDER");
         let folder = folder.unwrap_or_else(|| env!("CARGO_TARGET_TMPDIR").into());
+        // On Windows, `CARGO_TARGET_DIR` may have slashes, and tests compare paths with those of Sepulkit.
+        let folder: PathBuf = Path::new(&folder).components().collect();
         let folder = tempfile::tempdir_in(folder).unwrap();
         // A repository of its own, or the one of Sepulkit would count.
         fs::create_dir_all(folder.path().join("project/.git")).unwrap();
@@ -398,7 +400,7 @@ impl Rig {
 
     /// Like the first program of the day: with a supervisor if there should be one, which then starts
     /// the host.
-    #[allow(dead_code, reason = "only the endurance test needs it")]
+    #[allow(dead_code, reason = "the tests of the window don't need it")]
     pub fn start_with(&self, variables: &[(&str, &str)]) {
         if !self.is_supervised {
             return self.start_host_with(variables);
@@ -413,12 +415,29 @@ impl Rig {
         self.start_host_with(&[]);
     }
 
+    /// Waits until it's ready. Otherwise, a client could be faster and start one without these variables.
     pub fn start_host_with(&self, variables: &[(&str, &str)]) {
         let mut command = self.command_for(HOST);
         command.envs(variables.iter().copied());
         command.stdout(Stdio::null()).stderr(Stdio::inherit());
-        let before = self.host().replace(command.spawn().unwrap());
+        let host = command.spawn().unwrap();
+        let process = format!(" process={} ", host.id());
+        let before = self.host().replace(host);
         assert!(before.is_none(), "there's already a host");
+        if variables.is_empty() {
+            return;
+        }
+        let is_ready = || {
+            let log = self.log();
+            let mut lines = log.lines();
+            lines.any(|line| line.contains("the host is ready") && line.contains(&process))
+        };
+        let has_ended = || {
+            let mut host = self.host();
+            host.as_mut()
+                .is_none_or(|host| host.try_wait().unwrap().is_some())
+        };
+        wait_until("the host", || is_ready() || has_ended());
     }
 
     /// The same on another computer, which is a network namespace.
@@ -432,12 +451,15 @@ impl Rig {
         assert!(before.is_none(), "there's already a host");
     }
 
-    /// Ends it without a warning, like a crash or a power failure.
+    /// Ends it without a warning, like a crash or a power failure. All commands from its shell end with it, but somebody has
+    /// to notice first, so this waits for that.
     pub fn kill_host(&self) {
         let mut host = self.host().take().expect("a host");
         host.kill().unwrap();
         host.wait().unwrap();
         hosts::tidy_up_after(&host);
+        let ledger = self.ledger_file();
+        wait_until("the end of its commands", || !ledger::is_any_alive(&ledger));
     }
 
     /// Whether its host still runs.
@@ -507,7 +529,11 @@ impl Rig {
 
     /// What commands have really done.
     pub fn ledger(&self) -> BTreeMap<String, (u32, u32)> {
-        ledger::read(&self.place.folder.join("ledger.txt"))
+        ledger::read(&self.ledger_file())
+    }
+
+    fn ledger_file(&self) -> PathBuf {
+        self.place.folder.join("ledger.txt")
     }
 
     /// Waits until this command runs.

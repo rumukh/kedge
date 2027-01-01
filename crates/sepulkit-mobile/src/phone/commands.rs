@@ -60,7 +60,6 @@ impl Core {
             let text = "This device isn't paired any more.".into();
             return self.tell(Show::Problem { text });
         };
-        // Unlike a prompt, it doesn't wait for a connection. By then, nobody would expect it any more.
         if let Some(text) = host.refusal(Instant::now()) {
             return self.give_back(&command, text);
         }
@@ -73,7 +72,7 @@ impl Core {
             text: command.text.clone(),
             confirmed,
         };
-        let work = async move { door.ask::<CommandDone>(RUN_COMMAND, &request).await };
+        let work = async move { door.ask_now(RUN_COMMAND, &request).await };
         self.begin(work, |core, done| core.has_run(command, done));
     }
 

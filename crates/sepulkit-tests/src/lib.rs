@@ -147,6 +147,10 @@ pub fn needs_a_folder() {
     }
 }
 
+/// How long the test supervisor watches a new version at least, in milliseconds. Without it, that isn't long.
+/// On a busy computer, a version that only [crashes later](Flavour::CrashesLater) could count by then.
+pub const PROBATION: &str = "SEPULKIT_TEST_PROBATION";
+
 /// How long a new version of the test supervisor has to prove itself, in milliseconds. Without it,
 /// that isn't long, because some tests have nothing that could prove it.
 pub const PROOF: &str = "SEPULKIT_TEST_PROOF";

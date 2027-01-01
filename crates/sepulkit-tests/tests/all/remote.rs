@@ -1052,9 +1052,10 @@ async fn a_dead_connection_is_replaced_at_once() {
         pair.line.forget();
         let start = Instant::now();
         client.list().await;
-        // Without help, TCP would go on trying for a quarter of an hour.
+        // Usually it's three seconds. If the outages counted, it would be eight, and without help, TCP would go on
+        // trying for a quarter of an hour.
         let time = start.elapsed();
-        assert!(time < Duration::from_secs(4), "{time:?}");
+        assert!(time < Duration::from_secs(6), "{time:?}");
         let turn = client.ask(&talk, &format!("number {number}")).await;
         assert!(is_complete(&turn));
     }

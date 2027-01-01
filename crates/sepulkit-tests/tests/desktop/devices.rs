@@ -423,8 +423,11 @@ fn place(pane: &Pane, cx: &App) -> Option<String> {
     pane.host(cx).place().map(str::to_owned)
 }
 
-/// Opens the first session that fits to this.
+/// Opens the first session that fits to this, as soon as it's in the list.
 pub async fn find(app: &mut Driver, words: &str, title: &str) {
+    let what = format!("{title} in the list");
+    app.until_it(&what, |frame, cx| state_of(frame, title, cx).is_some())
+        .await;
     app.press("ctrl-k");
     app.write(words);
     app.press("enter");

@@ -36,6 +36,10 @@ const POSIX_SEMANTICS: u32 = 2;
 /// A new file that isn't in its place yet. Until then, Windows deletes it when it's closed, also
 /// because this process was killed. Only at the very beginning and at the very end there are a few
 /// microseconds in which it would stay, empty or complete. [`stay`](Self::stay) makes that longer.
+///
+/// On a busy disk, the beginning can take longer, too. `FILE_FLAG_DELETE_ON_CLOSE` would close that gap, but it has to
+/// be taken back before the end. Many file systems can't do that, and if one only said that it has, it would delete the
+/// file that was just replaced. That would be much worse than an empty one next to it.
 pub struct Draft {
     file: File,
     path: PathBuf,

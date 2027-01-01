@@ -434,6 +434,7 @@ fn run(
             }
         };
         let until = Instant::now() + LONGEST_END;
+        let has_heir = heir.is_some();
         if let Some(heir) = heir {
             heir::give(&host, &heir).await;
         }
@@ -443,8 +444,13 @@ fn run(
             let host = host.clone();
             work.spawn_blocking(move || {
                 host.imports.stop();
-                let left = until.saturating_duration_since(Instant::now());
-                host.sessions.wait_until_empty(left)
+                let left = || until.saturating_duration_since(Instant::now());
+                let is_empty = host.sessions.wait_until_empty(left());
+                // Another host would do that, and it waits for this one.
+                if !has_heir {
+                    host.ongoing.wait_for_folders(left());
+                }
+                is_empty
             })
         };
         if !waiting.await.unwrap_or(false) {

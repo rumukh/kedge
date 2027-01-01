@@ -31,7 +31,8 @@ use windows_sys::Win32::{
     },
 };
 
-const NAME: &str = "sepulkit-hidden";
+/// In the environment of programs that need a hidden desktop of their own: a number.
+pub const NUMBER: &str = "SEPULKIT_HIDDEN_DESKTOP";
 /// Everything that windows may do on it.
 const ALL_ACCESS: u32 = 0x000f_01ff;
 /// Everything that a process may do with what all desktops share, but not `WINSTA_ACCESSCLIPBOARD`.
@@ -53,6 +54,13 @@ fn name(object: HANDLE) -> String {
     assert!(is_known != 0, "Windows doesn't say what this is called");
     let length = name.iter().position(|unit| *unit == 0).unwrap_or(0);
     String::from_utf16_lossy(&name[..length])
+}
+
+/// The desktop where this program belongs. Whatever the environment says, it's never the one of the user.
+fn hidden() -> String {
+    let number = env::var(NUMBER).ok().and_then(|it| it.parse::<u8>().ok());
+    let number = number.map(|number| format!("-{number}"));
+    format!("sepulkit-hidden{}", number.unwrap_or_default())
 }
 
 /// The desktop that new windows of this thread would be on.
@@ -81,10 +89,10 @@ pub fn hide() {
 /// The same for a program that needs the clipboard. Only where that belongs to nobody.
 #[allow(dead_code)]
 pub fn hide_with_clipboard() {
-    if current() == NAME {
+    if current() == hidden() {
         return;
     }
-    let desktop = wide(NAME);
+    let desktop = wide(hidden());
     let program = env::current_exe().expect("the program has a path");
     let arguments = env::args()
         .skip(1)
@@ -133,7 +141,8 @@ pub fn hide_with_clipboard() {
 
 /// Call this right before opening a window.
 pub fn assert_hidden() {
-    assert_eq!(current(), NAME, "this would open a window on the screen");
+    let problem = "this would open a window on the screen";
+    assert_eq!(current(), hidden(), "{problem}");
 }
 
 /// What Windows calls a window.

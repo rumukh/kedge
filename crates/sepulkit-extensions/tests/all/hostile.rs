@@ -1,7 +1,10 @@
 //! Bad extensions, each with another way to be bad. Whatever they do, everything else goes on, and
 //! what they've broken is repaired without anyone's help.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
 
 use futures_util::{StreamExt, stream};
 use sepulkit_extension_messages::ListedStatus;
@@ -251,7 +254,8 @@ export default extension({
 });
 "#;
 
-async fn try_out(bad: &'static Bad) {
+/// Returns whether the engine couldn't stop it. Then it computes for some seconds until its process is ended.
+async fn try_out(bad: &'static Bad) -> bool {
     let Bad { name, after, .. } = bad;
     let world = World::new();
     let session = world.session();
@@ -262,14 +266,10 @@ async fn try_out(bad: &'static Bad) {
     session.sees("hostile.main", "1 clicks").await;
     world.publish(&source(Some(bad))).await;
 
-    let ping = async || {
-        let begun = Instant::now();
-        assert_eq!(session.ok("bystander.ping", json!({})).await, "pong");
-        begun.elapsed()
-    };
+    let ping = async || assert_eq!(session.ok("bystander.ping", json!({})).await, "pong");
     ping().await;
     // A leak only shows after a while.
-    let clicks = async {
+    let clicks = async || {
         for _ in 0..40 {
             session.click("hostile.main", "go").await?;
             if matches!(after, Fine | Grown) {
@@ -278,28 +278,39 @@ async fn try_out(bad: &'static Bad) {
         }
         Ok::<(), String>(())
     };
-    let watch = async || {
-        let mut slowest = Duration::ZERO;
-        for _ in 0..10 {
-            slowest = slowest.max(ping().await);
+    let (begun, is_over) = (Instant::now(), AtomicBool::new(false));
+    let until_its_end = async {
+        let clicked = clicks().await;
+        is_over.store(true, Ordering::SeqCst);
+        clicked
+    };
+    // How often somebody else gets an answer until then. On a busy computer, each can take seconds.
+    let others = async {
+        let mut answers = 0;
+        loop {
+            ping().await;
+            if is_over.load(Ordering::SeqCst) {
+                return answers;
+            }
+            answers += 1;
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        slowest
     };
-    let begun = Instant::now();
-    let (clicked, slowest) = tokio::join!(clicks, watch());
+    let (clicked, answers) = tokio::join!(until_its_end, others);
     println!(
-        "{name}: {:?}, and others waited for {slowest:?} at most",
+        "{name}: {:?}, and others got {answers} answers until its end",
         begun.elapsed()
     );
     let listed = world.extensions.list();
     let hostile = listed.iter().find(|it| it.manifest.name == "hostile");
     let hostile = hostile.unwrap();
     assert_eq!(hostile.status, ListedStatus::On, "{name}");
+    let mut was_stuck = false;
     match after {
         Back(why) => {
             let problem = clicked.expect_err(name);
             assert!(problem.contains(why), "{name}: {problem}");
+            was_stuck = problem.contains("so Sepulkit has ended it");
             assert_eq!((hostile.version, hostile.newest), (1, 2), "{name}");
             // As it was before the bad version, and it still works.
             session.sees("hostile.main", "1 clicks").await;
@@ -323,24 +334,21 @@ async fn try_out(bad: &'static Bad) {
     }
     let prompts = world.host.prompts.lock().unwrap().len();
     assert!(prompts <= 5, "{name}: {prompts} prompts");
-    // Nobody has to wait until a bad one has been dealt with. But on a busy PC, everything is slow.
-    if slowest > Duration::from_secs(3) {
-        let usual = watch().await;
-        assert!(
-            slowest < usual * 5,
-            "{name}: {slowest:?} instead of {usual:?}"
-        );
-    }
+    // Nobody has to wait until a bad one has been dealt with. The first answer may have been faster than the click.
+    assert!(!was_stuck || answers > 1, "{name}: {answers} answers");
     tokio::task::spawn_blocking(|| drop(world)).await.unwrap();
+    was_stuck
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bad_click_harms_nobody_else() {
     let all = stream::iter(BAD).map(|bad| tokio::spawn(try_out(bad)));
     let mut all = all.buffer_unordered(AT_ONCE);
-    while let Some(done) = all.next().await {
-        done.unwrap();
+    let mut stuck = 0;
+    while let Some(was_stuck) = all.next().await {
+        stuck += usize::from(was_stuck.unwrap());
     }
+    assert_ne!(stuck, 0, "one of them has to take long");
 }
 
 /// These don't even get that far.

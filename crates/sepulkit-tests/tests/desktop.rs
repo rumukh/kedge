@@ -8,7 +8,8 @@
 //! ```
 //!
 //! With a folder in `SEPULKIT_PICTURES`, the tests leave pictures there of what they see. With
-//! `SEPULKIT_TEST_TRACE`, they say what they're doing.
+//! `SEPULKIT_TEST_TRACE`, they say what they're doing. `SEPULKIT_WINDOWS_AT_ONCE` says how many of them run at once.
+//! That's much faster, but the computer is busy then. On Linux, it needs Xvfb and Openbox.
 //!
 //! On Linux and macOS, nothing can hide the window. So there, the tests only run if `SEPULKIT_WINDOWS`
 //! says that nobody minds, such as in CI.
@@ -103,26 +104,30 @@ fn main() {
     if !desktop::is_wanted() {
         return println!("Without SEPULKIT_WINDOWS, no test of the desktop app runs here.");
     }
-    match std::env::var(driver::PART) {
-        Ok(part) if part.starts_with("allow/") => allow::play(&part),
-        Ok(part) if part.starts_with("automations/") => automations::play(&part),
-        Ok(part) if part.starts_with("devices/") => devices::play(&part),
-        Ok(part) if part.starts_with("recordings/") => recordings::play(&part),
-        Ok(part) if part.starts_with("runs/") => runs::play(&part),
-        Ok(part) => tests::play(&part),
-        Err(_) => driver::run_all(
-            &[
-                tests::ALL,
-                allow::ALL,
-                finding::ALL,
-                automations::ALL,
-                automations::allowed::ALL,
-                automations::gone::ALL,
-                runs::ALL,
-                recordings::ALL,
-                devices::ALL,
-            ],
-            tests::ON_REQUEST,
-        ),
+    if let Ok(part) = std::env::var(driver::PART) {
+        return match part.split_once('/').map(|(group, _)| group) {
+            Some("allow") => allow::play(&part),
+            Some("automations") => automations::play(&part),
+            Some("devices") => devices::play(&part),
+            Some("recordings") => recordings::play(&part),
+            Some("runs") => runs::play(&part),
+            _ => tests::play(&part),
+        };
+    }
+    // Those with the longest tests come first, because nobody should wait for a single one in the end.
+    let all = [
+        devices::ALL,
+        tests::ALL,
+        allow::ALL,
+        finding::ALL,
+        automations::ALL,
+        automations::allowed::ALL,
+        automations::gone::ALL,
+        runs::ALL,
+        recordings::ALL,
+    ];
+    match std::env::var(driver::ONE) {
+        Ok(name) => driver::run_one(&name, &all, tests::ON_REQUEST),
+        Err(_) => driver::run_all(&all, tests::ON_REQUEST),
     }
 }

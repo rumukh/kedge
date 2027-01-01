@@ -97,11 +97,23 @@ const port = (room) => {
   const file = path.join(rooms, room, "profile", "DevToolsActivePort");
   return fs.existsSync(file) && fs.readFileSync(file, "utf8").split("\n")[0];
 };
+// But its page can come later, and the folder of an older one may just be going.
+const open = async () => {
+  for (;;) {
+    try {
+      const found = in_rooms().map(port).find(Boolean);
+      const browser = found && await chromium.connectOverCDP(`http://127.0.0.1:${found}`);
+      const window = browser && browser.contexts()[0];
+      if (window && window.pages()[0]) return [browser, window, window.pages()[0]];
+      if (browser) await browser.close();
+    } catch (error) {
+      console.error(error);
+    }
+    await wait(100);
+  }
+};
 (async () => {
-  let found;
-  while (!(found = in_rooms().map(port).find(Boolean))) await wait(100);
-  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${found}`);
-  const window = browser.contexts()[0], ours = window.pages()[0];
+  const [browser, window, ours] = await open();
   await ours.waitForSelector("button");
   console.log(await ours.innerText("body"));
   if (answer === "no") {
@@ -112,6 +124,8 @@ const port = (room) => {
   const [site] = await Promise.all([window.waitForEvent("page"), ours.click("a")]);
   await site.click("text=Log in");
   await site.waitForSelector("text=Hello");
+  // As the page says. Chrome does everything else before it looks after a tab that nobody sees.
+  await ours.bringToFront();
   await Promise.all([ours.waitForResponse("**/done"), ours.click("text=Done")]);
   process.exit(0);
 })();
@@ -349,6 +363,8 @@ fn nothing_is_left_of_a_browser() {
             "the host ends" => {
                 fine(&rig, &["stop-host"]);
                 rig.wait_for_end();
+                // Mostly, nothing is left by now. On a busy computer, the next host may have to do it.
+                start_host();
             }
             _ => {
                 rig.kill_host();
@@ -370,7 +386,6 @@ fn nothing_is_left_of_a_browser() {
                 let shown = fine(&rig, &["show", &session, "--all"]);
                 assert!(shown.contains(told), "{why}: {shown}");
             }
-            "the host ends" => start_host(),
             _ => {}
         }
     }
@@ -439,10 +454,13 @@ fn the_user_signs_in_themselves() {
         }
         let user_does = start(&mut user_does);
         let sign_in = browser(&format!("sign-in {address}{more}"));
-        let said = run(&rig, &session, &sign_in, Some("server"));
-        let user_does = end(user_does);
-        assert_eq!(user_does.code, 0, "{user_does:?}, {said}");
-        (said, user_does.out)
+        thread::scope(|both| {
+            let said = both.spawn(|| run(&rig, &session, &sign_in, Some("server")));
+            // If they can't go on, the agent waits for a long time.
+            let user_does = end(user_does);
+            assert_eq!(user_does.code, 0, "{user_does:?}");
+            (said.join().unwrap(), user_does.out)
+        })
     };
     let kept = || {
         let kept = fs::read_dir(rig.place.folder.join("sign-ins"));

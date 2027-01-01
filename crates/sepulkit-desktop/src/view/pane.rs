@@ -640,6 +640,8 @@ impl Pane {
                 if self.host(cx).is_connected() {
                     self.outbox.connected();
                     self.try_again(cx);
+                } else {
+                    self.bring_commands_back(cx);
                 }
                 cx.notify();
             }
