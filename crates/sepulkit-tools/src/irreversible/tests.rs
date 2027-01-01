@@ -7,12 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Found, Kind, Language, Situation, Start, may_change, why_ask, within};
+use super::{Found, Kind, Language, Situation, Start, in_time, may_change, why_ask, within};
 use crate::trust::OwnSettings;
 
 mod detours;
 mod exceptions;
 mod harmless;
+mod losses;
 mod network;
 
 /// The user's home folder. The project is in it.
@@ -99,20 +100,17 @@ fn with_situation<T>(look: &Look, language: Language, action: impl FnOnce(&Situa
 #[test]
 fn a_check_that_fails_or_hangs_is_a_question() {
     let limit = Duration::from_secs(60);
-    assert_eq!(within(limit, || None), Ok(None));
-    assert_eq!(within(limit, || Some("a".into())), Ok(Some("a".into())));
-    let failed = within(limit, || panic!("the test wants the check to crash"));
+    assert_eq!(within(limit, || 1), Ok(Ok(1)));
+    let failed = in_time(|| panic!("the test wants the check to crash"));
     assert_eq!(failed, Ok(Some("Sepulkit couldn't check this.".into())));
     // Like a drive that doesn't answer for as long as the test runs.
     let (_drive, answer) = mpsc::channel::<()>();
     let hangs = move || {
         let _ = answer.recv();
-        None
     };
     let begun = Instant::now();
-    let asked = within(Duration::from_millis(50), hangs);
-    let expected = "Sepulkit couldn't check this in time.";
-    assert_eq!(asked, Ok(Some(expected.into())));
+    let done = within(Duration::from_millis(50), hangs);
+    assert_eq!(done, Ok(Err("Sepulkit couldn't check this in time.")));
     assert!(begun.elapsed() < limit);
 }
 
@@ -776,6 +774,7 @@ fn deleting_outside_in_powershell() {
         Remove-Item (Get-Location) -Recurse                     ## the whole project
         Remove-Item .git -Recurse -Force                        ## the project's history
         Get-ChildItem ~\x | Remove-Item                         ## outside
+        cd ~; Get-ChildItem -Name | Remove-Item -Recurse -Force ## outside
         gci ..\x -Recurse -Filter *.log | Remove-Item -Force    ## outside
         gci ~\x -File | ? Length -gt 1 | % { Remove-Item $_ }   ## outside
         gci ~\x | sort Length | select -First 1 | rm            ## outside
@@ -852,6 +851,7 @@ fn deleting_outside_in_powershell() {
         $d = "$HOME\other"; if ($ci) { $d = 'build' }; rm $d -r ## outside
         $env:D = "$HOME\other"; pwsh -c 'rm $env:D -r'          ## outside
         gci -Exclude .git | rm -r                               ## the whole project
+        gci -Exclude .env,src | rm -r                           ## the whole project
         gci ~\x -ad | rm -r                                     ## outside
         gci | Remove-Item -Recurse                              ## the whole project
         Get-ChildItem -Force | rm -r -fo                        ## the whole project
@@ -2436,6 +2436,7 @@ fn the_history_of_the_project() {
         Remove-Item .g* -Recurse -Force        ## HISTORY
         Get-ChildItem -Force -Filter .git | Remove-Item -Recurse -Force ## HISTORY
         gci . -Recurse -Force -Include .git,.vs | rm -Recurse -Force ## HISTORY
+        gci . -Recurse -Force -Incl .vs,.git | rm -Recurse -Force ## HISTORY
         robocopy $HOME\other . /MIR            ## HISTORY
         "#
         .replace("HISTORY", history),

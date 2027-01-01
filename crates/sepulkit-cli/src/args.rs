@@ -90,6 +90,7 @@ impl Arguments {
                     | Command::Service { .. }
                     | Command::Handover(_)
                     | Command::Install(_)
+                    | Command::Saved { .. }
                     | Command::Uninstall(_)
             )
         );
@@ -129,6 +130,13 @@ See again what one of your calls has returned, also if it isn't in your conversa
   sepulkit output | rg 'npm test'   lists only those with this in their title
   sepulkit output 2b68b7            prints what this one has returned, as it was then
   sepulkit image 5c3c1f0a           saves this image, and prints where. Then read that file
+
+Get back what a command has deleted or replaced. If it says that Sepulkit has saved something, you can
+have that for 14 days, also in later sessions:
+  sepulkit saved                    lists what was saved: an ID for each command
+  sepulkit saved 2b68b7             lists the files that this one has thrown away
+  sepulkit saved --restore 2b68b7   puts them back. What's there now is saved before that
+  sepulkit saved --restore 2b68b7 src/main.rs   only puts back this one. It can also be a folder
 
 Do something later or regularly, or as soon as something has happened. This starts an agent by
 itself, so it's also how to remind or warn the user:
@@ -340,6 +348,23 @@ pub enum Command {
         /// Wait until the one with this ID has ended, and print how, with the end of its output.
         #[arg(long, value_name = "ID")]
         wait: Option<String>,
+    },
+    /// List what agents have thrown away, or get it back.
+    ///
+    /// Before a command of an agent deletes or replaces files that nobody could get back otherwise,
+    /// Sepulkit saves them. They're there for 14 days. What git has in a commit isn't saved, and neither is
+    /// what a build makes again.
+    Saved {
+        /// The ID of a command, or its end. Then this lists its files. With `--restore`, these are the
+        /// files or folders that you want back, if you don't want all of them.
+        what: Vec<String>,
+        /// Put back what the command with this ID has thrown away. What's there now is saved before
+        /// that, so you can also have that again.
+        #[arg(long, value_name = "ID", conflicts_with = "delete")]
+        restore: Option<String>,
+        /// Delete what the command with this ID has thrown away, for good. `all` deletes everything.
+        #[arg(long, value_name = "ID")]
+        delete: Option<String>,
     },
     /// Go on with a turn that has failed.
     Resume {
@@ -1208,6 +1233,10 @@ mod tests {
                 "output",
                 "output",
                 "image",
+                "saved",
+                "saved",
+                "saved",
+                "saved",
                 "automation",
                 "automation",
                 "automation",

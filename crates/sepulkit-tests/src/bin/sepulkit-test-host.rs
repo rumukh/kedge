@@ -103,7 +103,8 @@ fn main() -> ExitCode {
         let crash = place.folder.join("crash");
         let leak = Leak::from_env(&probe).map(Arc::new);
         models.leak.clone_from(&leak);
-        let real = Tools::new(Vec::new())?;
+        let real = Tools::with_programs(Vec::new(), &[], Some(place.saved()))?;
+        let real = Arc::new(real);
         let ongoing = real.ongoing().clone();
         ongoing.look_after(Duration::from_millis(300));
         let shell = real.all().iter().find(|it| it.spec().name == "shell");
@@ -146,6 +147,10 @@ fn main() -> ExitCode {
             },
             copilot: std::env::var_os(COPILOT).map(Into::into),
             protect: Box::new(|_| {}),
+            clean: Box::new({
+                let real = real.clone();
+                move || real.clean()
+            }),
             // On the thread of a session, just before it asks the model.
             warm_up: Box::new(move || {
                 let is_wanted = fs::remove_file(&crash).is_ok();
