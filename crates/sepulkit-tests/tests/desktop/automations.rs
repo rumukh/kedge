@@ -479,6 +479,8 @@ async fn use_the_page(app: &mut Driver) {
     app.press("escape");
     app.until_gone("save-automation").await;
     assert!(app.is_there("new-automation"));
+    // Before that, the next question would take the place of the keys from this page, and not from its own button.
+    until_focus(app, button(app, "change", "News")).await;
 
     #[cfg(windows)]
     {
