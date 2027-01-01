@@ -184,6 +184,16 @@ async fn create(
     client.client.request("createSession", params).await
 }
 
+/// As if the agents of this session had given work to each other so many more times. Only works as long as
+/// there's no host. Returns how often that is since the last word of the user.
+pub fn give_more(rig: &Rig, talk: &Talk, more: u32) -> u32 {
+    let file = rusqlite::Connection::open(rig.file_of(talk)).unwrap();
+    let give =
+        "UPDATE info SET value = json_set(value, '$.given', ifnull(value ->> '$.given', 0) + ?1)
+                WHERE key = 'extra:host' RETURNING value ->> '$.given'";
+    file.query_row(give, [more], |row| row.get(0)).unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agents_dont_go_on_for_ever_without_a_word_from_the_user() {
     let rig = Rig::with_host();
@@ -202,13 +212,14 @@ async fn agents_dont_go_on_for_ever_without_a_word_from_the_user() {
     // The next host knows about it. Whatever comes after an answer finds that it's saved.
     client.open(&own, Some(20)).await;
     rig.kill_host();
+    assert_eq!(give_more(&rig, &own, 900), 960);
     rig.start_host();
     for _ in 0..40 {
         give(&client, &own, false).await.unwrap();
     }
     let refused = |given: Result<FromAgent, String>| {
         let problem = given.unwrap_err();
-        assert!(problem.contains("100 times"), "{problem}");
+        assert!(problem.contains("1,000 times"), "{problem}");
     };
     for is_new in [false, true] {
         refused(give(&client, &own, is_new).await);

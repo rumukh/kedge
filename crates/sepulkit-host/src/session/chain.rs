@@ -18,7 +18,7 @@ use sepulkit_core::{
     id::{ExecutionId, GrantId, PromptId, SessionId},
     message::{Author, UserMessage},
 };
-use sepulkit_link::extension::{Chain, FromAgent, Starter};
+use sepulkit_link::extension::{self, Chain, FromAgent, Starter};
 use serde_json::Value;
 
 use super::{Actor, Job, open::Open};
@@ -27,9 +27,8 @@ use crate::{prompts, rpc::Fault};
 /// The user's agent can start others, and those can have their work checked. Nobody needs more.
 const MOST_LEVELS: u32 = 2;
 
-/// Nobody notices this in normal work. While a dozen agents were building Sepulkit, it was about 60
-/// times in the busiest night.
-const MOST_GIVEN: u32 = 100;
+/// This only ends what goes back and forth for ever. In good work that took days, it was a few hundred times.
+const MOST_GIVEN: u32 = 1_000;
 
 const TOO_DEEP: &str = "You can't start another agent. One has started you, and another one has \
                         started that one. So do this yourself. If somebody else should look at \
@@ -140,6 +139,7 @@ impl Open {
         let given = self.marks.given;
         if given >= MOST_GIVEN {
             tracing::warn!(session = %self.id, given, "agents have given each other too much work");
+            let given = extension::grouped(given as usize);
             return Err(Fault::invalid(format!(
                 "Agents have given work to each other {given} times without a word from the user. So \
                  nothing more starts until they say something. Ask them in your answer whether this \

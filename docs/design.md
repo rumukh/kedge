@@ -153,7 +153,7 @@ Models come from the live catalogue, never from a hard-coded list. Providers and
 - **Calls** run in the order in which the model wrote them. Neighbours that only read run side by side, up to eight. Broken arguments, unknown tools and a call that the output limit cut off go back to the model as errors.
 - **Failed requests** are sent again up to eight times. The wait grows from 1 second to 2 minutes and is never shorter than the server asks for. It survives a restart. After the last attempt the turn fails, and the user can resume it.
 - **Replies that end too early.** The output limit cut them off, the model announced a call but made none, or they're empty. Sepulkit then asks the model to go on. After four in a row the turn fails. An empty reply is only questioned once, because the model may have nothing more to say.
-- **Going round in circles.** After five identical calls in a row the model gets a hint. After eight that all failed, the turn ends.
+- **Going round in circles.** After five identical calls in a row the model gets a hint. After eight that all failed, the turn ends. There's no rule for an agent that changes something each time and always ends at the same failure. We've looked for that in recorded sessions, and it hardly ever happens: 92% of all failures were gone after the first change, and 98% after the second. A hint after the fifth try would have saved 0.1% of the credits at most, and ending the turn would mostly have been wrong, because the agent got there by itself.
 
 ### In the background
 
@@ -465,7 +465,7 @@ In a replay of 302 real sessions, an agent that only keeps the newest prompts ha
 Every agent knows that another one could check its work, also the one that's checking, and small models like to share theirs. Without a limit, that could go on all night until the credits are gone. So the host has two, and the client of an agent asks it before anybody gets work:
 
 - **Who has started whom.** The user's agent can start others, and those can have their work checked. Whoever checks that can't start any more.
-- **How often without a word from the user.** Each prompt from an agent to another one counts, and so does an automation that runs once, or that an agent runs by hand. After 100 of them, nothing more starts until the user says something. While a dozen agents were building Sepulkit, it was about 60 in the busiest night, so nobody should notice this in normal work.
+- **How often without a word from the user.** Each prompt from an agent to another one counts, and so does an automation that runs once, or that an agent runs by hand. After 1,000 of them, nothing more starts until the user says something. In good work that took days, it was a few hundred. So this only ends what would go back and forth for ever.
 
 Whoever is refused hears what to do instead: do it themselves, or ask the user in their answer. With the user's next prompt, everything begins anew for that session.
 

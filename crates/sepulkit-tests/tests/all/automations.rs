@@ -29,10 +29,7 @@ use sepulkit_link::{
     },
     client::{Event, Failure},
     devices::Rights,
-    extension::{
-        FromAgent, GIVE_WORK, GiveWork, HOST, MessageExtra, STOP_BACKGROUND, TRUST_FOLDER,
-        TrustFolder, from_meta,
-    },
+    extension::{HOST, MessageExtra, STOP_BACKGROUND, TRUST_FOLDER, TrustFolder, from_meta},
     files, save,
     versions::Decision,
     when::When,
@@ -53,6 +50,7 @@ mod others;
 mod sent;
 
 use crate::{
+    chain::give_more,
     cli::{end, start},
     notices::{phone, said, until as until_needed},
     pair::{self, Pair, Weather},
@@ -2039,16 +2037,10 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
     let old = define(&rig, "Old", "tomorrow at 20:00", "Work");
     add(&client, "old", old).await.unwrap();
     // Everything that agents give to each other counts in the same place.
-    for _ in 0..97 {
-        let wish = GiveWork {
-            channel: talk.session.clone(),
-            is_new: false,
-            work: None,
-            call: None,
-        };
-        let given = client.client.request::<FromAgent>(GIVE_WORK, wish);
-        given.await.unwrap();
-    }
+    rig.kill_host();
+    assert_eq!(give_more(&rig, &talk, 997), 997);
+    rig.start_host();
+    let mut client = follow(&rig).await;
 
     let add = async |client: &Follower, number: usize, session: &str| {
         let new = AutomationCreateRequestedAction {
@@ -2088,7 +2080,7 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
         count += 1;
     };
     assert_eq!(count, 3);
-    assert!(refused.contains("100 times"), "{refused}");
+    assert!(refused.contains("1,000 times"), "{refused}");
     // To give another one a new time is no way around that. But an agent can always pause it.
     let change = async |changes: AutomationDefinitionPatch| {
         let update = AutomationUpdateRequestedAction {
@@ -2112,7 +2104,7 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
         ..Default::default()
     };
     let refused = change(sooner).await.unwrap_err();
-    assert!(refused.contains("100 times"), "{refused}");
+    assert!(refused.contains("1,000 times"), "{refused}");
     // Two that start each other aren't either.
     let run = |session: Option<&String>| {
         let run = json!({
@@ -2126,7 +2118,7 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
             .request::<serde_json::Value>("runAutomation", run)
     };
     let refused = run(Some(&session)).await.unwrap_err().to_string();
-    assert!(refused.contains("100 times"), "{refused}");
+    assert!(refused.contains("1,000 times"), "{refused}");
     run(None).await.unwrap();
     let paused = AutomationDefinitionPatch {
         enabled: Some(false),
