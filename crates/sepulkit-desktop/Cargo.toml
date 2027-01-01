@@ -60,6 +60,12 @@ uuid = { workspace = true, features = ["v4"] }
 raw-window-handle = "0.6.2"
 # Has COM and Direct3D, unlike windows-sys. The same version as in GPUI.
 windows = { version = "0.62.2", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Core",
+    "Media_Devices",
+    "Media_Playback",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",

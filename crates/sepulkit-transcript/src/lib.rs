@@ -35,6 +35,7 @@ pub mod link;
 pub mod markdown;
 pub mod parts;
 pub mod pixels;
+pub mod recording;
 pub mod rich;
 pub mod scroll;
 pub mod select;

@@ -360,6 +360,11 @@ fn a_text_knows_its_images() {
         ),
         ("![](a.png)", &["!Image: a.png <|a.png>"]),
         (
+            "![The end](out/end.ogg)",
+            &["!Recording: The end <The end|out/end.ogg>"],
+        ),
+        ("![](end.mp3)", &["!Recording: end.mp3 <|end.mp3>"]),
+        (
             "Look:\n![A](a.png)\n ![B](<b c.png>) ![*C*](c.png)\nThey're **nice\n![D](d.png)**.",
             &[
                 "Look:",

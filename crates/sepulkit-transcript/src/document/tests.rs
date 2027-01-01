@@ -10,6 +10,7 @@ use crate::{
     gallery::Image,
     markdown::Kind,
     random::{Random, Talk, any_list},
+    recording::Recording,
     sample::{Chat, question},
     spot::{Spot, spots},
 };
@@ -17,6 +18,7 @@ use crate::{
 mod drawings;
 mod images;
 mod outcome;
+mod recordings;
 
 /// All rows, in a form that's easy to read: the space above, how far it's indented, what it is.
 fn show(document: &Document) -> Vec<String> {
@@ -61,7 +63,10 @@ fn show_content(content: &Content) -> String {
             for attachment in &prompt.attachments {
                 shown.push_str(&format!(" [{attachment}]"));
             }
-            shown + &show_images(&prompt.images)
+            shown + &show_images(&prompt.images) + &show_recordings(&prompt.recordings)
+        }
+        Content::Recordings { recordings, hidden } => {
+            format!("{hidden} more and{}", show_recordings(recordings))
         }
         Content::Images(gallery) => {
             format!("{:?}{}", gallery.kind, show_images(&gallery.images))
@@ -70,6 +75,7 @@ fn show_content(content: &Content) -> String {
             block,
             is_thought,
             images,
+            recordings,
         } => {
             let kind = match &block.kind {
                 Kind::Text(_) => "text",
@@ -79,9 +85,10 @@ fn show_content(content: &Content) -> String {
                 Kind::Rule => "rule",
             };
             let kind = if *is_thought { "thought" } else { kind };
+            let shown = show_images(images) + &show_recordings(recordings);
             match content.is_only_images() {
-                true => format!("image{}", show_images(images)),
-                false => format!("{kind} {text}{}", show_images(images)),
+                true => format!("image{shown}"),
+                false => format!("{kind} {text}{shown}"),
             }
         }
         Content::Line(line) => {
@@ -173,6 +180,11 @@ fn show_images(images: &[Image]) -> String {
         format!(" <{}{}>", image.name, size.unwrap_or_default())
     };
     images.iter().map(show).collect()
+}
+
+fn show_recordings(recordings: &[Recording]) -> String {
+    let show = |it: &Recording| format!(" <{}>", it.describe());
+    recordings.iter().map(show).collect()
 }
 
 /// Follows a chat, and checks after each step that everything is right.

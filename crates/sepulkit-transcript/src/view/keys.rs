@@ -1,5 +1,7 @@
 //! What the keyboard does.
 
+use std::mem::discriminant;
+
 use gpui_kit::*;
 use sepulkit_link::extensions::Place;
 
@@ -261,10 +263,11 @@ impl Transcript {
         if spots.contains(&spot) {
             return Some((key, spot));
         }
-        if let Spot::Image(_) = spot {
+        if let Spot::Image(_) | Spot::Recording(_) = spot {
             // There's another one at the end.
-            let image = spots.iter().rfind(|spot| matches!(spot, Spot::Image(_)));
-            return Some((key, *image.unwrap_or(&spot)));
+            let kind = discriminant(&spot);
+            let other = spots.iter().rfind(|spot| discriminant(*spot) == kind);
+            return Some((key, *other.unwrap_or(&spot)));
         }
         let Spot::Link(at) = spot else {
             // It comes back if an answer doesn't get to the host, for example.

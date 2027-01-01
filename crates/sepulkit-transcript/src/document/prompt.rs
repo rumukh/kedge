@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::row::{Content, Frame, Gap, Key, Place, Prompt, Row};
-use crate::{gallery::Image, markdown::prompt, safe, words};
+use crate::{gallery::Image, markdown::prompt, recording::Recording, safe, words};
 
 /// A prompt with more lines than this is folded, and then so many are left.
 const LONG_PROMPT: usize = 24;
@@ -55,6 +55,7 @@ pub fn rows(turn: u32, message: &Message, at: Option<Timestamp>, is_open: bool) 
     }
     let author = author(message);
     let (placed, mut attachments) = attachments(message, &text);
+    let mut recordings = recordings(message);
     let stops: Vec<usize> = placed
         .iter()
         .filter_map(|image| Some(image.label.as_ref()?.end))
@@ -77,6 +78,10 @@ pub fn rows(turn: u32, message: &Message, at: Option<Timestamp>, is_open: bool) 
             continues: piece.continues,
             code: piece.code,
             images: std::mem::take(&mut images[index]),
+            recordings: match is_last {
+                true => std::mem::take(&mut recordings),
+                false => Vec::new(),
+            },
             attachments: match is_last {
                 true => std::mem::take(&mut attachments),
                 false => Vec::new(),
@@ -137,8 +142,33 @@ fn share_out(placed: Vec<Placed>, pieces: &mut [prompt::Piece]) -> Vec<Vec<Image
     images
 }
 
-/// The images that come with a message, in the order of the text, and the names of everything else.
-/// `shown` is the text.
+/// The recordings of a message: those that the user has named, and those that come with it.
+fn recordings(message: &Message) -> Vec<Recording> {
+    #[derive(Deserialize)]
+    struct FileChip {
+        file: FileName,
+    }
+    #[derive(Deserialize)]
+    struct FileName {
+        path: String,
+    }
+    // Whoever else has written it could name any file.
+    let is_by_user = message.origin.kind == MessageKind::User;
+    let files = all_chips(message).filter(|_| is_by_user);
+    let files = files.filter_map(|chip| serde_json::from_value::<FileChip>(chip).ok());
+    let named = files.filter_map(|chip| Recording::named(&chip.file.path));
+    let attached = message.attachments.iter().flatten();
+    let mut all: Vec<Recording> = Vec::new();
+    for recording in named.chain(attached.filter_map(Recording::attached)) {
+        if all.iter().all(|it| it.source != recording.source) {
+            all.push(recording);
+        }
+    }
+    all
+}
+
+/// The images that come with a message, in the order of the text, and the names of everything else that can't be
+/// seen or heard. `shown` is the text.
 fn attachments(message: &Message, shown: &str) -> (Vec<Placed>, Vec<String>) {
     let mut placed: Vec<Placed> = Vec::new();
     let mut others = Vec::new();
@@ -146,7 +176,9 @@ fn attachments(message: &Message, shown: &str) -> (Vec<Placed>, Vec<String>) {
     for attachment in message.attachments.iter().flatten() {
         let name = label(attachment);
         let Some(mut image) = Image::attached(attachment) else {
-            others.push(name);
+            if Recording::attached(attachment).is_none() {
+                others.push(name);
+            }
             continue;
         };
         let chip = chips.iter().position(|chip| chip.is_about(attachment));
@@ -206,17 +238,18 @@ struct ImageChip {
 }
 
 fn chips(message: &Message) -> Vec<Chip> {
+    let chips = all_chips(message).filter_map(|chip| serde_json::from_value(chip).ok());
+    chips.collect()
+}
+
+fn all_chips(message: &Message) -> impl Iterator<Item = Value> {
     #[derive(Deserialize)]
     struct Extra {
-        /// There are others, too.
         #[serde(default)]
         chips: Vec<Value>,
     }
     let extra: Option<Extra> = extension::from_meta(message.meta.as_ref());
-    let chips = extra.map_or(Vec::new(), |extra| extra.chips).into_iter();
-    chips
-        .filter_map(|chip| serde_json::from_value(chip).ok())
-        .collect()
+    extra.map_or(Vec::new(), |extra| extra.chips).into_iter()
 }
 
 impl Chip {

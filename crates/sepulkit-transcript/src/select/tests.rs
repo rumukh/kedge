@@ -552,6 +552,7 @@ fn copied_markdown_shows_the_same() {
                     block: block.clone(),
                     is_thought: false,
                     images: Vec::new(),
+                    recordings: Vec::new(),
                 };
                 letters(&linear(&content))
             })

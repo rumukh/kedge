@@ -54,6 +54,15 @@ impl Folder {
         files::uri_there(&self.0, style, "")
     }
 
+    /// The URI of something whose path may begin in this folder.
+    pub fn uri_of(&self, path: &str) -> Option<Uri> {
+        let style = match is_posix(&self.0) {
+            true => PathStyle::Posix,
+            false => PathStyle::Windows,
+        };
+        files::uri_there(path, style, &self.uri()?)
+    }
+
     /// Something in this folder. Its path is relative and has `/`.
     pub fn join(&self, path: &str) -> String {
         let start = self.0.trim_end_matches(is_separator(&self.0));
