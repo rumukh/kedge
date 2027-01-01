@@ -345,6 +345,7 @@ impl Room {
         ));
         let profile = self.folder.join("profile");
         let is_done = sign_in::wait_for_user(&self.folder, &profile, browser, &ours).await?;
+        let profile = sign_in::take_over(&self.folder, profile);
         line(match is_done {
             true => "The user says that they're signed in.",
             false => {

@@ -34,10 +34,11 @@
   fetch("/here");
   const [link, done] = document.querySelectorAll("a, button");
   link.addEventListener("click", () => (done.disabled = false));
-  done.addEventListener("click", () => {
+  done.addEventListener("click", async () => {
+    document.body.innerHTML = "<h1>Thank you</h1><p>This window closes by itself in a few seconds.";
+    await fetch("/signed-in", { method: "POST" });
     // Chrome writes its cookies to the disk after 512 changes, or after 30 seconds.
     for (let at = 0; at < 600; at++) document.cookie = `c${at}=; path=/sepulkit-makes-changes`;
-    document.body.innerHTML = "<h1>Thank you</h1><p>This window closes by itself in a few seconds.";
     fetch("/done", { method: "POST" });
   });
 </script>
