@@ -1465,7 +1465,8 @@ fn failure(error: event::SessionError) -> Failure {
             FailureKind::SignInNeeded
         }
         (Some(429), _) | (_, Some("rate_limit" | "quota")) => FailureKind::RateLimited,
-        (Some(413), _) | (_, Some("context_limit")) => FailureKind::InputTooLong,
+        (Some(413), _) => FailureKind::TooManyBytes,
+        (_, Some("context_limit")) => FailureKind::InputTooLong,
         (Some(408), _) => FailureKind::Connection,
         (Some(500..), _) => FailureKind::Unavailable,
         _ => FailureKind::Other,

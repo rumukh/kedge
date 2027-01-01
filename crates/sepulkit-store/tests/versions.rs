@@ -304,6 +304,7 @@ fn write_everything(folder: &Path) -> Vec<String> {
         model: ModelChoice {
             effort: Some("high".into()),
             max_input_tokens: 1_000_000,
+            max_request_bytes: Some(32 << 20),
             price_step: Some(100_000),
             long_context: Some(true),
             cache_minutes: Some(60),
@@ -467,8 +468,10 @@ fn write_everything(folder: &Path) -> Vec<String> {
         (NoteReason::Advice, "An extension says: Hello."),
     ]);
     player.session.set_setup(setup());
-    // The server doesn't take all of it, so it starts over with less. Extensions aren't asked again,
-    // because the model hasn't seen yet what they've said, so it still gets that.
+    // The server doesn't take all of it, first because of its bytes, and then because of its tokens. So it
+    // starts over with less. Extensions aren't asked again, because the model hasn't seen yet what they've
+    // said, so it still gets that.
+    player.fail(ModelErrorKind::TooManyBytes);
     player.fail(ModelErrorKind::InputTooLong);
 
     // It's still thinking when the user wants to know how far it is. It doesn't talk about its thoughts,
@@ -781,6 +784,16 @@ fn the_written_session_has_everything_in_it() {
         _ => false,
     };
     assert!(log.iter().any(|entry| is_failure(&entry.record)));
+    let had_too_many_bytes = |record: &Record| {
+        matches!(
+            record,
+            Record::RequestFailed {
+                bytes: Some(1..),
+                ..
+            }
+        )
+    };
+    assert!(log.iter().any(|it| had_too_many_bytes(&it.record)));
     let stretches = log.iter().filter_map(|entry| match &entry.record {
         Record::StretchStarted(stretch) => Some(&**stretch),
         _ => None,
@@ -793,7 +806,7 @@ fn the_written_session_has_everything_in_it() {
         (StretchReason::NewTrust, 0, 0),
         (StretchReason::NewTools, 0, 0),
         (StretchReason::Break, 0, 0),
-        (StretchReason::TooLong, 2, 2),
+        (StretchReason::TooLong, 1, 2),
     ];
     assert_eq!(stretches, expected);
 }

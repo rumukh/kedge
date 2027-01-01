@@ -225,7 +225,8 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
             output_price: prices.output_price.and_then(|price| prices.of_token(price)),
             info: ModelInfo {
                 price_step: prices.step(),
-                // That depends on the API.
+                // These depend on the API.
+                max_request_bytes: None,
                 cache_minutes: None,
                 cache_minutes_from_start: None,
                 cache_renews: false,
@@ -292,6 +293,7 @@ impl Candidate {
             output_price: self.output_price,
             default_effort: self.default_effort,
             info: ModelInfo {
+                max_request_bytes: Some(api.max_request_bytes()),
                 cache_minutes,
                 // That's what our requests ask for. It's a promise from the moment something is
                 // written. Reading it only prolongs it by the half an hour from above.

@@ -6,7 +6,7 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Output, Stdio},
@@ -50,30 +50,34 @@ fn start_model() -> (String, Requests) {
     (address, requests)
 }
 
-fn serve(mut stream: TcpStream, seen: &Requests) {
-    let mut received = Vec::new();
-    let mut buffer = [0; 4096];
-    let body = loop {
-        let count = stream.read(&mut buffer).unwrap();
-        if count == 0 {
+/// What Copilot takes for Gemini, in bytes.
+const LARGEST: usize = 5 << 20;
+
+fn serve(stream: TcpStream, seen: &Requests) {
+    let mut stream = BufReader::new(stream);
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        if stream.read_line(&mut head).unwrap() == 0 {
             return;
         }
-        received.extend_from_slice(&buffer[..count]);
-        let text = String::from_utf8_lossy(&received).into_owned();
-        let Some((head, body)) = text.split_once("\r\n\r\n") else {
-            continue;
-        };
-        let head = head.to_lowercase();
-        if head.starts_with("get /news ") {
-            return answer(&mut stream, "text/html", PAGE);
-        }
-        let length = head
-            .lines()
-            .find_map(|it| it.strip_prefix("content-length: "));
-        if body.len() >= length.unwrap().parse().unwrap() {
-            break serde_json::from_str::<Value>(body).unwrap();
-        }
-    };
+    }
+    let head = head.to_lowercase();
+    let length = head
+        .lines()
+        .find_map(|it| it.strip_prefix("content-length: "));
+    let length = length.map_or(0, |length| length.parse().unwrap());
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).unwrap();
+    let mut stream = stream.into_inner();
+    if head.starts_with("get /news ") {
+        return answer(&mut stream, "text/html", PAGE);
+    }
+    if length > LARGEST {
+        seen.lock().unwrap().push("too large".into());
+        let refusal = "HTTP/1.1 413 Request Entity Too Large\r\nconnection: close\r\n\r\n";
+        return stream.write_all(refusal.as_bytes()).unwrap();
+    }
+    let body: Value = serde_json::from_slice(&body).unwrap();
     if body["method"] == "tools/call" {
         let page = json!({
             "title": "News",
@@ -88,8 +92,7 @@ fn serve(mut stream: TcpStream, seen: &Requests) {
     }
     seen.lock().unwrap().push(body.clone());
     let step = next_step(&body);
-    // Roughly what a real one would count.
-    let size = body.to_string().len() / 3;
+    let size = tokens(&body.to_string());
     let mut events = Vec::new();
     if !step.say.is_empty() {
         events.push(json!({ "delta": { "role": "assistant", "content": step.say } }));
@@ -119,6 +122,17 @@ fn serve(mut stream: TcpStream, seen: &Requests) {
     answer(&mut stream, EVENTS, &said);
 }
 
+/// Roughly what a real one would count. For that, all images are the same size.
+fn tokens(body: &str) -> usize {
+    let mut pieces = body.split(IMAGE);
+    let text = pieces.next().unwrap().len();
+    let images = pieces.map(|rest| rest.len() - rest.find('"').unwrap());
+    images.fold(text / 3, |sum, text| sum + 1_090 + text / 3)
+}
+
+/// Comes before each one in a request.
+const IMAGE: &str = "data:image/jpeg;base64,";
+
 fn answer(stream: &mut TcpStream, kind: &str, text: &str) {
     let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\nconnection: close\r\n\r\n");
     stream.write_all((head + text).as_bytes()).unwrap();
@@ -129,7 +143,8 @@ fn next_step(request: &Value) -> Step {
     let messages = request["messages"].as_array().unwrap();
     let text = |message: &Value| match &message["content"] {
         Value::String(text) => text.clone(),
-        parts => parts[0]["text"].as_str().unwrap_or_default().to_owned(),
+        Value::Array(parts) => parts.iter().filter_map(|it| it["text"].as_str()).collect(),
+        _ => String::new(),
     };
     let is_prompt = |it: &Value| it["role"] == "user" && !text(it).starts_with("<note");
     let at = messages.iter().rposition(is_prompt).unwrap();
@@ -144,16 +159,21 @@ fn next_step(request: &Value) -> Step {
             && command.contains(AS_IT_SAYS)
         {
             let all = messages.iter().map(text).collect::<String>();
-            let (_, rest) = all.split_once("old output cleared. To see it: ").unwrap();
+            let (_, rest) = all.split_once("cleared. To see it: ").unwrap();
             let found = rest.split_once(']').unwrap().0;
             call.arguments["command"] = command.replace(AS_IT_SAYS, found).into();
+        }
+        if call.arguments["path"] == AS_IT_SAYS {
+            let results = messages.iter().filter(|it| it["role"] == "tool");
+            let printed = results.map(text).next_back().unwrap();
+            call.arguments["path"] = printed.lines().next().unwrap().trim_end().into();
         }
     }
     step
 }
 
-/// In a command, this stands for the one that the conversation names where something was cleared. Only
-/// the model can see that.
+/// In a command, this stands for the one that the conversation names where something was cleared. As a
+/// path, it's the one that the last command has printed. Only the model can see either.
 const AS_IT_SAYS: &str = "AS-IT-SAYS";
 
 /// Puts a runtime into its own folder, together with what it should say. `most` is how many tokens the
@@ -169,7 +189,9 @@ fn runtime(folder: &Path, url: &str, most: u32) -> PathBuf {
         "name": "Fake Gemini",
         "capabilities": {
             "limits": limits,
-            "supports": { "streaming": true, "toolCalls": true, "parallel_tool_calls": true },
+            "supports": {
+                "streaming": true, "toolCalls": true, "parallel_tool_calls": true, "vision": true,
+            },
         },
         "policy": { "state": "enabled" },
         "vendor": "Sepulkit's tests",
@@ -881,6 +903,75 @@ fn a_conversation_says_how_to_see_what_was_cleared() {
     assert!(results[0].starts_with(cleared), "{}", results[0]);
     let again = format!("Read a.txt\n\n{}Exit code: 0", long("as it was"));
     assert_eq!(results[5], again);
+}
+
+/// Four of these images are as much as the server takes. But none of its requests is refused, nothing is
+/// summarised because of them, and the agent can look at the first one again.
+#[test]
+fn an_agent_sees_more_images_than_a_request_can_have() {
+    let rig = Rig::new();
+    let temporary = rig.project().with_file_name("temporary");
+    fs::create_dir(&temporary).unwrap();
+    let places = ["TEMP", "TMP", "TMPDIR"].map(|name| (name, temporary.clone().into()));
+    let host = [("SEPULKIT_HOST", REAL_HOST.into())];
+    let real = Real::with(rig, host.into_iter().chain(places).collect());
+    real.fine(&["trust"]);
+    // Noise, so that they're still large as a JPEG.
+    let mut state = 1_u32;
+    let mut noise = |_, _| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        image::Rgb(state.to_be_bytes()[..3].try_into().unwrap())
+    };
+    let names: Vec<_> = (0..9).map(|number| format!("{number}.png")).collect();
+    for name in &names {
+        let image = image::RgbImage::from_fn(800, 600, &mut noise);
+        image.save(real.rig.project().join(name)).unwrap();
+    }
+    let sepulkit = env!("CARGO_BIN_EXE_sepulkit-test-cli");
+    let find = match cfg!(windows) {
+        true => format!("function sepulkit {{ & '{sepulkit}' @args }}\n{AS_IT_SAYS}"),
+        false => format!("sepulkit() {{ '{sepulkit}' \"$@\"; }}\n{AS_IT_SAYS}"),
+    };
+    let look = |path: &str| call("read", json!({ "path": path }));
+    let mut steps: Vec<_> = names.iter().map(|name| look(name)).collect();
+    steps.extend([
+        call("shell", json!({ "command": find })),
+        look(AS_IT_SAYS),
+        say("It's the same one."),
+    ]);
+    let answer = real.fine(&[
+        "new",
+        "--id",
+        "look",
+        &prompt("Look at all of them", &steps),
+    ]);
+    assert_eq!(answer, "It's the same one.\n\n");
+
+    let requests = real.requests.lock().unwrap().clone();
+    assert_eq!(
+        requests.len(),
+        steps.len(),
+        "one for each step, and no other"
+    );
+    let images = |request: &Value| -> Vec<String> {
+        let text = request.to_string();
+        let images = text.split(IMAGE).skip(1);
+        images
+            .map(|it| it.split('"').next().unwrap().to_owned())
+            .collect()
+    };
+    let counts: Vec<_> = requests.iter().map(|it| images(it).len()).collect();
+    // Each time, only the new one stays. Everything else in there costs the full price then, so it's rare.
+    assert_eq!(counts, [0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 3, 1]);
+    let first = images(&requests[1]).remove(0);
+    let again = images(requests.last().unwrap());
+    assert!(!images(&requests[10]).contains(&first));
+    assert!(again == [first], "it has got another one");
+    let shown = real.fine(&["show", "look"]);
+    assert!(
+        shown.contains("3 images were cleared to make room"),
+        "{shown}"
+    );
 }
 
 /// This is what Sepulkit is for: an agent changes Sepulkit's code, brings that in with a command, and goes

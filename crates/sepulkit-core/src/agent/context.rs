@@ -10,6 +10,9 @@
 //! break](is_after_break), nothing is in the cache anyway, so that's a good moment for one. Then it
 //! comes [earlier](Limits::after_break).
 //!
+//! A request can also have too many [bytes](super::bytes), mostly because of images. Then only those go
+//! out, and no summary is needed.
+//!
 //! # How much is a token?
 //!
 //! For the same code, Claude Opus 5.6 counts a token for every 2.3 bytes, and GPT-6 for every 3.6.
@@ -19,7 +22,7 @@
 use std::{sync::Arc, time::Duration};
 
 use super::{
-    ContextUse, Limits, Setup, Trust,
+    ContextUse, Limits, Setup, Trust, bytes,
     input::ModelChoice,
     record::{Stretch, StretchReason},
     retell::retell,
@@ -28,6 +31,7 @@ use super::{
     words::{self, Older},
 };
 use crate::{
+    blob::{BlobId, SizeOf},
     id::ExecutionId,
     message::{AssistantMessage, AssistantPart, Message, Part, Usage, UserMessage},
     model::Expected,
@@ -115,9 +119,15 @@ pub(super) enum Plan {
 }
 
 /// `trust` is what the user trusted when the current stretch started.
-pub(super) fn plan(state: &State, setup: &Setup, trust: &Trust, now: Timestamp) -> Plan {
+pub(super) fn plan(
+    state: &State,
+    setup: &Setup,
+    trust: &Trust,
+    size_of: &SizeOf,
+    now: Timestamp,
+) -> Plan {
     let start = |why, material| {
-        let stretch = stretch(state, setup, why, material, None);
+        let stretch = stretch(state, setup, size_of, why, material, None);
         Plan::Start(Box::new(stretch))
     };
     let trouble = &state.carried.trouble;
@@ -137,7 +147,10 @@ pub(super) fn plan(state: &State, setup: &Setup, trust: &Trust, now: Timestamp) 
         && head.made_for.as_ref() == Some(&state.carried.model);
     let is_full = !is_fine && used(state, setup) > limit_at(state, setup, now);
     if is_full || trouble.too_long > head.too_long {
-        return shrink(state, setup, now);
+        return shrink(state, setup, size_of, now);
+    }
+    if bytes::are_too_many(state, size_of) {
+        return start(StretchReason::Full, compact(state));
     }
     // The stretch of an adopted conversation has nothing but its history.
     let is_adopted = head.system.is_empty() && !setup.system.is_empty();
@@ -161,9 +174,9 @@ fn has_changed(before: &Trust, now: &Trust) -> bool {
 }
 
 /// Everything that's there, but with the current system prompt. The tools start over.
-pub(super) fn renewed(state: &State, setup: &Setup) -> Stretch {
-    let material = accepted(state);
-    let mut stretch = stretch(state, setup, StretchReason::NewTools, material, None);
+pub(super) fn renewed(state: &State, setup: &Setup, size_of: &SizeOf) -> Stretch {
+    let (why, material) = (StretchReason::NewTools, accepted(state));
+    let mut stretch = stretch(state, setup, size_of, why, material, None);
     stretch.carried.tool_states.clear();
     stretch
 }
@@ -175,7 +188,7 @@ struct Material {
     against: Vec<Arc<Message>>,
     /// See [`Stretch::summary_at`].
     summary: Option<usize>,
-    /// How many outputs were cleared, and how many images were in them.
+    /// How many outputs were cleared, and how many images, with them or alone.
     cleared: u32,
     images: u32,
 }
@@ -201,10 +214,16 @@ impl Material {
 
     /// See [`cut`].
     fn cut(&mut self, room: u64) {
+        self.change(|history| *history = cut(std::mem::take(history), room));
+    }
+
+    /// Changes messages, but none of their places.
+    fn change<T>(&mut self, change: impl FnOnce(&mut Vec<Arc<Message>>) -> T) -> T {
         let places = self.places_against();
-        self.history = cut(std::mem::take(&mut self.history), room);
+        let result = change(&mut self.history);
         let against = places.into_iter().map(|place| self.history[place].clone());
         self.against = against.collect();
+        result
     }
 }
 
@@ -272,10 +291,11 @@ fn compact(state: &State) -> Material {
     material
 }
 
-fn shrink(state: &State, setup: &Setup, now: Timestamp) -> Plan {
+fn shrink(state: &State, setup: &Setup, size_of: &SizeOf, now: Timestamp) -> Plan {
     let sizes = Sizes::new(state, setup);
     if state.carried.trouble.too_long >= DESPERATE {
-        return Plan::Start(Box::new(summarised(state, setup, now, None, None)));
+        let stretch = summarised(state, setup, size_of, now, None, None);
+        return Plan::Start(Box::new(stretch));
     }
     let mut material = compact(state);
     let history = &material.history;
@@ -292,7 +312,8 @@ fn shrink(state: &State, setup: &Setup, now: Timestamp) -> Plan {
     material.cut(sizes.room());
     material.cleared += count;
     material.images += images;
-    let stretch = stretch(state, setup, full(state, setup, now), material, None);
+    let why = full(state, setup, now);
+    let stretch = stretch(state, setup, size_of, why, material, None);
     Plan::Start(Box::new(stretch))
 }
 
@@ -315,6 +336,7 @@ fn full(state: &State, setup: &Setup, now: Timestamp) -> StretchReason {
 pub(super) fn summarised(
     state: &State,
     setup: &Setup,
+    size_of: &SizeOf,
     now: Timestamp,
     summary: Option<&str>,
     usage: Option<Usage>,
@@ -327,11 +349,11 @@ pub(super) fn summarised(
     keep_question(old, &mut recent);
     if state.carried.trouble.too_long >= DESPERATE {
         for message in &mut recent {
-            *message = without_images(message, words::IMAGE_CLEARED);
+            *message = without_images(message, words::image_cleared);
         }
     }
 
-    let said = Said::in_history(old, &material.against, words::IMAGE_CLEARED);
+    let said = Said::in_history(old, &material.against, words::image_cleared);
     let has_newer = recent.iter().any(|message| is_prompt(message));
     let older = Older::new(!said.is_empty(), has_newer);
     let summary = match (summary, before) {
@@ -350,7 +372,8 @@ pub(super) fn summarised(
     history.extend(recent);
     material.history = history;
     material.cut(sizes.room());
-    stretch(state, setup, full(state, setup, now), material, usage)
+    let why = full(state, setup, now);
+    stretch(state, setup, size_of, why, material, usage)
 }
 
 /// Says in a summary that nothing is known about what came after it.
@@ -364,14 +387,18 @@ fn without_the_rest(mut summary: Arc<Message>) -> Arc<Message> {
     summary
 }
 
+/// Whatever the reason is, its server has to take it.
 fn stretch(
     state: &State,
     setup: &Setup,
+    size_of: &SizeOf,
     why: StretchReason,
     mut material: Material,
     summary: Option<Usage>,
 ) -> Stretch {
     material.tell_last_thoughts(state);
+    let take_out = |history: &mut Vec<_>| bytes::take_out(history, state, setup, size_of);
+    material.images += material.change(take_out);
     let mut carried = state.carried.clone();
     carried.trouble.repair = false;
     carried.since = state.unseen_since();
@@ -609,11 +636,15 @@ pub(super) fn context_use(state: &State, setup: &Setup) -> ContextUse {
 }
 
 fn fixed(system: &str, tools: &[ToolSpec]) -> u64 {
-    let tools: usize = tools
+    text_tokens(fixed_size(system, tools))
+}
+
+/// The same in bytes.
+pub(super) fn fixed_size(system: &str, tools: &[ToolSpec]) -> usize {
+    let tools = tools
         .iter()
-        .map(|tool| tool.description.len() + tool.parameters.to_string().len())
-        .sum();
-    text_tokens(system.len() + tools)
+        .map(|tool| tool.description.len() + tool.parameters.to_string().len());
+    system.len() + tools.sum::<usize>()
 }
 
 pub(super) fn tokens(history: &[Arc<Message>]) -> u64 {
@@ -704,8 +735,8 @@ impl Ends {
     }
 }
 
-/// Clears bulky tool output and the thinking. Also returns how many outputs that were, and how many
-/// images they had. What the user says `against` a call isn't an output.
+/// Clears bulky tool output, images and the thinking. Also returns how many outputs and how many images
+/// that were. What the user says `against` a call isn't an output.
 fn clear(
     history: &[Arc<Message>],
     against: &[Arc<Message>],
@@ -722,12 +753,16 @@ fn clear(
             if (bytes <= BULKY && images == 0) || is_among(message, against) {
                 return message.clone();
             }
-            count += 1;
             all_images += images as u32;
             let mut result = result.clone();
-            let id = result.execution.map(|id| ends.of(id));
-            let text = words::output_cleared(bytes, images, id.as_deref());
-            result.parts = vec![Part::Text(text)];
+            if bytes <= BULKY {
+                result.parts = replace_images(&result.parts, words::image_cleared);
+            } else {
+                count += 1;
+                let id = result.execution.map(|id| ends.of(id));
+                let text = words::output_cleared(bytes, images, id.as_deref());
+                result.parts = vec![Part::Text(text)];
+            }
             Arc::new(Message::ToolResult(result))
         })
         .collect();
@@ -741,8 +776,9 @@ fn to_summarise(
     sizes: &Sizes,
     material: &Material,
 ) -> Vec<Arc<Message>> {
-    let model = &state.carried.model;
-    let is_accepted = state.carried.trouble.too_long == 0 && state.refused().is_none();
+    let (model, trouble) = (&state.carried.model, &state.carried.trouble);
+    let was_too_much = trouble.too_long > 0 || trouble.too_large > 0;
+    let is_accepted = !was_too_much && state.refused().is_none();
     let is_cached = !is_forgotten(state, now, model.cache_minutes.unwrap_or(HOUR));
     let last = state.measured.as_ref();
     let last = last.filter(|_| is_accepted && is_cached);
@@ -821,7 +857,7 @@ fn plain(history: &[Arc<Message>]) -> Vec<Arc<Message>> {
         .iter()
         .map(|message| match &**message {
             Message::Assistant(_) => without_original(message),
-            _ => without_images(message, words::IMAGE_CLEARED),
+            _ => without_images(message, |_| words::IMAGE_CLEARED.into()),
         })
         .collect()
 }
@@ -849,11 +885,11 @@ pub(super) fn readable(history: &[Arc<Message>], accepts_images: bool) -> Vec<Ar
     }
     history
         .iter()
-        .map(|message| without_images(message, words::NO_IMAGES))
+        .map(|message| without_images(message, |_| words::NO_IMAGES.into()))
         .collect()
 }
 
-fn without_images(message: &Arc<Message>, instead: &str) -> Arc<Message> {
+fn without_images(message: &Arc<Message>, instead: impl Fn(&BlobId) -> String) -> Arc<Message> {
     let has_image = |parts: &[Part]| parts.iter().any(|part| matches!(part, Part::Image { .. }));
     match &**message {
         Message::User(message) if has_image(&message.parts) => {
@@ -871,11 +907,11 @@ fn without_images(message: &Arc<Message>, instead: &str) -> Arc<Message> {
     }
 }
 
-pub(super) fn replace_images(parts: &[Part], instead: &str) -> Vec<Part> {
+pub(super) fn replace_images(parts: &[Part], instead: impl Fn(&BlobId) -> String) -> Vec<Part> {
     parts
         .iter()
         .map(|part| match part {
-            Part::Image { .. } => Part::Text(instead.to_owned()),
+            Part::Image { blob, .. } => Part::Text(instead(blob)),
             Part::Text(_) => part.clone(),
         })
         .collect()

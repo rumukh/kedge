@@ -207,6 +207,7 @@ mod tests {
             vendor: "v".into(),
             max_input_tokens: 872_000,
             max_output_tokens: 128_000,
+            max_request_bytes: None,
             efforts: vec!["low".into(), "high".into()],
             accepts_images: true,
             price_step: Some(PriceStep {

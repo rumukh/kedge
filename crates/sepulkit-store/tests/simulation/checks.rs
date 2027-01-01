@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use crate::{
     disk::text_of,
-    fakes::{HALF_A_SUMMARY, flag, is_complete, is_summary, trust, words_of},
+    fakes::{HALF_A_SUMMARY, flag, images, is_complete, is_summary, trust, words_of},
     works::Works,
     world::Time,
 };
@@ -114,6 +114,10 @@ pub struct Checks {
     is_refused: bool,
     /// What the next request has to contain.
     expected: Vec<String>,
+    /// How the images of the conversation are called.
+    images: HashSet<String>,
+    /// A server has refused a request with so many bytes, so every later one has fewer.
+    refused_bytes: Option<u64>,
     /// Others were asked about these.
     heard_prompts: HashSet<String>,
     heard_calls: HashSet<ExecutionId>,
@@ -143,6 +147,12 @@ pub struct Counts {
     pub stretches: usize,
     /// Outputs in requests that say where the whole one is.
     pub found_again: usize,
+    /// The same for images.
+    pub images_found_again: usize,
+    /// Conversations that got smaller only because of their images.
+    pub lighter: usize,
+    /// Requests that had more bytes than a server takes. It hadn't said that before.
+    pub too_large: usize,
     /// Conversations that got smaller because of a long break.
     pub breaks: usize,
     /// Requests that only kept a conversation in the cache.
@@ -232,6 +242,9 @@ impl Counts {
         self.told += more.told;
         self.stretches += more.stretches;
         self.found_again += more.found_again;
+        self.images_found_again += more.images_found_again;
+        self.lighter += more.lighter;
+        self.too_large += more.too_large;
         self.breaks += more.breaks;
         self.kept += more.kept;
         self.changed += more.changed;
@@ -479,6 +492,8 @@ impl Checks {
                 self.last_asked.clear();
                 self.counts.stretches += 1;
                 self.counts.summaries += usize::from(stretch.summary.is_some());
+                let is_lighter = stretch.cleared_images > 0 && stretch.cleared == 0;
+                self.counts.lighter += usize::from(is_lighter);
                 if self.turn.is_none() {
                     // The session has moved, so the tools start over.
                     self.tool_states.clear();
@@ -530,9 +545,15 @@ impl Checks {
                     assert!(twin.is_none(), "two calls have the same ID");
                 }
             }
-            Record::RequestFailed { failure, .. } => {
+            Record::RequestFailed { failure, bytes, .. } => {
                 self.writing = None;
                 self.counts.failed_requests += 1;
+                let is_too_large = failure.kind == FailureKind::TooManyBytes;
+                assert_eq!(is_too_large, bytes.is_some());
+                if let Some(bytes) = bytes {
+                    self.counts.too_large += 1;
+                    self.refused_bytes.get_or_insert(*bytes);
+                }
                 if failure.kind == FailureKind::Rejected {
                     if self.may_be_about_finished() {
                         self.counts.without_thought += 1;
@@ -589,6 +610,8 @@ impl Checks {
                 self.turn_by.extend(ended.by);
                 self.counts.lost_calls += usize::from(ended.end == CallEnd::Unknown);
                 assert!(!ended.parts.is_empty());
+                let images = ended.parts.iter().filter_map(Part::blob);
+                self.images.extend(images.map(|image| image.0[..8].into()));
                 // What a model refuses may go out, together with its answer.
                 if !self.refused {
                     self.expected.extend(first_text(&ended.parts));
@@ -722,14 +745,24 @@ impl Checks {
         assert!(open.is_none(), "{open:?} hasn't ended");
     }
 
-    /// `tokens` is how large it is.
-    pub fn request(&mut self, id: RequestId, request: &ModelRequest, now: Time, tokens: u64) {
+    /// How large it is, in tokens and in bytes.
+    pub fn request(
+        &mut self,
+        id: RequestId,
+        request: &ModelRequest,
+        now: Time,
+        (tokens, bytes): (u64, u64),
+    ) {
         assert!(self.turn.is_some(), "a request without a turn");
         assert!(!self.has_lost_turn(), "the agent works for a lost device");
         let work = self.works.of_turn();
         let is_halted = work.is_some_and(|work| self.halted.contains(&work));
         assert!(!is_halted, "it costs more than it may");
         self.all_calls_have_ended();
+        if images(request).next().is_some() {
+            let most = self.refused_bytes.unwrap_or(u64::MAX);
+            assert!(bytes < most, "{bytes} bytes were too many before");
+        }
         accepted_by_server(request);
         let lines = lines_of(request);
         let sent = Sent {
@@ -821,6 +854,10 @@ impl Checks {
             };
             for part in &result.parts {
                 let Part::Text(text) = part else { continue };
+                if let Some((_, image)) = text.split_once("To see it: sepulkit image ") {
+                    assert!(self.images.contains(&image[..8]), "{text}");
+                    self.counts.images_found_again += 1;
+                }
                 let Some((_, end)) = text.split_once("To see it: sepulkit output ") else {
                     continue;
                 };

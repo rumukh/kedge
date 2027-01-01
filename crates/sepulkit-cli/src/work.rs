@@ -27,6 +27,7 @@ use sepulkit_link::{
     },
     files,
     mirror::Mirror,
+    names::id_of,
 };
 use sepulkit_text::safe;
 use serde_json::{Value, json};
@@ -64,6 +65,17 @@ pub fn only_for_users() -> Result<()> {
 pub fn own_session() -> Option<String> {
     let id = env::var(SESSION_MARK).ok().filter(|id| !id.is_empty())?;
     Some(Talk::new(&format!("ahp-session:/{id}")).session)
+}
+
+/// The same with its name, which the agent doesn't know. `None` on another device, because that doesn't have it.
+pub async fn own_talk(link: &mut Link) -> Result<Option<Talk>> {
+    let own = own_session().filter(|_| link.there().is_none());
+    let Some(own) = own.map(|own| Talk::new(&own)) else {
+        return Ok(None);
+    };
+    let all = link.list().await?.items;
+    let named = all.iter().find(|it| has_id(it, own.id()));
+    Ok(Some(named.map_or(own, |it| Talk::new(&it.resource))))
 }
 
 /// The run of an automation that this program was started for, if it was.
@@ -234,7 +246,9 @@ fn is_certain(list: &[SessionSummary], name: &str) -> bool {
 }
 
 fn has_id(summary: &SessionSummary, name: &str) -> bool {
-    Talk::new(&summary.resource).id() == name || summary.resource == name
+    let talk = Talk::new(&summary.resource);
+    let is_its_id = || id_of(talk.id()).to_string() == name;
+    talk.id() == name || summary.resource == name || is_its_id()
 }
 
 /// All sessions that the user could mean.
@@ -1331,6 +1345,9 @@ mod tests {
         let find = |name: &str| fitting(&list, name).len();
         assert_eq!(fitting(&list, "alpha")[0].title, "2");
         assert_eq!(fitting(&list, "Alpha")[0].title, "1");
+        // That's all an agent knows of its own session.
+        let id = id_of("Alpha").to_string();
+        assert_eq!(fitting(&list, &id)[0].title, "1");
         assert_eq!([find("alpha"), find("ALPHA")], [1, 2]);
     }
 

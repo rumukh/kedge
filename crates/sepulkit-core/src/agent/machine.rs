@@ -6,6 +6,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fmt,
     path::Path,
     sync::Arc,
     time::Duration,
@@ -14,7 +15,7 @@ use std::{
 use serde_json::Value;
 
 use super::{
-    ContextUse, Setup, Status, Trust,
+    ContextUse, Setup, Status, Trust, bytes,
     context::{self, Plan},
     ids::{Ids, time_of},
     input::{
@@ -35,6 +36,7 @@ use super::{
     words,
 };
 use crate::{
+    blob::SizeOf,
     id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
     message::{
         AssistantMessage, AssistantPart, Author, Message, Part, Picture, StopReason, ToolCall,
@@ -81,6 +83,8 @@ struct Live {
     consulting: Option<RequestId>,
     /// See [`Agent::keeps_cache`].
     keeps_cache: bool,
+    /// See [`Agent::knows_sizes`].
+    sizes: Sizes,
     /// See [`Input::AllowAll`]. The inner one is the right with which somebody has said that.
     allows_all: Option<Option<GrantId>>,
     refreshing: Option<RequestId>,
@@ -100,6 +104,20 @@ struct Live {
     moved: HashSet<ExecutionId>,
     /// When the host wakes us.
     wake: Option<Timestamp>,
+}
+
+struct Sizes(Arc<SizeOf>);
+
+impl Default for Sizes {
+    fn default() -> Self {
+        Self(Arc::new(|_| None))
+    }
+}
+
+impl fmt::Debug for Sizes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Sizes")
+    }
 }
 
 #[derive(Debug)]
@@ -295,6 +313,13 @@ impl Agent {
     /// [`Action::Refresh`]. It's off after a start.
     pub fn keeps_cache(&mut self, keeps: bool) {
         self.live.keeps_cache = keeps;
+    }
+
+    /// Says how large the images of the conversation are, and whatever else is sent like them. Without
+    /// this, the agent takes all of it for missing. Then it only finds out from a server that a request
+    /// has too many bytes.
+    pub fn knows_sizes(&mut self, size_of: Arc<SizeOf>) {
+        self.live.sizes = Sizes(size_of);
     }
 
     /// Counts from the next request on, see [`Setup`].
@@ -733,7 +758,7 @@ impl Agent {
         }
         // Without one, the model hasn't heard of the old folder.
         if self.state.stretch.is_some() {
-            let stretch = context::renewed(&self.state, &self.setup);
+            let stretch = context::renewed(&self.state, &self.setup, &*self.live.sizes.0);
             self.save(fx, Record::StretchStarted(Box::new(stretch)));
             let parts = vec![Part::Text(words::moved(from, to))];
             let note = self.own_note(fx, Delivery::Note, parts);
@@ -1160,6 +1185,7 @@ impl Agent {
                 },
                 retry_at: None,
                 usage,
+                bytes: None,
             },
         );
         if usage.is_some() {
@@ -1188,6 +1214,7 @@ impl Agent {
                 },
                 retry_at: None,
                 usage,
+                bytes: None,
             },
         );
         if usage.is_some() {
@@ -1238,7 +1265,8 @@ impl Agent {
         let is_summary = !text.is_empty() && reply.stop != StopReason::Refusal;
         let text = is_summary.then_some(text.as_str());
         let usage = Some(reply.usage.unwrap_or_default());
-        let stretch = context::summarised(&self.state, &self.setup, fx.now, text, usage);
+        let size_of = &*self.live.sizes.0;
+        let stretch = context::summarised(&self.state, &self.setup, size_of, fx.now, text, usage);
         self.start_stretch(fx, turn, stretch);
         self.show_usage(fx, turn);
     }
@@ -1254,6 +1282,8 @@ impl Agent {
         self.live.suspected.take_if(|_| is_rejected);
 
         let trouble = &self.state.carried.trouble;
+        let is_too_long = error.kind == ModelErrorKind::InputTooLong;
+        let is_too_large = error.kind == ModelErrorKind::TooManyBytes;
         if error.kind.is_temporary() && trouble.failures < self.setup.limits.retries {
             let at = fx.now + self.pause(self.state.carried.trouble.failures, error.retry_after);
             let failure = Failure::from(error);
@@ -1263,6 +1293,7 @@ impl Agent {
                     failure: failure.clone(),
                     retry_at: Some(at),
                     usage: None,
+                    bytes: None,
                 },
             );
             fx.events.push(Event::Retrying { turn, failure, at });
@@ -1273,13 +1304,18 @@ impl Agent {
             let asked = self.state.whom.last();
             self.live.suspected = asked.map(|asked| asked.model.clone());
             self.try_without_thought(fx, turn, error.message, None);
-        } else if error.kind == ModelErrorKind::InputTooLong && trouble.too_long < MOST_SQUEEZES {
+        } else if (is_too_long || is_too_large)
+            && trouble.too_long.max(trouble.too_large) < MOST_SQUEEZES
+        {
+            let size_of = &*self.live.sizes.0;
+            let bytes = is_too_large.then(|| bytes::of_request(&self.state, size_of));
             self.save(
                 fx,
                 Record::RequestFailed {
                     failure: error.into(),
                     retry_at: None,
                     usage: None,
+                    bytes,
                 },
             );
         } else {
@@ -2024,7 +2060,8 @@ impl Agent {
         if !self.live.keeps_cache || self.live.held || is_busy {
             return None;
         }
-        let due = keep::due(&self.state, &self.setup, self.trust_before(), fx.now)?;
+        let (trust, size_of) = (self.trust_before(), &*self.live.sizes.0);
+        let due = keep::due(&self.state, &self.setup, trust, size_of, fx.now)?;
         if due.at > fx.now {
             return Some(due.at);
         }
@@ -2053,7 +2090,8 @@ impl Agent {
             self.tell(fx, turn, None, thoughts, NoteReason::LastThought);
         }
 
-        let plan = context::plan(&self.state, &self.setup, self.trust_before(), fx.now);
+        let (trust, size_of) = (self.trust_before(), &*self.live.sizes.0);
+        let plan = context::plan(&self.state, &self.setup, trust, size_of, fx.now);
         let (purpose, history) = match plan {
             Plan::Ask => (Purpose::Reply, self.state.history.clone()),
             Plan::Summarise(history) => {

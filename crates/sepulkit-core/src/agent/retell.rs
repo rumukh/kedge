@@ -80,7 +80,7 @@ pub(super) fn retell(
     let least = LONGEST
         .last()
         .map_or(0, |longest| size(&tell(history, summary, longest)));
-    let said = Said::in_history(history, against, words::TOLD_IMAGE);
+    let said = Said::in_history(history, against, |_| words::TOLD_IMAGE.into());
     let said = said.fit(left.saturating_sub(least.min(left / 2)));
 
     let mut left = left.saturating_sub(said.tokens());

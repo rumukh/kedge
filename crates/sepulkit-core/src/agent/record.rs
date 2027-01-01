@@ -126,6 +126,9 @@ pub enum Record {
         /// What it has used all the same.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
+        /// How many bytes it had, if those were [too many](FailureKind::TooManyBytes).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes: Option<u64>,
     },
 
     ApprovalWanted {
@@ -355,6 +358,8 @@ pub enum FailureKind {
     Unavailable,
     Connection,
     InputTooLong,
+    /// See [`ModelErrorKind::TooManyBytes`].
+    TooManyBytes,
     Rejected,
     NotAllowed,
     Protocol,
@@ -389,6 +394,7 @@ impl From<ModelErrorKind> for FailureKind {
             ModelErrorKind::Unavailable => Self::Unavailable,
             ModelErrorKind::Connection => Self::Connection,
             ModelErrorKind::InputTooLong => Self::InputTooLong,
+            ModelErrorKind::TooManyBytes => Self::TooManyBytes,
             ModelErrorKind::Rejected => Self::Rejected,
             ModelErrorKind::NotAllowed => Self::NotAllowed,
             ModelErrorKind::Protocol => Self::Protocol,
@@ -453,7 +459,7 @@ pub struct Stretch {
     pub history: Vec<Arc<Message>>,
     /// How many old tool outputs were cleared.
     pub cleared: u32,
-    /// How many images were in them. Earlier versions didn't count these.
+    /// How many images went out, with an output or alone. Earlier versions didn't count these.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cleared_images: u32,
     /// What the summary has used, if the model wrote one for this stretch.
@@ -513,8 +519,9 @@ pub enum StretchReason {
     /// would have cost the full price again, so it was a good moment to make it smaller. Earlier
     /// versions read this as [`Full`](Self::Full).
     Break,
-    /// The conversation had reached its [limit](super::ModelChoice::context_limit). That's normal
-    /// upkeep, and the model could have taken more.
+    /// The conversation had reached its [limit](super::ModelChoice::context_limit), or the one for its
+    /// [bytes](super::ModelChoice::max_request_bytes). That's normal upkeep, and the model could have taken
+    /// more.
     // Also stands for anything a newer version may add, so it has to come last.
     #[serde(other)]
     Full,

@@ -252,10 +252,7 @@ impl Images {
                 Message::ToolResult(result) => &result.parts,
                 Message::Assistant(_) => continue,
             };
-            for part in parts {
-                let Part::Image { blob, .. } = part else {
-                    continue;
-                };
+            for blob in parts.iter().filter_map(Part::blob) {
                 if images.contains_key(blob) {
                     continue;
                 }

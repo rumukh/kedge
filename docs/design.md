@@ -337,7 +337,7 @@ With GPT-6.2 Sol, a long context would have cost about twice as much as the norm
 Within a stretch, requests only grow, so nearly all of each one comes from the server's cache. When one would get too long, Sepulkit starts a fresh stretch in one go:
 
 1. The most recent part stays as it is: up to 30%, but at least two steps.
-2. Older tool outputs are cleared if they have more than 1 KB or an image. Older thinking goes out, too.
+2. Older tool outputs are cleared if they have more than 1 KB, and so are older images. Older thinking goes out, too.
 3. If that still leaves more than 60%, the model writes a summary of the older part. If that fails, the previous summary stays. [What the user has said](#what-the-user-has-said) stays in any case.
 
 **A fresh stretch starts small,** however much the model accepts, because nothing of it is in the cache. So these shares are of 400,000 tokens at most, and never of a long context. That way, it has up to 240,000 tokens and always starts at the normal price. In the same replay, twice as much would have cost 12% more, and half as much only 6% less.
@@ -348,11 +348,27 @@ Within a stretch, requests only grow, so nearly all of each one comes from the s
 - **What was cleared can be seen again.** The session keeps every output, and in its place is the command that prints it, such as `[22 KB of old output cleared. To see it: sepulkit output 2b68b7]`. That's what the agent saw then, and not what's in the file today. The ID is the end of the call's own one. It has six digits, or more if two calls in the conversation end the same. If only the middle of a long output is missing, the place says the same.
 - **Without an ID, `sepulkit output` lists all calls,** the latest first, also those that a summary has replaced, and those from before an import. The system prompt says so, because a summary can't know what somebody will look for. An agent doesn't have to know which session it's in.
 - **If the server says that a request is too long,** the next one has half of its size at most, and so on, up to four times in a row.
+- **A request can also have [too many bytes](#bytes),** although it has few tokens.
 - **If the server rejects a request** and the user resumes the turn, the next stretch goes without images and without the original form of the replies, because either could be the reason.
 - **If the model refuses to go on,** the turn ends. The model still gets everything with the next prompt, because the user may want to talk about it. But Claude then refuses everything else, too. So if a model refuses again, Sepulkit takes out what it had refused before and asks once more. Another model still gets all of it, because it may have no problem with that.
 - **Other tools,** for example after an update, another folder, or [a change of trust](#what-an-agent-knows-first) also start a fresh stretch. Whatever else is new in the system prompt waits for the next one.
 
 Extension hooks can add to a request but never rewrite what was already sent.
+
+### Bytes
+
+For a model, an image of 3 MB is no more than one of 50 KB. But every request has all images of its conversation, as Base64, and no server takes a request of any size. With Copilot, that's 32 MB for Claude, GPT, Grok and MAI, and only 5 MB for Gemini, together with all text. So 20 large screenshots can be too much, although they're a tenth of what the model could take. A summary wouldn't help then, because the text is the smallest part.
+
+So Sepulkit counts bytes, too. Before a request gets to 90% of what its server takes, a fresh stretch starts, and only images go out:
+
+- **All text stays, and no summary is written.**
+- **A lot goes out at once,** until a third of the limit is left. That's rare then, and each time costs the server's cache, and some models their thoughts.
+- **The oldest images go first,** and those that the user has attached after all others. Those of the last two steps only go if that isn't enough. If even the new ones don't fit, the agent hears that there are some that it hasn't seen.
+- **In their place is the way back,** as `[An old image was cleared. To see it: sepulkit image 5c3c1f0a]`. For an agent, that command saves the image in the folder for temporary files, where it can read it.
+- **Nobody has to try it out.** The size of each image comes from the disk, and the finished request is checked once more before it's sent. If a server takes less than that, the session remembers how much was too much for this family of models.
+- **The same holds for everything that's sent in this way,** whatever kind of content it is.
+
+**New images are as small as they can be.** If a file has more than 500 KB, Sepulkit also makes a JPEG of it, and takes that if it saves at least a quarter. A drawn scene of 1600 × 900 pixels then has 350 KB, and not 3.6 MB. Text and plain areas are smaller as a PNG, so they stay one, and so does everything that's transparent. In a try with text of 9 to 12 pixels on a busy background, GPT-6 Luna misread 3 of 112 words in the PNG, 4 or 5 in a JPEG with quality 90, and 8 or 9 with 85. That's why it's 90. For Claude, even 75 made no difference. Images that are in a conversation already never change.
 
 ### What the user has said
 

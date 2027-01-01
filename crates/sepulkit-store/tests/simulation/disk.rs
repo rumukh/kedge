@@ -1,6 +1,6 @@
 //! Where a simulated session is saved.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use sepulkit_core::{
     agent::{
@@ -15,10 +15,15 @@ use sepulkit_store::{NewSession, Reader, Session, Store};
 use tempfile::TempDir;
 use uuid::Uuid;
 
+use crate::fakes::size_of;
+
 pub const SESSION: SessionId = SessionId(Uuid::from_u128(0x5e55));
 
 pub trait Disk {
     type Session: SavedSession;
+
+    /// Whether the images of the conversation are there, too. They only pretend to be large.
+    const HAS_IMAGES: bool;
 
     /// A host starts. The first one creates the session, with this model. It has taken these over from
     /// the last one.
@@ -189,6 +194,8 @@ impl Memory {
 impl Disk for Memory {
     type Session = MemorySession;
 
+    const HAS_IMAGES: bool = true;
+
     fn open(
         &mut self,
         model: &ModelChoice,
@@ -197,11 +204,12 @@ impl Disk for Memory {
         now: Timestamp,
         alive: Vec<ExecutionId>,
     ) -> (MemorySession, Output) {
-        let (agent, step) = if self.log.borrow().is_empty() {
+        let (mut agent, step) = if self.log.borrow().is_empty() {
             Agent::new(SESSION, model.clone(), setup, seed, now)
         } else {
             Agent::restore(SESSION, self.saved(alive), setup, seed, now).unwrap()
         };
+        agent.knows_sizes(Arc::new(size_of));
         let output = self.save(step);
         let disk = self.clone();
         (MemorySession { agent, disk }, output)
@@ -304,6 +312,8 @@ impl Files {
 
 impl Disk for Files {
     type Session = FileSession;
+
+    const HAS_IMAGES: bool = false;
 
     fn open(
         &mut self,

@@ -1,7 +1,7 @@
 //! Images and other large content, in files named after their hash.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -27,6 +27,8 @@ pub(crate) struct BlobFiles {
     count: AtomicU64,
     /// Whoever has this can look how old a file is and delete it, and nobody renews it in between.
     age: Mutex<()>,
+    /// See [`BlobFiles::size`].
+    sizes: Mutex<HashMap<BlobId, u64>>,
 }
 
 impl BlobFiles {
@@ -36,6 +38,7 @@ impl BlobFiles {
             folder: folder.to_owned(),
             count: AtomicU64::new(0),
             age: Mutex::default(),
+            sizes: Mutex::default(),
         };
         // Whatever a crash has left unfinished.
         let unfinished = files.unfinished();
@@ -50,6 +53,18 @@ impl BlobFiles {
         let is_it = |path: &Path| fs::metadata(path).is_ok_and(|file| file.len() == size);
         self.path(id)
             .is_ok_and(|path| is_it(&path) && renew(&path, &self.age()))
+    }
+
+    /// How many bytes it has, or `None` if it isn't there. Agents ask for this before each request, and it
+    /// never changes, so the disk is only asked once.
+    pub fn size(&self, id: &BlobId) -> Option<u64> {
+        let sizes = || self.sizes.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(size) = sizes().get(id) {
+            return Some(*size);
+        }
+        let size = fs::metadata(self.path(id).ok()?).ok()?.len();
+        sizes().insert(id.clone(), size);
+        Some(size)
     }
 
     fn age(&self) -> MutexGuard<'_, ()> {
@@ -200,7 +215,10 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         blobs.write(b"abc").unwrap();
         assert_eq!(&blobs.read(&id).unwrap()[..], b"abc");
+        assert_eq!(blobs.size(&id), Some(3));
         let nonsense = BlobId("../../secret".into());
+        assert_eq!(blobs.size(&nonsense), None);
+        assert_eq!(blobs.size(&hash(b"never saved")), None);
         let error = blobs.read(&nonsense).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }

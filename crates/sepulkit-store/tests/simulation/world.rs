@@ -222,7 +222,8 @@ impl<D: Disk> World<D> {
             parallel_calls: rng.pick(&[1, 2, 8]),
             ..Limits::default()
         };
-        let model = Model::new(Rng(rng.next()), kinds);
+        let mut model = Model::new(Rng(rng.next()), kinds);
+        model.has_images = D::HAS_IMAGES;
         let mut checks = Checks::default();
         checks.parallel_calls = limits.parallel_calls;
         checks.after_break = model.kinds.are_known.then_some(after_break);
@@ -830,8 +831,8 @@ impl<D: Disk> World<D> {
                 {
                     assert!(now >= time, "it doesn't wait long enough");
                 }
-                let tokens = self.model.tokens(&request);
-                self.checks.request(id, &request, now, tokens);
+                let size = (self.model.tokens(&request), self.model.bytes(&request));
+                self.checks.request(id, &request, now, size);
                 let is_told = request.history.len() == 1 && fakes::is_summary(&request);
                 if is_told && self.model.kinds.are_known {
                     self.checks.counts.told += 1;

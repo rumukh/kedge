@@ -13,6 +13,7 @@
 //! - [`frugal`]: sockets that still work when the system has no memory left for them.
 //! - [`memory`]: gives memory back to the system.
 //! - [`mirror`]: the client's copy of what the host shows.
+//! - [`names`]: what sessions and prompts are called, and their IDs.
 //! - [`often`]: what happens again and again, for logs.
 //! - [`pass`]: gives another process what's open in this one.
 //! - [`remote`]: hosts on other devices.
@@ -36,6 +37,7 @@ pub mod files;
 pub mod frugal;
 pub mod memory;
 pub mod mirror;
+pub mod names;
 pub mod often;
 pub mod pass;
 pub mod pipe;

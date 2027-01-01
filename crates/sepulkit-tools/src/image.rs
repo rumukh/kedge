@@ -1,7 +1,8 @@
 //! Makes images fit for every model, and small enough for a client that's far away.
 //!
 //! A server refuses a request with an image that's too large, and the image stays in the history.
-//! So the session would be stuck for good.
+//! So the session would be stuck for good. And all images of a conversation are in every request, so the
+//! smaller they are, the more of them an agent can keep.
 
 use std::{
     io::Cursor,
@@ -9,8 +10,13 @@ use std::{
 };
 
 use image::{
-    DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder,
-    imageops::FilterType, metadata::Orientation,
+    DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, Limits,
+    codecs::{
+        jpeg::JpegEncoder,
+        png::{CompressionType, FilterType as PngFilter, PngEncoder},
+    },
+    imageops::FilterType,
+    metadata::Orientation,
 };
 use memchr::memmem;
 
@@ -22,6 +28,14 @@ const LARGEST_SIDE: u32 = 2000;
 
 /// GitHub Copilot takes 3 MB per image for most models.
 const LARGEST_FILE: usize = 3_000_000;
+
+/// A larger file is also tried as a JPEG, and that counts if it's [worth it](is_worth_it). That makes a photo
+/// or a drawn scene many times smaller. Text and plain areas hardly ever get this large as a PNG.
+const LARGE_FILE: usize = 500_000;
+
+/// With this, models read small text on a busy background nearly as well as in a PNG. With 85, which would
+/// make it a third smaller, GPT-6 Luna misread twice as much.
+const QUALITY: u8 = 90;
 
 /// How much memory the pixels of an image may take. That's more than enough for a photo of 100
 /// megapixels.
@@ -116,33 +130,39 @@ pub fn prepare(bytes: Vec<u8>, format: ImageFormat) -> Result<Picture, String> {
     if decoder.total_bytes() > MEMORY || u64::from(width) * new_height * 16 > MEMORY {
         return Err(format!("it's too large: {width} x {height} pixels"));
     }
-    let note = format!("Image, {width} x {height} pixels");
+    let note = |width, height| format!("Image, {width} x {height} pixels");
     let fits = width <= LARGEST_SIDE && height <= LARGEST_SIDE && bytes.len() <= LARGEST_FILE;
     let orientation = decoder.orientation().map_err(problem)?;
     let _turn = wait_for_turn(decoder.total_bytes());
     // Also if it stays as it is: that's how to find out whether it's damaged.
     let mut image = DynamicImage::from_decoder(decoder).map_err(problem)?;
-    if fits && format != ImageFormat::Gif && is_complete(&bytes, format) {
+    let is_fine = fits && format != ImageFormat::Gif && is_complete(&bytes, format);
+    if is_fine && bytes.len() <= LARGE_FILE {
         return Ok(Picture {
             bytes,
             media_type,
-            note,
+            note: note(width, height),
         });
     }
 
     image.apply_orientation(orientation);
+    let (width, height) = (image.width(), image.height());
+    let mut original = is_fine.then_some((bytes, media_type));
     let mut side = LARGEST_SIDE;
     loop {
         if image.width().max(image.height()) > side {
             image = image.resize(side, side, FilterType::Lanczos3);
         }
-        let (bytes, media_type) = encode(&image, format).map_err(problem)?;
+        let encoded = encode(&image, format, original.take());
+        let (bytes, media_type) = encoded.map_err(problem)?;
         if bytes.len() <= LARGEST_FILE {
             let (new_width, new_height) = (image.width(), image.height());
-            let note = if fits {
-                note
-            } else {
-                format!("{note}, reduced to {new_width} x {new_height}")
+            let note = match fits {
+                true => note(width, height),
+                false => format!(
+                    "{}, reduced to {new_width} x {new_height}",
+                    note(width, height)
+                ),
             };
             return Ok(Picture {
                 bytes,
@@ -231,36 +251,63 @@ fn fit(image: DynamicImage, most: (u32, u32)) -> DynamicImage {
 }
 
 /// A JPEG is the smallest, but nothing in it can be transparent.
-fn encode_small(image: &DynamicImage) -> Result<(Vec<u8>, &'static str), image::ImageError> {
+fn encode_small(image: &DynamicImage) -> Result<(Vec<u8>, &'static str), ImageError> {
     let mut bytes = Vec::new();
-    if image.color().has_alpha() {
+    if is_transparent(image) {
         let image = image.to_rgba8();
-        if image.pixels().any(|pixel| pixel.0[3] < u8::MAX) {
-            image.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)?;
-            return Ok((bytes, "image/png"));
-        }
+        image.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)?;
+        return Ok((bytes, "image/png"));
     }
     let encoder = JpegEncoder::new_with_quality(&mut bytes, 85);
     image.to_rgb8().write_with_encoder(encoder)?;
     Ok((bytes, "image/jpeg"))
 }
 
-/// Screenshots stay sharp, photos stay small.
+fn is_transparent(image: &DynamicImage) -> bool {
+    let is_clear = |pixel: &image::Rgba<u8>| pixel.0[3] < u8::MAX;
+    image.color().has_alpha() && image.to_rgba8().pixels().any(is_clear)
+}
+
+/// Whether so many bytes less are worth a JPEG, which always loses a little. So an image that is one already,
+/// for example because the agent looks at it again, stays as it is.
+fn is_worth_it(jpeg: usize, original: usize) -> bool {
+    jpeg <= original / 4 * 3
+}
+
+/// Screenshots stay sharp, photos stay small. If the image has just been read, `original` is its file, and
+/// the result is never larger than that.
 fn encode(
     image: &DynamicImage,
     from: ImageFormat,
-) -> Result<(Vec<u8>, &'static str), image::ImageError> {
-    let mut bytes = Vec::new();
-    if from != ImageFormat::Jpeg {
-        image.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)?;
-        if bytes.len() <= LARGEST_FILE {
-            return Ok((bytes, "image/png"));
+    original: Option<(Vec<u8>, &'static str)>,
+) -> Result<(Vec<u8>, &'static str), ImageError> {
+    let mut sharp = match original {
+        // A photo only gets larger as a PNG.
+        None if from == ImageFormat::Jpeg => None,
+        None => {
+            let mut png = Vec::new();
+            // Without a filter, text gets a lot smaller. Where it doesn't help, a JPEG does.
+            let (compression, filter) = (CompressionType::Default, PngFilter::NoFilter);
+            let encoder = PngEncoder::new_with_quality(&mut png, compression, filter);
+            image.write_with_encoder(encoder)?;
+            Some((png, "image/png"))
         }
-        bytes.clear();
+        original => original,
+    };
+    let is_enough = |(bytes, _): &(Vec<u8>, _)| {
+        bytes.len() <= LARGE_FILE || bytes.len() <= LARGEST_FILE && is_transparent(image)
+    };
+    if let Some(sharp) = sharp.take_if(|it| is_enough(it)) {
+        return Ok(sharp);
     }
-    let encoder = JpegEncoder::new_with_quality(&mut bytes, 85);
+    let mut jpeg = Vec::new();
+    let encoder = JpegEncoder::new_with_quality(&mut jpeg, QUALITY);
     image.to_rgb8().write_with_encoder(encoder)?;
-    Ok((bytes, "image/jpeg"))
+    let is_better = |(bytes, _): &(Vec<u8>, _)| {
+        bytes.len() <= LARGEST_FILE && !is_worth_it(jpeg.len(), bytes.len())
+    };
+    let sharp = sharp.filter(is_better);
+    Ok(sharp.unwrap_or((jpeg, "image/jpeg")))
 }
 
 #[cfg(test)]
@@ -411,8 +458,61 @@ mod tests {
             .unwrap();
         assert!(bytes.len() > LARGEST_FILE);
         let result = prepare(bytes, ImageFormat::Png).unwrap();
-        assert!(result.bytes.len() <= LARGEST_FILE);
+        assert!((LARGE_FILE..=LARGEST_FILE).contains(&result.bytes.len()));
         assert_eq!(result.media_type, "image/jpeg");
+
+        // The agent can save that and look at it again. Then it doesn't get any worse.
+        let again = prepare(result.bytes.clone(), ImageFormat::Jpeg).unwrap();
+        assert!(again.bytes == result.bytes);
+    }
+
+    /// All images of a conversation are in every request.
+    #[test]
+    fn a_large_file_is_sent_in_its_smallest_form() {
+        // Like a drawn scene: soft colours with a little noise.
+        let mut state = 1u32;
+        let mut noise = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        let scene = RgbImage::from_fn(800, 600, |x, y| {
+            image::Rgb([x / 4, y / 3, (x + y) / 6].map(|color| color as u8 / 2 + noise() % 12))
+        });
+        let as_png = |image: DynamicImage| {
+            let mut bytes = Vec::new();
+            let mut file = Cursor::new(&mut bytes);
+            image.write_to(&mut file, ImageFormat::Png).unwrap();
+            bytes
+        };
+        let png = as_png(scene.clone().into());
+        assert!(png.len() > LARGE_FILE);
+        let result = prepare(png.clone(), ImageFormat::Png).unwrap();
+        assert_eq!(result.media_type, "image/jpeg");
+        assert!(result.bytes.len() < png.len() / 4, "{}", result.bytes.len());
+        assert_eq!(size(&result.bytes), Some((800, 600)));
+        assert_eq!(result.note, "Image, 800 x 600 pixels");
+
+        // It's a photo already, but it has more than anybody can see.
+        let mut photo = Vec::new();
+        let encoder = JpegEncoder::new_with_quality(&mut photo, 100);
+        scene.write_with_encoder(encoder).unwrap();
+        assert!(photo.len() > LARGE_FILE);
+        let result = prepare(photo.clone(), ImageFormat::Jpeg).unwrap();
+        assert!(result.bytes.len() < photo.len() / 2);
+
+        // As a JPEG, this would be larger, and that one would be black where nothing is.
+        let dots = RgbImage::from_fn(900, 900, |_, _| image::Rgb([noise() / 128 * 255; 3]));
+        let clear = image::RgbaImage::from_fn(600, 400, |x, _| {
+            image::Rgba([noise(), noise(), noise(), x as u8])
+        });
+        for image in [DynamicImage::from(dots), clear.into()] {
+            let png = as_png(image);
+            let sizes = LARGE_FILE..LARGEST_FILE;
+            assert!(sizes.contains(&png.len()), "{}", png.len());
+            let result = prepare(png.clone(), ImageFormat::Png).unwrap();
+            assert_eq!(result.media_type, "image/png");
+            assert!(result.bytes == png, "it stays as it is");
+        }
     }
 
     #[test]

@@ -233,6 +233,7 @@ impl ModelProvider for ScriptedModel {
             vendor: "Sepulkit's tests".into(),
             max_input_tokens: 200_000,
             max_output_tokens: 20_000,
+            max_request_bytes: None,
             efforts: efforts.iter().map(ToString::to_string).collect(),
             accepts_images: true,
             price_step,
