@@ -1648,9 +1648,15 @@ async fn a_call_says_how_its_checks_have_ended() {
                 vec![format!("pytest 1: {}, 3 tests", unknown("1"))],
             ),
             (
+                "./pytest 2 2>&1 | Select-Object -Last 40",
+                "./pytest 2 2>&1 | tail -40",
+                vec!["pytest 2: 2, 3 tests".into()],
+            ),
+            // There may have been more before that line.
+            (
                 "./pytest 2 2>&1 | Select-Object -Last 1",
                 "./pytest 2 2>&1 | tail -1",
-                vec!["pytest 2: 2, 3 tests".into()],
+                vec!["pytest 2: 2".into()],
             ),
             (
                 "cd web; ./pytest 3",

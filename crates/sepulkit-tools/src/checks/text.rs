@@ -132,8 +132,8 @@ impl About {
             pairs.for_each(|(check, source)| check.source = source);
         }
         if checks.is_empty() {
-            // If there are some all the same, a script in there has started them.
-            limits.extend(pipes.iter().filter_map(|pipe| most_lines(pipe, 0)));
+            // If there are some all the same, a script has started them, and nobody knows what it shows.
+            limits.push(0);
         }
         changing.dedup();
         let all_bring = changing.iter().all(|(_, brings)| *brings);
@@ -705,8 +705,7 @@ mod tests {
             ("cargo test 2>&1 | grep result", false),
             ("cargo test 2>&1 | tail -40 | grep result", false),
             ("cargo test > log.txt 2>&1; tail -5 log.txt", false),
-            ("./ci.sh | tail -5", false),
-            ("./ci.sh", true),
+            ("./ci.sh", false),
         ] {
             assert_eq!(shown(command, Language::Bash), expected, "{command}");
         }
