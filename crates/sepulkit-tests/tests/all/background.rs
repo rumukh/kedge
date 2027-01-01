@@ -791,7 +791,7 @@ fn nobody_waits_forever_for_a_task_that_never_ends() {
 /// once that nobody knows what has come of it, and nothing starts again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_can_die_just_after_a_limit() {
-    for after in [1_900, 2_020, 2_060, 2_100, 2_200, 2_500] {
+    for after in [1_950, 2_000, 2_010, 2_030, 2_060, 2_200] {
         let rig = Rig::new();
         rig.start_host_with(&[(SHORT_LIMIT, "1000")]);
         let mut client = rig.client().await;
@@ -820,13 +820,17 @@ async fn a_host_can_die_just_after_a_limit() {
     }
 }
 
-/// How often the agent has read this. A call that has failed has it twice: as its result, and as its error.
+/// How often the agent has read this: as what starts a turn, as a note in the middle of one, or as the result of a
+/// call. If that has failed, clients get it twice, because it's the error, too.
 fn times_read(turns: &[Turn], words: &str) -> usize {
     let turns = json!(turns);
     let read = turns.as_array().unwrap().iter().map(|turn| {
         let parts = turn["responseParts"].as_array().unwrap().iter();
-        let results = parts.map(|part| &part["toolCall"]["content"]);
-        let read = std::iter::once(&turn["message"]).chain(results);
+        let parts = parts.map(|part| match part.get("toolCall") {
+            Some(call) => &call["content"],
+            None => part,
+        });
+        let read = std::iter::once(&turn["message"]).chain(parts);
         read.filter(|it| it.to_string().contains(words)).count()
     });
     read.sum()

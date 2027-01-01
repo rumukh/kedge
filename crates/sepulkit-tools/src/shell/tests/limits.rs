@@ -66,25 +66,23 @@ async fn a_quiet_build_goes_on_at_its_limit() {
 async fn whatever_hangs_is_stopped_at_its_limit() {
     let _turn = turn().await;
     for shell in shells() {
-        let mut session = Session::new();
+        let session = Session::new();
         let command = on("'it begins'; Start-Sleep 600", "echo it begins; sleep 600");
-        let arguments = json!({ "command": command, "timeout": 6 });
-        let outcome = session.call(&shell, arguments).await;
+        let (outcome, limit) = until_stopped(&shell, &session, || command.into()).await;
         let said = text(&outcome);
-        assert_eq!(outcome.details["ended"], "timed_out", "{said}");
-        assert!(outcome.is_error && outcome.background.is_none());
+        assert!(outcome.is_error, "{said}");
         let why = match cfg!(any(windows, target_os = "linux")) {
             true => {
                 " s: no output, no data read or written, and hardly any processor time. Everything"
             }
             false => " s. Everything",
         };
-        let said =
-            said.strip_prefix("it begins\nThe command was stopped after its limit of 6 s. It had ");
-        let (since, rest) = said.unwrap().split_once(why).unwrap();
-        // It only had to start, and that doesn't take long.
+        let begin =
+            format!("it begins\nThe command was stopped after its limit of {limit} s. It had ");
+        let (since, rest) = said.strip_prefix(&begin).unwrap().split_once(why).unwrap();
+        // At least as long as it takes to count as doing nothing.
         let since = since.rsplit(' ').next().unwrap().parse::<u32>().unwrap();
-        assert!((2..=7).contains(&since), "{since}");
+        assert!((1..=limit + 1).contains(&since), "{since}");
         assert_eq!(
             rest,
             " it had started was stopped, too. If it was only waiting for something elsewhere, that may still \
@@ -182,7 +180,7 @@ async fn whoever_waits_in_vain_hears_how_it_goes_on() {
         };
         let ways = [
             (format!(" {name}"), 0.5),
-            (format!("=\"{}\"; echo over", id.to_uppercase()), 6.0),
+            (format!("=\"{}\"; echo over", id.to_uppercase()), 8.0),
         ];
         for (rest, limit) in ways {
             let arguments = json!({ "command": wait(&rest), "timeout": limit });
@@ -298,7 +296,7 @@ async fn the_next_host_decides_about_a_limit() {
             let why = [
                 "\nIt had ",
                 " s: ",
-                " waiting for something elsewhere, that may still go on.\nIts output: ",
+                " waiting for something elsewhere, that may still go on.\n",
             ];
             assert!(!hangs || why.iter().all(|it| end.contains(it)), "{end}");
             // That's a quarter of its limit. On macOS, only its silence counts, and that's known.

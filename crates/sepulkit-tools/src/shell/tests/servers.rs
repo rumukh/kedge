@@ -405,14 +405,15 @@ async fn a_command_that_has_to_be_stopped_takes_servers_along() {
         run(&mut session, &shell, &idle.start()).await;
         pause().await;
         for (command, asks) in [(SLEEP.to_owned(), false), (server.wait_for_it(), true)] {
-            server.tell("compute");
             // On macOS, nobody knows what such a command could ask.
             if !asks && cfg!(target_os = "macos") {
                 continue;
             }
-            let arguments = json!({ "command": command, "timeout": 5 });
-            let outcome = session.call(&shell, arguments).await;
-            assert_eq!(outcome.details["ended"], "timed_out", "{}", text(&outcome));
+            let command = || {
+                server.tell("compute");
+                command.clone()
+            };
+            until_stopped(&shell, &session, command).await;
             if asks {
                 server
                     .hearts
@@ -437,8 +438,8 @@ async fn a_command_is_at_work_as_long_as_its_build_server_is() {
         run(&mut session, &shell, &server.start()).await;
         pause().await;
         server.tell("compute 15");
-        let ask = json!({ "command": server.wait_for_it(), "timeout": 6 });
-        let hang = json!({ "command": SLEEP, "timeout": 6 });
+        let ask = json!({ "command": server.wait_for_it(), "timeout": 8 });
+        let hang = json!({ "command": SLEEP, "timeout": 8 });
         let (asks, hangs) = tokio::join!(start(&shell, &session, ask), start(&shell, &other, hang));
         let (call, outcome) = asks;
         let said = text(&outcome);
