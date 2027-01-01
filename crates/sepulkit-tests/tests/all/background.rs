@@ -16,7 +16,7 @@ use sepulkit_link::{
     names,
 };
 use sepulkit_tests::{
-    FORGET, SILENCE,
+    FORGET, REAL_TOOLS, SILENCE,
     script::{Step, call, calls, prompt, say},
 };
 use serde_json::{Value, json};
@@ -662,7 +662,7 @@ fn an_agent_hears_that_its_task_hangs() {
     let waited = end(waiting.unwrap());
     assert_eq!(waited.code, 0, "{waited:?}");
     assert!(
-        waited.out.starts_with("It's still running, but "),
+        waited.out.starts_with("This has printed nothing for "),
         "{waited:?}"
     );
     assert!(end(agent("--stop", &loud)).out.starts_with("Stopped: "));
@@ -748,7 +748,10 @@ fn an_agent_can_wait_for_its_task_and_stop_its_server() {
     rig.release("task");
     let waited = end(waiting);
     assert_eq!(waited.code, 0, "{waited:?}");
-    assert!(waited.out.starts_with("It has ended"), "{waited:?}");
+    let says_all = waited.out.contains("\ntask is done\nIts output: ");
+    // On a busy computer, the agent may have heard of it by then. It isn't in a call of its own here.
+    let is_late = waited.out.starts_with("It has ended");
+    assert!(says_all || is_late, "{waited:?}");
     fine(&rig, &["wait", &session]);
     let shown = json(&rig, &["show", &session, "--all"]);
     let turns = shown["turns"].as_array().unwrap();
@@ -759,6 +762,40 @@ fn an_agent_can_wait_for_its_task_and_stop_its_server() {
         [ledger["task"], ledger["server"], ledger["other"]],
         [(1, 1), (1, 0), (1, 0)]
     );
+}
+
+/// It waits in a call, as it was told to. The result says all there is, so there's nothing to add.
+#[test]
+fn an_agent_that_waits_in_a_call_hears_the_end_once() {
+    let rig = Rig::new();
+    rig.start_host_with(&[(REAL_TOOLS, "1")]);
+    fine(&rig, &["allow-all", "on"]);
+    let session = new_session(&rig);
+    let program = rig.sepulkit(&[]).get_program().display().to_string();
+    let wait = match cfg!(windows) {
+        true => format!(
+            "$id = (& '{program}' running)[0].Substring(0, 8); & '{program}' running --wait $id"
+        ),
+        false => format!("'{program}' running --wait $('{program}' running | head -c 8)"),
+    };
+    let steps = [
+        run("task", "task"),
+        call("shell", json!({ "command": wait })),
+        say("I see."),
+    ];
+    rig.hold("task");
+    let build = prompt("Build it", &steps);
+    fine(&rig, &["prompt", &session, "--no-wait", &build]);
+    wait_until("the second call", || rig.requests().len() == 2);
+    rig.release("task");
+    fine(&rig, &["wait", &session]);
+    let shown = json(&rig, &["show", &session, "--all"]);
+    assert_eq!(shown["turns"].as_array().unwrap().len(), 1, "{shown}");
+    let shown = shown.to_string();
+    let said = shown.matches("This has ended after ").count();
+    assert_eq!(said, 1, "{shown}");
+    assert!(shown.contains(r"\ntask is done\nIts output: "), "{shown}");
+    assert_eq!(listed(&rig, &session).background, []);
 }
 
 /// Somebody who stops the agent sees at once what goes on, and can stop that, too.

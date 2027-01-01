@@ -1,16 +1,18 @@
 //! Creates processes, and takes care with those from the Microsoft Store. PowerShell often comes from there.
 //!
 //! All programs of a package share a container. When the last of them has ended, Windows removes it, and the
-//! next one gets a new one. If two are created at that very moment, the service that does this runs in
-//! circles for ever. From then on, whoever wants to create a program of that package hangs, until Windows is
-//! restarted. Nothing else helps, not even the end of those who have caused it.
+//! next one gets a new one. If two are created at that very moment, the service that does this, `Appinfo`, runs
+//! in circles for ever. From then on, whoever wants to create a program of that package hangs. It doesn't help
+//! to end those who have caused it, and Windows can't stop the service either. But an administrator can end its
+//! process and then start it again. Restarting Windows helps, too.
 //!
-//! It's a bug in Windows, and a hundred lines without anything of ours show it within a minute. But if there's
-//! only one at a time, that has never happened, so here they come one after another. And as long as they come
-//! and go, one more PowerShell stays there, asleep. So there's no last one, and Windows removes nothing. That's
-//! for everybody else who creates some, such as commands and the user.
+//! It's a bug in Windows, and nine lines of PowerShell without anything of ours show it within a few minutes.
+//! But if there's only one at a time, that has never happened, so here they come one after another. And as long
+//! as they come and go, one more PowerShell stays there, asleep. So there's no last one, and Windows removes
+//! nothing. That's for everybody else who creates some, such as commands and the user.
 //!
-//! If somebody gets Windows stuck all the same, nobody waits here for ever.
+//! If somebody gets Windows stuck all the same, nobody waits here for ever. The user hears what helps, and as
+//! soon as they've done it, everything goes on.
 
 use std::{
     ffi::OsStr,
@@ -29,7 +31,8 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::GENERIC_READ,
+    Foundation::{ERROR_CANT_ACCESS_FILE, GENERIC_READ},
+    System::Rpc::RPC_S_CALL_FAILED,
     System::Threading::{
         CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
         EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, ResumeThread, STARTF_USECOUNTCHARS,
@@ -49,6 +52,10 @@ const CONSOLE_SIZE: (u32, u32) = (200, 9000);
 
 /// How long Windows may take to create a program from the Store. Usually it's 20 ms.
 const LONGEST: Duration = Duration::from_secs(60);
+
+/// If somebody ends that service, whatever it's just creating fails with the first of these. And in each process
+/// that it has worked for, the next creation fails with the second one. The one after that works.
+const SERVICE_HAS_GONE: [u32; 2] = [RPC_S_CALL_FAILED.cast_unsigned(), ERROR_CANT_ACCESS_FILE];
 
 /// How long one stays asleep after the last creation. The Store can't update PowerShell before that.
 const KEEP: Duration = Duration::from_secs(60 * 60);
@@ -126,12 +133,30 @@ pub fn create(program: &OsStr, mut order: Order) -> io::Result<Created> {
 
 /// Only what it says about the kind of error counts for others.
 pub fn stuck() -> io::Error {
-    let problem = "Windows is stuck, and can't start programs from the Store until it's restarted";
+    let problem = "Windows is stuck, and can't start programs from the Store";
     io::Error::new(io::ErrorKind::TimedOut, problem)
+}
+
+/// Creates something again if that service has gone, until neither of the two can be the reason any more. Nothing
+/// has run until then, so nothing happens twice.
+fn in_spite_of_the_service<T>(mut create: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut result = create();
+    for _ in SERVICE_HAS_GONE {
+        let code = result.as_ref().err().and_then(io::Error::raw_os_error);
+        if !code.is_some_and(|code| SERVICE_HAS_GONE.contains(&code.cast_unsigned())) {
+            break;
+        }
+        result = create();
+    }
+    result
 }
 
 impl Order {
     fn create(&mut self) -> io::Result<Created> {
+        in_spite_of_the_service(|| self.try_to_create())
+    }
+
+    fn try_to_create(&mut self) -> io::Result<Created> {
         // Without this list the program would also get what other threads happen to have open
         // for their own programs.
         let handles: Vec<_> = self.handles.iter().map(|it| it.as_raw_handle()).collect();
@@ -312,6 +337,31 @@ mod tests {
             (r"C:\WindowsAppsAreGreat\pwsh.exe", false),
         ] {
             assert_eq!(is_from_store(OsStr::new(program)), expected, "{program}");
+        }
+    }
+
+    /// The user has freed Windows. A creation that hung fails because of that, and so does the next one.
+    #[test]
+    fn it_works_again_when_the_service_was_started_again() {
+        for (codes, tries, end) in [
+            (&[][..], 1, Ok(())),
+            (&[1920], 2, Ok(())),
+            (&[1726, 1920], 3, Ok(())),
+            // It's about something else.
+            (&[5], 1, Err(5)),
+            (&[1920, 2], 2, Err(2)),
+            (&[1920; 9], 3, Err(1920)),
+        ] {
+            let mut count = 0;
+            let result = in_spite_of_the_service(|| {
+                count += 1;
+                match codes.get(count - 1) {
+                    Some(code) => Err(io::Error::from_raw_os_error(*code)),
+                    None => Ok(()),
+                }
+            });
+            let result = result.map_err(|problem| problem.raw_os_error().unwrap());
+            assert_eq!((count, result), (tries, end), "{codes:?}");
         }
     }
 
