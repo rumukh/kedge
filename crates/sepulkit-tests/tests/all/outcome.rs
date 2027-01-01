@@ -1,9 +1,19 @@
 //! What has come of a turn, for people and agents in a terminal. Everything is real except the model: the host, the
 //! tools, the shell, Git and the checks.
 
-use std::{fs, thread, time::Duration};
+use std::{
+    env, fs,
+    io::Read,
+    process::Stdio,
+    thread,
+    time::{Duration, Instant},
+};
 
-use sepulkit_tests::script::{Step, call, prompt, say};
+use sepulkit_tests::{
+    hosts,
+    measure::used,
+    script::{Step, call, prompt, say},
+};
 use serde_json::{Value, json};
 
 use crate::{real::Real, rig::wait_until};
@@ -171,4 +181,81 @@ fn a_turn_knows_what_it_has_changed_before_a_crash() {
     assert!(list.starts_with(line), "{list}");
     let gap = "Sepulkit has ended in the middle of this, so what happened right before that may be missing.\n";
     assert!(list.ends_with(gap), "{list}");
+}
+
+/// One of the longest turns that people have: hundreds of calls, one after another. Once with Git and once without, so the
+/// difference is what it costs to look at what changes.
+///
+/// ```sh
+/// SEPULKIT_CALLS=500 cargo test --release -p sepulkit-tests --test all -- --ignored --nocapture outcome::a_long_turn
+/// ```
+#[test]
+#[ignore = "it takes some minutes"]
+fn a_long_turn_stays_quick() {
+    const FILES: usize = 1_300;
+    let calls = env::var("SEPULKIT_CALLS").map_or(60, |calls| calls.parse().unwrap());
+    let steps = (0..calls).map(|call| match call % 5 {
+        0 | 1 => {
+            let path = format!("src/{}.rs", call % 40);
+            let content = format!(
+                "fn main() {{\n    call({call});\n}}\n{}",
+                "// a\n".repeat(200)
+            );
+            sepulkit_tests::script::call("write", json!({ "path": path, "content": content }))
+        }
+        2 => shell(&format!("echo {call} > notes/{}.txt", call % 30)),
+        3 => shell(CHECK),
+        _ => shell("git log --oneline"),
+    });
+    let slow = |step| Step { pause: 300, ..step };
+    let steps: Vec<Step> = steps.map(slow).chain([say("Done.")]).collect();
+    for has_git in [true, false] {
+        let real = Real::new();
+        for folder in ["src", "notes", "more"] {
+            fs::create_dir(real.rig.project().join(folder)).unwrap();
+        }
+        real.rig.file("main.rs", "fn main() {}\n");
+        (0..FILES).for_each(|file| real.rig.file(&format!("more/{file}.txt"), "some text\n"));
+        if has_git {
+            real.rig.commit_project();
+        }
+        real.fine(&["trust"]);
+        let host = hosts::newest(&real.rig.place.folder).unwrap();
+        let before = used(host).unwrap();
+        let start = Instant::now();
+        let mut waiting = real.command(&["new", "--id", "long", &prompt("Work", &steps)]);
+        let mut waiting = waiting.stdout(Stdio::null()).spawn().unwrap();
+        let (mut largest, mut most) = (0, 0);
+        while waiting.try_wait().unwrap().is_none() {
+            let looks = real.rig.place.folder.join("looks");
+            let logs = fs::read_dir(looks).into_iter().flatten().flatten();
+            let logs = logs.filter_map(|log| Some(log.metadata().ok()?.len()));
+            largest = largest.max(logs.sum::<u64>());
+            most = most.max(used(host).unwrap().memory);
+            thread::sleep(Duration::from_millis(200));
+        }
+        let (took, after) = (start.elapsed(), used(host).unwrap());
+        let mut notes = String::new();
+        waiting
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut notes)
+            .unwrap();
+        let start = Instant::now();
+        let list = real.fine(&["changes", "long"]);
+        let shown = start.elapsed();
+        let session = fs::read_dir(real.rig.place.folder.join("sessions")).unwrap();
+        let session = session.map(|it| it.unwrap().metadata().unwrap().len());
+        println!(
+            "{calls} calls, Git {has_git}: {took:.1?}, {:.1?} of it in the host, {} MB more memory, {} KB seen, {} KB in \
+             the session, the list after {shown:.1?}\n{}\n{}",
+            after.cpu - before.cpu,
+            most.saturating_sub(before.memory) >> 20,
+            largest >> 10,
+            session.sum::<u64>() >> 10,
+            last_line(&notes),
+            list.lines().take(5).collect::<Vec<_>>().join("\n"),
+        );
+    }
 }
