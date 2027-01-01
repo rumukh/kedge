@@ -14,6 +14,7 @@ mod pictures;
 pub mod run;
 pub mod sent;
 pub mod summary;
+mod together;
 mod work;
 
 use std::{
@@ -58,6 +59,7 @@ use self::{
     run::{About, RunJob},
     sent::SentFrom,
     summary::{Marks, RunOf},
+    together::OfOthers,
 };
 pub use self::{carry_out::Part, open::now};
 use crate::{
@@ -145,6 +147,8 @@ pub enum Job {
     Where(Box<dyn FnOnce(Result<extensions::Place, Fault>) + Send>),
     /// An agent wants to give work to another one.
     GiveWork(Wish),
+    /// Others work for what the user has said here. That's no reason to import a session.
+    HearOfOthers(OfOthers),
     /// The user has done something in an extension that sends this.
     Prompt {
         prompt: Prompt,
@@ -725,6 +729,12 @@ impl Actor {
                 work(open.map(|open| open.whereabouts()));
             }
             Job::GiveWork(wish) => self.give_work(wish),
+            Job::HearOfOthers(news) => {
+                // If it doesn't exist any more, nobody looks at it either.
+                if let Ok(open) = self.open() {
+                    open.hear_of_others(news);
+                }
+            }
             Job::Prompt { prompt, answer } => {
                 let done = match self.open() {
                     Ok(open) => {

@@ -2041,6 +2041,7 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
     assert_eq!(give_more(&rig, &talk, 997), 997);
     rig.start_host();
     let mut client = follow(&rig).await;
+    client.open(&talk, None).await;
 
     let add = async |client: &Follower, number: usize, session: &str| {
         let new = AutomationCreateRequestedAction {
@@ -2059,7 +2060,7 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
             .request::<ChangedAutomation>(CHANGE_AUTOMATION, params);
         added.await
     };
-    let (mut count, mut session) = (0, talk.session);
+    let (mut count, mut session) = (0, talk.session.clone());
     let refused = loop {
         if let Err(refused) = add(&client, count, &session).await {
             break refused.to_string();
@@ -2081,6 +2082,9 @@ async fn an_agent_does_not_go_on_for_ever_by_itself() {
     };
     assert_eq!(count, 3);
     assert!(refused.contains("1,000 times"), "{refused}");
+    // All of them have worked for what the user has said there.
+    let used = |it: &Follower| it.extra(&talk).together.filter(|it| it.others == 3);
+    client.until("what all have used", used).await;
     // To give another one a new time is no way around that. But an agent can always pause it.
     let change = async |changes: AutomationDefinitionPatch| {
         let update = AutomationUpdateRequestedAction {

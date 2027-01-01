@@ -1770,6 +1770,14 @@ impl Agent {
                 work: prompt.work,
             },
         );
+        let goes_on_from = match (&prompt.ended, prompt.silent) {
+            (Some(ended), _) => ended.what.turn,
+            (None, Some(call)) => {
+                let silent = self.background().iter().find(|it| it.call == call);
+                silent.and_then(|it| it.turn)
+            }
+            (None, None) => None,
+        };
         fx.events.push(Event::TurnStarted {
             turn: prompt.id,
             at: fx.now,
@@ -1777,6 +1785,7 @@ impl Agent {
             model,
             extra: prompt.extra,
             work: prompt.work,
+            goes_on_from,
             waited: fx.arrived != Some(prompt.id) && !prompt.delivery.is_note(),
         });
         if let Some(message) = prompt.missing {

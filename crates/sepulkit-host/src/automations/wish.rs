@@ -516,6 +516,7 @@ async fn give_work(
         Job::GiveWork(Wish {
             starts_agent: false,
             counts: true,
+            is_elsewhere: false,
             work,
             call: None,
             from: None,

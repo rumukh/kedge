@@ -59,6 +59,7 @@ use super::{
     coming::View,
     run::OpenRun,
     summary::{self, CHAT_TITLE, Marks, chat_summary},
+    together,
     work::{self, Asking, Running},
 };
 use crate::{
@@ -174,6 +175,8 @@ struct Gauges {
     context: Option<Context>,
     cost: Option<Cost>,
     cost_of_keeping: Option<Cost>,
+    /// The same as `cost`, also if that's nothing. `None` as long as nobody could find out.
+    so_far: Option<message::Cost>,
     is_old: bool,
 }
 
@@ -305,10 +308,7 @@ impl Open {
             is_far,
             has_old_instructions: false,
             model,
-            gauges: Gauges {
-                is_old: true,
-                ..Gauges::default()
-            },
+            gauges: Gauges::default(),
             asks: HashMap::new(),
             consulting: None,
             sign_in: 0,
@@ -328,7 +328,7 @@ impl Open {
         };
         open.find_runs();
         open.state.customizations = Some(open.read_instructions());
-        open.look_at_gauges();
+        open.read_gauges();
         open.state.meta = open.meta();
         open.state.input_needed = Some(open.questions()).filter(|it| !it.is_empty());
         Ok(open)
@@ -1112,7 +1112,12 @@ impl Open {
             self.watch.has_news();
         }
         self.show_waiting_first(&mut events);
+        let mut is_steered = false;
         for event in events {
+            self.note_who_has_asked(&event, is_steered);
+            if let Event::TurnEnded { end, .. } = &event {
+                is_steered = *end == TurnEnd::Steered;
+            }
             match &event {
                 Event::TurnStarted {
                     turn,
@@ -1494,9 +1499,25 @@ impl Open {
     }
 
     fn look_at_gauges(&mut self) {
-        if !std::mem::take(&mut self.gauges.is_old) {
-            return;
+        if std::mem::take(&mut self.gauges.is_old) {
+            self.look_at_cost_now();
         }
+    }
+
+    pub fn look_at_cost_now(&mut self) {
+        let before = self.gauges.so_far;
+        self.read_gauges();
+        if let Some(before) = before {
+            self.pass_cost_on(before);
+        }
+    }
+
+    /// What the session had cost by the last look. `None` if nobody could find out yet.
+    pub fn cost_so_far(&self) -> Option<message::Cost> {
+        self.gauges.so_far
+    }
+
+    fn read_gauges(&mut self) {
         let context = self.agent.agent().context();
         self.gauges.context = Some(Context {
             used: context.used,
@@ -1510,6 +1531,7 @@ impl Open {
             .and_then(|reader| reader.cost())
         {
             Ok(spent) => {
+                self.gauges.so_far = Some(spent.map_or(together::NOTHING, |spent| spent.all));
                 self.gauges.cost = spent.map(|spent| show::cost(spent.all));
                 let kept = spent.and_then(|spent| spent.kept).map(show::cost);
                 if self.gauges.cost_of_keeping != kept {
@@ -1556,6 +1578,7 @@ impl Open {
             context: self.gauges.context,
             cost: self.gauges.cost.clone(),
             cost_of_keeping: self.gauges.cost_of_keeping.clone(),
+            together: self.together(),
             cost_of_new_level: of_new_level.map(show::cost),
             time_zone: self.marks.zone.clone(),
             background: self.in_background(),
