@@ -1228,9 +1228,8 @@ impl Ran {
             .iter_mut()
             .filter(|run| run.is_test && !run.was_stopped);
         if let (Some(only), None) = (tests.next(), tests.next()) {
-            only.tests = output
-                .whole()
-                .and_then(|output| checks::count_tests(&only.name, &output));
+            let whole = output.whole().filter(|output| about.shows_all(output));
+            only.tests = whole.and_then(|output| checks::count_tests(&only.name, &output));
         }
         runs
     }

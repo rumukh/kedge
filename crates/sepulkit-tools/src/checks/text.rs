@@ -22,6 +22,8 @@ pub struct About {
     /// Nothing in it changes a file, except for what checks leave behind.
     pub changes_nothing: bool,
     checks: Vec<InText>,
+    /// See [`most_lines`].
+    most_lines: Option<usize>,
 }
 
 /// A check that a command names. Maybe it doesn't even run.
@@ -95,12 +97,13 @@ impl About {
 
     fn with(command: &str, language: Language) -> Self {
         let pipes = pipes(command, language);
-        let mut checks = Vec::new();
+        let (mut checks, mut limits) = (Vec::new(), Vec::new());
         // With whether it's a command of Git.
         let mut changing = Vec::new();
         for pipe in &pipes {
             for (at, line) in pipe.programs.iter().enumerate() {
                 if let Some(check) = check(line) {
+                    limits.extend(most_lines(pipe, at));
                     checks.push(InText {
                         check,
                         folder: pipe.folder.clone(),
@@ -128,6 +131,10 @@ impl About {
             let pairs = checks.iter_mut().zip(sources);
             pairs.for_each(|(check, source)| check.source = source);
         }
+        if checks.is_empty() {
+            // If there are some all the same, a script in there has started them.
+            limits.extend(pipes.iter().filter_map(|pipe| most_lines(pipe, 0)));
+        }
         changing.dedup();
         let all_bring = changing.iter().all(|(_, brings)| *brings);
         let text = || {
@@ -146,7 +153,16 @@ impl About {
             brings: all_bring && !changing.is_empty(),
             changes_nothing: changing.is_empty() && !pipes.is_empty(),
             checks,
+            most_lines: limits.into_iter().min(),
         }
+    }
+
+    /// Whether this has everything that the checks have printed. With `| tail -5`, they may have said more.
+    pub fn shows_all(&self, output: &str) -> bool {
+        // Empty lines at its end may be gone already.
+        const EMPTY: usize = 3;
+        let lines = output.lines().count() + EMPTY;
+        self.most_lines.is_none_or(|most| lines < most)
     }
 
     /// Whether to ask the shell for the exit code of each part of the last pipe.
@@ -223,6 +239,33 @@ fn may_be_cut(pipe: &Pipe, at: usize) -> bool {
             && line.iter().any(is_it)
     })
 }
+
+/// How many lines get through everything that comes behind this program in its pipe. `None` is all of them. With 0,
+/// nobody knows, because something in there chooses, or because they go into a file.
+fn most_lines(pipe: &Pipe, at: usize) -> Option<usize> {
+    const WRITTEN: &[&str] = &["-n", "--lines", "-last", "-first"];
+    let limit = |arguments: &[String]| {
+        let number = match arguments {
+            [both] => both
+                .strip_prefix("--lines=")
+                .or(both.strip_prefix("-n"))
+                .or(both.strip_prefix('-'))?,
+            [option, number] if WRITTEN.contains(&&*option.to_lowercase()) => number,
+            _ => return None,
+        };
+        let is_number = number.bytes().all(|byte| byte.is_ascii_digit());
+        number.parse().ok().filter(|_| is_number)
+    };
+    let passes = |line: &Vec<String>| match &*name(&line[0], pipe.language) {
+        "cat" | "tee" | "tee-object" | "out-string" | "out-host" | "out-default" => None,
+        "tail" | "head" | "select-object" => Some(limit(&line[1..]).unwrap_or(0)),
+        _ => Some(0),
+    };
+    let goes_away = pipe.files.iter().any(|file| !file.starts_with("2>"));
+    let behind = pipe.programs[at + 1..].iter().filter_map(passes);
+    behind.chain(goes_away.then_some(0)).min()
+}
+
 /// Whether it's a command of Git that gets files from a commit, a stash or a patch.
 fn brings(line: &[String]) -> bool {
     const BRINGING: &str =
@@ -639,6 +682,43 @@ mod tests {
             ),
         ] {
             assert_eq!(show(command, Language::PowerShell), expected, "{command}");
+        }
+    }
+
+    /// 12 lines are what `cargo test` prints for a small library.
+    #[test]
+    fn tests_only_count_if_nobody_has_cut_the_output() {
+        let output = "a\n".repeat(12);
+        let shown = |command: &str, language| About::with(command, language).shows_all(&output);
+        for (command, expected) in [
+            ("cargo test", true),
+            ("cargo test 2>&1 | tee log.txt", true),
+            ("cargo test 2>/dev/null", true),
+            ("cargo test 2>&1 | tail -40", true),
+            ("cargo test 2>&1 | tail -n 40", true),
+            ("cargo test 2>&1 | head -n40", true),
+            ("git log | tail -3; cargo test", true),
+            ("cargo test 2>&1 | tail -5", false),
+            ("cargo test 2>&1 | tail -13", false),
+            ("cargo test 2>&1 | tail", false),
+            ("cargo test 2>&1 | tail -n +40", false),
+            ("cargo test 2>&1 | grep result", false),
+            ("cargo test 2>&1 | tail -40 | grep result", false),
+            ("cargo test > log.txt 2>&1; tail -5 log.txt", false),
+            ("./ci.sh | tail -5", false),
+            ("./ci.sh", true),
+        ] {
+            assert_eq!(shown(command, Language::Bash), expected, "{command}");
+        }
+        for (command, expected) in [
+            ("cargo test 2>&1 | Select-Object -Last 40", true),
+            ("cargo test 2>&1 | select -First 40 | Out-String", true),
+            ("cargo test 2>&1 | Select-Object -Last 5", false),
+            ("cargo test 2>&1 | Select-Object -Skip 5", false),
+            ("cargo test 2>&1 | Select-String result", false),
+            ("cargo test *> log.txt; Get-Content log.txt -Tail 5", false),
+        ] {
+            assert_eq!(shown(command, Language::PowerShell), expected, "{command}");
         }
     }
 
