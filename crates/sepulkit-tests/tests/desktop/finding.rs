@@ -1,9 +1,6 @@
 //! Looking for a text in a conversation of which only the end is loaded, here and on another device.
 
-use std::{
-    fs,
-    time::{Duration, Instant},
-};
+use std::fs;
 
 use sepulkit_link::devices::Rights;
 use sepulkit_tests::script::{call, prompt, say};
@@ -102,19 +99,6 @@ pub fn play_beside_a_panel() {
     play_with(find_beside_a_panel);
 }
 
-/// Waits until the field says this.
-async fn until_found(app: &mut Driver, text: &str) {
-    let start = Instant::now();
-    loop {
-        let says = app.is_there("found").then(|| app.label("found"));
-        if says.as_deref() == Some(text) {
-            return;
-        }
-        assert!(start.elapsed() < app.patience, "{text}: {says:?}");
-        app.wait(Duration::from_millis(5)).await;
-    }
-}
-
 /// The search loads all of its turns. That's a lot of memory for something that nobody looks at.
 async fn leave_a_long_session(app: &mut Driver) {
     const TITLE: &str = "The long one";
@@ -130,7 +114,7 @@ async fn leave_a_long_session(app: &mut Driver) {
     app.until_turns(10).await;
     app.press("ctrl-f");
     app.write("answer 3.");
-    until_found(app, "1 of 1").await;
+    app.until_label("found", "1 of 1").await;
     app.press("escape");
     app.until_gone("found").await;
 
@@ -162,16 +146,16 @@ async fn find_beside_a_panel(app: &mut Driver) {
     app.type_in("Buy");
     app.press("ctrl-f");
     app.write("pearl");
-    until_found(app, "1 of 2").await;
+    app.until_label("found", "1 of 2").await;
     app.press("enter");
-    until_found(app, "2 of 2").await;
+    app.until_label("found", "2 of 2").await;
     app.press("escape");
     app.until_gone("found").await;
     app.type_in(" milk");
     app.press("enter");
     until_panel(app, Some("1 open")).await;
     app.press("f3");
-    until_found(app, "1 of 2").await;
+    app.until_label("found", "1 of 2").await;
     app.type_in("Call mum");
     app.press("enter");
     until_panel(app, Some("2 open")).await;
@@ -183,7 +167,7 @@ async fn find_beside_a_panel(app: &mut Driver) {
     app.click_label("Dark");
     app.press("escape");
     app.until_dialog(false).await;
-    until_found(app, "1 of 2").await;
+    app.until_label("found", "1 of 2").await;
     app.picture("dark");
 }
 
@@ -196,7 +180,7 @@ async fn find_a_pearl(app: &mut Driver) {
     app.until_turns(10).await;
     app.press("ctrl-f");
     app.write("PEARL");
-    until_found(app, "1 of 1").await;
+    app.until_label("found", "1 of 1").await;
     app.until_pane("the pearl", |pane, cx| {
         let rows = transcript(pane, cx);
         rows.iter().any(|row| row.contains("Here's a pearl."))
@@ -208,12 +192,12 @@ async fn find_a_pearl(app: &mut Driver) {
     // these words, too, because they tell the model what to say.
     app.press("ctrl-f");
     app.write("answer 1");
-    until_found(app, "1 of 12").await;
+    app.until_label("found", "1 of 12").await;
     app.press("enter");
-    until_found(app, "2 of 12").await;
+    app.until_label("found", "2 of 12").await;
     app.press("shift-enter");
     app.press("shift-f3");
-    until_found(app, "12 of 12").await;
+    app.until_label("found", "12 of 12").await;
     app.picture("the-last-answer");
     let place = app.look(|pane, cx| pane.place(cx)).flatten();
     app.press("escape");
@@ -222,7 +206,7 @@ async fn find_a_pearl(app: &mut Driver) {
 
     // F3 goes on from there, and leaves the keys where they are.
     app.press("shift-f3");
-    until_found(app, "11 of 12").await;
+    app.until_label("found", "11 of 12").await;
     let can_write = app.look(|pane, cx| pane.can_write(cx));
     if can_write {
         app.until_editor().await;
@@ -235,7 +219,7 @@ async fn find_a_pearl(app: &mut Driver) {
     // There are more ways to get there, and then the field has the keys, too.
     choose_in_list(app, "find in the conversation");
     app.write("nowhere");
-    until_found(app, "Nothing found").await;
+    app.until_label("found", "Nothing found").await;
     app.picture("nothing");
     app.press("escape");
     app.until_gone("found").await;
@@ -244,7 +228,7 @@ async fn find_a_pearl(app: &mut Driver) {
     app.picture("menu");
     app.press("enter");
     app.write("pearl");
-    until_found(app, "1 of 1").await;
+    app.until_label("found", "1 of 1").await;
     app.press("escape");
     app.until_gone("found").await;
     if can_write {

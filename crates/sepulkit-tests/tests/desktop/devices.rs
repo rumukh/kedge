@@ -7,7 +7,7 @@ use std::{
 };
 
 use ahp_types::state::{SessionStatus, SessionSummary};
-use gpui_kit::App;
+use gpui_kit::{App, test::TestWindowExt as _};
 use sepulkit_desktop::{
     folder::Folder,
     host::Host,
@@ -625,12 +625,14 @@ fn is_on(name: &str) -> impl Fn(&Pane, &App) -> bool {
 /// Waits until so many folders have come. Before that, the list still has the ones from before, or
 /// nothing if it takes longer.
 async fn until_folders(app: &mut Driver, count: usize) {
-    let start = Instant::now();
-    while !app.is_there(("found", count - 1)) || app.is_there(("found", count)) {
-        let has_time = start.elapsed() < app.patience;
-        assert!(has_time, "there aren't {count} folders");
-        app.wait(Duration::from_millis(5)).await;
-    }
+    app.until_drawn(|window, _| {
+        let is_there = |place: usize| window.try_find(("found", place)).is_some();
+        match is_there(count - 1) && !is_there(count) {
+            true => Ok(()),
+            false => Err(format!("there aren't {count} folders")),
+        }
+    })
+    .await;
 }
 
 /// The user is faster than the first connection to the device, so nobody here knows yet where its user is at
