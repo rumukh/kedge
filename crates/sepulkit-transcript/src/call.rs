@@ -524,7 +524,7 @@ impl Call {
     fn arguments(&self, contents: &mut Contents) -> Arguments {
         let mut arguments = Arguments::read(self.input(), contents);
         if name(&self.state) == input::EXTENSION {
-            arguments.unfold();
+            arguments.unfold(name_of_extension_tool(&self.title));
         }
         arguments
     }

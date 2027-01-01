@@ -42,16 +42,19 @@ impl Arguments {
 
     /// Models use the tools of extensions through Sepulkit's tool `ext`. That gets the name of the
     /// tool, and its arguments, usually as JSON in a text. Nobody could read that well.
-    pub fn unfold(&mut self) {
+    ///
+    /// `called` is the one that it's about in the words of the host. For an MCP server, that's a tool of the
+    /// server, and the model uses it through the tool `call` of the extension, in the same way again.
+    pub fn unfold(&mut self, called: Option<&str>) {
         let Self::Named(values) = self else { return };
-        let inner = match values.get("arguments") {
-            Some(Value::String(text)) => serde_json::from_str(text).ok(),
-            Some(Value::Object(inner)) => Some(inner.clone()),
-            _ => None,
-        };
-        let Some(inner): Option<Map<String, Value>> = inner else {
+        let Some(mut inner) = given(values) else {
             return;
         };
+        let of_server = of_server(values, &inner);
+        if let Some((tool, given)) = of_server.filter(|(tool, _)| Some(&**tool) == called) {
+            values.insert("tool".into(), tool.into());
+            inner = given;
+        }
         if inner.keys().any(|name| values.contains_key(name)) {
             values.insert("arguments".into(), Value::Object(inner));
         } else {
@@ -88,6 +91,39 @@ impl Arguments {
         let number = number.as_u64().or(number.as_f64().map(|it| it as u64))?;
         u32::try_from(number).ok()
     }
+}
+
+fn given(values: &Map<String, Value>) -> Option<Map<String, Value>> {
+    match values.get("arguments")? {
+        Value::String(text) => serde_json::from_str(text).ok(),
+        Value::Object(given) => Some(given.clone()),
+        _ => None,
+    }
+}
+
+/// The tool of a server and what it gets. `None` if there's anything else in there, because then, somebody has
+/// to show it as it is.
+fn of_server(
+    values: &Map<String, Value>,
+    inner: &Map<String, Value>,
+) -> Option<(String, Map<String, Value>)> {
+    let server = values.get("tool")?.as_str()?.strip_suffix(".call")?;
+    let tool = inner.get("tool")?.as_str()?;
+    let known = ["tool", "arguments", "answers"];
+    if !inner.keys().all(|name| known.contains(&&**name)) {
+        return None;
+    }
+    let mut all = match inner.contains_key("arguments") {
+        true => given(inner)?,
+        false => Map::new(),
+    };
+    // What the user has said when the server wanted to know something.
+    if let Some(answers) = inner.get("answers")
+        && all.insert("answers".into(), answers.clone()).is_some()
+    {
+        return None;
+    }
+    Some((format!("{server}.{tool}"), all))
 }
 
 /// One of several changes that a model wants to make at once.

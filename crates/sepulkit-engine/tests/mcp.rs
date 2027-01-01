@@ -76,7 +76,7 @@ impl<'a> Server<'a> {
                 json!({ "text": line, "stderr": "" })
             }
             "fetch" => {
-                assert_eq!(text("url"), "https://shop.example/mcp");
+                assert!(text("url").starts_with("https://shop.example/"));
                 let answer = self.hear(text("body"), want["headers"].clone());
                 let mut answer = answer.unwrap_or_default();
                 let http = answer
@@ -433,6 +433,15 @@ fn a_server_that_refuses_says_what_is_missing() {
         assert!(problem.contains(expected), "{problem}");
         // It may be different the next time, for example with a key.
         assert_eq!(server.methods(), ["server/discover"]);
+    }
+    for (end, hint) in [("/mcp", ""), ("/sse", " Most servers have `/mcp`")] {
+        let mut host = Host::load(&ADDRESS.replace("/mcp", end));
+        let http = json!({ "status": 405, "headers": {}, "text": "No" });
+        let mut server = Server::new(|_| json!({ "http": http }));
+        let problem = server.call(&mut host, "tools", json!({})).unwrap_err();
+        let expected = format!("There's no MCP server at this address.{hint}");
+        assert!(problem.contains(&expected), "{problem}");
+        assert!(problem.contains("says 405"), "{problem}");
     }
 }
 

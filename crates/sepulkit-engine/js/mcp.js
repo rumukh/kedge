@@ -198,8 +198,12 @@ function addressServer({ url, headers = {} }, why) {
           `doesn't work here yet.`,
       );
     }
-    if (answer === undefined) throw new Error(`The server says ${status}, ${WORDS}: ${text.slice(0, 500)}`);
-    return answer;
+    if (answer !== undefined) return answer;
+    const words = `The server says ${status}, ${WORDS}: ${text.slice(0, 500)}`;
+    if (status !== 404 && status !== 405) throw new Error(words);
+    // Readmes from before 2025 have those, and few servers still do.
+    const more = url.endsWith("/sse") ? " Most servers have `/mcp` instead of `/sse` by now." : "";
+    throw new Error(`There's no MCP server at this address.${more} ${words}`);
   }
 
   async function greet(session) {
