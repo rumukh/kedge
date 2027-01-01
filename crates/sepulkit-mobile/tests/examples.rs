@@ -296,12 +296,17 @@ fn orders() -> Vec<Order> {
         Order::Send {
             session: session.clone(),
             text: "Hello 🎉".into(),
-            when: When::Now,
+            when: None,
+        },
+        Order::Send {
+            session: session.clone(),
+            text: "At once".into(),
+            when: Some(When::Now),
         },
         Order::Send {
             session: session.clone(),
             text: "And then?".into(),
-            when: When::Later,
+            when: Some(When::Later),
         },
         Order::TakeBack {
             session,
@@ -585,6 +590,7 @@ fn shows() -> Vec<Show> {
         turn: some("turn-1"),
         is_asking: true,
         is_stopping: false,
+        usual: When::Later,
         is_there: true,
         only_watched: some("This phone may only watch."),
         trouble: some("The session can't be shown."),

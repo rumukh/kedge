@@ -171,14 +171,17 @@ impl Pane {
     /// While the agent works, they say where a prompt goes.
     fn send_buttons(&self, cx: &mut Context<Self>) -> Vec<Button> {
         let has_prompt = !self.editor.read(cx).is_empty();
+        let usual = self.when_of_enter(cx);
         let send = |when: When| {
+            // The one that does the same as Enter doesn't say more than that either.
+            let said = Some(when).filter(|when| *when != usual);
             Button::new(match when {
                 When::Now => "send",
                 When::Later => "later",
             })
             .small()
             .disabled(!has_prompt)
-            .on_click(cx.listener(move |this, _, _, cx| this.send_prompt(when, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.send_prompt(said, cx)))
         };
         // When the agent gets a waiting prompt is up to the buttons next to that one.
         let change = self.editor.read(cx).changing().map(|_| {
@@ -222,7 +225,7 @@ impl Pane {
         let when_done = "The agent gets it when it's done";
         // The highlighted one does the same as Enter. Both always stay where they are, because the turn of an
         // automation may begin just before a click.
-        let (later, now) = match self.when_of_enter(cx) {
+        let (later, now) = match usual {
             When::Later => {
                 let stops = "This stops the automation, and the agent gets it before its next step";
                 let later = later.primary().tooltip(format!("{when_done}  Enter"));

@@ -127,8 +127,9 @@ impl Desk {
         }
     }
 
-    /// The user sends this with all the pictures, so it isn't a draft any more.
-    pub fn send(&mut self, text: &str, when: When, chat: Option<&ChatState>) {
+    /// The user sends this with all the pictures, so it isn't a draft any more. `usual` is what's likely if they
+    /// haven't said `when`.
+    pub fn send(&mut self, text: &str, when: Option<When>, usual: When, chat: Option<&ChatState>) {
         self.text.clear();
         let outgoing = Outgoing {
             id: PromptId::new(),
@@ -137,7 +138,8 @@ impl Desk {
         };
         let start = self.start.as_ref();
         let wish = Wish {
-            when: Some(when),
+            when,
+            usual,
             model: start.and_then(|start| start.model.clone()),
             ..Wish::default()
         };
@@ -232,6 +234,10 @@ mod tests {
 
     use super::*;
 
+    fn send(desk: &mut Desk, text: &str, when: When) {
+        desk.send(text, Some(when), When::default(), None);
+    }
+
     /// Android has ended the app, and it starts again.
     fn restart(desk: &Desk) -> Desk {
         let saved = serde_json::to_string(&desk.pack()).unwrap();
@@ -244,8 +250,8 @@ mod tests {
         assert!(desk.pack().is_empty());
         desk.text = "One".into();
         assert_eq!(restart(&desk).text, "One");
-        desk.send("One", When::Now, None);
-        desk.send("Two", When::Later, None);
+        send(&mut desk, "One", When::Now);
+        send(&mut desk, "Two", When::Later);
         desk.text = "Three".into();
 
         let id = desk.outbox.iter().next().unwrap().id;
@@ -266,7 +272,7 @@ mod tests {
     #[test]
     fn a_command_comes_back_if_nobody_knows_how_it_ended() {
         let mut desk = Desk::new(SessionKey::fresh(&HostId::here()));
-        desk.send("One", When::Now, None);
+        send(&mut desk, "One", When::Now);
         let (first, second) = (PromptId::new(), PromptId::new());
         desk.text = "/todo.add Milk".into();
         desk.order(first, "/todo.add Milk");
@@ -312,10 +318,10 @@ mod tests {
         let mut desk = restart(&desk);
         assert_eq!((&*desk.text, desk.images.len()), ("Look", 2));
         assert_eq!(desk.line(), "Look");
-        desk.send("Look ", When::Now, None);
+        send(&mut desk, "Look ", When::Now);
         assert!(desk.text.is_empty() && desk.images.is_empty());
         desk.images = vec![image("cc")];
-        desk.send("", When::Later, None);
+        send(&mut desk, "", When::Later);
         let desk = restart(&desk);
         let sent: Vec<_> = desk.outbox.iter().map(|it| it.prompt.clone()).collect();
         let text = |prompt: &Prompt| message::message(prompt, None, Vec::new()).text;
@@ -342,7 +348,7 @@ mod tests {
         desk.text = "Half a thou".into();
         let mut desk = restart(&desk);
         assert_eq!(desk.line(), "Half a thou");
-        desk.send("Fix it\nnow", When::Later, None);
+        send(&mut desk, "Fix it\nnow", When::Later);
         let desk = restart(&desk);
         let start = desk.start.as_ref().unwrap();
         assert_eq!(start.folder, Some(Folder::new("/srv/site")));

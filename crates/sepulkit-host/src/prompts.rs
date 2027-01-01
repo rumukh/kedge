@@ -15,7 +15,7 @@ use sepulkit_core::{
     message::{Author, Part, UserMessage},
 };
 use sepulkit_link::{
-    extension::{self, MessageExtra},
+    extension::{self, MessageExtra, Timing},
     files,
 };
 use serde::{Deserialize, Serialize};
@@ -272,11 +272,18 @@ pub fn read(
         fields.remove("origin");
     }
     // Clients also keep something of their own there, such as where in the text an image belongs.
-    let meta = fields.get_mut("_meta");
-    let own = meta.and_then(|meta| meta.get_mut(extension::META)?.as_object_mut());
-    if let Some(own) = own.filter(|_| !is_agent) {
-        for field in MessageExtra::FIELDS {
+    if let Some(Value::Object(meta)) = fields.get_mut("_meta")
+        && let Some(Value::Object(own)) = meta.get_mut(extension::META)
+    {
+        let others = MessageExtra::FIELDS.into_iter().filter(|_| !is_agent);
+        for field in others.chain(Timing::FIELDS) {
             own.remove(field);
+        }
+        if own.is_empty() {
+            meta.remove(extension::META);
+        }
+        if meta.is_empty() {
+            fields.remove("_meta");
         }
     }
     let extra = Extra {
@@ -643,6 +650,14 @@ mod tests {
         assert_eq!(prompt.message.parts, [Part::Text("hi".into())]);
         assert_eq!(shown(&prompt), message);
         assert_eq!(name(prompt.id, &prompt.extra), id);
+        // Whoever changes it later says when the agent should get it, so this mustn't come back to them.
+        let timing = Timing {
+            undecided: true,
+            asked: Some("call-1".into()),
+        };
+        let mut sent = message;
+        sent["_meta"] = json!(extension::to_meta(&timing));
+        assert_eq!(read_json(id, sent).unwrap(), prompt);
     }
 
     #[test]
@@ -678,7 +693,7 @@ mod tests {
             let prompt = read_json("turn-1", message).unwrap();
             let shown = shown(&prompt);
             assert_eq!(shown["origin"], json!({ "kind": "user" }), "{kind}");
-            assert_eq!(shown["_meta"], json!({ "sepulkit": {} }), "{kind}");
+            assert_eq!(shown["_meta"], Value::Null, "{kind}");
             assert_eq!(prompt.work, None, "{kind}");
         }
         // An agent is called like its session, and it knows for which run of an automation it works.

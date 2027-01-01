@@ -1089,7 +1089,7 @@ impl Frame {
             .on_action(cx.listener(|this, _: &commands::SendLater, _, cx| {
                 this.with_pane(cx, |pane, cx| {
                     let when = pane.when_of_enter(cx).other();
-                    pane.send_prompt(when, cx);
+                    pane.send_prompt(Some(when), cx);
                 });
             }))
             .on_action(cx.listener(|this, _: &commands::Stop, _, cx| {

@@ -122,16 +122,17 @@ class PicturesTest(private val name: String, private val screen: Screen) {
         }
 
         /** The user has told the agent something while it was at work, and is about to do it once more. */
-        private fun phoneWithWaitingPrompts(): Phone {
+        private fun phoneWithWaitingPrompts(usual: When = When.Now): Phone {
             val told = scene("work")
             val (session, about) = told.first() as Show.Talk
-            val waiting =
-                listOf(
-                    Waiting("1", "Leave the old format alone, others still read it", 0, "Waits for the model"),
-                    Waiting("2", "Then update the changelog", 0, "After this turn"),
-                )
+            val first =
+                Waiting("1", "Leave the old format alone, others still read it", 0, "Waits for the model")
+            val then = Waiting("2", "Then update the changelog", 0, "After this turn")
+            // Nothing comes before the next step of an automation by itself.
+            val waiting = if (usual == When.Now) listOf(first, then) else listOf(then)
             val draft = Show.Draft(session, "And add a test for a damaged index")
-            return phone(told + Show.Talk(session, about.copy(waiting = waiting)) + draft)
+            val with = about.copy(waiting = waiting, usual = usual)
+            return phone(told + Show.Talk(session, with) + draft)
         }
 
         /** One computer has locked the phone out, and the other one wasn't there for weeks. */
@@ -310,7 +311,12 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                             ConversationScreen(it, session, null, {}, {}, {}, {})
                         },
                     "waiting" to
-                        Screen(::phoneWithWaitingPrompts) {
+                        Screen({ phoneWithWaitingPrompts() }) {
+                            val session = (scene("work").first() as Show.Talk).session
+                            ConversationScreen(it, session, null, {}, {}, {}, {})
+                        },
+                    "beside-a-run" to
+                        Screen({ phoneWithWaitingPrompts(When.Later) }) {
                             val session = (scene("work").first() as Show.Talk).session
                             ConversationScreen(it, session, null, {}, {}, {}, {})
                         },

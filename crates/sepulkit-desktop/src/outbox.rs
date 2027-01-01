@@ -20,8 +20,6 @@
 //!   outbox [how it has ended](Outbox::ended). Then something is different again, so the next one
 //!   follows.
 //! - **There's a connection:** [say so](Outbox::connected).
-//! - **The user has only pressed Enter,** and that can mean two things: [leave that open](Outbox::leave_open),
-//!   and [decide](Outbox::decide) it before you ask what goes out.
 //! - **Something in the chat is different:** ask which prompts [can still be
 //!   changed](Outbox::waiting).
 //! - **The user has forgotten the device, or the session is gone:** [take everything
@@ -53,6 +51,7 @@ use tokio::sync::oneshot;
 
 use crate::{
     folder::Folder,
+    host,
     link::Link,
     message,
     work::{When, insist, obstacle_in},
@@ -71,10 +70,13 @@ pub struct OnItsWay {
     pub name: String,
     pub what: What,
     pub when: When,
-    /// The user hasn't said when, so that's [decided](Outbox::decide) as soon as it can go out. Until then,
-    /// `when` is only what's likely.
+    /// The user hasn't said when, so the host decides that once it's there, see
+    /// [`Timing`](sepulkit_link::extension::Timing). Until then, `when` is only what's likely.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_open: bool,
+    /// The call about which the agent was asking them at that moment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelSelection>,
     /// Attachments that the editor doesn't know.
@@ -138,8 +140,11 @@ impl Packed {
 /// What the user wants, besides what the prompt says.
 #[derive(Clone, Debug, Default)]
 pub struct Wish {
-    /// Without this, a new prompt goes to the agent now, and a changed one when the old one would.
+    /// What they've said about when the agent should get it. Without this, a changed one comes when the old one
+    /// would, and for a new one, the host decides.
     pub when: Option<When>,
+    /// What's [likely](crate::waiting::usual) then.
+    pub usual: When,
     /// Only for a session that doesn't exist yet. Otherwise, it's a matter of the session.
     pub model: Option<ModelSelection>,
     /// It's for an extension and not for the agent, so the host never hears of it as a prompt. The
@@ -249,7 +254,7 @@ impl Outbox {
         if self.has(outgoing.id) {
             return Vec::new();
         }
-        let mut about = describe(&outgoing, wish.when.unwrap_or_default());
+        let mut about = describe(&outgoing, wish.when.unwrap_or(wish.usual));
         let index = self.position(&about.name);
         // The one that it takes the place of may still be here, or the host has it.
         if let Some(index) = index {
@@ -265,7 +270,11 @@ impl Outbox {
             about.model.clone_from(&old.message.model);
             about.kept = message::kept(&old.message);
         } else {
+            about.is_open = wish.when.is_none() && about.what == What::New;
             about.model = wish.model;
+        }
+        if about.is_open {
+            about.asked = chat.and_then(host::asked).map(str::to_owned);
         }
         let mut sending = Sending::new(about, outgoing.prompt);
         sending.is_command = wish.is_command;
@@ -275,15 +284,6 @@ impl Outbox {
                 self.prompts.push(sending);
                 Vec::new()
             }
-        }
-    }
-
-    /// They have only pressed Enter for this one. What that means depends on what the agent does once the prompt
-    /// can go out, so [`Self::decide`] has to say that.
-    pub fn leave_open(&mut self, id: PromptId) {
-        let mut prompts = self.prompts.iter_mut();
-        if let Some(sending) = prompts.find(|sending| sending.id == id) {
-            sending.about.is_open = true;
         }
     }
 
@@ -473,31 +473,6 @@ impl Outbox {
 
 /// On the way to the host.
 impl Outbox {
-    /// Says when the agent should get the next one, if the user has [left that open](Self::leave_open). `usual` is
-    /// what Enter means at the moment, or nothing as long as nobody knows what the agent does there. Returns
-    /// whether it can go out.
-    pub fn decide(&mut self, usual: Option<When>) -> bool {
-        let mut prompts = self.prompts.iter_mut();
-        let next = prompts.find(|sending| !sending.is_stuck);
-        let next = next.filter(|next| next.is_open && self.going.is_none());
-        match (next, usual) {
-            (Some(next), Some(usual)) => next.about.when = usual,
-            (Some(_), None) => return false,
-            (None, _) => {}
-        }
-        true
-    }
-
-    /// There's no connection any more. If somebody still has to [decide](Self::decide) about the one that was on
-    /// its way, that may be different by the time that there's one again. The host counts it once.
-    pub fn disconnected(&mut self) {
-        let going = self.going.as_ref().map(|going| going.id);
-        let going = going.filter(|id| self.prompts.iter().any(|it| it.id == *id && it.is_open));
-        if let Some(id) = going {
-            self.give_up(id);
-        }
-    }
-
     /// What goes out now. `None` if there's nothing, or if one is still on its way. If
     /// `is_connected`, the host may have it from now on.
     ///
@@ -708,10 +683,14 @@ impl Delivery {
             let brought = link.bring_files(&to.session, &mut prompt, copying).await;
             brought.map_err(NotSent::Refused)?;
             let (name, when) = (&about.name, about.when);
-            let prompt = message::message(&prompt, about.model, about.kept);
+            let mut prompt = message::message(&prompt, about.model, about.kept);
+            if about.is_open {
+                message::leave_open(&mut prompt, about.asked);
+            }
             let send = async || match about.what {
-                What::New => link.prompt(chat, name, &prompt, when).await,
-                What::Change => link.change_waiting(chat, name, &prompt, when).await,
+                What::New if !about.is_open => link.prompt(chat, name, &prompt, when).await,
+                // If the host doesn't have it, it's a new one.
+                What::New | What::Change => link.change_waiting(chat, name, &prompt, when).await,
                 What::Remove => link.remove_waiting(chat, name, when).await,
             };
             Ok(link.with_tokio(insist(send, tell)).await?)
@@ -768,6 +747,7 @@ fn describe(outgoing: &Outgoing, when: When) -> OnItsWay {
         name: name.unwrap_or_else(|| outgoing.id.to_string()),
         when,
         is_open: false,
+        asked: None,
         model: None,
         kept: Vec::new(),
     }
@@ -885,27 +865,46 @@ mod tests {
     }
 
     #[test]
-    fn what_enter_means_is_decided_when_it_goes_out() {
+    fn the_host_hears_what_the_user_has_seen() {
+        let asking = |call: &str| -> ChatState {
+            let call = json!({
+                "status": "pending-confirmation", "toolCallId": call, "toolName": "shell",
+                "displayName": "shell", "invocationMessage": "Run x",
+            });
+            serde_json::from_value(json!({
+                "resource": "ahp-chat:/a", "title": "Chat", "status": 1, "turns": [],
+                "modifiedAt": "2026-06-10T12:00:00Z", "activeTurn": {
+                    "id": "1", "startedAt": "2026-06-10T12:00:00Z",
+                    "message": { "text": "Go", "origin": { "kind": "user" } },
+                    "responseParts": [{ "kind": "toolCall", "toolCall": call }],
+                },
+            }))
+            .unwrap()
+        };
         let mut outbox = Outbox::default();
-        let name = add(&mut outbox, "One");
-        let when = |outbox: &Outbox| outbox.find(&name).unwrap().when;
-        outbox.leave_open(outbox.find(&name).unwrap().id);
-        assert!(!outbox.decide(None), "nobody knows what the agent does");
-        assert!(outbox.decide(Some(When::Later)));
-        assert_eq!(when(&outbox), When::Later);
-        // On its way, nothing about it changes any more, unless that ends.
-        assert!(outbox.deliver(None, true).is_some());
-        assert!(outbox.decide(Some(When::Now)));
-        assert_eq!(when(&outbox), When::Later);
-        outbox.disconnected();
-        assert!(!outbox.decide(None));
-        assert!(outbox.decide(Some(When::Now)));
-        assert_eq!(when(&outbox), When::Now);
-
-        // The user has said it for this one, so it doesn't have to wait for anything.
-        let mut outbox = Outbox::default();
-        add(&mut outbox, "Two");
-        assert!(outbox.decide(None));
+        let new = outgoing(None, "One");
+        let name = new.id.to_string();
+        let likely = Wish {
+            usual: When::Later,
+            ..Wish::default()
+        };
+        outbox.add(new, likely, Some(&asking("first")));
+        let about = |outbox: &Outbox| {
+            let about = outbox.find(&name).unwrap();
+            (about.when, about.is_open, about.asked.clone())
+        };
+        assert_eq!(about(&outbox), (When::Later, true, Some("first".into())));
+        // They write it anew, and by then, the agent asks something else.
+        let again = outgoing(Some(&name), "One?");
+        outbox.add(again, Wish::default(), Some(&asking("second")));
+        assert_eq!(about(&outbox), (When::Later, true, Some("second".into())));
+        // Once they've said when, nobody else decides that.
+        let now = Wish {
+            when: Some(When::Now),
+            ..Wish::default()
+        };
+        outbox.add(outgoing(Some(&name), "One!"), now, Some(&asking("third")));
+        assert_eq!(about(&outbox), (When::Now, false, None));
     }
 
     #[test]
@@ -939,7 +938,7 @@ mod tests {
         outbox.add(outgoing(None, "/todo.add Buy tea"), command, None);
         let saved = json!(outbox.pack());
         let expected = json!([{
-            "about": { "id": one, "name": one, "what": "new", "when": "now" },
+            "about": { "id": one, "name": one, "what": "new", "when": "now", "is_open": true },
             "prompt": [{ "text": "One" }],
         }]);
         assert_eq!(saved, expected, "nobody knows whether the command has run");

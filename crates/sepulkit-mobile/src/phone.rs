@@ -41,7 +41,7 @@ use sepulkit_desktop::{
     notice::{self, Notice as Hurdle},
     outbox::{self, Destination, Ended, NewSession, Outcome},
     store::{self, Start as NewStart, State, Store},
-    waiting::waits_for,
+    waiting::{usual, waits_for},
     words,
     work::When,
 };
@@ -1308,15 +1308,17 @@ impl Core {
         self.list_news.note();
     }
 
-    fn send(&mut self, session: &SessionKey, text: &str, when: When) {
+    fn send(&mut self, session: &SessionKey, text: &str, when: Option<When>) {
         if let Some(command) = self.read_command(session, text) {
             self.desk(session).order(command.id, text);
             self.draft_changed(session);
             return self.run_command(command, None);
         }
-        let chat = self.host(&session.host);
-        let chat = chat.and_then(|host| host.chat(&session.chat())).cloned();
-        self.desk(session).send(text, when, chat.as_ref());
+        let host = self.host(&session.host);
+        let chat = host.and_then(|host| host.chat(&session.chat())).cloned();
+        let usual = host.map(|host| usual(host, &session.session, chat.as_ref()));
+        let desk = self.desk(session);
+        desk.send(text, when, usual.unwrap_or_default(), chat.as_ref());
         self.desk_changed(session);
         self.tell_attached(session, None);
         // It only gets a word if it takes a while.
@@ -1589,6 +1591,7 @@ fn about(
         price: start::price(&extra),
         choice: choice.map(|choice| start::describe_choice(choice, host)),
         is_stopping: talk.stopping.is_some() && talk.stopping == turn,
+        usual: usual(host, session, chat),
         turn,
         is_asking: chat.is_some_and(host::is_asking),
         is_there: host.is_there(now),

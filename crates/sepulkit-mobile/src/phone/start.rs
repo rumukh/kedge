@@ -224,7 +224,9 @@ impl Core {
         let known = entry.and_then(|entry| entry.folder.clone());
         if !self.is_new(session) {
             match known.filter(|_| is_trusted) {
-                Some(folder) => self.try_to(async move { link.trust(&folder, true).await }),
+                Some(folder) => {
+                    self.try_to(async move { link.trust(&folder, true).await.map(drop) });
+                }
                 None => self.hide_trust(session),
             }
             return;
