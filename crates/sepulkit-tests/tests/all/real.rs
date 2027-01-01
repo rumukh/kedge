@@ -14,6 +14,7 @@ use std::{
     thread,
 };
 
+use sepulkit_link::names::id_of;
 use sepulkit_tests::{
     Flavour,
     script::{Step, call, prompt, say},
@@ -506,7 +507,8 @@ fn an_agent_cleans_up_after_itself() {
     assert!(others.exists());
 }
 
-/// Nobody has to say that. The commands of an agent know for which run they are.
+/// Nobody has to say that. The commands of an agent know for which run they are, and where the user has asked for
+/// what they do.
 #[test]
 fn what_an_agent_of_an_automation_gives_to_another_one_is_the_same_run() {
     let real = Real::new().and_sepulkit();
@@ -523,16 +525,20 @@ fn what_an_agent_of_an_automation_gives_to_another_one_is_the_same_run() {
     let session = |name: &str| -> Value {
         serde_json::from_str(&real.fine(&["show", name, "--json"])).unwrap()
     };
-    let turn = session("last")["turns"][0].take();
+    let run = session("last");
+    let turn = &run["turns"][0];
     let about = session("other")["turns"][0]["message"]["_meta"]["sepulkit"].take();
     assert_eq!(turn["message"]["origin"]["kind"], "automation", "{turn}");
-    assert_eq!(about, json!({ "sender": "Check", "work": turn["id"] }));
+    let (work, asked_in) = (&turn["id"], &run["session"]);
+    let expected = json!({ "sender": "Check", "work": work, "askedIn": asked_in });
+    assert_eq!(about, expected);
     // What the user asks an agent to do has nothing to do with it.
     let ask = "cat other.txt | sepulkit new --id third -";
     let steps = [call("shell", json!({ "command": ask })), say("It's fine.")];
     real.fine(&["new", "--id", "own", &prompt("Ask them", &steps)]);
     let about = session("third")["turns"][0]["message"]["_meta"]["sepulkit"].take();
-    assert_eq!(about, json!({ "sender": "Ask them" }));
+    let expected = json!({ "sender": "Ask them", "askedIn": id_of("own").to_string() });
+    assert_eq!(about, expected);
 }
 
 /// Agents have no tool for it, only a command. What ends by itself needs no question. What goes on for

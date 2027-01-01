@@ -956,6 +956,7 @@ impl Client {
                     let wish = Wish {
                         starts_agent: params.is_new,
                         counts: !params.is_new,
+                        is_elsewhere: params.is_elsewhere,
                         work: params.work.map(PromptId),
                         call: params.call.map(ExecutionId),
                         from: None,

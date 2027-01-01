@@ -12,7 +12,7 @@ use gpui_kit::{
     div, px, relative,
 };
 use sepulkit_editor::File;
-use sepulkit_link::extension::Cost;
+use sepulkit_link::extension::{Cost, Together};
 
 use super::{Hint, Pane, When};
 use crate::{
@@ -353,7 +353,7 @@ impl Pane {
                 .tooltip(explain(explain_cost(cost, extra.cost_of_keeping.as_ref())))
                 .child(cost.words())
         });
-        div()
+        let line = div()
             .w_full()
             .h(cx.space(2.0))
             .pt(cx.space(0.4))
@@ -365,9 +365,35 @@ impl Pane {
             .text_color(cx.quiet())
             .children(folder)
             .children(asks)
-            .child(div().flex_1())
-            .children(context)
-            .children(cost)
+            .child(div().flex_1());
+        let Some(together) = &extra.together else {
+            return line.children(context).children(cost);
+        };
+        let words = div().min_w_0().truncate().child(together.words());
+        let together = div()
+            .id("together")
+            .min_w_0()
+            .pl(cx.space(0.6))
+            .tooltip(explain(explain_together(together)))
+            .child(words);
+        // Half of a number would be misleading. So whatever has no room goes to a line below, and that one is out of
+        // sight: first how full the context is, and then what only this session has cost. Before that, the path
+        // makes room. This gets a tiny bit narrower with it, and the gap before the last `div` makes up for that.
+        let whole = |it| div().h_full().min_w_0().flex().items_center().child(it);
+        let used = div()
+            .h_full()
+            .min_w_0()
+            .flex()
+            .flex_row_reverse()
+            .flex_wrap()
+            .content_start()
+            .gap(cx.space(0.4))
+            .overflow_hidden()
+            .child(whole(together.into_any_element()))
+            .children(cost.map(|cost| whole(cost.into_any_element())))
+            .children(context.map(|context| whole(context.into_any_element())))
+            .child(div());
+        line.child(used)
     }
 }
 
@@ -385,6 +411,20 @@ fn explain_cost(cost: &Cost, kept: Option<&Cost>) -> String {
         text.push_str(
             " A part of it is an estimate: when the model has to end a reply early for a message of \
              yours, nobody says what that reply has cost.",
+        );
+    }
+    text
+}
+
+fn explain_together(together: &Together) -> String {
+    let mut text = format!(
+        "{} since you last said something here, for this session and for all others that work for it.",
+        together.cost.words()
+    );
+    if together.is_more {
+        text.push_str(
+            " An agent on another device works for it, too. What that one uses isn't known here, so it \
+             comes on top.",
         );
     }
     text
