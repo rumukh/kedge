@@ -9,8 +9,8 @@ use sepulkit_core::{
     },
     id::{GrantId, PromptId, RequestId, SessionId},
     message::{
-        AssistantMessage, AssistantPart, Author, Cost, CostUnit, Part, StopReason, ToolCall, Usage,
-        UserMessage,
+        AssistantMessage, AssistantPart, Author, Cost, CostUnit, Message, Part, StopReason,
+        ToolCall, Usage, UserMessage,
     },
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
@@ -303,6 +303,62 @@ fn keeping_a_conversation_in_the_cache_only_costs_something() {
     let (heads, ..) = look();
     let own: Vec<_> = heads.iter().map(|head| head.usage.cost).collect();
     assert_eq!(own, [Some(credits(500)), Some(credits(1_000))]);
+}
+
+/// Only the disk knows how large an image is, also for whoever opens the session later.
+#[test]
+fn a_request_never_has_more_bytes_than_its_server_takes() {
+    const MOST: u64 = 1_000_000;
+    let folder = temporary_folder();
+    let mut store = open(folder.path());
+    let new = NewSession {
+        model: ModelChoice {
+            max_request_bytes: Some(MOST),
+            ..ModelChoice::unknown("m")
+        },
+        ..new_session(1)
+    };
+    let mut session = store.create(new, setup(), NOW).unwrap();
+    session.handle(NOW, Input::Release).unwrap();
+    let mut output = session.handle(NOW, prompt(1, "Watch it grow.")).unwrap();
+    let mut largest = 0;
+    for number in 0..40 {
+        if number % 10 == 9 {
+            drop((session, store));
+            store = open(folder.path());
+            session = reopen(&store, 1).0;
+            output = session.handle(NOW, Input::Release).unwrap();
+        }
+        let (request, sent) = the_request(&output);
+        let parts = sent.history.iter().flat_map(|message| match &**message {
+            Message::ToolResult(result) => &result.parts[..],
+            _ => &[],
+        });
+        let blobs: Vec<_> = parts.filter_map(Part::blob).collect();
+        let content = |blob| store.blobs().read(blob).unwrap();
+        let sizes = blobs.iter().map(|blob| content(blob).len() as u64);
+        let size = sizes.sum::<u64>() / 3 * 4;
+        assert!(size < MOST, "{size} in request {number}");
+        largest = largest.max(size);
+        if number > 0 {
+            let last = content(blobs.last().expect("an image"));
+            assert_eq!(last[0], number - 1, "the newest one is missing");
+        }
+
+        let answered = answer(&mut session, request, vec![shell("{}")]);
+        let work = start(&mut session, &answered);
+        let blob = store.blobs().write(&vec![number; 90_000]).unwrap();
+        let outcome = ToolOutcome {
+            parts: vec![Part::Image {
+                blob,
+                media_type: "image/png".into(),
+            }],
+            ..ToolOutcome::default()
+        };
+        let call = work.call;
+        output = session.handle(NOW, Input::Ran { call, outcome }).unwrap();
+    }
+    assert!(largest > MOST / 10 * 7, "only {largest}");
 }
 
 #[test]

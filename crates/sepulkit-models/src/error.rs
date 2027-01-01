@@ -112,13 +112,14 @@ impl Complaint {
         self.status == Some(402) || self.is_named(&NAMES)
     }
 
+    /// Copilot's own servers say this before a model gets the request, and they mean the bytes. If it has
+    /// too many tokens, that's a 400.
+    fn is_about_bytes(&self) -> bool {
+        self.status == Some(413) || self.is_named(&["too_large"])
+    }
+
     fn is_about_length(&self) -> bool {
-        const NAMES: [&str; 4] = [
-            "context_length",
-            "max_prompt_tokens",
-            "too_large",
-            "too_long",
-        ];
+        const NAMES: [&str; 3] = ["context_length", "max_prompt_tokens", "too_long"];
         const WORDS: [&str; 5] = [
             "prompt is too long",
             "context window",
@@ -127,9 +128,7 @@ impl Complaint {
             "too many tokens",
         ];
         let message = self.message.to_lowercase();
-        self.status == Some(413)
-            || self.is_named(&NAMES)
-            || WORDS.iter().any(|words| message.contains(words))
+        self.is_named(&NAMES) || WORDS.iter().any(|words| message.contains(words))
     }
 
     fn kind(&self) -> ModelErrorKind {
@@ -147,6 +146,8 @@ impl Complaint {
         const REFUSED: [&str; 2] = ["invalid", "not_found"];
         if self.is_about_quota() || self.is_named(&NOT_ALLOWED) {
             ModelErrorKind::NotAllowed
+        } else if self.is_about_bytes() {
+            ModelErrorKind::TooManyBytes
         } else if self.is_about_length() {
             ModelErrorKind::InputTooLong
         } else if self.is_named(&TOO_FAST) {
@@ -183,6 +184,7 @@ impl Complaint {
                 "The model's server doesn't accept the sign-in any more"
             }
             ModelErrorKind::InputTooLong => "The conversation is too long for this model",
+            ModelErrorKind::TooManyBytes => "The request has too many bytes for the model's server",
             ModelErrorKind::Unavailable => "The model's server has a problem",
             _ if private => "Your allowance for models is used up",
             _ => "The model's server refused the request",
@@ -248,8 +250,9 @@ mod tests {
             (400, github("context_length_exceeded", ""), InputTooLong),
             (400, claude("invalid_request_error", "prompt is too long: 9 tokens > 8 maximum"), InputTooLong),
             (400, claude("invalid_request_error", "messages: text content blocks must be non-empty"), Rejected),
-            (413, String::new(), InputTooLong),
-            (413, claude("request_too_large", "Request exceeds the maximum size"), InputTooLong),
+            (413, claude("request_too_large", "Request body too large."), TooManyBytes),
+            (413, github("", "failed to parse request"), TooManyBytes),
+            (413, "Request Entity Too Large".into(), TooManyBytes),
             (402, "no money".into(), NotAllowed),
             (403, github("cyber_policy", "Not allowed."), NotAllowed),
             (403, claude("permission_error", "Not for you."), NotAllowed),
@@ -288,6 +291,10 @@ mod tests {
             (
                 r#"{"code":"context_length_exceeded","message":"x"}"#,
                 InputTooLong,
+            ),
+            (
+                r#"{"type":"error","error":{"type":"request_too_large","message":"x"}}"#,
+                TooManyBytes,
             ),
             (r#"{"code":"invalid_prompt","message":"x"}"#, Rejected),
             (r#"{"error":{"message":"x","code":500}}"#, Unavailable),

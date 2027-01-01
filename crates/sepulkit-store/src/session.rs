@@ -1,6 +1,6 @@
 //! An agent whose every step is saved.
 
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use sepulkit_core::{
     agent::{
@@ -50,10 +50,12 @@ impl Session {
         store: Store,
         ticket: Ticket,
         file: SessionFile,
-        agent: Agent,
+        mut agent: Agent,
         info: SessionInfo,
         marked: bool,
     ) -> Self {
+        let blobs = store.0.blobs.clone();
+        agent.knows_sizes(Arc::new(move |id| blobs.size(id)));
         Self {
             agent,
             file,

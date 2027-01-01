@@ -45,6 +45,17 @@ pub enum Part {
     Image { blob: BlobId, media_type: String },
 }
 
+impl Part {
+    /// What's kept apart from the conversation, because it's too large for that. Whoever loads, counts or
+    /// keeps such content only asks this, so that a new kind of it can't be forgotten anywhere.
+    pub fn blob(&self) -> Option<&BlobId> {
+        match self {
+            Self::Text(_) => None,
+            Self::Image { blob, .. } => Some(blob),
+        }
+    }
+}
+
 /// An image that somebody shows to the user, and that no model gets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Picture {

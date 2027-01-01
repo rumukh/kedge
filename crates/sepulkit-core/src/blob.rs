@@ -16,6 +16,10 @@ impl fmt::Display for BlobId {
     }
 }
 
+/// Says how many bytes content has, without looking into it, or `None` if it isn't there. An agent asks
+/// this about all content of its conversation before each request, so it has to be quick.
+pub type SizeOf = dyn Fn(&BlobId) -> Option<u64> + Send + Sync;
+
 /// Where such content is kept. All calls block, so don't make them on an async thread.
 pub trait Blobs: Send + Sync {
     fn read(&self, id: &BlobId) -> io::Result<Bytes>;

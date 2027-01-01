@@ -128,6 +128,7 @@ See again what one of your calls has returned, also if it isn't in your conversa
   sepulkit output                   lists your calls and their IDs, one per line, the latest first
   sepulkit output | rg 'npm test'   lists only those with this in their title
   sepulkit output 2b68b7            prints what this one has returned, as it was then
+  sepulkit image 5c3c1f0a           saves this image, and prints where. Then read that file
 
 Do something later or regularly, or as soon as something has happened. This starts an agent by
 itself, so it's also how to remind or warn the user:
@@ -284,8 +285,11 @@ pub enum Command {
         list: bool,
     },
     /// Save an image of a session as a file, and print where it is.
+    ///
+    /// Agents can use this for an image that isn't in their conversation any more. `sepulkit image ID` is
+    /// enough for one of their own session, and it's saved in the folder for temporary files.
     Image {
-        #[arg(help = SESSION_HELP)]
+        #[arg(help = session_help!("Not needed for an agent's own session. "))]
         session: String,
         /// The ID of the image, or its start. `sepulkit show` has them. Without it, the last image.
         image: Option<String>,

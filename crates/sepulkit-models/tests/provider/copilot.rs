@@ -139,6 +139,7 @@ async fn models_that_cannot_be_called_are_left_out() {
             vendor: "Anthropic".into(),
             max_input_tokens: 1_000_000,
             max_output_tokens: 128_000,
+            max_request_bytes: Some(32 << 20),
             efforts: efforts.into(),
             accepts_images: true,
             // Long requests cost the same.
@@ -153,6 +154,9 @@ async fn models_that_cannot_be_called_are_left_out() {
             }),
         }
     );
+    let sizes = models[1..].iter().map(|model| model.info.max_request_bytes);
+    let expected = [Some(32 << 20), Some(32 << 20), Some(5 << 20)];
+    assert_eq!(sizes.collect::<Vec<_>>(), expected);
     // Haiku 4.5 has no price for an hour, and nobody knows it for Gemini.
     let minutes = models[1..].iter().map(|model| model.info.cache_minutes);
     assert_eq!(minutes.collect::<Vec<_>>(), [Some(5), Some(30), None]);

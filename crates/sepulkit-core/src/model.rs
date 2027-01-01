@@ -119,6 +119,8 @@ pub struct ModelInfo {
     /// The most input tokens a request may have.
     pub max_input_tokens: u64,
     pub max_output_tokens: u64,
+    /// The most bytes a request may have, with all images as Base64. `None` if nobody knows.
+    pub max_request_bytes: Option<u64>,
     /// From lowest to highest. Empty if the model has no such setting.
     pub efforts: Vec<String>,
     pub accepts_images: bool,
@@ -196,6 +198,9 @@ pub enum ModelErrorKind {
     Connection,
     /// The input doesn't fit the model.
     InputTooLong,
+    /// The request has more bytes than the server takes. That says nothing about its tokens: mostly, it's
+    /// because of images.
+    TooManyBytes,
     /// The server rejected the request, and sending it again won't help.
     Rejected,
     /// The same, but nothing is wrong with the request. The user has used up their allowance, or

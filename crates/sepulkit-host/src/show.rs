@@ -347,7 +347,8 @@ fn made_smaller(outputs: u32, images: u32, summarised: bool, purpose: &str) -> S
         _ => ("were", "them"),
     };
     let cleared = cleared.join(" and ");
-    format!("{cleared} {were} cleared {purpose}. The agent can read {them} again.")
+    let read = if outputs == 0 { "look at" } else { "read" };
+    format!("{cleared} {were} cleared {purpose}. The agent can {read} {them} again.")
 }
 
 fn turn_state(end: &TurnEnd) -> TurnState {
@@ -365,6 +366,7 @@ fn error(failure: &Failure) -> ErrorResponsePart {
         FailureKind::Unavailable => "unavailable",
         FailureKind::Connection => "connection",
         FailureKind::InputTooLong => "inputTooLong",
+        FailureKind::TooManyBytes => "tooManyBytes",
         FailureKind::Rejected => "rejected",
         FailureKind::NotAllowed => "notAllowed",
         FailureKind::Protocol => "protocol",
@@ -1219,6 +1221,12 @@ mod tests {
                 false,
                 "3 old outputs and 2 images were cleared to make room. The agent can read them \
                  again.",
+            ),
+            (
+                Full,
+                (0, 14),
+                false,
+                "14 images were cleared to make room. The agent can look at them again.",
             ),
             (
                 TooLong,

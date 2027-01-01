@@ -26,7 +26,8 @@ use crate::{
     transcript::title,
 };
 
-/// How much of an ID is shown. Two images never have the same start in practice.
+/// How much of an ID is shown, and how much an agent sees of it where an image was cleared from its
+/// conversation. Two images never have the same start in practice.
 const ID: usize = 8;
 
 /// A call can return a hundred images. So many of them are named.
@@ -46,6 +47,11 @@ pub struct Image {
 /// that.
 fn id(uri: &str) -> Option<&str> {
     uri.strip_prefix(BLOB)
+}
+
+/// Whether this could be the start of an ID, as an agent sees it.
+pub fn is_start_of_id(text: &str) -> bool {
+    text.len() >= ID && text.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// As much of the ID as somebody has to write.

@@ -171,7 +171,7 @@ impl Rig {
     }
 
     /// All but the first one.
-    fn stretches(&self) -> Vec<(StretchReason, u32, u32, bool)> {
+    pub fn stretches(&self) -> Vec<(StretchReason, u32, u32, bool)> {
         let items = self.events.iter().filter_map(|event| match event {
             Event::ItemAdded {
                 item:

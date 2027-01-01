@@ -2,6 +2,7 @@
 //! `sepulkit-store/tests/simulation`.
 
 mod background;
+mod bytes;
 mod context;
 mod keep;
 mod said;

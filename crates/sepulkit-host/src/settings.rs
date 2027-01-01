@@ -386,6 +386,8 @@ mod models {
         vendor: String,
         max_input_tokens: u64,
         max_output_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_request_bytes: Option<u64>,
         efforts: Vec<String>,
         accepts_images: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -437,6 +439,7 @@ mod tests {
             vendor: "v".into(),
             max_input_tokens: 1,
             max_output_tokens: 2,
+            max_request_bytes: Some(3),
             efforts: vec!["low".into()],
             accepts_images: true,
             price_step: Some(PriceStep {
@@ -486,6 +489,7 @@ mod tests {
             vendor: "v".into(),
             max_input_tokens: 872_000,
             max_output_tokens: 2,
+            max_request_bytes: Some(3),
             efforts: vec!["low".into()],
             accepts_images: true,
             price_step,
@@ -521,6 +525,7 @@ mod tests {
                 (next.long_context, next.price_step, next.cache_minutes),
                 (expected, Some(272_000), Some(30))
             );
+            assert_eq!(next.max_request_bytes, Some(3));
             assert_eq!(next.effort.as_deref(), Some("low"));
             assert_eq!(memory.choose_again(&before), Some(next));
             // Whoever has chosen something keeps it.

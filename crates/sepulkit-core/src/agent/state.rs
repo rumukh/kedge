@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    Trust, context,
+    Trust, bytes, context,
     ids::time_of,
     input::{Delivery, ModelChoice, Prompt},
     output::DoneCall,
@@ -86,6 +86,9 @@ pub struct Carried {
     /// The last request to each [family](context::family) of models.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) counted: BTreeMap<String, Counted>,
+    /// The same for requests that had too many bytes: how many, for the smallest one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) refused_bytes: BTreeMap<String, u64>,
     /// When the last request was sent that a model has answered. From then on, its server had the
     /// conversation in its cache. `None` if there was none yet, if a stretch has made it small since
     /// then, or if an earlier version has saved this.
@@ -353,9 +356,16 @@ pub(super) struct Trouble {
     /// How large it was the first time, in tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejected: Option<u64>,
+    /// How often it said that the request has too many bytes.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub too_large: u32,
     /// The next stretch has to do without everything the server may have disliked.
     #[serde(default)]
     pub repair: bool,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -554,6 +564,7 @@ impl Carried {
             reminders: 0,
             since: None,
             counted: BTreeMap::new(),
+            refused_bytes: BTreeMap::new(),
             asked: None,
             keeping: Keeping::default(),
             background: Vec::new(),
@@ -719,14 +730,28 @@ impl State {
                 failure,
                 retry_at,
                 usage,
+                bytes,
             } => {
                 let size = context::size(self);
                 let may_mind_way = self.may_mind_way();
+                let has_content = bytes::has_content(self);
                 let trouble = &mut self.carried.trouble;
                 trouble.failures += 1;
                 trouble.wait = retry_at.map(|until| Wait { since: at, until });
                 match failure.kind {
-                    FailureKind::InputTooLong => {
+                    FailureKind::TooManyBytes if has_content => {
+                        trouble.too_large += 1;
+                        // Later ones say less: they only fail because of the first.
+                        if let (1, Some(bytes)) = (trouble.too_large, *bytes) {
+                            let model = self.whom.last().map(|asked| &*asked.model);
+                            let model = model.unwrap_or(&self.carried.model.model);
+                            let family = context::family(model).to_owned();
+                            let known = self.carried.refused_bytes.entry(family).or_insert(bytes);
+                            *known = bytes.min(*known);
+                        }
+                    }
+                    // If there's nothing but text, that's too long.
+                    FailureKind::InputTooLong | FailureKind::TooManyBytes => {
                         trouble.too_long += 1;
                         trouble.rejected.get_or_insert(size);
                     }

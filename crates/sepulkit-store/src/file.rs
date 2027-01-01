@@ -545,10 +545,7 @@ fn note_blobs(db: &Connection, record: &Record) -> rusqlite::Result<()> {
         }
         _ => {}
     }
-    let sent = parts.iter().filter_map(|part| match part {
-        Part::Image { blob, .. } => Some(blob),
-        Part::Text(_) => None,
-    });
+    let sent = parts.iter().filter_map(Part::blob);
     let shown = pictures.into_iter().filter_map(|it| it.blob.as_ref());
     for blob in sent.chain(shown) {
         db.prepare_cached("INSERT OR IGNORE INTO blobs (id) VALUES (?1)")?

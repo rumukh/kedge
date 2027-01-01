@@ -265,6 +265,7 @@ fn model(api: Api, id: &str, efforts: &[Option<&str>]) -> Model {
             vendor: "Test".into(),
             max_input_tokens: 100_000,
             max_output_tokens: 64_000,
+            max_request_bytes: None,
             efforts: EFFORTS
                 .into_iter()
                 .filter(|effort| efforts.contains(&Some(effort)))

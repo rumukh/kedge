@@ -986,10 +986,13 @@ fn an_agent_sees_again_what_a_call_has_returned() {
     let shown = fine(&rig, &["show", &session, "-n", "1"]);
     assert!(shown.contains("was shortened to make room"), "{shown}");
 
+    let temporary = rig.project().with_file_name("temporary");
+    fs::create_dir(&temporary).unwrap();
     let agent = |arguments: &[&str]| {
         let mut command = rig.sepulkit(arguments);
         let command = command.env(AGENT_MARK, "1").env(SESSION_MARK, &session);
-        end(start(command))
+        let places = ["TEMP", "TMP", "TMPDIR"].map(|name| (name, &temporary));
+        end(start(command.envs(places)))
     };
     let list = agent(&["output"]);
     assert_eq!((list.code, &*list.err), (0, ""));
@@ -1016,9 +1019,20 @@ fn an_agent_sees_again_what_a_call_has_returned() {
     let name = name.strip_suffix("]\n").unwrap();
     let save = format!("`sepulkit image {session} {name}` saves the image as a file.\n");
     assert_eq!(image.err, save);
-    let saved = agent(&["image", &session, name]).out;
-    let saved = fs::read(rig.project().join(saved.trim_end()));
-    assert_eq!(saved.unwrap(), drawn(40, 30));
+    // An agent only wants to read it, so it isn't left in the project.
+    for arguments in [&["image", name][..], &["image", &session, name]] {
+        let saved = agent(arguments).out;
+        let saved = Path::new(saved.trim_end());
+        assert!(saved.is_absolute() && !saved.starts_with(rig.project()));
+        assert_eq!(fs::read(saved).unwrap(), drawn(40, 30));
+    }
+    let none = agent(&["image", "abcdef01"]);
+    assert_eq!((none.code, &*none.out), (1, ""));
+    for hint in ["no such image in this session", "no session \"abcdef01\""] {
+        assert!(none.err.contains(hint), "{none:?}");
+    }
+    let saved = fine(&rig, &["image", &session, name]);
+    assert!(rig.project().join(saved.trim_end()).is_file());
 
     // Everybody else has to say which session they mean.
     assert_eq!(fine(&rig, &["output", &session, id]), seen);

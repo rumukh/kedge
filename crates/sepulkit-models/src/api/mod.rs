@@ -53,6 +53,16 @@ impl Api {
         }
     }
 
+    /// See [`ModelInfo::max_request_bytes`](sepulkit_core::model::ModelInfo::max_request_bytes). The list of
+    /// models doesn't say it. Tried in January 2027: with 33.5 MB, Copilot still takes a request to
+    /// Claude, GPT, Grok or MAI, and with 33.6 MB not any more. For Gemini, that's 5.2 and 5.3 MB.
+    pub(crate) fn max_request_bytes(self) -> u64 {
+        match self {
+            Self::Messages | Self::Responses => 32 << 20,
+            Self::ChatCompletions => 5 << 20,
+        }
+    }
+
     pub(crate) fn path(self) -> &'static str {
         match self {
             Self::Messages => "/v1/messages",
@@ -107,6 +117,8 @@ pub(crate) struct Prepared {
 /// **The same input has to give the same bytes in every process and every version of Sepulkit.**
 /// Otherwise all running sessions lose their prompt cache, and the newest models their earlier
 /// thinking.
+///
+/// Fails if it has too many bytes for the server.
 pub(crate) fn prepare(input: &Input) -> Result<Prepared, ModelError> {
     let efforts = input.efforts();
     let changes_effort = !efforts.changes.is_empty();
@@ -121,6 +133,17 @@ pub(crate) fn prepare(input: &Input) -> Result<Prepared, ModelError> {
             "The conversation can't be turned into a request.",
         )
     })?;
+    // The loop has only estimated this. Without this check, all of it would be sent before the server
+    // says no.
+    let most = input.model.info.max_request_bytes.unwrap_or(u64::MAX);
+    if body.len() as u64 > most {
+        let megabytes = |bytes: u64| bytes as f64 / 1e6;
+        let (size, most) = (megabytes(body.len() as u64), megabytes(most));
+        return Err(error(
+            ModelErrorKind::TooManyBytes,
+            format!("The request has {size:.1} MB, and the model's server takes {most:.1} MB."),
+        ));
+    }
     Ok(Prepared {
         body,
         strict: input.strict,

@@ -20,7 +20,7 @@ use super::{
     context::{self, Plan},
     state::State,
 };
-use crate::time::Timestamp;
+use crate::{blob::SizeOf, time::Timestamp};
 
 /// After so many in a row, the user probably doesn't come back that soon.
 const MOST: u32 = 4;
@@ -36,8 +36,14 @@ pub(super) struct Due {
     pub end: Timestamp,
 }
 
-/// `None` if it doesn't pay off, or if it's too late. For `trust`, see [`context::plan`].
-pub(super) fn due(state: &State, setup: &Setup, trust: &Trust, now: Timestamp) -> Option<Due> {
+/// `None` if it doesn't pay off, or if it's too late. For the rest, see [`context::plan`].
+pub(super) fn due(
+    state: &State,
+    setup: &Setup,
+    trust: &Trust,
+    size_of: &SizeOf,
+    now: Timestamp,
+) -> Option<Due> {
     let carried = &state.carried;
     let (model, keeping) = (&carried.model, &carried.keeping);
     let minutes = model.cache_minutes.filter(|_| model.cache_renews)?;
@@ -52,7 +58,8 @@ pub(super) fn due(state: &State, setup: &Setup, trust: &Trust, now: Timestamp) -
     }
     let is_long = context::size(state) >= setup.limits.kept_from;
     // Otherwise, the next request has another beginning.
-    let is_useful = is_long && matches!(context::plan(state, setup, trust, now), Plan::Ask);
+    let plans = || context::plan(state, setup, trust, size_of, now);
+    let is_useful = is_long && matches!(plans(), Plan::Ask);
     is_useful.then(|| Due {
         at: after(minutes.saturating_sub(EARLY)),
         end: after(minutes),

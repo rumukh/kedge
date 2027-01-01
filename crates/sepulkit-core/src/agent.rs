@@ -178,6 +178,7 @@
 //! server, because that may not be unique.
 
 mod adopt;
+mod bytes;
 mod context;
 mod ids;
 mod input;
