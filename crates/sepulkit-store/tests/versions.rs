@@ -20,9 +20,9 @@ use std::{
 use rusqlite::{Connection, types::ValueRef};
 use sepulkit_core::{
     agent::{
-        Action, CallEnd, CallState, Decision, Delivery, Event, FailureKind, Input, Item, Limits,
-        ModelChoice, NoteReason, Output, Prompt, Record, Setup, Stopped, Stretch, StretchReason,
-        TurnEnd, Work,
+        Action, CallEnd, CallState, Changed, Decision, Delivery, Event, FailureKind, Input, Item,
+        Limits, ModelChoice, NoteReason, Output, Prompt, Record, Setup, Stopped, Stretch,
+        StretchReason, TurnEnd, Work,
     },
     blob::BlobId,
     id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
@@ -34,7 +34,7 @@ use sepulkit_core::{
     time::Timestamp,
     tool::{Background, CallCheck, ToolOutcome, ToolSpec},
 };
-use sepulkit_store::{NewSession, Session, Store};
+use sepulkit_store::{AllChanged, NewSession, Session, Store};
 use serde_json::{json, value::RawValue};
 use uuid::Uuid;
 
@@ -63,6 +63,24 @@ fn id(number: u128) -> PromptId {
     PromptId(Uuid::from_u128(number))
 }
 
+/// What the host says when these turns end. About the first one, it only knows everything later. The other one goes on
+/// with that.
+fn what_has_changed(turn: PromptId, is_late: bool) -> Option<Changed> {
+    let (from, title) = match turn.0.as_u128() {
+        1 if is_late => (None, "1 file changed +1 −0"),
+        1 => (None, "Looking at what has changed"),
+        3 => (Some(id(1)), "2 files changed +3 −1"),
+        _ => return None,
+    };
+    Some(Changed {
+        turn,
+        from,
+        extra: json!({ "title": title }),
+        is_late,
+        all: json!({ "files": title }).to_string().into(),
+    })
+}
+
 /// Plays the host, slowly, so that all times differ.
 struct Player {
     session: Session,
@@ -82,7 +100,12 @@ impl Player {
             answer,
             events,
             actions,
-        } = self.session.handle_for(self.by, self.now, input).unwrap();
+        } = self
+            .session
+            .handle_and_say(self.by, self.now, input, |turn, _| {
+                what_has_changed(turn, false)
+            })
+            .unwrap();
         answer.unwrap();
         self.events.extend(events);
         self.actions.extend(actions);
@@ -422,6 +445,8 @@ fn write_everything(folder: &Path) -> Vec<String> {
     player.send(Input::OrderPrompts(vec![id(3), id(2)]));
     player.send(Input::RemovePrompt(id(4)));
     player.reply(vec![says("Done.")], None);
+    let late = what_has_changed(id(1), true).unwrap();
+    player.send(Input::Changed(late.into()));
 
     // The next turn leaves something in the background. A server and a task that hangs are there until
     // the host dies.
@@ -495,6 +520,7 @@ fn write_everything(folder: &Path) -> Vec<String> {
             blob: Some(BlobId("fedcba9876543210".repeat(4))),
             media_type: "image/png".into(),
             size: Some((640, 480)),
+            millis: None,
         },
     });
     player.send(Input::Stop { turn: id(3) });
@@ -731,6 +757,7 @@ fn a_file_of_a_newer_version_opens_and_keeps_what_it_has() {
         "{\"prompt_accepted\":{",
         "{\"replied\":{",
         "{\"stretch_started\":{",
+        "{\"changed\":{",
     ] {
         sql = sql.replace(start, &format!("{start}\"mood\":{{\"happy\":[1]}},"));
     }
@@ -772,7 +799,7 @@ fn a_file_of_a_newer_version_opens_and_keeps_what_it_has() {
         TurnEnd::Stopped,
         "the closest we know"
     );
-    assert_eq!(first.items.len(), 9);
+    assert_eq!(first.items.len(), 10);
 
     let db = Connection::open(&file).unwrap();
     let count = |sql: &str| -> i64 { db.query_row(sql, [], |row| row.get(0)).unwrap() };
@@ -805,6 +832,7 @@ fn the_written_session_has_everything_in_it() {
         },
         Item::Call(refused),
         Item::Text { .. },
+        Item::Changed(changed),
     ] = &first.items[..]
     else {
         panic!("{:#?}", first.items);
@@ -817,6 +845,24 @@ fn the_written_session_has_everything_in_it() {
     assert_eq!(end(shell), (CallEnd::Finished, true, false));
     assert_eq!(end(fly), (CallEnd::NotRun, false, false));
     assert_eq!(end(refused), (CallEnd::Denied, false, false));
+
+    let whole = |turn, is_late| what_has_changed(id(turn), is_late).unwrap();
+    let light = Changed {
+        all: "".into(),
+        ..whole(1, true)
+    };
+    assert_eq!(**changed, light, "the last word counts");
+    assert_eq!(reader.changed(id(1)).unwrap(), Some(whole(1, true)));
+    assert_eq!(reader.changed(id(3)).unwrap(), Some(whole(3, false)));
+    assert_eq!(reader.changed(id(5)).unwrap(), None);
+    // Before that, another agent has started it, and nobody has said anything about its turn.
+    let all = reader.all_changed(..=id(1)).unwrap();
+    assert_eq!((all.known, all.unknown), (vec![whole(1, true)], 1));
+    assert_eq!(reader.all_changed(..id(10)).unwrap(), AllChanged::default());
+    // The third turn is also about the first one. After that, nobody has said anything either, and two of the turns had
+    // calls.
+    let all = reader.all_changed(..).unwrap();
+    assert_eq!((all.known, all.unknown), (vec![whole(3, false)], 3));
 
     let third = reader.turn(id(3)).unwrap().unwrap();
     let pictures = third.items.iter().find_map(|item| match item {

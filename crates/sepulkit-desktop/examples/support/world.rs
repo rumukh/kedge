@@ -1078,6 +1078,57 @@ pub fn answer_with_images() -> Chat {
     chat
 }
 
+/// Where the host has these recordings.
+fn recording(name: &str, millis: u64) -> String {
+    format!("x-sepulkit-content:/blob/{name}?millis={millis}")
+}
+
+/// The user has sent a recording and named another one, the agent has heard some, and its answer has two.
+pub fn recordings() -> Chat {
+    let mut chat = Chat::starting(Timestamp::now() - Duration::from_secs(6 * 60));
+    let text = "The jump should sound shorter than `sounds/jump.wav`, and the ending sadder than this one.";
+    let jump = "`sounds/jump.wav`";
+    let start = text.find(jump).unwrap_or_default();
+    let file = json!({ "path": "sounds/jump.wav", "label": "jump.wav" });
+    chat.start(json!({
+        "text": text,
+        "origin": { "kind": "user" },
+        "attachments": [{
+            "type": "resource", "label": "ending-1.ogg", "uri": recording("ending-1", 156_000),
+            "contentType": "audio/ogg",
+        }],
+        "_meta": { "sepulkit": { "chips": [
+            { "start": start, "end": start + jump.len(), "file": file },
+        ] } },
+    }));
+    chat.say("I'll make a few of them and listen to each.");
+    chat.command("python sounds/make.py", "5 sounds\n", 0, 2_300);
+    for (name, millis) in [
+        ("jump-1.ogg", 310),
+        ("jump-2.ogg", 280),
+        ("jump-3.ogg", 420),
+        ("ending-2.ogg", 161_000),
+        ("ending-3.ogg", 163_400),
+    ] {
+        chat.hear(&format!("sounds/{name}"), &recording(name, millis));
+    }
+    chat.say(
+        "The new jump is a third shorter, and brighter:\n\n![Jump](sounds/jump-2.ogg)\n\nThe ending keeps \
+         the melody, but in a minor key and without the drums:\n\n![The ending](sounds/ending-3.ogg)\n\n",
+    );
+    let content = |name: &str| format!("x-sepulkit-content:/blob/{name}");
+    chat.find_recording("sounds/jump-2.ogg", &content("jump-2.ogg"), Some(280));
+    chat.find_recording(
+        "sounds/ending-3.ogg",
+        &content("ending-3.ogg"),
+        Some(163_400),
+    );
+    chat.say("Shall I put both into the game?");
+    chat.usage(190_000_000);
+    chat.end(41_000);
+    chat
+}
+
 /// The agent is at work, and two more prompts wait.
 pub fn at_work() -> Chat {
     let mut chat = conversation();

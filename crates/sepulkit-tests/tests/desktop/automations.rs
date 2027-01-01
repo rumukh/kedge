@@ -75,7 +75,7 @@ pub const ALL: &[Test] = &[
         let allowed = rig.sepulkit(&["allow-all", "on", "First"]).output();
         assert!(allowed.unwrap().status.success());
         let part = Part::start(&rig, "automations/goes");
-        rig.wait_for_file("looks");
+        rig.wait_for_file("is-looking");
         sepulkit(&rig, &["remove", "First"]);
         part.finish();
     }),
@@ -139,7 +139,7 @@ pub const ALL: &[Test] = &[
         let later = later.env(WORK_MARK, work).output().unwrap();
         assert!(later.status.success(), "{later:?}");
         let part = Part::start(&rig, "automations/limit");
-        rig.wait_for_file("looks");
+        rig.wait_for_file("is-looking");
         rig.release("wait");
         part.finish();
     }),
@@ -585,7 +585,7 @@ async fn see_one_go(app: &mut Driver) {
     let ask = button(app, "ask-again", "First");
     assert!(app.is_there(ask.clone()));
     app.picture("before");
-    tell_the_rig("looks");
+    tell_the_rig("is-looking");
     app.until_gone(show).await;
     assert_eq!(place(app), before);
     assert!(!app.is_there(ask), "nothing runs any more");
@@ -801,7 +801,7 @@ async fn close_it(app: &mut Driver) {
 
 async fn raise_limits(app: &mut Driver) {
     app.until_there("automations").await;
-    tell_the_rig("looks");
+    tell_the_rig("is-looking");
     open_page(app).await;
     let raise = button(app, "limit", "Much");
     app.until_there(raise.clone()).await;

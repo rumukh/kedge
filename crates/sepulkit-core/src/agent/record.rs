@@ -210,11 +210,14 @@ pub enum Record {
         model: String,
         usage: Usage,
     },
+    /// What has become of the files and the tests in a turn, as far as the host has seen that. It's only for people, and
+    /// the model never gets it.
+    Changed(Box<Changed>),
 }
 
 impl Record {
     /// The names of all kinds, as they're stored.
-    pub const KINDS: [&str; 23] = [
+    pub const KINDS: [&str; 24] = [
         "model_chosen",
         "prompt_accepted",
         "prompt_removed",
@@ -238,7 +241,28 @@ impl Record {
         "refreshing",
         "refreshed",
         "spent",
+        "changed",
     ];
+}
+
+/// See [`Record::Changed`]. Only the host knows what its parts mean.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Changed {
+    /// The turn that has ended with it.
+    pub turn: PromptId,
+    /// If it's about several turns, this was the first one. Whatever those have said before doesn't count any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<PromptId>,
+    /// What people see at once.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub extra: Value,
+    /// When the turn ended, the host was still looking. So this comes after that, and maybe after other turns. It
+    /// replaces the one that had come in time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_late: bool,
+    /// Everything else, as JSON. It can be long, so a [`Turn`](super::Turn) from the disk doesn't have it.
+    #[serde(skip)]
+    pub all: Arc<str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

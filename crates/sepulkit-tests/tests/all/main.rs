@@ -33,6 +33,7 @@ mod lockout;
 mod network;
 mod notices;
 mod outbox;
+mod outcome;
 mod pair;
 mod phone;
 #[path = "../../../sepulkit-extensions/tests/all/programs.rs"]

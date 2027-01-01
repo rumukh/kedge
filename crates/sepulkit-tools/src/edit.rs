@@ -520,6 +520,31 @@ fn in_place<T>(
     })
 }
 
+/// The paths that a call of `edit` or `write` names, each of them once. `None` for any other tool, or if nobody can
+/// read the arguments.
+pub fn paths_in(tool: &str, all: &Value) -> Option<Vec<String>> {
+    let mut paths: Vec<String> = match tool {
+        "edit" => changes(all)
+            .ok()?
+            .list
+            .into_iter()
+            .map(|it| it.path)
+            .collect(),
+        "write" => vec![arguments::<WriteArguments>(all).ok()?.path],
+        _ => return None,
+    };
+    paths.sort();
+    paths.dedup();
+    Some(paths)
+}
+
+/// The file that such a path leads to. `None` if that's on another computer. Nobody looks there only for this.
+pub fn file_at(path: &str, place: &Workplace) -> Option<PathBuf> {
+    let absolute = paths::absolute(&place.folder, path);
+    let is_away = paths::away_from(&place.folder, &absolute).is_some();
+    target(path, place).ok().filter(|_| !is_away)
+}
+
 /// The file that a path leads to.
 fn target(path: &str, place: &Workplace) -> Result<PathBuf, String> {
     let absolute = paths::absolute(&place.folder, path);

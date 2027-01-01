@@ -21,6 +21,7 @@ use super::{
     mention::Mentioned,
     mouse::link_at,
     palette::{Class, Palette},
+    recordings,
     row::{RowView, State},
 };
 use crate::{
@@ -28,6 +29,7 @@ use crate::{
     guard::{Ready, Visible},
     link::Link,
     markdown::Kind,
+    recording::Heard,
     scroll::Placed,
     select::Selected,
     spot::Spot,
@@ -105,7 +107,7 @@ impl Transcript {
             let ready = ready.get(&row.key).copied();
             let marks = Marks { ready, ..marks };
             let searches = Searches::new(&self.finding, &self.mentioned);
-            let state = state(placed.index, row, marks, searches);
+            let state = state(placed.index, row, marks, searches, self.heard.as_ref());
             let is_same = match self.views.get(&row.key) {
                 Some(view) => view.update(cx, |view, _| view.show(state)) && !is_choice,
                 None => {
@@ -144,11 +146,11 @@ impl Transcript {
         let rows = self.document.rows();
         let searches = Searches::new(&self.finding, &self.mentioned);
         let (views, shared, width) = (&mut self.views, &self.shared, self.width);
-        let scale = self.scale;
+        let (scale, heard) = (self.scale, self.heard.as_ref());
         let mut measured = HashMap::new();
         self.scroll.lay_out(|index| {
             let row = &rows[index];
-            let state = state(index, row, marks, searches);
+            let state = state(index, row, marks, searches, heard);
             let view = match views.get(&row.key) {
                 Some(view) => {
                     view.update(cx, |view, _| view.update(row, state, width));
@@ -312,16 +314,18 @@ impl Transcript {
         let has_clock = |view: &Entity<RowView>| view.read(cx).has_clock();
         let is_clock_needed = self.views.values().any(has_clock);
         if is_clock_needed && self.clock.is_none() {
-            self.clock = Some(cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_secs(1)).await;
-                    if this.update(cx, Self::tick).is_err() {
-                        return;
-                    }
-                }
-            }));
+            let clock = Self::every(Duration::from_secs(1), RowView::has_clock, cx);
+            self.clock = Some(clock);
         } else if !is_clock_needed {
             self.clock = None;
+        }
+        let steps = self.views.values().filter_map(|view| view.read(cx).step());
+        let step = steps.min();
+        if self.step.as_ref().map(|(step, _)| *step) != step {
+            self.step = step.map(|step| {
+                let clock = Self::every(step, |view| view.step().is_some(), cx);
+                (step, clock)
+            });
         }
 
         let place = self.scroll.place();
@@ -354,13 +358,27 @@ impl Transcript {
         }
     }
 
-    /// A second has passed.
-    fn tick(&mut self, cx: &mut Context<Self>) {
-        for view in self.views.values() {
-            if view.read(cx).has_clock() {
-                view.update(cx, |_, cx| cx.notify());
+    /// Draws these rows again and again.
+    fn every(
+        pause: Duration,
+        is_it: impl Fn(&RowView) -> bool + 'static,
+        cx: &Context<Self>,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(pause).await;
+                let drawn = this.update(cx, |this, cx| {
+                    for view in this.views.values() {
+                        if is_it(view.read(cx)) {
+                            view.update(cx, |_, cx| cx.notify());
+                        }
+                    }
+                });
+                if drawn.is_err() {
+                    return;
+                }
             }
-        }
+        })
     }
 
     /// The way back to the end, and what's waiting there.
@@ -464,7 +482,8 @@ pub fn estimate(row: &Row, width: Pixels, palette: &Palette) -> f32 {
             1.0 + ends as f32 + (text.len() as f32 / columns / 2.0).floor()
         }),
     };
-    lines * line + line * 0.4 + images::height(row, width, palette)
+    let others = images::height(row, width, palette) + recordings::height(row, palette);
+    lines * line + line * 0.4 + others
 }
 
 /// What the user does at the moment.
@@ -518,7 +537,13 @@ impl<'a> Searches<'a> {
 }
 
 /// What a row shows besides its content.
-fn state(index: usize, row: &Row, marks: Marks, searches: Searches) -> State {
+fn state(
+    index: usize,
+    row: &Row,
+    marks: Marks,
+    searches: Searches,
+    heard: Option<&Heard>,
+) -> State {
     let current = marks.current.filter(|(key, _)| *key == row.key);
     let has_board = matches!(&*row.content, Content::View(view) if !view.boards.is_empty());
     let pointed = marks.pointed.filter(|pointed| pointed.row == row.key);
@@ -532,5 +557,8 @@ fn state(index: usize, row: &Row, marks: Marks, searches: Searches) -> State {
         ready: marks.ready.unwrap_or_default(),
         has_keys: marks.has_keys && has_board,
         pointed: pointed.map(|pointed| (pointed.board, pointed.cell)),
+        heard: heard
+            .filter(|heard| heard.is_in(row.content.recordings()))
+            .cloned(),
     }
 }

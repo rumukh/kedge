@@ -35,7 +35,7 @@ mod sweep;
 use std::{collections::BTreeMap, path::PathBuf};
 
 use sepulkit_core::{
-    agent::{ModelChoice, Status},
+    agent::{Changed, ModelChoice, Status},
     id::{ExecutionId, GrantId, SessionId},
     message::Cost,
     time::Timestamp,
@@ -86,6 +86,16 @@ pub struct Spent {
     /// The part of it that only [kept](sepulkit_core::agent::Record::Refreshed) the conversation in the
     /// server's cache, while nobody asked anything.
     pub kept: Option<Cost>,
+}
+
+/// What the host has said about changes in several turns, see [`Reader::all_changed`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AllChanged {
+    /// The oldest first. Each of them counts on its own, so what another one has
+    /// [replaced](sepulkit_core::agent::Changed::from) isn't in here.
+    pub known: Vec<Changed>,
+    /// In so many turns, there were calls, and nobody has said anything about what they have changed.
+    pub unknown: u64,
 }
 
 /// A call that has ended, without what it has returned.

@@ -3,7 +3,11 @@
 //! All of this can be repeated if nobody knows whether it has worked: names and IDs come from
 //! here, and the host counts each of them once.
 
-use std::{fs, io, path::Path, time::Duration};
+use std::{
+    fs, io,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use ahp_types::{
     actions::{AutomationRemovedAction, AutomationUpdateRequestedAction, StateAction},
@@ -41,7 +45,10 @@ use sepulkit_link::{
         UpdateSepulkit, Updated, WINDOW_WORKS, WindowWorks,
     },
 };
-use sepulkit_transcript::gallery::Order;
+use sepulkit_transcript::{
+    contents::Read,
+    gallery::{self, Order},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::sleep;
@@ -61,6 +68,17 @@ const PAUSES: [Duration; 4] = [
     Duration::from_secs(3),
     Duration::from_secs(10),
 ];
+
+/// How many bytes come at once of something large, see [`Work::read_all`]. The next piece is larger if this one
+/// was quick, and smaller if it was slow.
+const FIRST_PIECE: u64 = 256 * 1024;
+const SMALLEST_PIECE: u64 = 32 * 1024;
+const LARGEST_PIECE: u64 = 1024 * 1024;
+const QUICK: Duration = Duration::from_millis(100);
+const SLOW: Duration = Duration::from_millis(400);
+
+/// In bytes. All of it has to be in memory.
+const MOST_TO_READ: u64 = 100_000_000;
 
 /// When a prompt should reach the agent, if it's working.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,6 +372,49 @@ impl Link {
 
     pub async fn read(&self, params: ResourceReadParams) -> Result<ResourceReadResult, Failure> {
         self.request("resourceRead", params).await
+    }
+
+    /// All of a content that isn't text, such as a recording. It comes in pieces, because everything else on
+    /// the same connection waits for one of them at most. If there's no connection, this doesn't wait for one:
+    /// when it's back, nobody expects it any more. The error is for the user.
+    pub async fn read_all(&self, mut read: Read, chat: Uri) -> Result<Vec<u8>, String> {
+        let mut content = Vec::new();
+        let mut length = FIRST_PIECE;
+        loop {
+            (read.position, read.length) = (Some(content.len() as u64), Some(length));
+            let start = Instant::now();
+            let params = read.params_of_bytes(chat.clone());
+            let answer = self.request_now::<ResourceReadResult>("resourceRead", params);
+            let answer = answer.await.map_err(|failure| match failure {
+                // What these say is about changes.
+                Failure::Away | Failure::Lost => "There's no connection at the moment.".to_owned(),
+                failure => failure.to_string(),
+            })?;
+            let piece = gallery::content(&answer).ok_or("What came is damaged.")?;
+            // Without a size, it's all of it.
+            let Some(size) = answer.size.and_then(|size| u64::try_from(size).ok()) else {
+                return Ok(piece);
+            };
+            if size > MOST_TO_READ {
+                return Err(format!(
+                    "With {}, it's too large for that.",
+                    words::size(size)
+                ));
+            }
+            let is_empty = piece.is_empty();
+            content.extend(piece);
+            if content.len() as u64 >= size {
+                return Ok(content);
+            }
+            if is_empty {
+                return Err("The end is missing.".into());
+            }
+            length = match start.elapsed() {
+                time if time < QUICK => (length * 2).min(LARGEST_PIECE),
+                time if time > SLOW => (length / 2).max(SMALLEST_PIECE),
+                _ => length,
+            };
+        }
     }
 
     /// The latest lines of something in the background.

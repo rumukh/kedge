@@ -57,6 +57,11 @@ impl Read {
         self.params_for(channel, ContentEncoding::Utf8)
     }
 
+    /// The same for something that isn't text.
+    pub fn params_of_bytes(&self, channel: Uri) -> ResourceReadParams {
+        self.params_for(channel, ContentEncoding::Base64)
+    }
+
     pub(crate) fn params_for(&self, channel: Uri, encoding: ContentEncoding) -> ResourceReadParams {
         let number = |number: Option<u64>| number.and_then(|number| i64::try_from(number).ok());
         ResourceReadParams {

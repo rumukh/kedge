@@ -11,6 +11,8 @@
 use ahp_types::{common::Uri, state::ContentRef};
 use serde::{Deserialize, Serialize};
 
+use crate::names::id_of;
+
 /// What has come of everything that followed from one prompt, in one line.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,12 +30,26 @@ pub struct Summary {
     /// that's done, and the right summary with it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_looking: bool,
+    /// Sepulkit was still looking when the turn ended, and there's nothing worth a line. Otherwise, the turn would have
+    /// none.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_empty: bool,
     /// If it's about several turns, because the user has steered the agent or something has woken it up: the ID of the
     /// first one. The summaries of the turns from there on don't count any more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     /// Where the [`Changes`] are, as JSON.
     pub list: Uri,
+}
+
+impl Summary {
+    /// All of it in one line.
+    pub fn text(&self) -> String {
+        match &*self.note {
+            "" => self.title.clone(),
+            note => format!("{} · {note}", self.title),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,11 +71,22 @@ impl Tone {
     }
 }
 
+/// The address of the [`Changes`] in the last turn of a session, or of all of them up to now. If that turn is still
+/// running, somebody looks at the files before they answer. That's only possible while no call runs. So if an agent
+/// wants to know it, `call` says which one of its calls that is. `session` is the name of the session, as in its channel.
+pub fn latest(session: &str, is_whole: bool, call: Option<&str>) -> Uri {
+    let session = id_of(session);
+    let what = if is_whole { "session" } else { "turn" };
+    let call = call.map(|call| format!("/{call}")).unwrap_or_default();
+    format!("x-sepulkit-content:/latest-changes/{session}/{what}{call}")
+}
+
 /// Everything that's behind a [`Summary`]. People see it in this order.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Changes {
-    /// It's only another one than in the turn if that one [was still looking](Summary::is_looking).
+    /// It's only another one than in the turn if that one [was still looking](Summary::is_looking), or if this is about
+    /// the whole session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<Summary>,
     /// What the agent has changed, or tried to change.
@@ -144,6 +171,64 @@ pub struct WholeSession {
     pub removed: u64,
     /// Where its [`Changes`] are, as JSON.
     pub list: Uri,
+}
+
+impl Changes {
+    /// The same as a text, for a terminal. `diff` also shows what's different.
+    pub fn to_text(&self, diff: bool) -> String {
+        let mut text = String::new();
+        let own = match &self.summary {
+            Some(summary) => summary.text(),
+            None if self.files.is_empty() => "Nothing changed".into(),
+            None => "Changed".into(),
+        };
+        text += &format!("{own}\n");
+        add_files(&mut text, &self.files, diff);
+        if !self.others.is_empty() {
+            text += "Changed meanwhile, but not by this agent for certain:\n";
+            add_files(&mut text, &self.others, diff);
+        }
+        if !self.checks.is_empty() {
+            text += "Checks:\n";
+        }
+        for check in &self.checks {
+            text += &format!("  {}: {}\n", check.name, without_marks(&check.note));
+            for more in &check.details {
+                text += &format!("    {}\n", without_marks(more));
+            }
+        }
+        for note in &self.notes {
+            text += &format!("{note}\n");
+        }
+        text
+    }
+}
+
+fn add_files(text: &mut String, files: &[ChangedFile], diff: bool) {
+    for file in files {
+        let count = |sign: char, count: Option<u64>| count.map(|count| format!(" {sign}{count}"));
+        *text += &format!("  {}", file.name);
+        text.extend(count('+', file.added));
+        text.extend(count('−', file.removed));
+        if !file.note.is_empty() {
+            *text += &format!("  ({})", file.note);
+        }
+        text.push('\n');
+        for it in file.differences.iter().filter(|_| diff) {
+            if !it.by.is_empty() {
+                *text += &format!("{}:\n", it.by);
+            }
+            match &it.diff {
+                Some(diff) => *text += diff,
+                None => *text += "(This is too long to show it here.)\n",
+            }
+        }
+    }
+}
+
+/// Without the signs around names. A list has enough of them.
+fn without_marks(text: &str) -> String {
+    text.replace('`', "")
 }
 
 fn is_false(it: &bool) -> bool {

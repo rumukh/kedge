@@ -15,7 +15,7 @@ use ahp_types::{
         ChatTurnCompleteAction, ChatTurnResumeAction, ChatTurnStartedAction, ChatUsageAction,
         StateAction,
     },
-    common::{JsonObject, StringOrMarkdown},
+    common::{JsonObject, StringOrMarkdown, Uri},
     state::{
         ActiveTurn, ChatState, ContentRef, ErrorInfo, ErrorResponsePart, MarkdownResponsePart,
         PendingMessage, PendingMessageKind, ReasoningResponsePart, ResourceResponsePart,
@@ -28,8 +28,8 @@ use ahp_types::{
 };
 use sepulkit_core::{
     agent::{
-        self, Call, CallEnd, CallResult, CallState, Delivery, Event, Failure, FailureKind, Item,
-        ModelChoice, NoteReason, PartId, StretchReason, TurnEnd, TurnHead,
+        self, Call, CallEnd, CallResult, CallState, Changed, Delivery, Event, Failure, FailureKind,
+        Item, ModelChoice, NoteReason, PartId, StretchReason, TurnEnd, TurnHead,
     },
     id::{ExecutionId, PromptId},
     message::{Cost, CostUnit, InText, Part, Picture, Usage, UserMessage},
@@ -50,6 +50,7 @@ use std::time::Duration;
 use crate::{
     content::{Content, Talk},
     names, prompts,
+    session::changes,
 };
 
 /// Inputs of more bytes than this are only referenced.
@@ -114,6 +115,7 @@ fn parts(talk: Talk, turn: &agent::Turn) -> Vec<ResponsePart> {
                 parts.push(tool_call(show.state(is_over)));
             }
             Item::Text { id, text, pictures } => parts.extend(text_parts(*id, text, pictures)),
+            Item::Changed(changed) => parts.extend(changes(talk, changed)),
             other => parts.extend(part(other)),
         }
     }
@@ -172,6 +174,7 @@ fn picture_in_text(picture: &InText) -> ResponsePart {
         content: content.uri(),
         address: address.clone(),
         size: size_of(picture),
+        millis: picture.millis,
     };
     ResponsePart::ContentRef(ResourceResponsePart {
         uri: image.uri(),
@@ -188,6 +191,12 @@ fn size_of(picture: &Picture) -> Option<ImageExtra> {
 
 fn tool_call(tool_call: ToolCallState) -> ResponsePart {
     ResponsePart::ToolCall(Box::new(ToolCallResponsePart { tool_call }))
+}
+
+/// One line about what has changed in a turn. Whoever doesn't know that kind sees it like any other note.
+fn changes(talk: Talk, changed: &Changed) -> Option<ResponsePart> {
+    let summary = changes::summary(talk, changed)?;
+    Some(notification(summary.text(), NoteExtra::Changes(summary)))
 }
 
 /// Everything but texts and calls. `None` if nobody needs to see it.
@@ -246,7 +255,7 @@ fn part(item: &Item) -> Option<ResponsePart> {
             summarised,
         } => fresh_stretch(*why, [*cleared, *images, *recordings], *summarised),
         Item::Failed(failure) => ResponsePart::Error(error(failure)),
-        Item::Text { .. } | Item::Call(_) => return None,
+        Item::Text { .. } | Item::Call(_) | Item::Changed(_) => return None,
     })
 }
 
@@ -590,9 +599,9 @@ impl ShowCall<'_> {
                 text: text.to_owned(),
             })
         };
-        let resource = |content: &Content, size: Option<u64>, content_type: &str| {
+        let resource = |uri: Uri, size: Option<u64>, content_type: &str| {
             ToolResultContent::Resource(ToolResultResourceContent {
-                uri: content.uri(),
+                uri,
                 size_hint: size.and_then(|size| i64::try_from(size).ok()),
                 content_type: Some(content_type.to_owned()),
                 nonce: None,
@@ -604,15 +613,23 @@ impl ShowCall<'_> {
                 talk: self.talk,
                 call: self.call.id,
             };
-            content.push(resource(&output, Some(result.left_out.parts), "text/plain"));
+            let size = Some(result.left_out.parts);
+            content.push(resource(output.uri(), size, "text/plain"));
         }
         // If the rest is left out, the images and recordings are still there.
         content.extend(result.parts.iter().map(|part| match part {
             Part::Text(part) => text(part),
-            Part::Image { blob, media_type }
-            | Part::File {
-                blob, media_type, ..
-            } => resource(&Content::Blob(blob.clone()), None, media_type),
+            Part::Image { blob, media_type } => {
+                resource(Content::Blob(blob.clone()).uri(), None, media_type)
+            }
+            Part::File {
+                blob,
+                media_type,
+                millis,
+            } => {
+                let uri = Content::Blob(blob.clone()).uri();
+                resource(extension::recording(uri, *millis), None, media_type)
+            }
         }));
         ToolCallResult {
             content: Some(content),
@@ -832,6 +849,7 @@ impl Show<'_> {
             other => {
                 let parts = match &other {
                     Item::Text { id, text, pictures } => text_parts(*id, text, pictures),
+                    Item::Changed(changed) => changes(self.talk, changed).into_iter().collect(),
                     other => part(other).into_iter().collect(),
                 };
                 let parts = parts.into_iter();

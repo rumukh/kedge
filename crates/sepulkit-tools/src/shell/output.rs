@@ -2,6 +2,7 @@
 //! user while the command runs, and a file with everything.
 
 use std::{
+    borrow::Cow,
     fs::{self, File},
     io::{self, Write},
     mem,
@@ -64,6 +65,19 @@ pub struct Collected {
     pub text: String,
     /// The file with everything, if the text doesn't have it, or if somebody may still want it.
     pub file: Option<PathBuf>,
+}
+
+impl Collected {
+    /// Everything, unless that's too much to read.
+    pub fn whole(&self) -> Option<Cow<'_, str>> {
+        const MOST: u64 = 16 << 20;
+        let Some(file) = &self.file else {
+            return Some(Cow::Borrowed(&self.text));
+        };
+        let size = fs::metadata(file).ok()?.len();
+        let bytes = (size <= MOST).then(|| fs::read(file))?;
+        Some(Cow::Owned(plain(&bytes.ok()?)))
+    }
 }
 
 impl Output {

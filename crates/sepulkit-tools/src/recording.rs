@@ -124,28 +124,44 @@ fn kind(start: &[u8]) -> Option<Kind> {
     is_mp3.then_some(Kind::Mp3)
 }
 
-/// The errors are for a model.
-pub fn check(bytes: &[u8]) -> Result<Recording, String> {
-    let kind = kind(bytes).ok_or("this isn't a recording")?;
-    let sound = match kind {
+/// `None` if it's damaged.
+fn sound(kind: Kind, bytes: &[u8]) -> Option<Sound> {
+    match kind {
         Kind::Wav => wav(bytes),
         Kind::Ogg => ogg(bytes),
         Kind::Mp3 => mp3(bytes),
         Kind::Mp4 => mp4(bytes),
         Kind::Matroska => matroska(bytes),
-        Kind::Other("MIDI") => {
-            return Err(
-                "this only has the notes of a piece of music, and models can't hear those. Turn it into \
-                 sound first"
-                    .into(),
-            );
-        }
         Kind::Other(name) => Some(Sound {
             format: name.into(),
             ..Sound::default()
         }),
+    }
+}
+
+/// The type of a recording that somebody can hear, and how many milliseconds that takes, if the file says it.
+/// For a person, it doesn't matter what models take. `None` for a film, or if it's something else.
+pub fn for_people(bytes: &[u8]) -> Option<(&'static str, Option<u64>)> {
+    let kind = kind(bytes)?;
+    let media_type = match kind {
+        Kind::Other("FLAC") => "audio/flac",
+        _ => kind.media_type()?,
     };
-    let sound = sound.ok_or(DAMAGED)?;
+    let sound = sound(kind, bytes).filter(|sound| !sound.has_pictures)?;
+    Some((media_type, sound.length.map(|it| it.as_millis() as u64)))
+}
+
+/// The errors are for a model.
+pub fn check(bytes: &[u8]) -> Result<Recording, String> {
+    let kind = kind(bytes).ok_or("this isn't a recording")?;
+    if kind == Kind::Other("MIDI") {
+        return Err(
+            "this only has the notes of a piece of music, and models can't hear those. Turn it into sound \
+             first"
+                .into(),
+        );
+    }
+    let sound = sound(kind, bytes).ok_or(DAMAGED)?;
     if sound.has_pictures {
         return Err(
             "this is a film. Models can only hear its sound, so take that out first, for example with \
@@ -801,6 +817,15 @@ mod tests {
         let mut open = wav(&format(1, 1, 8_000, 16), b"", 16_000);
         open[40..44].copy_from_slice(&[0xff; 4]);
         assert!(note(&open).1.starts_with("Recording, 1.0 s, "));
+    }
+
+    #[test]
+    fn people_hear_more_than_models() {
+        let flac = b"fLaC\0\0\0\x22";
+        assert!(check(flac).is_err());
+        assert_eq!(for_people(flac), Some(("audio/flac", None)));
+        let film = FILES.iter().find(|(name, _)| *name == "film.mp4");
+        assert_eq!(for_people(film.unwrap().1), None);
     }
 
     #[test]

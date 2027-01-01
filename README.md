@@ -73,9 +73,10 @@ It's made for Windows. On Linux and macOS, it's a preview that nobody has worked
 - **Your other devices:** **Ctrl+Shift+D** pairs them with this one. Then their sessions are in the same list, and **Ctrl+Shift+N** starts one there.
 - **While an agent works,** Enter gives it your prompt before its next step, and Alt+Enter after it's done. Escape, twice, stops it.
 - **Images** are in the conversation: yours, and those that an agent has made or shows in its answer. A click shows one large, and from there you can copy it, save it or open it in another program.
-- **Recordings:** if you add one, such as a song or a voice, the agent can hear it, if its model can. Of Copilot's models, that's GPT-6.3 Astra for now. All others can ask that one.
+- **Recordings:** if you add one, such as a song or a voice, the agent can hear it, if its model can. Of Copilot's models, that's GPT-6.3 Astra for now. All others can ask that one. You hear each recording in the conversation with a click: yours, and those that an agent has made or shows in its answer.
 - **Trust:** Sepulkit asks for each new folder whether the agent may work there without asking. Even then, it asks before things that can't be undone.
 - **Allow all:** if you're tired of saying yes, **Alt+A** or the button in a question lets the agent do everything in this session without asking, also what can't be undone. If an automation has started it, that's for all of its runs. The settings have a switch for all sessions. As long as it's on, the line below the prompt says so, and a click there changes it.
+- **What has come of it:** each turn ends with a line such as "2 files changed +31 −6 · then `cargo test` passed". A click shows every change, every check, and what has changed since then, also by others. It only says what Sepulkit really knows. In a folder without Git, that's the agent's own edits and the checks.
 - **Deleted files come back:** if an agent deletes or replaces a file that nobody has anywhere else, Sepulkit saves it for 14 days. Ask the agent to bring it back, or run `sepulkit saved`.
 - **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments", "Draw CSV in your answers as a chart", "Give Sepulkit a dark green theme" or "Add the MCP server of Microsoft Learn". It's there a moment later, without a restart. **Ctrl+Shift+E** shows all of them, with their versions and a way back.
 - **Automations** are prompts that start by themselves. Tell an agent what should happen, and when, such as "Look at the new issues every weekday at 9". If it repeats, you're asked once. **Ctrl+Shift+R** shows all of them, on all your devices: when each comes next, what its last run has found, and what it has cost. There you can also run, pause, change and remove them.
@@ -89,6 +90,7 @@ It's made for Windows. On Linux and macOS, it's a preview that nobody has worked
 sepulkit                          # talk to an agent in this folder
 sepulkit new "Fix the tests"      # start a session, print the answer
 sepulkit prompt last "And now?"   # go on with it
+sepulkit changes last             # what it has changed, and which tests passed
 sepulkit list                     # also has the sessions of GitHub Copilot
 sepulkit find "rate limit"        # in which of them something was said, and when
 sepulkit web "What's new in Go?"  # search the web, or print a page as text
@@ -107,6 +109,7 @@ sepulkit --help
 - **Signing in** isn't necessary if you use the Copilot CLI or the GitHub CLI. Otherwise `sepulkit sign-in` shows a code to enter on any device.
 - **Trust:** an agent asks before it changes anything, until you say `sepulkit trust` in the folder. Then it only asks before things that can't be undone, and it follows the project's own instructions, such as `AGENTS.md` or `CLAUDE.md`. That also counts for an agent that's already at work.
 - **Allow all:** if you're tired of saying yes, `sepulkit --allow-all` or `/allow-all` lets the agent do everything in this session without asking, also what can't be undone. `sepulkit allow-all on` does that for all sessions, with the name of an automation for all of its runs, and `off` takes it back. No agent can switch it on.
+- **What has come of it:** `sepulkit changes SESSION` says what the last turn has changed, which tests, lints and builds have run, and what has changed since then. `--diff` shows the changes themselves, and `--all` those of the whole session. Agents use it, too, for example to look through the work of another one.
 - **Deleted files come back:** if an agent deletes or replaces a file that nobody has anywhere else, Sepulkit saves it for 14 days. `sepulkit saved` lists all of that, and `sepulkit saved --restore ID` brings it back.
 - **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments". It's there a moment later, and it stays. While you talk to an agent, `/panel` shows one, `/extensions` all of them, and `/back` returns to an earlier version. `sepulkit extension --help` has everything else.
 - **Automations:** tell an agent what you want, such as "Look at the new issues every weekday at 9" or "Go on as soon as the build is through". It sets that up with `sepulkit automation`, and asks you first if it repeats. A command can look first, so nothing costs anything as long as there's nothing to do. Each has a limit for a day, 200 credits unless you change it. An agent with nothing to report doesn't disturb you.

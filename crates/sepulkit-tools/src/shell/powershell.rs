@@ -239,6 +239,7 @@ impl Interpreter {
             stop,
             output,
             used,
+            interests,
             ..
         } = watch;
         // PowerShell stops practising when it sees the first byte.
@@ -278,6 +279,7 @@ impl Interpreter {
                             stop,
                             output,
                             used,
+                            interests,
                             talk: None,
                         };
                         return self.run(command, watch, begins);
@@ -310,6 +312,7 @@ impl Interpreter {
                 stop,
                 output: &mut show,
                 used,
+                interests,
                 talk: None,
             };
             let finished = match running.finish(&message, LONGEST_START, look_at_notes, watch)? {

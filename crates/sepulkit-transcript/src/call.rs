@@ -22,6 +22,7 @@ use crate::{
     drawings::Subject,
     gallery::{self, Gallery, Image, Source},
     link::Target,
+    recording::Recording,
     rich::Rich,
     safe, sentence, words,
 };
@@ -116,6 +117,8 @@ pub struct Call {
     pub view: Option<ToolView>,
     /// The images in what it has returned.
     pub images: Option<Gallery>,
+    /// The same for recordings.
+    pub recordings: Vec<Recording>,
 }
 
 /// What a tool of an extension has for the user.
@@ -228,6 +231,7 @@ impl Call {
             took: extra.duration,
             view: None,
             images: None,
+            recordings: Vec::new(),
             privileges: extra.question.and_then(Privileges::new),
             state: state.clone(),
         };
@@ -245,6 +249,7 @@ impl Call {
             call.note += &format!("{end}{}", safe::joined(&more, LONGEST_PROBLEM));
         }
         call.images = shown(&extra.pictures).or_else(|| call.find_images());
+        call.recordings = call.find_recordings();
         call
     }
 
@@ -419,18 +424,35 @@ impl Call {
         })
     }
 
-    /// Those in its output, which are for the model.
-    fn find_images(&self) -> Option<Gallery> {
-        let count = self.output().iter().filter(|part| is_image(part)).count();
+    /// What to call each of these parts of its output.
+    fn named(&self, is_it: fn(&ToolResultContent) -> bool) -> Vec<(&ToolResultContent, String)> {
+        let count = self.output().iter().filter(|part| is_it(part)).count();
         if count == 0 {
-            return None;
+            return Vec::new();
         }
         let title = self.file_name().unwrap_or_else(|| self.title.clone());
-        let parts = self.output().iter().filter(|part| is_image(part));
-        let images = parts.enumerate().filter_map(|(index, part)| match count {
-            1 => Image::returned(part, &title),
-            _ => Image::returned(part, &format!("{title} ({} of {count})", index + 1)),
+        let parts = self.output().iter().filter(|part| is_it(part));
+        let parts = parts.enumerate().map(|(index, part)| match count {
+            1 => (part, title.clone()),
+            _ => (part, format!("{title} ({} of {count})", index + 1)),
         });
+        parts.collect()
+    }
+
+    fn find_recordings(&self) -> Vec<Recording> {
+        let parts = self.named(is_recording).into_iter();
+        let recordings = parts.filter_map(|(part, name)| Recording::returned(part, &name));
+        recordings.collect()
+    }
+
+    /// Those in its output, which are for the model.
+    fn find_images(&self) -> Option<Gallery> {
+        let parts = self.named(is_image);
+        if parts.is_empty() {
+            return None;
+        }
+        let images = parts.into_iter();
+        let images = images.filter_map(|(part, name)| Image::returned(part, &name));
         // The host says `Use images.generate {"text": "A cat"}`.
         let tool = match name_of_extension_tool(&self.title) {
             Some(tool) if name(&self.state) == input::EXTENSION => tool,
@@ -456,19 +478,22 @@ impl Call {
         (!name.is_empty()).then(|| name.to_owned())
     }
 
-    /// Where a long output had an image, the host has written its address. The images come below
-    /// that, so nobody needs to see it.
+    /// Where a long output had an image, the host has written its address, and for a recording its ID. Both come
+    /// below that, so nobody needs to see it.
     fn without_addresses<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        let Some(gallery) = &self.images else {
+        if self.images.is_none() && self.recordings.is_empty() {
             return Cow::Borrowed(text);
-        };
+        }
         let is_address = |line: &str| {
             let address = line
                 .strip_prefix('[')
                 .and_then(|line| line.strip_suffix(']'));
             address.is_some_and(|address| {
-                let mut images = gallery.images.iter();
-                images.any(|it| matches!(&it.source, Source::Far(read) if read.uri == address))
+                let mut images = self.images.iter().flat_map(|gallery| &gallery.images);
+                let is_recording = address.starts_with("recording ") && !self.recordings.is_empty();
+                is_recording
+                    || images
+                        .any(|it| matches!(&it.source, Source::Far(read) if read.uri == address))
             })
         };
         let lines = text.split_inclusive('\n');
@@ -726,8 +751,9 @@ impl Call {
                 false => safe::text(part),
             });
         };
-        // The images have a row of their own.
-        for part in self.output().iter().filter(|part| !is_image(part)) {
+        // What can be seen or heard has a row of its own.
+        let parts = self.output().iter();
+        for part in parts.filter(|part| !is_image(part) && !is_recording(part)) {
             match part {
                 ToolResultContent::Text(part) => add(&part.text),
                 ToolResultContent::Resource(part) => {
@@ -1000,6 +1026,10 @@ fn name_of_extension_tool(title: &str) -> Option<&str> {
 }
 
 /// Whether it's an image that can be shown.
+fn is_recording(part: &ToolResultContent) -> bool {
+    Recording::returned(part, "").is_some()
+}
+
 fn is_image(part: &ToolResultContent) -> bool {
     match part {
         ToolResultContent::Resource(part) => {

@@ -54,6 +54,15 @@ impl Folder {
         files::uri_there(&self.0, style, "")
     }
 
+    /// The URI of something whose path may begin in this folder.
+    pub fn uri_of(&self, path: &str) -> Option<Uri> {
+        let style = match is_posix(&self.0) {
+            true => PathStyle::Posix,
+            false => PathStyle::Windows,
+        };
+        files::uri_there(path, style, &self.uri()?)
+    }
+
     /// Something in this folder. Its path is relative and has `/`.
     pub fn join(&self, path: &str) -> String {
         let start = self.0.trim_end_matches(is_separator(&self.0));
@@ -331,6 +340,24 @@ mod tests {
             linux.entered("~/work").as_deref(),
             Some("file:///home/me/work")
         );
+    }
+
+    /// On another device, it has nothing to do with the paths of this one.
+    #[test]
+    fn a_path_can_begin_in_the_folder() {
+        for (folder, path, expected) in [
+            (
+                r"C:\work",
+                "sounds/a b.wav",
+                "file:///C:/work/sounds/a%20b.wav",
+            ),
+            (r"C:\work", r"D:\a.wav", "file:///D:/a.wav"),
+            ("/srv/game", "sounds/a.wav", "file:///srv/game/sounds/a.wav"),
+            ("/srv/game", "/tmp/a.wav", "file:///tmp/a.wav"),
+        ] {
+            let uri = Folder::new(folder).uri_of(path);
+            assert_eq!(uri.as_deref(), Some(expected), "{path}");
+        }
     }
 
     #[test]

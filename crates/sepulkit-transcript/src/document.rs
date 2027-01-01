@@ -438,16 +438,23 @@ impl Document {
         }
     }
 
-    /// Opens or closes what this row stands for.
-    pub fn toggle(&mut self, key: Key) -> Vec<Change> {
-        let key = Key {
+    /// The row that's opened or closed if somebody does that with this one.
+    pub(crate) fn opener(key: Key) -> Key {
+        Key {
             place: match key.place {
                 // Any row of a prompt stands for all of it.
                 Place::Prompt(_) => Place::Prompt(0),
+                // They're from the steps in there.
+                Place::AllRecordings => Place::Group,
                 place => place,
             },
             ..key
-        };
+        }
+    }
+
+    /// Opens or closes what this row stands for.
+    pub fn toggle(&mut self, key: Key) -> Vec<Change> {
+        let key = Self::opener(key);
         let row = self.find(key).map(|row| &*self.rows[row].content);
         let was_open = match row {
             Some(Content::Line(line)) => line.is_open == Some(true),

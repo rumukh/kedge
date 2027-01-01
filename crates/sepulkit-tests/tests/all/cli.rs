@@ -569,8 +569,9 @@ fn exit_codes_say_how_it_ended() {
     fine(&rig, &["stop", &session]);
     let first = end(first);
     assert_eq!(first.code, 5, "{first:?}");
+    // On a busy computer, it may also say that somebody is still looking at what has changed.
     assert!(
-        first.err.ends_with("  It was ended.\nStopped.\n"),
+        first.err.contains("  It was ended.\nStopped.\n"),
         "{first:?}"
     );
     assert_eq!(end(next).code, 6);

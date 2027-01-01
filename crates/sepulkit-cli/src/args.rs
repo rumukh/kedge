@@ -163,6 +163,11 @@ have that for 14 days, also in later sessions:
   sepulkit saved --restore 2b68b7   puts them back. What's there now is saved before that
   sepulkit saved --restore 2b68b7 src/main.rs   only puts back this one. It can also be a folder
 
+See what has changed since the last prompt, by you or by others, and what was checked after that:
+  sepulkit changes                  lists the files, and how each test, lint and build has ended
+  sepulkit changes --diff           also shows what's different in the files
+  sepulkit changes --all            the same for this whole session
+
 Do something later or regularly, or as soon as something has happened. This starts an agent by
 itself, so it's also how to remind or warn the user:
   sepulkit automation add 'Merge' --when 'tomorrow at 18:00' 'Merge it if nobody objects.'
@@ -194,6 +199,7 @@ Look at other sessions, and talk to their agents:
   sepulkit list -n 20               lists the latest 20. Without `-n`, it's all of them
   sepulkit show SESSION             shows its last turns. SESSION is its ID or a part of its title
   sepulkit prompt SESSION 'TEXT'    sends its agent a prompt, and prints the answer
+  sepulkit changes SESSION          lists what its agent has changed and checked
   sepulkit wait SESSION             waits until its agent is done
   sepulkit stop SESSION             stops its agent
 ";
@@ -336,6 +342,21 @@ pub enum Command {
         /// List the calls that have ended, the latest first, with the end of each ID.
         #[arg(short, long, conflicts_with = "call")]
         list: bool,
+    },
+    /// Show what the agent has changed, and what was checked since then.
+    ///
+    /// That's about everything since the last prompt, also if the agent is still working. It says which files are
+    /// different and what has changed them, how each test, lint and build has ended, and whether something has
+    /// changed after that. What nobody knows is also in there.
+    Changes {
+        #[arg(help = session_help!("Not needed for an agent's own session. "))]
+        session: Option<String>,
+        /// Everything in this session, and not only since the last prompt.
+        #[arg(short, long)]
+        all: bool,
+        /// Also show what's different in each file.
+        #[arg(short, long)]
+        diff: bool,
     },
     /// Save an image of a session as a file, and print where it is.
     ///
@@ -1329,6 +1350,9 @@ mod tests {
                 "saved",
                 "saved",
                 "saved",
+                "changes",
+                "changes",
+                "changes",
                 "automation",
                 "automation",
                 "automation",
@@ -1339,6 +1363,7 @@ mod tests {
                 "list",
                 "show",
                 "prompt",
+                "changes",
                 "wait",
                 "stop"
             ]

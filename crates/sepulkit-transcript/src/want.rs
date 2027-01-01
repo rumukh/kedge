@@ -1,5 +1,7 @@
 //! What the user wants. The transcript only says it, and the app does it.
 
+use std::time::Duration;
+
 use ahp_types::{
     actions::{
         ChatToolCallConfirmedAction, ChatTurnCancelledAction, ChatTurnResumeAction, StateAction,
@@ -7,7 +9,9 @@ use ahp_types::{
     state::{ToolCallCancellationReason, ToolCallConfirmationReason},
 };
 
-use crate::{contents::Read, document::Wish, drawings, gallery, link::Target};
+use crate::{
+    contents::Read, document::Wish, drawings, gallery, link::Target, recording::Recording,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Want {
@@ -54,6 +58,15 @@ pub enum Want {
     /// An image, above everything else. When it's closed, the transcript wants to know that, see
     /// [`Transcript::has_come_back`](crate::view::Transcript::has_come_back).
     Look(gallery::Look),
+    /// A recording, from here on, whether it plays already or not. Nobody wants to hear two at the same time,
+    /// so any other one ends. The app says with [`Transcript::set_heard`](crate::view::Transcript::set_heard)
+    /// how it goes.
+    Play {
+        recording: Recording,
+        from: Duration,
+    },
+    /// The one that plays should wait until the user goes on.
+    Pause,
 }
 
 impl Want {
@@ -93,7 +106,9 @@ impl Want {
             | Self::Image(_)
             | Self::Draw(_)
             | Self::Open(_)
-            | Self::Look(_) => return None,
+            | Self::Look(_)
+            | Self::Play { .. }
+            | Self::Pause => return None,
         })
     }
 
@@ -113,7 +128,9 @@ impl Want {
             | Self::Image(_)
             | Self::Draw(_)
             | Self::Open(_)
-            | Self::Look(_) => None,
+            | Self::Look(_)
+            | Self::Play { .. }
+            | Self::Pause => None,
         }
     }
 }

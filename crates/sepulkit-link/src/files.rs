@@ -176,7 +176,12 @@ pub(crate) fn decode(text: &str) -> Option<Vec<u8>> {
 /// How long a name is at most, in characters. The folders before it take some of the space, too.
 const LONGEST_NAME: usize = 80;
 
-/// How image files end. Another ending belongs to the name.
+/// How files with recordings end. Another ending belongs to the name.
+const RECORDING_ENDINGS: [&str; 10] = [
+    "wav", "ogg", "oga", "opus", "mp3", "m4a", "mp4", "webm", "mka", "flac",
+];
+
+/// The same for images.
 const IMAGE_ENDINGS: [&str; 14] = [
     "png", "jpg", "jpeg", "jfif", "gif", "webp", "bmp", "tif", "tiff", "ico", "svg", "avif",
     "heic", "apng",
@@ -186,11 +191,21 @@ const IMAGE_ENDINGS: [&str; 14] = [
 /// made harmless first. How the file ends is never up to that, but to what's really in there. So no
 /// program ever takes it for anything but an image.
 pub fn name_of_image(name: &str, ending: &str) -> String {
+    name_of(name, ending, "Image", &IMAGE_ENDINGS)
+}
+
+/// The same for a recording.
+pub fn name_of_recording(name: &str, ending: &str) -> String {
+    name_of(name, ending, "Recording", &RECORDING_ENDINGS)
+}
+
+/// `what` is its name if there's no other one.
+fn name_of(name: &str, ending: &str, what: &str, endings: &[&str]) -> String {
     // It's often a path.
     let name = name.trim_end_matches(['/', '\\']);
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let name = match name.rsplit_once('.') {
-        Some((name, ending)) if IMAGE_ENDINGS.contains(&&*ending.to_ascii_lowercase()) => name,
+        Some((name, ending)) if endings.contains(&&*ending.to_ascii_lowercase()) => name,
         _ => name,
     };
     let harmless = name.chars().map(|char| match char {
@@ -202,7 +217,7 @@ pub fn name_of_image(name: &str, ending: &str) -> String {
     // Windows leaves out what's at the end, and elsewhere, a point at the start hides a file.
     let harmless = harmless.trim_matches(|char: char| char == '.' || char.is_whitespace());
     match harmless {
-        "" => format!("Image.{ending}"),
+        "" => format!("{what}.{ending}"),
         name if is_device(name) => format!("_{name}.{ending}"),
         name => format!("{name}.{ending}"),
     }

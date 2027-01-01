@@ -12,6 +12,7 @@ mod automations;
 mod autostart;
 mod browser;
 mod calls;
+mod changes;
 mod choices;
 #[cfg(windows)]
 mod console;
