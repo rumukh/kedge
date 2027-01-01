@@ -34,7 +34,7 @@ use super::{
 };
 use crate::{
     host::Host,
-    models, names,
+    names,
     rpc::Fault,
     session::{Job, chain::Wish, run::About, sent::SentFrom},
 };
@@ -413,9 +413,10 @@ impl Who {
 
     /// Whether what the automation needs is there now. Returns the folder in which it works.
     async fn check(&self, host: &Arc<Host>, plan: &Plan) -> Result<PathBuf, Fault> {
-        if let Some(model) = &plan.model {
-            let memory = host.remembered.get();
-            models::choose(model, &memory.models, memory.long_context())?;
+        if let Some(model) = plan.model.clone() {
+            let host = host.clone();
+            let chosen = spawn_blocking(move || host.choose_model(&model, None)).await;
+            chosen.map_err(|crash| Fault::internal(crash.to_string()))??;
         }
         let folder = match &plan.place {
             Place::Session(name) => {
