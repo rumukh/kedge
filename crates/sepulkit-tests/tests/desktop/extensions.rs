@@ -123,11 +123,11 @@ pub fn users_run_commands() {
     rig.file("kitchen.ts", KITCHEN);
     rig.start_host();
     Process::start(&rig, "extensions/commands").finish();
-    // The host is gone while the user runs one, and then they close the app.
+    // They close the app while one of them runs. The next time, the host goes away.
+    Process::start(&rig, "extensions/a long command").finish();
     let app = Process::start(&rig, "extensions/commands without a host");
-    crate::rig::wait_until("the app", || rig.project().join("ready").exists());
+    rig.wait_for_file("runs");
     rig.kill_host();
-    rig.file("gone", "");
     app.finish();
     rig.start_host();
     Process::start(&rig, "extensions/commands again").finish();
@@ -212,6 +212,7 @@ pub fn play(part: &str) {
         "extensions/themes" => play_with(themes),
         "extensions/themes after a restart" => play_with(themes_again),
         "extensions/commands" => play_with(commands),
+        "extensions/a long command" => play_with(long_command),
         "extensions/commands without a host" => play_with(commands_without_host),
         "extensions/commands again" => play_with(commands_again),
         "extensions/live" => play_with(live),
@@ -822,31 +823,54 @@ async fn after_that(app: &mut Driver) {
     until_panel(app, Some("0 so far")).await;
 }
 
-/// The background of the window, such as `#fdfdfd`.
-async fn commands_without_host(app: &mut Driver) {
+/// It takes longer than any test waits for it.
+const LONG: &str = "/kitchen.roast";
+const BREW: &str = "/kitchen.brew 5";
+
+async fn long_command(app: &mut Driver) {
     app.until_it("panel", |frame, cx| says(frame, cx, "1 cups"))
         .await;
-    let file = |name: &str| std::path::Path::new(&project()).join(name);
-    std::fs::write(file("ready"), "").unwrap();
-    while !file("gone").exists() {
-        app.wait(Duration::from_millis(10)).await;
-    }
     app.until_editor().await;
-    app.type_in("/kitchen.brew 5");
+    app.type_in(LONG);
     app.press("enter");
     app.wait(Duration::from_secs(1)).await;
     assert!(app.look(|pane, cx| pane.editor.read(cx).is_empty()));
-    app.picture("waits");
+    app.picture("works");
 }
 
-/// Nobody knows whether it was done, so the user decides.
-async fn commands_again(app: &mut Driver) {
-    let text = "/kitchen.brew 5";
-    app.until_pane("the text again", |pane, cx| draft(pane, cx) == text)
+/// Nobody knows whether it was done, so the user decides. The same goes for one whose host is gone. After that, none waits
+/// for the next host.
+async fn commands_without_host(app: &mut Driver) {
+    app.until_pane("the text again", |pane, cx| draft(pane, cx) == LONG)
         .await;
     app.until_it("panel", |frame, cx| says(frame, cx, "1 cups"))
         .await;
-    app.picture("text");
+    app.picture("1-text");
+    app.until_editor().await;
+    app.press("enter");
+    app.until_pane("no text", |pane, cx| draft(pane, cx).is_empty())
+        .await;
+    // It says that it's working.
+    until_note(app).await;
+    tell_the_rig("runs");
+    app.until_pane("the text once more", |pane, cx| draft(pane, cx) == LONG)
+        .await;
+    app.picture("2-lost");
+    app.until_editor().await;
+    app.press("ctrl-a");
+    app.type_in(BREW);
+    app.press("enter");
+    app.wait(Duration::from_secs(1)).await;
+    app.picture("3-nobody-there");
+    assert_eq!(app.look(draft), BREW);
+}
+
+async fn commands_again(app: &mut Driver) {
+    app.until_pane("the text", |pane, cx| draft(pane, cx) == BREW)
+        .await;
+    app.until_it("panel", |frame, cx| says(frame, cx, "1 cups"))
+        .await;
+    app.until_editor().await;
     app.press("enter");
     app.until_it("coffee", |frame, cx| says(frame, cx, "6 cups"))
         .await;
@@ -860,6 +884,7 @@ fn show_ink() -> Step {
     call("ext", json!({ "tool": "sepulkit.show", "arguments": ink }))
 }
 
+/// The background of the window, such as `#fdfdfd`.
 fn background(app: &mut Driver) -> String {
     let color = app.window(|_, cx| cx.theme().background.to_rgb());
     let byte = |part: f32| (part * 255.0).round() as u8;

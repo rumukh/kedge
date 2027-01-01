@@ -1,4 +1,4 @@
-import { assert, column, extension, text } from "sepulkit";
+import { assert, column, extension, sleep, text } from "sepulkit";
 
 // Commands of all kinds.
 export default extension({
@@ -28,6 +28,10 @@ export default extension({
       run() {
         throw new Error("The pot is on fire.");
       },
+    },
+    roast: {
+      title: "Roast the beans",
+      run: () => sleep(50_000),
     },
     explain: {
       title: "Explain coffee",

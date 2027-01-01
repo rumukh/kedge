@@ -3,6 +3,7 @@
 use gpui_kit::{App, AppContext, Context, Entity};
 use sepulkit_core::id::PromptId;
 use sepulkit_editor::{Outgoing, Part, Prompt};
+use sepulkit_link::client::Failure;
 use sepulkit_panels::{
     Extensions,
     commands::{End, Order},
@@ -145,6 +146,9 @@ impl Pane {
         if outgoing.prompt.parts.iter().any(is_only_here) {
             let reason = "Extensions on another device can't take files of this one.";
             return give_back(self, reason, cx);
+        }
+        if !self.host(cx).is_connected() {
+            return give_back(self, &Failure::Away.to_string(), cx);
         }
         self.orders.push(id);
         Ok(Some(order))
