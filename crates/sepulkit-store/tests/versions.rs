@@ -87,6 +87,8 @@ struct Player {
     now: Timestamp,
     /// With which right everything is sent.
     by: Option<GrantId>,
+    /// Another agent writes the prompts, not the user.
+    is_agent: bool,
     events: Vec<Event>,
     actions: Vec<Action>,
 }
@@ -123,7 +125,7 @@ impl Player {
             model: None,
             extra: json!({"turn": format!("turn-{number}")}),
             work: None,
-            from_agent: false,
+            from_agent: self.is_agent,
             by: None,
             ended: None,
             silent: None,
@@ -354,6 +356,7 @@ fn write_everything(folder: &Path) -> Vec<String> {
             long_context: Some(true),
             cache_minutes: Some(60),
             cache_renews: true,
+            short_cache_minutes: Some(5),
             ..ModelChoice::unknown("claude-haiku-5.5")
         },
     };
@@ -367,17 +370,33 @@ fn write_everything(folder: &Path) -> Vec<String> {
         limits,
         ..setup()
     };
-    let mut session = store.create(new, careful, now).unwrap();
+    let mut session = store.create(new, setup(), now).unwrap();
     session.keeps_cache(true);
     session.set_extra("read", Some(json!(false))).unwrap();
     let mut player = Player {
         session,
         now,
         by: None,
+        is_agent: true,
         events: Vec::new(),
         actions: Vec::new(),
     };
     player.send(Input::Release);
+
+    // Another agent has started it. So the server only keeps it for five minutes, and a command takes almost
+    // as long.
+    player.prompt(10, vec![text("Build it.")], Delivery::Queue);
+    player.reply(vec![calls("shell", r#"{"path":"make"}"#)], None);
+    let make = player.check(false, None);
+    player.now.0 += 4 * 60_000 + 30_000;
+    player.send(Input::Wake);
+    player.keep();
+    player.ran(make, "It's built.".into());
+    player.reply(vec![says("It's built.")], None);
+    player.is_agent = false;
+
+    // Then the user goes on, and doesn't trust that folder.
+    player.session.set_setup(careful);
 
     // From a device that gets lost right after that.
     let lost = GrantId(Uuid::from_u128(0xde2));
@@ -658,6 +677,7 @@ fn go_on(folder: &Path) -> (Player, Vec<String>, usize) {
         session,
         now,
         by: None,
+        is_agent: false,
         events: Vec::new(),
         actions: Vec::new(),
     };
@@ -769,7 +789,7 @@ fn a_file_of_a_newer_version_opens_and_keeps_what_it_has() {
     let store = Store::open(folder.path(), Duration::from_secs(5)).unwrap();
     let reader = store.read(SESSION).unwrap();
     let heads = reader.heads(None, 10).unwrap();
-    assert_eq!(heads.len(), 7);
+    assert_eq!(heads.len(), 8);
     let head = heads.iter().find(|head| head.id == id(1)).unwrap();
     assert_eq!(head.ended.as_ref().unwrap().end, TurnEnd::Completed);
     let first = reader.turn(id(1)).unwrap().unwrap();
@@ -834,12 +854,14 @@ fn the_written_session_has_everything_in_it() {
     assert_eq!(reader.changed(id(1)).unwrap(), Some(whole(1, true)));
     assert_eq!(reader.changed(id(3)).unwrap(), Some(whole(3, false)));
     assert_eq!(reader.changed(id(5)).unwrap(), None);
+    // Before that, another agent has started it, and nobody has said anything about its turn.
     let all = reader.all_changed(..=id(1)).unwrap();
-    assert_eq!((all.known, all.unknown), (vec![whole(1, true)], 0));
-    assert_eq!(reader.all_changed(..id(1)).unwrap(), AllChanged::default());
-    // The third turn is also about the first one. After that, nobody has said anything, and two of the turns had calls.
+    assert_eq!((all.known, all.unknown), (vec![whole(1, true)], 1));
+    assert_eq!(reader.all_changed(..id(10)).unwrap(), AllChanged::default());
+    // The third turn is also about the first one. After that, nobody has said anything either, and two of the turns had
+    // calls.
     let all = reader.all_changed(..).unwrap();
-    assert_eq!((all.known, all.unknown), (vec![whole(3, false)], 2));
+    assert_eq!((all.known, all.unknown), (vec![whole(3, false)], 3));
 
     let third = reader.turn(id(3)).unwrap().unwrap();
     let pictures = third.items.iter().find_map(|item| match item {
@@ -897,15 +919,32 @@ fn the_written_session_has_everything_in_it() {
         Record::StretchStarted(stretch) => Some(&**stretch),
         _ => None,
     });
-    let stretches: Vec<_> = stretches
-        .map(|it: &Stretch| (it.why, it.cleared, it.cleared_images))
+    let stretches: Vec<&Stretch> = stretches.collect();
+    let small = stretches.iter();
+    let small: Vec<_> = small
+        .map(|it| (it.why, it.cleared, it.cleared_images))
         .collect();
     let expected = [
         (StretchReason::First, 0, 0),
         (StretchReason::NewTrust, 0, 0),
+        (StretchReason::NewTrust, 0, 0),
         (StretchReason::NewTools, 0, 0),
         (StretchReason::Break, 0, 0),
-        (StretchReason::TooLong, 1, 2),
+        (StretchReason::TooLong, 1, 3),
     ];
-    assert_eq!(stretches, expected);
+    assert_eq!(small, expected);
+
+    // Only the first one is another agent's. What kept it in the cache is a part of its turn.
+    let short = stretches.iter().map(|it| it.short_cache);
+    assert_eq!(
+        short.collect::<Vec<_>>(),
+        [[true, false], [false; 2], [false; 2]].concat()
+    );
+    let kept = log.iter().filter_map(|it| match &it.record {
+        Record::Refreshed { turn, .. } => Some(*turn),
+        _ => None,
+    });
+    assert_eq!(kept.collect::<Vec<_>>(), [Some(id(10)), None]);
+    let usage = reader.turn(id(10)).unwrap().unwrap().head.usage;
+    assert_eq!((usage.input, usage.output), (3_000, 141));
 }

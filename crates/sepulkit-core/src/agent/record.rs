@@ -176,10 +176,20 @@ pub enum Record {
     /// [`Action::Consult`](super::Action::Consult). Saved before that, so that nobody is asked about
     /// the same twice.
     Consulted,
-    /// The last request was sent once more, so that the server keeps the conversation in its cache,
-    /// see [`Action::Refresh`](super::Action::Refresh). It isn't a part of any turn.
+    /// A request is sent once more now, so that the server keeps the conversation in its cache, see
+    /// [`Action::Refresh`](super::Action::Refresh). Saved before that, so that no other host does the same.
+    Refreshing {
+        request: RequestId,
+        /// The one that it repeats.
+        again: RequestId,
+    },
+    /// What has come of that.
     Refreshed {
         request: RequestId,
+        /// The turn that needs it, or that has left a task for which the agent waits. `None` if it's only for the
+        /// time after that, and then it isn't a part of any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<PromptId>,
         /// `None` if it failed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
@@ -206,7 +216,7 @@ pub enum Record {
 
 impl Record {
     /// The names of all kinds, as they're stored.
-    pub const KINDS: [&str; 23] = [
+    pub const KINDS: [&str; 24] = [
         "model_chosen",
         "prompt_accepted",
         "prompt_removed",
@@ -227,6 +237,7 @@ impl Record {
         "call_ended",
         "background_ended",
         "consulted",
+        "refreshing",
         "refreshed",
         "spent",
         "changed",
@@ -525,6 +536,11 @@ pub struct Stretch {
     /// Which messages of the history are results of calls that the user didn't allow.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub against: Vec<usize>,
+    /// Whether the server only has to keep this for a [short time](crate::model::ModelRequest::short_cache).
+    /// That stays until the next stretch, because nothing that was written for a short time can be kept for a
+    /// long one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub short_cache: bool,
     /// The rest of the state, so that nothing before this record has to be read again.
     pub carried: Carried,
 }
@@ -544,6 +560,7 @@ impl Stretch {
             summary: self.summary,
             summary_at: None,
             against: Vec::new(),
+            short_cache: self.short_cache,
             carried: Carried::new(self.carried.model.clone()),
         }
     }

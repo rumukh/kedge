@@ -117,7 +117,8 @@ pub const FEWER: &str = "fewer-models";
 pub const LATE: &str = "late-models";
 
 /// With this one, the servers forget a conversation after three minutes. So whoever wants to keep it
-/// there has to ask again at once.
+/// there has to ask again at once. What they only have to keep for a short time, they forget after one, so that
+/// comes after half a minute.
 pub const SHORT_CACHE: &str = "short-cache";
 
 /// With this one, the model says how long a conversation really is.
@@ -156,6 +157,8 @@ pub struct Request {
     pub step: usize,
     /// How long the reply may be, in tokens.
     pub most: Option<u32>,
+    /// Whether the server only has to keep it for a short time.
+    pub short_cache: bool,
 }
 
 pub fn micros_now() -> u64 {
@@ -242,6 +245,7 @@ impl ModelProvider for ScriptedModel {
             cache_minutes: Some(if forgets { 3 } else { 60 }),
             cache_minutes_from_start: None,
             cache_renews: true,
+            short_cache_minutes: Some(if forgets { 1 } else { 5 }),
             new_effort_price: (!efforts.is_empty()).then_some(of_token(1_000)),
             cache_prices,
         };
@@ -270,6 +274,7 @@ impl ModelProvider for ScriptedModel {
             title: title.clone(),
             step,
             most: request.max_output_tokens,
+            short_cache: request.short_cache,
         });
         let log = OpenOptions::new().create(true).append(true).open(&self.log);
         let written = log.and_then(|mut log| log.write_all(format!("{line}\n").as_bytes()));
@@ -308,7 +313,9 @@ impl ModelProvider for ScriptedModel {
             *count += 1;
             *count
         };
-        let held = current.held.as_ref();
+        // A single token comes at once.
+        let is_single = request.max_output_tokens == Some(1);
+        let held = current.held.as_ref().filter(|_| !is_single);
         let held = held.map(|name| self.log.with_file_name(format!("{name}.hold")));
         let name = format!("call-{number}-{step}");
         let (makes_way, tokens) = (current.makes_way, current.tokens);

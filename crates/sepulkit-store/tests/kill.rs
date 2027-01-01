@@ -273,7 +273,7 @@ fn step(
                 let notes = Vec::new();
                 inputs.push_back(Input::Advised { request, notes });
             }
-            Action::Wake { at } => later.wake = Some(at),
+            Action::Wake { at } => later.wake = at,
             Action::Abort { .. }
             | Action::Cancel { .. }
             | Action::Detach { .. }

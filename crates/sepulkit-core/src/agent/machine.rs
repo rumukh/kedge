@@ -29,8 +29,8 @@ use super::{
     },
     reply::{Draft, Settled},
     state::{
-        About, EndsEarly, InBackground, KnownPrompt, Left, Phase, PlannedCall, RunningTurn, State,
-        ends_early, made_way, tool_calls,
+        About, Answered, EndsEarly, InBackground, KnownPrompt, Left, Phase, PlannedCall,
+        RunningTurn, State, ends_early, made_way, tool_calls,
     },
     turn::{Call, CallState, Item},
     words,
@@ -87,7 +87,7 @@ struct Live {
     sizes: Sizes,
     /// See [`Input::AllowAll`]. The inner one is the right with which somebody has said that.
     allows_all: Option<Option<GrantId>>,
-    refreshing: Option<RequestId>,
+    refreshing: Option<Refreshing>,
     asking: Option<Asking>,
     /// Models whose server doesn't take back a reply that has made way. So theirs always come to their
     /// end.
@@ -104,6 +104,14 @@ struct Live {
     moved: HashSet<ExecutionId>,
     /// When the host wakes us.
     wake: Option<Timestamp>,
+}
+
+/// See [`Action::Refresh`].
+#[derive(Debug)]
+struct Refreshing {
+    id: RequestId,
+    /// See [`Record::Refreshed`]. The second one is its work.
+    turn: Option<(PromptId, Option<PromptId>)>,
 }
 
 struct Sizes(Arc<SizeOf>);
@@ -380,6 +388,36 @@ impl Agent {
         let mut background = self.background().iter();
         let turn = background.find(|it| Some(it.call) == call)?.turn;
         turn.filter(|turn| self.turn() != Some(*turn))
+    }
+
+    /// The turn for which this was [sent once more](Action::Refresh), if that one isn't running any more, and its
+    /// [work](Prompt::work).
+    pub fn earlier_turn_kept_by(&self, request: RequestId) -> Option<(PromptId, Option<PromptId>)> {
+        let refreshing = self.live.refreshing.as_ref();
+        let refreshing = refreshing.filter(|it| it.id == request)?;
+        refreshing
+            .turn
+            .filter(|(turn, _)| self.turn() != Some(*turn))
+    }
+
+    /// The turn after which the model will be asked again: the one that runs, or one that has left a task for
+    /// which the agent waits. The second one is its [work](Prompt::work).
+    fn at_work(&self) -> Option<(PromptId, Option<PromptId>)> {
+        let goes_on = |work: Option<PromptId>| {
+            let halted = &self.live.halted;
+            work.is_none_or(|work| !halted.contains_key(&work))
+        };
+        if let Some(turn) = &self.state.carried.turn {
+            let is_it = turn.stop.is_none() && goes_on(turn.work);
+            return is_it.then_some((turn.id, turn.work));
+        }
+        let awaited: BTreeSet<ExecutionId> = self.waits_for().map(|it| it.call).collect();
+        // If it has ended just now, the next turn is about to start.
+        let mut left = self.background().iter();
+        left.find_map(|it| {
+            let is_it = awaited.contains(&it.call) && goes_on(it.work);
+            Some((it.turn.filter(|_| is_it)?, it.work))
+        })
     }
 
     /// The tasks in the background for which the agent waits, and then it goes on by itself. One that has
@@ -1397,18 +1435,23 @@ impl Agent {
         request: RequestId,
         result: Result<Usage, ModelErrorKind>,
     ) -> Taken {
-        let is_ours = |refreshing: &mut RequestId| *refreshing == request;
-        if self.live.refreshing.take_if(is_ours).is_none() {
+        let is_ours = |refreshing: &mut Refreshing| refreshing.id == request;
+        let Some(Refreshing { turn, .. }) = self.live.refreshing.take_if(is_ours) else {
             return Taken::TooLate;
-        }
+        };
+        let turn = turn.map(|(turn, _)| turn);
         self.save(
             fx,
             Record::Refreshed {
                 request,
+                turn,
                 usage: result.ok(),
                 failure: result.err().map(FailureKind::from),
             },
         );
+        if let Some(turn) = turn.filter(|turn| self.turn() == Some(*turn)) {
+            self.show_usage(fx, turn);
+        }
         Taken::Done
     }
 
@@ -1678,7 +1721,8 @@ impl Agent {
             fx.events.extend(asking.draft.drop_all(turn));
         }
         let refreshing = self.live.refreshing.take();
-        fx.actions.extend(refreshing.map(|id| Action::Abort { id }));
+        fx.actions
+            .extend(refreshing.map(|it| Action::Abort { id: it.id }));
         self.stop_consulting(fx);
         self.cancel_calls(fx, Cancelled::ForRestart);
     }
@@ -1729,11 +1773,12 @@ impl Agent {
         };
         self.make_way_in_reply(fx);
         let refresh = self.refresh(fx);
-        if let Some(at) = wait.into_iter().chain(refresh).min()
-            && self.live.wake != Some(at)
-        {
-            self.live.wake = Some(at);
-            fx.actions.push(Action::Wake { at });
+        let wake = wait.into_iter().chain(refresh).min();
+        // On hold, nothing has a time. But afterwards, the last one is still right.
+        let is_known = wake.is_some() || !self.live.held;
+        if self.live.wake != wake && is_known {
+            self.live.wake = wake;
+            fx.actions.push(Action::Wake { at: wake });
         }
     }
 
@@ -2145,24 +2190,36 @@ impl Agent {
 
     /// Sends the last request once more if it's [time](keep::due). Otherwise returns when it will be.
     fn refresh(&mut self, fx: &mut Effects) -> Option<Timestamp> {
-        let is_busy = self.live.asking.is_some() || self.live.refreshing.is_some();
-        if !self.live.keeps_cache || self.live.held || is_busy {
+        let running = self.live.asking.as_ref();
+        let turn = match self.state.stretch.as_ref()?.short_cache {
+            // After a summary, nothing of the conversation is in the cache anyway.
+            true if running.is_some_and(|it| it.purpose == Purpose::Summary) => return None,
+            true => Some(self.at_work()?),
+            false if !self.live.keeps_cache || running.is_some() => return None,
+            false => None,
+        };
+        if self.live.held || self.live.refreshing.is_some() {
             return None;
         }
+        let running = running.map(|asking| asking.draft.request);
         let (trust, size_of) = (self.trust_before(), &*self.live.sizes.0);
-        let due = keep::due(&self.state, &self.setup, trust, size_of, fx.now)?;
+        let due = keep::due(&self.state, &self.setup, trust, size_of, running, fx.now)?;
         if due.at > fx.now {
             return Some(due.at);
         }
-        let last = self.state.answered.as_ref()?;
-        let history = &self.state.history[..last.messages];
+        let Answered {
+            messages, asked, ..
+        } = due.last;
+        let (history, whom) = (&self.state.history[..messages], &self.state.whom[..asked]);
         let request = ModelRequest {
             // Without any, some servers refuse it.
             max_output_tokens: Some(1),
-            ..self.request(history, &self.state.whom[..last.asked])?
+            ..self.request(history, whom)?
         };
         let id = self.ids.request(fx.now);
-        self.live.refreshing = Some(id);
+        let again = due.last.request;
+        self.save(fx, Record::Refreshing { request: id, again });
+        self.live.refreshing = Some(Refreshing { id, turn });
         let until = due.end;
         fx.actions.push(Action::Refresh { id, request, until });
         None
@@ -2257,6 +2314,7 @@ impl Agent {
             cache_key: self.session.to_string(),
             max_output_tokens: None,
             once: false,
+            short_cache: head.short_cache,
             expected: Expected::default(),
         })
     }

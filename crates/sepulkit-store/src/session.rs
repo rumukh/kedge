@@ -144,7 +144,10 @@ impl Session {
             let is_change = |entry: &&Entry| {
                 let is_none = matches!(
                     entry.record,
-                    Record::Refreshed { .. } | Record::Spent { .. } | Record::Changed(_)
+                    Record::Refreshing { .. }
+                        | Record::Refreshed { .. }
+                        | Record::Spent { .. }
+                        | Record::Changed(_)
                 );
                 !is_none
             };

@@ -52,6 +52,8 @@ pub struct Checks {
     pub promises: HashMap<String, Time>,
     /// The user's choice.
     pub model: String,
+    /// Whether its server can also keep something for a short time.
+    pub has_short_cache: bool,
     /// The same for the folder.
     pub is_trusted: bool,
 
@@ -71,6 +73,8 @@ pub struct Checks {
     refused: bool,
     /// The reply that a model is writing, and whether it was told to make way.
     writing: Option<(RequestId, bool)>,
+    /// The same, also if it can't make way.
+    replying: Option<RequestId>,
     /// This host has found out that these servers don't take back what's left of a reply then.
     whole: HashSet<String>,
     /// It thinks so of this one.
@@ -113,12 +117,22 @@ pub struct Checks {
     last_asked: Vec<Asked>,
     /// The last one with an answer. The server has it in its cache.
     answered: Option<Sent>,
-    /// How often it came once more, only to stay there.
-    kept: usize,
-    /// That has failed or found nothing. It doesn't come again before the next answer.
+    /// The one that came once more, only to stay there, and how often.
+    kept: Option<(RequestId, usize)>,
+    /// Which one that was, as long as nobody knows what has come of it.
+    is_open: Option<RequestId>,
+    /// It has failed or found nothing. So it doesn't come again.
     has_failed: bool,
-    /// The user has reached a limit, so it never comes again.
+    /// The server doesn't take such a request, so it never comes again.
     is_refused: bool,
+    /// The turns that may need them.
+    kept_for: HashMap<RequestId, Vec<PromptId>>,
+    /// Somebody wants the turn to end.
+    is_stopping: bool,
+    /// Nobody but agents and automations has written anything so far.
+    is_delegated: Option<bool>,
+    /// So the server doesn't have to keep this stretch for long.
+    is_short: bool,
     /// What the next request has to contain.
     expected: Vec<String>,
     /// How the images and recordings of the conversation are called.
@@ -164,6 +178,11 @@ pub struct Counts {
     pub breaks: usize,
     /// Requests that only kept a conversation in the cache.
     pub kept: usize,
+    /// Those that came while a model was still replying, and while something else took its time.
+    pub kept_while_writing: usize,
+    pub kept_at_work: usize,
+    /// The same, but the turn was over, and the agent was going to go on by itself.
+    pub kept_while_waiting: usize,
     /// Requests in conversations where the model or the effort has changed.
     pub changed: usize,
     pub failed_requests: usize,
@@ -228,6 +247,8 @@ pub struct Counts {
 
 #[derive(Clone)]
 struct Sent {
+    /// What it was called the first time.
+    id: RequestId,
     /// In the server's cache, its time starts over whenever it comes again.
     at: Time,
     stretch: usize,
@@ -266,6 +287,9 @@ impl Counts {
         self.too_large += more.too_large;
         self.breaks += more.breaks;
         self.kept += more.kept;
+        self.kept_at_work += more.kept_at_work;
+        self.kept_while_waiting += more.kept_while_waiting;
+        self.kept_while_writing += more.kept_while_writing;
         self.changed += more.changed;
         self.failed_requests += more.failed_requests;
         self.stopped += more.stopped;
@@ -397,6 +421,7 @@ impl Checks {
             }
             Record::StopWanted { goes_on, .. } => {
                 assert!(!goes_on || self.lost.is_some(), "the user has stopped it");
+                self.is_stopping = true;
             }
             _ => {}
         }
@@ -424,6 +449,11 @@ impl Checks {
                     .find(|other| other.id != prompt.id && text_of(&other.message) == text);
                 let is_end = prompt.ended.is_some();
                 assert!(twin.is_none() || is_end, "\"{text}\" was accepted twice");
+                if !prompt.delivery.is_note() {
+                    let is_from_user = prompt.work.is_none() && !prompt.from_agent;
+                    let was_delegated = self.is_delegated.unwrap_or(true);
+                    self.is_delegated = Some(was_delegated && !is_from_user);
+                }
                 self.accepted.insert(prompt.id, prompt.clone());
             }
             Record::PromptRemoved { id } => {
@@ -453,7 +483,8 @@ impl Checks {
             }
             Record::TurnEnded { turn, end } => {
                 assert_eq!(self.turn.take(), Some(*turn));
-                self.writing = None;
+                self.is_stopping = false;
+                (self.writing, self.replying) = (None, None);
                 if matches!(end, TurnEnd::Failed(it) if it.kind == FailureKind::Rejected) {
                     self.suspected = None;
                     self.was_rejected = true;
@@ -520,6 +551,8 @@ impl Checks {
                 // If the session has only moved, the turn hasn't gone on yet.
                 self.was_rejected &= self.turn.is_none();
                 self.counts.new_trust += usize::from(stretch.why == StretchReason::NewTrust);
+                self.is_short = self.is_delegated == Some(true) && self.has_short_cache;
+                assert_eq!(stretch.short_cache, self.is_short, "who comes back to it?");
                 self.stretches += 1;
                 self.began = now;
                 self.whom.clear();
@@ -598,7 +631,7 @@ impl Checks {
                 of_another,
                 ..
             } => {
-                self.writing = None;
+                (self.writing, self.replying) = (None, None);
                 self.counts.failed_requests += 1;
                 let is_too_large = failure.kind == FailureKind::TooManyBytes;
                 assert_eq!(is_too_large && !of_another, bytes.is_some());
@@ -687,20 +720,44 @@ impl Checks {
                 }
             }
             Record::CutShort { request, reply, .. } => self.has_answered(*request, reply),
+            Record::Refreshing { request, again } => {
+                let before = self.kept.filter(|(last, _)| last == again);
+                assert!(
+                    before.is_none() || self.is_open.is_none(),
+                    "it's sent twice"
+                );
+                let times = before.map_or(0, |(_, times)| times);
+                self.has_failed &= before.is_some();
+                self.kept = Some((*again, times + 1));
+                self.is_open = Some(*request);
+            }
             Record::Refreshed {
                 request,
+                turn,
                 usage,
                 failure,
             } => {
-                self.kept += 1;
+                let is_right = match self.kept_for.get(request) {
+                    Some(turns) => turn.is_some_and(|turn| turns.contains(&turn)),
+                    None => turn.is_none(),
+                };
+                assert!(is_right, "somebody else pays for it");
                 self.counts.kept += 1;
-                self.has_failed |= usage.is_none_or(|usage| usage.cache_read == 0);
-                self.is_refused |= *failure == Some(FailureKind::RateLimited);
-                if let (Some(answered), Some(_)) = (&mut self.answered, usage) {
-                    answered.at = answered.at.max(self.sent[request].at);
+                let is_last = self.is_open.take_if(|open| open == request).is_some();
+                self.has_failed |= is_last && usage.is_none_or(|usage| usage.cache_read == 0);
+                self.is_refused |= *failure == Some(FailureKind::Rejected);
+                if usage.is_some() {
+                    let Sent { id, at, .. } = self.sent[request];
+                    // It contains everything that was answered before.
+                    for sent in self.sent.get_mut(&id).into_iter().chain(&mut self.answered) {
+                        sent.at = sent.at.max(at);
+                    }
                 }
             }
-            Record::ModelChosen(choice) => self.model.clone_from(&choice.model),
+            Record::ModelChosen(choice) => {
+                self.model.clone_from(&choice.model);
+                self.has_short_cache = choice.short_cache_minutes.is_some();
+            }
             Record::Asked { .. } => assert!(self.turn.is_some()),
             Record::Changed(changed) => self.counts.late += usize::from(changed.is_late),
             Record::PromptsOrdered { .. }
@@ -719,9 +776,8 @@ impl Checks {
     }
 
     fn has_answered(&mut self, request: RequestId, reply: &AssistantMessage) {
-        self.writing = None;
+        (self.writing, self.replying) = (None, None);
         self.answered = self.sent.get(&request).cloned();
-        (self.kept, self.has_failed) = (0, false);
         if is_kept(reply) && is_complete(&reply.stop) {
             self.finished.clear();
         }
@@ -781,6 +837,7 @@ impl Checks {
 
     pub fn drops_reply(&mut self, id: RequestId) {
         self.writing.take_if(|(writing, _)| *writing == id);
+        self.replying.take_if(|replying| *replying == id);
     }
 
     /// A reply has to know at once whether somebody has something new to say.
@@ -805,16 +862,60 @@ impl Checks {
     /// The last request comes once more, only to stay in the server's cache.
     pub fn keeps(&mut self, id: RequestId, request: &ModelRequest, now: Time) {
         assert_eq!(request.max_output_tokens, Some(1));
-        let last = self.answered.clone().expect("nobody has answered yet");
+        assert_eq!(request.short_cache, self.is_short);
+        let running = self.replying.map(|id| self.sent[&id].clone());
+        assert!(running.is_none() || self.is_short, "it isn't at rest");
+        self.counts.kept_while_writing += usize::from(running.is_some());
+        let count = match self.turn {
+            Some(_) => &mut self.counts.kept_at_work,
+            None => &mut self.counts.kept_while_waiting,
+        };
+        *count += usize::from(running.is_none() && self.is_short);
+        let last = running.or_else(|| self.answered.clone());
+        let last = last.expect("nobody has answered yet");
         let is_same = last.stretch == self.stretches
             && last.whom == whom_of(request)
             && last.asked == request.asked
             && last.lines == lines_of(request);
         assert!(is_same, "the server doesn't know this one");
-        let is_late = !self.clock_was_set && self.is_after_break(&request.model, now);
+        let (again, times) = self.kept.expect("that wasn't saved");
+        assert_eq!((again, self.is_open), (last.id, Some(id)));
+        let (lasts, most) = match self.is_short {
+            true => (5 * 60_000, 3),
+            false => (HOUR, 4),
+        };
+        let is_late = !self.clock_was_set && now - last.at >= lasts;
         assert!(!is_late, "the server has forgotten it");
-        assert!(self.kept < 4, "the user doesn't come back that soon");
+        assert!(times <= most, "it doesn't pay off any more");
         assert!(!self.has_failed && !self.is_refused, "it didn't work");
+        if self.is_short {
+            let goes_on = |work: Option<PromptId>| work.is_none_or(|it| !self.halted.contains(&it));
+            let turns: Vec<PromptId> = match self.turn {
+                Some(turn) => {
+                    let is_it = !self.is_stopping && goes_on(self.works.of_turn());
+                    is_it.then_some(turn).into_iter().collect()
+                }
+                // The agent may also wait for a task.
+                None => {
+                    let has_heard = |call: &ExecutionId| {
+                        let mut notes = self.accepted.values();
+                        let about = notes.find(|note| note.silent == Some(*call));
+                        about.is_none_or(|note| self.started.contains(&note.id))
+                    };
+                    let is_awaited = |call: &&ExecutionId| {
+                        let work = self.works.of_task(**call);
+                        let is_silent = self.silent.contains(*call) && has_heard(call);
+                        goes_on(work) && !self.works.is_broken_off(work) && !is_silent
+                    };
+                    let tasks = self.background.iter();
+                    let tasks = tasks.filter(|(_, kind)| **kind == Background::Task);
+                    let tasks = tasks.map(|(call, _)| call).filter(is_awaited);
+                    tasks.map(|call| self.turns_of_background[call]).collect()
+                }
+            };
+            assert!(!turns.is_empty(), "nobody comes back to it");
+            self.kept_for.insert(id, turns);
+        }
         self.sent.insert(id, Sent { at: now, ..last });
     }
 
@@ -861,6 +962,7 @@ impl Checks {
             assert!(bytes < most, "{bytes} bytes were too many before");
         }
         accepted_by_server(request);
+        assert_eq!(request.short_cache, self.is_short, "it can't find the rest");
         let files = request.history.iter().flat_map(|message| message.parts());
         let mut files = files.filter_map(Part::blob);
         let is_minded = |file: &BlobId| self.minded.contains(&file.0);
@@ -870,6 +972,7 @@ impl Checks {
         );
         let lines = lines_of(request);
         let sent = Sent {
+            id,
             at: now,
             stretch: self.stretches,
             whom: whom_of(request),
@@ -878,6 +981,7 @@ impl Checks {
         };
         self.sent.insert(id, sent);
         let is_expensive = !self.clock_was_set && self.is_after_break(&request.model, now);
+        self.replying = (!is_summary(request)).then_some(id);
         let mut whole = self.whole.iter().chain(&self.suspected);
         if !is_summary(request) && !whole.any(|model| *model == request.model) {
             self.writing = Some((id, false));
@@ -1143,7 +1247,7 @@ impl Checks {
     }
 
     pub fn host_died(&mut self) {
-        self.writing = None;
+        (self.writing, self.replying) = (None, None);
         self.whole.clear();
         self.suspected = None;
         // The next one gets to know what everything costs, and says it again.

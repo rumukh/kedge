@@ -622,6 +622,24 @@ async fn what_is_only_about_this_session_comes_after_a_mark() {
     assert_eq!(gemini[0]["content"], format!("{shared}{own}"));
 }
 
+/// For what an agent has started for another one. Writing costs less then.
+#[tokio::test]
+async fn what_is_only_needed_for_minutes_isnt_kept_for_an_hour() {
+    for api in APIS {
+        let long = request(api, conversation());
+        let short = ModelRequest {
+            short_cache: true,
+            ..long.clone()
+        };
+        let long = get(long, |it| it).await.json().to_string();
+        let short = get(short, |it| it).await.json().to_string();
+        assert_eq!(long.contains(r#""ttl":"1h""#), api == Api::Messages);
+        // Everything else is the same, with all of its marks.
+        let same = long.replace(r#","ttl":"1h""#, "");
+        assert_eq!(short, same.replace(r#""ttl":"1h","#, ""));
+    }
+}
+
 /// The server only finds in its cache what's exactly as it was, including the effort of the whole
 /// request.
 #[tokio::test]

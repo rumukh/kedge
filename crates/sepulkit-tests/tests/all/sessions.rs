@@ -247,18 +247,37 @@ async fn a_long_conversation_keeps_its_session_open() {
     client.ask(&long, &prompt("Long", &[step])).await;
     client.ask(&small, &prompt("Small", &[say("Yes.")])).await;
     // On a busy computer, that also happens before the client has opened a new one.
-    let [long_before, small_before] = [&long, &small].map(|it| times_closed(&rig, it));
+    let long_before = times_closed(&rig, &long);
     drop(client);
-
-    for times in 1..=2 {
-        let is_closed = async || {
-            let closed = times_closed(&rig, &small) - small_before;
-            (closed == times).then_some(())
-        };
-        eventually("the end of the small one", is_closed).await;
-        rig.client().await.open(&small, None).await;
-    }
+    the_small_one_comes_and_goes(&rig, &small).await;
     assert_eq!(times_closed(&rig, &long), long_before);
+
+    // In the archive, nobody keeps it, until the user wants it back.
+    for is_archived in [true, false] {
+        let archived = SessionIsArchivedChangedAction { is_archived };
+        let archived = StateAction::SessionIsArchivedChanged(archived);
+        let client = rig.client().await;
+        let archived = client.client.dispatch(&long.session, &archived);
+        archived.await.unwrap();
+        drop(client);
+        if is_archived {
+            let is_closed = async || (times_closed(&rig, &long) == long_before + 1).then_some(());
+            eventually("the end of the long one", is_closed).await;
+        } else {
+            the_small_one_comes_and_goes(&rig, &small).await;
+            assert_eq!(times_closed(&rig, &long), long_before + 1);
+        }
+    }
+}
+
+/// So much time has passed that any session is closed that nobody needs.
+async fn the_small_one_comes_and_goes(rig: &Rig, small: &Talk) {
+    for _ in 0..2 {
+        let before = times_closed(rig, small);
+        rig.client().await.open(small, None).await;
+        let is_closed = async || (times_closed(rig, small) > before).then_some(());
+        eventually("the end of the small one", is_closed).await;
+    }
 }
 
 /// What the requests were about that only kept a conversation in the cache.

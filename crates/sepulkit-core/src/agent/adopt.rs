@@ -325,6 +325,7 @@ impl<'a> Adoption<'a> {
             summary: None,
             summary_at,
             against: Vec::new(),
+            short_cache: false,
             carried,
         }
     }
@@ -503,6 +504,7 @@ impl Stretch {
             summary: Some(usage),
             summary_at: Some(0),
             against: Vec::new(),
+            short_cache: false,
             carried: Carried::new(model),
         }
     }

@@ -832,10 +832,9 @@ impl Actor {
             Job::Arrived(Arrival::Done(imported)) => self.has_arrived(imported),
             // These are only for what comes before or follows after every job.
             Job::ModelsChanged | Job::AllowAllChanged => {}
-            // With any input, the agent looks again what there's to do, and when.
             Job::KeepingChanged => {
                 if let Some(open) = &mut self.open {
-                    open.report(Input::Wake);
+                    open.look_at_keeping();
                 }
             }
             Job::LookAtChange => self.look_at_change(),
