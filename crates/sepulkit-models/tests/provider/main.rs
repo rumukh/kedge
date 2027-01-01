@@ -3,6 +3,7 @@
 
 mod copilot;
 mod failures;
+mod hearing;
 #[path = "../shared/logs.rs"]
 mod logs;
 mod replies;
@@ -114,6 +115,7 @@ impl Access for TestAccess {
                     max_request_bytes: self.max_request_bytes,
                     efforts: ["none", "low", "medium", "high"].map(String::from).into(),
                     accepts_images: true,
+                    accepts_audio: true,
                     price_step: self.price_step,
                     cache_minutes: None,
                     cache_minutes_from_start: None,
@@ -198,6 +200,7 @@ fn request(api: Api, history: Vec<Arc<Message>>) -> ModelRequest {
         history,
         cache_key: "a-session".into(),
         max_output_tokens: None,
+        once: false,
         expected: Expected::default(),
     }
 }

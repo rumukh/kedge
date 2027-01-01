@@ -16,7 +16,7 @@ use super::{
     Api, Bill, Input, Progress, ReadReply, Sorted,
     effort::Efforts,
     half_known,
-    history::{Entry, ImageUrl, Piece, entries},
+    history::{Entry, FileUrl, Piece, entries},
     lenient, object, parse,
     parts::Parts,
     sealed_tokens,
@@ -110,7 +110,7 @@ enum Part<'a> {
 
 #[derive(Serialize)]
 struct Address<'a> {
-    url: ImageUrl<'a>,
+    url: FileUrl<'a>,
 }
 
 impl<'a> From<Vec<Piece<'a>>> for Content<'a> {
@@ -122,9 +122,13 @@ impl<'a> From<Vec<Piece<'a>>> for Content<'a> {
                 pieces.push(last);
                 let part = |piece| match piece {
                     Piece::Text(text) => Part::Text { text },
+                    // Copilot only takes images here, so no model hears anything.
+                    Piece::Recording(_) => Part::Text {
+                        text: "[A recording.]".into(),
+                    },
                     Piece::Image(image) => Part::ImageUrl {
                         image_url: Address {
-                            url: ImageUrl(image),
+                            url: FileUrl(image),
                         },
                     },
                 };
@@ -338,9 +342,12 @@ impl Reader {
     }
 
     fn stop(&mut self, reason: String) {
+        let refusal = self.fields.get("refusal").and_then(Value::as_str);
+        let declines = refusal.is_some_and(|refusal| !refusal.is_empty());
         self.stop = Some(match reason.as_str() {
             "length" => StopReason::OutputLimit,
             "content_filter" => StopReason::Refusal,
+            "stop" if declines => StopReason::Refusal,
             "stop" | "tool_calls" if self.parts.has_calls() => StopReason::ToolCalls,
             "stop" => StopReason::EndTurn,
             _ => StopReason::Other(reason),

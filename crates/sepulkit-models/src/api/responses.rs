@@ -19,7 +19,7 @@ use super::{
     Api, Bill, Input, Progress, ReadReply, Sorted, Transformation, check_thoughts,
     effort::Efforts,
     half_known,
-    history::{Entry, ImageUrl, Piece, entries, note},
+    history::{Entry, FileUrl, Piece, entries, note},
     lenient, parse,
     parts::Parts,
     sealed_tokens,
@@ -48,12 +48,14 @@ struct Body<'a> {
 
 #[derive(Serialize)]
 struct CacheOptions {
-    /// The server decides what's worth keeping. That's the default, but it has to be there.
+    /// With `implicit`, the server decides what's worth keeping. That's the default, but it has to be
+    /// there. With `explicit` and no mark anywhere, it keeps nothing.
     mode: &'static str,
     /// Without it, the server may forget the conversation after half an hour. People often need
     /// longer for their next prompt. OpenAI takes twice as much for writing then, but Copilot
     /// doesn't, and reading costs the same.
-    ttl: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -114,8 +116,13 @@ enum Content<'a> {
         prompt_cache_breakpoint: Option<Breakpoint>,
     },
     InputImage {
-        image_url: ImageUrl<'a>,
+        image_url: FileUrl<'a>,
         detail: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompt_cache_breakpoint: Option<Breakpoint>,
+    },
+    InputAudio {
+        audio_url: FileUrl<'a>,
         #[serde(skip_serializing_if = "Option::is_none")]
         prompt_cache_breakpoint: Option<Breakpoint>,
     },
@@ -154,8 +161,12 @@ impl<'a> From<Piece<'a>> for Content<'a> {
         match piece {
             Piece::Text(text) => Self::text(text),
             Piece::Image(image) => Self::InputImage {
-                image_url: ImageUrl(image),
+                image_url: FileUrl(image),
                 detail: "auto",
+                prompt_cache_breakpoint: None,
+            },
+            Piece::Recording(recording) => Self::InputAudio {
+                audio_url: FileUrl(recording),
                 prompt_cache_breakpoint: None,
             },
         }
@@ -261,9 +272,15 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
         store: false,
         include: ["reasoning.encrypted_content"],
         prompt_cache_key: &request.cache_key,
-        prompt_cache_options: input.has_cache_options().then_some(CacheOptions {
-            mode: "implicit",
-            ttl: "12h",
+        prompt_cache_options: input.has_cache_options().then_some(match request.once {
+            false => CacheOptions {
+                mode: "implicit",
+                ttl: Some("12h"),
+            },
+            true => CacheOptions {
+                mode: "explicit",
+                ttl: None,
+            },
         }),
         max_output_tokens: request.max_output_tokens,
         reasoning: (!input.model.info.efforts.is_empty()).then_some(Reasoning {
@@ -296,6 +313,10 @@ fn mark(item: Option<&mut Item>) {
             ..
         }
         | Content::InputImage {
+            prompt_cache_breakpoint,
+            ..
+        }
+        | Content::InputAudio {
             prompt_cache_breakpoint,
             ..
         },

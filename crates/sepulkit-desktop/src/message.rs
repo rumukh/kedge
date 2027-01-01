@@ -274,9 +274,13 @@ fn as_image(attachment: &MessageAttachment) -> Option<Image> {
         return None;
     };
     let blob = resource.uri.strip_prefix(BLOB)?;
+    let media_type = resource.content_type.as_ref();
     Some(Image {
         blob: BlobId(blob.to_owned()),
-        media_type: resource.content_type.clone()?,
+        // It can also be a recording.
+        media_type: media_type
+            .filter(|kind| kind.starts_with("image/"))?
+            .clone(),
         width: 0,
         height: 0,
         name: None,
@@ -479,6 +483,8 @@ mod tests {
                 { "type": "simple", "label": "note", "modelRepresentation": "be quick" },
                 { "type": "resource", "label": "x", "uri": format!("{BLOB}cc"),
                   "contentType": "image/gif" },
+                { "type": "resource", "label": "y", "uri": format!("{BLOB}dd"),
+                  "contentType": "audio/ogg" },
             ],
             "_meta": { "sepulkit": { "chips": [
                 { "start": 90, "end": 99, "pasted": null },
@@ -490,7 +496,7 @@ mod tests {
         assert_eq!(prompt.parts[0], text("look"));
         assert_eq!(prompt.images().next().unwrap().blob.0, "cc");
         assert_eq!(prompt.parts.len(), 2);
-        assert_eq!(kept(&message).len(), 1);
+        assert_eq!(kept(&message).len(), 2);
     }
 
     #[test]

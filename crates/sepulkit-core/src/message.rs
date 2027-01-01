@@ -23,6 +23,25 @@ pub enum Message {
     ToolResult(ToolResult),
 }
 
+impl Message {
+    /// What the model gets with it. There's nothing if it has written the message itself.
+    pub fn parts(&self) -> &[Part] {
+        match self {
+            Self::User(message) => &message.parts,
+            Self::ToolResult(result) => &result.parts,
+            Self::Assistant(_) => &[],
+        }
+    }
+
+    pub fn parts_mut(&mut self) -> Option<&mut Vec<Part>> {
+        match self {
+            Self::User(message) => Some(&mut message.parts),
+            Self::ToolResult(result) => Some(&mut result.parts),
+            Self::Assistant(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UserMessage {
     pub author: Author,
@@ -42,7 +61,20 @@ pub enum Author {
 #[serde(rename_all = "snake_case")]
 pub enum Part {
     Text(String),
-    Image { blob: BlobId, media_type: String },
+    Image {
+        blob: BlobId,
+        media_type: String,
+    },
+    /// Another file that some models can take as it is. For now, that's only a recording. Versions before
+    /// 0.9 don't know this. They show a text in its place, and its content stays.
+    File {
+        blob: BlobId,
+        /// For example `audio/ogg`.
+        media_type: String,
+        /// How long it takes to hear all of it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        millis: Option<u64>,
+    },
 }
 
 impl Part {
@@ -51,8 +83,12 @@ impl Part {
     pub fn blob(&self) -> Option<&BlobId> {
         match self {
             Self::Text(_) => None,
-            Self::Image { blob, .. } => Some(blob),
+            Self::Image { blob, .. } | Self::File { blob, .. } => Some(blob),
         }
+    }
+
+    pub fn is_recording(&self) -> bool {
+        matches!(self, Self::File { media_type, .. } if media_type.starts_with("audio/"))
     }
 }
 

@@ -10,18 +10,21 @@
 //!
 //! That takes a fresh stretch, and no server has anything of it in its cache. So it comes late, and then
 //! a lot goes out at once.
+//!
+//! A server also takes only so many minutes of sound, and speech can have very few bytes. The same helps
+//! then, so a recording that's long counts as if it had more of them.
 
 use std::sync::Arc;
 
 use super::{
     Setup,
-    context::{family, fixed_size},
+    context::{Others, family, fixed_size},
     input::ModelChoice,
     state::State,
     words,
 };
 use crate::{
-    blob::SizeOf,
+    blob::{BlobId, SizeOf},
     message::{AssistantPart, Author, Message, Part},
     tool::ToolSpec,
 };
@@ -35,6 +38,8 @@ const LEAST: u64 = 2 << 20;
 const RECENT: u32 = 2;
 /// What the format adds to each text and to each content, more or less.
 const AROUND: u64 = 150;
+/// The only models that can hear take so much sound in a request, in milliseconds. That's what OpenAI says.
+const MOST_SOUND: u64 = 23 * 60_000;
 
 /// How many bytes a request may have.
 struct Room {
@@ -80,6 +85,7 @@ enum Age {
 /// Something in a history that's sent as Base64.
 struct Content {
     age: Age,
+    /// As many as it has, or as many as its [share of the time](MOST_SOUND) is worth.
     bytes: u64,
     /// The places of the message, and of the part in it.
     at: (usize, usize),
@@ -87,6 +93,20 @@ struct Content {
 
 /// All that this model gets, in the order in which it would go out.
 fn contents(history: &[Arc<Message>], model: &ModelChoice, size_of: &SizeOf) -> Vec<Content> {
+    let takes = model.max_request_bytes.unwrap_or(UNKNOWN);
+    let size = |part: &Part, blob: &BlobId| {
+        // If it's gone, the model gets a short text.
+        let bytes = size_of(blob).unwrap_or(0).div_ceil(3) * 4;
+        // It takes as much room as it has of the time or of the bytes, whichever is more.
+        let share = match part {
+            Part::File {
+                millis: Some(millis),
+                ..
+            } if bytes > 0 => takes.saturating_mul(*millis) / MOST_SOUND,
+            _ => 0,
+        };
+        bytes.max(share) + AROUND
+    };
     let mut found = Vec::new();
     // In how many requests it was so far.
     let mut requests = 0;
@@ -106,11 +126,10 @@ fn contents(history: &[Arc<Message>], model: &ModelChoice, size_of: &SizeOf) -> 
             _ => Age::Old,
         };
         for (number, part) in parts.iter().enumerate().rev() {
-            let blob = part.blob().filter(|_| is_sent(part, model));
+            let blob = part.blob().filter(|_| model.takes(part));
             found.extend(blob.map(|blob| Content {
                 age,
-                // If it's gone, the model gets a short text.
-                bytes: size_of(blob).unwrap_or(0).div_ceil(3) * 4 + AROUND,
+                bytes: size(part, blob),
                 at: (place, number),
             }));
         }
@@ -118,14 +137,6 @@ fn contents(history: &[Arc<Message>], model: &ModelChoice, size_of: &SizeOf) -> 
     found.reverse();
     found.sort_by_key(|content| content.age);
     found
-}
-
-/// Whether this model gets it as it is, and not a text that says what it was.
-fn is_sent(part: &Part, model: &ModelChoice) -> bool {
-    match part {
-        Part::Text(_) => true,
-        Part::Image { .. } => model.accepts_images,
-    }
 }
 
 /// Whether the next request has anything else than text.
@@ -139,7 +150,7 @@ pub(super) fn has_content(state: &State) -> bool {
             Message::Assistant(_) => return false,
         };
         let mut parts = parts.iter();
-        parts.any(|part| part.blob().is_some() && is_sent(part, model))
+        parts.any(|part| part.blob().is_some() && model.takes(part))
     })
 }
 
@@ -191,20 +202,20 @@ pub(super) fn are_too_many(state: &State, size_of: &SizeOf) -> bool {
     has_content(state) && of_request(state, size_of) > Room::of(state).most
 }
 
-/// Makes a fresh stretch small enough if it has too many bytes. Returns how many contents went out.
+/// Makes a fresh stretch small enough if it has too many bytes. Returns what went out.
 pub(super) fn take_out(
     history: &mut [Arc<Message>],
     state: &State,
     setup: &Setup,
     size_of: &SizeOf,
-) -> u32 {
+) -> Others {
     let contents = contents(history, &state.carried.model, size_of);
     let mut size = size(&setup.system, &setup.tools, history, &contents);
     let room = Room::of(state);
+    let mut others = Others::default();
     if size <= room.most {
-        return 0;
+        return others;
     }
-    let mut count = 0;
     for content in contents {
         let is_new = content.age == Age::New;
         if size <= if is_new { room.most } else { room.after } {
@@ -216,9 +227,9 @@ pub(super) fn take_out(
             Message::ToolResult(result) => &mut result.parts,
             Message::Assistant(_) => continue,
         };
+        others.count(&parts[part]);
         parts[part] = Part::Text(words::content_cleared(&parts[part], is_new));
         size = size.saturating_sub(content.bytes);
-        count += 1;
     }
-    count
+    others
 }

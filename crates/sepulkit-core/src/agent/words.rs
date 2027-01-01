@@ -3,14 +3,20 @@
 //! What was already sent is saved word for word and stays as it was. So changing a text is safe, except
 //! for those that [`said`](super::said) looks for: [`NOT_ALLOWED`], [`NOT_ANSWERED`], [`STOPPED`],
 //! [`ASKED`], [`PROMPTS_MISSING`] and [`AUTOMATION`]. It wouldn't recognise the old ones any more, and
-//! then the next fresh stretch wouldn't have what they say.
+//! then the next fresh stretch wouldn't have what they say. What [`instead_of`] says and [`REJECTED`] aren't
+//! saved either. With other words, every open conversation that has them costs the full price once more.
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
-use super::{context::shorten, input::Stopped, state::InBackground};
+use super::{
+    context::{Others, shorten},
+    input::Stopped,
+    state::InBackground,
+};
 use crate::{
     blob::BlobId,
     message::{AssistantMessage, AssistantPart, Author, Part, ToolCall, UserMessage},
+    time::length,
     tool::Background,
 };
 
@@ -328,56 +334,114 @@ pub(super) const NOBODY_IS_ASKED: &str = "The user has allowed everything in thi
 pub(super) const USER_IS_ASKED: &str = "From now on, the user is asked again before some of your \
      calls run.";
 
-pub(super) const NO_IMAGES: &str = "[An image. You can't see images.]";
+/// What a model gets that can't [take](super::ModelChoice::takes) this as it is.
+///
+/// For the same thing, it has to be the same in each request, or the server finds nothing of the conversation
+/// in its cache any more. So it doesn't name a model that can hear, because the list of them changes.
+/// `sepulkit ask` takes one by itself.
+pub fn instead_of(part: &Part) -> String {
+    match part {
+        Part::Text(text) => text.clone(),
+        Part::Image { .. } => "[An image. You can't see images.]".into(),
+        Part::File { blob, millis, .. } if part.is_recording() => {
+            let length = millis.map(|it| format!(", {}", length(Duration::from_millis(it))));
+            format!(
+                "[A recording{}. You can't hear it, but other models can.{}]",
+                length.unwrap_or_default(),
+                ask_about(blob)
+            )
+        }
+        Part::File { .. } => "[A file. This version of Sepulkit can't give it to you.]".into(),
+    }
+}
 
-/// Nobody says how to get it back, because maybe it was the reason why nothing went on.
-pub(super) const IMAGE_CLEARED: &str = "[An image was here. It was cleared to save space.]";
-
-/// Where an image was that the agent has seen. It's still saved, like an [output](output_cleared).
+/// Where something was that isn't text. It's still saved, like an [output](output_cleared).
 ///
 /// Both sentences are needed. With "An old image was cleared. To see it:" and the command, GPT-6 Luna looked in
 /// other places first, or asked the user for the image. And when nothing said that it had been there, Claude
-/// Haiku 5.5 told the user that it had never seen it, and that its earlier answers had no basis.
-pub(super) fn image_cleared(blob: &BlobId) -> String {
-    format!(
-        "[You saw an image here. To see it again, {}]",
-        get_image(blob)
-    )
+/// Haiku 5.5 told the user that it had never seen it, and that its earlier answers had no basis. But most models
+/// have never heard a recording that they had.
+pub(super) fn cleared(part: &Part) -> Option<String> {
+    Some(match part {
+        Part::Text(_) => return None,
+        Part::Image { blob, .. } => {
+            format!(
+                "[You saw an image here. To see it again, {}]",
+                get_image(blob)
+            )
+        }
+        Part::File { blob, .. } if part.is_recording() => {
+            format!("[A recording was here.{}]", ask_about(blob))
+        }
+        Part::File { .. } => "[A file was here. It was cleared to save space.]".into(),
+    })
+}
+
+/// The same if it may have been the reason why nothing went on. So this doesn't say how to get it back.
+pub(super) fn taken_out(part: &Part) -> Option<String> {
+    let what = match part {
+        Part::Text(_) => return None,
+        Part::Image { .. } => "An image",
+        Part::File { .. } if part.is_recording() => "A recording",
+        Part::File { .. } => "A file",
+    };
+    Some(format!("[{what} was here. It was cleared to save space.]"))
 }
 
 /// What's left of a content that went out because the request had too many bytes. Text never does. If it's
-/// new, the agent has to know that it hasn't seen it.
+/// new, the agent has to know that it hasn't seen or heard it.
 pub(super) fn content_cleared(part: &Part, is_new: bool) -> String {
-    match part {
-        Part::Text(text) => text.clone(),
-        Part::Image { blob, .. } if is_new => format!(
-            "[There was no room for this image, so you haven't seen it. If that happens again, make it \
-             smaller. To see it, {}]",
-            get_image(blob)
-        ),
-        Part::Image { blob, .. } => image_cleared(blob),
-    }
+    let (what, known, how) = match part {
+        Part::Text(text) => return text.clone(),
+        _ if !is_new => return cleared(part).unwrap_or_default(),
+        Part::Image { blob, .. } => ("image", "seen", format!(" To see it, {}", get_image(blob))),
+        Part::File { blob, .. } if part.is_recording() => ("recording", "heard", ask_about(blob)),
+        Part::File { .. } => ("file", "seen", String::new()),
+    };
+    format!(
+        "[There was no room for this {what}, so you haven't {known} it. If that happens again, make it \
+         smaller.{how}]"
+    )
 }
 
 /// How an agent gets an image of its conversation as a file. The command needs 8 digits of the ID. Two images
 /// never have the same start in practice.
-fn get_image(blob: &BlobId) -> String {
-    let id = blob.0.get(..8).unwrap_or(&blob.0);
+fn get_image(image: &BlobId) -> String {
+    let id = image.0.get(..8).unwrap_or(&image.0);
     format!("run `sepulkit image {id}` in your shell.")
+}
+
+fn ask_about(recording: &BlobId) -> String {
+    let id = recording.short();
+    format!(" To ask a model about it, run `sepulkit ask --attach {id} 'QUESTION'` in your shell.")
+}
+
+/// If nothing else is left of a message. Nobody saves this one, so it must never change.
+pub(super) const REJECTED: &str = "[What was here was rejected by the server of the model.]";
+
+/// `problem` is what the server has said.
+pub(super) fn went_out(problem: &str) -> String {
+    format!(
+        "The server of your model has rejected the last request. The most likely reason is an image or a \
+         recording that was new in it, so those were taken out of this conversation. This is what happened: \
+         {problem} If you need them, check the files first, or convert them to another format."
+    )
 }
 
 /// What was there is still saved. If it's a file, it may look different by now, so reading it again is no
 /// answer to what the agent saw then. There can be hundreds of these, so they're short.
-pub(super) fn output_cleared(bytes: usize, images: usize, id: Option<&str>) -> String {
-    let images = match images {
+pub(super) fn output_cleared(bytes: usize, others: Others, id: Option<&str>) -> String {
+    let count = |count: u32, one: &str, name: &str| match count {
         0 => String::new(),
-        1 => " and an image".into(),
-        more => format!(" and {more} images"),
+        1 => format!(" and {one}"),
+        more => format!(" and {more} {name}s"),
     };
-    let size = size(bytes);
+    let images = count(others.images, "an image", "image");
+    let recordings = count(others.recordings, "a recording", "recording");
+    let what = format!("{}{images}{recordings}", size(bytes));
     match id {
-        Some(id) => format!("[{size}{images} of old output cleared. To see it: {OUTPUT} {id}]"),
-        None => format!("[{size}{images} of old output cleared to save space.]"),
+        Some(id) => format!("[{what} of old output cleared. To see it: {OUTPUT} {id}]"),
+        None => format!("[{what} of old output cleared to save space.]"),
     }
 }
 
@@ -469,7 +533,16 @@ pub(super) fn told_call(tool: &str, arguments: &str, output: &str, has_failed: b
     format!("You called `{tool}` with {arguments}.{result}")
 }
 
-pub(super) const TOLD_IMAGE: &str = "[An image.]";
+/// If somebody only tells a model about it.
+pub(super) fn told(part: &Part) -> Option<String> {
+    let what = match part {
+        Part::Text(_) => return None,
+        Part::Image { .. } => "[An image.]",
+        Part::File { .. } if part.is_recording() => "[A recording.]",
+        Part::File { .. } => "[A file.]",
+    };
+    Some(what.into())
+}
 
 /// Before the first thing that isn't missing.
 pub(super) const TOLD_GAP: &str =
@@ -607,7 +680,14 @@ pub(super) fn adopted_old_call(title: &str, is_failure: bool) -> String {
     }
 }
 
-pub(super) const ADOPTED_IMAGE: &str = "[An image. It's attached.]";
+pub(super) fn adopted_part(part: &Part) -> &str {
+    match part {
+        Part::Text(text) => text,
+        Part::Image { .. } => "[An image. It's attached.]",
+        Part::File { .. } if part.is_recording() => "[A recording. It's attached.]",
+        Part::File { .. } => "[A file. It's attached.]",
+    }
+}
 
 pub(super) fn adopted_failure(problem: &str) -> String {
     format!("Your work was interrupted here, because something went wrong: {problem}")

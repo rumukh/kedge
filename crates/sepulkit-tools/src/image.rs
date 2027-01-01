@@ -78,6 +78,12 @@ pub fn size(bytes: &[u8]) -> Option<(u32, u32)> {
     })
 }
 
+/// Whether an image has to get smaller before a model gets it.
+pub fn is_too_large(bytes: &[u8]) -> bool {
+    let is_large = |(width, height): (u32, u32)| width.max(height) > LARGEST_SIDE;
+    bytes.len() > LARGEST_FILE || size(bytes).is_some_and(is_large)
+}
+
 /// Whether nothing is missing at the end. Decoders can be more tolerant than a model's server.
 fn is_complete(bytes: &[u8], format: ImageFormat) -> bool {
     match format {

@@ -22,6 +22,7 @@
 //! A crash at any moment loses nothing that a client was told about, because agents save every
 //! step before anyone hears of it. When the host starts again, unfinished sessions go on.
 
+mod ask;
 mod automations;
 mod branches;
 mod catalogue;

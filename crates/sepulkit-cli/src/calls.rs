@@ -13,7 +13,7 @@ use sepulkit_text::safe;
 use serde_json::json;
 
 use crate::{
-    images,
+    attach, images,
     link::{Link, Result, Talk, is_word},
     transcript::{call_id, title},
     work::{SHORT_ID, SHORTEST_PART, end_of_id},
@@ -28,13 +28,18 @@ const MOST_FITTING: u32 = 10;
 /// In characters. A command can be a single line that's very long.
 const LONGEST_TITLE: usize = 200;
 
+/// How the host names a recording in an output. The start of its ID follows.
+const RECORDING: &str = "[recording ";
+
 /// What a call has returned to its agent.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Output {
-    /// The title of the call, and then all of it. Images are only named.
+    /// The title of the call, and then all of it. Images and recordings are only named.
     pub text: String,
     /// The first image, by the start of its ID.
     pub image: Option<String>,
+    /// The same for a recording.
+    pub recording: Option<String>,
 }
 
 impl Output {
@@ -42,14 +47,21 @@ impl Output {
         Self {
             text: format!("{title}\n\n"),
             image: None,
+            recording: None,
         }
     }
 
     fn add(&mut self, text: &str) {
         for line in text.split_inclusive('\n') {
-            match images::in_line(line) {
-                Some(image) => self.add_image(image),
-                None => self.text.push_str(line),
+            if let Some(image) = images::in_line(line) {
+                self.add_image(image);
+                continue;
+            }
+            self.text.push_str(line);
+            let recording = line.trim_end().strip_prefix(RECORDING);
+            let id = recording.and_then(|rest| rest.strip_suffix(']'));
+            if let Some(id) = id.filter(|id| id.chars().all(|it| it.is_ascii_hexdigit())) {
+                self.recording.get_or_insert_with(|| id.to_owned());
             }
         }
         if !self.text.ends_with('\n') {
@@ -182,6 +194,11 @@ pub async fn output(link: &mut Link, talk: &Talk, name: Option<&str>) -> Result<
                     output.add_image(images::short_id(&part.uri).unwrap_or("that's gone"));
                     continue;
                 }
+                if kind.starts_with("audio/") {
+                    let id = attach::short_id(&part.uri).unwrap_or("that's gone");
+                    output.add(&format!("{RECORDING}{id}]"));
+                    continue;
+                }
                 // All of it was too large, so this has the names of the images, too.
                 output.add(&content(link, &part.uri).await?);
                 break;
@@ -295,13 +312,16 @@ mod tests {
         let (cat, dog) = ("0a".repeat(32), "1b".repeat(32));
         let mut output = Output::new("Look");
         output.add(&format!(
-            "one\n[{BLOB}{cat}]\n[{BLOB}{dog}]\nsee [{BLOB}{cat}]\n[{BLOB}HASH]"
+            "one\n[{BLOB}{cat}]\n[{BLOB}{dog}]\nsee [{BLOB}{cat}]\n[{BLOB}HASH]\n\
+             [recording of a cat]\n[recording 6fa1b2c3d4e5]\n[recording 2c]"
         ));
         let expected = format!(
-            "Look\n\none\n[image 0a0a0a0a]\n[image 1b1b1b1b]\nsee [{BLOB}{cat}]\n[{BLOB}HASH]\n"
+            "Look\n\none\n[image 0a0a0a0a]\n[image 1b1b1b1b]\nsee [{BLOB}{cat}]\n[{BLOB}HASH]\n\
+             [recording of a cat]\n[recording 6fa1b2c3d4e5]\n[recording 2c]\n"
         );
         assert_eq!(output.text, expected);
         assert_eq!(output.image.as_deref(), Some("0a0a0a0a"));
+        assert_eq!(output.recording.as_deref(), Some("6fa1b2c3d4e5"));
     }
 
     #[test]

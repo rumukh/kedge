@@ -37,6 +37,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
     Clean, Parts, Protect, WarmUp,
+    ask::MOST_QUESTIONS,
     automations::Automations,
     choices::Choices,
     connection::Who,
@@ -90,6 +91,8 @@ pub struct Host {
     pub search: Arc<dyn Search>,
     /// For those that read a page.
     pub pages: Semaphore,
+    /// For those that ask a model a [single question](crate::ask).
+    pub questions: Semaphore,
     pub tools: Tools,
     /// See [`Parts::ongoing`].
     pub ongoing: Ongoing,
@@ -223,6 +226,7 @@ impl Host {
             models: parts.models,
             search: parts.search,
             pages: Semaphore::new(MOST_PAGES),
+            questions: Semaphore::new(MOST_QUESTIONS),
             tools: Tools::new(tools),
             ongoing: parts.ongoing,
             warm_up: parts.warm_up,
@@ -422,6 +426,11 @@ impl Host {
             let message = format!("Sepulkit doesn't know any models yet. {problem}");
             return Err(Fault::internal(message));
         }
+    }
+
+    /// What's known about the models may not be true any more.
+    pub fn look_for_models(&self) {
+        self.ask_for_models.notify_one();
     }
 
     fn models_wanted(&self) -> MutexGuard<'_, ModelsWanted> {

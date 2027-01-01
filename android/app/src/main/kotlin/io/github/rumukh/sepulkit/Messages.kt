@@ -208,9 +208,14 @@ sealed interface Order {
         val height: Int,
     ) : Order
 
+    /** Any other file, such as a recording. */
+    @Serializable
+    @SerialName("attachFile")
+    data class AttachFile(val session: SessionKey, val file: String, val name: String) : Order
+
     @Serializable
     @SerialName("detach")
-    data class Detach(val session: SessionKey, val image: String) : Order
+    data class Detach(val session: SessionKey, val id: String) : Order
 
     @Serializable
     @SerialName("write")
@@ -375,7 +380,7 @@ sealed interface Show {
     @SerialName("attached")
     data class Attached(
         val session: SessionKey,
-        val images: kotlin.collections.List<io.github.rumukh.sepulkit.Attached>,
+        val all: kotlin.collections.List<io.github.rumukh.sepulkit.Attached>,
         val done: String?,
     ) : Show
 
@@ -494,8 +499,8 @@ data class Field(
     val isSelected: Boolean = false,
 )
 
-/** A picture that the user is about to send. */
-@Serializable data class Attached(val id: String, val name: String?, val file: String)
+/** A picture that the user is about to send, or another file. Then there's no [picture] to see. */
+@Serializable data class Attached(val id: String, val name: String?, val picture: String?)
 
 @Serializable
 @JsonClassDiscriminator("is")

@@ -887,7 +887,7 @@ fn ended(call: &DoneCall) -> Vec<Value> {
 fn texts(parts: &[Part]) -> String {
     let texts = parts.iter().filter_map(|part| match part {
         Part::Text(text) => Some(text.as_str()),
-        Part::Image { .. } => None,
+        Part::Image { .. } | Part::File { .. } => None,
     });
     texts.collect::<Vec<_>>().join("\n")
 }

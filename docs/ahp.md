@@ -56,6 +56,8 @@ Everything has a name that starts with `x-sepulkit`, or is under `sepulkit` in a
 | `x-sepulkit/lookForUpdate` and `x-sepulkit/update` | Whether there's a later release of Sepulkit for the host's computer, and changing to it. The host downloads it itself. The answer to `x-sepulkit/update` only comes when everything is over, and by then, another host is usually there. So the client asks that one again, as after every lost connection, and the ID says which update it was |
 | `x-sepulkit/searchWeb` | What [the search of the web](design.md#the-web) finds. Only the host has the sign-in for it |
 | `x-sepulkit/openPage` | A page of the web as text, the way the host's computer gets it, for example at its `localhost`. It's for other devices. On the host's computer, clients do that without the host |
+| `x-sepulkit/ask` | [A single question](design.md#a-single-question) to a model, with files but without a session. AHP only has chats. An agent says from which of its calls it asks, because what the answer costs belongs to its turn |
+| `supportsAudio` in the details of a model | Whether it can hear [recordings](design.md#recordings). AHP only says whether a model can see images |
 | `x-sepulkit/windowWorks` | That the desktop app shows a chat. A new version has to prove that if there was a window before |
 | The channel `x-sepulkit-devices://`, with `x-sepulkit/pair`, `stopPairing`, `changeDevice` and `removeDevice` | Which other devices may connect, and what they may do. When one of them loses rights, the answer says what it had set going, because that ends then |
 | `x-sepulkit/addressesChanged`, for other devices | Where the host can be reached from now on |
@@ -68,7 +70,7 @@ Everything has a name that starts with `x-sepulkit`, or is under `sepulkit` in a
 | `timeZone` in `initialize` and `reconnect`, and `x-sepulkit/timeZoneChanged` | The user's 9:00 may not be the host's, and they can travel while a client stays connected. The details of a session have the one of its last prompt |
 | Details of sessions, prompts, calls, notifications and costs | Whether a folder is trusted, whether nothing asks in a session, whether it only has what has come of a run, where it comes from and whether its model or folder is gone, whether only other agents wait for its end, what everybody has used for what the user has said in it, whether a command was lost, which images a call shows to the user, where in an answer an image belongs and how large it is, what a notification is about, and what a turn costs |
 
-`crates/sepulkit-link/src/extension.rs`, `extensions.rs`, `automations.rs`, `changes.rs`, `choices.rs`, `devices.rs`, `versions.rs` and `web.rs` have the details, and `crates/sepulkit-link/src/client.rs` is a client that uses them.
+`crates/sepulkit-link/src/extension.rs`, `ask.rs`, `extensions.rs`, `automations.rs`, `changes.rs`, `choices.rs`, `devices.rs`, `versions.rs` and `web.rs` have the details, and `crates/sepulkit-link/src/client.rs` is a client that uses them.
 
 ### Extensions
 

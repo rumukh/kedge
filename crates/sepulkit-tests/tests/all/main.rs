@@ -2,6 +2,7 @@
 
 mod allow_all;
 mod android;
+mod asking;
 mod automations;
 mod autostart;
 mod background;

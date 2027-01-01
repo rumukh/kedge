@@ -142,8 +142,15 @@ private fun Gone(conversation: Conversation, about: About, giveAway: (Shared) ->
     val written = about.waiting.map { it.line } + conversation.draft.text.trim().toString()
     val text = written.filter(String::isNotEmpty).joinToString("\n")
     // The other half of the app has all of it. This only says what it is.
-    val rest = Shared(text.take(500), conversation.attached.map { it.file }, from = conversation.key)
-    val hasRest = text.isNotEmpty() || rest.pictures.isNotEmpty()
+    val attached = conversation.attached
+    val rest =
+        Shared(
+            text.take(500),
+            attached.mapNotNull { it.picture },
+            files = attached.filter { it.picture == null }.map { it.id },
+            from = conversation.key,
+        )
+    val hasRest = text.isNotEmpty() || attached.isNotEmpty()
     // If nothing is there, the middle of the screen says why.
     val trouble = about.trouble.takeIf { conversation.rows.isNotEmpty() }
     val hint = "What you've written is still here:".takeIf { hasRest }

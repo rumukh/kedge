@@ -4,6 +4,7 @@
 mod background;
 mod bytes;
 mod context;
+mod files;
 mod keep;
 mod said;
 mod way;
@@ -404,6 +405,7 @@ fn readable(request: &ModelRequest) -> Vec<String> {
         let texts = parts.iter().map(|part| match part {
             Part::Text(text) => text.clone(),
             Part::Image { .. } => "(image)".into(),
+            Part::File { .. } => "(recording)".into(),
         });
         texts.collect::<Vec<_>>().join(" ")
     };
@@ -1834,16 +1836,27 @@ fn a_rejected_history_can_be_repaired() {
     picture.parts.push(image);
     rig.ran(read, picture);
 
-    let reject = |rig: &mut Rig| {
+    // It has taken the picture, so that isn't the reason.
+    rig.reply(vec![text("A cat.")]);
+    rig.send(say(2, "Sure?", Delivery::Queue)).unwrap();
+    let fail = |rig: &mut Rig, kind| {
         let (request, sent) = rig.ask();
-        let error = error(ModelErrorKind::Rejected, None);
+        let error = error(kind, None);
         rig.send(Input::ReplyFailed { request, error }).unwrap();
         assert_eq!(rig.agent.status(), Status::Failed);
-        rig.send(Input::Resume { turn: id(1) }).unwrap();
+        rig.send(Input::Resume { turn: id(2) }).unwrap();
         sent
     };
-    assert_eq!(readable(&reject(&mut rig))[2], "Result: a picture (image)");
-    let sent = reject(&mut rig);
+    // With the first two, nothing is wrong with the request.
+    for kind in [
+        ModelErrorKind::NotAllowed,
+        ModelErrorKind::NoModel,
+        ModelErrorKind::Rejected,
+    ] {
+        let sent = fail(&mut rig, kind);
+        assert_eq!(readable(&sent)[2], "Result: a picture (image)", "{kind:?}");
+    }
+    let sent = fail(&mut rig, ModelErrorKind::Rejected);
     assert!(readable(&sent)[2].contains("a picture [An image was here."));
     let Message::Assistant(reply) = &*sent.history[1] else {
         panic!("not a reply");

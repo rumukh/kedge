@@ -73,6 +73,7 @@ It's made for Windows. On Linux and macOS, it's a preview that nobody has worked
 - **Your other devices:** **Ctrl+Shift+D** pairs them with this one. Then their sessions are in the same list, and **Ctrl+Shift+N** starts one there.
 - **While an agent works,** Enter gives it your prompt before its next step, and Alt+Enter after it's done. Escape, twice, stops it.
 - **Images** are in the conversation: yours, and those that an agent has made or shows in its answer. A click shows one large, and from there you can copy it, save it or open it in another program.
+- **Recordings:** if you add one, such as a song or a voice, the agent can hear it, if its model can. Of Copilot's models, that's GPT-6.3 Astra for now. All others can ask that one.
 - **Trust:** Sepulkit asks for each new folder whether the agent may work there without asking. Even then, it asks before things that can't be undone.
 - **Allow all:** if you're tired of saying yes, **Alt+A** or the button in a question lets the agent do everything in this session without asking, also what can't be undone. If an automation has started it, that's for all of its runs. The settings have a switch for all sessions. As long as it's on, the line below the prompt says so, and a click there changes it.
 - **Deleted files come back:** if an agent deletes or replaces a file that nobody has anywhere else, Sepulkit saves it for 14 days. Ask the agent to bring it back, or run `sepulkit saved`.
@@ -90,6 +91,7 @@ sepulkit new "Fix the tests"      # start a session, print the answer
 sepulkit prompt last "And now?"   # go on with it
 sepulkit list                     # also has the sessions of GitHub Copilot
 sepulkit web "What's new in Go?"  # search the web, or print a page as text
+sepulkit ask --attach a.ogg "…"   # ask a model about a recording, an image or a text
 sepulkit automation               # what starts by itself, and what has come of it
 sepulkit pair                     # let another device work with the sessions here
 sepulkit --on server list         # do the same with the sessions on another device
@@ -109,6 +111,7 @@ sepulkit --help
 - **Automations:** tell an agent what you want, such as "Look at the new issues every weekday at 9" or "Go on as soon as the build is through". It sets that up with `sepulkit automation`, and asks you first if it repeats. A command can look first, so nothing costs anything as long as there's nothing to do. Each has a limit for a day, 200 credits unless you change it. An agent with nothing to report doesn't disturb you.
 - **Servers and long jobs** go on in the background when an agent starts them, also after it's done or was stopped, and while Sepulkit changes to another version. The window and the phone show them above the prompt, with what they print and a button that stops them. `sepulkit running` lists those of all sessions, and with `--stop ID`, it ends one.
 - **Images:** `sepulkit show` names each one in a conversation, and `sepulkit image` saves it as a file.
+- **Files go along** with `--attach`, in `new`, `prompt` and `ask`. `ask` only answers one question: there's no session afterwards, and the model has no tools.
 - **Outputs:** `sepulkit output SESSION` prints everything that the last call has returned to the agent. With `--list`, it shows all calls and their IDs, and with an ID, it prints that one.
 - **The web:** `sepulkit web "What's new in Go?"` lists what GitHub's search finds, and `sepulkit web https://go.dev/blog` prints a page as Markdown. No sign-in, no cookie and nothing else about you goes to a site. Copilot Free doesn't have the search, and with other plans, you may have to [switch it on](https://github.com/settings/copilot/features) first.
 - **A browser for agents:** an agent can try out what it has built, or use a page for you. It clicks and types there, and shows you pictures. It takes your Chrome or Edge, but without a window and without anything of yours: no sign-in and no history. That needs [Node.js](https://nodejs.org) 20 or later, and the first time, it downloads [Playwright](https://playwright.dev) (4 MB). Just say "Try it out in a browser". If a site wants you to sign in, a window opens in which you do that yourself. The sign-in is gone when the agent's browser closes, unless you want to keep it. `sepulkit browser` shows what the agent can do there.

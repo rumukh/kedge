@@ -236,6 +236,8 @@ impl ModelProvider for ScriptedModel {
             max_request_bytes: None,
             efforts: efforts.iter().map(ToString::to_string).collect(),
             accepts_images: true,
+            // Only one of them, like among the real ones.
+            accepts_audio: id == "scripted-large",
             price_step,
             cache_minutes: Some(if forgets { 3 } else { 60 }),
             cache_minutes_from_start: None,
@@ -569,8 +571,9 @@ fn text_of(message: &Message) -> String {
         }
     };
     let texts = parts.iter().filter_map(|part| match part {
-        Part::Text(text) => Some(text.as_str()),
+        Part::Text(text) => Some(text.clone()),
         Part::Image { .. } => None,
+        Part::File { media_type, .. } => Some(format!("<{media_type}>")),
     });
     texts.collect::<Vec<_>>().join("\n")
 }

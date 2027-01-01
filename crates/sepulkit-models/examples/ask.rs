@@ -48,6 +48,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         history: vec![Arc::new(Message::User(prompt))],
         cache_key: "example".into(),
         max_output_tokens: None,
+        once: false,
         expected: Expected::default(),
     };
     let mut reply = models.reply(request, MakeWay::default()).await?;

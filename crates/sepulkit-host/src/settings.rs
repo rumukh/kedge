@@ -397,6 +397,8 @@ mod models {
         max_request_bytes: Option<u64>,
         efforts: Vec<String>,
         accepts_images: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        accepts_audio: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         price_step: Option<PriceStep>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -449,6 +451,7 @@ mod tests {
             max_request_bytes: Some(3),
             efforts: vec!["low".into()],
             accepts_images: true,
+            accepts_audio: true,
             price_step: Some(PriceStep {
                 tokens: 1,
                 input: 2.0,
@@ -497,6 +500,7 @@ mod tests {
             max_request_bytes: Some(3),
             efforts: vec!["low".into()],
             accepts_images: true,
+            accepts_audio: false,
             price_step,
             cache_minutes: Some(30),
             cache_minutes_from_start: Some(12 * 60),

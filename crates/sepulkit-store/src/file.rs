@@ -94,11 +94,11 @@ const IMPORT: &str = "import";
 pub(crate) struct SessionFile {
     db: Connection,
     /// The newest turn, which new records belong to.
-    turn: Option<NewestTurn>,
+    turn: Option<TurnRow>,
 }
 
 #[derive(Clone, Copy)]
-struct NewestTurn {
+struct TurnRow {
     number: i64,
     started: Timestamp,
     used: Used,
@@ -445,7 +445,7 @@ fn is_finished(db: &Connection) -> rusqlite::Result<bool> {
 
 fn append(
     db: &Connection,
-    turn: &mut Option<NewestTurn>,
+    turn: &mut Option<TurnRow>,
     entries: &[Entry],
 ) -> Result<(), StoreError> {
     let mut insert = db.prepare_cached(
@@ -453,12 +453,22 @@ fn append(
     )?;
     for Entry { at, record } in entries {
         if let Record::TurnStarted { .. } = record {
-            *turn = Some(NewestTurn {
+            *turn = Some(TurnRow {
                 number: turn.as_ref().map_or(1, |turn| turn.number + 1),
                 started: *at,
                 used: Used::default(),
             });
         }
+        // What a command of an earlier turn has used counts for that one.
+        let mut earlier = match record {
+            Record::Spent { turn: Some(id), .. } => {
+                let newest = turn.as_ref().map(|turn| turn.number);
+                let found = turn_row(db, "WHERE turns.id = ?1", [id.to_string()])?;
+                found.filter(|it| Some(it.number) != newest)
+            }
+            _ => None,
+        };
+        let mut turn = earlier.as_mut().or(turn.as_mut());
         let row = to_row(record).map_err(|error| StoreError::Disk(error.to_string()))?;
         let number = turn.as_ref().map(|turn| turn.number);
         let number = number.filter(|_| belongs_to_turn(record));
@@ -556,7 +566,7 @@ fn note_blobs(db: &Connection, record: &Record) -> rusqlite::Result<()> {
 
 fn note_turn(
     db: &Connection,
-    turn: &mut NewestTurn,
+    turn: &mut TurnRow,
     at: Timestamp,
     seq: i64,
     record: &Record,
@@ -573,6 +583,7 @@ fn note_turn(
         }
         Record::Replied { reply, .. } => reply.usage,
         Record::RequestFailed { usage, .. } => *usage,
+        Record::Spent { usage, .. } => Some(*usage),
         Record::StretchStarted(stretch) => stretch.summary,
         _ => None,
     };
@@ -607,11 +618,7 @@ fn note_turn(
 }
 
 /// It isn't a part of the turn, which may have ended long ago. But it has to count somewhere.
-fn note_kept(
-    db: &Connection,
-    turn: &mut NewestTurn,
-    usage: Option<&Usage>,
-) -> Result<(), StoreError> {
+fn note_kept(db: &Connection, turn: &mut TurnRow, usage: Option<&Usage>) -> Result<(), StoreError> {
     let Some(usage) = usage else { return Ok(()) };
     *turn.used.kept.get_or_insert_default() += *usage;
     db.prepare_cached("UPDATE turns SET usage = ?1 WHERE number = ?2")?
@@ -619,15 +626,24 @@ fn note_kept(
     Ok(())
 }
 
-fn newest_turn(db: &Connection) -> Result<Option<NewestTurn>, StoreError> {
+fn newest_turn(db: &Connection) -> Result<Option<TurnRow>, StoreError> {
+    turn_row(db, "ORDER BY turns.number DESC LIMIT 1", [])
+}
+
+/// `which` is the end of the query.
+fn turn_row(
+    db: &Connection,
+    which: &str,
+    params: impl rusqlite::Params,
+) -> Result<Option<TurnRow>, StoreError> {
+    let query = format!(
+        "SELECT turns.number, log.at, turns.usage FROM turns
+         JOIN log ON log.seq = turns.first {which}"
+    );
     let turn = db
-        .prepare_cached(
-            "SELECT turns.number, log.at, turns.usage FROM turns
-             JOIN log ON log.seq = turns.first
-             ORDER BY turns.number DESC LIMIT 1",
-        )?
-        .query_row([], |row| {
-            Ok(NewestTurn {
+        .prepare_cached(&query)?
+        .query_row(params, |row| {
+            Ok(TurnRow {
                 number: row.get(0)?,
                 started: timestamp(row, 1)?,
                 used: from_json(row, 2)?,

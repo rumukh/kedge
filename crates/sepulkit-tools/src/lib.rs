@@ -23,9 +23,11 @@ mod files;
 mod image;
 mod irreversible;
 mod keeping;
+pub mod media;
 pub mod pictures;
 mod process;
 mod read;
+mod recording;
 mod shell;
 #[cfg(test)]
 mod testing;

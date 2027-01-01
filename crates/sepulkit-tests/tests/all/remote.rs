@@ -19,6 +19,7 @@ use ahp_types::{
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use sepulkit_link::{
+    ask,
     choices::CHOOSE,
     client::{Event, Failure, NOT_WELCOME, Target},
     devices::{
@@ -400,7 +401,7 @@ async fn many_commands_in_a_row_all_get_through() {
 }
 
 /// Everything that somebody can ask a host for, except for what those who only watch may do.
-const FORBIDDEN: [&str; 38] = [
+const FORBIDDEN: [&str; 39] = [
     "createSession",
     "disposeSession",
     "resolveSessionConfig",
@@ -436,6 +437,7 @@ const FORBIDDEN: [&str; 38] = [
     versions::LOOK_FOR_UPDATE,
     versions::UPDATE,
     versions::WINDOW_WORKS,
+    ask::ASK,
     web::OPEN_PAGE,
     web::SEARCH_WEB,
     // Whatever comes next isn't allowed either, unless somebody says so.

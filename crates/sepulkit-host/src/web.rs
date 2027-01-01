@@ -40,7 +40,7 @@ pub struct Asker {
 }
 
 impl Asker {
-    async fn wait_for<T>(
+    pub async fn wait_for<T>(
         &self,
         host: &Host,
         work: impl Future<Output = Result<T, Fault>>,

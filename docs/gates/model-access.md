@@ -90,6 +90,17 @@ Tested in December 2026, for prompts that [steer](../design.md#agent-loop). The 
 - **The end of a reply** came at most 0.24 seconds after its last piece, and the next piece at most 0.03 seconds after the one before.
 - **OpenAI's `response.steer`** doesn't work. Copilot refuses it.
 
+## Recordings
+
+Tried in January 2027 with one small request for each line. Whatever a server refuses costs nothing.
+
+- **Of Copilot's models, only GPT-6.3 Astra can hear.** To the same request, GPT-5.6 to 6.2 and MAI say `Audio input is not supported by this model.` or `Audio input is not available.` Claude and Gemini don't know such a part, and Grok's provider refuses it. The model list says nothing about it.
+- **The part is `{"type": "input_audio", "audio_url": "data:audio/ogg;base64,…"}`** of `/responses`. It also works in a `function_call_output`, so what a tool returns needs no message of its own.
+- **These formats work:** WAV, also with 24 bits, as floating point or with 16 channels, Ogg with Vorbis or Opus, MP3, M4A and WebM. FLAC, AIFF and bare AAC don't. With the wrong type, or only half of a file, it's `We couldn't read the audio input.`
+- **50 ms are enough, 10 ms aren't.** For one recording, OpenAI's documentation allows 20 minutes, and for all in one request about 23. Nobody has tried that here.
+- **A second has 20 tokens,** so a minute costs about a credit with this model.
+- **The whole request may have 32 MiB,** as with every other content. 33.5 MB still work with Claude, GPT, Grok and MAI, and 33.6 MB don't. For Gemini, that's 5.2 and 5.3 MB. All of them say 413.
+
 ## Prompt caching
 
 It works on our own requests from the second call on:
@@ -213,7 +224,7 @@ The runtime's licence would allow shipping unmodified copies inside another appl
 - Completing a sign-in with a separate folder, and refusing to save the token as plain text.
 - Linux with a desktop and a keyring.
 - Accounts on GitHub Enterprise Cloud with data residency, and Microsoft Entra sign-in.
-- macOS, images and conversations beyond 105,000 tokens.
+- macOS, and conversations beyond 105,000 tokens.
 
 ## How to reproduce
 

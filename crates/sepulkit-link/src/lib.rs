@@ -1,5 +1,6 @@
 //! How Sepulkit programs on one machine find each other and talk.
 //!
+//! - [`ask`]: a single question for a model, without a session.
 //! - [`attention`]: what needs the user, for a phone in a pocket.
 //! - [`automations`]: prompts that start by themselves.
 //! - [`place`]: the folder of a host, and the name of its pipe.
@@ -27,6 +28,7 @@
 //!
 //! Host and clients speak AHP 1.1. On the pipe, every message is one line of JSON.
 
+pub mod ask;
 pub mod attention;
 pub mod automations;
 pub mod changes;
