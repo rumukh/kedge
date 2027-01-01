@@ -18,7 +18,8 @@ use crate::{
 };
 
 const LINE: [&str; 3] = ["1 file changed", "+1 −1", "rustfmt --check main.rs passed"];
-const FILE: [&str; 2] = ["main.rs", "+1 −1"];
+/// The first line has both, too, but not next to each other.
+const FILE: [&str; 1] = ["main.rs +1 −1"];
 
 pub fn a_turn_ends_with_what_it_has_changed() {
     let rig = Rig::new();
