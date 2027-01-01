@@ -158,7 +158,15 @@ fn another_server_may_mind_what_is_old() {
 /// Before the first one has said that, the user has chosen another model. That one gets its chance.
 #[test]
 fn what_a_model_rejects_says_nothing_about_the_next_one() {
-    for kind in [ModelErrorKind::Rejected, ModelErrorKind::NoModel] {
+    for kind in [
+        ModelErrorKind::Rejected,
+        ModelErrorKind::NotAllowed,
+        ModelErrorKind::NoModel,
+        ModelErrorKind::TooManyBytes,
+        ModelErrorKind::InputTooLong,
+        ModelErrorKind::Unavailable,
+        ModelErrorKind::Protocol,
+    ] {
         let mut rig = Rig::new();
         rig.send(say(1, "Look.", Delivery::Queue)).unwrap();
         rig.step("{}", with("new", vec![image("01")]));

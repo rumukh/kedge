@@ -743,11 +743,12 @@ impl State {
                 usage,
                 bytes,
                 without_files,
+                of_another: false,
             } => {
                 let size = context::size(self);
                 let may_mind_way = self.may_mind_way();
                 let has_content = bytes::has_content(self);
-                let refuses_again = self.refused().is_some() && !self.asks_another();
+                let refuses_again = self.refused().is_some();
                 let trouble = &mut self.carried.trouble;
                 trouble.failures += 1;
                 trouble.wait = retry_at.map(|until| Wait { since: at, until });
@@ -772,11 +773,11 @@ impl State {
                     // It may only be about what the model has thought last.
                     FailureKind::Rejected if may_mind_way => lose_originals(&mut self.history),
                     FailureKind::Rejected if refuses_again => trouble.repair = true,
-                    // Another model comes next, and it may have nothing against it.
                     _ => {}
                 }
                 self.carried.usage += usage.unwrap_or_default();
             }
+            Record::RequestFailed { .. } => {}
 
             Record::ApprovalWanted {
                 call,
@@ -1246,7 +1247,7 @@ impl State {
 
     /// Whether the last request had an image or a recording that the server of its model has never taken.
     pub fn may_mind_files(&self) -> bool {
-        !self.asks_another() && self.new_files().next().is_some()
+        self.new_files().next().is_some()
     }
 
     fn lose_new_files(&mut self) {
@@ -1267,12 +1268,6 @@ impl State {
         new.filter_map(move |(place, message)| {
             Some((place, context::without_files(message, model)?))
         })
-    }
-
-    /// Whether the user has chosen another model since the last request.
-    pub fn asks_another(&self) -> bool {
-        let chosen = &self.carried.model.model;
-        self.whom.last().is_some_and(|asked| asked.model != *chosen)
     }
 
     /// Whether the model would get its own words last. No server accepts that.

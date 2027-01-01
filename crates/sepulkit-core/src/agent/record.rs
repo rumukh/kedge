@@ -135,6 +135,10 @@ pub enum Record {
         /// [fresh stretch](StretchReason::Repair) after this.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         without_files: bool,
+        /// The user had already chosen another model, which comes next. So this says nothing about the next
+        /// request.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        of_another: bool,
     },
 
     ApprovalWanted {

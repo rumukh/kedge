@@ -191,6 +191,7 @@ pub struct Counts {
     pub thoughts_told: usize,
     /// Requests that were rejected, maybe because of an image or a recording.
     pub without_files: usize,
+    pub of_another: usize,
     /// How often a command has asked a model something itself.
     pub spent: usize,
     /// Some of them when no turn was running any more.
@@ -280,6 +281,7 @@ impl Counts {
         self.in_a_row += more.in_a_row;
         self.thoughts_told += more.thoughts_told;
         self.without_files += more.without_files;
+        self.of_another += more.of_another;
         self.spent += more.spent;
         self.spent_later += more.spent_later;
         self.spent_beside += more.spent_beside;
@@ -590,17 +592,22 @@ impl Checks {
                 failure,
                 bytes,
                 without_files,
+                of_another,
                 ..
             } => {
                 self.writing = None;
                 self.counts.failed_requests += 1;
                 let is_too_large = failure.kind == FailureKind::TooManyBytes;
-                assert_eq!(is_too_large, bytes.is_some());
+                assert_eq!(is_too_large && !of_another, bytes.is_some());
                 if let Some(bytes) = bytes {
                     self.counts.too_large += 1;
                     self.refused_bytes.get_or_insert(*bytes);
                 }
-                if *without_files {
+                if *of_another {
+                    let is_rejected = failure.kind == FailureKind::Rejected;
+                    self.suspected.take_if(|_| is_rejected);
+                    self.counts.of_another += 1;
+                } else if *without_files {
                     assert_eq!(failure.kind, FailureKind::Rejected);
                     self.counts.without_files += 1;
                     self.lose_files();

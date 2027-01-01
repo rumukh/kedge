@@ -1210,6 +1210,7 @@ impl Agent {
                 usage,
                 bytes: None,
                 without_files: false,
+                of_another: false,
             },
         );
         if usage.is_some() {
@@ -1240,6 +1241,7 @@ impl Agent {
                 usage,
                 bytes: None,
                 without_files: false,
+                of_another: false,
             },
         );
         if usage.is_some() {
@@ -1264,6 +1266,7 @@ impl Agent {
                 usage: None,
                 bytes: None,
                 without_files: true,
+                of_another: false,
             },
         );
         self.note(fx, turn, text, NoteReason::WentOut);
@@ -1328,11 +1331,20 @@ impl Agent {
         let trouble = &self.state.carried.trouble;
         let is_too_long = error.kind == ModelErrorKind::InputTooLong;
         let is_too_large = error.kind == ModelErrorKind::TooManyBytes;
-        // The user has chosen another one in the meantime, and that one may have nothing against it. The state
-        // can't say that: it doesn't know who was only told what to summarise.
-        let may_be_better = asking.model != self.state.carried.model.model
-            && (is_rejected || error.kind == ModelErrorKind::NoModel);
-        if error.kind.is_temporary() && trouble.failures < self.setup.limits.retries {
+        let of_another = asking.model != self.state.carried.model.model;
+        if of_another && error.kind != ModelErrorKind::SignInNeeded {
+            self.save(
+                fx,
+                Record::RequestFailed {
+                    failure: error.into(),
+                    retry_at: None,
+                    usage: None,
+                    bytes: None,
+                    without_files: false,
+                    of_another,
+                },
+            );
+        } else if error.kind.is_temporary() && trouble.failures < self.setup.limits.retries {
             let at = fx.now + self.pause(self.state.carried.trouble.failures, error.retry_after);
             let failure = Failure::from(error);
             self.save(
@@ -1343,6 +1355,7 @@ impl Agent {
                     usage: None,
                     bytes: None,
                     without_files: false,
+                    of_another: false,
                 },
             );
             fx.events.push(Event::Retrying { turn, failure, at });
@@ -1354,7 +1367,6 @@ impl Agent {
             self.try_without_files(fx, turn, error.into());
         } else if (is_too_long || is_too_large)
             && trouble.too_long.max(trouble.too_large) < MOST_SQUEEZES
-            || may_be_better
         {
             let size_of = &*self.live.sizes.0;
             let bytes = is_too_large.then(|| bytes::of_request(&self.state, size_of));
@@ -1366,6 +1378,7 @@ impl Agent {
                     usage: None,
                     bytes,
                     without_files: false,
+                    of_another: false,
                 },
             );
         } else {
