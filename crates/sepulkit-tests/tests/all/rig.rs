@@ -481,9 +481,18 @@ impl Rig {
     /// to notice first, so this waits for that.
     pub fn kill_host(&self) {
         let mut host = self.host().take().expect("a host");
+        // If this one was slow, a client has already started another one, and that one is at work. Nobody can look for
+        // it afterwards, because then a client may have started the next one.
+        let mut started = self.started.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut others = started.take(&self.place.folder);
+        others.retain(|(number, _)| *number != host.id());
         host.kill().unwrap();
         host.wait().unwrap();
         hosts::tidy_up_after(&host);
+        for (number, start) in others {
+            hosts::kill(number, Some(start), HOST.as_ref());
+        }
+        drop(started);
         let ledger = self.ledger_file();
         wait_until("the end of its commands", || !ledger::is_any_alive(&ledger));
     }
