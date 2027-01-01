@@ -361,7 +361,7 @@ So Sepulkit counts bytes, too. Before a request gets to 90% of what its server t
 - **Nobody has to try it out.** The size of each image comes from the disk, and the finished request is checked once more before it's sent. If a server takes less than that, the session remembers how much was too much for this family of models.
 - **The same holds for everything that's sent in this way,** whatever kind of content it is.
 
-**New images are as small as they can be.** If a file has more than 500 KB, Sepulkit also makes a JPEG of it and takes the smaller one. A drawn scene of 1600 × 900 pixels then has 350 KB, and not 3.6 MB. Text and plain areas are smaller as a PNG, so they stay one, and so does everything that's transparent. In a try with text of 9 to 12 pixels on a busy background, GPT-6 Luna misread 3 of 112 words in the PNG, 4 or 5 in a JPEG with quality 90, and 8 or 9 with 85. That's why it's 90. For Claude, even 75 made no difference. Images that are in a conversation already never change.
+**New images are as small as they can be.** If a file has more than 500 KB, Sepulkit also makes a JPEG of it, and takes that if it saves at least a quarter. A drawn scene of 1600 × 900 pixels then has 350 KB, and not 3.6 MB. Text and plain areas are smaller as a PNG, so they stay one, and so does everything that's transparent. In a try with text of 9 to 12 pixels on a busy background, GPT-6 Luna misread 3 of 112 words in the PNG, 4 or 5 in a JPEG with quality 90, and 8 or 9 with 85. That's why it's 90. For Claude, even 75 made no difference. Images that are in a conversation already never change.
 
 ### What the user has said
 
