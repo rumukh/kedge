@@ -741,9 +741,21 @@ mod tests {
                 let now = numbers(folder);
                 assert_eq!(now, [now[0]; 3], "round {round}: {left:?}, {notes:?}");
                 assert!(names(&plans).is_empty());
-                // Where a draft has a name from the beginning, one from before the plan can stay behind.
+                // Where a draft has a name from the beginning, one from before the plan can stay behind. On Windows,
+                // that's only so while it's still empty.
+                let mut left = names(folder);
+                left.retain(|name| {
+                    let draft = folder.join(name);
+                    let is_empty =
+                        name.starts_with('.') && fs::metadata(&draft).unwrap().len() == 0;
+                    let may_stay = cfg!(windows) && is_empty;
+                    if may_stay {
+                        fs::remove_file(draft).unwrap();
+                    }
+                    !may_stay
+                });
                 if cfg!(not(target_os = "macos")) {
-                    assert_eq!(names(folder), ["a", "b", "c", "plans"]);
+                    assert_eq!(left, ["a", "b", "c", "plans"]);
                 }
             }
             assert!(halves > 0, "nobody was killed in between");
