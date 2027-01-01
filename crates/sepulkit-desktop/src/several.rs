@@ -1,0 +1,545 @@
+//! Several sessions at once: which ones the user has selected in the list, and what they should know before something
+//! happens to all of them.
+//!
+//! An agent can start many others, for example one for each test. Nobody wants to delete those one by one, and nobody
+//! wants to find out later what went along.
+
+use std::collections::HashSet;
+
+use jiff::Timestamp;
+use sepulkit_transcript::{safe, words::count};
+
+use crate::{
+    automations::lost_with,
+    host::Host,
+    key::SessionKey,
+    sessions::{Entry, Row, State},
+};
+
+/// How much of a title is in a question, in characters.
+const LONGEST_TITLE: usize = 120;
+
+/// What the user has selected.
+#[derive(Clone, Debug, Default)]
+pub struct Several {
+    all: HashSet<SessionKey>,
+    /// The row that they were at last. The keys go on from there, and so does a range.
+    at: Option<Mark>,
+}
+
+/// Which row of the list it is, also after others have come or gone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Session(SessionKey),
+    /// One in which somebody has said what the user is looking for. It can have a row for its title, too.
+    Talk(SessionKey),
+    /// The row of several, by its key.
+    Shared(String),
+}
+
+/// How much of what a row stands for is selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Share {
+    Nothing,
+    Some,
+    All,
+}
+
+impl Mark {
+    /// `None` for a row that isn't about a session.
+    pub fn of(row: &Row) -> Option<Self> {
+        match row {
+            Row::Session(member) | Row::Run(member) => Some(Self::Session(member.key.clone())),
+            Row::Talk(key, _) => Some(Self::Talk(key.clone())),
+            Row::Runs(runs) => Some(Self::Shared(runs.key.clone())),
+            Row::Lost(lost) => Some(Self::Shared(lost.key.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// The sessions that a row stands for. If it's closed, that's also everything in there.
+fn stands_for(row: &Row) -> Vec<&SessionKey> {
+    match row {
+        Row::Session(member) | Row::Run(member) => {
+            [&member.key].into_iter().chain(member.hidden()).collect()
+        }
+        Row::Talk(key, _) => vec![key],
+        Row::Runs(runs) => runs.all.iter().chain(&runs.below).collect(),
+        Row::Lost(lost) => lost.all.iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+impl Several {
+    pub fn share_of(&self, row: &Row) -> Share {
+        let all = stands_for(row);
+        let selected = all.iter().filter(|key| self.all.contains(**key)).count();
+        match selected {
+            0 => Share::Nothing,
+            _ if selected == all.len() => Share::All,
+            _ => Share::Some,
+        }
+    }
+
+    /// Where the user was last.
+    pub fn at(&self, rows: &[Row]) -> Option<usize> {
+        let at = self.at.as_ref()?;
+        rows.iter()
+            .position(|row| Mark::of(row).as_ref() == Some(at))
+    }
+
+    /// Changes nothing about what's selected.
+    pub fn go_to(&mut self, row: &Row) {
+        self.at = Mark::of(row).or(self.at.take());
+    }
+
+    /// Selects what a row stands for, or nothing of it any more if all of it was selected.
+    pub fn toggle(&mut self, row: &Row) {
+        let all = stands_for(row);
+        match self.share_of(row) {
+            Share::All => all.into_iter().for_each(|key| _ = self.all.remove(key)),
+            Share::Nothing | Share::Some => self.all.extend(all.into_iter().cloned()),
+        }
+        self.go_to(row);
+    }
+
+    /// Also selects this row and every one between the last one and this.
+    pub fn extend_to(&mut self, rows: &[Row], to: usize) {
+        let from = self.at(rows).unwrap_or(to);
+        self.select_all(&rows[from.min(to)..=from.max(to)]);
+        self.go_to(&rows[to]);
+    }
+
+    pub fn select_all(&mut self, rows: &[Row]) {
+        let all = rows.iter().flat_map(stands_for);
+        self.all.extend(all.cloned());
+    }
+
+    /// From top to bottom. What has no row any more comes last, for example because its group is closed by now.
+    pub fn in_order(&self, rows: &[Row]) -> Vec<SessionKey> {
+        let mut rest = self.all.clone();
+        let shown = rows.iter().flat_map(stands_for);
+        let mut all: Vec<_> = shown.filter(|key| rest.remove(*key)).cloned().collect();
+        let mut rest: Vec<_> = rest.into_iter().collect();
+        rest.sort();
+        all.extend(rest);
+        all
+    }
+}
+
+/// What should happen to sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    Delete,
+    Archive,
+    TakeBack,
+}
+
+/// What the user should know before that, and what they can choose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    pub title: String,
+    pub text: String,
+    /// What it's about, unless the title says it already.
+    pub all: Vec<(State, String)>,
+    pub yes: String,
+    /// It's about a session and everything below it, and the user can also leave those alone.
+    pub can_spare: bool,
+}
+
+/// What they choose for that.
+pub const ONLY_THIS: &str = "Only this one";
+
+/// A session, and the host that it's on.
+pub type Known<'a> = (&'a Host, &'a Entry);
+
+/// The ones below a session to which the same can happen.
+pub fn below<'a>(host: &'a Host, session: &str, fate: Fate) -> Vec<&'a Entry> {
+    let mut below = host.sessions.below(session);
+    below.retain(|entry| match fate {
+        Fate::Delete => true,
+        Fate::Archive => !entry.is_archived,
+        Fate::TakeBack => entry.is_archived,
+    });
+    below
+}
+
+impl Question {
+    /// `all` are the sessions, and there has to be one. `is_family` says that the user has chosen the first one, and
+    /// that the others are below it.
+    pub fn new(fate: Fate, all: &[Known], is_family: bool, now: Timestamp) -> Self {
+        let (host, first) = all[0];
+        let is_together = all.iter().all(|(other, _)| other.id == host.id);
+        let on = if is_together {
+            host.on()
+        } else {
+            String::new()
+        };
+        let name = format!("“{}”", safe::short(first.title.trim(), LONGEST_TITLE));
+        let what = match all.len() {
+            1 => name,
+            2 if is_family => format!("{name} and the session below it"),
+            number if is_family => format!("{name} and the {} sessions below it", number - 1),
+            number => count(number, "session", "sessions"),
+        };
+        let (verb, from) = match fate {
+            Fate::Delete => ("Delete", ""),
+            Fate::Archive => ("Archive", ""),
+            Fate::TakeBack => ("Take back", " from the archive"),
+        };
+        let line = |(host, entry): &Known| {
+            let title = safe::short(entry.title.trim(), LONGEST_TITLE);
+            let place = host.place().filter(|_| !is_together);
+            let title = place.map_or_else(|| title.to_string(), |it| format!("{title} ({it})"));
+            (entry.state, title)
+        };
+        Self {
+            title: format!("{verb} {what}{on}{from}?"),
+            text: match fate {
+                Fate::Delete => before_deleting(all, now),
+                Fate::Archive => before_archiving(all),
+                Fate::TakeBack if all.len() == 1 => "It'll be in the list again.".to_owned(),
+                Fate::TakeBack => "They'll be in the list again.".to_owned(),
+            },
+            all: match all.len() {
+                1 => Vec::new(),
+                _ => all.iter().map(line).collect(),
+            },
+            yes: match all.len() {
+                1 => verb.to_owned(),
+                2 => format!("{verb} both"),
+                number => format!("{verb} all {number}"),
+            },
+            can_spare: is_family && all.len() > 1,
+        }
+    }
+}
+
+/// So many of them are like this.
+fn so_many(number: usize, all: usize, one: &str, many: &str) -> String {
+    match (number, all) {
+        (_, 1) => format!("It's {one}"),
+        (1, _) => format!("One of them is {one}"),
+        _ => format!("{number} of them are {many}"),
+    }
+}
+
+fn before_deleting(all: &[Known], now: Timestamp) -> String {
+    let number = |is_so: fn(&Entry) -> bool| all.iter().filter(|(_, it)| is_so(it)).count();
+    let mut text = Vec::new();
+    // What's only there because another program has recorded it isn't gone.
+    let copies = number(|entry| entry.import.as_ref().is_some_and(|it| !it.continued));
+    let is_mixed = copies > 0 && copies < all.len();
+    let gone = match (all.len() - copies, all.len()) {
+        (0, _) => None,
+        (_, 1) if all[0].1.import.is_some() => Some(
+            "What came from GitHub Copilot stays there. Everything since then will be gone for good. \
+             Files that the agent has changed stay as they are."
+                .to_owned(),
+        ),
+        (_, 1) => Some(
+            "The conversation will be gone for good. Files that the agent has changed stay as they \
+             are."
+                .to_owned(),
+        ),
+        (gone, _) => {
+            let whose = match gone {
+                _ if !is_mixed => "Their conversations".to_owned(),
+                1 => "One of their conversations".to_owned(),
+                gone => format!("{gone} of their conversations"),
+            };
+            Some(format!(
+                "{whose} will be gone for good. Files that the agents have changed stay as they are."
+            ))
+        }
+    };
+    text.extend(gone);
+    let copies = match (copies, all.len()) {
+        (0, _) => None,
+        (_, 1) => Some(("It's", "stays", "it")),
+        (1, _) => Some(("The other one is", "stays", "it")),
+        _ if is_mixed => Some(("The others are", "stay", "them")),
+        _ => Some(("They're", "stay", "them")),
+    };
+    text.extend(copies.map(|(they_are, stay, them)| {
+        format!(
+            "{they_are} from GitHub Copilot and {stay} there, but Sepulkit doesn't show {them} any more."
+        )
+    }));
+    let busy = number(|entry| entry.is_busy() || entry.has_running);
+    if busy > 0 {
+        let like = ("still at work, and stops", "still at work, and stop");
+        let busy = so_many(busy, all.len(), like.0, like.1);
+        text.push(format!("{busy} for that."));
+    }
+    // Nobody sees those in the list.
+    let archived = number(|entry| entry.is_archived);
+    if archived > 0 && archived < all.len() {
+        let like = "in the archive.";
+        text.push(so_many(archived, all.len(), like, like));
+    }
+    let sessions = all.iter().map(|(host, it)| (*host, &*it.key.session));
+    text.extend(lost_with(&sessions.collect::<Vec<_>>(), now));
+    text.join("\n\n")
+}
+
+fn before_archiving(all: &[Known]) -> String {
+    let them = if all.len() == 1 { "it" } else { "them" };
+    let text = format!("You'll find {them} in the archive, and can take {them} back from there.");
+    let busy = all.iter().filter(|(_, entry)| entry.is_busy()).count();
+    let until = match busy {
+        0 => return text,
+        1 => "it's done",
+        _ => "they're done",
+    };
+    let like = (
+        "still at work, and only disappears",
+        "still at work, and only disappear",
+    );
+    let busy = so_many(busy, all.len(), like.0, like.1);
+    format!("{text} {busy} from the list once {until}.")
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::{
+        host::Device,
+        key::HostId,
+        link::{Link, Update},
+        sessions::{Background, Below, Member, Runs},
+    };
+
+    const QUIET: u32 = 1 | 32;
+    const WORKS: u32 = 8 | 32;
+    const ARCHIVED: u32 = QUIET | 64;
+
+    fn key(id: &str) -> SessionKey {
+        SessionKey::new(&HostId::here(), &format!("ahp-session:/{id}"))
+    }
+
+    fn keys(ids: &str) -> Vec<SessionKey> {
+        ids.split_whitespace().map(key).collect()
+    }
+
+    fn row(id: &str) -> Row {
+        Row::Session(Member::new(key(id)))
+    }
+
+    fn family(id: &str, below: &str, is_open: bool) -> Row {
+        let all = keys(below);
+        Row::Session(Member {
+            below: Some(Below { all, is_open }),
+            ..Member::new(key(id))
+        })
+    }
+
+    fn selected(several: &Several, rows: &[Row]) -> String {
+        let all = several.in_order(rows);
+        let ids: Vec<&str> = all.iter().map(SessionKey::id).collect();
+        ids.join(" ")
+    }
+
+    #[test]
+    fn a_closed_row_stands_for_everything_below_it() {
+        let closed = [family("a", "b c", false), row("d")];
+        let open = [family("a", "b c", true), row("b"), row("c"), row("d")];
+        let mut several = Several::default();
+        several.toggle(&closed[0]);
+        assert_eq!(selected(&several, &closed), "a b c");
+        // What the user sees, they decide about one by one.
+        several.toggle(&open[0]);
+        assert_eq!(selected(&several, &open), "b c");
+        several.toggle(&open[2]);
+        assert_eq!(several.share_of(&closed[0]), Share::Some);
+        several.toggle(&closed[0]);
+        assert_eq!(several.share_of(&closed[0]), Share::All);
+        several.toggle(&closed[0]);
+        assert_eq!(several.share_of(&closed[0]), Share::Nothing);
+        several.select_all(&closed);
+        assert_eq!(selected(&several, &open), "a b c d");
+        // The group of `d` is closed by now, and it's selected all the same.
+        assert_eq!(selected(&several, &open[1..3]), "b c a d");
+    }
+
+    #[test]
+    fn a_range_goes_from_the_last_row_to_this_one() {
+        let runs = Runs {
+            key: "runs".into(),
+            first: key("x"),
+            all: keys("x y z"),
+            below: keys("below"),
+            new: 0,
+            background: Background::Nothing,
+            is_open: true,
+        };
+        let more = Row::More {
+            key: "p".into(),
+            count: 3,
+        };
+        let run = |id| Row::Run(Member::new(key(id)));
+        let rows = [
+            row("a"),
+            Row::Runs(runs),
+            run("x"),
+            run("y"),
+            run("z"),
+            more,
+            row("b"),
+            row("c"),
+        ];
+        let mut several = Several::default();
+        // The row of all runs begins with the same session, but it isn't meant.
+        several.toggle(&rows[2]);
+        several.extend_to(&rows, 3);
+        assert_eq!(selected(&several, &rows), "x y");
+        several.go_to(&rows[7]);
+        several.extend_to(&rows, 4);
+        assert_eq!(selected(&several, &rows), "x y z b c");
+        assert_eq!(several.at(&rows), Some(4));
+        several.toggle(&rows[1]);
+        assert_eq!(selected(&several, &rows), "x y z below b c");
+        // The row that it was about is gone.
+        let others = [row("d"), row("e")];
+        assert_eq!(several.at(&others), None);
+        several.extend_to(&others, 1);
+        assert_eq!(selected(&several, &others), "e b below c x y z");
+    }
+
+    /// A session called `a` has the title `A`. `own` is what Sepulkit adds to what others know about it.
+    fn session(id: &str, status: u32, own: &Value) -> Value {
+        json!({
+            "resource": format!("ahp-session:/{id}"), "title": id.to_uppercase(), "status": status,
+            "provider": "sepulkit", "createdAt": "2027-01-01T08:00:00Z",
+            "modifiedAt": "2027-01-01T08:04:00Z", "_meta": { "sepulkit": own },
+        })
+    }
+
+    /// What it says before something happens to all sessions of these hosts.
+    fn question(fate: Fate, hosts: &[Host], is_family: bool) -> Question {
+        let all = hosts.iter().flat_map(|host| {
+            let mut all: Vec<&Entry> = host.sessions.iter().collect();
+            all.sort_by_key(|entry| entry.key.clone());
+            all.into_iter().map(move |entry| (host, entry))
+        });
+        let all: Vec<Known> = all.collect();
+        Question::new(
+            fate,
+            &all,
+            is_family,
+            "2027-01-02T08:00:00Z".parse().unwrap(),
+        )
+    }
+
+    fn with(mut host: Host, sessions: &[Value]) -> Host {
+        let sessions = serde_json::from_value(json!(sessions)).unwrap();
+        host.take(Update::Sessions(sessions));
+        host
+    }
+
+    fn here(sessions: &[Value]) -> Host {
+        with(Host::new(HostId::here(), Link::to_nowhere()), sessions)
+    }
+
+    #[test]
+    fn the_user_knows_what_goes_with_a_session() {
+        let own = json!({});
+        let all = ["a", "b", "c"].map(|id| session(id, QUIET, &own));
+        let ask = |number: usize, is_family| {
+            let question = question(Fate::Delete, &[here(&all[..number])], is_family);
+            let all: Vec<_> = question.all.into_iter().map(|(_, title)| title).collect();
+            (
+                question.title,
+                question.yes,
+                question.can_spare,
+                all.join(" "),
+            )
+        };
+        let is = |title: &str, yes: &str, can_spare, all: &str| {
+            (title.to_owned(), yes.to_owned(), can_spare, all.to_owned())
+        };
+        assert_eq!(ask(1, true), is("Delete “A”?", "Delete", false, ""));
+        let family = is(
+            "Delete “A” and the session below it?",
+            "Delete both",
+            true,
+            "A B",
+        );
+        assert_eq!(ask(2, true), family);
+        let title = "Delete “A” and the 2 sessions below it?";
+        assert_eq!(ask(3, true), is(title, "Delete all 3", true, "A B C"));
+        let several = is("Delete 3 sessions?", "Delete all 3", false, "A B C");
+        assert_eq!(ask(3, false), several);
+
+        let server = Device {
+            name: "server".into(),
+            ..Device::unknown()
+        };
+        let there = Host::there(HostId::nobody(), Link::to_nowhere(), server);
+        let there = with(there, &all[1..]);
+        let on_one = question(Fate::Archive, std::slice::from_ref(&there), false);
+        assert_eq!(on_one.title, "Archive 2 sessions on server?");
+        // If they're on several devices, each says where it is.
+        let on_both = question(Fate::TakeBack, &[here(&all[..1]), there], false);
+        assert_eq!(on_both.title, "Take back 3 sessions from the archive?");
+        let titles: Vec<&str> = on_both.all.iter().map(|(_, title)| &**title).collect();
+        assert_eq!(titles, ["A", "B (server)", "C (server)"]);
+    }
+
+    #[test]
+    fn the_user_knows_what_is_gone_for_good() {
+        let own = json!({});
+        let copilot = |continued: bool| json!({ "import": { "from": "copilot", "client": "cli", "continued": continued } });
+        let (copy, continued) = (copilot(false), copilot(true));
+        let say = |fate, sessions: &[(u32, &Value)]| {
+            let all = sessions.iter().zip(["a", "b", "c", "d"]);
+            let all = all.map(|((status, own), id)| session(id, *status, own));
+            let text = question(fate, &[here(&all.collect::<Vec<_>>())], false).text;
+            text.split("\n\n").map(str::to_owned).collect::<Vec<_>>()
+        };
+        let delete = |sessions: &[(u32, &Value)]| say(Fate::Delete, sessions);
+        let gone = "will be gone for good. Files that the agent has changed stay as they are.";
+        let all_gone =
+            "will be gone for good. Files that the agents have changed stay as they are.";
+        assert_eq!(
+            delete(&[(WORKS, &own)]),
+            [
+                &*format!("The conversation {gone}"),
+                "It's still at work, and stops for that."
+            ]
+        );
+        assert_eq!(
+            delete(&[(ARCHIVED, &copy)]),
+            ["It's from GitHub Copilot and stays there, but Sepulkit doesn't show it any more."]
+        );
+        let came = "What came from GitHub Copilot stays there. Everything since then";
+        assert_eq!(delete(&[(QUIET, &continued)]), [format!("{came} {gone}")]);
+        assert_eq!(
+            delete(&[(QUIET, &copy), (QUIET, &copy)]),
+            [
+                "They're from GitHub Copilot and stay there, but Sepulkit doesn't show them any more."
+            ]
+        );
+        let all = [(WORKS, &own), (ARCHIVED, &continued), (ARCHIVED, &copy)];
+        assert_eq!(
+            delete(&all),
+            [
+                &*format!("2 of their conversations {all_gone}"),
+                "The other one is from GitHub Copilot and stays there, but Sepulkit doesn't show it any \
+                 more.",
+                "One of them is still at work, and stops for that.",
+                "2 of them are in the archive.",
+            ]
+        );
+        assert_eq!(
+            say(Fate::Archive, &[(WORKS, &own), (QUIET, &own)]),
+            [
+                "You'll find them in the archive, and can take them back from there. One of them is still \
+              at work, and only disappears from the list once it's done."
+            ]
+        );
+    }
+}

@@ -20,7 +20,9 @@ use sepulkit_desktop::{
     link::{Connection, Link, Update},
     settings::{Appearance, Settings},
     store::Loaded,
-    view::{self, automations::Change, frame::Frame, hosts::Hosts, look::Fonts, next::Here},
+    view::{
+        self, automations::Change, commands, frame::Frame, hosts::Hosts, look::Fonts, next::Here,
+    },
 };
 use sepulkit_link::{
     devices::Rights,
@@ -125,6 +127,53 @@ fn finished_with(details: Value) -> Vec<Update> {
             world::chat(&world::conversation()),
         ],
     )
+}
+
+fn families() -> Vec<Update> {
+    with(
+        vec![
+            world::connected(),
+            world::about(world::signed_in()),
+            world::models(),
+            world::families(),
+        ],
+        [
+            world::session("Drafts survive a crash", world::details(true, 82_400)),
+            world::chat(&world::conversation()),
+        ],
+    )
+}
+
+/// The user looks at what's below these sessions, and at what's left over from others.
+fn open_families(open: &[&str], frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
+    self::open(frame, window, cx);
+    let list = frame.list().clone();
+    list.update(cx, |list, _| {
+        let keys = open.iter().map(|id| format!("ahp-session:/{id}"));
+        let keys = keys.map(|uri| SessionKey::new(&HostId::here(), &uri));
+        list.wish.open.extend(keys);
+        let lost = "here file:///C:/work/website lost";
+        list.wish.open_runs.insert(lost.into());
+    });
+}
+
+fn select_in_families(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
+    open_families(&["60", "62"], frame, window, cx);
+    let list = frame.list().clone();
+    list.update(cx, |list, cx| list.select_from_here(window, cx));
+}
+
+fn delete_family(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
+    self::open(frame, window, cx);
+    let hearing = SessionKey::new(&HostId::here(), "ahp-session:/70");
+    frame.open(hearing, window, cx);
+    cx.spawn_in(window, async move |_, cx| {
+        let _ = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_action(Box::new(commands::Delete), cx);
+        });
+    })
+    .detach();
 }
 
 /// Turns that say what they've changed.
@@ -279,6 +328,11 @@ fn versions(runtime: &Runtime) -> (TempDir, Here) {
     };
     (folder, here)
 }
+
+/// Two below the first session, and the ones that are left over.
+const SELECT_SEVERAL: &[&str] = &["up", "space", "up", "up", "space", "shift-up"];
+
+const DELETE_SEVERAL: &[&str] = &["up", "space", "up", "up", "space", "delete"];
 
 const SCENES: &[Scene] = &[
     Scene {
@@ -918,6 +972,46 @@ const SCENES: &[Scene] = &[
         },
         there: nothing,
         then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "families",
+        updates: families,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "families-open",
+        updates: families,
+        there: nothing,
+        then: |frame, window, cx| open_families(&["60", "62"], frame, window, cx),
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "families-select",
+        updates: families,
+        there: nothing,
+        then: select_in_families,
+        typed: "",
+        keys: SELECT_SEVERAL,
+    },
+    Scene {
+        name: "families-delete-several",
+        updates: families,
+        there: nothing,
+        then: select_in_families,
+        typed: "",
+        keys: DELETE_SEVERAL,
+    },
+    Scene {
+        name: "families-delete-one",
+        updates: families,
+        there: nothing,
+        then: delete_family,
         typed: "",
         keys: &[],
     },

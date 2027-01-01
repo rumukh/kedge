@@ -748,29 +748,35 @@ pub fn go_on_in(entry: &AutomationEntry, folder: Uri, now: Timestamp) -> Automat
     difference(&entry.definition, new)
 }
 
-/// What the user should know before they delete this session, if automations go on in there.
-pub fn lost_with(host: &Host, session: &str, now: Timestamp) -> Option<String> {
+/// What the user should know before they delete these sessions, if automations go on in there.
+pub fn lost_with(sessions: &[(&Host, &str)], now: Timestamp) -> Option<String> {
     /// If there are more, two of them are enough to know what it's about.
     const MOST: usize = 3;
-    let entries = &host.automations.as_ref()?.entries;
-    let names = going_on_in(entries, session, now).map(|entry| {
+    let entries = sessions.iter().filter_map(|(host, session)| {
+        let known = host.automations.as_ref()?;
+        Some(going_on_in(&known.entries, session, now))
+    });
+    let names = entries.flatten().map(|entry| {
         let name = safe::title(&entry.definition.title);
         format!("“{}”", safe::short(&name, LONGEST_NAME))
     });
     let names: Vec<String> = names.collect();
+    let (there, in_all) = match sessions {
+        [_] => ("in this session", "in this session"),
+        _ => ("in one of them", "in them"),
+    };
     let all = match &names[..] {
         [] => return None,
         [only] => {
             return Some(format!(
-                "The automation {only} goes on in this session, so it stops until it gets another \
-                 place."
+                "The automation {only} goes on {there}, so it stops until it gets another place."
             ));
         }
         [first @ .., last] if names.len() <= MOST => format!("{} and {last}", first.join(", ")),
         [one, two, others @ ..] => format!("{one}, {two} and {} more", others.len()),
     };
     Some(format!(
-        "The automations {all} go on in this session, so they stop until they get another place."
+        "The automations {all} go on {in_all}, so they stop until they get another place."
     ))
 }
 
@@ -1892,7 +1898,7 @@ mod tests {
     #[test]
     fn whoever_deletes_a_session_knows_what_stops_with_it() {
         let mut here = host(&[READ, READ]);
-        let words = |host: &Host| lost_with(host, "ahp-session:/1", now().timestamp());
+        let words = |host: &Host| lost_with(&[(host, "ahp-session:/1")], now().timestamp());
         assert_eq!(words(&here), None, "nobody knows any automations yet");
         let mut entries = Vec::new();
         for (name, session) in [("Other", Some("ahp-session:/2")), ("New ones", None)] {
@@ -2126,6 +2132,7 @@ mod tests {
                 key: String::new(),
                 first: all[0].clone(),
                 all,
+                below: Vec::new(),
                 new: 0,
                 background: Background::Nothing,
                 is_open: false,

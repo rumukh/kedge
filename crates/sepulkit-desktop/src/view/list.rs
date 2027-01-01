@@ -27,14 +27,16 @@ use gpui_kit::{
 };
 use jiff::Zoned;
 use sepulkit_link::extension::SaidBy;
-use sepulkit_text::find::excerpt;
-use sepulkit_transcript::document::Mention;
+use sepulkit_text::{find::excerpt, safe};
+use sepulkit_transcript::{document::Mention, words::count};
+
+mod several;
 
 use super::{
     commands::{self, tip},
     hosts::{Changed, Hosts},
     icon::Icon,
-    look::Look as _,
+    look::{Look as _, explain},
 };
 use crate::{
     automations,
@@ -43,7 +45,10 @@ use crate::{
     key::{HostId, SessionKey},
     link::Connection,
     mentions::{self, Mentions, Place},
-    sessions::{Background, By, Counts, Entry, Only, Row, Runs, State, Wish, arrange},
+    sessions::{
+        Background, Below, By, Counts, Entry, Lost, Member, Only, Row, Runs, State, Wish, arrange,
+    },
+    several::{self as together, Fate, Mark},
     words,
 };
 
@@ -53,8 +58,22 @@ const ROW: f32 = 2.15;
 /// The line of text in it.
 const LINE: f32 = 1.6;
 
-/// Where a run begins that belongs to the row above. Its sign is below the name there.
-const INDENT: f32 = 2.2;
+/// The sign in front of it.
+const SIGN: f32 = 1.15;
+
+/// How much of a title is in a tooltip, in characters.
+const LONGEST_TITLE: usize = 80;
+
+/// Where a row begins, and how much further to the right the one of a session is that its agent has started. So its
+/// sign is below the name there. The same goes for a run of an automation.
+const LEFT: f32 = 0.55;
+const INDENT: f32 = 1.65;
+
+/// Nobody would see much of the names on deeper levels.
+const DEEPEST: usize = 4;
+
+/// For so long after the mouse has moved, the rows stay where they are.
+const STILL: Duration = Duration::from_millis(1_200);
 
 /// The same for what somebody has said. It has no sign.
 const INDENT_OF_TEXT: f32 = 2.2;
@@ -81,8 +100,8 @@ pub enum Wanted {
     /// All of these are on the same host, and so are those of the next one.
     Archive(Vec<SessionKey>, bool),
     MarkRead(Vec<SessionKey>, bool),
-    /// After a question, because it's gone for good.
-    Delete(SessionKey),
+    /// After a question, because it's gone for good, or because others are below it.
+    Ask(Fate, Vec<SessionKey>),
     /// The user wants to see the list in another way, which should survive the end of the app.
     Look,
 }
@@ -108,6 +127,8 @@ enum Subject {
     Session(SessionKey),
     /// All runs in the row with this key.
     Runs(String),
+    /// The same for what's left over from deleted sessions.
+    Lost(String),
 }
 
 /// What an entry of a menu does.
@@ -118,6 +139,8 @@ enum Choice {
     ToggleRuns(String),
     /// Archives these, unless something goes on there again by then.
     PutAway(Vec<SessionKey>),
+    /// Begins to select several, with this row.
+    Select(Mark),
 }
 
 pub struct List {
@@ -130,6 +153,12 @@ pub struct List {
     automations: (usize, usize),
     /// The rows don't show everything yet that has happened.
     is_old: bool,
+    /// When the mouse has last moved above them. They stay where they are for a moment then, or somebody could click
+    /// on another one than they mean.
+    touched: Option<Instant>,
+    /// Looks again once that's over.
+    still: Option<Task<()>>,
+    selecting: Option<several::Selecting>,
     /// What the window shows.
     current: Option<SessionKey>,
     /// The row of the current one has to be visible.
@@ -215,6 +244,9 @@ impl List {
             unsent: Vec::new(),
             counts: Counts::default(),
             is_old: true,
+            touched: None,
+            still: None,
+            selecting: None,
             current: None,
             must_reveal: false,
             chosen: 0,
@@ -293,6 +325,7 @@ impl List {
     }
 
     fn look_for(&mut self, text: String) {
+        (self.touched, self.selecting) = (None, None);
         self.mentions.look_for(&text, &mut self.wish);
         self.wish.search = text;
         self.is_eager = false;
@@ -458,8 +491,29 @@ impl List {
         first.map(|(_, entry)| entry.key.clone())
     }
 
+    /// Whether the rows stay where they are for now. What they say about each session is always up to date.
+    fn is_held(&self, cx: &App) -> bool {
+        let is_touched = self.touched.is_some_and(|at| at.elapsed() < STILL);
+        if !is_touched && !self.is_selecting() {
+            return false;
+        }
+        // What doesn't belong here any more goes at once. Most of all, that's what the user has just archived.
+        let hosts = self.hosts.read(cx);
+        let belongs = |key| hosts.entry(key).is_some_and(|it| self.wish.shows(it));
+        !self.rows.is_empty() && self.rows.iter().filter_map(Row::target).all(belongs)
+    }
+
+    /// The user wants to see something else, and that doesn't wait.
+    fn show_at_once(&mut self, cx: &mut Context<Self>) {
+        let selecting = self.selecting.take();
+        (self.is_old, self.touched) = (true, None);
+        self.arrange(cx);
+        self.selecting = selecting;
+        cx.notify();
+    }
+
     fn arrange(&mut self, cx: &App) {
-        if !self.is_old {
+        if !self.is_old || self.is_held(cx) {
             return;
         }
         self.is_old = false;
@@ -474,23 +528,28 @@ impl List {
         if !self.wish.closed.remove(key) {
             self.wish.closed.insert(key.to_owned());
         }
-        self.is_old = true;
         cx.emit(Wanted::Look);
-        cx.notify();
+        self.show_at_once(cx);
     }
 
     fn show_all_of(&mut self, key: &str, cx: &mut Context<Self>) {
         self.wish.full.insert(key.to_owned());
-        self.is_old = true;
-        cx.notify();
+        self.show_at_once(cx);
     }
 
     fn toggle_runs(&mut self, key: &str, cx: &mut Context<Self>) {
         if !self.wish.open_runs.remove(key) {
             self.wish.open_runs.insert(key.to_owned());
         }
-        self.is_old = true;
-        cx.notify();
+        self.show_at_once(cx);
+    }
+
+    fn toggle_below(&mut self, key: &SessionKey, cx: &mut Context<Self>) {
+        if !self.wish.open.remove(key) {
+            self.wish.open.insert(key.clone());
+        }
+        cx.emit(Wanted::Look);
+        self.show_at_once(cx);
     }
 
     fn show_only(&mut self, only: Only, cx: &mut Context<Self>) {
@@ -499,22 +558,21 @@ impl List {
             false => Some(only),
         };
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
-        self.is_old = true;
-        cx.notify();
+        self.show_at_once(cx);
     }
 
     pub fn group_by(&mut self, by: By, cx: &mut Context<Self>) {
         self.wish.by = by;
-        self.is_old = true;
         cx.emit(Wanted::Look);
-        cx.notify();
+        self.show_at_once(cx);
     }
 
     pub fn show_archived(&mut self, shows: bool, cx: &mut Context<Self>) {
         self.wish.shows_archived = shows;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
-        self.is_old = true;
-        cx.notify();
+        // What can happen to them is something else there.
+        self.end_selecting(cx);
+        self.show_at_once(cx);
     }
 }
 
@@ -554,10 +612,54 @@ impl List {
         match subject {
             Subject::Session(key) => {
                 let items = self.session_items(key, cx).into_iter();
-                items.map(|(label, it)| (label, Choice::Want(it))).collect()
+                let items = items.map(|(label, it)| (label, Choice::Want(it)));
+                let mut items: Vec<_> = items.collect();
+                // Nothing can be done with one that isn't there.
+                if items.len() > 2 {
+                    let select = Choice::Select(Mark::Session(key.clone()));
+                    items.insert(1, ("Select", select));
+                }
+                items
             }
             Subject::Runs(key) => self.runs_items(key, cx),
+            Subject::Lost(key) => self.lost_items(key, cx),
         }
+    }
+
+    /// What can be done with everything that's left over from deleted sessions.
+    fn lost_items(&self, key: &str, cx: &App) -> Vec<(&'static str, Choice)> {
+        let mut rows = self.rows.iter();
+        let lost = rows.find_map(|row| match row {
+            Row::Lost(lost) if lost.key == key => Some(lost),
+            _ => None,
+        });
+        let Some(lost) = lost else {
+            return Vec::new();
+        };
+        let toggle = Choice::ToggleRuns(key.to_owned());
+        let show = if lost.is_open {
+            "Hide them"
+        } else {
+            "Show them"
+        };
+        let mut items = vec![(show, toggle)];
+        let first = lost.all.first();
+        let host = first.map(|first| self.hosts.read(cx).get(&first.host));
+        if host.is_none_or(|host| host.refusal(Instant::now()).is_some()) {
+            return items;
+        }
+        let select = Choice::Select(Mark::Shared(key.to_owned()));
+        let (archive, fate) = match self.wish.shows_archived {
+            true => ("Take all back from the archive…", Fate::TakeBack),
+            false => ("Archive all…", Fate::Archive),
+        };
+        let ask = |fate| Choice::Want(Wanted::Ask(fate, lost.all.clone()));
+        items.extend([
+            ("Select", select),
+            (archive, ask(fate)),
+            ("Delete all…", ask(Fate::Delete)),
+        ]);
+        items
     }
 
     /// What can be done with several runs at once.
@@ -589,10 +691,15 @@ impl List {
         } else if !done.is_empty() {
             items.push(("Archive all", Choice::PutAway(done)));
         }
+        let select = Choice::Select(Mark::Shared(key.to_owned()));
+        items.insert(1, ("Select", select));
+        let all = runs.all.iter().chain(&runs.below).cloned().collect();
+        let delete = Choice::Want(Wanted::Ask(Fate::Delete, all));
+        items.push(("Delete all…", delete));
         items
     }
 
-    fn choose_item(&mut self, choice: &Choice, cx: &mut Context<Self>) {
+    fn choose_item(&mut self, choice: &Choice, window: &mut Window, cx: &mut Context<Self>) {
         match choice {
             Choice::Want(wanted) => cx.emit(wanted.clone()),
             Choice::ToggleRuns(key) => self.toggle_runs(key, cx),
@@ -605,13 +712,21 @@ impl List {
                 let done = keys.iter().filter(is_done).cloned().collect();
                 cx.emit(Wanted::Archive(done, true));
             }
+            Choice::Select(mark) => {
+                let mut rows = self.rows.iter();
+                let row = rows.position(|row| Mark::of(row).as_ref() == Some(mark));
+                if let Some(row) = row {
+                    self.select(row, false, window, cx);
+                }
+            }
         }
     }
 
     /// What can be done with a session without opening it.
     fn session_items(&self, key: &SessionKey, cx: &App) -> Vec<(&'static str, Wanted)> {
         let open = ("Open", Wanted::Open(key.clone()));
-        let delete = ("Delete…", Wanted::Delete(key.clone()));
+        let delete = Wanted::Ask(Fate::Delete, vec![key.clone()]);
+        let delete = ("Delete…", delete);
         let host = self.hosts.read(cx).get(&key.host);
         if host.refusal(Instant::now()).is_some() {
             return vec![open];
@@ -619,9 +734,20 @@ impl List {
         let Some(entry) = host.sessions.get(&key.session) else {
             return vec![delete];
         };
-        let archive = match entry.is_archived {
-            true => "Take back from the archive",
-            false => "Archive",
+        let fate = match entry.is_archived {
+            true => Fate::TakeBack,
+            false => Fate::Archive,
+        };
+        let is_family = !together::below(host, &key.session, fate).is_empty();
+        let archive = match (entry.is_archived, is_family) {
+            (true, false) => "Take back from the archive",
+            (true, true) => "Take back from the archive…",
+            (false, false) => "Archive",
+            (false, true) => "Archive…",
+        };
+        let archives = match is_family {
+            true => Wanted::Ask(fate, vec![key.clone()]),
+            false => Wanted::Archive(vec![key.clone()], !entry.is_archived),
         };
         let mark = match entry.is_read {
             true => "Mark as new",
@@ -631,10 +757,7 @@ impl List {
             open,
             ("Rename", Wanted::Rename(key.clone())),
             (mark, Wanted::MarkRead(vec![key.clone()], !entry.is_read)),
-            (
-                archive,
-                Wanted::Archive(vec![key.clone()], !entry.is_archived),
-            ),
+            (archive, archives),
             delete,
         ]
     }
@@ -659,11 +782,13 @@ impl List {
             items.into_iter().fold(menu, |menu, (label, choice)| {
                 let this = this.clone();
                 let menu = match choice {
-                    Choice::Want(Wanted::Delete(_)) if !menu.is_empty() => menu.separator(),
+                    Choice::Want(Wanted::Ask(Fate::Delete, _)) if !menu.is_empty() => {
+                        menu.separator()
+                    }
                     _ => menu,
                 };
-                menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                    let _ = this.update(cx, |this, cx| this.choose_item(&choice, cx));
+                menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.choose_item(&choice, window, cx));
                 }))
             })
         });
@@ -700,7 +825,13 @@ impl List {
 
 /// How it looks.
 impl List {
-    fn row(&self, index: usize, now: &Zoned, cx: &mut Context<Self>) -> AnyElement {
+    fn row(
+        &self,
+        index: usize,
+        now: &Zoned,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if let Some(unsent) = self.unsent.get(index) {
             return self.unsent_row(index, unsent, cx).into_any_element();
         }
@@ -708,11 +839,19 @@ impl List {
         let row = &self.rows[index - self.unsent.len()];
         match row {
             Row::Head { .. } => div().children(self.head(index, cx)).into_any_element(),
-            Row::Session(key)
-            | Row::Run(key)
+            Row::Lost(lost) => {
+                let ring = self.ring(index, window, cx);
+                self.lost(index, lost, ring, cx).into_any_element()
+            }
+            Row::Session(Member { key, .. })
+            | Row::Run(Member { key, .. })
             | Row::Runs(Runs { first: key, .. })
             | Row::Talk(key, _) => match hosts.entry(key).cloned() {
-                Some(entry) => self.session(index, row, &entry, now, cx).into_any_element(),
+                Some(entry) => {
+                    let ring = self.ring(index, window, cx);
+                    let row = self.session(index, row, &entry, now, ring, cx);
+                    row.into_any_element()
+                }
                 None => div().into_any_element(),
             },
             Row::Place(key, place) => {
@@ -747,12 +886,29 @@ impl List {
         div()
             .h(cx.space(ROW))
             .w_full()
-            .px(cx.space(0.55))
+            .px(cx.space(LEFT))
             .flex()
             .items_center()
             .gap(cx.space(0.5))
             .rounded(cx.theme().radius)
             .text_size(cx.small())
+    }
+
+    /// Where a row on this level begins. While the user selects, the boxes have a column of their own.
+    fn left(&self, level: usize) -> f32 {
+        let boxes = if self.is_selecting() { INDENT } else { 0.0 };
+        LEFT + boxes + INDENT * level.min(DEEPEST) as f32
+    }
+
+    /// Lines that lead from a row to the ones that it's below.
+    fn lines_up(&self, level: usize, cx: &App) -> Vec<Div> {
+        let color = cx.theme().border;
+        let lines = (0..level.min(DEEPEST)).map(|level| {
+            let middle = self.left(level) + SIGN / 2.0;
+            let line = div().absolute().top_0().bottom_0().w(px(1.0));
+            line.left(cx.space(middle)).bg(color)
+        });
+        lines.collect()
     }
 
     /// A row that only says something.
@@ -853,6 +1009,7 @@ impl List {
         row: &Row,
         entry: &Entry,
         now: &Zoned,
+        ring: Option<Div>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let (id, subject, background) = match row {
@@ -885,6 +1042,13 @@ impl List {
             // The row above has one.
             _ => None,
         };
+        let (level, below) = match row {
+            Row::Session(member) | Row::Run(member) => (member.level, member.below.as_ref()),
+            _ => (0, None),
+        };
+        let from_agent = (level == 0).then(|| self.from_agent(index, entry, cx));
+        let below = below.map(|below| self.below_button(index, &entry.key, below, is_there, cx));
+        let select = self.select_box(row, index, cx);
         // What somebody has said has an age of its own.
         let changed = said.as_ref().map_or(entry.changed, |place| place.at);
         let (note, color) = warning(entry, is_there, cx)
@@ -894,7 +1058,11 @@ impl List {
         self.line(cx)
             .id((id, index))
             .test_support()
-            .when(matches!(row, Row::Run(_)), |row| row.pl(cx.space(INDENT)))
+            .relative()
+            .pl(cx.space(self.left(level)))
+            .children(self.lines_up(level, cx))
+            .children(select)
+            .children(ring)
             .when(said.is_some(), |row| {
                 row.rounded_b_none().on_hover(self.hovers(index, cx))
             })
@@ -919,6 +1087,8 @@ impl List {
             }))
             .children(in_background(background, cx).filter(|_| is_there))
             .children(clock)
+            .children(from_agent.flatten())
+            .children(below)
             .child(
                 div()
                     .flex_none()
@@ -927,7 +1097,10 @@ impl List {
                     .text_color(color)
                     .child(note),
             )
-            .on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
+                if this.has_selected(index, click, window, cx) {
+                    return;
+                }
                 // After the first click of two, a row of runs already stands for the next one.
                 if click.click_count() != 1 {
                     return;
@@ -1005,8 +1178,9 @@ impl List {
                     .line_clamp(2)
                     .child(text),
             )
-            .on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
-                if click.click_count() == 1 {
+            .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
+                // The row above is the one with its session.
+                if !this.has_selected(index - 1, click, window, cx) && click.click_count() == 1 {
                     this.click_place(index, &key, &place, cx);
                 }
             }))
@@ -1193,6 +1367,148 @@ impl List {
                 }
             }));
         button.into_any_element()
+    }
+
+    /// What's below a session. As long as that has no rows, it also says what the user needs to know of it.
+    fn below_button(
+        &self,
+        index: usize,
+        key: &SessionKey,
+        below: &Below,
+        is_there: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let number = below.all.len();
+        let sessions = count(number, "session", "sessions");
+        let tip = match below.is_open {
+            true => format!("Hide the {sessions} below it"),
+            false => self.about_hidden(format!("{sessions} below it"), &below.all, cx),
+        };
+        let hidden = if below.is_open { &[][..] } else { &below.all };
+        let need = self.need_of(hidden, cx).filter(|_| is_there);
+        let key = key.clone();
+        opener(index, number, need, below.is_open, tip, cx)
+            .on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                // After the first click of two, it does the opposite.
+                if click.click_count() == 1 {
+                    this.toggle_below(&key, cx);
+                }
+            }))
+            .into_any_element()
+    }
+
+    /// The state of the one among these that the user needs most, if they need one.
+    fn need_of(&self, keys: &[SessionKey], cx: &App) -> Option<State> {
+        let hosts = self.hosts.read(cx);
+        let entries = keys.iter().filter_map(|key| hosts.entry(key));
+        let entries = entries.filter(|entry| entry.needs_attention());
+        entries.min_by_key(|entry| entry.rank())?.need()
+    }
+
+    /// Adds how many of them need the user or do something.
+    fn about_hidden(&self, text: String, keys: &[SessionKey], cx: &App) -> String {
+        let hosts = self.hosts.read(cx);
+        let needs = keys.iter().filter_map(|key| hosts.entry(key)?.need());
+        let needs: Vec<State> = needs.collect();
+        let all = [
+            (State::Asks, "needs you", "need you"),
+            (State::Failed, "has failed", "have failed"),
+            (State::New, "is new", "are new"),
+            (State::Works, "is working", "are working"),
+        ];
+        let words = all.into_iter().filter_map(|(state, one, many)| {
+            let number = needs.iter().filter(|need| **need == state).count();
+            (number > 0).then(|| count(number, one, many))
+        });
+        let words: Vec<String> = words.collect();
+        match words.is_empty() {
+            true => text,
+            false => format!("{text}: {}", words.join(", ")),
+        }
+    }
+
+    /// Marks what an agent has started if nothing above it says so.
+    fn from_agent(&self, index: usize, entry: &Entry, cx: &App) -> Option<AnyElement> {
+        let starter = entry.starter.as_ref()?;
+        let title = match starter.title.trim() {
+            "" => "another session".to_owned(),
+            title => format!("“{}”", safe::short(title, LONGEST_TITLE)),
+        };
+        let hosts = self.hosts.read(cx);
+        let above = starter.session.as_ref().map(|uri| {
+            let key = SessionKey::new(&entry.key.host, uri);
+            hosts.entry(&key).is_some()
+        });
+        let place = match above {
+            Some(true) => "",
+            Some(false) => ", which was deleted",
+            None => ", on another device",
+        };
+        let text = SharedString::from(format!("Started by the agent of {title}{place}"));
+        let mark = div()
+            .id(("from-agent", index))
+            .test_support()
+            .flex_none()
+            .role(Role::Image)
+            .aria_label(text.clone())
+            .tooltip(explain(text))
+            .child(Icon::Below.show(cx.space(0.9), cx.quiet()));
+        Some(mark.into_any_element())
+    }
+
+    /// The row for what agents have started whose sessions are gone.
+    fn lost(
+        &self,
+        index: usize,
+        lost: &Lost,
+        ring: Option<Div>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let number = lost.all.len();
+        let hidden = if lost.is_open { &[][..] } else { &lost.all };
+        let need = self.need_of(hidden, cx);
+        let sessions = count(number, "session", "sessions");
+        let tip = format!("{sessions} whose agent was started by a session that you've deleted");
+        let tip = self.about_hidden(tip, hidden, cx);
+        let (key, again) = (lost.key.clone(), lost.key.clone());
+        let row = &self.rows[index - self.unsent.len()];
+        let is_current = self.is_current(row);
+        let subject = Subject::Lost(lost.key.clone());
+        let button = opener(index, number, need, lost.is_open, tip, cx);
+        let button = button.on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.toggle_runs(&again, cx);
+        }));
+        let select = self.select_box(row, index, cx);
+        let theme = cx.theme();
+        self.line(cx)
+            .id(("lost", index))
+            .test_support()
+            .relative()
+            .pl(cx.space(self.left(0)))
+            .children(select)
+            .children(ring)
+            .text_color(cx.quiet())
+            .map(|row| match is_current {
+                true => row.bg(theme.sidebar_accent),
+                false => row.hover(|row| row.bg(theme.list_hover)),
+            })
+            .child(boxed(Icon::Below.show(cx.space(0.95), cx.quiet()), cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child("Left over from deleted sessions"),
+            )
+            .child(button)
+            .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
+                if !this.has_selected(index, click, window, cx) {
+                    this.toggle_runs(&key, cx);
+                }
+            }))
+            .on_mouse_down(MouseButton::Right, opens_menu(subject, cx))
     }
 
     fn unsent_row(
@@ -1426,10 +1742,43 @@ pub fn color(state: State, cx: &App) -> Hsla {
     }
 }
 
+/// The button that shows what's below a row, or hides it again. `need` is a sign for what's hidden.
+fn opener(
+    index: usize,
+    number: usize,
+    need: Option<State>,
+    is_open: bool,
+    tip: String,
+    cx: &App,
+) -> Button {
+    let margin = cx.space(0.3);
+    let arrow = if is_open { Icon::Down } else { Icon::Right };
+    let need = need.map(|state| sign(state, cx.space(0.45), color(state, cx)));
+    // Without a label, a screen reader says the same as the tooltip.
+    Button::new(("toggle-below", index))
+        .xsmall()
+        .ghost()
+        .tab_stop(false)
+        .h(cx.space(LINE))
+        .px(margin)
+        .mx(-margin)
+        .tooltip(tip)
+        .aria_expanded(is_open)
+        .children(need)
+        .child(
+            div()
+                .text_size(cx.smaller())
+                .font_weight(FontWeight::NORMAL)
+                .text_color(cx.quiet())
+                .child(number.to_string()),
+        )
+        .child(arrow.show(cx.space(0.8), cx.quiet()))
+}
+
 /// So that all signs in a column are in the middle of it.
 pub fn boxed(mark: impl IntoElement, cx: &App) -> Div {
     div()
-        .size(cx.space(1.15))
+        .size(cx.space(SIGN))
         .flex_none()
         .flex()
         .items_center()
@@ -1500,17 +1849,26 @@ fn mark(entry: &Entry, cx: &App) -> Div {
 impl Render for List {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.arrange(cx);
+        if self.is_old && !self.is_selecting() && self.still.is_none() {
+            self.still = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(STILL).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.still = None;
+                    cx.notify();
+                });
+            }));
+        }
         if self.must_reveal {
             self.reveal_current();
         }
         let rows = uniform_list(
             "sessions",
             self.count(),
-            cx.processor(|this, range: Range<usize>, _, cx| {
+            cx.processor(|this, range: Range<usize>, window, cx| {
                 let now = Zoned::now();
                 let margin = cx.space(0.55);
                 let rows = range.map(|index| {
-                    let row = this.row(index, &now, cx);
+                    let row = this.row(index, &now, window, cx);
                     div().w_full().px(margin).child(row)
                 });
                 rows.collect()
@@ -1553,10 +1911,11 @@ impl Render for List {
             )
             .children(self.summary(cx))
             .child(
-                div()
+                self.with_keys(div(), cx)
                     .flex_1()
                     .min_h_0()
                     .relative()
+                    .on_mouse_move(cx.listener(|this, _, _, _| this.touched = Some(Instant::now())))
                     .children(self.empty(cx))
                     .child(rows.size_full().track_scroll(&self.scroll))
                     .child(
@@ -1568,6 +1927,7 @@ impl Render for List {
                             .child(Scrollbar::vertical(&self.scroll)),
                     ),
             )
+            .children(self.bar(cx))
             .children(self.missing(cx))
             .children(self.automations(cx))
             .children(self.menu(window))
