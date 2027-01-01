@@ -343,7 +343,16 @@ impl Tool for Block {
     async fn run(&self, arguments: Value, _: ToolContext) -> ToolOutcome {
         let ms = arguments["ms"].as_u64().unwrap_or(1_000);
         std::fs::write(&self.begins, "").expect("it's in a folder of the test");
-        std::thread::sleep(Duration::from_millis(ms));
+        match arguments["hold"].as_str() {
+            // Until the test releases it, like a command.
+            Some(id) => {
+                let hold = self.begins.with_file_name(format!("{id}.hold"));
+                while hold.exists() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            None => std::thread::sleep(Duration::from_millis(ms)),
+        }
         ToolOutcome::default()
     }
 }

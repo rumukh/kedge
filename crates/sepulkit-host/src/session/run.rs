@@ -34,7 +34,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    Actor, Create,
+    Actor, Create, Ending,
     allow_all::SetUpIn,
     carry_out::Trouble,
     open::Open,
@@ -197,6 +197,11 @@ impl Actor {
     pub fn do_run(&mut self, job: RunJob) {
         // The next host does it.
         if self.host.stop.is_cancelled() {
+            return;
+        }
+        // Once this session has gone, whoever asks hears that. Its agent may still take a while to stop, and before the
+        // end, no automation knows where it has worked.
+        if matches!(self.ending, Some((Ending::Delete { .. }, _))) {
             return;
         }
         let RunJob {
