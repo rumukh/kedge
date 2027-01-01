@@ -400,6 +400,8 @@ fn put_all_in_place(
             let at = Some(step.at);
             let rest = steps.split_off(index);
             let left = put_back(steps, &rest, decided.as_ref());
+            // As long as these are there, the plan has to know of them.
+            drop(rest);
             decided.into_iter().for_each(Decided::end);
             return Ok(Put::Failed(at, problem, left));
         }
