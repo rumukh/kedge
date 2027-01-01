@@ -379,7 +379,7 @@ impl World {
 }
 
 /// The network was bad for longer than anybody wants to wait for the first connection.
-fn is_unreachable(text: &str) -> bool {
+pub fn is_unreachable(text: &str) -> bool {
     let reasons = [
         "Can't reach server.",
         "The other device hasn't answered yet.",
