@@ -7,7 +7,7 @@ use sepulkit_link::{AGENT_MARK, CALL_MARK, SESSION_MARK, WORK_MARK, attention::A
 
 use super::{
     beside::{end_of, needs},
-    later::{is_at_limit, is_result, left, settle, turn},
+    later::{is_at_limit, is_result, left, result, settle, turn},
     *,
 };
 use crate::{
@@ -876,10 +876,11 @@ async fn every_reply_counts_once_whenever_the_host_dies() {
     }
 }
 
-/// To keep a conversation in the cache costs something each time, so that the user can come back to it. Nobody
-/// comes back to what an agent has asked another one for a run.
+/// To keep a conversation in the cache costs something each time. Nobody comes back to what was only for a run, so
+/// that's only done as long as its agents have something to do, or wait for it to end. Then it's a part of what the
+/// run costs, although no turn is running.
 #[tokio::test(flavor = "multi_thread")]
-async fn nobody_keeps_a_conversation_that_was_only_for_a_run() {
+async fn what_was_only_for_a_run_is_kept_until_its_agents_are_done() {
     let rig = Rig::new();
     rig.set(&json!({ "keep_cache": true }));
     fs::write(rig.place.folder.join(script::SHORT_CACHE), "").unwrap();
@@ -889,10 +890,18 @@ async fn nobody_keeps_a_conversation_that_was_only_for_a_run() {
         ..step
     });
     fine(&end(start(&mut asks(&rig, "check", &long))));
-    settle(&mut client).await;
-    assert_eq!(refreshed(&rig), [""; 0]);
+    // The other one is done, and this one waits for its tests. That takes half a minute.
+    let replies = |it: &Follower| Some(result(find(it, "check")?.runs.first()?).1);
+    let is_kept = |it: &Follower| (replies(it)? == 2 + 2 + 1).then_some(());
+    client.until("the same request once more", is_kept).await;
+    assert_eq!(refreshed(&rig), ["tests"]);
+    let run = find(&client, "check").unwrap().runs[0].clone();
+    assert_eq!(about(&run).waits, Some(Waits::Command));
+    assert!(rig.requests().iter().all(|it| it.short_cache));
+    rig.release("tests");
+    let run = ran(&mut client, "check", 1).await;
+    is_result(&run, "All is well.", 2 + 2 + 1 + 1);
 }
-
 /// A command in the background can ask a model as often as it likes, and no turn is running then.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_limit_also_counts_for_what_is_asked_in_the_background() {

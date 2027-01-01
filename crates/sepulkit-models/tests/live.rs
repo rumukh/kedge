@@ -167,6 +167,7 @@ impl Task {
             cache_key: self.run.clone(),
             max_output_tokens: None,
             once: false,
+            short_cache: false,
             expected: Expected::default(),
         };
         let start = Instant::now();

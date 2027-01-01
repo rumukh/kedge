@@ -355,8 +355,7 @@ pub async fn describe_conflict(link: &mut Link, name: &str, newest: u32) -> Resu
     )))
 }
 
-/// The server or the program that gets this secret of an extension.
-/// Who gets a secret, and whether it's plain text on the device that keeps it.
+/// Who gets a secret of an extension, and whether it's plain text on the device that keeps it.
 pub async fn receiver_of(link: &mut Link, name: &str, secret: &str) -> Result<(String, bool)> {
     let state = follow(link).await?;
     let listed = find_in(state, name)?;

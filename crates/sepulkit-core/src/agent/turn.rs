@@ -219,6 +219,11 @@ impl Turn {
                         turn: Some(payer),
                         usage,
                         ..
+                    }
+                    | Record::Refreshed {
+                        turn: Some(payer),
+                        usage: Some(usage),
+                        ..
                     },
                 ) => {
                     if payer == id {

@@ -96,6 +96,8 @@ pub struct ModelRequest {
     /// to keep it in its cache, because that costs more with many models. And if it turns out that the model
     /// can't hear, that's an error, because an answer without the recordings would be worth nothing.
     pub once: bool,
+    /// The server only has to keep it for a [short time](ModelInfo::short_cache_minutes).
+    pub short_cache: bool,
     /// Isn't sent.
     pub expected: Expected,
 }
@@ -156,6 +158,10 @@ pub struct ModelInfo {
     /// Whether it pays off to send the last request once more before that, because then the server
     /// keeps the conversation for as long again.
     pub cache_renews: bool,
+    /// How long it keeps one that it [should only keep for a short time](ModelRequest::short_cache). Writing
+    /// that costs less, and sending the last request once more keeps it for as long again. `None` if there's
+    /// no choice.
+    pub short_cache_minutes: Option<u32>,
     /// How much more each token of a conversation costs in the first request with another effort,
     /// because the server then finds nothing in its cache. `None` if it still does, or if nobody
     /// knows the price.

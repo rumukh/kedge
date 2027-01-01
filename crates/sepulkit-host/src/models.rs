@@ -225,6 +225,7 @@ mod tests {
             cache_minutes: None,
             cache_minutes_from_start: None,
             cache_renews: false,
+            short_cache_minutes: None,
             new_effort_price: None,
             cache_prices: None,
         }

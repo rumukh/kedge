@@ -48,8 +48,7 @@ pub enum Action {
     /// Send this only so that the server keeps the conversation in its cache. It's the last request
     /// once more, and nobody wants to see the reply. Report its end with
     /// [`Input::Refreshed`](super::Input::Refreshed). Nothing waits for that, and the next real
-    /// request may come in the meantime. Only comes if
-    /// [`Agent::keeps_cache`](super::Agent::keeps_cache) is on.
+    /// request may come in the meantime, or the model may still be replying to the last one.
     Refresh {
         id: RequestId,
         request: ModelRequest,
@@ -83,8 +82,9 @@ pub enum Action {
     /// Stop what this call has left in the background. Report its end with
     /// [`Input::BackgroundEnded`](super::Input::BackgroundEnded).
     EndBackground { call: ExecutionId },
-    /// Send [`Input::Wake`](super::Input::Wake) at this time. This replaces any earlier wish.
-    Wake { at: Timestamp },
+    /// Send [`Input::Wake`](super::Input::Wake) at this time. This replaces any earlier wish. `None` if the agent
+    /// doesn't need that any more.
+    Wake { at: Option<Timestamp> },
 }
 
 /// A moment in the loop at which others may have something to say.

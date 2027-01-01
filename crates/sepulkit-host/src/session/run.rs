@@ -169,11 +169,12 @@ impl Cost {
         }
     }
 
-    fn into_news(self) -> News {
+    fn into_news(self, is_late: bool) -> News {
         News::Cost {
             turn: self.turn,
             cost: self.cost,
             is_estimate: self.is_estimate,
+            is_late,
         }
     }
 }
@@ -472,6 +473,7 @@ impl Open {
             true => Whereabouts::InArchive,
             false => Whereabouts::InList,
         });
+        self.look_at_keeping();
         if !is_archived {
             return Ok(());
         }
@@ -538,7 +540,7 @@ impl Open {
             // The automation hears this before anything else. Otherwise, it would think that somebody has
             // raised a limit that it doesn't know to be reached.
             for cost in costs {
-                self.tell(work, cost.into_news());
+                self.tell(work, cost.into_news(false));
             }
             if let Some(limit) = limit {
                 self.halt(work, limit);
@@ -571,17 +573,14 @@ impl Open {
         }
     }
 
-    /// This call goes on in the background, and has asked a model something after the end of its turn. That's in
-    /// what the turn has cost, but so far, no automation has heard of it.
-    pub fn has_spent_later(&mut self, call: Option<ExecutionId>) {
-        let mut background = self.agent.agent().background().iter();
-        let left = background.find(|it| Some(it.call) == call);
-        let Some(work) = left.and_then(|it| it.work) else {
-            return;
-        };
+    /// A turn of this work has cost something more after its end, for example because a command goes on in the
+    /// background and has asked a model something. That's in what the turn has cost, but so far, no automation
+    /// has heard of it.
+    pub fn has_spent_later(&mut self, work: Option<PromptId>) {
+        let Some(work) = work else { return };
         let (costs, limit) = self.look_at_limit(work);
         for cost in costs {
-            self.tell(work, cost.into_news());
+            self.tell(work, cost.into_news(true));
         }
         if let Some(limit) = limit.filter(|_| !self.halts.contains_key(&work)) {
             self.halt(work, limit);
@@ -662,7 +661,7 @@ impl Open {
             Ok(costs) => costs.into_iter(),
             Err(error) => return vec![self.trouble(&error)],
         };
-        let costs: Vec<News> = costs.map(Cost::into_news).collect();
+        let costs: Vec<News> = costs.map(|cost| cost.into_news(false)).collect();
         let news = match self.has_prompt(work) && !costs.is_empty() {
             true => self.news_of(work, phase),
             // It has begun in another session, or it was never here.
@@ -889,7 +888,7 @@ impl Open {
         match event {
             Event::UsageChanged { turn, usage } => {
                 let cost = Cost::new(self.id, *turn, usage);
-                self.tell(work, cost.clone().into_news());
+                self.tell(work, cost.clone().into_news(false));
                 self.new_cost = Some((work, cost));
             }
             // Somebody has taken it up again after a failure.

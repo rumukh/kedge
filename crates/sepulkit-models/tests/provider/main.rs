@@ -120,6 +120,7 @@ impl Access for TestAccess {
                     cache_minutes: None,
                     cache_minutes_from_start: None,
                     cache_renews: false,
+                    short_cache_minutes: None,
                     new_effort_price: None,
                     cache_prices: self.has_prices.then_some(CachePrices {
                         found: credits(1),
@@ -134,6 +135,7 @@ impl Access for TestAccess {
                 keeps_thoughts: !self.is_old,
                 input_price: None,
                 output_price: self.has_prices.then_some(credits(50)),
+                short_cache_price: self.has_prices.then_some(credits(12)),
             })
         };
         Ok(APIS.map(model).to_vec())
@@ -201,6 +203,7 @@ fn request(api: Api, history: Vec<Arc<Message>>) -> ModelRequest {
         cache_key: "a-session".into(),
         max_output_tokens: None,
         once: false,
+        short_cache: false,
         expected: Expected::default(),
     }
 }
