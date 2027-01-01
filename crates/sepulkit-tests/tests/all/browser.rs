@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::{
     cli::{Done, end, fine, new_session, sepulkit, start},
-    rig::{CLI, Rig, hide_window},
+    rig::{CLI, PATIENCE, Rig, hide_window},
 };
 
 /// What an agent has just built. One only finds out what's wrong with it after a click. Like many apps, it asks its
@@ -243,7 +243,8 @@ fn folders(rig: &Rig) -> Vec<PathBuf> {
     folders.map(|folder| folder.path()).collect()
 }
 
-/// Somebody may still be seeing to it. Returns what stays.
+/// Somebody may still be seeing to it, and on a busy computer, Windows can take a long time to close the files of a program.
+/// Returns what stays.
 fn what_is_left(rig: &Rig) -> Option<String> {
     let start = Instant::now();
     loop {
@@ -251,7 +252,7 @@ fn what_is_left(rig: &Rig) -> Option<String> {
         if left.0.is_empty() && left.1.is_empty() {
             return None;
         }
-        if start.elapsed() > Duration::from_secs(40) {
+        if start.elapsed() > PATIENCE {
             return Some(format!("{left:#?}"));
         }
         thread::sleep(Duration::from_millis(100));
