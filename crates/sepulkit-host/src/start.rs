@@ -345,6 +345,8 @@ fn run(
     begin("getting ready");
     let parts = parts(place, &store).map_err(Problem::Other)?;
     parts.ongoing.join(&ongoing);
+    // Before anybody can start another command.
+    let remove_left = parts.ongoing.give_folders(place.folder.join("temp"));
     let remembered = Remembered::open(&place.folder).map_err(Problem::Other)?;
     let is_new = remembered.is_new() && store.list()?.is_empty();
     let choices = Choices::open(&place.folder, &settings, &remembered, is_new);
@@ -397,6 +399,7 @@ fn run(
             let host = host.clone();
             move || go_on(&host)
         });
+        work.spawn_blocking(remove_left);
         work.spawn_blocking({
             let host = host.clone();
             move || host.notices.complete(&host)

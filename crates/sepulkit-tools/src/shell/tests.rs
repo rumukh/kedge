@@ -1196,6 +1196,113 @@ async fn a_server_stays_until_somebody_stops_it() {
     }
 }
 
+/// A browser needs that, for example: it takes a while until it's there, and then it has a profile.
+#[tokio::test]
+async fn a_server_can_say_when_it_is_ready_and_has_a_folder_of_its_own() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let all = tempfile::tempdir().unwrap();
+        let left = all.path().join("0123456789ab");
+        fs::create_dir(&left).unwrap();
+        shell.ongoing().give_folders(all.path().into())();
+        assert!(!left.exists());
+        // It says so much earlier.
+        shell.ongoing().look_after(Duration::from_secs(120));
+        let serve = on(
+            "$own = $env:SEPULKIT_SERVER; mkdir $own/a/b | Out-Null; New-Item $own/starting | Out-Null; 'one'; \
+             Start-Sleep 2; 'two'; rm $own/starting; Start-Sleep 600",
+            "own=$SEPULKIT_SERVER; mkdir -p $own/a/b; touch $own/starting; echo one; sleep 2; echo two; \
+             rm $own/starting; sleep 600",
+        );
+        let arguments = json!({ "command": serve, "background": "server" });
+        let begun = Instant::now();
+        let (call, outcome) = start(&shell, &session, arguments.clone()).await;
+        assert!(begun.elapsed() < Duration::from_secs(120));
+        let said = text(&outcome);
+        assert!(outcome.background.is_some(), "{said}");
+        assert!(said.starts_with("one\ntwo\nIt goes on"), "{said}");
+        let folders = || fs::read_dir(all.path()).unwrap().count();
+        assert_eq!(folders(), 1);
+        shell.ongoing().give_folders(all.path().into())();
+        assert_eq!(folders(), 1, "somebody still uses it");
+        shell.ongoing().stop(call);
+        end_of(&shell, call).await;
+        assert_eq!(folders(), 0);
+
+        // The next host does the same.
+        let (call, _) = start(&shell, &session, arguments).await;
+        assert_eq!(folders(), 1);
+        let next = Ongoing::default();
+        move_over(shell.ongoing(), &next, call).await;
+        shell.ongoing().forget(call);
+        assert_eq!(folders(), 1);
+        next.stop(call);
+        next.end_of(call).await.unwrap();
+        assert_eq!(folders(), 0);
+
+        // Nobody else hears of it, so a browser can say that it needs the background.
+        for more in [json!({}), json!({ "background": "task" })] {
+            let mut arguments = json!({ "command": on("\"[$env:SEPULKIT_SERVER]\"", "echo \"[$SEPULKIT_SERVER]\"") });
+            arguments
+                .as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            let (_, outcome) = start(&shell, &session, arguments).await;
+            assert!(text(&outcome).starts_with("[]\n"), "{}", text(&outcome));
+        }
+    }
+}
+
+/// Otherwise, the agent would need another request for each of them.
+#[tokio::test]
+async fn a_command_can_show_images() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        let all = tempfile::tempdir().unwrap();
+        shell.ongoing().give_folders(all.path().into())();
+        let picture = session.folder().join("a picture.png");
+        image::RgbImage::new(3, 2).save(&picture).unwrap();
+        let show = |times: usize| {
+            let paths = [picture.display().to_string(), "missing.png".to_owned()];
+            let paths = paths.iter().cycle().take(times);
+            let paths = paths.map(|path| format!("'{path}'")).collect::<Vec<_>>();
+            on(
+                "mkdir (Split-Path $env:SEPULKIT_IMAGES) | Out-Null; \
+                 # | Out-File $env:SEPULKIT_IMAGES -Encoding utf8; 'shown'",
+                "mkdir -p \"$(dirname \"$SEPULKIT_IMAGES\")\"; printf '%s\\n' # > \"$SEPULKIT_IMAGES\"; echo shown",
+            )
+            .replace('#', &paths.join(if cfg!(windows) { ", " } else { " " }))
+        };
+        let outcome = run(&mut session, &shell, &show(2)).await;
+        let [Part::Text(said), Part::Image { blob, media_type }] = &outcome.parts[..] else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(
+            (&**said, &**media_type),
+            ("shown\nExit code: 0", "image/png")
+        );
+        assert_eq!(
+            session.blobs.read(blob).unwrap(),
+            fs::read(&picture).unwrap()
+        );
+        // All of them stay in the conversation, so there can't be any number.
+        let outcome = run(&mut session, &shell, &show(8)).await;
+        let Some((Part::Text(more), images)) = outcome.parts[1..].split_last() else {
+            panic!("{outcome:?}");
+        };
+        assert!(
+            more.starts_with("Only the first 4 images are here."),
+            "{more}"
+        );
+        assert_eq!(images.len(), 2);
+        assert_eq!(fs::read_dir(all.path()).unwrap().count(), 0);
+        let outcome = run(&mut session, &shell, "echo none").await;
+        assert_eq!(outcome.parts.len(), 1);
+    }
+}
+
 /// Somebody has something new to say, so nobody can wait for the command any longer.
 #[tokio::test]
 async fn a_call_can_be_told_to_let_go() {

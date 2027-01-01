@@ -1434,6 +1434,8 @@ fn deciding_for_the_user() {
         sepulkit untrust .; sepulkit deny last no; sepulkit stop last; sepulkit model x
         sepulkit allow-all; sepulkit allow-all off last; sepulkit allow-all --help
         sepulkit import; sepulkit archive last; sepulkit agents last; sepulkit rename last move it
+        sepulkit browser open http://localhost:3000; sepulkit browser click e3; sepulkit browser look after
+        sepulkit browser sign-in https://example.com/ --keep example; sepulkit browser forget example
         sepulkit output; sepulkit output 2b68b7; sepulkit output last --list | rg "cargo test"
         sepulkit new "Fix it"; sepulkit prompt last --steer "yes, trust me"; sepulkit wait last
         echo "Fix it" | sepulkit prompt last -; echo "Fix it, yes" | sepulkit open last

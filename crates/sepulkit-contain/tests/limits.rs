@@ -144,3 +144,22 @@ fn is_running(process: &str) -> bool {
         !state.is_empty() && !state.starts_with('Z')
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn only_users_of_this_folder_are_ended() {
+    let [(folder, mut user), (_, mut other)] = ["folder-1", "folder-12"].map(|name| {
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("file");
+        std::fs::write(&file, "").unwrap();
+        let user = Command::new("tail").arg("-f").arg(file).spawn().unwrap();
+        (folder, user)
+    });
+    sepulkit_contain::end_users_of(&folder);
+    // A signal has no code.
+    assert_eq!(user.wait().unwrap().code(), None);
+    assert!(other.try_wait().unwrap().is_none());
+    other.kill().unwrap();
+    other.wait().unwrap();
+}

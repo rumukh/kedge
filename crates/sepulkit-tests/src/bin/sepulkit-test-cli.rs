@@ -10,7 +10,7 @@ use std::{
     thread,
 };
 
-use sepulkit_tests::{CLIENT_LOGS, hosts, needs_a_folder};
+use sepulkit_tests::{CLIENT_LOGS, WINDOW, hosts, needs_a_folder};
 use tracing::Level;
 
 /// On Windows, the first thread only has a small stack. This is even less, and the same everywhere, so
@@ -29,6 +29,10 @@ fn main() -> ExitCode {
             .with_ansi(false)
             .with_writer(Arc::new(log))
             .init();
+    }
+    if let Ok(more) = env::var(WINDOW) {
+        let more = more.split_whitespace().map(str::to_owned);
+        let _ = sepulkit_cli::WINDOW_FOR_TESTS.set(more.collect());
     }
     let first = thread::Builder::new().stack_size(FIRST_STACK);
     let first = first.spawn(sepulkit_cli::main);

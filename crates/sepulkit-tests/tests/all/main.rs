@@ -7,6 +7,7 @@ mod autostart;
 mod background;
 mod beyond;
 mod boards;
+mod browser;
 mod chain;
 mod changes;
 mod choices;

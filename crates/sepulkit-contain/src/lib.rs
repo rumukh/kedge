@@ -70,6 +70,38 @@ pub fn be_silent_if_ending() {
     platform::be_silent_if_ending();
 }
 
+/// Ends every program that has something from this folder in its arguments. Only the name of the folder counts, so it
+/// has to be one that nobody else has, such as a random number.
+///
+/// On macOS, a browser outlives a crash of whoever controls it: it has a process group of its own, and nobody
+/// adopts it. But its profile is in a folder that was made for it alone.
+#[cfg(unix)]
+pub fn end_users_of(folder: &Path) {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let Some(name) = folder.file_name() else {
+        return;
+    };
+    // `ps` can write special letters in the rest of the path in its own way.
+    let name = format!("/{}/", name.to_string_lossy());
+    let list = Command::new("ps")
+        .args(["-axww", "-o", "pid=", "-o", "args="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let list = list.map(|list| list.stdout).unwrap_or_default();
+    let list = String::from_utf8_lossy(&list);
+    for user in list.lines().filter(|line| line.contains(&name)) {
+        let id = user
+            .split_whitespace()
+            .next()
+            .and_then(|id| id.parse().ok());
+        if let Some(id) = id.and_then(Pid::from_raw) {
+            let _ = kill_process(id, Signal::KILL);
+        }
+    }
+}
+
 impl Contained {
     pub fn spawn(program: &Path, limits: Limits) -> io::Result<Self> {
         let mut command = Command::new(program);
