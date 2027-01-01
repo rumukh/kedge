@@ -420,6 +420,7 @@ fn code_in_a_command() {
         Language::Bash,
         r#"
         python3 -c "import shutil; shutil.rmtree('$HOME/other')" ## other`, which is outside
+        python3 -c "tmpdir = '$HOME/other'; shutil.rmtree(tmpdir)" ## outside the project
         python -c "import os; os.remove('$HOME/a.txt')"         ## outside the project
         python3 -c "import shutil, os; shutil.rmtree(os.path.expanduser('~/other'))" ## outside the project
         python3 - <<EOF⏎import shutil⏎p = '$HOME/other'⏎shutil.rmtree(p)⏎EOF ## outside the project
@@ -461,6 +462,9 @@ fn code_in_a_command() {
         node -e "console.log('remove', process.argv)" ~/other
         node -e "fs.rmSync('./dist', { recursive: true })"
         python3 -c "import tempfile, shutil; shutil.rmtree(tempfile.mkdtemp())"
+        python3 -c "import os, tempfile; os.remove(os.path.join(tempfile.gettempdir(), 'a.txt'))"
+        node -e "fs.rmSync(path.join(os.tmpdir(), 'a'), { recursive: true })"
+        node -e "const at = fs.mkdtempSync(path.join(os.tmpdir(), 'a-')); fs.rmSync(at, { recursive: true })"
         "#,
     );
 }

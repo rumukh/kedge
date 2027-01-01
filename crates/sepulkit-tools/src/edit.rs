@@ -5,6 +5,7 @@ use std::{
     env,
     path::{Path, PathBuf},
     sync::Arc,
+    time::SystemTime,
 };
 
 use async_trait::async_trait;
@@ -20,8 +21,10 @@ use crate::{
     arguments, blocking, call_check,
     diff::Diff,
     failure, files,
-    irreversible::{Found, Language, Situation, Start, may_change, project},
-    is_unclear, paths,
+    irreversible::{Found, Language, Situation, Start, Taken, may_change, project, takes_file},
+    is_unclear,
+    keeping::{Keeping, News, Taking},
+    paths,
     text::{self, Encoding},
     trust::{CurrentSettings, MOVED_AWAY, OWN, OwnSettings, UNTRUSTED, away, quote},
 };
@@ -29,11 +32,13 @@ use crate::{
 pub struct Edit {
     spec: ToolSpec,
     own_settings: Arc<CurrentSettings>,
+    keeping: Arc<Keeping>,
 }
 
 pub struct Write {
     spec: ToolSpec,
     own_settings: Arc<CurrentSettings>,
+    keeping: Arc<Keeping>,
 }
 
 #[derive(Deserialize)]
@@ -52,7 +57,7 @@ struct WriteArguments {
 }
 
 impl Edit {
-    pub fn new(own_settings: Arc<CurrentSettings>) -> Self {
+    pub fn new(own_settings: Arc<CurrentSettings>, keeping: Arc<Keeping>) -> Self {
         Self {
             spec: ToolSpec {
                 name: "edit".into(),
@@ -75,12 +80,13 @@ impl Edit {
                 }),
             },
             own_settings,
+            keeping,
         }
     }
 }
 
 impl Write {
-    pub fn new(own_settings: Arc<CurrentSettings>) -> Self {
+    pub fn new(own_settings: Arc<CurrentSettings>, keeping: Arc<Keeping>) -> Self {
         Self {
             spec: ToolSpec {
                 name: "write".into(),
@@ -101,6 +107,7 @@ impl Write {
                 }),
             },
             own_settings,
+            keeping,
         }
     }
 }
@@ -120,6 +127,7 @@ impl Tool for Edit {
         change(
             arguments_,
             context,
+            &self.keeping,
             |arguments: &EditArguments, old, name| {
                 let Some(old) = old else {
                     return Err(format!("{name}: it doesn't exist"));
@@ -164,6 +172,7 @@ impl Tool for Write {
         change(
             arguments_,
             context,
+            &self.keeping,
             |arguments: &WriteArguments, old, name| {
                 let count = |text: &[u8]| match text::count_lines(text) {
                     1 => "1 line".to_owned(),
@@ -254,11 +263,23 @@ fn why_ask(target: &Path, place: &Workplace, own_settings: &OwnSettings) -> Opti
     if !place.trusted {
         return Some(UNTRUSTED.into());
     }
+    let may_change = in_place(place, own_settings, |it| may_change(target, it));
+    (!may_change).then(|| {
+        let target = quote(&target.display().to_string());
+        format!("{target} is outside the project.")
+    })
+}
+
+fn in_place<T>(
+    place: &Workplace,
+    own_settings: &OwnSettings,
+    action: impl FnOnce(&Situation) -> T,
+) -> T {
     let start = Start::of(&|name| env::var(name).ok());
     let session = paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone());
     let project = project(&session, place.trusted_folder.as_deref(), &start);
     let scratch = paths::scratch(&place.scratch);
-    let situation = Situation {
+    action(&Situation {
         project: &project,
         session: &session,
         scratch: scratch.as_deref(),
@@ -272,10 +293,6 @@ fn why_ask(target: &Path, place: &Workplace, own_settings: &OwnSettings) -> Opti
         folder: &session,
         automation: &|_, _, _, _| None,
         work: &|_, _, _| None,
-    };
-    (!may_change(target, &situation)).then(|| {
-        let target = quote(&target.display().to_string());
-        format!("{target} is outside the project.")
     })
 }
 
@@ -315,9 +332,11 @@ struct Changed {
 async fn change<A: DeserializeOwned + HasPath>(
     arguments_: Value,
     context: ToolContext,
+    keeping: &Arc<Keeping>,
     make: impl Fn(&A, Option<Vec<u8>>, &str) -> Result<Changed, String> + Send + 'static,
 ) -> ToolOutcome {
     let cancel = context.cancel.clone();
+    let keeping = Arc::clone(keeping);
     blocking(&cancel, move |permit| {
         let arguments: A = arguments(&arguments_)?;
         let place = &context.place;
@@ -333,6 +352,22 @@ async fn change<A: DeserializeOwned + HasPath>(
             true => path.display().to_string(),
             false => name(&path, place),
         };
+        let taken = match A::IS_EDIT {
+            // It says itself what was there before.
+            true => Taken::default(),
+            false => in_place(place, &OwnSettings::default(), |it| takes_file(&path, it)),
+        };
+        let session = place.session;
+        let kept = keeping.keep(Taking {
+            session,
+            call: context.execution,
+            command: &format!("write {name}"),
+            folder: &place.folder,
+            taken,
+            git: &|| std::process::Command::new("git"),
+        });
+        let was_own = keeping.is_own(session, &path);
+        let begun = SystemTime::now();
         let changed = files::change(&path, &name, permit, |old| {
             let mut changed = make(&arguments, old, &name)?;
             let content = changed.content.take();
@@ -343,9 +378,14 @@ async fn change<A: DeserializeOwned + HasPath>(
                 );
             }
             Ok((content, changed))
-        })?;
+        });
+        if was_own {
+            keeping.has_written(session, path.clone(), begun);
+        }
+        let news = keeping.settle(kept);
+        let changed = changed?;
         let diff = changed.diff.as_ref();
-        Ok(ToolOutcome {
+        let outcome = ToolOutcome {
             parts: vec![Part::Text(changed.message)],
             details: json!({
                 "path": path.to_string_lossy(),
@@ -356,23 +396,31 @@ async fn change<A: DeserializeOwned + HasPath>(
             }),
             instructions: (context.instructions)(&[path]),
             ..ToolOutcome::default()
-        })
+        };
+        Ok(News::add_to(news, outcome))
     })
     .await
     .unwrap_or_else(failure)
 }
 
 trait HasPath {
+    /// Whether it only changes a part of the file.
+    const IS_EDIT: bool;
+
     fn path(&self) -> &str;
 }
 
 impl HasPath for EditArguments {
+    const IS_EDIT: bool = true;
+
     fn path(&self) -> &str {
         &self.path
     }
 }
 
 impl HasPath for WriteArguments {
+    const IS_EDIT: bool = false;
+
     fn path(&self) -> &str {
         &self.path
     }
@@ -639,7 +687,7 @@ mod tests {
     #[tokio::test]
     async fn edit_keeps_everything_else() {
         let mut session = Session::new();
-        let tool = Edit::new(Arc::default());
+        let tool = Edit::new(Arc::default(), Arc::default());
         let file = session.folder().join("a.txt");
         for (before, after) in [
             (
@@ -677,7 +725,10 @@ mod tests {
         let mut session = Session::new();
         session.instructions = Arc::new(at);
         let file = [session.folder().join("a.txt")];
-        let (write, edit) = (Write::new(Arc::default()), Edit::new(Arc::default()));
+        let (write, edit) = (
+            Write::new(Arc::default(), Arc::default()),
+            Edit::new(Arc::default(), Arc::default()),
+        );
         let edits = json!({ "path": "a.txt", "old_text": "one", "new_text": "two" });
         let tools: [(&dyn Tool, Value); 3] = [
             (&write, json!({ "path": "a.txt", "content": "one" })),
@@ -708,7 +759,7 @@ mod tests {
     #[tokio::test]
     async fn write_creates_and_replaces() {
         let mut session = Session::new();
-        let tool = Write::new(Arc::default());
+        let tool = Write::new(Arc::default(), Arc::default());
         let file = session.folder().join("new").join("ü.txt");
         let write = |content: &str| json!({ "path": "new/ü.txt", "content": content });
         let name = if cfg!(windows) {
@@ -758,7 +809,7 @@ mod tests {
         fs::write(real.join("a"), "one").unwrap();
         link_folder(&real, &session.folder().join("link"));
         let arguments = json!({ "path": "link/a", "old_text": "one", "new_text": "two" });
-        let tool = Edit::new(Arc::default());
+        let tool = Edit::new(Arc::default(), Arc::default());
         let outcome = session.call(&tool, arguments).await;
         assert!(!outcome.is_error, "{}", text(&outcome));
         assert_eq!(fs::read(real.join("a")).unwrap(), b"two");
@@ -768,7 +819,7 @@ mod tests {
             let link = session.folder().join("file link");
             std::os::unix::fs::symlink(real.join("a"), &link).unwrap();
             let arguments = json!({ "path": "file link", "content": "three" });
-            let tool = Write::new(Arc::default());
+            let tool = Write::new(Arc::default(), Arc::default());
             session.call(&tool, arguments).await;
             assert_eq!(fs::read(real.join("a")).unwrap(), b"three");
             assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
@@ -784,7 +835,10 @@ mod tests {
         fs::create_dir(&settings).unwrap();
         link_folder(session.scratch(), &session.folder().join("way out"));
         let own = Arc::new(CurrentSettings::new(vec![settings.join("trust.json")]));
-        let (edit, write) = (Edit::new(own.clone()), Write::new(own));
+        let (edit, write) = (
+            Edit::new(own.clone(), Arc::default()),
+            Write::new(own, Arc::default()),
+        );
 
         let mut place = session.place(&edit);
         let ask = |path: &str, place: &Workplace| {
@@ -854,7 +908,10 @@ mod tests {
         let session = Session::new();
         let path = r"\\sepulkit.invalid\share\a";
         let own = Arc::new(CurrentSettings::new(Vec::new()));
-        let (edit, write) = (Edit::new(own.clone()), Write::new(own));
+        let (edit, write) = (
+            Edit::new(own.clone(), Arc::default()),
+            Write::new(own, Arc::default()),
+        );
         let change = json!({ "path": path, "old_text": "a", "new_text": "b" });
         let content = json!({ "path": path, "content": "b" });
         let tools: [(&dyn Tool, Value, &str); 2] =

@@ -43,16 +43,31 @@ fn shells() -> Vec<Shell> {
 }
 
 fn shells_with(own_programs: &OwnPrograms) -> Vec<Shell> {
-    let variables = variables(own_programs);
+    all_shells(&variables(own_programs), own_programs, &Arc::default())
+}
+
+/// Those that start with these variables.
+pub fn shells_for(variables: &Variables, keeping: &Arc<Keeping>) -> Vec<Shell> {
+    all_shells(variables, &OwnPrograms::default(), keeping)
+}
+
+fn all_shells(
+    variables: &Variables,
+    own_programs: &OwnPrograms,
+    keeping: &Arc<Keeping>,
+) -> Vec<Shell> {
     #[cfg(windows)]
-    let all = [Interpreter::new(&variables), Interpreter::old(variables)];
+    let all = [
+        Interpreter::new(variables),
+        Interpreter::old(variables.clone()),
+    ];
     #[cfg(unix)]
-    let all = [Interpreter::find(variables).ok()];
-    let shells: Vec<Shell> = all
-        .into_iter()
-        .flatten()
-        .map(|interpreter| Shell::with(interpreter, own_programs.clone(), Arc::default()))
-        .collect();
+    let all = [Interpreter::find(variables.clone()).ok()];
+    let shells = all.into_iter().flatten().map(|interpreter| {
+        let own_programs = own_programs.clone();
+        Shell::with(interpreter, own_programs, Arc::default(), keeping.clone())
+    });
+    let shells: Vec<Shell> = shells.collect();
     assert!(!shells.is_empty());
     shells
 }
@@ -111,7 +126,10 @@ async fn while_the_shell_is_elsewhere_the_other_tools_name_the_whole_path() {
     for file in ["a.txt", "sub/a.txt"] {
         fs::write(folder.join(file), format!("{file}\n")).unwrap();
     }
-    let (edit, write) = (Edit::new(Arc::default()), WriteFile::new(Arc::default()));
+    let (edit, write) = (
+        Edit::new(Arc::default(), Arc::default()),
+        WriteFile::new(Arc::default(), Arc::default()),
+    );
     let whole = |file: &str| folder.join(file).display().to_string();
     let (a, b) = (whole("a.txt"), whole("b.txt"));
     for (command, [read, missing, edited, written]) in [
@@ -2086,7 +2104,14 @@ async fn odd_variables_do_no_harm() {
 async fn commands_run_in_the_other_powershell_while_windows_is_stuck() {
     let _turn = turn().await;
     let variables = variables(&OwnPrograms::default());
-    let with = |interpreter| Shell::with(interpreter, OwnPrograms::default(), Arc::default());
+    let with = |interpreter| {
+        Shell::with(
+            interpreter,
+            OwnPrograms::default(),
+            Arc::default(),
+            Arc::default(),
+        )
+    };
     let start_host = || Interpreter::new(&variables).map(with);
     let Some(shell) = start_host() else {
         return;

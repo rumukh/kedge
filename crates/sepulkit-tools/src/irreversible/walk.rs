@@ -199,6 +199,15 @@ impl Argument {
             is_name: false,
         }
     }
+
+    /// Whether it's `-Include` or `-Exclude`, which can be cut short.
+    fn picks(&self) -> bool {
+        let name = self.values.first().filter(|_| self.is_name);
+        name.map(|it| it.to_lowercase()).is_some_and(|name| {
+            let mut names = ["-include", "-exclude"].iter();
+            names.any(|it| it.starts_with(&name))
+        })
+    }
 }
 
 struct Function {
@@ -275,8 +284,7 @@ impl<'a> Walker<'a> {
         self.left.get() > 0
     }
 
-    /// Returns why to ask the user.
-    pub fn look_at(mut self, command: &str) -> Option<String> {
+    pub fn go_through(&mut self, command: &str) {
         let start = self.state.clone();
         self.round_of(command);
         let changing = mem::take(&mut self.changing);
@@ -309,6 +317,10 @@ impl<'a> Walker<'a> {
         let unclear = self.unclear.or(is_over.then_some(TOO_LONG));
         let more = self.has_more_reasons.then_some(MORE_REASONS).or(unclear);
         self.reasons.extend(more.map(Into::into));
+    }
+
+    /// Returns why to ask the user.
+    pub fn why_ask(&self) -> Option<String> {
         (!self.reasons.is_empty()).then(|| self.reasons.join("\n"))
     }
 
@@ -818,6 +830,11 @@ impl<'a> Walker<'a> {
         input: &Input,
     ) -> Asks<Vec<String>> {
         function.is_called.set(true);
+        if !self.state.is_remote && !self.state.is_contained {
+            let given = arguments.iter().flat_map(|it| &it.values);
+            let given = given.map(String::as_str);
+            self.places.guess_from(given, &self.state.folder);
+        }
         // It most likely runs them.
         self.blocks(blocks, &Input::default())?;
         // One that goes on calling itself doesn't tell anything new.
@@ -1587,8 +1604,18 @@ impl<'a> Walker<'a> {
             if let Some(code) = code::of(&name, &line, input) {
                 self.follow_code(shown, &code, &name)?;
             }
-            for (harm, path) in harms(&name, &line, input) {
-                self.judge(harm, shown, &path)?;
+            let (harms, moves) = (harms(&name, &line, input), moved(&name, &line, input));
+            if harms.is_empty() && moves.is_empty() {
+                self.guess(&name, &line);
+            }
+            let mut judged = Ok(());
+            for (harm, path) in harms {
+                // Git also knows a worktree by the end of its path.
+                let is_worktree = name == "git" && line.iter().any(|it| it == "worktree");
+                if is_worktree && !self.is_there(&path) {
+                    self.places.loses_something();
+                }
+                judged = judged.and(self.judge(harm, shown, &path));
                 let inside = path.strip_suffix('*');
                 let inside = inside.and_then(|it| it.strip_suffix(['/', '\\']));
                 let path = inside.unwrap_or(&path);
@@ -1597,10 +1624,11 @@ impl<'a> Walker<'a> {
                     self.files.gone.push(self.place(path));
                 }
             }
+            judged?;
             if let Some(written) = written_file(&name, &line, input) {
                 self.remember(&written.file, &written.text, written.is_added);
             }
-            for moved in moved(&name, &line, input) {
+            for moved in moves {
                 self.follow_moved(shown, &moved)?;
                 self.take_along(&moved);
             }
@@ -1917,39 +1945,88 @@ impl<'a> Walker<'a> {
             None => path,
         };
         self.apart(|this| {
-            for does in code::look_through(code, language, &this.left) {
-                match does {
-                    Does::Deletes(it) => this.judge(Harm::Deletes, program, &path(it))?,
-                    Does::Replaces(it) => this.judge(Harm::Replaces, program, &path(it))?,
-                    Does::Adds(it) => this.look_at_addition(&path(it))?,
-                    Does::Goes(it) => this.go_to(this.absolute(&path(it))),
-                    Does::Starts(line) => drop(this.line(line, &[], &Input::default())?),
+            let temporary = this.temporary_folder();
+            let found = code::look_through(code, language, &temporary, &this.left);
+            if !this.state.is_remote && !this.state.is_contained {
+                let deletes = found.iter().any(|it| matches!(it, Does::Deletes(_)));
+                this.places
+                    .guess_from_code(code, &this.state.folder, deletes);
+            }
+            let mut judged = Ok(());
+            for does in found {
+                let nothing = Input::default();
+                judged = judged.and(match does {
+                    Does::Deletes(it) => this.judge(Harm::Deletes, program, &path(it)),
+                    Does::Replaces(it) => this.judge(Harm::Replaces, program, &path(it)),
+                    Does::Adds(it) => this.look_at_addition(&path(it)),
+                    Does::Goes(it) => {
+                        this.go_to(this.absolute(&path(it)));
+                        Ok(())
+                    }
+                    Does::Starts(line) => this.line(line, &[], &nothing).map(drop),
                     Does::Runs(script) => {
                         let shell = match cfg!(windows) {
                             true => ["cmd", "/c"],
                             false => ["sh", "-c"],
                         };
                         let line = shell.map(Into::into).into_iter().chain([script]);
-                        this.line(line.collect(), &[], &Input::default())?;
+                        this.line(line.collect(), &[], &nothing).map(drop)
                     }
-                }
+                });
             }
-            Ok(())
+            judged
         })
     }
 
     fn judge(&self, harm: Harm, program: &str, path: &str) -> Asks {
         let path = self.absolute(path);
         let is_remote = self.state.is_remote;
+        let mut judged = Ok(());
         if !self.state.is_contained {
-            self.places.judge(harm, program, &path, is_remote)?;
+            if path.starts_with(UNKNOWN) && !is_remote {
+                // Most likely, it's about something here.
+                match harm {
+                    Harm::Deletes => self.places.loses_something_in(&self.state.folder),
+                    Harm::Replaces => self.places.may_replace(&within(&self.state.folder, &path)),
+                    _ => {}
+                }
+            }
+            judged = self.places.judge(harm, program, &path, is_remote);
         }
         if !is_remote {
-            for path in self.origins_of(path) {
-                self.places.judge(harm, program, &path, false)?;
+            for path in self.origins_of(path, harm == Harm::Replaces) {
+                judged = judged.and(self.places.judge(harm, program, &path, false));
             }
         }
-        Ok(())
+        judged
+    }
+
+    /// Whatever a program gets, it could write into that.
+    fn guess(&self, name: &str, arguments: &[String]) {
+        let is_here = !self.state.is_remote && !self.state.is_contained;
+        // What git does to files is known.
+        let is_known = name == "git"
+            || PACKERS.split(' ').any(|it| it == name)
+            || programs::only_reads(name, arguments)
+            || programs::makes_nothing(name, arguments);
+        if is_here && !is_known {
+            let names = programs::changed(name, arguments).into_iter();
+            let names = names.flat_map(|it| {
+                // `--file=path` and `-Path:path`
+                let value = it
+                    .strip_prefix('-')
+                    .and_then(|it| it.split_once(['=', ':']));
+                [Some(it), value.map(|(_, value)| value)]
+            });
+            let names: Vec<&str> = names.flatten().collect();
+            self.places
+                .guess_from(names.iter().copied(), &self.state.folder);
+            // It can have got that name just now.
+            let origins = |name: &&str| self.origins_of(self.absolute(name), true);
+            let origins: Vec<String> = names.iter().flat_map(origins).collect();
+            self.places
+                .guess_from(origins.iter().map(String::as_str), "");
+        }
     }
 
     /// Takes note of what's in a file from now on.
@@ -2073,15 +2150,16 @@ impl<'a> Walker<'a> {
         }
         let own = self.situation.own_settings;
         let itself = (!self.state.is_contained).then(|| path.clone());
-        let mut all = self.origins_of(path).into_iter().chain(itself);
+        let mut all = self.origins_of(path, true).into_iter().chain(itself);
         match all.any(|path| own.contain(&self.places.look(Path::new(&path)).path)) {
             true => Err(trust::OWN.into()),
             false => Ok(()),
         }
     }
 
-    /// Where everything that will be at a path is now.
-    fn origins_of(&self, path: String) -> Vec<String> {
+    /// Where everything that will be at a path is now. If something gets another content, that `goes_through`
+    /// links. In all other cases, it doesn't happen to what they lead to.
+    fn origins_of(&self, path: String, goes_through: bool) -> Vec<String> {
         let inside = |path: &str, folder: &str| -> Option<String> {
             let rest = path.strip_prefix(folder)?;
             (rest.is_empty() || rest.starts_with('/')).then(|| rest.into())
@@ -2100,8 +2178,9 @@ impl<'a> Walker<'a> {
             };
             for Origin { new, old, is_link } in &self.origins {
                 let origin = match inside(&path, new) {
-                    // Whatever happens to a link doesn't happen to what it leads to.
-                    Some(rest) if !is_link || !rest.is_empty() => format!("{old}{rest}"),
+                    Some(rest) if !is_link || goes_through || !rest.is_empty() => {
+                        format!("{old}{rest}")
+                    }
                     _ if !is_link && inside(new, folder).is_some() => old.clone(),
                     _ => continue,
                 };
@@ -2117,15 +2196,23 @@ impl<'a> Walker<'a> {
     /// Takes note of what's at another place from now on.
     fn follow_moved(&mut self, program: &str, moved: &Moved) -> Asks {
         let to = self.place(&moved.to);
-        if self.state.is_remote || self.state.is_contained || to.contains(UNKNOWN) {
+        if self.state.is_remote || self.state.is_contained {
             return Ok(());
         }
         let to = to.trim_end_matches('/');
+        let is_known = !to.contains(UNKNOWN);
+        let is_folder = is_known && self.places.look(Path::new(to)).kind == Kind::Folder;
+        if !moved.is_link {
+            self.mix(program, moved, to, is_folder);
+        }
+        if !is_known {
+            return Ok(());
+        }
         let discards = !moved.is_link && self.places.are_temporary_in(to);
-        let is_folder = self.places.look(Path::new(to)).kind == Kind::Folder;
+        let mut judged = Ok(());
         for from in moved.from.iter().take(MOST_VALUES) {
             if discards {
-                self.judge(Harm::Discards, program, from)?;
+                judged = judged.and(self.judge(Harm::Discards, program, from));
             }
             let from = self.absolute(from);
             let old = from.trim_end_matches('/');
@@ -2140,6 +2227,9 @@ impl<'a> Walker<'a> {
             if name.contains([UNKNOWN, '*', '?', '[']) {
                 // All of it goes there.
                 note(to.into(), folder);
+            }
+            // `[id].tsx` can also be its name.
+            if name.contains([UNKNOWN, '*', '?']) {
                 continue;
             }
             if !moved.is_itself {
@@ -2150,7 +2240,25 @@ impl<'a> Walker<'a> {
                 note(to.into(), old);
             }
         }
-        Ok(())
+        judged
+    }
+
+    /// If several get the same name, only the last one is left. That's so if there's no such folder, or if they
+    /// come from several ones.
+    fn mix(&self, program: &str, moved: &Moved, to: &str, is_folder: bool) {
+        for from in moved.from.iter().take(MOST_VALUES) {
+            let from = self.absolute(from);
+            let pattern = from.find([UNKNOWN, '*', '?', '[']);
+            let is_deep = pattern.is_some_and(|at| from[at..].contains(['/', UNKNOWN]));
+            let are_many = pattern.is_some() || moved.from.len() > 1;
+            // On another drive, they're copies, so nobody could tell what has only moved.
+            let drive = |path: &str| path.get(..2).map(str::to_lowercase);
+            let is_near = cfg!(unix) || to.contains(UNKNOWN) || drive(to) == drive(&from);
+            if are_many && is_near && (!is_folder || is_deep || moved.is_piped) {
+                // Nobody has to agree to that.
+                let _ = self.judge(Harm::Moves, program, &from);
+            }
+        }
     }
 
     /// Asks if a program gets a path to Sepulkit's own settings, unless it's known what it does with
@@ -2857,7 +2965,11 @@ impl<'a> Walker<'a> {
                 return Err(trust::OWN.into());
             }
             let from = self.absolute(&from);
-            for old in self.origins_of(from.clone()).into_iter().chain([from]) {
+            for old in self
+                .origins_of(from.clone(), true)
+                .into_iter()
+                .chain([from])
+            {
                 mounts.push(Origin {
                     new: to.trim_end_matches('/').into(),
                     old: old.trim_end_matches('/').into(),
@@ -2888,6 +3000,7 @@ impl<'a> Walker<'a> {
         let items = self.limited(items.to_vec());
         self.apart(|this| {
             let mut written = Vec::new();
+            let mut judged = Ok(());
             for item in items {
                 let lengths = line.iter().map(|argument| {
                     argument.len() + argument.matches(placeholder).count() * item.len()
@@ -2897,9 +3010,12 @@ impl<'a> Walker<'a> {
                 }
                 let line = line.iter();
                 let line = line.map(|argument| argument.replace(placeholder, &item));
-                written.extend(this.line(line.collect(), &[], &Input::default())?);
+                match this.line(line.collect(), &[], &Input::default()) {
+                    Ok(more) => written.extend(more),
+                    Err(reason) => judged = judged.and(Err(reason)),
+                }
             }
-            Ok(written)
+            judged.map(|()| written)
         })
     }
 }
@@ -2936,6 +3052,12 @@ fn one_file_each(program: &str, given: &[Argument]) -> Vec<Vec<String>> {
         let arguments = given.iter().enumerate();
         let values = arguments.flat_map(|(at, argument)| match chosen {
             Some((first, file)) if first == at => vec![file.clone()],
+            // `-Include a,b` is like `-Include a -Include b`. Otherwise, `b` would look like a path.
+            _ if at > 0 && given[at - 1].picks() => {
+                let name = &given[at - 1].values[0];
+                let named = argument.values.iter().flat_map(|value| [name, value]);
+                named.skip(1).cloned().collect()
+            }
             _ => argument.values.clone(),
         });
         values.collect()
@@ -2969,6 +3091,10 @@ fn is_parameter(text: &str) -> bool {
                 .all(|char| char.is_alphanumeric() || char == '_')
     })
 }
+
+/// They leave a file alone that has a second name. Everything that was in it is in the other one afterwards.
+const PACKERS: &str =
+    "gzip gunzip bzip2 bunzip2 xz unxz lzma unlzma pigz unpigz compress uncompress";
 
 /// An entry of a table in PowerShell, as [`Piece::Table`] writes it.
 fn entry(value: &str) -> Option<(&str, &str)> {

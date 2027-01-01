@@ -86,7 +86,9 @@ impl Walker<'_> {
             "pwd" | "get-location" => vec![self.state.folder.clone()],
 
             // Wherever these are, they're new.
-            "mktemp" | "new-temporaryfile" | "[io.path]::gettempfilename" => unknown(),
+            "mktemp" | "new-temporaryfile" | "[io.path]::gettempfilename" => {
+                vec![format!("{}/{UNKNOWN}", self.temporary_folder())]
+            }
             "[io.path]::gettemppath" => vec![format!("{}/", self.temporary_folder())],
             "[environment]::getfolderpath" => {
                 let is_home = arguments
@@ -196,6 +198,8 @@ impl Walker<'_> {
                 if paths.is_empty() {
                     paths.push(".".into());
                 }
+                // They can be only names, and those mean something in the current folder.
+                let names = parameters.has("name").then(|| format!("./{SOME}"));
                 absolute(paths)
                     .into_iter()
                     .flat_map(|mut path| {
@@ -208,6 +212,7 @@ impl Walker<'_> {
                             vec![path]
                         }
                     })
+                    .chain(names)
                     .collect()
             }
             "find" => found(arguments),
@@ -317,7 +322,7 @@ impl Walker<'_> {
         folder.into()
     }
 
-    fn temporary_folder(&self) -> String {
+    pub(super) fn temporary_folder(&self) -> String {
         let folder = ["TMPDIR", "TEMP", "TMP"]
             .iter()
             .find_map(|name| (self.situation.variable)(name));

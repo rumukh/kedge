@@ -20,7 +20,7 @@ use std::{
 
 use async_trait::async_trait;
 use sepulkit_core::{
-    id::{PromptId, SessionId},
+    id::{ExecutionId, PromptId, SessionId},
     message::Part,
     tool::{
         Background, CallCheck, FindInstructions, Tool, ToolContext, ToolOutcome, ToolSpec,
@@ -28,13 +28,16 @@ use sepulkit_core::{
     },
 };
 use serde::{Deserialize, Deserializer, Serialize, de};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
 
 use crate::{
     AGENT_MARK, AutomationCall, CALL_MARK, KnownAutomations, SESSION_MARK, WORK_MARK, WorkCall,
     ZONE_MARK, arguments, call_check, failure,
-    irreversible::{Found, Situation, Start, in_time, project, read_settings, why_ask},
+    irreversible::{
+        Found, Situation, Start, in_time, project, read_settings, takes, why_ask, within,
+    },
+    keeping::{Keeping, Kept, News, Taking},
     paths,
     process::{self, End, Finished, Limit, Paused, Stop, Variables, Watch},
     trust::{CurrentSettings, UNTRUSTED},
@@ -59,6 +62,8 @@ use interpreter::Interpreter;
 pub use interpreter::LANGUAGE;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub use tests::shells_for;
 
 /// Long enough for 99% of the commands that a developer's agent has run. A command that hangs is
 /// rare, and one that's stopped just before it's done has wasted all its time.
@@ -71,6 +76,10 @@ const LONGEST_TRY: Duration = Duration::from_secs(60);
 /// processes that can't be stopped are given up much earlier.
 const LONGEST_STOP: Duration = Duration::from_secs(20);
 
+/// The same for what has to happen before a command can run. Usually that's a few milliseconds as well, and
+/// a second or two for thousands of files.
+const LONGEST_KEEPING: Duration = Duration::from_secs(60);
+
 pub struct Shell {
     spec: ToolSpec,
     interpreter: Arc<Interpreter>,
@@ -79,6 +88,7 @@ pub struct Shell {
     /// Those that go on without their calls.
     ongoing: Ongoing,
     automations: KnownAutomations,
+    keeping: Arc<Keeping>,
 }
 
 #[derive(Deserialize)]
@@ -177,6 +187,15 @@ struct Ran {
     changes: Option<Changes>,
 }
 
+/// What there is to say about a command that's over.
+struct Over {
+    ran: Result<Ran, Trouble>,
+    output: Collected,
+    took: Duration,
+    /// About what it has thrown away.
+    news: News,
+}
+
 struct Changes {
     folder: PathBuf,
     variables: BTreeMap<String, Option<String>>,
@@ -198,15 +217,17 @@ impl Shell {
     pub fn new(
         own_programs: OwnPrograms,
         own_settings: Arc<CurrentSettings>,
+        keeping: Arc<Keeping>,
     ) -> Result<Self, String> {
         let interpreter = Interpreter::find(variables(&own_programs))?;
-        Ok(Self::with(interpreter, own_programs, own_settings))
+        Ok(Self::with(interpreter, own_programs, own_settings, keeping))
     }
 
     fn with(
         interpreter: Interpreter,
         own_programs: OwnPrograms,
         own_settings: Arc<CurrentSettings>,
+        keeping: Arc<Keeping>,
     ) -> Self {
         process::no_error_dialogs();
         let description = format!(
@@ -252,6 +273,7 @@ impl Shell {
             own_settings,
             ongoing: Ongoing::default(),
             automations: KnownAutomations::default(),
+            keeping,
         }
     }
 
@@ -302,6 +324,17 @@ impl Shell {
             #[cfg(windows)]
             Err(Trouble::Changed(news)) => Err(problem(news.into())),
         }
+    }
+
+    /// From now on, it's as if Windows were stuck.
+    #[cfg(all(test, windows))]
+    pub async fn get_stuck(&self) {
+        // One that's just being created would still work.
+        while !self.interpreter.has_all_spares() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.interpreter.act_stuck(true);
+        self.interpreter.kill_spares();
     }
 }
 
@@ -382,15 +415,32 @@ impl Tool for Shell {
         let folder = call.folder().to_owned();
         let has_own_limit = call.has_own_limit;
         let (sender, mut result) = oneshot::channel();
+        let call = Arc::new(call);
         let started = {
             let interpreter = Arc::clone(&self.interpreter);
             let own_programs = self.own_programs.clone();
             let command = Arc::clone(&command);
             let instructions = Arc::clone(&context.instructions);
+            let check = Check::new(self);
+            let place = context.place.clone();
             // A thread of its own can wait for the process, its output and its time limit all at
             // once, and it keeps the time limit even if everything else is busy.
             thread::Builder::new().name("shell".into()).spawn(move || {
-                let run = || call.run(&interpreter, &own_programs, &command, &*instructions);
+                let run = || {
+                    let keeping = Arc::clone(&check.keeping);
+                    let kept = check.keep(&call, place, command.call);
+                    let settle = || match kept {
+                        Some(kept) => keeping.settle(kept),
+                        None => Some(News::of_nothing()),
+                    };
+                    call.run(
+                        &interpreter,
+                        &own_programs,
+                        &command,
+                        &*instructions,
+                        settle,
+                    )
+                };
                 let ended = panic::catch_unwind(AssertUnwindSafe(run));
                 let ended = ended.unwrap_or_else(|_| Some((command.is_over(), failure(CRASHED))));
                 match ended {
@@ -481,6 +531,7 @@ struct Check {
     interpreter: Arc<Interpreter>,
     own_settings: Arc<CurrentSettings>,
     automations: KnownAutomations,
+    keeping: Arc<Keeping>,
 }
 
 /// Where a command would run.
@@ -509,17 +560,52 @@ impl Check {
             interpreter: Arc::clone(&shell.interpreter),
             own_settings: Arc::clone(&shell.own_settings),
             automations: shell.automations.clone(),
+            keeping: Arc::clone(&shell.keeping),
         }
     }
 
     /// In a folder that the user trusts.
     fn trusted(&self, call: &Call, place: &Workplace) -> Option<String> {
+        self.in_place(call, place, |at| self.why_ask(&call.command, at))
+    }
+
+    /// Saves what a command takes away, right before it runs. `None` if nobody could find out what that is.
+    fn keep(self, call: &Arc<Call>, place: Workplace, id: ExecutionId) -> Option<Kept> {
+        let call = Arc::clone(call);
+        let keep = move || {
+            let look =
+                |at: &At| self.with_situation(&call.command, at, |it| takes(&call.command, it));
+            let mut taken = self.in_place(&call, &place, look);
+            if call.background == Some(Background::Server) {
+                // It mostly serves the file that it gets, and somebody else works on that meanwhile.
+                taken.losses.retain(|loss| !loss.is_guess);
+            }
+            // It doesn't get what earlier commands have changed. With another `PATH`, that could be any
+            // program, and nobody would look after it.
+            let git = || {
+                let mut git = std::process::Command::new("git");
+                git.env_clear().envs(self.interpreter.variables().iter());
+                git
+            };
+            self.keeping.keep(Taking {
+                session: call.session,
+                call: id,
+                command: &call.command,
+                folder: call.folder(),
+                taken,
+                git: &git,
+            })
+        };
+        within(LONGEST_KEEPING, keep).ok()?.ok()
+    }
+
+    fn in_place<T>(&self, call: &Call, place: &Workplace, action: impl FnOnce(&At) -> T) -> T {
         let mut variables = self.interpreter.variables().clone();
         let start = start(&variables);
         variables.change(&call.state.variables);
         let scratch = paths::scratch(&place.scratch);
         let session = paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone());
-        let at = At {
+        action(&At {
             session: place.session,
             project: &project(&session, place.trusted_folder.as_deref(), &start),
             session_folder: &session,
@@ -529,8 +615,7 @@ impl Check {
             start: &start,
             knows_other: call.state.knows_other,
             may_look: true,
-        };
-        self.why_ask(&call.command, &at)
+        })
     }
 
     /// The user has to approve it in any case, so this is only about what else they should know. Nobody
@@ -554,47 +639,47 @@ impl Check {
     }
 
     fn why_ask(&self, command: &str, at: &At) -> Option<String> {
+        self.with_situation(command, at, |it| why_ask(command, it))
+    }
+
+    fn with_situation<T>(&self, command: &str, at: &At, action: impl FnOnce(&Situation) -> T) -> T {
         let session = at.session_folder;
-        why_ask(
-            command,
-            &Situation {
-                language: LANGUAGE,
-                project: at.project,
-                session,
-                scratch: at.scratch,
-                folder: at.folder,
-                variable: &|name| at.variables.get(name)?.to_str().map(Into::into),
-                start: at.start,
-                own_settings: &self.own_settings.get(),
-                look: &|path| match at.may_look {
-                    true => Found::from(session, path),
-                    false => Found::nothing(path),
-                },
-                read: &|path| at.may_look.then(|| read_settings(session, path))?,
-                automation: &|folder, is_remote, arguments, before| {
-                    let call = AutomationCall {
-                        session: Some(at.session),
-                        session_folder: session,
-                        folder,
-                        is_remote,
-                        arguments,
-                        before,
-                    };
-                    let look =
-                        |command: &str, folder: &Path| self.why_ask_look(command, folder, at);
-                    let asks = self.automations.why_ask(&call, look);
-                    asks.or_else(|| self.why_unclear(command, arguments, at))
-                },
-                work: &|is_remote, arguments, input| {
-                    self.automations.why_ask_for_work(&WorkCall {
-                        session: Some(at.session),
-                        is_remote,
-                        arguments,
-                        input,
-                    })
-                },
+        action(&Situation {
+            language: LANGUAGE,
+            project: at.project,
+            session,
+            scratch: at.scratch,
+            folder: at.folder,
+            variable: &|name| at.variables.get(name)?.to_str().map(Into::into),
+            start: at.start,
+            own_settings: &self.own_settings.get(),
+            look: &|path| match at.may_look {
+                true => Found::from(session, path),
+                false => Found::nothing(path),
             },
-        )
+            read: &|path| at.may_look.then(|| read_settings(session, path))?,
+            automation: &|folder, is_remote, arguments, before| {
+                let call = AutomationCall {
+                    session: Some(at.session),
+                    session_folder: session,
+                    folder,
+                    is_remote,
+                    arguments,
+                    before,
+                };
+                let look = |command: &str, folder: &Path| self.why_ask_look(command, folder, at);
+                let asks = self.automations.why_ask(&call, look);
+                asks.or_else(|| self.why_unclear(command, arguments, at))
+            },
+            work: &|is_remote, arguments, input| {
+                self.automations.why_ask_for_work(&WorkCall {
+                    session: Some(at.session),
+                    is_remote,
+                    arguments,
+                    input,
+                })
+            },
+        })
     }
 
     /// The same for a command that looks first. The host will run it, so it doesn't have the variables of
@@ -707,13 +792,14 @@ impl Call {
     }
 
     /// Runs it until it has ended. Returns whether its call has returned before that. Then the outcome is
-    /// only about the rest. `None` if somebody else looks after it by now.
+    /// only about the rest. `None` if somebody else looks after it by now. `settle` is called at the end.
     fn run(
-        self,
+        &self,
         interpreter: &Interpreter,
         own_programs: &OwnPrograms,
         command: &Watched,
         instructions: &FindInstructions,
+        settle: impl FnOnce() -> Option<News>,
     ) -> Option<(bool, ToolOutcome)> {
         let mut variables = self.state.variables.clone();
         own_programs.add_to_changes(&mut variables);
@@ -733,21 +819,26 @@ impl Call {
         };
         let run = |watch: Watch| interpreter.run(&shell_command, watch, &|| command.begins());
         let ran = match command.watch(run) {
-            Ok(Went::Paused(paused)) => return Some((true, look_after(command, paused)?)),
+            Ok(Went::Paused(paused)) => return Some((true, look_after(command, paused, settle)?)),
             Ok(Went::Ended(ran)) => Ok(ran),
             Err(trouble) => Err(trouble),
         };
         let took = command.age();
         let was_let_go = command.is_over();
-        let collected = command.output().finish();
+        let over = Over {
+            ran,
+            output: command.output().finish(),
+            took,
+            news: settle().unwrap_or_default(),
+        };
         let outcome = match was_let_go {
-            true => end_of(command, ran, collected, took),
+            true => end_of(command, over),
             false => {
                 let state = State {
                     knows_other: knows_other.get(),
                     ..self.state.clone()
                 };
-                let mut outcome = self.outcome(own_programs, command, ran, collected, took, state);
+                let mut outcome = self.outcome(own_programs, command, over, state);
                 let now = match &outcome.state {
                     Some(state) => folder(state),
                     None => self.state.folder.clone(),
@@ -766,13 +857,17 @@ impl Call {
         &self,
         own_programs: &OwnPrograms,
         command: &Watched,
-        ran: Result<Ran, Trouble>,
-        collected: Collected,
-        took: Duration,
+        over: Over,
         mut state: State,
     ) -> ToolOutcome {
+        let Over {
+            ran,
+            output: collected,
+            took,
+            news,
+        } = over;
         let folder = self.folder();
-        let mut notes = String::new();
+        let mut notes = with_line_end(news.text);
         let mut ran = match ran {
             Ok(ran) => ran,
             // It was checked for this folder, so it can't just run in another one.
@@ -794,7 +889,7 @@ impl Call {
                 let text = with_line_end(collected.text);
                 return ToolOutcome {
                     state: (state != self.state).then(|| json!(state)),
-                    ..failure(format!("{text}{}", trouble.says()))
+                    ..failure(format!("{text}{notes}{}", trouble.says()))
                 };
             }
         };
@@ -829,6 +924,7 @@ impl Call {
         let mut details = ran.details(meaning, took, collected.file.as_deref());
         let folder = state.folder.as_ref().unwrap_or(&self.session_folder);
         details["folder"] = json!(folder.to_string_lossy());
+        add_to(&mut details, news.details);
         ToolOutcome {
             parts: vec![Part::Text(with_line_end(collected.text) + &notes)],
             is_error: ran.is_error(meaning),
@@ -841,7 +937,11 @@ impl Call {
 
 /// Goes on looking after a command whose call has returned, until it has ended. Returns what the agent has
 /// to know about that, or `None` if somebody else looks after it by now.
-fn look_after(command: &Watched, mut paused: Paused) -> Option<ToolOutcome> {
+fn look_after(
+    command: &Watched,
+    mut paused: Paused,
+    settle: impl FnOnce() -> Option<News>,
+) -> Option<ToolOutcome> {
     let ran = loop {
         // Whoever has wanted it may have given up.
         paused = command.hand_out(paused)?;
@@ -852,16 +952,21 @@ fn look_after(command: &Watched, mut paused: Paused) -> Option<ToolOutcome> {
             Err(trouble) => break Err(trouble),
         }
     };
-    let rest = command.output().finish();
-    Some(end_of(command, ran, rest, command.age()))
+    let over = Over {
+        ran,
+        output: command.output().finish(),
+        took: command.age(),
+        news: settle().unwrap_or_default(),
+    };
+    Some(end_of(command, over))
 }
 
-/// The same on a thread of its own.
+/// The same on a thread of its own. What another host has saved for it is up to [`Keeping::clean`].
 fn go_on(command: Arc<Watched>, paused: Paused) {
     let started = {
         let command = Arc::clone(&command);
         thread::Builder::new().name("shell".into()).spawn(move || {
-            let ended = AssertUnwindSafe(|| look_after(&command, paused));
+            let ended = AssertUnwindSafe(|| look_after(&command, paused, || None));
             let ended = panic::catch_unwind(ended).unwrap_or_else(|_| Some(failure(CRASHED)));
             if let Some(outcome) = ended {
                 command.has_ended(outcome);
@@ -882,12 +987,13 @@ const NO_FOLDER: &str =
 /// What the agent has to know about the end of a command whose call has returned before. It gets this
 /// much later, and next to other things, so it has to say what it's about. Users only see the first line
 /// at first, so that one says how it has ended.
-fn end_of(
-    command: &Watched,
-    ran: Result<Ran, Trouble>,
-    rest: Collected,
-    took: Duration,
-) -> ToolOutcome {
+fn end_of(command: &Watched, over: Over) -> ToolOutcome {
+    let Over {
+        ran,
+        output: rest,
+        took,
+        news,
+    } = over;
     let name = in_short(command.text());
     let ran = match ran {
         Ok(ran) => ran,
@@ -913,16 +1019,25 @@ fn end_of(
     };
     let more = ran.what_else().map(|more| format!("{more}\n"));
     let text = format!(
-        "This {how}: {name}\n{}{}{}",
+        "This {how}: {name}\n{}{}{}{}",
         with_line_end(rest.text),
+        with_line_end(news.text),
         more.unwrap_or_default(),
         command.output().place(),
     );
+    let mut details = ran.details(meaning, took, rest.file.as_deref());
+    add_to(&mut details, news.details);
     ToolOutcome {
         parts: vec![Part::Text(text)],
         is_error: ran.is_error(meaning),
-        details: ran.details(meaning, took, rest.file.as_deref()),
+        details,
         ..ToolOutcome::default()
+    }
+}
+
+fn add_to(details: &mut Value, more: Map<String, Value>) {
+    if let Value::Object(details) = details {
+        details.extend(more);
     }
 }
 

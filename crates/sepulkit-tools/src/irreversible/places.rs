@@ -6,8 +6,11 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use sepulkit_saved::pattern;
+
 use super::{
-    Asks, Found, Kind, SOME, Situation, UNKNOWN, files::is_everything, walk::without_parents,
+    Asks, Found, Kind, SOME, Situation, UNKNOWN, files::is_everything, losses::Losses,
+    walk::without_parents,
 };
 use crate::trust;
 
@@ -32,11 +35,23 @@ pub enum Harm {
     Opens,
     /// What isn't committed in a repository.
     Resets,
+    /// What git doesn't know in a repository.
+    Cleans,
+    /// Something in the repository itself.
+    Forgets,
+    /// The same as [`Self::Resets`], but nobody has to agree to that. The same goes for the next ones.
+    Touches,
+    /// Git puts other files there, but refuses that for all that it doesn't have, unless it should ignore them.
+    Switches,
+    /// It goes. But whoever does that refuses if anybody could miss it, or nobody can tell whether it's a file.
+    Takes,
+    /// It only goes to another place.
+    Moves,
 }
 
 /// How much is meant.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Extent {
+pub enum Extent {
     /// What's at the path.
     Itself,
     /// Everything in the folder.
@@ -56,7 +71,7 @@ impl Extent {
 /// Without these, everything that a repository has ever had is gone.
 const HISTORY: [&str; 4] = ["objects", "refs", "logs", "packed-refs"];
 
-enum Spot {
+pub enum Spot {
     /// It isn't a file, or nobody can tell what it is.
     Nothing,
     Here(PathBuf, Extent),
@@ -75,6 +90,7 @@ pub struct Places<'a> {
     temporary: OnceCell<Vec<PathBuf>>,
     seen: RefCell<HashMap<PathBuf, Found>>,
     left: Cell<usize>,
+    pub losses: RefCell<Losses>,
 }
 
 impl<'a> Places<'a> {
@@ -85,7 +101,13 @@ impl<'a> Places<'a> {
             temporary: OnceCell::new(),
             seen: RefCell::default(),
             left: Cell::new(LOOKS),
+            losses: RefCell::default(),
         }
+    }
+
+    /// The same as [`Self::look`] for something that no question depends on.
+    pub fn look_once(&self, path: &Path) -> Found {
+        (self.situation.look)(path)
     }
 
     pub fn look(&self, path: &Path) -> Found {
@@ -115,7 +137,17 @@ impl<'a> Places<'a> {
 
     /// Whether a program may do this to a path, which has to be absolute and have slashes.
     pub fn judge(&self, harm: Harm, program: &str, path: &str, is_remote: bool) -> Asks {
-        let place = match self.locate(path, is_remote) {
+        let spot = self.locate(path, is_remote);
+        if let Spot::Here(at, extent) = &spot {
+            self.loses(harm, program, path, at, *extent);
+        }
+        let harm = match harm {
+            Harm::Touches | Harm::Switches | Harm::Takes | Harm::Moves => return Ok(()),
+            Harm::Cleans => Harm::Deletes,
+            Harm::Forgets => Harm::Resets,
+            harm => harm,
+        };
+        let place = match spot {
             Spot::Nothing => return Ok(()),
             Spot::System => "",
             Spot::Elsewhere(folder, extent) => {
@@ -141,7 +173,7 @@ impl<'a> Places<'a> {
             Harm::Replaces | Harm::Links | Harm::Changes => "replaces",
             Harm::Discards => "moves",
             Harm::Opens => "changes the permissions of everything in",
-            Harm::Resets => "throws away changes in",
+            _ => "throws away changes in",
         };
         let mut path = path.replace(SOME, "…").replace(UNKNOWN, "…");
         if cfg!(windows) && !path.starts_with('/') {
@@ -153,6 +185,25 @@ impl<'a> Places<'a> {
             _ => "",
         };
         Err(format!("{program} {does} {path}{place}{end}."))
+    }
+
+    /// The path if it's a file or a folder on this computer, and only that one.
+    pub fn place_here(&self, path: &str) -> Option<PathBuf> {
+        match self.locate(path, false) {
+            Spot::Here(path, Extent::Itself) => Some(path),
+            _ => None,
+        }
+    }
+
+    pub fn is_scratch(&self, path: &Path) -> bool {
+        let scratch = self.situation.scratch;
+        scratch.is_some_and(|scratch| path.starts_with(scratch))
+    }
+
+    /// Whether it's on another computer, and the project isn't.
+    pub fn is_away(&self, path: &Path) -> bool {
+        let is_share = |path: &Path| path.to_string_lossy().starts_with(r"\\");
+        is_share(path) && !is_share(self.situation.project)
     }
 
     /// Whether something that's moved there is with the temporary files then.
@@ -234,10 +285,8 @@ impl<'a> Places<'a> {
         let project = self.situation.project;
         // An agent may do there what it wants, too. Otherwise it would have to ask before it can clean
         // up after itself.
-        let scratch = self.situation.scratch;
-        let is_scratch = scratch.is_some_and(|scratch| path.starts_with(scratch));
         let is_in_project = path.starts_with(project);
-        if is_scratch || is_in_project && !self.is_home {
+        if self.is_scratch(path) || is_in_project && !self.is_home {
             if harm != Harm::Deletes {
                 return Ok(None);
             }
@@ -287,7 +336,7 @@ impl<'a> Places<'a> {
 
     /// Whether it's in a folder for temporary files. All of such a folder is a different matter:
     /// other programs use it, too.
-    fn is_temporary(&self, path: &Path, extent: Extent) -> bool {
+    pub fn is_temporary(&self, path: &Path, extent: Extent) -> bool {
         let folders = self.temporary.get_or_init(|| {
             let folders = self.situation.start.temporary.iter();
             folders.map(|folder| self.look(folder).path).collect()
@@ -298,7 +347,7 @@ impl<'a> Places<'a> {
     }
 
     /// Whether package managers and the like get it again by themselves.
-    fn is_cache(&self, path: &Path) -> bool {
+    pub fn is_cache(&self, path: &Path) -> bool {
         let Some(home) = self.situation.start.home.as_deref() else {
             return false;
         };
@@ -308,7 +357,7 @@ impl<'a> Places<'a> {
             .is_ok_and(|inside| caches.any(|cache| inside.starts_with(cache)))
     }
 
-    fn locate(&self, path: &str, is_remote: bool) -> Spot {
+    pub fn locate(&self, path: &str, is_remote: bool) -> Spot {
         // An address, but not `C://folder`.
         let is_address = path
             .split_once("://")
@@ -408,7 +457,7 @@ const CACHES: &str = ".npm/_cacache .npm/_npx .npm/_logs .cache/pip .cache/uv .c
      AppData/Local/go-build AppData/Local/node-gyp/Cache AppData/Local/ms-playwright";
 
 /// Whether it's in `C:\temp` or `C:\tmp`.
-fn is_usual_scrap(path: &Path) -> bool {
+pub fn is_usual_scrap(path: &Path) -> bool {
     let mut parts = path
         .components()
         .skip_while(|part| matches!(part, Component::Prefix(_) | Component::RootDir));
@@ -450,41 +499,9 @@ fn fits(pattern: &str, name: &str) -> bool {
         return false;
     }
     match IGNORES_CASE {
-        true => fits_exactly(&pattern.to_lowercase(), name),
-        false => fits_exactly(pattern, name),
+        true => pattern::fits(&pattern.to_lowercase(), name),
+        false => pattern::fits(pattern, name),
     }
-}
-
-fn fits_exactly(pattern: &str, name: &str) -> bool {
-    let mut left = pattern.chars();
-    let Some(first) = left.next() else {
-        return name.is_empty();
-    };
-    let left = left.as_str();
-    let mut after = name.chars();
-    let next = after.next();
-    match first {
-        '*' => {
-            let left = left.trim_start_matches('*');
-            let mut ends = name.char_indices().map(|(at, _)| at).chain([name.len()]);
-            ends.any(|at| fits_exactly(left, &name[at..]))
-        }
-        '?' => next.is_some() && fits_exactly(left, after.as_str()),
-        '[' if let Some((set, left)) = left.split_once(']') => {
-            next.is_some_and(|next| is_in_set(next, set)) && fits_exactly(left, after.as_str())
-        }
-        first => next == Some(first) && fits_exactly(left, after.as_str()),
-    }
-}
-
-/// What's in square brackets: `a-z_`, or `!a-z_` for everything else.
-fn is_in_set(char: char, set: &str) -> bool {
-    let others = set.strip_prefix(['!', '^']);
-    let all: Vec<char> = others.unwrap_or(set).chars().collect();
-    let is_range =
-        |part: &[char]| matches!(part, [start, '-', end] if (*start..=*end).contains(&char));
-    let is_in = all.contains(&char) || all.windows(3).any(is_range);
-    is_in != others.is_some()
 }
 
 #[cfg(test)]
