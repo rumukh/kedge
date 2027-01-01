@@ -44,7 +44,9 @@ use files::{Journal, Permit};
 use keeping::Keeping;
 pub use process::{Thing, ThingRef};
 use read::Read;
-pub use shell::{Commands, Held, Look, Offered, Ongoing, folder as shell_folder};
+pub use shell::{
+    Commands, Held, Look, Offered, Ongoing, folder as shell_folder, temporary as temporary_folder,
+};
 use shell::{OwnPrograms, Shell};
 use trust::CurrentSettings;
 
@@ -312,6 +314,7 @@ mod tests {
             trusted_folder: None,
             state: None,
             shell_folder: None,
+            temporary: std::env::temp_dir(),
         };
         let mut all = tools.all().iter();
         let tool = all.find(|tool| tool.spec().name == name).unwrap();

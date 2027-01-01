@@ -114,6 +114,7 @@ impl World {
                 trusted_folder: None,
                 state: None,
                 shell_folder: None,
+                temporary: std::env::temp_dir(),
             },
             watcher,
             found,

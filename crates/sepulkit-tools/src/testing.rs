@@ -47,6 +47,7 @@ impl Session {
                 trusted_folder: None,
                 state: None,
                 shell_folder: None,
+                temporary: std::env::temp_dir(),
             },
             states: HashMap::new(),
             blobs: Arc::default(),
@@ -84,6 +85,7 @@ impl Session {
         Workplace {
             state: self.state(tool).cloned(),
             shell_folder: self.states.get("shell").and_then(crate::shell_folder),
+            temporary: crate::temporary_folder(self.states.get("shell")),
             ..self.place.clone()
         }
     }
