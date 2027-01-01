@@ -38,10 +38,27 @@ fn shell(command: &str) -> Step {
     call("shell", json!({ "command": command }))
 }
 
-/// A model needs some time to think. Meanwhile, somebody looks at the files.
-fn slowly(steps: Vec<Step>) -> Vec<Step> {
-    let slow = |step| Step { pause: 700, ..step };
-    steps.into_iter().map(slow).collect()
+/// Lets the agent of this session run a command as soon as somebody has looked at the files. A real model needs so long
+/// for its first words that this is nearly always the case. Returns the output and the notes.
+fn after_a_look(real: &Real, arguments: &[&str], title: &str, command: &str) -> (String, String) {
+    let go = real.rig.project().with_file_name(format!("go {title}"));
+    let step = Step {
+        held: Some(go.display().to_string()),
+        ..shell(command)
+    };
+    let text = prompt(title, &[step, say("Done.")]);
+    let mut asking = real.command(&[arguments, &[&text]].concat());
+    let asking = asking.spawn().unwrap();
+    let looks = real.rig.place.folder.join("looks");
+    wait_until("the turn", || {
+        fs::read_dir(&looks).is_ok_and(|mut all| all.next().is_some())
+    });
+    // Whoever asks gets the answer after a look.
+    real.fine(&["changes", arguments[1]]);
+    fs::write(go, "").unwrap();
+    let done = asking.wait_with_output().unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+    (text(&done.stdout), text(&done.stderr))
 }
 
 /// What a person sees in front of the exit code: the note at the end.
@@ -121,8 +138,8 @@ fn a_list_of_the_whole_session_knows_what_came_in_between() {
     assert_eq!(real.fine(&["changes", "whole"]), nothing);
 
     real.rig.file("notes.txt", "one\ntwo\n");
-    let steps = slowly(vec![shell("echo three > new.txt"), say("Done.")]);
-    let (_, _, notes) = real.sepulkit(&["prompt", "whole", &prompt("Two", &steps)]);
+    let command = "echo three > new.txt";
+    let (_, notes) = after_a_look(&real, &["prompt", "whole"], "Two", command);
     let line = line(&real, "whole", &notes);
     assert_eq!(line, "1 file changed +1 −0 · no check seen");
     let whole = real.fine(&["changes", "whole", "--all"]);
@@ -133,8 +150,8 @@ fn a_list_of_the_whole_session_knows_what_came_in_between() {
                     rustfmt --check main.rs: passed, but 2 files have changed since\n    \
                     Changed since: new.txt, notes.txt\n";
     assert_eq!(whole, expected);
-    let steps = slowly(vec![shell("echo four > new.txt"), say("Done.")]);
-    let script = real.fine(&["prompt", "whole", "--json", &prompt("Three", &steps)]);
+    let command = "echo four > new.txt";
+    let (script, _) = after_a_look(&real, &["prompt", "whole", "--json"], "Three", command);
     let script: Value = serde_json::from_str(&script).unwrap();
     let last = real.fine(&["changes", "whole"]);
     assert!(
