@@ -128,6 +128,12 @@ pub async fn run(sepulkit: &Path, owner: &Owner, words: &[String]) -> Result<u8>
              `{program} new --on DEVICE 'TEXT'` starts it."
         ));
     }
+    let own_folder = env::var_os(SERVER_MARK).map(PathBuf::from);
+    if let Some(folder) = &own_folder {
+        // The call of the agent only waits for a few seconds until this is there, and it can take longer to close
+        // another browser.
+        let _ = fs::create_dir_all(folder).and_then(|()| fs::write(folder.join(STARTING), ""));
+    }
     if let Some(browser) = Browser::of(sepulkit, &owner.session, Duration::ZERO).await? {
         if wish.signs_in || wish.kept.is_some() {
             // It can't change its profile.
@@ -139,8 +145,8 @@ pub async fn run(sepulkit: &Path, owner: &Owner, words: &[String]) -> Result<u8>
             return go(&browser, &["goto".into(), address.to_string()]).await;
         }
     }
-    let folder = match env::var_os(SERVER_MARK) {
-        Some(folder) => PathBuf::from(folder),
+    let folder = match own_folder {
+        Some(folder) => folder,
         None if owner.is_agent => {
             return Err(format!(
                 "Without the background, the browser would end with this command. So this has to be the call: {}",
