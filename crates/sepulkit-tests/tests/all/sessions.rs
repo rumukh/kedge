@@ -31,7 +31,7 @@ use crate::{
     rig::{Follower, Rig, Talk, calls as calls_of, eventually, is_complete, text, turn_started},
 };
 
-async fn trust(client: &Follower, rig: &Rig) {
+pub async fn trust(client: &Follower, rig: &Rig) {
     let trust = json!({ "channel": extension::HOST, "folder": rig.project(), "trusted": true });
     let trusted = client
         .client

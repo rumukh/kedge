@@ -54,6 +54,8 @@ mod lists;
 #[allow(dead_code, clippy::precedence)]
 #[path = "../../../spikes/typing-streaming/crates/measure/src/marker.rs"]
 mod marker;
+#[path = "desktop/outcome.rs"]
+mod outcome;
 #[allow(dead_code)]
 #[path = "all/pair.rs"]
 mod pair;
