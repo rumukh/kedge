@@ -789,17 +789,22 @@ impl Seen {
             return None;
         }
         let after = self.looks.iter().position(|it| it.begun >= check.ended)?;
-        let before = self.looks.iter().rposition(|it| it.ended <= check.begun)?;
-        let (first, last) = (&self.looks[before], &self.looks[after]);
+        // If there was no time for one, only what was written since then is known, and when something has happened in
+        // each folder.
+        let before = self.looks.iter().rposition(|it| it.ended <= check.begun);
+        let last = &self.looks[after];
         // A command that ran since the look before may have made files that no look has seen.
         let commands = self.commands.iter().chain(&self.other_commands);
         let mut commands = commands.filter(|it| !it.changes_nothing && !it.goes_on);
-        let has_gap = commands.any(|it| it.begun < check.begun && it.ended_after(first.ended))
-            || self.was_absent(first.ended, check.begun);
+        let has_gap = before.is_none_or(|before| {
+            let seen = self.looks[before].ended;
+            commands.any(|it| it.begun < check.begun && it.ended_after(seen))
+                || self.was_absent(seen, check.begun)
+        });
 
         // New files that were made while the check ran are its own, such as a report, as far as anybody can tell.
         let mut own = BTreeSet::new();
-        let between = self.looks[before + 1..=after].iter();
+        let between = self.looks[before.map_or(0, |before| before + 1)..=after].iter();
         for (name, change) in between.flat_map(|look| &look.changes) {
             // Whatever is as new as the check may have come too late for it.
             if change.at.is_some_and(is_before) {
@@ -822,7 +827,7 @@ impl Seen {
         }
         // An edit knows what was in a file when the check began, also if no look has seen that.
         let known = edits().filter(|it| it.has_worked && is_before(it.ended));
-        let known = known.filter(|it| it.ended >= first.begun);
+        let known = known.filter(|it| before.is_none_or(|at| it.ended >= self.looks[at].begun));
         let known: BTreeMap<&Name, &Edit> = known.map(|it| (&it.name, it)).collect();
         for (name, edit) in known {
             let Some(state) = looks.state(after, name).filter(|_| looks.knows(name)) else {
@@ -838,17 +843,23 @@ impl Seen {
         // `git stash`.
         for (name, at) in &last.written {
             if !is_before(*at) && !own.contains(name) {
-                since.entry(name.clone()).or_insert(true);
+                // Without a look before, it can also be a new one that the check has made itself.
+                let is_certain = before.is_some() || *at > check.ended;
+                since.entry(name.clone()).or_insert(is_certain);
             }
         }
         // If such a file is gone again, only its folder tells.
         if has_gap {
             let edited = later.iter().filter(|it| it.ended >= check.ended);
             let edited: Vec<&Name> = edited.map(|it| &it.name).collect();
+            let is_later = |at: Timestamp| match before {
+                Some(_) => at >= check.ended,
+                None => !is_before(at),
+            };
             let gone: Vec<Name> = last
                 .folders
                 .iter()
-                .filter(|(_, at)| **at >= check.ended)
+                .filter(|(_, at)| is_later(**at))
                 .map(|(folder, _)| folder)
                 .filter(|folder| {
                     let mut known = since.keys().chain(edited.iter().copied());

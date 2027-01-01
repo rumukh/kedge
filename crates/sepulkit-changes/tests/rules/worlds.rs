@@ -87,6 +87,8 @@ pub struct Random<W> {
     looks: Vec<Timestamp>,
     /// When the first look was.
     first_look: (Timestamp, Timestamp),
+    /// There was no time for one before the agent began with something.
+    starts_late: bool,
     calls: usize,
     /// Files that somebody has only saved once more.
     saved_again: BTreeSet<(Actor, Name)>,
@@ -128,6 +130,7 @@ impl<W: World> Random<W> {
             turns: Vec::new(),
             looks: Vec::new(),
             first_look: Default::default(),
+            starts_late: false,
             calls: 0,
             saved_again: BTreeSet::new(),
             at_check: Vec::new(),
@@ -152,11 +155,13 @@ impl<W: World> Random<W> {
             this.world.write(&name, &text);
         }
         this.world.wait(STEP);
-        while this.span.seen().looks.is_empty() {
+        this.starts_late = !crashes && this.dice.chance(10);
+        while !this.starts_late && this.span.seen().looks.is_empty() {
             this.look_while(5);
         }
-        let first = &this.span.seen().looks[0];
-        this.first_look = (first.begun, first.ended);
+        if let Some(first) = this.span.seen().looks.first() {
+            this.first_look = (first.begun, first.ended);
+        }
         this
     }
 
@@ -506,13 +511,14 @@ impl<W: World> Random<W> {
     fn end_turn(&mut self, tally: &mut Tally) -> Vec<String> {
         self.look_while(0);
         let first = &self.span.seen().looks[0];
-        if self.remembered.is_none() && !first.is_old {
+        let starts_late = self.starts_late && self.turns.is_empty();
+        if self.remembered.is_none() && !first.is_old && !starts_late {
             // It may have come late, when still nothing had happened.
             self.first_look = (first.begun, first.ended);
         }
         // After a power cut, even the first look can be gone. Then nobody knows what was there before.
         let has_start = first.is_old || first.begun == self.first_look.0;
-        assert!(has_start || !self.span.seen().absences.is_empty());
+        assert!(has_start || starts_late || !self.span.seen().absences.is_empty());
         let evidence = evidence(self.span.seen());
         let wrong = self.judge(tally, "", &evidence, self.first_look, has_start);
         self.turns.push(evidence);
@@ -590,7 +596,8 @@ impl<W: World> Random<W> {
         wrong.extend(self.end_turn(tally));
         if self.turns.len() > 1 {
             let all = together(self.turns.clone());
-            wrong.extend(self.judge(tally, "together: ", &all, start, true));
+            let has_start = !self.starts_late;
+            wrong.extend(self.judge(tally, "together: ", &all, start, has_start));
         }
         wrong
     }
@@ -812,7 +819,9 @@ impl<W: World> Random<W> {
     /// Whether something else than checks ran since the last look before this one.
     fn others_ran_before(&self, check: &Check) -> bool {
         let looks = self.looks.iter().copied();
-        let last = looks.filter(|ended| *ended <= check.begun).max().unwrap();
+        let Some(last) = looks.filter(|ended| *ended <= check.begun).max() else {
+            return true;
+        };
         let (own, others) = (&self.seen.commands, &self.seen.other_commands);
         let mut all = own.iter().chain(others).filter(|it| !it.changes_nothing);
         all.any(|it| it.begun < check.begun && it.ended.unwrap() > last)

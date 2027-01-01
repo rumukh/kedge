@@ -130,8 +130,38 @@ pub fn tell<W: World>(new: &(dyn Fn(bool) -> W + Sync), with_restarts: bool) -> 
         story.user(|s| s.add(LIB, "u")).begin_without_a_look();
         story
     };
+    let in_a_hurry = &|| {
+        let mut story = plain();
+        story.begin_without_a_look();
+        story
+    };
     let mut told = Told(Vec::new());
 
+    told.story(
+        "An edit and a test come before anybody had time to look",
+        move || in_a_hurry().edit(LIB, &["a"]).test(TEST, 0).end(),
+        "1 file changed +1 −0 · then `cargo test` passed",
+    );
+    told.story(
+        "Somebody changes a file after such a test",
+        move || {
+            let mut story = in_a_hurry();
+            story.edit(LIB, &["a"]).test(TEST, 0);
+            story.user(|s| s.add(PARSE, "u")).end()
+        },
+        "1 file changed +1 −0 · `cargo test` passed, but `parse.rs` has changed since",
+    );
+    told.story(
+        "Somebody deletes a file while such a test runs",
+        move || {
+            let mut story = in_a_hurry();
+            story.edit(LIB, &["a"]);
+            let delete = |s: &mut Story<W>| s.world.delete("README.md");
+            story.run(TEST, |run| run.check_while(TEST, Some(0), delete));
+            story.end()
+        },
+        "1 file changed +1 −0 · `cargo test` passed, but something may have come and gone since",
+    );
     told.story(
         "An edit fails, and the next command prints PASS",
         move || start().failing_edit(LIB).run("echo PASS", |_| {}).end(),
