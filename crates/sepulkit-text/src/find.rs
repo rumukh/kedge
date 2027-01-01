@@ -295,10 +295,19 @@ pub struct Excerpt {
 /// characters as `most`, and `…` where a line is cut.
 pub fn excerpt(text: &str, words: &Words, most: usize) -> Excerpt {
     let hits = words.hits(text);
+    let length = |part: Range<usize>| text[part].chars().count();
     let best = best_part(text, &hits, most - most / 4);
-    // The rest is for what comes before the first one.
-    let start = start_before(text, best.start, most / 4);
+    // A line is easiest to understand from its start. If that's too far away, the rest is for what comes
+    // right before the words.
+    let line = start_of_line(text, best.start);
+    let start = match length(line..best.end) <= most / 2 {
+        true => line,
+        false => start_before(text, best.start, most / 4),
+    };
     let end = end_after(text, start, best.end, most);
+    // If there's little behind them, that's even more.
+    let rest = most.saturating_sub(length(start..end));
+    let start = start_before(text, best.start, length(start..best.start) + rest);
     in_one_line(text, start..end, hits.into_iter().map(|(at, _)| at))
 }
 
@@ -323,9 +332,13 @@ fn forward(text: &str, from: usize, count: usize) -> usize {
     more.map_or(text.len(), |(more, _)| from + more)
 }
 
+fn start_of_line(text: &str, at: usize) -> usize {
+    text[..at].rfind('\n').map_or(0, |end| end + 1)
+}
+
 /// The start of the line, if that isn't more characters away than `most`, or else the start of a word.
 fn start_before(text: &str, at: usize, most: usize) -> usize {
-    let line = text[..at].rfind('\n').map_or(0, |end| end + 1);
+    let line = start_of_line(text, at);
     let mut before = text[line..at].char_indices().rev();
     let Some((reach, _)) = before.nth(most) else {
         return line;
@@ -537,6 +550,23 @@ mod tests {
         assert_eq!(
             shown(&long, "needle", 40),
             "…hay the [needle] and hay and hay and hay…"
+        );
+        assert_eq!(
+            shown(
+                "Where do we keep the pearl until somebody wants to buy it?",
+                "pearl",
+                52
+            ),
+            "Where do we keep the [pearl] until somebody wants to…"
+        );
+        // At the end of it, there's more room for what comes before.
+        assert_eq!(
+            shown(&format!("{}the needle.", "hay ".repeat(50)), "needle", 40),
+            "…hay hay hay hay hay hay hay the [needle]."
+        );
+        assert_eq!(
+            shown("There are seven black pearls.", "pearls", 32),
+            "There are seven black [pearls]."
         );
         assert_eq!(
             shown(&"x".repeat(100), "xx", 10).replace(['[', ']'], ""),
