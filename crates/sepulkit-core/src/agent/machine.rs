@@ -2049,6 +2049,12 @@ impl Agent {
                 (None, None) => NoteReason::Prompt,
                 _ => NoteReason::Background,
             };
+            // It has waited for that with a command, which says the same.
+            if why == NoteReason::Background && self.state.is_in_results(&note.message) {
+                self.save(fx, Record::PromptRemoved { id: note.id });
+                fx.events.push(Event::BackgroundChanged);
+                continue;
+            }
             self.tell(fx, turn, Some(note.id), note.message, why);
         }
     }

@@ -6,7 +6,10 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -23,11 +26,47 @@ const START: &str = include_str!("powershell.ps1");
 
 const OLD: &str = "Windows PowerShell 5.1 (which has no `&&`, `||` and `?:`)";
 
-/// For an agent that only knows the other one, and for the user, who has to do something about it.
-const CHANGED: &str = "Windows is stuck, and can't start PowerShell 7 from the Store until the computer is \
-                       restarted. From now on, commands run in Windows PowerShell 5.1. That one has no `&&`, \
-                       `||` and `?:`, and uses other encodings for files unless you say `-Encoding utf8`. \
-                       This command hasn't run. Call it again if it's right for that one";
+/// What helps if Windows is stuck. We don't do it ourselves, and agents shouldn't either: it needs an
+/// administrator, and everybody on the computer shares this service.
+macro_rules! way_out {
+    () => {
+        "For the user, who has to do this in Windows PowerShell as administrator (not in PowerShell 7), or else \
+         restart the computer:\n\
+         \n\
+         Stop-Process -Force -Id (Get-CimInstance Win32_Service -Filter \"Name='Appinfo'\").ProcessId\n\
+         Start-Sleep 2\n\
+         Start-Service Appinfo\n\
+         \n"
+    };
+}
+
+/// For an agent that only knows this one. The user sees the last line first, and the rest when they open the
+/// call.
+///
+/// Small models go by the last sentence. When it said to call this again, they hardly ever told the user. And
+/// without "Don't wait", some of them stopped working.
+const CHANGED: &str = concat!(
+    "Windows is stuck, and can't start PowerShell 7 from the Store. Until the user has freed it, commands run in \
+     Windows PowerShell 5.1. That one has no `&&`, `||` and `?:`, and uses other encodings for files unless you \
+     say `-Encoding utf8`. Don't wait for the user. Call this one again if it's right for 5.1, and do your \
+     work.\n\
+     \n",
+    way_out!(),
+    "This command hasn't run, because Windows is stuck. What helps is in here. When you're done, remind the user \
+     of it."
+);
+
+/// For an agent that has heard that, as soon as it isn't true any more.
+const BACK: &str = "PowerShell 7 works again, so from now on, commands run in that one. This command hasn't run. \
+                    Call it again if it's right for PowerShell 7, too.";
+
+/// For an agent that wonders. It may not have that in its conversation any more.
+const WHY: &str = concat!(
+    "Commands run in Windows PowerShell 5.1 at the moment, because Windows is stuck and can't start PowerShell 7 \
+     from the Store. Whoever starts `pwsh` hangs.\n\
+     \n",
+    way_out!()
+);
 
 /// How many PowerShells wait for a command. They're for commands that come in quick succession.
 const SPARES: usize = 2;
@@ -43,7 +82,7 @@ const KEEP: Duration = Duration::from_secs(5 * 60);
 pub struct Interpreter {
     launcher: Arc<Launcher>,
     pub description: &'static str,
-    /// The one that comes with Windows, as soon as Windows can't start this one any more.
+    /// The one that comes with Windows, for as long as Windows can't start this one.
     other: OnceLock<Option<Box<Interpreter>>>,
 }
 
@@ -52,8 +91,11 @@ struct Launcher {
     variables: Variables,
     spares: Mutex<Spares>,
     changed: Condvar,
+    /// Whether Windows was stuck when somebody last tried to start one.
+    is_stuck: AtomicBool,
+    /// Whether it's as if Windows were stuck.
     #[cfg(test)]
-    is_stuck: std::sync::atomic::AtomicBool,
+    acts_stuck: AtomicBool,
 }
 
 #[derive(Default)]
@@ -105,16 +147,17 @@ impl Interpreter {
     /// told to.
     pub fn changes_arguments(&self, command: &str) -> bool {
         let wish = "psnativecommandargumentpassing";
-        self.description == OLD || self.has_changed() || command.to_lowercase().contains(wish)
+        self.description == OLD || self.other().is_some() || command.to_lowercase().contains(wish)
     }
 
-    /// Whether commands run in the other PowerShell by now.
-    pub fn has_changed(&self) -> bool {
-        self.other().is_some()
-    }
-
+    /// The one that commands run in at the moment, if it isn't this one. For the one that comes with Windows,
+    /// there's no other, whatever happens.
     fn other(&self) -> Option<&Self> {
-        self.other.get()?.as_deref()
+        if self.description == OLD || !self.launcher.is_stuck.load(Ordering::SeqCst) {
+            return None;
+        }
+        let old = || Self::old(self.launcher.variables.clone()).map(Box::new);
+        self.other.get_or_init(old).as_deref()
     }
 
     fn with(program: PathBuf, mut variables: Variables, description: &'static str) -> Self {
@@ -136,8 +179,9 @@ impl Interpreter {
                 variables,
                 spares: Mutex::default(),
                 changed: Condvar::new(),
-                #[cfg(test)]
                 is_stuck: false.into(),
+                #[cfg(test)]
+                acts_stuck: false.into(),
             }),
             description,
             other: OnceLock::new(),
@@ -151,8 +195,13 @@ impl Interpreter {
 
     pub fn warm_up(&self) {
         if let Some(other) = self.other() {
-            return other.warm_up();
+            other.warm_up();
         }
+        self.warm_up_this_one();
+    }
+
+    /// While Windows is stuck, this comes to nothing at once. So it also finds out when the user has freed it.
+    fn warm_up_this_one(&self) {
         let mut spares = self.launcher.spares();
         let keeper_exists = spares.keep.is_some();
         spares.keep = Some(Instant::now() + KEEP);
@@ -169,14 +218,21 @@ impl Interpreter {
 
     /// `begins` is called when the command begins, because PowerShell may have to start before that.
     ///
-    /// If Windows can't start this one any more, the other one is used from then on. But whoever has written
-    /// a command has to know that before it runs.
+    /// While Windows can't start this one, the other one is used. But whoever has written a command has to know
+    /// that before it runs, and also when that's over.
     pub fn run(&self, command: &Command, watch: Watch, begins: &dyn Fn()) -> Result<Went, Trouble> {
         if let Some(other) = self.other() {
-            return match command.fits_both {
-                true => other.run(command, watch, begins),
-                false => Err(Trouble::Shell(io::Error::other(CHANGED))),
-            };
+            if command.knows_other.is_some_and(|it| !it.replace(true)) {
+                return Err(Trouble::Changed(CHANGED));
+            }
+            self.warm_up_this_one();
+            let mut went = other.run(command, watch, begins)?;
+            if let Went::Ended(ran) = &mut went
+                && asks_which(command.text)
+            {
+                ran.about_shell = Some(WHY);
+            }
+            return Ok(went);
         }
         let Watch {
             limit,
@@ -216,11 +272,7 @@ impl Interpreter {
             let running = match spare.take() {
                 Some(running) => running,
                 None => match self.launcher.start() {
-                    Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                        let old = || Self::old(self.launcher.variables.clone()).map(Box::new);
-                        if self.description == OLD || self.other.get_or_init(old).is_none() {
-                            return Err(error.into());
-                        }
+                    Err(_) if self.other().is_some() => {
                         let watch = Watch {
                             limit,
                             stop,
@@ -233,6 +285,13 @@ impl Interpreter {
                     started => started?,
                 },
             };
+            // Only now it's certain that this one works again. A new host doesn't know before that whether
+            // Windows is still stuck. The old one has never stopped working.
+            if self.description != OLD && command.knows_other.is_some_and(|it| it.replace(false)) {
+                self.launcher.spares().waiting.push(running);
+                self.warm_up_this_one();
+                return Err(Trouble::Changed(BACK));
+            }
             // Its own complaints, such as those about the folder, aren't the command's output.
             let mut early = Vec::new();
             let mut show = |bytes: Option<&[u8]>| {
@@ -335,11 +394,9 @@ impl Interpreter {
         process::is_from_store(&self.launcher.program)
     }
 
-    /// From now on, it's as if Windows couldn't start it any more.
-    pub fn get_stuck(&self) {
-        self.launcher
-            .is_stuck
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+    /// From now on, it's as if Windows were stuck, or as if the user had freed it.
+    pub fn act_stuck(&self, is_stuck: bool) {
+        self.launcher.acts_stuck.store(is_stuck, Ordering::SeqCst);
     }
 
     pub fn kill_spares(&self) {
@@ -362,8 +419,21 @@ impl Drop for Interpreter {
 
 impl Launcher {
     fn start(&self) -> io::Result<Running> {
+        let started = self.try_to_start();
+        match &started {
+            Ok(_) => self.is_stuck.store(false, Ordering::SeqCst),
+            Err(problem) if problem.kind() == io::ErrorKind::TimedOut => {
+                self.is_stuck.store(true, Ordering::SeqCst);
+            }
+            // That says nothing about it.
+            Err(_) => {}
+        }
+        started
+    }
+
+    fn try_to_start(&self) -> io::Result<Running> {
         #[cfg(test)]
-        if self.is_stuck.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.acts_stuck.load(Ordering::SeqCst) {
             return Err(process::stuck());
         }
         Running::start(&Launch {
@@ -436,6 +506,13 @@ impl Launcher {
     fn spares(&self) -> MutexGuard<'_, Spares> {
         self.spares.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Whether a command looks for which PowerShell this is, or starts one itself.
+fn asks_which(command: &str) -> bool {
+    let command = command.to_ascii_lowercase();
+    let mut signs = "$psversiontable $psedition $host.version get-host pwsh".split(' ');
+    signs.any(|sign| command.contains(sign))
 }
 
 fn start_script(channels: Channels) -> String {

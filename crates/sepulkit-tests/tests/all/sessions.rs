@@ -13,6 +13,7 @@ use ahp_types::{
     },
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
+use sepulkit_core::model::THIS_SESSION;
 use sepulkit_link::{
     client::{Event, Failure},
     extension::{self, ImageExtra, ImageInText, SessionExtra, UsageExtra},
@@ -920,6 +921,40 @@ async fn an_agent_hears_which_instructions_count_where_it_works() {
         starts && hint.contains("They aren't the user's words."),
         "{shown}"
     );
+}
+
+/// An agent knows where to put what only it needs, and nobody is asked about that. Everything before that is the
+/// same in all sessions of a folder, so the model's server may have it in its cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_agent_has_a_folder_for_its_own_files() {
+    let rig = Rig::new();
+    rig.start_host_with(&[(REAL_TOOLS, "1")]);
+    let mut client = rig.client().await;
+    let first = client.new_session(&rig).await;
+    trust(&client, &rig).await;
+    let second = client.new_session(&rig).await;
+    let system = Step {
+        repeat_system: true,
+        ..Step::default()
+    };
+    let mut starts = Vec::new();
+    for talk in [&first, &second] {
+        let asked = prompt("Where are you?", std::slice::from_ref(&system));
+        let said = text(&client.ask(talk, &asked).await);
+        let (start, own) = said.split_at(said.rfind(THIS_SESSION).unwrap());
+        starts.push(start.to_owned());
+        let mut lines = own.lines();
+        let folder = lines.find_map(|line| line.strip_prefix("- Scratch folder: "));
+        let file = Path::new(folder.unwrap()).join("check.py");
+        let write = call("write", json!({ "path": file, "content": "print(1)" }));
+        let asked = prompt("Check it", &[write, say("It works.")]);
+        assert_eq!(text(&client.ask(talk, &asked).await), "It works.");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "print(1)");
+        let session = file.parent().and_then(Path::file_name).unwrap();
+        let session = session.to_str().unwrap();
+        assert!(talk.session.ends_with(session), "{file:?}");
+    }
+    assert_eq!(starts[0], starts[1]);
 }
 
 /// The host may be on a server far away from its user. With this, `sepulkit` knows what they call 9:00.

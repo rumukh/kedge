@@ -21,6 +21,8 @@
 
 use std::{env, fmt::Write, fs, path::Path};
 
+use sepulkit_core::model::THIS_SESSION;
+
 use crate::{Project, Situation, Skill, instructions::Instructions};
 
 const START: &str = "\
@@ -29,7 +31,7 @@ program that carries out your tool calls and shows the user what you write. Your
 real computer with the user's rights, without a sandbox.
 ";
 
-const WORK: [&str; 15] = [
+const WORK: [&str; 16] = [
     // Without this, models stop early, above all at low effort.
     "Go on until everything the user asked for is done. If something is unclear, look it up, or \
      assume what makes the most sense and say so. Stop to ask only if you can't go on without the \
@@ -54,8 +56,12 @@ const WORK: [&str; 15] = [
      functions of the shell: it checks that the text is there, and the user sees the difference.",
     // Small models otherwise call a change done that they've never run.
     "Before you call something done, run a real check: the tests, the build or the changed program \
-     itself. If you can't, say what you haven't checked and why. Then remove files that only you \
-     needed.",
+     itself. If you can't, say what you haven't checked and why.",
+    // It says near the end where that is. With "Then remove files that only you needed" instead, a small model put
+    // them into the project in 8 of 11 tries, and with this in 1 of 10. What the user wants to have still goes there.
+    // A variable instead of the path didn't work as well.
+    "Files that only you need, such as helper scripts and screenshots, belong in your scratch folder \
+     and not in the project.",
     // Models that don't give up need to know where to stop.
     "When something fails, find out why, then fix it or try another way. Errors, timeouts and \
      locked files are no reason to give up. But if the user doesn't allow a call, that's a \
@@ -198,6 +204,14 @@ pub fn system_prompt(
         _ = writeln!(text, "{SKILLS}");
     }
     text.extend(skills.map(skill));
+
+    // Nobody else has this one. So it comes behind everything that all sessions of this folder can share in the
+    // cache of the model's server.
+    _ = write!(
+        text,
+        "{THIS_SESSION}\n- Scratch folder: {}\n",
+        shown(situation.scratch)
+    );
 
     if !is_trusted {
         section(&mut text, "Trust");

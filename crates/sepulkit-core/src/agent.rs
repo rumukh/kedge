@@ -58,7 +58,8 @@
 //! A call can return although something of it [goes on](crate::tool::ToolOutcome::background). Either
 //! the model wanted that, or nobody could wait any longer, because somebody steers or the host hands
 //! over. Its [end](Input::BackgroundEnded) becomes a note, and both are saved in the same step. If a
-//! turn is running, the model gets the note with the next request. If not, the end of a
+//! turn is running, the model gets the note with the next request, unless the result of a call says the
+//! same word for word, because the agent has waited for that. If no turn is running, the end of a
 //! [task](crate::tool::Background::Task) starts one, a [moment](Limits::gather) later, so that others
 //! can come along. The end of a [server](crate::tool::Background::Server) waits for the next prompt.
 //!

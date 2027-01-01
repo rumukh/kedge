@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use sepulkit_contain::be_silent_if_ending;
 use sepulkit_core::{
     agent::{Limits, ModelChoice, Setup, Trust},
-    id::GrantId,
+    id::{GrantId, SessionId},
     model::{ModelErrorKind, ModelProvider},
     tool::{Instructions, Tool, ToolSpec},
 };
@@ -282,18 +282,24 @@ impl Host {
         }
     }
 
-    /// What an agent in this folder is told first. The folder has to be one from
+    /// What the agent of this session is told first in this folder. The folder has to be one from
     /// [`real_path`](files::real_path). Without one, it's only what doesn't depend on that. Blocks for
     /// some milliseconds.
     pub fn system_prompt(
         &self,
+        session: SessionId,
         folder: Option<&Path>,
         sent_from: Option<&SentFrom>,
     ) -> SystemPrompt {
         let date = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
         let folder = folder.unwrap_or(&self.user_folders.sepulkit);
+        let scratch = self.store.scratch_path(session);
         self.in_situation(folder, sent_from, &date, |it| {
-            SystemPrompt::new(&self.user_folders, it)
+            let situation = Situation {
+                scratch: &scratch,
+                ..*it
+            };
+            SystemPrompt::new(&self.user_folders, &situation)
         })
     }
 
@@ -315,6 +321,7 @@ impl Host {
             trusted_folders: &self.remembered.trusted_folders(),
             shell: self.shell,
             date,
+            scratch: Path::new(""),
         })
     }
 

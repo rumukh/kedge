@@ -544,6 +544,9 @@ fn done(
 
 /// What clients get to know about files that have changed. If there's only one, it isn't in a list, as it was before
 /// there could be more.
+///
+/// `diff` is all of it or `null`, for example because it's too long. `before` and `after` are hashes of all bytes in the
+/// file, so clients can find out whether somebody has changed it since. Without `before`, there was none.
 fn details<'a>(files: impl Iterator<Item = (&'a Target, Edited)>, place: &Workplace) -> Value {
     let mut size = 0;
     let mut all = Vec::new();
@@ -571,6 +574,8 @@ fn details<'a>(files: impl Iterator<Item = (&'a Target, Edited)>, place: &Workpl
     }
 }
 
+/// The same if nothing should have changed. `failed` has the files that are the reason, if it was about any. If there's
+/// also something about files that have changed, they couldn't be put back.
 fn failed(
     targets: &[Target],
     trouble: Trouble,

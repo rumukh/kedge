@@ -6,6 +6,7 @@
 //! A call can also return before its command has ended, see [`ongoing`]. Then nothing carries over.
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     env,
     fmt::Write,
@@ -114,7 +115,7 @@ struct State {
     folder: Option<PathBuf>,
     /// Those that commands have changed, or removed if there's no value.
     variables: BTreeMap<String, Option<String>>,
-    /// Whether the agent has heard that its commands run in the other PowerShell by now.
+    /// Whether the agent has heard that its commands run in the other PowerShell, and not yet that this is over.
     knows_other: bool,
 }
 
@@ -123,9 +124,10 @@ struct Command<'a> {
     folder: &'a Path,
     /// What to change compared with our own variables.
     variables: &'a BTreeMap<String, Option<String>>,
-    /// Whether it may run in both PowerShells, see [`Interpreter::run`].
+    /// Whether its agent knows that commands run in the other PowerShell. It changes when the agent hears
+    /// something else, see [`Interpreter::run`]. `None` if the command is right for both.
     #[cfg(windows)]
-    fits_both: bool,
+    knows_other: Option<&'a Cell<bool>>,
 }
 
 /// Why a command didn't run.
@@ -133,6 +135,20 @@ enum Trouble {
     /// Its folder can't be entered.
     Folder,
     Shell(io::Error),
+    /// It would have run in another PowerShell than its agent expects. This tells the agent.
+    #[cfg(windows)]
+    Changed(&'static str),
+}
+
+impl Trouble {
+    fn says(&self) -> String {
+        match self {
+            Self::Folder => format!("{NO_FOLDER}."),
+            Self::Shell(problem) => format!("The shell failed: {problem}"),
+            #[cfg(windows)]
+            Self::Changed(news) => (*news).into(),
+        }
+    }
 }
 
 impl From<io::Error> for Trouble {
@@ -157,6 +173,8 @@ struct Ran {
     survivors: bool,
     /// What it has started in the background and didn't wait for. It was stopped with it.
     left_running: Vec<String>,
+    /// What its agent should know about the shell, because the command looks like a question about that.
+    about_shell: Option<&'static str>,
     /// `None` if the command didn't get to report them.
     changes: Option<Changes>,
     /// See [`Finished::programs`].
@@ -272,7 +290,7 @@ impl Shell {
             folder: &env::temp_dir(),
             variables: &BTreeMap::new(),
             #[cfg(windows)]
-            fits_both: true,
+            knows_other: None,
         };
         let mut output = Vec::new();
         let watch = Watch {
@@ -290,6 +308,8 @@ impl Shell {
             Ok(Went::Paused(_)) => Err(problem("nobody has waited for the first one.".into())),
             Err(Trouble::Folder) => Err(problem("there's no folder for them.".into())),
             Err(Trouble::Shell(error)) => Err(problem(format!("{error}."))),
+            #[cfg(windows)]
+            Err(Trouble::Changed(news)) => Err(problem(news.into())),
         }
     }
 }
@@ -483,6 +503,8 @@ struct At<'a> {
     folder: &'a Path,
     variables: &'a Variables,
     start: &'a Start,
+    /// See [`State::knows_other`]. Then that's the one it runs in, or it doesn't run.
+    knows_other: bool,
     /// Whether it's fine to look at the files there.
     may_look: bool,
 }
@@ -515,6 +537,7 @@ impl Check {
             folder: call.folder(),
             variables: &variables,
             start: &start,
+            knows_other: call.state.knows_other,
             may_look: true,
         };
         self.why_ask(&call.command, &at)
@@ -534,6 +557,7 @@ impl Check {
             folder: call.folder(),
             variables: &variables,
             start: &start,
+            knows_other: call.state.knows_other,
             may_look: false,
         };
         self.why_ask(&call.command, &at)
@@ -569,7 +593,7 @@ impl Check {
                     let look =
                         |command: &str, folder: &Path| self.why_ask_look(command, folder, at);
                     let asks = self.automations.why_ask(&call, look);
-                    asks.or_else(|| self.why_unclear(command, arguments))
+                    asks.or_else(|| self.why_unclear(command, arguments, at))
                 },
                 work: &|is_remote, arguments, input| {
                     self.automations.why_ask_for_work(&WorkCall {
@@ -599,13 +623,14 @@ impl Check {
             folder,
             variables,
             start: &start(variables),
+            knows_other: false,
             may_look: true,
         };
         self.why_ask(command, &at)
     }
 
     /// Why `sepulkit automation` may do something else than what was checked.
-    fn why_unclear(&self, command: &str, arguments: &[String]) -> Option<String> {
+    fn why_unclear(&self, command: &str, arguments: &[String], at: &At) -> Option<String> {
         // For another session, the command that looks first would run in another folder.
         let named = command.to_uppercase();
         let mut marks = [SESSION_MARK, ZONE_MARK].into_iter();
@@ -616,7 +641,8 @@ impl Check {
             ));
         }
         let is_changed = |argument: &String| argument.is_empty() || argument.contains('"');
-        if arguments.iter().any(is_changed) && self.interpreter.changes_arguments(command) {
+        let can_change = at.knows_other || self.interpreter.changes_arguments(command);
+        if can_change && arguments.iter().any(is_changed) {
             let reason = "This is about automations, and this PowerShell leaves out empty arguments and \
                           splits others at quotation marks. So Sepulkit can't tell what it does.";
             return Some(reason.into());
@@ -707,12 +733,13 @@ impl Call {
         variables.insert(ZONE_MARK.into(), self.time_zone.clone());
         variables.insert(WORK_MARK.into(), self.work.map(|work| work.to_string()));
         variables.insert(CALL_MARK.into(), Some(command.call.to_string()));
+        let knows_other = Cell::new(self.state.knows_other);
         let shell_command = Command {
             text: &self.command,
             folder: self.folder(),
             variables: &variables,
             #[cfg(windows)]
-            fits_both: self.state.knows_other,
+            knows_other: Some(&knows_other),
         };
         let run = |watch: Watch| interpreter.run(&shell_command, watch, &|| command.begins());
         let ran = match command.watch(run) {
@@ -727,7 +754,7 @@ impl Call {
             true => end_of(command, ran, collected, took),
             false => {
                 let state = State {
-                    knows_other: interpreter.has_changed(),
+                    knows_other: knows_other.get(),
                     ..self.state.clone()
                 };
                 let mut outcome = self.outcome(own_programs, command, ran, collected, took, state);
@@ -773,11 +800,11 @@ impl Call {
                     ))
                 };
             }
-            Err(Trouble::Shell(problem)) => {
+            Err(trouble) => {
                 let text = with_line_end(collected.text);
                 return ToolOutcome {
                     state: (state != self.state).then(|| json!(state)),
-                    ..failure(format!("{text}The shell failed: {problem}"))
+                    ..failure(format!("{text}{}", trouble.says()))
                 };
             }
         };
@@ -806,6 +833,7 @@ impl Call {
             }
             state.variables.extend(changes.variables);
         }
+        notes += ran.about_shell.unwrap_or_default();
         let meaning = ran.meaning(&self.command, &collected.text);
         notes += &ran.how_it_ended(meaning, command.limit.get());
         let mut details = ran.details(meaning, took, &collected, command);
@@ -873,12 +901,9 @@ fn end_of(
     let name = in_short(command.text());
     let ran = match ran {
         Ok(ran) => ran,
-        Err(problem) => {
-            let problem = match problem {
-                Trouble::Folder => format!("{NO_FOLDER}."),
-                Trouble::Shell(problem) => format!("The shell failed: {problem}"),
-            };
+        Err(trouble) => {
             let text = with_line_end(rest.text);
+            let problem = trouble.says();
             return failure(format!("This has ended: {name}\n{text}{problem}"));
         }
     };
@@ -960,6 +985,7 @@ impl Ran {
             left_running: finished.left_running,
             #[cfg(unix)]
             left_running: Vec::new(),
+            about_shell: None,
             changes: None,
             programs: finished.programs,
             pipe: Vec::new(),

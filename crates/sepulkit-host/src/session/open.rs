@@ -836,7 +836,7 @@ impl Open {
         self.is_folder_missing = !self.is_far && !self.folder.is_dir();
         let folder = (!self.is_far).then_some(&*self.folder);
         let sent_from = self.marks.sent_from.as_ref();
-        let prompt = self.host.system_prompt(folder, sent_from);
+        let prompt = self.host.system_prompt(self.id, folder, sent_from);
         let shown = customizations::show(&prompt);
         self.agent.set_setup(self.host.setup(Some(prompt)));
         shown
@@ -868,7 +868,7 @@ impl Open {
         if self.agent.agent().turn().is_some() {
             return Err(Refusal::Busy.into());
         }
-        let prompt = self.host.system_prompt(Some(&folder), None);
+        let prompt = self.host.system_prompt(self.id, Some(&folder), None);
         let customizations = customizations::show(&prompt);
         let setup = self.host.setup(Some(prompt));
         let output = self.agent.move_to(now(), folder.clone(), setup);

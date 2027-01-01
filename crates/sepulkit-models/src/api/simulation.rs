@@ -15,7 +15,7 @@ use sepulkit_core::{
         AssistantMessage, AssistantPart, Author, Message, Part, StopReason, ToolCall, ToolResult,
         UserMessage,
     },
-    model::{Asked, Expected, ModelInfo, ModelRequest},
+    model::{Asked, Expected, ModelInfo, ModelRequest, THIS_SESSION},
 };
 use serde_json::{Value, json};
 
@@ -217,7 +217,7 @@ impl Talk {
             } else {
                 Vec::new()
             },
-            system: "You are a test agent.".into(),
+            system: format!("You are a test agent.\n{THIS_SESSION}\n- Folder: a\n").into(),
             tools: Arc::new([]),
             history: self.history.clone(),
             cache_key: "a-session".into(),
