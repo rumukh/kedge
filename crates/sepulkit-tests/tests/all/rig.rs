@@ -441,18 +441,10 @@ impl Rig {
         self.start_host_with(&[]);
     }
 
-    /// Waits until it's ready. Otherwise, a client could be faster and start one without these variables.
+    /// Waits until it's ready. Otherwise, a client could be faster and start another one, without these variables. That
+    /// one would be at work then, and the test would have the wrong one.
     pub fn start_host_with(&self, variables: &[(&str, &str)]) {
-        let mut command = self.command_for(HOST);
-        command.envs(variables.iter().copied());
-        command.stdout(Stdio::null()).stderr(Stdio::inherit());
-        let host = command.spawn().unwrap();
-        let process = format!(" process={} ", host.id());
-        let before = self.host().replace(host);
-        assert!(before.is_none(), "there's already a host");
-        if variables.is_empty() {
-            return;
-        }
+        let process = format!(" process={} ", self.begin_host(variables));
         let is_ready = || {
             let log = self.log();
             let mut lines = log.lines();
@@ -464,6 +456,18 @@ impl Rig {
                 .is_none_or(|host| host.try_wait().unwrap().is_some())
         };
         wait_until("the host", || is_ready() || has_ended());
+    }
+
+    /// Doesn't wait, for tests that also want to kill it while it starts. Returns the number of its process.
+    pub fn begin_host(&self, variables: &[(&str, &str)]) -> u32 {
+        let mut command = self.command_for(HOST);
+        command.envs(variables.iter().copied());
+        command.stdout(Stdio::null()).stderr(Stdio::inherit());
+        let host = command.spawn().unwrap();
+        let process = host.id();
+        let before = self.host().replace(host);
+        assert!(before.is_none(), "there's already a host");
+        process
     }
 
     /// The same on another computer, which is a network namespace.
@@ -481,7 +485,7 @@ impl Rig {
     /// to notice first, so this waits for that.
     pub fn kill_host(&self) {
         let mut host = self.host().take().expect("a host");
-        // If this one was slow, a client has already started another one, and that one is at work. Nobody can look for
+        // After the last kill, a client may have been faster than this one and started another one. Nobody can look for
         // it afterwards, because then a client may have started the next one.
         let mut started = self.started.lock().unwrap_or_else(PoisonError::into_inner);
         let mut others = started.take(&self.place.folder);
