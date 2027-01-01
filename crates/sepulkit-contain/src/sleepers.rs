@@ -69,9 +69,10 @@ impl Sleeper {
         let process = self.process.as_raw_handle();
         // SAFETY: The handle is open and may do both.
         unsafe {
-            check(TerminateProcess(process, 1))?;
+            // Windows refuses this if it's ending already, for example because its job has just gone with the host.
+            let ending = check(TerminateProcess(process, 1));
             match WaitForSingleObject(process, PATIENCE) {
-                WAIT_TIMEOUT => Err(io::ErrorKind::TimedOut.into()),
+                WAIT_TIMEOUT => ending.and(Err(io::ErrorKind::TimedOut.into())),
                 _ => Ok(()),
             }
         }
@@ -467,5 +468,19 @@ mod tests {
         assert!(own.try_wait().unwrap().is_none());
         own.kill().unwrap();
         own.wait().unwrap();
+    }
+
+    /// Its job can go with the host, and then it ends at the same moment.
+    #[test]
+    fn whoever_ends_by_itself_is_gone_as_well() {
+        let (mut parent, [asleep, awake]) = with_two("1");
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        end(awake.0, awake.1);
+        let left = left_by(parent.as_handle()).unwrap();
+        let [sleeper] = <[Sleeper; 1]>::try_from(left).unwrap();
+        end(asleep.0, asleep.1);
+        sleeper.end().unwrap();
+        assert!(find(asleep.0, asleep.1).is_none());
     }
 }
