@@ -15,19 +15,27 @@ use crate::{manifest::Need, words::is_hidden};
 /// In characters. The user reads it.
 const LONGEST: usize = 300;
 
-/// These get a package from the internet and run it. The second one is what comes before a version.
-const FETCHING: [(&str, &str); 11] = [
-    ("npx", "@"),
-    ("npm exec", "@"),
-    ("npm x", "@"),
-    ("pnpx", "@"),
-    ("pnpm dlx", "@"),
-    ("yarn dlx", "@"),
-    ("bunx", "@"),
-    ("bun x", "@"),
-    ("uvx", "@"),
-    ("uv tool run", "@"),
-    ("pipx run", "=="),
+/// Where a package comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shelf {
+    Npm,
+    Python,
+}
+
+/// These get a package from the internet and run it. It's the first word after this, unless there are options
+/// for it. The last part comes before the version of such a first word.
+const FETCHING: [(&str, Shelf, &str); 11] = [
+    ("npx", Shelf::Npm, "@"),
+    ("npm exec", Shelf::Npm, "@"),
+    ("npm x", Shelf::Npm, "@"),
+    ("pnpx", Shelf::Npm, "@"),
+    ("pnpm dlx", Shelf::Npm, "@"),
+    ("yarn dlx", Shelf::Npm, "@"),
+    ("bunx", Shelf::Npm, "@"),
+    ("bun x", Shelf::Npm, "@"),
+    ("uvx", Shelf::Python, "@"),
+    ("uv tool run", Shelf::Python, "@"),
+    ("pipx run", Shelf::Python, "=="),
 ];
 
 /// With one of these, they only run what's there already.
@@ -153,41 +161,147 @@ pub fn problem(need: &str) -> Option<String> {
              name of the program here. Then it can have any arguments."
         ));
     };
-    without_version(&words).map(|(package, sign)| {
+    without_version(&words).map(|(package, example)| {
         format!(
             "`{need}` in `needs.programs` runs whatever version of {package} is the newest one at that \
-             time, so nobody knows what the user says yes to. Name one, such as `{package}{sign}1.2.3`."
+             time, so nobody knows what the user says yes to. Name one, such as {example}."
         )
     })
 }
 
-/// The package that a command line gets from the internet, if it doesn't say which version. And what comes
-/// before one.
-fn without_version(words: &[String]) -> Option<(&str, &'static str)> {
-    let starts = |(start, _): &&(&str, &str)| {
+/// The package that a command line gets from the internet, if it doesn't say which version. And how to say it.
+fn without_version(words: &[String]) -> Option<(String, String)> {
+    let words = unwrapped(words);
+    let (start, shelf, sign) = FETCHING.iter().find(|(start, ..)| {
         let mut start = start.split(' ').enumerate();
         start.all(|(at, word)| words.get(at).is_some_and(|it| it == word))
-    };
-    let (start, sign) = FETCHING.iter().find(starts)?;
-    let more = &words[start.split(' ').count()..];
-    let has_version = |word: &String| {
-        let of_option = ["--package=", "--from="];
-        let package = of_option.iter().find_map(|it| word.strip_prefix(it));
-        let package = package.or_else(|| (!word.starts_with('-')).then_some(word));
-        let mut signs = package
-            .into_iter()
-            .flat_map(|it| it.match_indices(['@', '=']));
-        signs.any(|(at, _)| {
-            let after = package.and_then(|it| it.get(at + 1..));
-            after.is_some_and(|it| it.starts_with(|char: char| char.is_ascii_digit()))
-        })
-    };
-    let is_local = |word: &String| ONLY_LOCAL.contains(&word.as_str());
-    if more.iter().any(|word| has_version(word) || is_local(word)) {
-        return None;
+    })?;
+    let mut more = words.iter().skip(start.split(' ').count());
+    let mut packages = Vec::new();
+    while let Some(word) = more.next() {
+        let (option, value) = match word.split_once('=') {
+            Some((option, value)) => (option, Some(value)),
+            None => (word.as_str(), None),
+        };
+        let mut value = || value.or_else(|| more.next().map(String::as_str));
+        if ONLY_LOCAL.contains(&option) {
+            return None;
+        } else if shelf.packages().contains(&option) {
+            packages.extend(value().map(|package| (package, shelf.sign())));
+        } else if shelf.values().contains(&option) {
+            value();
+        } else if !word.starts_with('-') {
+            if packages.is_empty() {
+                packages.push((word, *sign));
+            }
+            // The rest is for the program in the package, whatever it looks like.
+            break;
+        }
     }
-    let package = more.iter().find(|word| !word.starts_with('-'))?;
-    Some((package, sign))
+    let (package, sign) = packages.into_iter().find(|(it, _)| !shelf.is_exact(it))?;
+    let last = package.rfind('/').map_or(0, |at| at + 1);
+    let end = package[last..].find(['@', '#', '=', '<', '>', '~', '!']);
+    let name = &package[..end.map_or(package.len(), |end| last + end)];
+    let example = match is_address(package) {
+        true if *shelf == Shelf::Npm => format!("`{name}#0a1b2c3` with a commit"),
+        true => format!("`{name}@0a1b2c3` with a commit"),
+        false => format!("`{name}{sign}1.2.3`"),
+    };
+    Some((name.to_owned(), example))
+}
+
+impl Shelf {
+    /// Options with a package after them.
+    fn packages(self) -> &'static [&'static str] {
+        match self {
+            Self::Npm => &["--package", "-p"],
+            Self::Python => &["--from", "--spec"],
+        }
+    }
+
+    /// What comes before the version of a package in such an option.
+    fn sign(self) -> &'static str {
+        match self {
+            Self::Npm => "@",
+            Self::Python => "==",
+        }
+    }
+
+    /// Options with something else after them.
+    fn values(self) -> &'static [&'static str] {
+        match self {
+            Self::Npm => &["--registry", "--cache", "--prefix", "--workspace", "-w"],
+            Self::Python => &[
+                "--python",
+                "-p",
+                "--with",
+                "-w",
+                "--index",
+                "--default-index",
+                "--index-url",
+                "-i",
+                "--extra-index-url",
+                "--directory",
+                "--project",
+                "--pip-args",
+            ],
+        }
+    }
+
+    /// Whether it's always the same that comes from there. With npm, `name@1` is the newest one that begins
+    /// like this, but for Python, it's a whole version.
+    fn is_exact(self, package: &str) -> bool {
+        // A folder or a file of this device, as in `node server.js`.
+        if package.starts_with(['.', '/', '\\', '~']) || package.get(1..2) == Some(":") {
+            return true;
+        }
+        let after = |sign| package.rsplit_once(sign).map(|(_, version)| version);
+        let version = after("==").or_else(|| after("#")).or_else(|| after("@"));
+        let Some(version) = version else {
+            return false;
+        };
+        let (version, least) = match (is_address(package), self) {
+            (true, _) if is_commit(version) => return true,
+            (true, _) => (version.trim_start_matches('v'), 3),
+            (false, Self::Npm) => (version, 3),
+            (false, Self::Python) => (version, 1),
+        };
+        let is_fine = |char: char| char.is_ascii_alphanumeric() || "-.+_!".contains(char);
+        let is_number = |part: &&str| part.starts_with(|char: char| char.is_ascii_digit());
+        let numbers = version.split(['-', '+']).next().unwrap_or_default();
+        let numbers = numbers.split('.').take_while(is_number).count();
+        version.chars().all(is_fine) && numbers >= least
+    }
+}
+
+/// `github:somebody/server` or `git+https://...`, but not `@somebody/server`.
+fn is_address(package: &str) -> bool {
+    package.contains(':') || (package.contains('/') && !package.starts_with('@'))
+}
+
+fn is_commit(version: &str) -> bool {
+    version.len() >= 7 && version.chars().all(|char| char.is_ascii_hexdigit())
+}
+
+/// What's started in the end. Many people have `cmd /c npx ...`, because not everything can start `npx` on
+/// Windows.
+fn unwrapped(words: &[String]) -> Vec<String> {
+    let Some((first, rest)) = words.split_first() else {
+        return Vec::new();
+    };
+    let first = first.to_ascii_lowercase();
+    let endings = [".exe", ".cmd", ".bat"];
+    let name = endings.iter().find_map(|ending| first.strip_suffix(ending));
+    let name = name.unwrap_or(&first);
+    let option = match name {
+        "cmd" => '/',
+        "sh" | "bash" | "zsh" | "powershell" | "pwsh" => '-',
+        _ => return [&[name.to_owned()], rest].concat(),
+    };
+    let inner = rest.iter().skip_while(|word| word.starts_with(option));
+    let inner = inner.flat_map(|word| word.split_whitespace());
+    let inner: Vec<String> = inner.map(ToOwned::to_owned).collect();
+    unwrapped(&inner)
 }
 
 #[cfg(test)]
@@ -273,8 +387,21 @@ mod tests {
             "LEVEL=debug node server.js",
             "npx -y @playwright/mcp@0.0.88 --headless",
             "npx -y --package=typescript@5.9.3 tsc",
+            "npx -y -p typescript@6.0.0-beta.1 tsc",
+            "npx -y --registry https://npm.example server@1.2.3 --offline",
+            "npx -y @a/server@1.2.3 postgresql://ada@10.0.0.5/shop",
+            "npm exec -- cowsay@1.6.0 --package=x",
             "npx --no-install tsc",
+            "cmd /c npx -y server@1.2.3",
+            "cmd /c build.cmd npx",
             "uvx --python 3.13 mcp-server-git@2026.1.14",
+            "uvx mcp-server-git@2026.1",
+            "uvx --from mcp-server-git[all]==2026.1 mcp-server-git",
+            "uvx --from git+https://github.com/ada/server@0a1b2c3 server",
+            "uvx --from git+https://github.com/ada/server@v1.2.3 server",
+            "npx -y github:ada/server#0a1b2c3d",
+            "npx -y ./server",
+            "uvx --from C:\\server server",
             "pipx run cowsay==6.1",
             "npm run build",
         ] {
@@ -297,6 +424,36 @@ mod tests {
             ("uvx mcp-server-git", "`mcp-server-git@1.2.3`"),
             ("npm exec cowsay", "`cowsay@1.2.3`"),
             ("pipx run cowsay", "`cowsay==1.2.3`"),
+            // Only the package itself can say it.
+            (
+                "npx -y @a/server postgresql://ada@10.0.0.5/shop",
+                "`@a/server@1.2.3`",
+            ),
+            ("npx -y server port=80", "`server@1.2.3`"),
+            ("npx -y server --offline", "`server@1.2.3`"),
+            ("npx -p typescript tsc@5.9.3", "`typescript@1.2.3`"),
+            ("npx -p a@1.2.3 --package b a", "`b@1.2.3`"),
+            ("uvx --python 3.13 mcp-server-git", "`mcp-server-git@1.2.3`"),
+            // Neither of these is one version.
+            ("npx -y @a/server@latest", "`@a/server@1.2.3`"),
+            ("npx -y server@1", "`server@1.2.3`"),
+            ("npx -y server@1.2.x", "`server@1.2.3`"),
+            ("uvx --from git>=1.2 git", "`git==1.2.3`"),
+            ("uvx --from=git==1.* git", "`git==1.2.3`"),
+            (
+                "uvx --from git+https://ada@10.0.0.5/server server",
+                "`git+https://ada@10.0.0.5/server@0a1b2c3` with a commit",
+            ),
+            (
+                "uvx --from git+https://github.com/ada/server@main server",
+                "`git+https://github.com/ada/server@0a1b2c3` with a commit",
+            ),
+            ("npx -y ada/server#v1", "`ada/server#0a1b2c3` with a commit"),
+            // It can be written in other ways, too.
+            ("npx.cmd -y server", "`server@1.2.3`"),
+            ("cmd /d /c npx -y server", "`server@1.2.3`"),
+            ("bash -lc \"npx -y server\"", "`server@1.2.3`"),
+            ("cmd /c bash -c \"uvx server\"", "`server@1.2.3`"),
         ] {
             let found = problem(need).unwrap_or_default();
             assert!(found.contains(expected), "{need}: {found}");
