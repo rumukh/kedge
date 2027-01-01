@@ -280,7 +280,11 @@ impl Running {
             #[cfg(target_os = "linux")]
             if next_measure <= now {
                 next_measure = super::next_measure(started, now);
-                measure(self.guardian.0);
+                // Once it has to end, most of it may be gone. Then this would say that it has done nothing and that it
+                // can't ask anybody.
+                if patience.is_none() {
+                    measure(self.guardian.0);
+                }
             }
             if is_due(next_output) {
                 next_output = None;

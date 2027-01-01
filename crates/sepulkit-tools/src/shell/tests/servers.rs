@@ -243,7 +243,10 @@ pub fn serve(folder: &Path) {
                 send(folder, "result", &code.to_string());
             }
             Some(("compute", seconds)) => compute(seconds.parse().unwrap()),
-            _ => compute(0.5),
+            // On a busy computer, a single thread gets so little that this wouldn't count as work.
+            _ => thread::scope(|scope| {
+                (0..4).for_each(|_| drop(scope.spawn(|| compute(0.5))));
+            }),
         }
     }
 }
