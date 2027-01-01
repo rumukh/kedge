@@ -40,8 +40,14 @@ pub async fn turn(client: &mut Follower, talk: &Talk, number: usize) -> String {
 }
 
 /// By now, whatever mustn't happen would have happened. That's longer than the agent and the notices wait.
+///
+/// The host has to answer each time. So if the computer stands still for a while, that's only one of these steps, and
+/// there's still enough time for what a test expects after this.
 pub async fn settle(client: &mut Follower) {
-    sleep(Duration::from_secs(4)).await;
+    for _ in 0..40 {
+        sleep(Duration::from_millis(100)).await;
+        client.list().await;
+    }
     client.until("anything", |_| Some(())).await;
 }
 
