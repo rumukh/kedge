@@ -224,6 +224,19 @@ pub fn folder(state: &Value) -> Option<PathBuf> {
     State::deserialize(state).ok()?.folder
 }
 
+/// Where the next command has its temporary files, by the same.
+pub fn temporary(state: Option<&Value>) -> PathBuf {
+    let name = if cfg!(windows) { "TEMP" } else { "TMPDIR" };
+    let mut changed = Variables::default();
+    if let Some(state) = state.and_then(|state| State::deserialize(state).ok()) {
+        changed.change(&state.variables);
+    }
+    let folder = changed.get(name).map(ToOwned::to_owned);
+    folder
+        .or_else(|| env::var_os(name))
+        .map_or_else(env::temp_dir, PathBuf::from)
+}
+
 impl Shell {
     /// Uses PowerShell on Windows and bash everywhere else.
     pub fn new(

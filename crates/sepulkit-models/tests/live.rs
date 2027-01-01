@@ -164,6 +164,7 @@ impl Task {
             system: self.system.clone(),
             tools: tools(),
             history: serde_json::from_str(&saved).unwrap(),
+            started_with: 0,
             cache_key: self.run.clone(),
             max_output_tokens: None,
             once: false,

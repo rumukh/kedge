@@ -200,6 +200,7 @@ fn request(api: Api, history: Vec<Arc<Message>>) -> ModelRequest {
             parameters: path,
         }]),
         history,
+        started_with: 0,
         cache_key: "a-session".into(),
         max_output_tokens: None,
         once: false,

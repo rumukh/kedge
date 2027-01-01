@@ -247,6 +247,14 @@ fn a_large_model_gets_everything_for_a_long_time() {
         .count() as u64;
     assert!((20..=30).contains(&kept), "{kept}");
     assert_eq!(u64::from(cleared), steps - kept);
+
+    // Its provider can tell what's older than that.
+    let older = next.request.history.len();
+    assert_eq!(next.request.started_with, older);
+    rig.reply_to(&next, vec![call("shell", "{}")]);
+    rig.runs_with(outcome("fine", false));
+    let next = rig.asked().request;
+    assert_eq!((next.started_with, next.history.len()), (older, older + 2));
 }
 
 #[test]

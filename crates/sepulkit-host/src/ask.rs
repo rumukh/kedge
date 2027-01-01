@@ -106,6 +106,7 @@ async fn answer(host: &Arc<Host>, wanted: Ask) -> Result<Answered, Fault> {
         system: SYSTEM.into(),
         tools: Arc::new([]),
         history: vec![Arc::new(question)],
+        started_with: 0,
         cache_key: Uuid::new_v4().to_string(),
         max_output_tokens: None,
         once: true,

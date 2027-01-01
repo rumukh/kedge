@@ -67,6 +67,8 @@ pub struct Workplace {
     /// Where the next command starts, if the shell has ever left `folder`. A model that writes a
     /// relative path may mean this one.
     pub shell_folder: Option<PathBuf>,
+    /// Where commands have their temporary files. That isn't always where a model believes it to be.
+    pub temporary: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -46,6 +46,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         system: "Answer briefly.".into(),
         tools: Arc::new([]),
         history: vec![Arc::new(Message::User(prompt))],
+        started_with: 0,
         cache_key: "example".into(),
         max_output_tokens: None,
         once: false,

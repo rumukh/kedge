@@ -10,6 +10,7 @@ mod parts;
 mod responses;
 #[cfg(test)]
 mod simulation;
+mod thoughts;
 
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ use sepulkit_core::{
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
+pub(crate) use thoughts::{Lost, Thoughts};
 
 use crate::{access::Model, error::error};
 
@@ -215,16 +217,19 @@ pub(crate) enum Progress {
     Ended,
 }
 
-/// Reads the reply of `model`, which can use these tools. With `strict`, it's an error if the server had to
-/// leave out an earlier thought because something before it has changed.
-pub(crate) fn reader(model: &Model, tools: &Arc<[ToolSpec]>, strict: bool) -> Box<dyn ReadReply> {
+/// Reads the reply of `model`, which can use these tools.
+pub(crate) fn reader(
+    model: &Model,
+    tools: &Arc<[ToolSpec]>,
+    thoughts: Thoughts,
+) -> Box<dyn ReadReply> {
     let (id, keeps_thoughts) = (model.info.id.clone(), model.keeps_thoughts);
     match model.endpoint.api {
         Api::Messages => {
             let tools = tools.clone();
-            Box::new(messages::Reader::new(id, tools, strict, keeps_thoughts))
+            Box::new(messages::Reader::new(id, tools, thoughts, keeps_thoughts))
         }
-        Api::Responses => Box::new(responses::Reader::new(id, strict, keeps_thoughts)),
+        Api::Responses => Box::new(responses::Reader::new(id, thoughts, keeps_thoughts)),
         Api::ChatCompletions => Box::new(chat::Reader::new(id)),
     }
 }
@@ -267,37 +272,6 @@ impl Bill {
             is_estimate: false,
         }
     }
-}
-
-/// An earlier thought that didn't reach the model, or not in its original context.
-#[derive(Deserialize)]
-struct Transformation {
-    reason: Option<String>,
-    /// Where it is in the request. Only Claude says so.
-    path: Option<String>,
-}
-
-/// Reports thoughts that were lost because something before them has changed. That's normal after
-/// a fresh stretch, and other reasons are normal after a switch to another model.
-fn check_thoughts(changes: &[Transformation], strict: bool) -> Result<(), ModelError> {
-    let is_mismatch = |change: &&Transformation| {
-        let reason = change.reason.as_deref().unwrap_or_default();
-        reason.contains("prefix")
-    };
-    let Some(first) = changes.iter().find(is_mismatch) else {
-        return Ok(());
-    };
-    let count = changes.iter().filter(is_mismatch).count();
-    let place = match &first.path {
-        Some(path) => format!(", first of all {path}"),
-        None => String::new(),
-    };
-    let message = format!("The history has changed. Lost thoughts: {count}{place}.");
-    if strict {
-        return Err(error(ModelErrorKind::Rejected, message));
-    }
-    tracing::info!("{message}");
-    Ok(())
 }
 
 /// JSON whose fields are always written in the same order.

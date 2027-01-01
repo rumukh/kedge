@@ -110,6 +110,7 @@ impl World {
                 trusted_folder: None,
                 state: None,
                 shell_folder: None,
+                temporary: root.join("temp"),
             },
             _root: temporary,
             root,

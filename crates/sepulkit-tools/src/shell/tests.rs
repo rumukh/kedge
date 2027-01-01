@@ -183,6 +183,67 @@ async fn while_the_shell_is_elsewhere_the_other_tools_name_the_whole_path() {
     }
 }
 
+/// An agent can mix up where its shell is, the scratch folder, and the one for temporary files. It often
+/// guesses where that one is, and the user can have it on another drive.
+#[tokio::test]
+async fn a_missing_file_can_be_close_by() {
+    let _turn = turn().await;
+    let shell = &shells()[0];
+    let mut session = Session::new();
+    let root = session.folder().parent().unwrap().to_owned();
+    // Nobody else has a file with this name.
+    let own = &format!("{}.txt", root.file_name().unwrap().display());
+    let at = |path: &str| -> PathBuf { root.join(path.replace("OWN", own)).components().collect() };
+    for file in [
+        "project/sub/src/a",
+        "scratch/b",
+        "scratch/both",
+        "temp/both",
+        "temp/OWN",
+        "temp/shots/OWN",
+    ] {
+        fs::create_dir_all(at(file).parent().unwrap()).unwrap();
+        fs::write(at(file), "text").unwrap();
+    }
+    let command = on("cd sub; $env:TEMP = '", "cd sub; export TMPDIR='");
+    let command = format!("{command}{}'", at("temp").display());
+    run(&mut session, shell, &command).await;
+
+    let usual = match cfg!(windows) {
+        true => PathBuf::from(env::var_os("LOCALAPPDATA").unwrap()).join("Temp"),
+        false => "/tmp".into(),
+    };
+    let steps: [(PathBuf, &[&str]); 8] = [
+        ("src/a".into(), &["project/sub/src/a"]),
+        ("../src/a".into(), &[]),
+        ("b".into(), &["scratch/b"]),
+        (at("b"), &["scratch/b"]),
+        ("both".into(), &["scratch/both", "temp/both"]),
+        (usual.join(own), &["temp/OWN"]),
+        (usual.join("shots").join(own), &["temp/shots/OWN"]),
+        ("none".into(), &[]),
+    ];
+    for (path, expected) in steps {
+        let outcome = session.call(&Read::new(), json!({ "path": path })).await;
+        let others = expected
+            .iter()
+            .map(|other| format!("`{}`", at(other).display()));
+        let others = others.collect::<Vec<_>>().join(" and ");
+        let expected = match others.is_empty() {
+            true => "it doesn't exist".to_owned(),
+            false => format!("it doesn't exist. But there's {others}."),
+        };
+        let said = text(&outcome);
+        let (_, said) = said.split_once(": ").unwrap();
+        assert_eq!(
+            (said, outcome.is_error),
+            (&*expected, true),
+            "{}",
+            path.display()
+        );
+    }
+}
+
 /// A new version of Sepulkit does this before it takes over. If it fails, that version is never used.
 #[tokio::test]
 async fn a_shell_that_works_passes_its_try() {

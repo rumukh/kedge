@@ -89,6 +89,10 @@ pub struct ModelRequest {
     pub system: Arc<str>,
     pub tools: Arc<[ToolSpec]>,
     pub history: Vec<Arc<Message>>,
+    /// How many messages this stretch has started with. They come from before it, and what was in front of
+    /// them has changed since then. So it's normal that the newest models can't read the thoughts in them any
+    /// more, and a mistake if that happens to others. Isn't sent.
+    pub started_with: usize,
     /// The same for all requests of a conversation, so that they reach the same prompt cache.
     pub cache_key: String,
     pub max_output_tokens: Option<u32>,
