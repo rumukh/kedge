@@ -934,3 +934,12 @@ fn check(world: World, seen: &[Witness]) {
         log.matches(laptop).count()
     );
 }
+
+/// After all other tests. Before we had this, 700 of them came together in three days.
+#[cfg(windows)]
+#[test]
+#[ignore = "on a computer where somebody works, they can be from anything"]
+fn nothing_sleeps_that_nobody_can_wake_up() {
+    let orphans = sepulkit_contain::sleepers::orphans().unwrap();
+    assert!(orphans.is_empty(), "{orphans:#?}");
+}
