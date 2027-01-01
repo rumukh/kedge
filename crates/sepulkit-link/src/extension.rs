@@ -26,11 +26,13 @@
 //! | [`CHOOSE`](crate::choices::CHOOSE) | Whether the host does something by itself that costs disk space or credits |
 //! | [`SessionExtra`] in sessions | Whether the folder is trusted, which model is next, how full its context is, what everything has cost, what goes on in the background, where an imported session comes from, which agent has started one, whether only other agents have asked for what's new, and what's wrong with one |
 //! | [`MessageExtra`] in messages | Which other agent has written one |
+//! | [`ModelExtra`] in the models of an agent | AHP only says whether a model can see images, not whether it can hear recordings |
 //! | [`Timing`] in the messages of new prompts | AHP has prompts that steer and prompts that wait. But mostly, people just send one, and what fits then depends on what the agent does by the time that it arrives |
 //! | [`ImageExtra`] in the attachments of messages | How large an image is, so that a client can keep the right place for it |
 //! | [`CallExtra`] in tool calls | How long a command has been running, whether it was cancelled or lost, which privileges an extension wants, and images that are for the user and not for the model |
 //! | [`ImageInText`] in the `contentRef`s of answers | Where in the text an image belongs, and how large it is |
 //! | [`UsageExtra`] in the usage of turns | What a turn costs |
+//! | [`ASK`](crate::ask::ASK) | One question to a model. AHP only has chats, and those stay in the user's list |
 //! | Everything in [`attention`](crate::attention) | What needs the user, without everything else that happens |
 //! | Everything in [`automations`](crate::automations) | What AHP doesn't have for prompts that start by themselves |
 //! | Everything in [`changes`](crate::changes) | What a turn has changed, and what was checked since then. AHP's changesets only know files |
@@ -1063,6 +1065,15 @@ impl MessageExtra {
     pub const FIELDS: [&str; 3] = ["sender", "work", "askedIn"];
 }
 
+/// Under [`META`] in a model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelExtra {
+    /// Whether it can hear recordings.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub supports_audio: bool,
+}
+
 /// Under [`META`] in the message of a `chat/pendingMessageSet`: what the client knows about when the agent
 /// should get it.
 ///
@@ -1211,8 +1222,11 @@ impl ImageInText {
     }
 }
 
-/// What the address of an image starts with. The rest is the hash of its content.
+/// What the address of an image or a recording starts with. The rest is the hash of its content.
 pub const BLOB: &str = "x-sepulkit-content:/blob/";
+
+/// In bytes, for each file in a message. Model servers don't take more either.
+pub const LARGEST_ATTACHMENT: usize = 20 * 1024 * 1024;
 
 /// The address of an image that nobody could find any more when a session of another program was
 /// copied. Reading it says so.
@@ -1263,9 +1277,13 @@ pub enum NoteExtra {
         why: StretchReason,
         /// How many old outputs were taken out.
         cleared: u32,
-        /// How many images were in them. Missing if there were none, or if nobody has counted them.
+        /// How many images went out, with them or alone. Missing if there were none, or if nobody has counted
+        /// them.
         #[serde(default, skip_serializing_if = "is_zero")]
         images: u32,
+        /// The same for recordings.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        recordings: u32,
         /// Whether a summary has replaced the oldest part.
         summarised: bool,
     },
@@ -1529,6 +1547,7 @@ mod tests {
                 why: expected,
                 cleared: 3,
                 images: 0,
+                recordings: 0,
                 summarised: false,
             };
             assert_eq!(read(note), expected);

@@ -25,7 +25,7 @@ use sepulkit_link::{
         AboutExtension, Author, CHANGE_EXTENSION, ChangeExtension, ChangedTo, EXTENSION_LOG,
         EXTENSION_SOURCE, EXTENSION_VERSIONS, EXTENSIONS, ExtensionChange, ExtensionLog,
         ExtensionSource, ExtensionVersions, Listed, ListedStatus, ListedVersion, Manifest,
-        Question, SET_SECRET, SetSecret, parts::Part, quoted,
+        PLAIN_SECRETS, Question, SET_SECRET, SetSecret, parts::Part, quoted,
     },
 };
 use sepulkit_transcript::{
@@ -795,6 +795,9 @@ impl Manage {
         let need = needs.find(|need| need.name == name);
         let receiver = need.map(|need| need.receiver()).unwrap_or_default();
         let text = match is_missing {
+            true if self.extensions.read(cx).has_plain_secrets() => {
+                format!("It only goes to {receiver}. {PLAIN_SECRETS}")
+            }
             true => format!("It only goes to {receiver}."),
             false => format!("It has one, for {receiver}. Another one takes its place."),
         };

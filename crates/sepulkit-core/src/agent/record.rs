@@ -130,6 +130,16 @@ pub enum Record {
         /// How many bytes it had, if those were [too many](FailureKind::TooManyBytes).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bytes: Option<u64>,
+        /// The server has rejected it, and the images and recordings in there that this model has never
+        /// answered to are the most likely reason. So no model gets those any more, and a
+        /// [note](NoteReason::WentOut) says so. Earlier versions start a
+        /// [fresh stretch](StretchReason::Repair) after this.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        without_files: bool,
+        /// The user had already chosen another model, which comes next. So this says nothing about the next
+        /// request.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        of_another: bool,
     },
 
     ApprovalWanted {
@@ -177,11 +187,24 @@ pub enum Record {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failure: Option<FailureKind>,
     },
+    /// A command of this agent has asked a model something, see [`Input::Spent`](super::Input::Spent). That
+    /// isn't in the conversation, but it counts for the turn in which the command has started.
+    Spent {
+        /// `None` if nobody knows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call: Option<ExecutionId>,
+        /// Something in the background can ask long after the end of its turn. `None` is the running one, or
+        /// else the last one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<PromptId>,
+        model: String,
+        usage: Usage,
+    },
 }
 
 impl Record {
     /// The names of all kinds, as they're stored.
-    pub const KINDS: [&str; 21] = [
+    pub const KINDS: [&str; 22] = [
         "model_chosen",
         "prompt_accepted",
         "prompt_removed",
@@ -203,6 +226,7 @@ impl Record {
         "background_ended",
         "consulted",
         "refreshed",
+        "spent",
     ];
 }
 
@@ -275,20 +299,18 @@ pub struct LeftOut {
 /// hundreds of calls stays small. It counts for the parts and the details separately, as JSON.
 pub const LARGEST_SHOWN: usize = 2_000;
 
-/// So many images of a call are shown with its turn. They're only references, and people want to see
-/// them without opening anything.
+/// So many images and recordings of a call are shown with its turn. They're only references, and people want
+/// to see them without opening anything.
 const MOST_IMAGES_SHOWN: usize = 100;
 
 impl LeftOut {
-    /// Empties whatever is larger than [`LARGEST_SHOWN`]. Only images stay.
+    /// Empties whatever is larger than [`LARGEST_SHOWN`]. Only images and recordings stay.
     pub fn from_large(parts: &mut Vec<Part>, details: &mut Value) -> Self {
         let large = |json: serde_json::Result<Vec<u8>>| {
             let size = json.map_or(0, |json| json.len());
             if size > LARGEST_SHOWN { size as u64 } else { 0 }
         };
-        let images = parts
-            .iter()
-            .filter(|part| matches!(part, Part::Image { .. }));
+        let images = parts.iter().filter(|part| part.blob().is_some());
         let images: Vec<Part> = images.take(MOST_IMAGES_SHOWN).cloned().collect();
         let mut left_out = Self::default();
         if images.len() < parts.len() {
@@ -371,6 +393,7 @@ pub enum FailureKind {
     TooManyBytes,
     Rejected,
     NotAllowed,
+    NoModel,
     Protocol,
     /// The replies kept ending too early, mostly because of the output limit.
     OutputLimit,
@@ -406,6 +429,7 @@ impl From<ModelErrorKind> for FailureKind {
             ModelErrorKind::TooManyBytes => Self::TooManyBytes,
             ModelErrorKind::Rejected => Self::Rejected,
             ModelErrorKind::NotAllowed => Self::NotAllowed,
+            ModelErrorKind::NoModel => Self::NoModel,
             ModelErrorKind::Protocol => Self::Protocol,
         }
     }
@@ -437,6 +461,9 @@ pub enum NoteReason {
     /// words. From here on, no model gets the original of that reply any more. With both of them, Claude
     /// takes a question about its work for one about its thoughts, and refuses.
     LastThought,
+    /// The server has rejected a request, so the images and recordings that were new in it
+    /// [aren't there any more](Record::RequestFailed::without_files).
+    WentOut,
     /// Somebody who was [consulted](super::Action::Consult) had something to say.
     Advice,
     /// The same, but it only tells the model what it can do. Users don't need to read it.
@@ -471,6 +498,9 @@ pub struct Stretch {
     /// How many images went out, with an output or alone. Earlier versions didn't count these.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cleared_images: u32,
+    /// The same for recordings.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cleared_recordings: u32,
     /// What the summary has used, if the model wrote one for this stretch.
     pub summary: Option<Usage>,
     /// Where the history has the summary of everything older, which may come from an earlier
@@ -495,6 +525,7 @@ impl Stretch {
             history: Vec::new(),
             cleared: self.cleared,
             cleared_images: self.cleared_images,
+            cleared_recordings: self.cleared_recordings,
             summary: self.summary,
             summary_at: None,
             against: Vec::new(),

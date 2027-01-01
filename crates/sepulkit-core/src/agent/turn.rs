@@ -75,8 +75,9 @@ pub enum Item {
         why: StretchReason,
         /// How many old tool outputs were cleared.
         cleared: u32,
-        /// How many images were in them.
+        /// How many images and recordings went out, with them or alone.
         images: u32,
+        recordings: u32,
         summarised: bool,
     },
     /// The turn failed here, and later the user resumed it. There's no event for this, because
@@ -205,11 +206,25 @@ impl Turn {
     /// Puts a turn together from its records.
     ///
     /// Takes everything from [`TurnStarted`](super::Record::TurnStarted) on, up to the next
-    /// turn. `None` if this turn isn't in there.
+    /// turn, and what its commands have [spent](super::Record::Spent) after that. `None` if this turn
+    /// isn't in there.
     pub fn from_entries(id: PromptId, entries: impl IntoIterator<Item = Entry>) -> Option<Turn> {
         let mut turn: Option<Turn> = None;
+        let mut has_next = false;
         for Entry { at, record } in entries {
             match (&mut turn, record) {
+                (
+                    Some(turn),
+                    Record::Spent {
+                        turn: Some(payer),
+                        usage,
+                        ..
+                    },
+                ) => {
+                    if payer == id {
+                        turn.head.usage += usage;
+                    }
+                }
                 (
                     None,
                     Record::TurnStarted {
@@ -236,9 +251,9 @@ impl Turn {
                         items: Vec::new(),
                     });
                 }
-                (None, _) => {}
-                (Some(_), Record::TurnStarted { .. }) => break,
-                (Some(turn), record) => turn.add(at, record),
+                (Some(_), Record::TurnStarted { .. }) => has_next = true,
+                (Some(turn), record) if !has_next => turn.add(at, record),
+                _ => {}
             }
         }
         turn
@@ -262,6 +277,7 @@ impl Turn {
                 });
             }
             Record::RequestFailed { usage, .. } => self.head.usage += usage.unwrap_or_default(),
+            Record::Spent { usage, .. } => self.head.usage += usage,
             Record::Noted { message, why, .. } => self.items.push(Item::Note { message, why }),
             // Between two turns, it's about the next one.
             Record::StretchStarted(_) if self.head.ended.is_some() => {}
@@ -337,6 +353,7 @@ impl Item {
             why: stretch.why,
             cleared: stretch.cleared,
             images: stretch.cleared_images,
+            recordings: stretch.cleared_recordings,
             summarised: stretch.summary.is_some(),
         })
     }

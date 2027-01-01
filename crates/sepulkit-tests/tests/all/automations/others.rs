@@ -3,7 +3,7 @@
 use std::process::Command;
 
 use ahp_types::state::{ResponsePart, Turn};
-use sepulkit_link::{AGENT_MARK, SESSION_MARK, WORK_MARK, attention::Attention};
+use sepulkit_link::{AGENT_MARK, CALL_MARK, SESSION_MARK, WORK_MARK, attention::Attention};
 
 use super::{
     beside::{end_of, needs},
@@ -891,4 +891,54 @@ async fn nobody_keeps_a_conversation_that_was_only_for_a_run() {
     fine(&end(start(&mut asks(&rig, "check", &long))));
     settle(&mut client).await;
     assert_eq!(refreshed(&rig), [""; 0]);
+}
+
+/// A command in the background can ask a model as often as it likes, and no turn is running then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_also_counts_for_what_is_asked_in_the_background() {
+    let rig = Rig::new();
+    set_clock(&rig, &at("08:00:00"));
+    rig.start_host();
+    let mut client = follow(&rig).await;
+    let steps = [
+        left("build", "task"),
+        say("It builds."),
+        say("It's through."),
+    ];
+    let mut definition = define(&rig, "Much", "every hour", &prompt("Much", &steps));
+    extra(&mut definition, |it| it.limit = Some(1));
+    add(&client, "much", definition).await.unwrap();
+    rig.hold("build");
+    set_clock(&rig, &at("08:59:59"));
+    waits_for(&mut client, "much", Some(Waits::Command)).await;
+    let talk = talk_of(&find(&client, "much").unwrap().runs[0]);
+    client.open(&talk, None).await;
+    let build = client.extra(&talk).background[0].id.clone();
+    let ask = |credits| {
+        let answer = Step {
+            credits,
+            ..say("Yes.")
+        };
+        let question = prompt("Is it any good?", &[answer]);
+        let mut ask = agent(&rig, "much", None, &["ask", &question]);
+        end(start(ask.env(CALL_MARK, &build)))
+    };
+    // The user does something else here, and that has nothing to do with it.
+    let hello = prompt("Hello", &[say("Hello.")]);
+    client.prompt(&talk, "hello", &hello).await.unwrap();
+    client.end_of(&talk, "hello").await;
+    let done = ask(1);
+    assert_eq!((done.code, &*done.out), (0, "Yes.\n"), "{done:?}");
+    let refused = ask(0);
+    assert_eq!((refused.code, &*refused.out), (1, ""), "{refused:?}");
+    assert!(
+        refused.err.contains("limit of 1 credit a day"),
+        "{refused:?}"
+    );
+    // Its end would wake the agent, and that would cost something again.
+    rig.release("build");
+    let run = ran(&mut client, "much", 1).await;
+    is_at_limit(&run);
+    is_result(&run, "", 2 + 50);
+    assert_eq!(rig.requests().len(), 4);
 }

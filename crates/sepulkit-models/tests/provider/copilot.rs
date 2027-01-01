@@ -142,6 +142,7 @@ async fn models_that_cannot_be_called_are_left_out() {
             max_request_bytes: Some(32 << 20),
             efforts: efforts.into(),
             accepts_images: true,
+            accepts_audio: false,
             // Long requests cost the same.
             price_step: None,
             cache_minutes: Some(60),
@@ -199,7 +200,7 @@ async fn models_that_cannot_be_called_are_left_out() {
     assert_eq!(computer.starts().len(), 1);
     assert_eq!(computer.log().last().unwrap()["end"], true);
     let unknown = copilot.model("auto").await.err().unwrap();
-    assert_eq!(unknown.kind, ModelErrorKind::Rejected);
+    assert_eq!(unknown.kind, ModelErrorKind::NoModel);
 }
 
 #[tokio::test]

@@ -1,5 +1,5 @@
-//! The images of a session. A terminal can't show them, so this says which ones there are, and saves
-//! them as files.
+//! The images and recordings of a session. A terminal can't show them, so this says which ones there are, and
+//! saves images as files.
 
 use std::{
     fs::File,
@@ -12,6 +12,7 @@ use ahp_types::{
     common::ROOT_RESOURCE_URI,
     state::{
         ChatState, Message, MessageAttachment, ResponsePart, ToolCallState, ToolResultContent,
+        ToolResultResourceContent,
     },
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -22,6 +23,7 @@ use sepulkit_link::{
 use serde_json::json;
 
 use crate::{
+    attach,
     link::{Link, Result, Talk},
     transcript::title,
 };
@@ -30,7 +32,7 @@ use crate::{
 /// conversation. Two images never have the same start in practice.
 const ID: usize = 8;
 
-/// A call can return a hundred images. So many of them are named.
+/// A call can return a hundred of them. So many are named.
 const MOST_NAMED: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,9 +83,13 @@ impl Image {
 }
 
 /// Those that the user has attached.
-pub fn attached(message: &Message) -> Vec<Image> {
+fn attached(message: &Message) -> Vec<Image> {
     let attachments = message.attachments.iter().flatten();
-    let images = attachments.filter_map(|attachment| match attachment {
+    attachments.filter_map(attached_image).collect()
+}
+
+fn attached_image(attachment: &MessageAttachment) -> Option<Image> {
+    match attachment {
         MessageAttachment::Resource(it) if is_image(it.content_type.as_deref()) => Some(Image {
             name: it.label.clone(),
             uri: it.uri.clone(),
@@ -91,8 +97,20 @@ pub fn attached(message: &Message) -> Vec<Image> {
             size: extension::from_meta(it.meta.as_ref()),
         }),
         _ => None,
+    }
+}
+
+/// What the user has attached, in lines.
+pub fn describe_attached(message: &Message) -> Vec<String> {
+    let attachments = message.attachments.iter().flatten();
+    let lines = attachments.filter_map(|attachment| match attachment {
+        MessageAttachment::Resource(it) if is_recording(it.content_type.as_deref()) => {
+            let id = attach::short_id(&it.uri)?;
+            Some(format!("Recording {id}: {}", it.label))
+        }
+        _ => attached_image(attachment).map(|image| image.describe()),
     });
-    images.collect()
+    lines.collect()
 }
 
 /// Those that a part of an answer shows to the user.
@@ -127,47 +145,94 @@ pub fn shown(part: &ResponsePart) -> Vec<Image> {
     }
 }
 
+/// The files that the agent has got from a call, such as images.
+fn files_of(call: &ToolCallState) -> impl Iterator<Item = &ToolResultResourceContent> {
+    let content = match call {
+        ToolCallState::Completed(call) => call.content.as_deref(),
+        _ => None,
+    };
+    let parts = content.unwrap_or_default().iter();
+    parts.filter_map(|part| match part {
+        ToolResultContent::Resource(it) => Some(it),
+        _ => None,
+    })
+}
+
 /// Those that the agent has got from a call.
 fn returned(part: &ResponsePart) -> Vec<Image> {
     let ResponsePart::ToolCall(call) = part else {
         return Vec::new();
     };
-    let content = match &call.tool_call {
-        ToolCallState::Completed(call) => call.content.iter().flatten(),
-        _ => return Vec::new(),
-    };
     let title = title(&call.tool_call);
     // It becomes the name of the file. GPT-6 Luna didn't see that `/tmp/Read a.png` is a path, and gave up.
     let name = title.strip_prefix("Read ").unwrap_or(title);
-    let images = content.filter_map(|part| match part {
-        ToolResultContent::Resource(it) if is_image(it.content_type.as_deref()) => Some(Image {
-            name: name.to_owned(),
-            uri: it.uri.clone(),
-            kind: it.content_type.clone(),
-            size: None,
-        }),
-        _ => None,
+    let images = files_of(&call.tool_call).filter(|it| is_image(it.content_type.as_deref()));
+    let images = images.map(|it| Image {
+        name: name.to_owned(),
+        uri: it.uri.clone(),
+        kind: it.content_type.clone(),
+        size: None,
     });
     images.collect()
+}
+
+/// The same for recordings. These are their IDs.
+fn returned_recordings(part: &ResponsePart) -> Vec<&str> {
+    let ResponsePart::ToolCall(call) = part else {
+        return Vec::new();
+    };
+    let files = files_of(&call.tool_call);
+    let recordings = files.filter(|it| is_recording(it.content_type.as_deref()));
+    let ids = recordings.filter_map(|it| attach::short_id(&it.uri));
+    ids.collect()
 }
 
 /// What a part of an answer has, in lines.
 pub fn describe(part: &ResponsePart) -> Vec<String> {
     let mut lines: Vec<String> = shown(part).iter().map(Image::describe).collect();
-    let returned = returned(part);
-    let ids: Vec<&str> = returned.iter().filter_map(|it| short_id(&it.uri)).collect();
-    let named = ids[..ids.len().min(MOST_NAMED)].join(", ");
-    lines.extend(match ids.len() {
-        0 => None,
-        1 => Some(format!("It has returned an image: {named}")),
-        count @ 2..=MOST_NAMED => Some(format!("It has returned {count} images: {named}")),
-        count => Some(format!("It has returned {count} images: {named}, …")),
-    });
+    let images = returned(part);
+    let images: Vec<&str> = images.iter().filter_map(|it| short_id(&it.uri)).collect();
+    lines.extend(describe_returned(&images, "an image", "images"));
+    let recordings = returned_recordings(part);
+    lines.extend(describe_returned(&recordings, "a recording", "recordings"));
     lines
+}
+
+fn describe_returned(ids: &[&str], one: &str, many: &str) -> Option<String> {
+    let named = ids[..ids.len().min(MOST_NAMED)].join(", ");
+    match ids.len() {
+        0 => None,
+        1 => Some(format!("It has returned {one}: {named}")),
+        count @ 2..=MOST_NAMED => Some(format!("It has returned {count} {many}: {named}")),
+        count => Some(format!("It has returned {count} {many}: {named}, …")),
+    }
+}
+
+/// Whether there's an image in this turn.
+pub fn has_image(message: &Message, parts: &[ResponsePart]) -> bool {
+    let is_in = |part: &ResponsePart| !shown(part).is_empty() || !returned(part).is_empty();
+    !attached(message).is_empty() || parts.iter().any(is_in)
+}
+
+/// The same for a recording.
+pub fn has_recording(message: &Message, parts: &[ResponsePart]) -> bool {
+    let is_one = |attachment: &MessageAttachment| match attachment {
+        MessageAttachment::Resource(it) => is_recording(it.content_type.as_deref()),
+        _ => false,
+    };
+    let mut attachments = message.attachments.iter().flatten();
+    attachments.any(is_one)
+        || parts
+            .iter()
+            .any(|part| !returned_recordings(part).is_empty())
 }
 
 fn is_image(content_type: Option<&str>) -> bool {
     content_type.is_some_and(|kind| kind.starts_with("image/"))
+}
+
+fn is_recording(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|kind| kind.starts_with("audio/"))
 }
 
 /// All that Sepulkit has of a chat, as far as that's loaded, the latest ones first.
@@ -274,10 +339,10 @@ mod tests {
         serde_json::from_value(part).unwrap()
     }
 
-    fn call(count: usize, pictures: &Value) -> ResponsePart {
+    fn call(kind: &str, count: usize, pictures: &Value) -> ResponsePart {
         let content = (0..count).map(|number| {
             let uri = format!("{BLOB}{number}23456789");
-            json!({ "type": "resource", "uri": uri, "contentType": "image/png" })
+            json!({ "type": "resource", "uri": uri, "contentType": kind })
         });
         part(json!({ "kind": "toolCall", "toolCall": {
             "status": "completed", "toolCallId": "x", "toolName": "read", "displayName": "read",
@@ -307,13 +372,13 @@ mod tests {
             "Image: Gone. Sepulkit doesn't have it.",
             "It has returned an image: 02345678",
         ];
-        assert_eq!(describe(&call(1, &pictures)), expected);
+        assert_eq!(describe(&call("image/png", 1, &pictures)), expected);
         let none = json!([]);
         assert_eq!(
-            describe(&call(3, &none)),
+            describe(&call("image/png", 3, &none)),
             ["It has returned 3 images: 02345678, 12345678, 22345678"]
         );
-        let many = describe(&call(7, &none)).remove(0);
+        let many = describe(&call("image/png", 7, &none)).remove(0);
         assert!(many.starts_with("It has returned 7 images: ") && many.ends_with("42345678, …"));
 
         let image = |uri: String| {
@@ -325,6 +390,37 @@ mod tests {
         assert_eq!(image(named), ["Image abcdef01: a b.png, 7 × 8"]);
         let expected = ["Image abcdef01: without a name"];
         assert_eq!(image(format!("{BLOB}abcdef0123")), expected);
+    }
+
+    #[test]
+    fn recordings_are_named_but_are_no_images() {
+        let none = json!([]);
+        let heard = call("audio/ogg", 2, &none);
+        assert_eq!(
+            describe(&heard),
+            ["It has returned 2 recordings: 023456789, 123456789"]
+        );
+        let message = |kinds: &[&str]| -> Message {
+            let attachments = kinds.iter().map(|kind| {
+                let uri = format!("{BLOB}abcdef0123456789");
+                json!({ "type": "resource", "label": "a file", "uri": uri, "contentType": kind })
+            });
+            let attachments: Vec<Value> = attachments.collect();
+            let message =
+                json!({ "text": "", "origin": { "kind": "user" }, "attachments": attachments });
+            serde_json::from_value(message).unwrap()
+        };
+        let both = message(&["audio/ogg", "image/png"]);
+        assert_eq!(
+            describe_attached(&both),
+            ["Recording abcdef012345: a file", "Image abcdef01: a file"]
+        );
+        let plain = message(&[]);
+        assert!(has_recording(&both, &[]) && has_image(&both, &[]));
+        assert!(
+            has_recording(&plain, std::slice::from_ref(&heard)) && !has_image(&plain, &[heard])
+        );
+        assert!(!has_recording(&plain, &[call("image/png", 1, &none)]));
     }
 
     #[test]

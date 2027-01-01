@@ -1,16 +1,23 @@
 package io.github.rumukh.sepulkit
 
 import android.app.Application
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.database.Cursor
+import android.database.MatrixCursor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.net.Uri
 import android.os.Looper
 import androidx.core.net.toUri
 import androidx.test.core.app.ApplicationProvider
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
 import java.util.zip.CRC32
 import kotlin.random.Random
 import org.junit.Assert.assertArrayEquals
@@ -25,6 +32,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowContentResolver
 
 /** What becomes of the user's pictures before a model gets them. */
 @RunWith(RobolectricTestRunner::class)
@@ -149,15 +157,18 @@ class AttachingTest {
         val orders = mutableListOf<Order>()
         val phone = Phone(orders::add)
         val conversation = phone.conversation(SessionKey("server", "ahp-session:/a"))
+        val isSeen = CountDownLatch(1)
         for (number in 1..5) {
             val picture = "content://photos/$number".toUri()
             shadowOf(context.contentResolver).registerInputStreamSupplier(picture) {
+                isSeen.await()
                 // Another app can throw whatever it likes.
                 if (number == 3) throw IllegalStateException() else content.inputStream()
             }
             Attaching(context, phone).add(conversation, picture)
         }
         assertEquals(5, conversation.coming.size)
+        isSeen.countDown()
         val end = System.nanoTime() + 20_000_000_000
         while ((orders.size < 4 || phone.words.isEmpty()) && System.nanoTime() < end) {
             shadowOf(Looper.getMainLooper()).idle()
@@ -167,6 +178,78 @@ class AttachingTest {
         val pictures = orders.map { it as Order.Attach }
         assertEquals(List(4) { 30 to 20 }, pictures.map { it.width to it.height })
         assertTrue(pictures.all { File(it.file).length() > 0 })
+    }
+
+    @Test
+    fun `a file comes as it is, and a picture gets ready for a model`() {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val sound = Random(2).nextBytes(200_000)
+        val picture = picture(30, 20) { _, _ -> Color.RED }.write(Bitmap.CompressFormat.PNG)
+        val drawing = "<svg xmlns=\"http://www.w3.org/2000/svg\"/>".toByteArray()
+        val files =
+            mapOf(
+                "voice" to Triple("audio/mp4", "Voice 001.m4a", sound.inputStream()),
+                "nameless" to Triple("application/pdf", null, sound.inputStream()),
+                "shot" to Triple("image/png", "shot.png", picture.inputStream()),
+                "drawing" to Triple("image/svg+xml", "drawing.svg", drawing.inputStream()),
+                "film" to Triple("video/mp4", "film.mp4", Endless()),
+            )
+        ShadowContentResolver.registerProviderInternal("files", Files(files))
+        val orders = mutableListOf<Order>()
+        val phone = Phone(orders::add)
+        val conversation = phone.conversation(SessionKey("server", "ahp-session:/a"))
+        val attaching = Attaching(context, phone)
+        for ((count, name) in (files.keys + "gone").withIndex()) {
+            val address = "content://files/$name".toUri()
+            files[name]?.let { (_, _, content) ->
+                shadowOf(context.contentResolver).registerInputStream(address, content)
+            }
+            attaching.addFile(conversation, address)
+            val end = System.nanoTime() + 20_000_000_000
+            while (orders.size + phone.words.size <= count && System.nanoTime() < end) {
+                shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(5)
+            }
+        }
+        val problems = listOf("This file is too large. The limit is 100 MB.", "This file can't be read.")
+        assertEquals(problems, phone.words.map(Word::text))
+        val shot = orders.removeAt(2) as Order.Attach
+        assertEquals("shot.png" to "image/png", shot.name to shot.mediaType)
+        val (voice, nameless, drawn) = orders.map { it as Order.AttachFile }
+        assertEquals("Voice 001.m4a" to "file.pdf", voice.name to nameless.name)
+        assertArrayEquals(sound, File(voice.file).readBytes())
+        assertEquals("drawing.svg", drawn.name)
+        assertArrayEquals(drawing, File(drawn.file).readBytes())
+    }
+
+    private class Endless : InputStream() {
+        override fun read() = 0
+
+        override fun read(part: ByteArray, start: Int, length: Int) = length
+    }
+
+    /** Another app, with files of these types and names. */
+    private class Files(private val all: Map<String, Triple<String, String?, InputStream>>) : ContentProvider() {
+        override fun onCreate() = true
+
+        override fun getType(address: Uri) = all[address.lastPathSegment]?.first
+
+        override fun query(
+            address: Uri,
+            columns: Array<String>?,
+            selection: String?,
+            arguments: Array<String>?,
+            order: String?,
+        ): Cursor? {
+            val (_, name, _) = all[address.lastPathSegment] ?: return null
+            return MatrixCursor(columns).apply { name?.let { addRow(arrayOf(it)) } }
+        }
+
+        override fun insert(address: Uri, values: ContentValues?) = null
+
+        override fun update(address: Uri, values: ContentValues?, where: String?, arguments: Array<String>?) = 0
+
+        override fun delete(address: Uri, where: String?, arguments: Array<String>?) = 0
     }
 
     @Test

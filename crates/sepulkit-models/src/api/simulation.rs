@@ -19,7 +19,7 @@ use sepulkit_core::{
 };
 use serde_json::{Value, json};
 
-use super::{Api, Images, Input, prepare};
+use super::{Api, Files, Input, prepare};
 use crate::access::{Endpoint, Model};
 
 const EFFORTS: [&str; 4] = ["none", "low", "medium", "high"];
@@ -222,6 +222,7 @@ impl Talk {
             history: self.history.clone(),
             cache_key: "a-session".into(),
             max_output_tokens: None,
+            once: false,
             expected: Expected::default(),
         }
     }
@@ -272,6 +273,7 @@ fn model(api: Api, id: &str, efforts: &[Option<&str>]) -> Model {
                 .map(str::to_owned)
                 .collect(),
             accepts_images: true,
+            accepts_audio: false,
             price_step: None,
             cache_minutes: None,
             cache_minutes_from_start: None,
@@ -313,7 +315,7 @@ impl Sent {
         let prepared = prepare(&Input {
             model,
             request,
-            images: &Images::default(),
+            files: &Files::default(),
             strict: false,
             plain: false,
         });

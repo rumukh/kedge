@@ -13,6 +13,8 @@ use windows_sys::Win32::{
     },
 };
 
+pub const ARE_PLAIN: bool = false;
+
 /// The folder of Sepulkit already belongs to the user, and the values are encrypted.
 pub fn only_for_the_user(_: &mut OpenOptions) {}
 

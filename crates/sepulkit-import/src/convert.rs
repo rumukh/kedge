@@ -1353,7 +1353,7 @@ impl<O: Output> Speaker<'_, O> {
             let part = self.binary(binary)?;
             let size = match &part {
                 Part::Image { blob, .. } => self.output.size_of_image(blob),
-                Part::Text(_) => None,
+                Part::Text(_) | Part::File { .. } => None,
             };
             (part, size)
         } else {
@@ -1415,7 +1415,7 @@ fn shown(name: &str, image: &Part, size: Option<(u32, u32)>) -> Value {
     let (address, media_type) = match image {
         Part::Image { blob, media_type } => (format!("blob/{blob}"), media_type.as_str()),
         // Of any kind.
-        Part::Text(_) => ("missing".to_owned(), "image/*"),
+        Part::Text(_) | Part::File { .. } => ("missing".to_owned(), "image/*"),
     };
     let mut shown = json!({
         "type": "resource",
@@ -1433,7 +1433,7 @@ fn shown(name: &str, image: &Part, size: Option<(u32, u32)>) -> Value {
 fn texts(parts: &[Part]) -> String {
     let texts = parts.iter().filter_map(|part| match part {
         Part::Text(text) => Some(text.as_str()),
-        Part::Image { .. } => None,
+        Part::Image { .. } | Part::File { .. } => None,
     });
     texts.collect::<Vec<_>>().join("\n")
 }

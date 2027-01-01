@@ -115,7 +115,7 @@ fn show_parts(parts: &[Part]) -> String {
             let line = text.replace('\n', "/");
             line.chars().take(60).collect()
         }
-        Part::Image { blob, .. } => format!("<{}>", &blob.0[..4]),
+        Part::Image { blob, .. } | Part::File { blob, .. } => format!("<{}>", &blob.0[..4]),
     });
     parts.collect::<Vec<_>>().join(" ")
 }

@@ -21,6 +21,9 @@ use crate::{
     disk::{retry, sync_folder},
 };
 
+/// With fewer digits of a name, it's too easy to get something else by mistake.
+const SHORTEST_START: usize = 8;
+
 pub(crate) struct BlobFiles {
     folder: PathBuf,
     /// For the names of unfinished files.
@@ -143,6 +146,17 @@ impl Blobs for BlobFiles {
         self.path(id).is_ok_and(|path| renew(&path, &self.age()))
     }
 
+    fn find(&self, start: &str) -> Option<BlobId> {
+        if start.len() < SHORTEST_START || !is_hex(start) {
+            return None;
+        }
+        let files = fs::read_dir(self.folder.join(&start[..2])).ok()?;
+        let names = files.filter_map(|file| file.ok()?.file_name().into_string().ok());
+        let mut fitting = names.filter(|name| is_hash(name) && name.starts_with(start));
+        let found = fitting.next()?;
+        fitting.next().is_none().then_some(BlobId(found))
+    }
+
     fn write(&self, content: &[u8]) -> io::Result<BlobId> {
         let id = hash(content);
         let path = self.path(&id)?;
@@ -173,10 +187,12 @@ impl Blobs for BlobFiles {
 }
 
 fn is_hash(name: &str) -> bool {
-    name.len() == 64
-        && name
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    name.len() == 64 && is_hex(name)
+}
+
+fn is_hex(text: &str) -> bool {
+    let is_digit = |byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    text.bytes().all(is_digit)
 }
 
 /// Makes a file as young as a new one, so that a sweep leaves it alone. Returns whether it's there.
@@ -221,5 +237,27 @@ mod tests {
         assert_eq!(blobs.size(&hash(b"never saved")), None);
         let error = blobs.read(&nonsense).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn the_start_of_a_name_is_enough_if_nothing_else_has_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let blobs = BlobFiles::open(folder.path()).unwrap();
+        let id = blobs.write(b"abc").unwrap();
+        assert_eq!(blobs.find(id.short()), Some(id.clone()));
+        assert_eq!(blobs.find(&id.0), Some(id.clone()));
+        for nonsense in [
+            "ba7816b",
+            "ba7816bf0",
+            "BA7816BF8F01",
+            "..\\..\\secret",
+            "ä7816bf8f01",
+        ] {
+            assert_eq!(blobs.find(nonsense), None, "{nonsense}");
+        }
+        let similar = format!("{}{}", id.short(), "0".repeat(52));
+        fs::write(folder.path().join("ba").join(similar), "abd").unwrap();
+        assert_eq!(blobs.find(id.short()), None);
+        assert_eq!(blobs.find(&id.0), Some(id));
     }
 }

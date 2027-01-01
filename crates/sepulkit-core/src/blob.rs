@@ -10,6 +10,13 @@ use serde::{Deserialize, Serialize};
 #[serde(transparent)]
 pub struct BlobId(pub String);
 
+impl BlobId {
+    /// As much of it as people and agents have to write. No two contents have the same start in practice.
+    pub fn short(&self) -> &str {
+        self.0.get(..12).unwrap_or(&self.0)
+    }
+}
+
 impl fmt::Display for BlobId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -28,6 +35,12 @@ pub trait Blobs: Send + Sync {
     /// something refers to content that it hasn't written itself.
     fn keep(&self, id: &BlobId) -> bool {
         self.read(id).is_ok()
+    }
+
+    /// The content with an ID that starts like this. `None` if there's none, or more than one.
+    fn find(&self, start: &str) -> Option<BlobId> {
+        let _ = start;
+        None
     }
 
     /// Returns once the content is safely on disk. Writing the same content again is cheap.

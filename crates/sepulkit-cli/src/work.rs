@@ -12,8 +12,9 @@ use ahp_types::{
     common::ROOT_RESOURCE_URI,
     state::{
         ChatState, ChatSummary, Customization, CustomizationLoadState, DirectoryCustomization,
-        MessageKind, ModelSelection, PendingMessage, PendingMessageKind, SessionModelInfo,
-        SessionOrigin, SessionState, SessionStatus, SessionSummary, Turn, TurnState,
+        MessageAttachment, MessageKind, ModelSelection, PendingMessage, PendingMessageKind,
+        SessionModelInfo, SessionOrigin, SessionState, SessionStatus, SessionSummary, Turn,
+        TurnState,
     },
 };
 use sepulkit_link::{
@@ -22,8 +23,8 @@ use sepulkit_link::{
     extension::{
         self, CONTEXT_TIER, Chain, DEFAULT_CONTEXT, FromAgent, GIVE_WORK, GiveWork, HOST,
         ImportClient, ImportExtra, ImportReport, ImportSessions, InBackground, LONG_CONTEXT,
-        MessageExtra, MoveSession, SessionExtra, SignIn, StartSignIn, Starter, StillTrusted,
-        THINKING_LEVEL, TrustFolder, UseModel, select_model, with_context,
+        MessageExtra, ModelExtra, MoveSession, SessionExtra, SignIn, StartSignIn, Starter,
+        StillTrusted, THINKING_LEVEL, TrustFolder, UseModel, select_model, with_context,
     },
     files,
     mirror::Mirror,
@@ -564,6 +565,7 @@ pub fn describe_report(report: &ImportReport, list: &[SessionSummary]) -> Vec<St
 pub struct Prompt {
     pub id: String,
     pub text: String,
+    pub attachments: Vec<MessageAttachment>,
     /// See [`read_model`].
     pub model: Option<String>,
     /// Before the queued ones, and before the agent starts anything else.
@@ -577,6 +579,9 @@ pub async fn send(link: &mut Link, talk: &Talk, prompt: &Prompt) -> Result<Optio
         false => MessageKind::User,
     };
     let mut message = json!({ "text": prompt.text, "origin": { "kind": kind } });
+    if !prompt.attachments.is_empty() {
+        message["attachments"] = json!(prompt.attachments);
+    }
     if let Some(model) = &prompt.model {
         wait_for_models(link, &mut Silent).await?;
         message["model"] = json!(read_model(link, model)?);
@@ -1062,7 +1067,7 @@ pub async fn use_model(link: &mut Link, talk: Option<&Talk>, text: &str) -> Resu
     used.map(drop)
 }
 
-/// A star marks what's chosen.
+/// A star marks what's chosen. Most models can see but not hear, so this only says which ones are different.
 pub fn describe_models(link: &Link, current: Option<&ModelSelection>) -> Vec<String> {
     let models = link.models().iter();
     models
@@ -1083,7 +1088,19 @@ pub fn describe_models(link: &Link, current: Option<&ModelSelection>) -> Vec<Str
             });
             let mark = if current.is_some() { '*' } else { ' ' };
             let settings: String = settings.into_iter().flatten().collect();
-            format!("{mark} {:<28} {}{settings}", model.id, model.name)
+            let extra: Option<ModelExtra> = extension::from_meta(model.meta.as_ref());
+            let hears = match extra.unwrap_or_default().supports_audio {
+                true => "  can hear recordings",
+                false => "",
+            };
+            let sees = match model.supports_vision {
+                Some(false) => "  can't see images",
+                _ => "",
+            };
+            format!(
+                "{mark} {:<28} {}{settings}{hears}{sees}",
+                model.id, model.name
+            )
         })
         .collect()
 }

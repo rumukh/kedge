@@ -524,7 +524,7 @@ impl Call {
     fn arguments(&self, contents: &mut Contents) -> Arguments {
         let mut arguments = Arguments::read(self.input(), contents);
         if name(&self.state) == input::EXTENSION {
-            arguments.unfold();
+            arguments.unfold(name_of_extension_tool(&self.title));
         }
         arguments
     }
@@ -1020,9 +1020,10 @@ fn capitalised(text: &str) -> String {
 
 /// Says something about a content that isn't text.
 fn describe(kind: &str, size: Option<u64>) -> String {
-    let what = match kind.starts_with("image/") {
-        true => "A picture",
-        false => "Something that isn't text",
+    let what = match kind.split('/').next() {
+        Some("image") => "A picture",
+        Some("audio") => "A recording",
+        _ => "Something that isn't text",
     };
     match size {
         Some(size) => format!("{what} ({kind}, {})", words::size(size)),

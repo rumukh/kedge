@@ -1170,7 +1170,7 @@ fn models_can_be_chosen() {
     assert_eq!(config(&["large:high:long"]), both);
     let shown = fine(&rig, &["model"]);
     assert!(
-        shown.contains("Scripted large  (low, *high)  (normal, *long)\n"),
+        shown.contains("Scripted large  (low, *high)  (normal, *long)  can hear recordings\n"),
         "{shown}"
     );
     let long = json!({ "contextTier": "long_context" });

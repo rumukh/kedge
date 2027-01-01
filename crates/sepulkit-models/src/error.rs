@@ -100,6 +100,12 @@ impl Complaint {
             && self.names.iter().all(is_general)
     }
 
+    /// Whether the model can't hear. Copilot says that recordings aren't supported by it, or that they
+    /// aren't available.
+    pub fn is_about_hearing(&self) -> bool {
+        self.status == Some(400) && self.message.to_lowercase().contains("audio input is not")
+    }
+
     fn is_about_quota(&self) -> bool {
         const NAMES: [&str; 6] = [
             "quota",
@@ -113,7 +119,8 @@ impl Complaint {
     }
 
     /// Copilot's own servers say this before a model gets the request, and they mean the bytes. If it has
-    /// too many tokens, that's a 400.
+    /// too many tokens, that's a 400. By OpenAI's documentation, `audio_too_large` means that all recordings
+    /// together are too long. That's a 400, too, but the same helps: without the old ones, there's room again.
     fn is_about_bytes(&self) -> bool {
         self.status == Some(413) || self.is_named(&["too_large"])
     }
@@ -146,6 +153,8 @@ impl Complaint {
         const REFUSED: [&str; 2] = ["invalid", "not_found"];
         if self.is_about_quota() || self.is_named(&NOT_ALLOWED) {
             ModelErrorKind::NotAllowed
+        } else if self.is_named(&["model_not"]) {
+            ModelErrorKind::NoModel
         } else if self.is_about_bytes() {
             ModelErrorKind::TooManyBytes
         } else if self.is_about_length() {
@@ -158,6 +167,7 @@ impl Complaint {
             match self.status {
                 Some(400 | 401) if self.is_about_credentials() => ModelErrorKind::SignInNeeded,
                 Some(429) => ModelErrorKind::RateLimited,
+                Some(404) => ModelErrorKind::NoModel,
                 Some(408 | 500..) => ModelErrorKind::Unavailable,
                 Some(_) => ModelErrorKind::Rejected,
                 None if self.is_named(&REFUSED) => ModelErrorKind::Rejected,
@@ -244,7 +254,7 @@ mod tests {
         for (status, body, kind) in [
             (401, "unauthorized: token authentication failed\n".into(), SignInNeeded),
             (400, "bad request: Authorization header is badly formatted\n".into(), SignInNeeded),
-            (400, github("model_not_supported", "The requested model is not supported."), Rejected),
+            (400, github("model_not_supported", "The requested model is not supported."), NoModel),
             (400, github("invalid_request_body", "No tool output found."), Rejected),
             (400, github("model_max_prompt_tokens_exceeded", "prompt token count of 9 exceeds the limit of 8"), InputTooLong),
             (400, github("context_length_exceeded", ""), InputTooLong),
@@ -253,11 +263,12 @@ mod tests {
             (413, claude("request_too_large", "Request body too large."), TooManyBytes),
             (413, github("", "failed to parse request"), TooManyBytes),
             (413, "Request Entity Too Large".into(), TooManyBytes),
+            (400, github("audio_too_large", "Total audio is too large."), TooManyBytes),
             (402, "no money".into(), NotAllowed),
             (403, github("cyber_policy", "Not allowed."), NotAllowed),
             (403, claude("permission_error", "Not for you."), NotAllowed),
             (403, "forbidden\n".into(), Rejected),
-            (404, claude("not_found_error", "model: x"), Rejected),
+            (404, claude("not_found_error", "model: x"), NoModel),
             (408, String::new(), Unavailable),
             (429, String::new(), RateLimited),
             (429, github("user_weekly_rate_limited", "x"), RateLimited),

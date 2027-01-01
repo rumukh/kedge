@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Count, arguments, blocking, call_check, failure, files, image, is_unclear, paths,
+    Count, arguments, blocking, call_check, failure, files, is_unclear, media, paths,
     text::Encoding,
     trust::{MOVED_AWAY, away},
 };
@@ -54,8 +54,8 @@ impl Read {
             spec: ToolSpec {
                 name: "read".into(),
                 description: format!(
-                    "Returns the text of a file, or shows you an image. At most {} KB of text \
-                     come at once, and a note says how to go on.",
+                    "Returns the text of a file, shows you an image, or lets you hear a recording, if \
+                     you can. At most {} KB of text come at once, and a note says how to go on.",
                     LARGEST / 1000
                 ),
                 parameters: json!({
@@ -148,17 +148,12 @@ fn read(path: &Path, arguments: &Arguments, blobs: &Arc<dyn Blobs>) -> Result<To
         file.read_to_end(&mut start).map_err(explain)?;
         Ok(start)
     };
-    if let Some(format) = image::format(&start) {
-        let picture = image::prepare(whole(start, file)?, format)?;
-        let blob = blobs.write(&picture.bytes).map_err(explain)?;
+    if let Some(kind) = media::Kind::of(&start) {
+        kind.check_size(metadata.len())?;
+        let media = kind.prepare(whole(start, file)?)?;
+        let part = media.save(&**blobs).map_err(explain)?;
         return Ok(ToolOutcome {
-            parts: vec![
-                Part::Text(picture.note),
-                Part::Image {
-                    blob,
-                    media_type: picture.media_type.into(),
-                },
-            ],
+            parts: vec![Part::Text(media.note), part],
             ..ToolOutcome::default()
         });
     }
@@ -506,6 +501,39 @@ mod tests {
             ("Image, 3 x 2 pixels", "image/png")
         );
         assert_eq!(session.blobs.read(blob).unwrap(), png);
+    }
+
+    #[tokio::test]
+    async fn so_do_recordings() {
+        let mut session = Session::new();
+        let recording = include_bytes!("../tests/recordings/vorbis.ogg");
+        fs::write(session.folder().join("bell.dat"), recording).unwrap();
+        let arguments = json!({ "path": "bell.dat" });
+        let outcome = session.call(&Read::new(), arguments).await;
+        let [
+            Part::Text(note),
+            Part::File {
+                blob,
+                media_type,
+                millis,
+            },
+        ] = &*outcome.parts
+        else {
+            panic!("{outcome:?}");
+        };
+        assert!(note.starts_with("Recording, 0.4 s, stereo, "), "{note}");
+        assert_eq!((media_type.as_str(), *millis), ("audio/ogg", Some(400)));
+        assert_eq!(session.blobs.read(blob).unwrap()[..], recording[..]);
+
+        // Nobody reads all of it only to say that.
+        let mut large = b"RIFF\0\0\0\0WAVE".to_vec();
+        large.resize(20_000_001, 0);
+        fs::write(session.folder().join("large.wav"), large).unwrap();
+        let outcome = session
+            .call(&Read::new(), json!({ "path": "large.wav" }))
+            .await;
+        let problem = "large.wav: this recording is too large: 20 MB. At most 20 MB fit";
+        assert!(text(&outcome).starts_with(problem), "{}", text(&outcome));
     }
 
     #[tokio::test]

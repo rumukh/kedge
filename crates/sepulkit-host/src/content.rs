@@ -23,7 +23,7 @@ use sepulkit_link::{
     extension::{self, ImageExtra, ReadImage, SmallerImage},
 };
 use sepulkit_store::{Reader, Store, StoreError};
-use sepulkit_tools::pictures::shrink;
+use sepulkit_tools::{media::type_of_recording, pictures::shrink};
 use uuid::Uuid;
 
 use crate::{files, host::Host, rpc::Fault};
@@ -179,6 +179,15 @@ impl Content {
                         Part::Image { blob, .. } => {
                             _ = write!(text, "[{}]", Self::Blob(blob).uri());
                         }
+                        // Programs take the others for images, and so much of an ID is enough for all.
+                        Part::File { ref blob, .. } => {
+                            let what = if part.is_recording() {
+                                "recording"
+                            } else {
+                                "file"
+                            };
+                            _ = write!(text, "[{what} {}]", blob.short());
+                        }
                     }
                 }
                 Ok((text.into_bytes(), TEXT.into()))
@@ -192,7 +201,8 @@ impl Content {
                     tracing::debug!(%error, "couldn't read a blob");
                     gone()
                 })?;
-                let media_type = image_type(&content).unwrap_or("application/octet-stream");
+                let media_type = image_type(&content).or_else(|| type_of_recording(&content));
+                let media_type = media_type.unwrap_or("application/octet-stream");
                 Ok((content.into(), media_type.into()))
             }
             Self::Missing => {

@@ -249,7 +249,7 @@ fn show(task: &Task<'_>, end: &End) -> (Recent, Vec<BlobId>, Inline) {
             match item {
                 Item::Call(call) => {
                     if let CallState::Ended(result) = &mut call.state {
-                        images.extend(result.parts.iter().filter_map(blob));
+                        images.extend(result.parts.iter().filter_map(Part::blob).cloned());
                         images.extend(result.pictures.iter().filter_map(|it| it.blob.clone()));
                         result.leave_out_large();
                     }
@@ -260,7 +260,14 @@ fn show(task: &Task<'_>, end: &End) -> (Recent, Vec<BlobId>, Inline) {
                 _ => {}
             }
         }
-        images.extend(turn.head.message.parts.iter().filter_map(blob));
+        images.extend(
+            turn.head
+                .message
+                .parts
+                .iter()
+                .filter_map(Part::blob)
+                .cloned(),
+        );
     }
     let recent = Recent {
         turns,
@@ -307,13 +314,6 @@ fn chooses_model(line: &[u8]) -> bool {
 
 fn is_asset(line: &[u8]) -> bool {
     line.starts_with(b"{\"type\":\"session.binary_asset\"")
-}
-
-fn blob(part: &Part) -> Option<BlobId> {
-    match part {
-        Part::Image { blob, .. } => Some(blob.clone()),
-        Part::Text(_) => None,
-    }
 }
 
 /// Nobody waits for this, because syncing a file can take long. The import would get these last.

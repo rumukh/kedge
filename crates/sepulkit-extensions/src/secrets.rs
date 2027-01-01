@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(unix, path = "secrets/unix.rs")]
 mod platform;
 
+/// Whether they're plain text in the file.
+pub const ARE_PLAIN: bool = platform::ARE_PLAIN;
+
 /// The file with them, and the one that it's written to first. Nobody else may read these.
 pub const FILES: [&str; 2] = ["extension-secrets.json", "extension-secrets.new"];
 

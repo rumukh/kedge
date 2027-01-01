@@ -24,8 +24,8 @@ use sepulkit_core::{
     tool::{CallCheck, Workplace},
 };
 use sepulkit_extensions::{
-    Cost, Extensions as All, News, PanelKey, Place, Programs, Published, Suggestion, Trouble,
-    called_tool,
+    Cost, Extensions as All, HAS_PLAIN_SECRETS, News, PanelKey, Place, Programs, Published,
+    Suggestion, Trouble, called_tool,
 };
 use sepulkit_link::{
     extensions::{
@@ -114,6 +114,7 @@ impl Extensions {
             shown: Shown::new(ExtensionsState {
                 extensions,
                 problem,
+                has_plain_secrets: HAS_PLAIN_SECRETS,
             }),
             once: Once::default(),
             returning: Returning::default(),
@@ -886,7 +887,7 @@ fn ended(call: &DoneCall) -> Vec<Value> {
 fn texts(parts: &[Part]) -> String {
     let texts = parts.iter().filter_map(|part| match part {
         Part::Text(text) => Some(text.as_str()),
-        Part::Image { .. } => None,
+        Part::Image { .. } | Part::File { .. } => None,
     });
     texts.collect::<Vec<_>>().join("\n")
 }

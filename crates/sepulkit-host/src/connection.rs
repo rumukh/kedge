@@ -44,6 +44,7 @@ use sepulkit_core::{
     id::{ExecutionId, GrantId, PromptId, SessionId},
 };
 use sepulkit_link::{
+    ask::{ASK, Ask},
     automations::{CHANGE_AUTOMATION, ChangeAutomation},
     choices::{CHOOSE, Choose},
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
@@ -78,7 +79,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    automations, branches, catalogue,
+    ask, automations, branches, catalogue,
     content::{self, Content},
     devices::{Asker, Share, Visit},
     extensions, files,
@@ -1125,6 +1126,15 @@ impl Client {
                 if let Some(reply) = reply.take() {
                     self.host.work.spawn(async move {
                         reply.send(updates::update(&host, &params, device).await);
+                    });
+                }
+            }
+            ASK => {
+                let params: Ask = rpc::params(params)?;
+                let asker = self.asker();
+                if let Some(reply) = reply.take() {
+                    self.host.work.spawn(async move {
+                        reply.send(ask::ask(&host, params, asker).await);
                     });
                 }
             }

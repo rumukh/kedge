@@ -12,10 +12,12 @@ use tokio::task::spawn_blocking;
 use super::{replies::replay, replies::stream, server::*, *};
 
 const PICTURE: &[u8] = b"not really a picture";
+const RECORDING: &[u8] = b"not really a recording";
 
-fn blobs() -> Arc<TestBlobs> {
+pub fn blobs() -> Arc<TestBlobs> {
     Arc::new(TestBlobs(HashMap::from([
         ("picture", Ok(PICTURE)),
+        ("recording", Ok(RECORDING)),
         ("locked", Err(io::ErrorKind::PermissionDenied)),
     ])))
 }
@@ -27,7 +29,15 @@ fn picture(blob: &str) -> Part {
     }
 }
 
-fn result(call: &str, parts: Vec<Part>, is_error: bool) -> Arc<Message> {
+pub fn recording(blob: &str) -> Part {
+    Part::File {
+        blob: BlobId(blob.into()),
+        media_type: "audio/ogg".into(),
+        millis: Some(156_400),
+    }
+}
+
+pub fn result(call: &str, parts: Vec<Part>, is_error: bool) -> Arc<Message> {
     Arc::new(Message::ToolResult(ToolResult {
         call_id: call.into(),
         parts,
@@ -36,7 +46,7 @@ fn result(call: &str, parts: Vec<Part>, is_error: bool) -> Arc<Message> {
     }))
 }
 
-fn reply(parts: Vec<AssistantPart>) -> Arc<Message> {
+pub fn reply(parts: Vec<AssistantPart>) -> Arc<Message> {
     reply_of("gone", parts)
 }
 
@@ -50,7 +60,7 @@ fn reply_of(model: &str, parts: Vec<AssistantPart>) -> Arc<Message> {
     }))
 }
 
-fn call(id: &str, arguments: &str) -> AssistantPart {
+pub fn call(id: &str, arguments: &str) -> AssistantPart {
     AssistantPart::ToolCall(ToolCall {
         id: id.into(),
         name: "read".into(),
@@ -66,12 +76,12 @@ fn conversation() -> Vec<Arc<Message>> {
 }
 
 /// The request that the server gets for a conversation.
-async fn sent(api: Api, history: Vec<Arc<Message>>) -> server::Request {
+pub async fn sent(api: Api, history: Vec<Arc<Message>>) -> server::Request {
     get(request(api, history), |provider| provider).await
 }
 
 /// The request that the server gets from a provider.
-async fn get(
+pub async fn get(
     request: ModelRequest,
     set_up: impl FnOnce(Provider<TestAccess>) -> Provider<TestAccess>,
 ) -> server::Request {
@@ -164,6 +174,7 @@ async fn requests_stay_the_same_in_every_version() {
         ("chat-completions", everything(Api::ChatCompletions)),
         ("messages-new-efforts", new_efforts(Api::Messages)),
         ("responses-new-efforts", new_efforts(Api::Responses)),
+        ("responses-recordings", hearing::talk(Api::Responses)),
     ] {
         let body = get(request, |provider| provider).await.body;
         let path = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -659,6 +670,7 @@ async fn after_another_model_the_end_of_the_last_request_is_marked() {
         with_picture,
         result("1", vec![text("one")], false),
         result("1", vec![text("one"), picture("picture")], false),
+        result("1", vec![text("one"), recording("recording")], false),
         result("1", vec![], false),
     ];
     for (api, mark) in [

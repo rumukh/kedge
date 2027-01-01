@@ -34,14 +34,14 @@ needs for that is in [Sepulkit on a server](server.md).
   that's new. The number beside it shows each run. Hold the row to mark all of them as read, or to put them
   away.
 - **Without a connection,** you can still read the last ten conversations that you've opened, write, add
-  pictures and start sessions. What you've sent goes out as soon as a computer is there again, and only
-  once.
+  pictures and files, and start sessions. What you've sent goes out as soon as a computer is there again, and
+  only once.
 - **While an automation is at work** in a session, what you send waits until that's done. "Stop the
   automation and send" doesn't.
 - **After a restart of a PC,** the phone only reaches it once Sepulkit is open there. With "Start with
   Windows" in its settings, signing in is enough.
-- **Share a link, a text or a screenshot** from another app with Sepulkit, and choose the session it's
-  for. It's in what you're writing there then, and nothing is sent before you do that.
+- **Share a link, a text, a screenshot or a recording** from another app with Sepulkit, and choose the session
+  it's for. It's in what you're writing there then, and nothing is sent before you do that.
 - **A server or a long job** that an agent has started goes on in the background. It's above the prompt, with
   what it prints and a button that stops it.
 - **Copy** code with the button above it, and all of an answer with the one below it. By selecting, you only

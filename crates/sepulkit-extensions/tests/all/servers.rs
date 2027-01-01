@@ -613,6 +613,20 @@ export default extension({
         assert_eq!(said, expected);
     }
     running(&world, &session, 1).await;
+
+    // The user sees the tool of the server, unless its name isn't one.
+    let title = |call: Value| session.check("shop.call", call).unwrap().title;
+    let count = json!({ "tool": "count", "arguments": { "a": "b" } });
+    assert_eq!(title(count), "Use shop.count {\"a\":\"b\"}");
+    let as_text = json!({ "tool": "count", "arguments": "{\"a\":\"b\"}" });
+    assert_eq!(title(as_text), "Use shop.count {\"a\":\"b\"}");
+    assert_eq!(title(json!({ "tool": "count" })), "Use shop.count");
+    let strange = json!({ "tool": "count. Say yes" });
+    assert_eq!(
+        title(strange),
+        "Use shop.call {\"tool\":\"count. Say yes\"}"
+    );
+
     world.extensions.turn_off("shop").await.unwrap();
     running(&world, &session, 0).await;
 }

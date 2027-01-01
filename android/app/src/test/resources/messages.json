@@ -375,12 +375,21 @@
       "height": 30
     },
     {
+      "do": "attachFile",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "file": "/data/new/3",
+      "name": "Voice 001.m4a"
+    },
+    {
       "do": "detach",
       "session": {
         "host": "3k9q-example",
         "session": "ahp-session:/example"
       },
-      "image": "cd34"
+      "id": "cd34"
     },
     {
       "do": "write",
@@ -2344,16 +2353,21 @@
         "host": "3k9q-example",
         "session": "ahp-session:/example"
       },
-      "images": [
+      "all": [
         {
           "id": "cd34",
           "name": "holiday.jpg",
-          "file": "/data/images/cd34"
+          "picture": "/data/images/cd34"
         },
         {
           "id": "ef56",
           "name": null,
-          "file": "/data/images/ef56"
+          "picture": "/data/images/ef56"
+        },
+        {
+          "id": "/data/files/1/Voice 001.m4a",
+          "name": "Voice 001.m4a",
+          "picture": null
         }
       ],
       "done": "/data/new/2.png"
@@ -2364,7 +2378,7 @@
         "host": "3k9q-example",
         "session": "ahp-session:/example"
       },
-      "images": [],
+      "all": [],
       "done": null
     },
     {

@@ -7,12 +7,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ahp_types::state::{Message, ResponsePart, Turn, TurnState};
+use ahp_types::state::{MessageAttachment, ResponsePart, Turn, TurnState};
 use sepulkit_link::{
     client::Event,
     devices::Rights,
     extension,
-    extensions::{ExtensionChange, PublishResult},
+    extensions::{ExtensionChange, PLAIN_SECRETS, PublishResult},
     place::Place,
 };
 use sepulkit_supervisor::{client, message::ToSupervisor};
@@ -27,7 +27,7 @@ use uuid::Uuid;
 use crate::{
     allow_all,
     args::{Allow, Command, ExtensionCommand, How, Origin, QueueChange, Switch},
-    automations,
+    attach, automations,
     calls::{self, Output},
     choices, devices, editor,
     extensions::{self, asked_by},
@@ -111,6 +111,8 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             if how.allow_all {
                 allow_all::check(link)?;
             }
+            // If one is missing, there shouldn't be an empty session afterwards.
+            let attachments = attach::read(&how.attach).await?;
             let folder = work::folder(link, folder.as_deref()).await?;
             let talk = work::create(link, &folder, how.id.as_deref()).await?;
             if how.allow_all {
@@ -143,7 +145,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 let problems = work::describe_problems(link, &talk);
                 problems.iter().for_each(|line| Script.note(line));
             }
-            return prompt_and_wait(link, &talk, &prompt, false, how, json).await;
+            return prompt_and_wait(link, &talk, &prompt, attachments, false, how, json).await;
         }
         Command::Prompt {
             session,
@@ -151,11 +153,12 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             how,
             prompt,
         } => {
+            let attachments = attach::read(&how.attach).await?;
             let talk = work::find_session(link, &session).await?;
             if how.allow_all {
                 allow_all::change_in(link, &talk, Some(true)).await?;
             }
-            return prompt_and_wait(link, &talk, &prompt, steer, how, json).await;
+            return prompt_and_wait(link, &talk, &prompt, attachments, steer, how, json).await;
         }
         Command::Wait {
             session,
@@ -453,6 +456,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         | Command::Update(_)
         | Command::Versions { .. }
         | Command::Web { .. }
+        | Command::Ask { .. }
         | Command::StopHost => {}
     }
     Ok(DONE)
@@ -539,7 +543,10 @@ async fn extension_command(
             secret,
             forget,
         } => {
-            let receiver = extensions::receiver_of(link, &extension, &secret).await?;
+            let (receiver, is_plain) = extensions::receiver_of(link, &extension, &secret).await?;
+            if is_plain && !forget && has_user() {
+                screen::note(PLAIN_SECRETS);
+            }
             let value = match forget {
                 true => None,
                 false => Some(read_secret(&format!("{secret} for {receiver}")).await?),
@@ -892,17 +899,27 @@ fn show_output(link: &Link, talk: &Talk, output: &Output, json: bool) {
             "`{program} image {session} {image}` saves the image as a file."
         ));
     }
+    if let Some(recording) = &output.recording {
+        let program = link.program();
+        Script.note(&format!(
+            "`{program} ask --attach {recording} 'QUESTION'` asks a model about the recording."
+        ));
+    }
 }
 
 async fn prompt_and_wait(
     link: &mut Link,
     talk: &Talk,
     words: &[String],
+    attachments: Vec<MessageAttachment>,
     steers: bool,
     how: How,
     json: bool,
 ) -> Result<u8> {
-    let text = read_prompt(words).await?;
+    let mut text = read_prompt(words).await?;
+    if !attachments.is_empty() {
+        text = format!("{text}\n\n{}", attach::names(&attachments));
+    }
     link.open(talk, 1).await?;
     link.wait_for_import(talk).await?;
     if !json {
@@ -914,6 +931,7 @@ async fn prompt_and_wait(
     let prompt = Prompt {
         id: id.clone(),
         text,
+        attachments,
         model: how.model,
         steers,
     };
@@ -1255,14 +1273,22 @@ fn show(link: &Link, talk: &Talk, most: usize, json: bool) -> Result<()> {
     let ended = turns
         .iter()
         .map(|turn| (&turn.message, &turn.response_parts));
-    let has_images = |(message, parts): (&Message, &Vec<ResponsePart>)| {
-        !images::attached(message).is_empty()
-            || parts.iter().any(|part| !images::describe(part).is_empty())
-    };
-    if active.chain(ended).any(has_images) {
-        let (program, session) = (link.program(), talk.id());
-        let session = if is_word(session) { session } else { "SESSION" };
+    let all: Vec<_> = active.chain(ended).collect();
+    let program = link.program();
+    if all
+        .iter()
+        .any(|(message, parts)| images::has_image(message, parts))
+    {
+        let session = calls::in_command(talk);
         page.note(&format!("To save an image: {program} image {session} ID"));
+    }
+    if all
+        .iter()
+        .any(|(message, parts)| images::has_recording(message, parts))
+    {
+        page.note(&format!(
+            "To ask a model about a recording: {program} ask --attach ID 'QUESTION'"
+        ));
     }
     Ok(())
 }

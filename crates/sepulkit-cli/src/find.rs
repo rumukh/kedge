@@ -126,11 +126,7 @@ async fn ask(
     loop {
         let answer = link.try_to(FIND_TEXT, &question).await?;
         let found: FoundText = answer.map_err(|failure| match failure.code() {
-            Some(METHOD_NOT_FOUND) => {
-                let device = link.there().unwrap_or("this computer");
-                let program = link.program();
-                format!("The Sepulkit on {device} is too old for that. `{program} update` helps.")
-            }
+            Some(METHOD_NOT_FOUND) => link.too_old(),
             _ => failure.to_string(),
         })?;
         if found.is_complete || start.elapsed() > LONGEST_LOOK {

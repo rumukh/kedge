@@ -4,7 +4,7 @@ use std::{fs, path::PathBuf, sync::Arc};
 
 use sepulkit_core::blob::BlobId;
 use sepulkit_desktop::{key::SessionKey, link::Link, store};
-use sepulkit_editor::{Draft, Image, Part, Prompt};
+use sepulkit_editor::{Draft, File, Image, Part, Prompt};
 use sepulkit_transcript::{
     gallery::{self, Source},
     parts::Picture as Drawn,
@@ -181,10 +181,13 @@ impl Core {
         });
     }
 
-    pub(super) fn detach(&mut self, session: &SessionKey, image: &str) {
-        let images = &mut self.desk(session).images;
-        images.retain(|it| it.blob.0 != image);
+    pub(super) fn detach(&mut self, session: &SessionKey, id: &str) {
+        let desk = self.desk(session);
+        desk.images.retain(|it| it.blob.0 != id);
+        let gone = desk.files.extract_if(.., |it| it.path == id);
+        let gone: Vec<File> = gone.collect();
         self.draft_changed(session);
+        self.forget_files(&gone);
         self.tell_attached(session, None);
     }
 
@@ -195,12 +198,18 @@ impl Core {
             Some(Attached {
                 id: image.blob.0.clone(),
                 name: image.name.clone(),
-                file: store::image_path(self.store.folder(), &image.blob)?,
+                picture: Some(store::image_path(self.store.folder(), &image.blob)?),
             })
+        });
+        let files = desk.into_iter().flat_map(|desk| &desk.files);
+        let files = files.map(|file| Attached {
+            id: file.path.clone(),
+            name: Some(file.label.clone()),
+            picture: None,
         });
         self.tell(Show::Attached {
             session: session.clone(),
-            images: images.collect(),
+            all: images.chain(files).collect(),
             done,
         });
     }

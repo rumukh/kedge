@@ -36,8 +36,8 @@ impl Core {
     /// Whether the user wants something from an extension, and not from the agent.
     pub(super) fn read_command(&self, session: &SessionKey, written: &str) -> Option<Command> {
         let desk = self.desks.iter().find(|desk| desk.session == *session);
-        // The host doesn't know a new session yet, and an extension can't do anything with pictures.
-        if desk.is_some_and(|desk| desk.start.is_some() || !desk.images.is_empty()) {
+        // The host doesn't know a new session yet, and an extension can't do anything with pictures or files.
+        if desk.is_some_and(|desk| desk.start.is_some() || desk.has_attached()) {
             return None;
         }
         let start = written.trim().strip_prefix('/')?;

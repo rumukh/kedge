@@ -39,6 +39,10 @@ class SharingTest {
         assertEquals("2 pictures", described(sharedIn(both)!!))
         val log = send("text/plain", files = arrayOf("content://files/log.txt"))
         assertEquals(Shared(texts = listOf("content://files/log.txt")), sharedIn(log))
+        val memo = send("audio/mp4", "What did I say?", files = arrayOf("content://memos/7"))
+        val recording = Shared("What did I say?", files = listOf("content://memos/7"))
+        assertEquals(recording, sharedIn(memo))
+        assertEquals("A file: What did I say?", described(recording))
     }
 
     @Test

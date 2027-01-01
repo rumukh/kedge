@@ -11,7 +11,7 @@ use sepulkit_text::{safe, tricks};
 use serde_json::{Map, Value};
 
 use crate::{
-    images::{self, Image},
+    images,
     link::{is_word, program},
     work::short_id,
 };
@@ -45,8 +45,8 @@ pub trait Screen {
     fn aside(&mut self, line: &str) {
         self.note(line);
     }
-    /// The user's own words and images, which have started this turn.
-    fn prompt(&mut self, turn: &str, text: &str, images: &[Image]);
+    /// The user's own words, which have started this turn, and what they've attached, in lines.
+    fn prompt(&mut self, turn: &str, text: &str, attached: &[String]);
     /// The command that shows everything about the open question.
     fn whole_question(&self) -> String {
         format!("`{} question`", program())
@@ -206,8 +206,8 @@ impl Progress {
             match turn.prompt.origin.kind {
                 MessageKind::SystemNotification => screen.note(&shortened(&turn.prompt.text)),
                 _ => {
-                    let images = images::attached(turn.prompt);
-                    screen.prompt(turn.id, &turn.prompt.text, &images);
+                    let attached = images::describe_attached(turn.prompt);
+                    screen.prompt(turn.id, &turn.prompt.text, &attached);
                 }
             }
         }
@@ -350,7 +350,7 @@ struct Nowhere;
 impl Screen for Nowhere {
     fn say(&mut self, _: &str) {}
     fn note(&mut self, _: &str) {}
-    fn prompt(&mut self, _: &str, _: &str, _: &[Image]) {}
+    fn prompt(&mut self, _: &str, _: &str, _: &[String]) {}
 }
 
 /// Shows a turn from start to end.
@@ -767,9 +767,9 @@ mod tests {
             self.0.push_str(&format!("[{line}]\n"));
         }
 
-        fn prompt(&mut self, _: &str, text: &str, images: &[Image]) {
+        fn prompt(&mut self, _: &str, text: &str, attached: &[String]) {
             self.0.push_str(&format!("> {text}\n"));
-            images.iter().for_each(|image| self.note(&image.describe()));
+            attached.iter().for_each(|line| self.note(line));
         }
     }
 

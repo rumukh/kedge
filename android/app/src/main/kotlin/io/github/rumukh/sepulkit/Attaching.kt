@@ -10,9 +10,9 @@ import android.graphics.Color
 import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
 import android.graphics.Rect
-
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import androidx.core.graphics.createBitmap
 import androidx.core.net.toUri
 import java.io.ByteArrayOutputStream
@@ -29,32 +29,62 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Adds pictures to what the user is writing. That goes on when they leave the conversation, so it
- * isn't a part of any screen.
+ * Adds pictures and other files to what the user is writing. That goes on when they leave the
+ * conversation, so it isn't a part of any screen.
  */
 class Attaching(private val context: Context, private val phone: Phone) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     /** The user has chosen or pasted this one. */
     fun add(conversation: Conversation, picture: Uri) =
-        add(conversation) { file ->
+        addPicture(conversation) { file ->
             copy(picture, file)
             nameOf(picture)
         }
 
     /** The camera has put it into this file, and nobody else needs that. */
     fun add(conversation: Conversation, photo: File) =
-        add(conversation) { file ->
+        addPicture(conversation) { file ->
             if (!photo.renameTo(file)) throw IOException("it's gone")
             null
+        }
+
+    /** The same for a file of any kind. If it's a picture, it gets ready for a model. */
+    fun addFile(conversation: Conversation, address: Uri) =
+        add(conversation, "This file can't be read.") { file ->
+            val (type, name) =
+                withContext(Dispatchers.IO) {
+                    copy(address, file)
+                    context.contentResolver.getType(address).orEmpty() to nameOf(address)
+                }
+            if (type.startsWith("image/")) {
+                val pictures =
+                    withContext(oneByOne) {
+                        val content = file.readBytes()
+                        try {
+                            orders(conversation, file, content, name)
+                        } catch (_: IOException) {
+                            // Android can't draw everything, such as an SVG, but an agent can read it.
+                            file.writeBytes(content)
+                            null
+                        }
+                    }
+                if (pictures != null) return@add pictures
+            }
+            val ending = MimeTypeMap.getSingleton().getExtensionFromMimeType(type)
+            val title = name ?: listOfNotNull("file", ending).joinToString(".")
+            listOf(file to Order.AttachFile(conversation.key, file.path, title))
         }
 
     /** Another app has this for the agent. */
     fun add(conversation: Conversation, shared: Shared) {
         add(conversation, shared.text)
         shared.pictures.take(MOST_PICTURES).forEach { add(conversation, it.toUri()) }
-        if (shared.pictures.size > MOST_PICTURES) {
-            fails("That's too much for one prompt, so only the first $MOST_PICTURES pictures are here.")
+        shared.files.take(MOST_PICTURES).forEach { addFile(conversation, it.toUri()) }
+        for ((all, what) in listOf(shared.pictures to "pictures", shared.files to "files")) {
+            if (all.size > MOST_PICTURES) {
+                fails("That's too much for one prompt, so only the first $MOST_PICTURES $what are here.")
+            }
         }
         for (address in shared.texts) {
             scope.launch {
@@ -83,14 +113,28 @@ class Attaching(private val context: Context, private val phone: Phone) {
     }
 
     /** [fetch] puts the picture into a file, and says what it's called. */
-    private fun add(conversation: Conversation, fetch: (File) -> String?) {
+    private fun addPicture(conversation: Conversation, fetch: (File) -> String?) =
+        add(conversation, "This picture can't be read.") { file ->
+            val name = withContext(Dispatchers.IO) { fetch(file) }
+            withContext(oneByOne) { orders(conversation, file, file.readBytes(), name) }
+        }
+
+    /** [prepare] puts something into the file, and says which orders make a part of the prompt of it. */
+    private fun add(
+        conversation: Conversation,
+        problem: String,
+        prepare: suspend (File) -> List<Pair<File, Order>>,
+    ) {
         val file = newFile(context)
         conversation.isComing(file.path)
         scope.launch {
+            var why = problem
             val orders =
                 try {
-                    val name = withContext(Dispatchers.IO) { fetch(file) }
-                    withContext(oneByOne) { orders(conversation, file, name) }
+                    prepare(file)
+                } catch (_: TooLarge) {
+                    why = "This file is too large. The limit is $MOST_MEGABYTES MB."
+                    null
                 } catch (_: IOException) {
                     null
                 } catch (_: RuntimeException) {
@@ -101,38 +145,45 @@ class Attaching(private val context: Context, private val phone: Phone) {
                 }
             if (file.path !in conversation.coming) {
                 // The user didn't want to wait for it any longer.
-                val files = orders.orEmpty().map { File(it.file) } + file
+                val files = orders.orEmpty().map { (part, _) -> part } + file
                 withContext(Dispatchers.IO) { files.forEach(File::delete) }
             } else if (orders != null) {
-                orders.drop(1).forEach { conversation.isComing(it.file) }
-                orders.forEach(phone::order)
+                orders.drop(1).forEach { (part, _) -> conversation.isComing(part.path) }
+                orders.forEach { (_, order) -> phone.order(order) }
                 if (orders.size > 1) {
                     phone.say(Word("It's in ${orders.size} parts, because models can't read such a long picture."))
                 }
             } else {
                 withContext(Dispatchers.IO) { file.delete() }
                 conversation.isNotComing(file.path)
-                fails("This picture can't be read.")
+                fails(why)
             }
         }
     }
 
-    /** Makes everything in this [file] ready for a model. A long picture becomes several. Blocks. */
-    private fun orders(conversation: Conversation, file: File, name: String?): List<Order.Attach> {
-        val pieces = pieces(file.readBytes())
+    /** Makes this [content] of a [file] ready for a model, in there. A long picture becomes several. Blocks. */
+    private fun orders(
+        conversation: Conversation,
+        file: File,
+        content: ByteArray,
+        called: String?,
+    ): List<Pair<File, Order>> {
+        // The gallery only has numbers for its pictures, and they say nothing to anybody.
+        val name = called?.takeIf { it.substringBeforeLast('.').any(Char::isLetter) && it.length < 100 }
+        val pieces = pieces(content)
         return pieces.mapIndexed { index, piece ->
             val part = if (index == 0) file else newFile(context)
             val (type, width, height) = prepare(piece(), part)
             val number = "${name ?: "Picture"}, part ${index + 1} of ${pieces.size}"
             val title = if (pieces.size == 1) name else number
-            Order.Attach(conversation.key, part.path, title, type, width, height)
+            part to Order.Attach(conversation.key, part.path, title, type, width, height)
         }
     }
 
-    private fun copy(picture: Uri, file: File) {
+    private fun copy(address: Uri, file: File) {
         val part = ByteArray(1 shl 16)
         var size = 0L
-        val stream = context.contentResolver.openInputStream(picture) ?: throw IOException()
+        val stream = context.contentResolver.openInputStream(address) ?: throw IOException()
         stream.use { from ->
             file.outputStream().use { to ->
                 while (true) {
@@ -140,24 +191,23 @@ class Attaching(private val context: Context, private val phone: Phone) {
                     if (length < 0) break
                     to.write(part, 0, length)
                     size += length
-                    if (size > MOST_BYTES) throw IOException("it's too large")
+                    if (size > MOST_MEGABYTES shl 20) throw TooLarge()
                 }
             }
         }
     }
 
-    /** The gallery only has numbers for its pictures, and they say nothing to anybody. */
-    private fun nameOf(picture: Uri): String? {
+    private class TooLarge : IOException()
+
+    private fun nameOf(address: Uri): String? {
         val columns = arrayOf(OpenableColumns.DISPLAY_NAME)
-        val name =
-            context.contentResolver.query(picture, columns, null, null)?.use {
-                if (it.moveToFirst()) it.getString(0) else null
-            }
-        return name?.takeIf { it.substringBeforeLast('.').any(Char::isLetter) && it.length < 100 }
+        return context.contentResolver.query(address, columns, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        }
     }
 
     companion object {
-        private const val MOST_BYTES = 100 shl 20
+        private const val MOST_MEGABYTES = 100
 
         /**
          * A photo needs a lot of memory until it's small. If somebody chooses ten of them, the app
@@ -165,7 +215,7 @@ class Attaching(private val context: Context, private val phone: Phone) {
          */
         private val oneByOne = Dispatchers.IO.limitedParallelism(1)
 
-        /** For a picture that's only on its way. If Android ends the app, nobody needs it any more. */
+        /** For something that's only on its way. If Android ends the app, nobody needs it any more. */
         fun newFile(context: Context): File =
             context.cacheDir.resolve("new").apply { mkdirs() }.resolve(UUID.randomUUID().toString())
     }
