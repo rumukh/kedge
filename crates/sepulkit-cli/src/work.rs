@@ -535,11 +535,15 @@ pub async fn import(link: &mut Link, screen: &mut dyn Screen) -> Result<ImportRe
     }
 }
 
-pub fn describe_report(report: &ImportReport, list: &[SessionSummary]) -> Vec<String> {
-    let count = |count: u32, one: &str, more: &str| match count {
+/// Such as "1 session" or "2 sessions".
+pub fn count(count: u32, one: &str, more: &str) -> String {
+    match count {
         1 => format!("1 {one}"),
         count => format!("{count} {more}"),
-    };
+    }
+}
+
+pub fn describe_report(report: &ImportReport, list: &[SessionSummary]) -> Vec<String> {
     let mut lines = Vec::new();
     if report.sessions > 0 {
         lines.push(format!(

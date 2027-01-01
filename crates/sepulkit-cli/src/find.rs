@@ -16,7 +16,7 @@ use crate::{
     screen::{Script, note},
     transcript::Screen,
     web::visible,
-    work::{self, ago, is_agent, short_id},
+    work::{self, ago, count, is_agent, short_id},
 };
 
 /// The first time, the host has to read everything that was ever said.
@@ -92,16 +92,18 @@ pub async fn run(
         Script.note("Nobody has said all of that in the same prompt or answer.");
     }
     if more > 0 {
+        let others = count(more, "other session", "other sessions");
         Script.note(&format!(
-            "It's in {more} other sessions, too. Another word makes it fewer, and `-n` shows more."
+            "It's in {others}, too. Another word makes it fewer, and `-n` shows more."
         ));
     } else if hits.iter().any(|hit| hit.count > PLACES) && within.is_none() {
         Script.note("`--in SESSION` shows all places in a session.");
     }
     if !is_complete {
+        let left = count(left, "session", "sessions");
         Script.note(&format!(
-            "Something may be missing, because Sepulkit still has to read {left} sessions. That only \
-             happens once, so ask again in a minute."
+            "Something may be missing, because Sepulkit still has to read {left}. That only happens \
+             once, so ask again in a minute."
         ));
     }
     Ok(())
@@ -182,7 +184,7 @@ fn describe(program: &str, hit: &Hit) -> Vec<String> {
     }
     let shown = u32::try_from(hit.places.len()).unwrap_or(u32::MAX);
     let more = hit.count.saturating_sub(shown);
-    about.extend((more > 0).then(|| format!("{more} more places")));
+    about.extend((more > 0).then(|| count(more, "more place", "more places")));
     let title = hit
         .summary
         .as_ref()
