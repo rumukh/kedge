@@ -1439,6 +1439,298 @@ async fn a_stop_counts_until_the_other_host_has_it() {
     }
 }
 
+/// What a call says about its checks: each with its exit code and, if it's another one, its folder.
+fn checks_in(outcome: &ToolOutcome, folder: &Path) -> Vec<String> {
+    let Some(checks) = outcome.details.get("checks") else {
+        return Vec::new();
+    };
+    let runs: Vec<Run> = serde_json::from_value(checks.clone()).unwrap();
+    let show = |run: Run| {
+        assert!(run.is_test && run.begun <= run.ended, "{run:?}");
+        let code = match run.code {
+            Some(code) => code.to_string(),
+            None if run.was_stopped => "stopped".into(),
+            None => "?".into(),
+        };
+        let place = run
+            .folder
+            .as_ref()
+            .map(|it| Path::new(it).strip_prefix(folder));
+        let place = match place {
+            Some(Ok(place)) if place.as_os_str().is_empty() => String::new(),
+            Some(Ok(place)) => format!(" in {}", place.display()),
+            place => format!(" in {place:?}"),
+        };
+        let tests = run.tests.map(|tests| format!(", {tests} tests"));
+        format!("{}: {code}{place}{}", run.name, tests.unwrap_or_default())
+    };
+    runs.into_iter().map(show).collect()
+}
+
+/// Programs that end with the exit code that they get. The second one starts the first one, and then it ends
+/// with its own.
+fn write_checks(folder: &Path) {
+    let test = on(
+        "echo 3 passed in 0.10s& exit /b %1",
+        "echo '3 passed in 0.10s'; exit $1",
+    );
+    let slow = on(
+        "echo begun& ping -n 5 127.0.0.1 >nul& echo 1 passed in 4.00s& exit /b %1",
+        "echo begun; sleep 4; echo '1 passed in 4.00s'; exit $1",
+    );
+    let runner = on("cmd /c pytest.cmd %2& exit /b %3", "./pytest $2; exit $3");
+    for (folder, name, line) in [
+        (folder.to_owned(), "pytest", test),
+        (folder.join("web"), "pytest", test),
+        (folder.to_owned(), "ava", slow),
+        (folder.to_owned(), "npm", runner),
+    ] {
+        write_program(&folder, name, line);
+    }
+}
+
+/// On Windows, it doesn't matter what the shell makes of them. Elsewhere, only it can say how they have ended.
+#[tokio::test]
+async fn a_call_says_how_its_checks_have_ended() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let folder = session.folder().to_owned();
+        write_checks(&folder);
+        let unknown = |text: &'static str| match cfg!(windows) {
+            true => text,
+            false => "?",
+        };
+        for (powershell, bash, expected) in [
+            (
+                "./pytest 0",
+                "./pytest 0",
+                vec!["pytest 0: 0, 3 tests".into()],
+            ),
+            (
+                "./pytest 7",
+                "./pytest 7",
+                vec!["pytest 7: 7, 3 tests".into()],
+            ),
+            (
+                "./pytest 1; echo done",
+                "./pytest 1; echo done",
+                vec![format!("pytest 1: {}, 3 tests", unknown("1"))],
+            ),
+            (
+                "./pytest 2 2>&1 | Select-Object -Last 1",
+                "./pytest 2 2>&1 | tail -1",
+                vec!["pytest 2: 2, 3 tests".into()],
+            ),
+            (
+                "cd web; ./pytest 3",
+                "cd web && ./pytest 3",
+                vec!["pytest 3: 3 in web, 3 tests".into()],
+            ),
+            (
+                "if (./pytest 0) { ./pytest 4 | Out-Null }",
+                "if ./pytest 0; then ./pytest 4; fi",
+                ["pytest 0", "pytest 4"]
+                    .map(|name| format!("{name}: {}", unknown(&name[7..])))
+                    .into(),
+            ),
+            // What counts is the program that it starts, and not what it makes of that.
+            (
+                "./npm test 5 0",
+                "./npm test 5 0",
+                vec![on("pytest 5: 5, 3 tests", "npm test 5 0: 0, 3 tests").into()],
+            ),
+            (
+                "./npm test 0 6",
+                "./npm test 0 6",
+                match cfg!(windows) {
+                    true => vec!["npm test 0 6: 6".into(), "pytest 0: 0".into()],
+                    false => vec!["npm test 0 6: 6, 3 tests".into()],
+                },
+            ),
+            ("echo 'pytest 1'", "echo 'pytest 1'", vec![]),
+        ] {
+            let command = on(powershell, bash);
+            let outcome = start(&shell, &session, json!({ "command": command }))
+                .await
+                .1;
+            assert_eq!(checks_in(&outcome, &folder), expected, "{command}");
+        }
+    }
+}
+
+/// SplitMix64. The same seed always gives the same numbers.
+#[cfg(unix)]
+struct Dice(u64);
+
+#[cfg(unix)]
+impl Dice {
+    fn below(&mut self, end: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut number = self.0;
+        number = (number ^ (number >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        number = (number ^ (number >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((number ^ (number >> 31)) % end as u64) as usize
+    }
+
+    fn one_of<'a>(&mut self, all: &[&'a str]) -> &'a str {
+        all[self.below(all.len())]
+    }
+}
+
+/// Random commands, in which a program writes down that it has run. An exit code that a call names has to be
+/// the one that this program has really ended with. `SEPULKIT_RUNS` can be another number of them.
+#[cfg(unix)]
+#[tokio::test]
+async fn nobody_claims_an_exit_code_that_a_check_didnt_have() {
+    let _turn = turn().await;
+    let shell = &shells()[0];
+    let session = Session::new();
+    let folder = session.folder().to_owned();
+    fs::create_dir(folder.join("web")).unwrap();
+    let log = folder.join("log");
+    let line = format!(
+        "echo \"$1 $2\" >> '{}'; echo one; echo two; exit $1",
+        log.display()
+    );
+    write_program(&folder, "pytest", &line);
+    let program = folder.join("pytest");
+    let (mut dice, mut count, mut certain, mut ran) = (Dice(7), 0, 0, 0);
+    let mut check = |dice: &mut Dice| {
+        count += 1;
+        let code = dice.one_of(&["0", "0", "1", "3"]);
+        let before = dice.one_of(&["", "", "", "", "", "A=1 ", "! ", "time "]);
+        let after = dice.one_of(&["", "", "", " 2>&1", " 2>/dev/null", " > out.txt"]);
+        format!("{before}{} {code} {count}{after}", program.display())
+    };
+    let other = |dice: &mut Dice| match dice.below(8) {
+        0..3 => dice.one_of(&["true", "false", "echo a", "echo 'a; b && c'", "A=1"]),
+        3..6 => dice.one_of(&["cd web", "cd web", "cd missing 2>/dev/null", "cd ."]),
+        _ => dice.one_of(&[
+            "exit 2",
+            "exit",
+            "set +e",
+            "set -e",
+            "set -o pipefail",
+            "echo \\\n  a",
+        ]),
+    };
+    let runs = env::var("SEPULKIT_RUNS").map_or(400, |runs| runs.parse().unwrap());
+    for run in 1..=runs {
+        let mut command = String::new();
+        for at in 0..1 + dice.below(4) {
+            if at > 0 {
+                command +=
+                    dice.one_of(&["\n", "\n", " && ", " && ", " || ", "; ", " &&\n", ";\n\n"]);
+            }
+            let mut pipe = match dice.below(3) {
+                0 => other(&mut dice).to_owned(),
+                _ => check(&mut dice),
+            };
+            for _ in 0..[0, 0, 0, 1, 1, 2][dice.below(6)] {
+                pipe += dice.one_of(&[" | ", " | ", " |& ", " |\n"]);
+                pipe += &match dice.below(8) {
+                    0 => check(&mut dice),
+                    1 => other(&mut dice).to_owned(),
+                    2 => dice.one_of(&["head -1", "grep -q one", "true"]).to_owned(),
+                    _ => dice.one_of(&["cat", "tail -1", "grep one"]).to_owned(),
+                };
+            }
+            let (start, end) = match dice.below(20) {
+                0 => ("(", ")"),
+                1 => ("{ ", "; }"),
+                2 => ("if ", "; then true; fi"),
+                3 => ("x=$(", ")"),
+                4 => ("", " # a | b"),
+                _ => ("", ""),
+            };
+            command += &format!("{start}{pipe}{end}");
+            if end.contains('#') {
+                command += "\ntrue";
+            }
+        }
+        let _ = fs::remove_file(&log);
+        let arguments = json!({ "command": command });
+        let outcome = self::start(shell, &session, arguments).await.1;
+        let written = fs::read_to_string(&log).unwrap_or_default();
+        let checks = outcome.details.get("checks").cloned().unwrap_or(json!([]));
+        ran += written.lines().count();
+        for check in serde_json::from_value::<Vec<Run>>(checks).unwrap() {
+            let Some(code) = check.code else { continue };
+            certain += 1;
+            let about = check.name.strip_prefix("pytest ").unwrap();
+            let is_true =
+                written.lines().any(|line| line == about) && about.starts_with(&format!("{code} "));
+            assert!(
+                is_true,
+                "run {run} says {code}: {check:?}\n{command}\n{written}"
+            );
+        }
+    }
+    // These are much meaner than real ones.
+    assert!(certain * 15 > ran, "{certain} of {ran}");
+}
+
+/// It hasn't failed then, and nobody knows what would have come of it.
+#[tokio::test]
+async fn a_check_that_is_stopped_has_no_exit_code() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let folder = session.folder().to_owned();
+        write_checks(&folder);
+        for (arguments, expected) in [
+            (
+                json!({ "command": "./ava 0", "timeout": 2 }),
+                "ava 0: stopped",
+            ),
+            (
+                json!({ "command": on("./ava 0 | Select-Object -First 1", "./ava 0 | head -1") }),
+                on("ava 0: stopped", "ava 0: ?"),
+            ),
+        ] {
+            let outcome = start(&shell, &session, arguments).await.1;
+            assert_eq!(checks_in(&outcome, &folder), [expected]);
+        }
+    }
+}
+
+/// One has ended by then, one still runs, and the last one only starts where the command is now.
+#[tokio::test]
+async fn checks_are_known_after_a_move() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let folder = session.folder().to_owned();
+        write_checks(&folder);
+        let command = "./pytest 1; ./ava 2; ./pytest 3";
+        let arguments = json!({ "command": command, "background": "task" });
+        shell.ongoing().look_after(Duration::ZERO);
+        let (call, outcome) = start(&shell, &session, arguments).await;
+        assert_eq!(checks_in(&outcome, &folder), [""; 0], "it isn't over yet");
+        let is_at = |ongoing: &Ongoing, text: &str| {
+            let look = ongoing.look(call).unwrap();
+            look.output.contains(text)
+        };
+        while !is_at(shell.ongoing(), "begun") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let hosts: Vec<Ongoing> = (0..3).map(|_| Ongoing::default()).collect();
+        move_over(shell.ongoing(), &hosts[0], call).await;
+        for pair in hosts.windows(2) {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            move_over(&pair[0], &pair[1], call).await;
+        }
+        let end = tokio::time::timeout(Duration::from_secs(120), hosts[2].end_of(call));
+        let end = end.await.expect("it goes on for too long").unwrap();
+        let expected = match cfg!(windows) {
+            true => ["pytest 1: 1", "ava 2: 2", "pytest 3: 3"],
+            false => ["pytest 1: ?", "ava 2: ?", "pytest 3: 3"],
+        };
+        assert_eq!(checks_in(&end, &folder), expected);
+    }
+}
+
 /// The last host may be gone before it has said who has the command. Then it ends, because nobody else
 /// looks after it.
 #[tokio::test]
@@ -1490,6 +1782,7 @@ async fn a_pause_after_the_limit_comes_too_late() {
                 }
             },
             used: &|_| {},
+            interests: None,
         };
         let Ok(Went::Ended(ran)) = shell.interpreter.run(&command, watch, &|| {}) else {
             panic!("it doesn't end");

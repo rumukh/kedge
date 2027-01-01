@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 mod access;
 mod automations;
+pub mod checks;
 mod diff;
 mod edit;
 mod files;

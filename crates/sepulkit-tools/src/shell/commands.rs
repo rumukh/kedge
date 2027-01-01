@@ -106,6 +106,7 @@ impl Commands {
             stop,
             output: &mut take,
             used: &|_| {},
+            interests: None,
         };
         let ran = self.interpreter.run(&command, watch, &|| {});
         let printed = output::plain(&bytes);

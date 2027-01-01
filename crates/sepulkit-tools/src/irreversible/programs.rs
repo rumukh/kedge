@@ -311,7 +311,13 @@ pub fn changes_variables(name: &str) -> bool {
 
 /// Whether there's certainly nothing new after a program has run.
 pub fn makes_nothing(name: &str, arguments: &[String]) -> bool {
-    const NOTHING: &str = "rm rmdir unlink remove-item sleep start-sleep kill stop-process clear \
+    const DELETING: [&str; 4] = ["rm", "rmdir", "unlink", "remove-item"];
+    DELETING.contains(&name) || changes_nothing(name, arguments)
+}
+
+/// Whether all files are certainly the same after a program has run.
+pub fn changes_nothing(name: &str, arguments: &[String]) -> bool {
+    const NOTHING: &str = "sleep start-sleep kill stop-process clear \
          cls clear-host true false exit out-null foreach-object where-object select-object \
          sort-object pwd get-location set-strictmode command hash where where.exe df free uptime \
          locale nproc stty chcp pkill killall taskkill tasklist ping get-module get-variable break \

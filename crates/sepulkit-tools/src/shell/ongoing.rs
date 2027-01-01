@@ -12,7 +12,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     future, io, mem,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -34,7 +34,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::output::{self, Collected, Output, RECENT};
-use crate::process::{Limit, Packed, Paused, Stop, Thing, ThingRef, Watch};
+use crate::{
+    checks,
+    process::{Limit, Packed, Paused, Stop, Thing, ThingRef, Watch},
+};
 
 /// How many of them a session can have. The user sees all of them, and each one takes memory.
 const MOST: usize = 10;
@@ -409,6 +412,9 @@ struct Package {
     /// See [`Ongoing::remember`].
     #[serde(default)]
     remembered: Value,
+    /// Where it was started.
+    #[serde(default)]
+    folder: Option<PathBuf>,
 }
 
 /// A command, from its start to its end.
@@ -433,6 +439,8 @@ pub(super) struct Watched {
     programs: Vec<PathBuf>,
     /// See [`Ongoing::remember`].
     remembered: Mutex<Value>,
+    /// Where it was started. `None` if it comes from a host that didn't say that.
+    folder: Option<PathBuf>,
 }
 
 const UNKNOWN: u64 = u64::MAX;
@@ -458,6 +466,7 @@ impl Watched {
         limit: Option<Duration>,
         output: Output,
         programs: Vec<PathBuf>,
+        folder: Option<PathBuf>,
     ) -> io::Result<Self> {
         Ok(Self {
             call,
@@ -474,6 +483,7 @@ impl Watched {
             used: AtomicU64::new(UNKNOWN),
             programs,
             remembered: Mutex::default(),
+            folder,
         })
     }
 
@@ -489,6 +499,7 @@ impl Watched {
             used: self.used(),
             programs: self.programs.clone(),
             remembered: self.remembered().clone(),
+            folder: self.folder.clone(),
         }
     }
 
@@ -504,6 +515,7 @@ impl Watched {
             used,
             programs,
             remembered,
+            folder,
         } = package;
         let now = Instant::now();
         let output = Output::unpack(output);
@@ -512,7 +524,7 @@ impl Watched {
             phase: Mutex::new(Phase::LetGo),
             has_begun: watch::Sender::new(true),
             remembered: Mutex::new(remembered),
-            ..Self::new(call, session, command, limit, output, programs)?
+            ..Self::new(call, session, command, limit, output, programs, folder)?
         };
         // It takes a moment until somebody measures that again.
         used.into_iter().for_each(|used| command.has_used(used));
@@ -522,6 +534,10 @@ impl Watched {
     /// As the agent has written it.
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    pub fn folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
     }
 
     pub fn output(&self) -> MutexGuard<'_, Output> {
@@ -563,6 +579,7 @@ impl Watched {
             stop: &self.stop,
             output: &mut output,
             used: &|time| self.has_used(time),
+            interests: Some(checks::interest),
         })
     }
 

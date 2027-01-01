@@ -365,6 +365,7 @@ fn run(program: &Program, variables: &Variables, stop: &Stop) -> Result<Ended, S
         stop,
         output: &mut take,
         used: &|_| {},
+        interests: None,
     };
     let finished = running.and_then(|running| {
         #[cfg(windows)]
@@ -791,6 +792,7 @@ mod tests {
             stop: &Stop::new().unwrap(),
             output: &mut |bytes| output.extend_from_slice(bytes.unwrap_or_default()),
             used: &|_| {},
+            interests: None,
         };
         let progress = |_: &[u8]| crate::process::Progress::Starting;
         let finished = running.unwrap().finish(b"", limit, progress, watch);

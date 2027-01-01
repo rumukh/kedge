@@ -198,6 +198,8 @@ impl Running {
             stop,
             output,
             used,
+            // Nobody tells us who they are.
+            interests: _,
         } = watch;
         let mut buffer = vec![0; 64 * 1024];
         // How long to wait for the end, once it was told to come to it.
@@ -383,6 +385,7 @@ impl Running {
             return Err(io::Error::other("the process that watches it was killed"));
         };
         Ok(Outcome::Finished(Finished {
+            programs: None,
             end,
             notes,
             survivors,
