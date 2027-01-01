@@ -105,6 +105,8 @@ impl Rig {
         // A host waits for the disk at each step, so this shouldn't be a slow one.
         let folder = env::var_os("SEPULKIT_TEST_FOLDER");
         let folder = folder.unwrap_or_else(|| env!("CARGO_TARGET_TMPDIR").into());
+        // On Windows, `CARGO_TARGET_DIR` may have slashes, and tests compare paths with those of Sepulkit.
+        let folder: PathBuf = Path::new(&folder).components().collect();
         let folder = tempfile::tempdir_in(folder).unwrap();
         // A repository of its own, or the one of Sepulkit would count.
         fs::create_dir_all(folder.path().join("project/.git")).unwrap();

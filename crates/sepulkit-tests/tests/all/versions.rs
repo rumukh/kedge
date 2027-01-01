@@ -398,12 +398,12 @@ async fn what_a_command_has_started_goes_on_with_it() {
 
     let ledger = rig.place.folder.join("ledger.txt");
     let ledger = ledger.display();
-    let run = |id: &str| format!("'{PROBE}' '{ledger}' {id} 0 0");
+    let run = |id: &str| format!("'{PROBE}' {id} 0 0 '{ledger}'");
     let mut helpers = vec!["child", "detached"];
     let mut lines = if cfg!(windows) {
         let start = |id: &str| {
             format!(
-                "Start-Process -WindowStyle Hidden '{PROBE}' -ArgumentList '\"{ledger}\"', '{id}', 0, 0"
+                "Start-Process -WindowStyle Hidden '{PROBE}' -ArgumentList '{id}', 0, 0, '\"{ledger}\"'"
             )
         };
         let from_another = start("detached").replace('\'', "''");

@@ -109,7 +109,7 @@ impl Run {
         let call = if cfg!(windows) { "& " } else { "" };
         let (probe, ledger) = (self.probe.display(), self.ledger.display());
         json!({
-            "command": format!("{call}'{probe}' '{ledger}' '{id}' {ms} {lines}"),
+            "command": format!("{call}'{probe}' '{id}' {ms} {lines} '{ledger}'"),
             "background": background,
         })
     }
@@ -147,10 +147,10 @@ impl Tool for Run {
         }
         let mut command = Command::new(&self.probe);
         command
-            .arg(&self.ledger)
             .arg(&arguments.id)
             .arg(arguments.ms.to_string())
             .arg(arguments.lines.to_string())
+            .arg(&self.ledger)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
