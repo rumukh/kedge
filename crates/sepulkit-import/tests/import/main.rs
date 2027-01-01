@@ -3,6 +3,7 @@
 mod copilot;
 mod images;
 mod kill;
+mod log;
 
 use std::{
     fs,

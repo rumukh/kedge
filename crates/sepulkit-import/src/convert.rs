@@ -311,6 +311,12 @@ impl<'a> Converter<'a> {
         Ok(())
     }
 
+    /// The next line, which only has an image.
+    pub fn skip_image(&mut self) {
+        // Events without an ID are named after their number.
+        self.state.events += 1;
+    }
+
     /// The next line, which nobody can read.
     pub fn skip_broken(&mut self) {
         self.state.events += 1;
