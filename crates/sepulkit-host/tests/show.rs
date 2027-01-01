@@ -484,6 +484,7 @@ impl Conversation {
                 blob: self.dice.one_in(2).then(|| BlobId("ef".into())),
                 media_type: "image/png".into(),
                 size: self.dice.one_in(2).then_some((40, 30)),
+                millis: self.dice.one_in(4).then_some(2_500),
             };
             self.writing = Some(writing);
             if let Some(event) = event {

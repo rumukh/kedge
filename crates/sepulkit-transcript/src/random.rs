@@ -41,7 +41,7 @@ impl Talk {
                 0 => chat.forget_older(1 + random.below(3)),
                 1 => chat.load_older(1 + random.below(4)),
                 2 if Self::has_failed(chat) => chat.resume(),
-                3 => chat.start(any_images(random)),
+                3 => chat.start(any_files(random)),
                 _ => chat.prompt(["Go", "More\nlines", ""][random.below(3)]),
             }
             return;
@@ -97,7 +97,12 @@ impl Talk {
             }
             return;
         }
-        match random.below(26) {
+        match random.below(28) {
+            26 | 27 => {
+                let number = random.below(4);
+                let uri = format!("x:/recording/{number}?millis=20000");
+                chat.hear(&format!("{number}.ogg"), &uri);
+            }
             23 | 24 => {
                 let number = random.below(4);
                 chat.look_at(&format!("{number}.png"), &format!("x:/image/{number}"));
@@ -235,10 +240,18 @@ pub fn any_list(random: &mut Random) -> Value {
     })
 }
 
-/// Something that the user has sent with images.
-fn any_images(random: &mut Random) -> Value {
+/// Something that the user has sent with images and recordings.
+fn any_files(random: &mut Random) -> Value {
     let count = 1 + random.below(5);
     let images = (0..count).map(|number| {
+        if random.below(3) == 0 {
+            return json!({
+                "type": "resource",
+                "label": format!("{number}.ogg"),
+                "uri": format!("x:/recording/{number}"),
+                "contentType": "audio/ogg",
+            });
+        }
         let mut image = json!({
             "type": "resource",
             "label": format!("Image {number}"),

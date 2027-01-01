@@ -115,6 +115,7 @@ fn import_with(
                 blob: Some(blob),
                 media_type: "image/png".into(),
                 size: None,
+                millis: None,
             }],
             state: None,
             by: None,

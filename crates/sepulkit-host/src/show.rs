@@ -15,7 +15,7 @@ use ahp_types::{
         ChatTurnCompleteAction, ChatTurnResumeAction, ChatTurnStartedAction, ChatUsageAction,
         StateAction,
     },
-    common::{JsonObject, StringOrMarkdown},
+    common::{JsonObject, StringOrMarkdown, Uri},
     state::{
         ActiveTurn, ChatState, ContentRef, ErrorInfo, ErrorResponsePart, MarkdownResponsePart,
         PendingMessage, PendingMessageKind, ReasoningResponsePart, ResourceResponsePart,
@@ -174,6 +174,7 @@ fn picture_in_text(picture: &InText) -> ResponsePart {
         content: content.uri(),
         address: address.clone(),
         size: size_of(picture),
+        millis: picture.millis,
     };
     ResponsePart::ContentRef(ResourceResponsePart {
         uri: image.uri(),
@@ -598,9 +599,9 @@ impl ShowCall<'_> {
                 text: text.to_owned(),
             })
         };
-        let resource = |content: &Content, size: Option<u64>, content_type: &str| {
+        let resource = |uri: Uri, size: Option<u64>, content_type: &str| {
             ToolResultContent::Resource(ToolResultResourceContent {
-                uri: content.uri(),
+                uri,
                 size_hint: size.and_then(|size| i64::try_from(size).ok()),
                 content_type: Some(content_type.to_owned()),
                 nonce: None,
@@ -612,15 +613,23 @@ impl ShowCall<'_> {
                 talk: self.talk,
                 call: self.call.id,
             };
-            content.push(resource(&output, Some(result.left_out.parts), "text/plain"));
+            let size = Some(result.left_out.parts);
+            content.push(resource(output.uri(), size, "text/plain"));
         }
         // If the rest is left out, the images and recordings are still there.
         content.extend(result.parts.iter().map(|part| match part {
             Part::Text(part) => text(part),
-            Part::Image { blob, media_type }
-            | Part::File {
-                blob, media_type, ..
-            } => resource(&Content::Blob(blob.clone()), None, media_type),
+            Part::Image { blob, media_type } => {
+                resource(Content::Blob(blob.clone()).uri(), None, media_type)
+            }
+            Part::File {
+                blob,
+                media_type,
+                millis,
+            } => {
+                let uri = Content::Blob(blob.clone()).uri();
+                resource(extension::recording(uri, *millis), None, media_type)
+            }
         }));
         ToolCallResult {
             content: Some(content),

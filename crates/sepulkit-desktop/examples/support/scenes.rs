@@ -1,6 +1,10 @@
 //! What's on the pictures.
 
-use std::{fs, path::PathBuf, time::Duration};
+use std::{
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, AsyncApp, Context, Entity, Focusable as _, Keystroke,
@@ -27,7 +31,10 @@ use sepulkit_supervisor::{
     state::{self, StateFile, Version},
     version::{Manifest, Versions},
 };
-use sepulkit_transcript::contents::Read;
+use sepulkit_transcript::{
+    contents::Read,
+    recording::{Heard, State},
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
@@ -165,6 +172,37 @@ fn answer_with_images() -> Vec<Update> {
             world::chat(&world::answer_with_images()),
         ],
     )
+}
+
+fn recordings() -> Vec<Update> {
+    with(
+        host(),
+        [
+            world::session("Sounds for the game", world::details(true, 27_000)),
+            world::chat(&world::recordings()),
+        ],
+    )
+}
+
+/// The user has started the recording with this name, and this has come of it.
+fn hear(name: &str, state: State, frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
+    open(frame, window, cx);
+    let pane = frame.pane().cloned();
+    let transcript = pane.and_then(|pane| pane.read(cx).transcript().cloned());
+    transcript
+        .expect("it's there")
+        .update(cx, |transcript, cx| {
+            let rows = transcript.document().rows().iter();
+            let mut all = rows.flat_map(|row| row.content.recordings());
+            let heard = all.find(|it| it.name == name).expect("it's there");
+            let (source, length) = (heard.source.clone(), heard.length);
+            let heard = Heard {
+                source,
+                state,
+                length,
+            };
+            transcript.set_heard(Some(heard), cx);
+        });
 }
 
 fn open(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
@@ -567,6 +605,57 @@ const SCENES: &[Scene] = &[
         updates: answer_with_images,
         there: nothing,
         then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "recordings",
+        updates: recordings,
+        there: nothing,
+        then: |frame, window, cx| {
+            let (at, since) = (Duration::from_secs(41), Instant::now());
+            hear("The ending", State::Plays { at, since }, frame, window, cx);
+        },
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "recordings-narrow",
+        updates: recordings,
+        there: nothing,
+        then: |frame, window, cx| {
+            let at = Duration::from_secs(97);
+            hear("ending-1.ogg", State::Paused(at), frame, window, cx);
+        },
+        typed: "",
+        keys: &["f6", "home", "tab"],
+    },
+    Scene {
+        name: "recordings-problem",
+        updates: recordings,
+        there: nothing,
+        then: |frame, window, cx| {
+            let words = "There's nothing to hear it with. Connect headphones or speakers, and try it again.";
+            let (words, is_problem) = (words.to_owned(), true);
+            hear("Jump", State::Said { words, is_problem }, frame, window, cx);
+        },
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "recordings-slow-narrow",
+        updates: recordings,
+        there: nothing,
+        then: |frame, window, cx| {
+            let (at, is_slow) = (Duration::ZERO, true);
+            hear(
+                "The ending",
+                State::Coming { at, is_slow },
+                frame,
+                window,
+                cx,
+            );
+        },
         typed: "",
         keys: &[],
     },

@@ -378,13 +378,34 @@ impl Chat {
         id
     }
 
-    /// The host has found an image that the text before it names.
+    /// The agent hears a file. The host has it at this address.
+    pub fn hear(&mut self, path: &str, uri: &str) -> String {
+        let id = self.plan("read");
+        self.run(&id, &format!("Read {path}"), json!({ "path": path }));
+        self.finish_with(&id, "It's a recording.", &[uri], "audio/ogg");
+        id
+    }
+
+    /// The host has found a recording that the text before it names.
+    pub fn find_recording(&mut self, address: &str, uri: &str, millis: Option<u64>) {
+        let recording = ImageInText {
+            content: uri.into(),
+            address: address.into(),
+            size: None,
+            millis,
+        };
+        let uri = recording.uri();
+        self.part(json!({ "kind": "contentRef", "uri": uri, "contentType": "audio/ogg" }));
+    }
+
+    /// The same for an image.
     pub fn find_image(&mut self, address: &str, uri: &str, size: Option<(u32, u32)>) {
         let size = size.map(|(width, height)| ImageExtra { width, height });
         let image = ImageInText {
             content: uri.into(),
             address: address.into(),
             size,
+            millis: None,
         };
         let part = json!({ "kind": "contentRef", "uri": image.uri(), "contentType": "image/png" });
         self.part(part);
@@ -409,10 +430,14 @@ impl Chat {
     }
 
     pub fn finish_with_images(&mut self, id: &str, output: &str, uris: &[&str]) {
+        self.finish_with(id, output, uris, "image/png");
+    }
+
+    fn finish_with(&mut self, id: &str, output: &str, uris: &[&str], kind: &str) {
         let mut content = vec![json!({ "type": "text", "text": output })];
         content.extend(
             uris.iter()
-                .map(|uri| json!({ "type": "resource", "uri": uri, "contentType": "image/png" })),
+                .map(|uri| json!({ "type": "resource", "uri": uri, "contentType": kind })),
         );
         self.act(json!({
             "type": "chat/toolCallComplete",

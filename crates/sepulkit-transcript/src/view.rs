@@ -41,6 +41,7 @@ use crate::{
     guard::{Guard, Presses, Ready},
     link::Link,
     parts::{Entry, Part, Sheet, View},
+    recording::Heard,
     scroll::{Item, Scroll},
     select::{Selected, Selection},
     spot::{self, Spot},
@@ -60,6 +61,7 @@ mod mouse;
 mod palette;
 pub mod parts;
 mod passage;
+mod recordings;
 mod row;
 #[cfg(test)]
 mod tests;
@@ -117,6 +119,9 @@ actions!(
         PreviousSpot,
         /// Opens or presses that.
         Press,
+        /// Goes back or on in the recording that the keyboard has reached.
+        Earlier,
+        Later,
     ]
 );
 
@@ -144,6 +149,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-tab", PreviousSpot, context),
         KeyBinding::new("enter", Press, without_keys),
         KeyBinding::new("space", Press, without_keys),
+        KeyBinding::new("left", Earlier, without_keys),
+        KeyBinding::new("right", Later, without_keys),
     ]);
 }
 
@@ -190,6 +197,8 @@ pub struct Transcript {
     comes_back: bool,
     /// See [`Self::set_scope`].
     scope: Scope,
+    /// See [`Self::set_heard`].
+    heard: Option<Heard>,
     /// One for each question that waits for an answer.
     guards: HashMap<Key, Guard<Key>>,
     bar: Bar,
@@ -217,6 +226,8 @@ pub struct Transcript {
     /// The user looks for something.
     finding: Option<Box<Finding>>,
     clock: Option<Task<()>>,
+    /// The same for the track of a recording, and how often that has to be drawn.
+    step: Option<(Duration, Task<()>)>,
     /// Until the buttons of a question count.
     pause: Option<Task<()>>,
     /// The app's keys for the answers.
@@ -308,6 +319,7 @@ impl Transcript {
             current: None,
             comes_back: false,
             scope: Scope::default(),
+            heard: None,
             guards: HashMap::new(),
             bar: Bar::default(),
             bounds: Bounds::default(),
@@ -324,6 +336,7 @@ impl Transcript {
             behind: None,
             finding: None,
             clock: None,
+            step: None,
             pause: None,
             answers: Presses::default(),
             passed_over: Vec::new(),
@@ -893,8 +906,10 @@ impl Transcript {
             return;
         };
         let is_late = self.enter.is_new(cx.background_executor().now());
-        // In a panel, somebody may press a key several times within a moment, for example to count.
-        let is_new = is_late || self.is_panel() && !self.is_down;
+        // In a panel, somebody may press a key several times within a moment, for example to count. And
+        // whoever has started the wrong recording doesn't wait either.
+        let is_quick = self.is_panel() || matches!(spot, Spot::Recording(_));
+        let is_new = is_late || is_quick && !self.is_down;
         self.is_down = true;
         if let Spot::Entry(_) | Spot::Control(_) = spot {
             if is_new {
@@ -903,7 +918,7 @@ impl Transcript {
             return;
         }
         // Everything else can only happen once, or does no harm.
-        if is_new || !matches!(spot, Spot::Link(_) | Spot::SignIn) {
+        if is_new || !matches!(spot, Spot::Link(_) | Spot::SignIn | Spot::Recording(_)) {
             self.act(key, spot, cx);
         }
     }
@@ -962,6 +977,8 @@ impl Transcript {
         }
         match (spot, &*content) {
             (Spot::Toggle, _) => {
+                let key = Document::opener(key);
+                let index = self.document.find(key).unwrap_or(index);
                 self.scroll.hold(self.document.held_by(index));
                 let changes = self.document.toggle(key);
                 self.apply(&changes, cx);
@@ -1000,6 +1017,7 @@ impl Transcript {
                     cx.emit(Want::Look(look));
                 }
             }
+            (Spot::Recording(_), _) => self.play_or_pause(key, spot, cx),
             (Spot::LoadOlder, _) => self.load_older(cx),
             (Spot::Approve | Spot::ApproveAll | Spot::Deny | Spot::Resume, _) => {}
             // They need the window, see `touch`.
@@ -1088,6 +1106,8 @@ impl Render for Transcript {
                 this.go_to_spot(false, window, cx);
             }))
             .on_action(cx.listener(Self::press))
+            .on_action(cx.listener(|this, _: &Earlier, _, cx| this.jump(false, cx)))
+            .on_action(cx.listener(|this, _: &Later, _, cx| this.jump(true, cx)))
             .on_key_up(cx.listener(|this, _, _, _| this.is_down = false))
             .child(List::new(cx.entity()))
             .children(self.title(cx))
