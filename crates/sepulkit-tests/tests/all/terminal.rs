@@ -17,6 +17,7 @@ use ahp_types::state::SessionStatus;
 #[cfg(windows)]
 use portable_pty::SlavePty;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use sepulkit_link::extensions::PLAIN_SECRETS;
 use sepulkit_tests::script::{Step, call, prompt, say};
 use serde_json::json;
 use tokio::time::timeout;
@@ -421,7 +422,11 @@ export default extension({
 
     // A pasted secret may bring a line break along.
     let mut terminal = Terminal::start(&rig, &["extension", "secret", "key", "KEY"]);
-    terminal.ends_with(&["KEY for api.example (it isn't shown):"]);
+    let asks = "KEY for api.example (it isn't shown):";
+    match cfg!(windows) {
+        true => terminal.ends_with(&[asks]),
+        false => terminal.ends_with(&[PLAIN_SECRETS, asks]),
+    }
     terminal.paste_hidden("abc-123\n");
     terminal.until("the hidden secret", || {
         let lines = terminal.lines();

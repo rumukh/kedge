@@ -12,7 +12,7 @@ use sepulkit_link::{
     client::Event,
     devices::Rights,
     extension,
-    extensions::{ExtensionChange, PublishResult},
+    extensions::{ExtensionChange, PLAIN_SECRETS, PublishResult},
     place::Place,
 };
 use sepulkit_supervisor::{client, message::ToSupervisor};
@@ -528,7 +528,10 @@ async fn extension_command(
             secret,
             forget,
         } => {
-            let receiver = extensions::receiver_of(link, &extension, &secret).await?;
+            let (receiver, is_plain) = extensions::receiver_of(link, &extension, &secret).await?;
+            if is_plain && !forget && has_user() {
+                screen::note(PLAIN_SECRETS);
+            }
             let value = match forget {
                 true => None,
                 false => Some(read_secret(&format!("{secret} for {receiver}")).await?),
