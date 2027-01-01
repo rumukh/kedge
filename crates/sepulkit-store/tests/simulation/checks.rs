@@ -854,7 +854,7 @@ impl Checks {
             };
             for part in &result.parts {
                 let Part::Text(text) = part else { continue };
-                if let Some((_, image)) = text.split_once("To see it: sepulkit image ") {
+                if let Some((_, image)) = text.split_once("run `sepulkit image ") {
                     assert!(self.images.contains(&image[..8]), "{text}");
                     self.counts.images_found_again += 1;
                 }
