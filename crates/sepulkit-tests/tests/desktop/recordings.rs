@@ -49,7 +49,7 @@ pub const ALL: &[Test] = &[
             // Nobody in the window knows yet that nothing gets through any more.
             pair.line.forget();
             pair.line.set(Weather::Gone);
-            fs::write(pair.laptop.place.folder.join("gone"), "").unwrap();
+            pair.laptop.tell("gone");
             pair.laptop.wait_for_file("heard");
             pair.line.set(Weather::Fine);
             part.finish();

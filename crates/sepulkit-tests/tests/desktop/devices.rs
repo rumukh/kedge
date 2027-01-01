@@ -42,7 +42,7 @@ use crate::{
     pictures, published,
     rig::{Follower, Rig, calls, eventually, options},
     tests::{
-        asked, beside_the_text, change_first_line, data, draft, install, into_the_text, is_called,
+        asked, beside_the_text, change_first_line, draft, install, into_the_text, is_called, marks,
         project, send, start, state_of, tell_the_rig, until_told,
     },
 };
@@ -153,7 +153,7 @@ pub const ALL: &[Test] = &[
             // Nobody in the window knows yet that nothing gets through any more.
             pair.line.forget();
             pair.line.set(Weather::Gone);
-            fs::write(pair.laptop.place.folder.join("gone"), "").unwrap();
+            pair.laptop.tell("gone");
             pair.laptop.wait_for_file("heard");
             pair.line.set(Weather::Fine);
             part.finish();
@@ -211,7 +211,7 @@ pub const ALL: &[Test] = &[
                 status.contains(SessionStatus::IsRead).then_some(())
             })
             .await;
-            fs::write(pair.laptop.place.folder.join("heard"), "").unwrap();
+            pair.laptop.tell("heard");
             part.finish();
         });
     }),
@@ -229,11 +229,11 @@ pub const ALL: &[Test] = &[
             let way = pair::only_way_to(&laptop, json!({})).await;
             laptop.start_host();
             let shown = format!("{}\n{code}", line.address);
-            fs::write(laptop.place.folder.join("server.txt"), shown).unwrap();
+            fs::write(laptop.marks().join("server.txt"), shown).unwrap();
             let part = Part::start(&laptop, "devices/pair");
 
             laptop.wait_for_file("shown");
-            let code = fs::read_to_string(laptop.place.folder.join("laptop.txt")).unwrap();
+            let code = fs::read_to_string(laptop.marks().join("laptop.txt")).unwrap();
             let phone = Rig::new();
             let folder = &phone.place.folder;
             let addresses = std::slice::from_ref(&way.address);
@@ -258,7 +258,7 @@ pub const ALL: &[Test] = &[
             from_phone.prompt(&talk, "a", &first).await.unwrap();
             laptop.command("phone").await;
             from_phone.prompt(&talk, "b", "And then?").await.unwrap();
-            fs::write(laptop.place.folder.join("works"), "").unwrap();
+            laptop.tell("works");
             laptop.wait_for_file("locked");
             let mut stream = knock(&way.address, &me, key).await.unwrap();
             let end = tokio::io::AsyncReadExt::read_u8(&mut stream).await;
@@ -280,7 +280,7 @@ pub const ALL: &[Test] = &[
             done.await.unwrap();
             pair.laptop.wait_for_file("waits");
             let code = make_code(&owner).await;
-            fs::write(pair.laptop.place.folder.join("server.txt"), code).unwrap();
+            fs::write(pair.laptop.marks().join("server.txt"), code).unwrap();
             part.finish();
         });
     }),
@@ -296,7 +296,7 @@ pub const ALL: &[Test] = &[
             releases.hold(false);
             pair.laptop.wait_for_file("changed");
             releases.publish_with(&pair.server, "0.3.0", Flavour::FailsItsCheck);
-            fs::write(pair.laptop.place.folder.join("published"), "").unwrap();
+            pair.laptop.tell("published");
             part.finish();
         });
     }),
@@ -1028,7 +1028,7 @@ async fn remember(app: &mut Driver) {
 async fn pair_by_hand(app: &mut Driver) {
     app.until_pane("page for the first session", |pane, _| pane.is_new())
         .await;
-    let shown = fs::read_to_string(data().join("server.txt")).unwrap();
+    let shown = fs::read_to_string(marks().join("server.txt")).unwrap();
     let (address, code) = shown.split_once('\n').unwrap();
     let _runtime = install(app);
     // There's no other device yet, so this leads to where the user can pair one.
@@ -1057,7 +1057,7 @@ async fn pair_by_hand(app: &mut Driver) {
     app.until_there("Code").await;
     app.picture("code");
     let code = app.label("Code");
-    fs::write(data().join("laptop.txt"), code).unwrap();
+    fs::write(marks().join("laptop.txt"), code).unwrap();
     tell_the_rig("shown");
     let guests = |frame: &Frame, cx: &App| {
         let guests = frame.hosts().read(cx).here().guests.as_ref();
@@ -1169,7 +1169,7 @@ async fn pair_again(app: &mut Driver) {
     app.picture("locked-out");
     tell_the_rig("waits");
     let code = loop {
-        match fs::read_to_string(data().join("server.txt")) {
+        match fs::read_to_string(marks().join("server.txt")) {
             Ok(code) if !code.is_empty() => break code,
             _ => app.wait(Duration::from_millis(20)).await,
         }

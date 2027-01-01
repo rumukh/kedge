@@ -61,7 +61,7 @@ pub const ALL: &[Test] = &[
             let question = owner.question(&talk).await;
             // Nobody in the window knows yet that nothing gets through any more.
             pair.line.set(Weather::Gone);
-            std::fs::write(pair.laptop.place.folder.join("gone"), "").unwrap();
+            pair.laptop.tell("gone");
             pair.laptop.wait_for_file("clicked");
             owner.answer(&talk, &question, false, None).await.unwrap();
             pair.line.set(Weather::Fine);
@@ -74,17 +74,16 @@ pub const ALL: &[Test] = &[
             let mut owner = pair.server.client().await;
             make_session(&mut owner, &pair.server, "Made there").await;
             let part = Part::start(&pair.laptop, "allow/trust");
-            let folder = &pair.laptop.place.folder;
             pair.laptop.wait_for_file("open");
             // Nobody in the window knows yet that nothing gets through any more.
             pair.line.forget();
             pair.line.set(Weather::Gone);
-            std::fs::write(folder.join("gone"), "").unwrap();
+            pair.laptop.tell("gone");
             pair.laptop.wait_for_file("heard");
             pair.line.set(Weather::Fine);
             pair.laptop.wait_for_file("trusted");
             pair.line.forget();
-            std::fs::write(folder.join("gone-again"), "").unwrap();
+            pair.laptop.tell("gone-again");
             part.finish();
         });
     }),
@@ -102,7 +101,7 @@ pub const ALL: &[Test] = &[
             };
             let allowed = owner.client.request::<Value>(ALLOW_ALL, params);
             allowed.await.unwrap();
-            std::fs::write(pair.laptop.place.folder.join("allowed"), "").unwrap();
+            pair.laptop.tell("allowed");
             part.finish();
         });
     }),

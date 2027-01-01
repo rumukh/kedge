@@ -117,10 +117,15 @@ pub(crate) fn is_read_only(tool: &str) -> bool {
     )
 }
 
+/// Whether Copilot asks the user something in this call.
+pub fn is_question(call: &ToolCall) -> bool {
+    call.name == "ask_user"
+}
+
 /// What Copilot has asked the user in this call, with everything there was to choose from, and what
 /// they've answered.
-pub(crate) fn answered(call: &ToolCall, result: &str) -> Option<(String, String)> {
-    if call.name != "ask_user" {
+pub fn answered(call: &ToolCall, result: &str) -> Option<(String, String)> {
+    if !is_question(call) {
         return None;
     }
     let mut starts = ["User selected:", "User responded:"].iter();

@@ -12,6 +12,7 @@ use std::{
 };
 
 use ahp_types::commands::ResourceReadResult;
+use sepulkit_text::find::Plain;
 
 use crate::{
     call::{Detail, LOADING, Role},
@@ -38,18 +39,16 @@ pub struct Query(String);
 impl Query {
     /// `None` if there's nothing to look for.
     pub fn new(text: &str) -> Option<Self> {
-        let mut plain = Plain::default();
-        plain.add(text);
-        (!plain.text.is_empty()).then_some(Self(plain.text))
+        let plain = Plain::of(text).text().to_owned();
+        (!plain.is_empty()).then_some(Self(plain))
     }
 
     /// Where it is in the text of a row, see [`select::Place`]. At most so many.
     pub fn places(&self, content: &Content, most: usize) -> Vec<Range<usize>> {
         let mut places = Vec::new();
         for (start, text) in texts(content) {
-            let mut plain = Plain::default();
-            plain.add(text.text());
-            let hits = plain.text.match_indices(&self.0);
+            let plain = Plain::of(text.text());
+            let hits = plain.text().match_indices(&self.0);
             let hits = hits.map(|(at, hit)| {
                 start + plain.original(at)..start + plain.original(at + hit.len())
             });
@@ -60,74 +59,20 @@ impl Query {
 
     /// Whether it's at this place of a row.
     pub fn is_at(&self, content: &Content, at: &Range<usize>) -> bool {
-        texts(content).iter().any(|(start, text)| {
-            let text = at
-                .start
-                .checked_sub(*start)
-                .and_then(|from| text.text().get(from..at.end - start));
-            let mut plain = Plain::default();
-            plain.add(text.unwrap_or_default());
-            plain.text == self.0
-        })
+        text_at(content, at).is_some_and(|text| Plain::of(text).text() == self.0)
     }
 }
 
-/// A text with only small letters, and as people type it: models like to write `doesn’t`, `non‑empty`
-/// or `10 000` with characters that no keyboard has. The end of a line is a space.
-#[derive(Default)]
-struct Plain {
-    text: String,
-    /// The places behind all characters that have become shorter, and by how many bytes the text up to
-    /// there has.
-    shorter: Vec<(usize, usize)>,
-}
-
-impl Plain {
-    fn add(&mut self, text: &str) {
-        self.text.reserve(text.len());
-        for char in text.chars() {
-            let plain = match char {
-                '\n' => ' ',
-                _ if char.is_ascii() => char.to_ascii_lowercase(),
-                '\u{2018}'..='\u{201b}' => '\'',
-                '\u{201c}'..='\u{201f}' => '"',
-                // Hyphens, dashes, and the sign for minus.
-                '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
-                '\u{a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' => ' ',
-                _ => small(char),
-            };
-            self.text.push(plain);
-            let less = char.len_utf8() - plain.len_utf8();
-            if less > 0 {
-                let before = self.shorter.last().map_or(0, |(_, less)| *less);
-                self.shorter.push((self.text.len(), before + less));
-            }
-        }
-    }
-
-    /// Where a place was in the texts that were added.
-    fn original(&self, at: usize) -> usize {
-        let before = self.shorter.partition_point(|(place, _)| *place <= at);
-        let less = before.checked_sub(1).map_or(0, |last| self.shorter[last].1);
-        at + less
-    }
-}
-
-/// Those that would get longer stay as they are.
-fn small(char: char) -> char {
-    let mut small = char.to_lowercase();
-    match (small.next(), small.next()) {
-        // Most people write the first one as the second one.
-        (Some('ё'), None) => 'е',
-        // It's the same letter at the end of a word.
-        (Some('ς'), None) => 'σ',
-        (Some(small), None) if small.len_utf8() <= char.len_utf8() => small,
-        _ => char,
-    }
+/// What's at this place of a row.
+pub(crate) fn text_at<'a>(content: &'a Content, at: &Range<usize>) -> Option<&'a str> {
+    texts(content).into_iter().find_map(|(start, text)| {
+        let from = at.start.checked_sub(start)?;
+        text.text().get(from..at.end - start)
+    })
 }
 
 /// What people read in a row, and where that starts.
-fn texts(content: &Content) -> Vec<(usize, &Rich)> {
+pub(crate) fn texts(content: &Content) -> Vec<(usize, &Rich)> {
     match content {
         // They only say what comes below them.
         Content::Line(line) if !matches!(line.what, What::Call(_)) => Vec::new(),
@@ -385,17 +330,17 @@ impl Text {
             };
             let mut lines = Vec::new();
             for (start, part) in texts(&row.content) {
-                let (at, key) = (text.plain.text.len(), row.key);
+                let (at, key) = (text.plain.text().len(), row.key);
                 text.starts.push(Start { at, key, start });
                 for line in part.text().split_inclusive('\n') {
-                    let at = text.plain.text.len();
+                    let at = text.plain.text().len();
                     text.plain.add(line);
                     if is_list.is_some() {
-                        let end = text.plain.text.len() - usize::from(line.ends_with('\n'));
+                        let end = text.plain.text().len() - usize::from(line.ends_with('\n'));
                         lines.push(at..end);
                     }
                 }
-                text.plain.text.push('\n');
+                text.plain.end();
             }
             if let Some(is_list) = is_list {
                 text.skip_repeated(&lines, is_list);
@@ -409,12 +354,12 @@ impl Text {
     /// without opening the call. If the title is too long for that, it's the other place.
     fn skip_repeated(&mut self, lines: &[Range<usize>], is_list: bool) {
         let title = self.starts.get(1).map_or(0, |second| second.at);
-        let Some(title) = self.plain.text[..title].strip_suffix('\n') else {
+        let Some(title) = self.plain.text()[..title].strip_suffix('\n') else {
             return;
         };
         let mut skipped = Vec::new();
         for place in lines {
-            let line = &self.plain.text[place.clone()];
+            let line = &self.plain.text()[place.clone()];
             let value = line.find(": ").filter(|_| is_list).map_or(0, |end| end + 2);
             if let Some((in_title, in_line, length)) = common(title, &line[value..]) {
                 let seen = SEEN_OF_TITLE.saturating_sub(in_title).min(length);
@@ -430,7 +375,7 @@ impl Text {
     /// Calls `found` for each hit, with the number of its text and its place in [`Self::plain`].
     fn find(&self, query: &Query, mut found: impl FnMut(usize, usize, Hit)) {
         let mut number = 0;
-        for (at, hit) in self.plain.text.match_indices(&query.0) {
+        for (at, hit) in self.plain.text().match_indices(&query.0) {
             if self.skipped.iter().any(|skipped| skipped.contains(&at)) {
                 continue;
             }

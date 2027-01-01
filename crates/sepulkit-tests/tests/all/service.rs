@@ -97,7 +97,7 @@ impl Service {
 
 /// A shell that reads these lines when it starts, like `.profile` and `.bashrc`.
 fn write_shell(rig: &Rig, lines: &str) -> PathBuf {
-    let path = rig.place.folder.join("shell");
+    let path = rig.marks().join("shell");
     let rest = "while [ \"$1\" != -c ]; do shift; done\neval \"$2\"";
     fs::write(&path, format!("#!/bin/sh\n{lines}\n{rest}\n")).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();

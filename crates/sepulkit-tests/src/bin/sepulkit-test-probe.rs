@@ -1,5 +1,6 @@
 //! The command that agents run in tests: `sepulkit-test-probe <id> <ms> <lines> <ledger>`. The path comes last:
-//! of a long command, Sepulkit only shows the beginning, and tests look for the name in there.
+//! of a long command, Sepulkit only shows the beginning, and tests look for the name in there. Whatever comes after
+//! that makes no difference.
 //!
 //! A test can hold it back: it doesn't end as long as `<id>.hold` is next to the ledger. If there's
 //! something in that file, it keeps saying that.
@@ -24,7 +25,7 @@ fn main() -> io::Result<()> {
     if arguments.is_empty() {
         return io::copy(&mut io::stdin(), &mut io::sink()).map(drop);
     }
-    let [id, time, lines, ledger] = &arguments[..] else {
+    let [id, time, lines, ledger, ..] = &arguments[..] else {
         panic!("these aren't the arguments: {arguments:?}");
     };
     let text = |it: &OsStr| it.to_str().expect("it's text").to_owned();

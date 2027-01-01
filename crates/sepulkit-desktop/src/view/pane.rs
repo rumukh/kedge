@@ -28,7 +28,7 @@ use sepulkit_link::{client::Failure, extension::SessionExtra};
 use sepulkit_panels::{Extensions, commands::Order};
 use sepulkit_transcript::{
     contents::Read,
-    document::Position,
+    document::{Mention, Position},
     gallery::Look,
     recording::{Recording, Source},
     view::{self as transcript_view, Progressed, Scrolled, Transcript},
@@ -111,6 +111,8 @@ pub struct Pane {
     sought: SharedString,
     /// Where the user was the last time, until the chat is there.
     place: Option<Position>,
+    /// The same for what they've found here in a search of all conversations. It counts more.
+    mention: Option<Mention>,
     pub editor: Entity<Editor>,
     /// When the next prompt that the user sends should reach the agent, if they have said that.
     when: Option<When>,
@@ -288,6 +290,7 @@ impl Pane {
             finder: None,
             sought: SharedString::default(),
             place: None,
+            mention: None,
             editor,
             when: None,
             outbox: Outbox::default(),
@@ -344,13 +347,23 @@ impl Pane {
     /// Where the user was. Without a place, it's the end.
     pub fn go_to(&mut self, place: Option<Position>, cx: &mut Context<Self>) {
         let Some(transcript) = &self.transcript else {
-            self.place = place;
+            (self.place, self.mention) = (place, None);
             return;
         };
         transcript.update(cx, |transcript, cx| match place {
             Some(place) => transcript.go_to(place, cx),
             None => transcript.go_to_end(cx),
         });
+    }
+
+    /// Shows what a search of all conversations has found here. Ctrl+F then goes on from there.
+    pub fn go_to_mention(&mut self, mention: Mention, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_finding(window, cx);
+        self.sought = SharedString::default();
+        match &self.transcript {
+            Some(transcript) => transcript.update(cx, |it, cx| it.go_to_mention(mention, cx)),
+            None => self.mention = Some(mention),
+        }
     }
 
     /// Where the user is in the chat, or that it's the end. `None` if there's no chat yet.
@@ -423,6 +436,7 @@ impl Pane {
         self.transcript = None;
         self.finder = None;
         self.place = None;
+        self.mention = None;
         self.stopping = None;
         self.hidden.clear();
         self.begin(None, window, cx);
@@ -710,12 +724,14 @@ impl Pane {
                 show(chat);
             }
         });
-        let place = self.place.take();
+        let (place, mention) = (self.place.take(), self.mention.take());
         let transcript = cx.new(|cx| {
             let mut transcript = Transcript::new(document, source, cx);
             transcript.set_shows_stop(false, cx);
-            if let Some(place) = place {
-                transcript.go_to(place, cx);
+            match (mention, place) {
+                (Some(mention), _) => transcript.go_to_mention(mention, cx),
+                (None, Some(place)) => transcript.go_to(place, cx),
+                (None, None) => {}
             }
             transcript
         });

@@ -23,7 +23,7 @@ use super::agents::{picture, words};
 use crate::{
     driver::{Driver, Times, number},
     rig::PATIENCE,
-    tests::{data, delete, draft, into_the_text, is_called, project, send, state_of},
+    tests::{delete, draft, into_the_text, is_called, marks, project, send, state_of},
 };
 
 /// What the rig wants, such as `work 12`.
@@ -68,7 +68,7 @@ pub async fn live(app: &mut Driver) {
     .await;
     let mut last = String::new();
     loop {
-        let stage = fs::read_to_string(data().join(STAGE)).unwrap_or_default();
+        let stage = fs::read_to_string(marks().join(STAGE)).unwrap_or_default();
         if stage == last {
             // This is all that it does while nobody does anything.
             app.wait(Duration::from_secs(1)).await;
@@ -95,7 +95,7 @@ pub async fn live(app: &mut Driver) {
             Some(("measure", round)) => report.times = measure(app, round).await,
             _ => return,
         }
-        let file = data().join(REPORT);
+        let file = marks().join(REPORT);
         fs::write(file.with_extension("new"), json!(report).to_string()).unwrap();
         fs::rename(file.with_extension("new"), file).unwrap();
     }

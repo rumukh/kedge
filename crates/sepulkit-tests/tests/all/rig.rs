@@ -37,7 +37,7 @@ use sepulkit_link::{
     extension::{self, Dispatched, SessionExtra},
     mirror::Mirror,
     pipe,
-    place::Place,
+    place::{DATA, PROGRAMS, Place},
 };
 #[cfg(windows)]
 use sepulkit_supervisor::platform::registry::OTHER_LISTS;
@@ -47,10 +47,10 @@ use sepulkit_supervisor::{
     version::{Manifest, Versions, program},
 };
 use sepulkit_tests::{
-    CLIENT_LOGS, COPILOT, Flavour, PROOF,
+    BLOCKS, CLIENT_LOGS, CLOCK, COPILOT, Flavour, PROOF,
     hosts::{self, Hosts},
     ledger,
-    script::{CACHE_PRICES, Request},
+    script::{CACHE_PRICES, COUNTS, CRASH, FEWER, LATE, Request, SHORT_CACHE},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -75,6 +75,24 @@ pub const SUPERVISOR: &str = env!("CARGO_BIN_EXE_sepulkit-test-supervisor");
 
 /// Nothing in these tests takes this long, unless something is broken or the computer is busy.
 pub const PATIENCE: Duration = Duration::from_secs(180);
+
+/// What the tests and their own programs put into Sepulkit's folder.
+const OF_TESTS: [&str; 14] = [
+    BLOCKS,
+    CACHE_PRICES,
+    CLOCK,
+    COUNTS,
+    CRASH,
+    FEWER,
+    LATE,
+    SHORT_CACHE,
+    hosts::NUMBERS,
+    "alive",
+    "crash",
+    "ledger.txt",
+    "requests.jsonl",
+    "searching",
+];
 
 pub struct Rig {
     pub place: Place,
@@ -500,6 +518,11 @@ impl Rig {
         self.folder.path().join("project")
     }
 
+    /// Where the programs of a test leave files for each other. Sepulkit's own folder is next to them.
+    pub fn marks(&self) -> &Path {
+        self.folder.path()
+    }
+
     /// Makes that folder a repository of Git, with a commit of everything in there.
     pub fn commit_project(&self) {
         let steps = [
@@ -582,10 +605,10 @@ impl Rig {
         let (ledger, argument) = (ledger.display(), "-pipename:x");
         match cfg!(windows) {
             true => format!(
-                "Start-Process -WindowStyle Hidden '{server}' -ArgumentList '\"{ledger}\"', '{id}', {TIME}, 0, \
+                "Start-Process -WindowStyle Hidden '{server}' -ArgumentList '{id}', {TIME}, 0, '\"{ledger}\"', \
                  '{argument}'"
             ),
-            false => format!("('{server}' '{ledger}' {id} {TIME} 0 {argument} > /dev/null 2>&1 &)"),
+            false => format!("('{server}' {id} {TIME} 0 '{ledger}' {argument} > /dev/null 2>&1 &)"),
         }
     }
 
@@ -650,6 +673,19 @@ impl Rig {
         let log = self.client_logs.join(format!("{client}.log"));
         fs::read_to_string(log).unwrap_or_default()
     }
+
+    /// What Sepulkit has written into its folder without having it in one of its lists. Agents could change
+    /// that without a question, and it would still be there after `sepulkit uninstall`.
+    fn unlisted(&self) -> Vec<String> {
+        let entries = fs::read_dir(&self.place.folder).into_iter().flatten();
+        let names = entries.flatten().map(|entry| entry.file_name());
+        let names = names.map(|name| name.to_string_lossy().into_owned());
+        let is_known = |name: &str| {
+            let is_of_test = OF_TESTS.contains(&name) || name.ends_with(".hold");
+            is_of_test || PROGRAMS.iter().chain(&DATA).any(|own| own.is(name))
+        };
+        names.filter(|name| !is_known(name)).collect()
+    }
 }
 
 /// Waits until a client has ended, but not forever. Then it's killed, and the error says what was
@@ -707,6 +743,11 @@ impl Drop for Rig {
                 println!("----- the supervisor's log -----\n{log}");
             }
         } else {
+            let unlisted = self.unlisted();
+            assert!(
+                unlisted.is_empty(),
+                "these belong to PROGRAMS or DATA in `sepulkit_link::place`: {unlisted:?}"
+            );
             #[cfg(windows)]
             {
                 check_the_real_ones(self.folder.path());

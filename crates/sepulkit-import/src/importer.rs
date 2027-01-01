@@ -17,8 +17,8 @@ use sepulkit_core::{agent::Limits, id::SessionId, model::ModelInfo};
 use sepulkit_store::Store;
 
 use crate::{
-    Background, Found, FoundState, ImportError, Imported, List, Models, News, Progress, Project,
-    Recent, Source, What,
+    Background, Found, FoundState, ImportError, Imported, List, Log, LogPlace, Models, News,
+    Progress, Project, Recent, Source, What,
     attempts::Attempts,
     background,
     choice::Choice,
@@ -302,6 +302,34 @@ impl Importer {
         })
     }
 
+    /// What's different if there may be something new in the log of this session. Get this before you read it,
+    /// because Copilot can write more in the meantime.
+    pub fn stamp(&self, id: SessionId) -> Result<Stamp, ImportError> {
+        let (listed, _) = self.known(id)?;
+        Ok(Stamp::of(&listed.place)?)
+    }
+
+    /// The log of a session, for someone who wants to read it without an import: from this place on, or from
+    /// the start.
+    pub fn log(&self, id: SessionId, place: Option<LogPlace>) -> Result<Log, ImportError> {
+        let (listed, _) = self.known(id)?;
+        Log::open(self.clone(), &listed, place)
+    }
+
+    /// Notes down that somebody is reading a log. `None` if Sepulkit hasn't survived that several times, and
+    /// nobody wants it all the same.
+    pub(crate) fn attempt(&self, name: &str, is_wanted: bool) -> Option<Attempt<'_>> {
+        let mut attempts = lock(&self.0.attempts);
+        if attempts.are_enough(name) && !is_wanted {
+            return None;
+        }
+        attempts.begin(name);
+        Some(Attempt {
+            importer: self,
+            name: name.to_owned(),
+        })
+    }
+
     /// Imports a session, or adds what's new since the last time. If someone else is already doing
     /// that, this waits for them.
     ///
@@ -372,7 +400,7 @@ impl Importer {
         };
         // Somebody may have opened it in the meantime.
         let is_wanted = who != Who::Nobody || run.is_urgent.load(Ordering::Relaxed);
-        let result = match Attempt::new(&self.0, &listed.name, is_wanted) {
+        let result = match self.attempt(&listed.name, is_wanted) {
             Some(_attempt) => task.run(first, &run.is_urgent, &mut watch),
             None => Err(ImportError::TooManyAttempts),
         };
@@ -501,27 +529,15 @@ impl Importer {
     }
 }
 
-/// It's noted down for as long as this is there.
-struct Attempt<'a> {
-    importer: &'a Inner,
-    name: &'a str,
-}
-
-impl<'a> Attempt<'a> {
-    /// `None` if there were too many, and nobody wants another one.
-    fn new(importer: &'a Inner, name: &'a str, is_wanted: bool) -> Option<Self> {
-        let mut attempts = lock(&importer.attempts);
-        if attempts.are_enough(name) && !is_wanted {
-            return None;
-        }
-        attempts.begin(name);
-        Some(Self { importer, name })
-    }
+/// It's noted down for as long as this is there, see [`Importer::attempt`].
+pub(crate) struct Attempt<'a> {
+    importer: &'a Importer,
+    name: String,
 }
 
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
-        lock(&self.importer.attempts).end(self.name);
+        lock(&self.importer.0.attempts).end(&self.name);
     }
 }
 

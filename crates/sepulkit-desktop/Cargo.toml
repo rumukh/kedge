@@ -48,6 +48,7 @@ sepulkit-link.workspace = true
 sepulkit-panels.workspace = true
 sepulkit-paths = { workspace = true, optional = true }
 sepulkit-supervisor = { workspace = true, optional = true }
+sepulkit-text.workspace = true
 sepulkit-transcript.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -376,6 +376,7 @@ fn run(
     })?;
     // Before any client can ask for something that's in there.
     host.imports.start(&host);
+    host.said.start(&host);
     handover::go_on(&host);
     front.block_on(async {
         tokio::spawn(listen(host.clone(), listener));
@@ -444,6 +445,7 @@ fn run(
             let host = host.clone();
             work.spawn_blocking(move || {
                 host.imports.stop();
+                host.said.stop();
                 let left = || until.saturating_duration_since(Instant::now());
                 let is_empty = host.sessions.wait_until_empty(left());
                 // Another host would do that, and it waits for this one.

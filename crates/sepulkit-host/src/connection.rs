@@ -50,9 +50,9 @@ use sepulkit_link::{
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{
         self, AddFile, AllowAll, AskBuildServers, BuildServer, BuildServers, Dispatched, FindCalls,
-        FindFiles, FoundFiles, GiveWork, ImportSessions, Introduction, MoveSession, NewSession,
-        ReadBackground, ReadImage, Resume, StartSignIn, StopBackground, StopHost, TrustFolder,
-        UseModel, Welcome, ZoneChanged,
+        FindFiles, FindText, FoundFiles, FoundText, GiveWork, ImportSessions, Introduction,
+        MoveSession, NewSession, ReadBackground, ReadImage, Resume, StartSignIn, StopBackground,
+        StopHost, TrustFolder, UseModel, Welcome, ZoneChanged,
     },
     files::STYLE,
     frugal::Frugal,
@@ -92,6 +92,7 @@ use crate::{
     network,
     once::Key,
     rpc::{self, Fault, Frame, Incoming, RequestId},
+    said::Before,
     session::{
         Answer, Job, Part, Subscriber,
         chain::{Giver, Wish},
@@ -101,7 +102,7 @@ use crate::{
 };
 
 /// What a device can ask that may only watch.
-const FOR_VIEWERS: [&str; 12] = [
+const FOR_VIEWERS: [&str; 13] = [
     "fetchAutomationRuns",
     "fetchTurns",
     "initialize",
@@ -112,6 +113,7 @@ const FOR_VIEWERS: [&str; 12] = [
     "resourceRead",
     "subscribe",
     extension::FIND_CALLS,
+    extension::FIND_TEXT,
     extension::READ_BACKGROUND,
     extension::READ_IMAGE,
 ];
@@ -461,6 +463,7 @@ pub async fn serve(host: Arc<Host>, (mut source, target): (Source, Target), who:
         id,
         who,
         looking_for: None,
+        remembers: None,
         outbox,
         name: None,
         rests: false,
@@ -612,6 +615,8 @@ struct Client {
     who: Who,
     /// The last files that the client was looking for. The search ends when this is dropped.
     looking_for: Option<((PathBuf, String), oneshot::Sender<()>)>,
+    /// The same for what was said.
+    remembers: Option<(FindText, oneshot::Sender<()>)>,
     outbox: Outbox,
     /// What it calls itself. `None` until it has said hello.
     name: Option<String>,
@@ -832,6 +837,7 @@ impl Client {
                 let folder = folder(&params.folder)?;
                 self.find_files(folder, params, reply);
             }
+            extension::FIND_TEXT => self.find_text(rpc::params(params)?, reply),
             extension::DISPATCH => {
                 let params = rpc::action_params(params)?;
                 match Channel::parse(&params.channel) {
@@ -1196,6 +1202,26 @@ impl Client {
                 _ = is_over => FoundFiles::default(),
             };
             reply.send(Ok(found));
+        });
+    }
+
+    fn find_text(&mut self, question: FindText, reply: &mut Option<Reply>) {
+        let Some(reply) = reply.take() else { return };
+        let (over, is_over) = oneshot::channel::<()>();
+        let before = self.remembers.replace((question.clone(), over));
+        // This also ends the last one.
+        let before = match before {
+            None => Before::Nothing,
+            Some((before, _)) if before == question => Before::TheSame,
+            Some(_) => Before::Something,
+        };
+        let host = self.host.clone();
+        self.host.work.spawn(async move {
+            let found = tokio::select! {
+                found = host.said.find(&host, question, before) => found,
+                _ = is_over => Ok(FoundText::default()),
+            };
+            reply.send(found);
         });
     }
 

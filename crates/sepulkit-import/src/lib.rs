@@ -47,6 +47,7 @@ mod files;
 mod import;
 mod importer;
 mod journal;
+mod log;
 mod memory;
 mod names;
 mod priority;
@@ -63,15 +64,13 @@ use serde::{Deserialize, Serialize};
 
 pub use self::{
     background::{Background, News},
-    copilot::{Client, home},
+    calls::{answered, is_question},
+    copilot::{Client, Stamp, home},
     importer::Importer,
+    log::{Log, LogPlace},
     recent::Recent,
 };
-use self::{
-    choice::Choice,
-    copilot::{Listed, Stamp},
-    journal::JournalError,
-};
+use self::{choice::Choice, copilot::Listed, journal::JournalError};
 
 /// The value of [`Source::from`].
 pub const COPILOT: &str = "copilot";

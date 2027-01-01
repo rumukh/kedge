@@ -2,8 +2,10 @@
 //!
 //! Models, web pages, commands and the authors of extensions can choose their words. [`safe`] shows
 //! characters that nobody would see otherwise, [`sentence`] keeps the words of others apart from
-//! those of Sepulkit, and [`tricks`] warns about what looks like something else.
+//! those of Sepulkit, and [`tricks`] warns about what looks like something else. [`find`] looks for something
+//! in there.
 
+pub mod find;
 pub mod safe;
 pub mod sentence;
 pub mod tricks;

@@ -379,6 +379,9 @@ dependencies = [
 [[package]]
 name = "sepulkit-text"
 version = "0.8.0"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "serde"

@@ -6862,6 +6862,7 @@ dependencies = [
  "sepulkit-panels",
  "sepulkit-paths",
  "sepulkit-supervisor",
+ "sepulkit-text",
  "sepulkit-transcript",
  "serde",
  "serde_json",
@@ -6992,6 +6993,7 @@ dependencies = [
  "sepulkit-paths",
  "sepulkit-store",
  "sepulkit-supervisor",
+ "sepulkit-text",
  "sepulkit-tools",
  "serde",
  "serde_json",
@@ -7266,6 +7268,9 @@ dependencies = [
 [[package]]
 name = "sepulkit-text"
 version = "0.8.0"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "sepulkit-tools"

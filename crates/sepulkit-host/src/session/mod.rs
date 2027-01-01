@@ -1232,7 +1232,9 @@ impl Actor {
         // This comes first. Otherwise the next import could bring the session back.
         let is_known = imports.leave_out(store, self.id);
         let is_known = is_known.map_err(|error| Fault::internal(error.to_string()))?;
-        match store.delete(self.id) {
+        let deleted = store.delete(self.id);
+        self.host.said.forget(self.id);
+        match deleted {
             Ok(()) => Ok(()),
             // It was never imported.
             Err(StoreError::NotFound) if is_known => Ok(()),

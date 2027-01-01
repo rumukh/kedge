@@ -33,6 +33,7 @@ mod anything;
 mod drawings;
 mod find;
 mod images;
+mod mention;
 mod outcome;
 mod recordings;
 

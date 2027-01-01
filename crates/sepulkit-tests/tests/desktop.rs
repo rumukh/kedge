@@ -55,6 +55,8 @@ mod lists;
 #[allow(dead_code, clippy::precedence)]
 #[path = "../../../spikes/typing-streaming/crates/measure/src/marker.rs"]
 mod marker;
+#[path = "desktop/mentions.rs"]
+mod mentions;
 #[path = "desktop/outcome.rs"]
 mod outcome;
 #[allow(dead_code)]
@@ -120,6 +122,7 @@ fn main() {
         tests::ALL,
         allow::ALL,
         finding::ALL,
+        mentions::ALL,
         automations::ALL,
         automations::allowed::ALL,
         automations::gone::ALL,

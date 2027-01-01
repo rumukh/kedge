@@ -190,7 +190,7 @@ fn test_programs_need_a_folder_of_their_own() {
 /// waits.
 fn run_before<const N: usize>(rig: &Rig, commands: [&[&str]; N], come: impl FnOnce()) -> [Done; N] {
     let clients = commands.map(|arguments| {
-        let said = rig.place.folder.join(format!("{}.txt", arguments[0]));
+        let said = rig.marks().join(format!("{}.txt", arguments[0]));
         let mut command = rig.sepulkit(arguments);
         command.stderr(fs::File::create(&said).unwrap());
         let client = command.stdout(Stdio::piped()).spawn().unwrap();

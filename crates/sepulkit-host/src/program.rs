@@ -213,13 +213,14 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::open(folder.path(), Duration::from_secs(1)).unwrap();
         let _extensions = store.extensions().unwrap();
+        store.said().marks().unwrap();
         let own = own_files(folder.path());
         let files = fs::read_dir(folder.path()).unwrap();
         let files: Vec<_> = files.map(|entry| entry.unwrap().path()).collect();
         let is_open = |path: &PathBuf| !own.contains(path) && !path.ends_with("scratch");
         let open: Vec<_> = files.iter().filter(|path| is_open(path)).collect();
         assert!(open.is_empty(), "{open:?}");
-        for database in ["extensions.db-wal", "index.db-wal"] {
+        for database in ["extensions.db-wal", "index.db-wal", "said.db-wal"] {
             assert!(files.contains(&folder.path().join(database)), "{database}");
         }
         for name in SECRET_FILES {

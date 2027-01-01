@@ -26,6 +26,7 @@ use crate::{
     extensions::Extensions,
     file::{SessionFile, parse_session_id},
     index::{Index, Listing},
+    said::Said,
 };
 
 /// How many files to look into at once.
@@ -49,6 +50,7 @@ pub(crate) struct Inner {
     /// How often a session has left content behind, see [`Store::sweep`].
     pub left_behind: AtomicU64,
     index: Mutex<Index>,
+    said: Said,
     /// Two agents for one session would do everything twice.
     open: Mutex<HashSet<SessionId>>,
     /// Zero means random.
@@ -91,6 +93,7 @@ impl Store {
             blobs: Arc::new(blobs),
             left_behind: AtomicU64::new(0),
             index: Mutex::new(index),
+            said: Said::new(folder.join("said.db"), safety),
             open: Mutex::default(),
             seed: AtomicU64::new(0),
             safety,
@@ -230,16 +233,34 @@ impl Store {
     pub fn delete(&self, id: SessionId) -> Result<(), StoreError> {
         let _ticket = self.reserve(id)?;
         let path = self.path(id);
-        if !path.exists() {
-            return Err(StoreError::NotFound);
+        let is_there = path.exists();
+        if is_there {
+            self.leave_content_behind();
+            remove_folder(&self.scratch_path(id))?;
+            remove_folder(&self.branches_folder(id))?;
+            remove_file(&self.looks_path(id))?;
+            remove_database(&path)?;
+            sync_folder(&self.0.folder.join("sessions"))?;
         }
-        self.leave_content_behind();
-        remove_folder(&self.scratch_path(id))?;
-        remove_folder(&self.branches_folder(id))?;
-        remove_file(&self.looks_path(id))?;
-        remove_database(&path)?;
-        sync_folder(&self.0.folder.join("sessions"))?;
-        self.index().remove(id)
+        // Whoever is just reading it finds out that it's gone, so this comes after that. And it can also be
+        // a session of another program that's only in there.
+        if let Err(error) = self.0.said.forget(id) {
+            tracing::warn!(session = %id, %error, "couldn't forget what was said in a session yet");
+        }
+        match is_there {
+            true => self.index().remove(id),
+            false => Err(StoreError::NotFound),
+        }
+    }
+
+    /// Whether the session has a file here. Somebody may be about to delete it.
+    pub fn has(&self, id: SessionId) -> bool {
+        self.path(id).exists()
+    }
+
+    /// The copy of what was said in all sessions.
+    pub fn said(&self) -> &Said {
+        &self.0.said
     }
 
     /// Opens the file with the extensions. One per store is enough.

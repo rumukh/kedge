@@ -11,7 +11,7 @@ use std::{
 /// Every host of a test writes its number into this file, inside the folder for the data, and when
 /// it was started. Windows soon gives the number to another process, and that can be a host of the
 /// test beside it. Clients do the same in the folder for their logs.
-const NUMBERS: &str = "hosts.txt";
+pub const NUMBERS: &str = "hosts.txt";
 
 pub fn write_down(folder: &Path) -> io::Result<()> {
     let mut options = OpenOptions::new();

@@ -9,6 +9,7 @@ use super::{
     Trust,
     input::{ModelChoice, Prompt},
     state::Carried,
+    words,
 };
 use crate::{
     id::{ExecutionId, GrantId, PromptId, RequestId},
@@ -296,6 +297,14 @@ pub struct CallEnded {
 }
 
 impl CallEnded {
+    /// What the user has said when they didn't allow it.
+    pub fn objection(&self) -> Option<&str> {
+        match (self.end, &self.parts[..]) {
+            (CallEnd::Denied, [Part::Text(result), ..]) => words::objection(result),
+            _ => None,
+        }
+    }
+
     /// It never ran. The text says why.
     pub(super) fn unrun(call: ExecutionId, end: CallEnd, text: String) -> Self {
         Self {
