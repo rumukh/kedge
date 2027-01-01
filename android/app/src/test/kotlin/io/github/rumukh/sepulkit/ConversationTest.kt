@@ -316,6 +316,35 @@ class ConversationTest {
         look()
     }
 
+    /** What has come of a turn is usually the last line on the screen, and its list opens below that. */
+    @Test
+    fun `what somebody opens at the end of the screen is there`() {
+        val told = scene("outcome")
+        val session = (told.first() as Show.Talk).session
+        val all = told.filterIsInstance<Show.Rows>().first()
+        val rows = all.changes.single().rows
+        val at = rows.indexOfLast { (it.content as? Content.Line)?.title?.text?.startsWith("4 files") == true }
+        val inside = rows.drop(at + 1).takeWhile { it.level > rows[at].level }
+        val closed = rows - inside.toSet()
+        val phone = phone(listOf(told.first(), all.copy(changes = listOf(Change(0, 0, closed)))))
+        compose.setContent { Theme { ConversationScreen(phone, session, null, {}, {}, {}, {}) } }
+        compose.waitForIdle()
+        val list = phone.conversation(session).list
+        val below = {
+            val row = list.layoutInfo.visibleItemsInfo.first { it.key == rows[at].id }
+            list.layoutInfo.viewportEndOffset - row.offset - row.size
+        }
+        val before = below()
+        compose.runOnIdle {
+            phone.conversation(session).toggle(rows[at].id)
+            val opened = Opened(rows[at].id, inside.last().id)
+            phone.take(Show.Rows(session, false, listOf(Change(at + 1, 0, inside)), null, opened))
+        }
+        compose.waitForIdle()
+        assertTrue("$before", before < list.layoutInfo.viewportEndOffset / 4)
+        assertTrue("${below()}", below() >= list.layoutInfo.viewportEndOffset / 3)
+    }
+
     /**
      * Rust forgets what somebody has seen of a row as soon as that says something else. If it's as high as
      * before, nothing has moved, but it still has to hear that somebody sees it. Or no answer would count.

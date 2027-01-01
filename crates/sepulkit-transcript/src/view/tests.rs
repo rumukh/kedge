@@ -33,6 +33,7 @@ mod anything;
 mod drawings;
 mod find;
 mod images;
+mod outcome;
 
 /// What an app has around the transcript.
 struct Frame {

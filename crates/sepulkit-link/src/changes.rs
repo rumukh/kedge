@@ -83,18 +83,14 @@ pub struct Changes {
 pub struct ChangedFile {
     /// Its path from the folder of the session on, with `/`. If it's outside of that, it's the whole path.
     pub name: String,
-    /// So many lines are new, and so many are gone. They're missing if nobody can count them, because it isn't text or
-    /// it's too large.
+    /// So many lines are new, and so many are gone. A new file has no `removed`, and one that's gone has no `added`.
+    /// Both are missing if nobody can count them, because it isn't text or it's too large.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub added: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub removed: Option<u64>,
-    #[serde(skip_serializing_if = "is_false")]
-    pub is_new: bool,
-    #[serde(skip_serializing_if = "is_false")]
-    pub is_gone: bool,
-    /// What there's to say about it, such as ``while `cargo update` ran`` or `an edit failed`. It's empty if there were
-    /// only edits.
+    /// What else there's to say about it, such as `new`, ``while `cargo update` ran``, ``gone after `rm a.txt` ran`` or
+    /// `an edit failed`. It's empty if an edit has changed it, and nothing else.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
     #[serde(skip_serializing_if = "Tone::is_quiet")]
@@ -111,7 +107,8 @@ pub struct Difference {
     /// What has done this, such as ``While `cargo fmt` ran``. It's empty if there's only one.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub by: String,
-    /// A long one isn't in here, but somebody can read it from [`Self::content`].
+    /// Small ones are in here, as long as the whole list has less than 200 KB. All others can be read from
+    /// [`Self::content`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

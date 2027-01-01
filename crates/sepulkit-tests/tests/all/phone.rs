@@ -111,6 +111,7 @@ impl Screen {
                 is_new,
                 changes,
                 place,
+                ..
             } => {
                 let talk = self.talks.entry(name(&session)).or_default();
                 if is_new {

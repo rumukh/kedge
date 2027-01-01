@@ -371,8 +371,30 @@ class Conversation(
             rows.addAll(change.at, change.rows)
             if (change.rows.any { it.isAsked }) version++
         }
-        if (isAtEnd && !staysHere) goToEnd()
+        when {
+            show.opened != null -> bringUp(show.opened)
+            isAtEnd && !staysHere -> goToEnd()
+        }
         staysHere = false
+    }
+
+    /**
+     * What the user has opened doesn't stay below the screen. Their row only moves if less than half of what
+     * they should see is there. Otherwise, it stays below the finger, so that another tap closes it.
+     */
+    private fun bringUp(opened: Opened) {
+        follows = false
+        val view = list.layoutInfo
+        val row = view.visibleItemsInfo.find { it.key == opened.row } ?: return
+        val first = rows.indexOfFirst { it.id == opened.row }
+        val last = rows.indexOfFirst { it.id == opened.last }
+        val end = view.viewportEndOffset - view.afterContentPadding
+        // Nobody knows yet how high the new rows are. Most are at least as high as this one.
+        val inside = minOf(end / 2, (last - first) * row.size)
+        val isEnough = end - row.offset - row.size >= inside / 2
+        if (!isEnough && !list.isScrollInProgress) {
+            list.requestScrollToItem(first, (row.size + inside - end).coerceAtMost(0))
+        }
     }
 
     /** Opens or closes what a row stands for. Whoever does that wants to see it, and not the end. */

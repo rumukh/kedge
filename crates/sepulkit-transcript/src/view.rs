@@ -201,6 +201,9 @@ pub struct Transcript {
     /// Where to go as soon as that's loaded, unless the user has gone somewhere else by then: the
     /// second one is [`Scroll::moves`].
     going_to: Option<(Position, usize)>,
+    /// What the user has opened last. Until they go somewhere else, which the second one says in the same
+    /// way, they also want to see what's still being loaded for that.
+    opened: Option<(Key, usize)>,
     /// What was at the top of the view in the last picture, and which share of it was above that.
     /// The second one is [`Self::is_going`].
     last_place: (Option<(Key, f32)>, bool, usize),
@@ -311,6 +314,7 @@ impl Transcript {
             width,
             scale: 1.0,
             going_to: None,
+            opened: None,
             last_place: (None, false, 0),
             focus: cx.focus_handle().tab_stop(true),
             last_look: None,
@@ -606,6 +610,19 @@ impl Transcript {
         }
         let changes = self.document.loaded(read, result);
         self.apply(&changes, cx);
+        if let Some((opened, moves)) = self.opened
+            && moves == self.scroll.moves()
+        {
+            self.show_opened(opened);
+        }
+    }
+
+    /// What somebody has opened doesn't stay below the view.
+    fn show_opened(&mut self, key: Key) {
+        self.opened = self.document.end_of_open(key).map(|last| {
+            self.scroll.open(key, last);
+            (key, self.scroll.moves())
+        });
     }
 
     /// Which extensions draw blocks of code. `None` if nothing here may come from extensions,
@@ -940,6 +957,7 @@ impl Transcript {
                 self.scroll.hold(self.document.held_by(index));
                 let changes = self.document.toggle(key);
                 self.apply(&changes, cx);
+                self.show_opened(key);
             }
             (Spot::Link(at), content) => {
                 if let Some(link) = link_at(content, at) {

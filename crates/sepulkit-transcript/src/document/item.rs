@@ -15,6 +15,7 @@ use sepulkit_link::extension::{self, ImageInText, NoteExtra, StretchReason};
 use super::{
     Sent, Wish,
     drawing::{self, Drawable, HEAD, count_pieces, first_to_show},
+    outcome::Outcome,
     row::{
         Choice, Content, Drawn, Failure, Frame, Gap, Key, Line, Note, Place, Question, Row, Time,
         Tone, Way, What,
@@ -44,6 +45,8 @@ pub struct Context<'a> {
     pub drawings: &'a Drawings,
     /// The part whose failure has ended the turn, if nothing has come after that.
     pub failure: Option<u32>,
+    /// No turn has come after this one.
+    pub is_last: bool,
     pub device: Option<&'a str>,
     pub is_view_only: bool,
     pub offers_all: bool,
@@ -121,6 +124,11 @@ pub enum Kind {
         text: Rich,
         needs_sign_in: bool,
         can_resume: bool,
+    },
+    Outcome {
+        outcome: Outcome,
+        /// A later turn says the same and more.
+        is_outdated: bool,
     },
 }
 
@@ -479,6 +487,26 @@ impl Item {
         matches!(self.kind, Kind::Failure { .. })
     }
 
+    pub fn outcome(&self) -> Option<&Outcome> {
+        match &self.kind {
+            Kind::Outcome { outcome, .. } => Some(outcome),
+            _ => None,
+        }
+    }
+
+    /// See [`Kind::Outcome`]. Returns whether something is different.
+    pub fn set_outdated(&mut self, is_now: bool) -> bool {
+        let Kind::Outcome { is_outdated, .. } = &mut self.kind else {
+            return false;
+        };
+        let is_new = *is_outdated != is_now;
+        if is_new {
+            *is_outdated = is_now;
+            self.forget();
+        }
+        is_new
+    }
+
     /// Whether the user can decide something about it, now or as soon as they may.
     pub fn needs_decision(&self) -> bool {
         self.is_failure() || matches!(&self.kind, Kind::Call(call) if call.asks())
@@ -491,6 +519,7 @@ impl Item {
             Kind::Thought(thought) => thought.is_invisible(),
             Kind::Note(_, about) => matches!(about, About::Steering | About::News),
             Kind::Image { is_in_text, .. } => *is_in_text,
+            Kind::Outcome { is_outdated, .. } => *is_outdated,
             Kind::Call(_) | Kind::Ended { .. } | Kind::Failure { .. } => false,
         }
     }
@@ -610,6 +639,7 @@ impl Item {
                     code: call.code,
                     keeps_end: false,
                     note: call.note.clone(),
+                    keeps_words: false,
                     time: call.time(),
                     is_open: Some(is_open || view.is_some()),
                 });
@@ -676,6 +706,7 @@ impl Item {
                     code: *code,
                     keeps_end: false,
                     note: String::new(),
+                    keeps_words: false,
                     time: None,
                     is_open: Some(is_open),
                 });
@@ -719,6 +750,17 @@ impl Item {
                     problem,
                 });
                 vec![row(Place::Line, Gap::Medium, 0, failure)]
+            }
+            Kind::Outcome {
+                is_outdated: true, ..
+            } => Vec::new(),
+            Kind::Outcome { outcome, .. } => {
+                let open = context.open;
+                let is_open = |place| open.contains(&self.key(turn, place));
+                let made = outcome.rows(context.contents, &is_open, context.is_last);
+                made.into_iter()
+                    .map(|(place, gap, level, content)| row(place, gap, level, content))
+                    .collect()
             }
         }
     }
@@ -836,6 +878,12 @@ impl Kind {
             ResponsePart::ToolCall(part) => Self::Call(Arc::new(Call::new(&part.tool_call))),
             ResponsePart::SystemNotification(part) => {
                 let extra = extension::from_meta(part.meta.as_ref()).unwrap_or(NoteExtra::Other);
+                if let NoteExtra::Changes(summary) = extra {
+                    return Self::Outcome {
+                        outcome: Outcome { summary },
+                        is_outdated: false,
+                    };
+                }
                 let tone = match extra {
                     // The model lacks something that the user may count on.
                     NoteExtra::FreshStretch {
@@ -953,6 +1001,13 @@ impl Kind {
                 needs_sign_in: *needs_sign_in,
                 can_resume: *can_resume,
             },
+            Self::Outcome {
+                outcome,
+                is_outdated,
+            } => Self::Outcome {
+                outcome: outcome.clone(),
+                is_outdated: *is_outdated,
+            },
         }
     }
 
@@ -982,6 +1037,10 @@ impl Kind {
             ) => text == other && needs_sign_in == needs && can_resume == can,
             // The text before it says where it is.
             (Self::Image { image, .. }, Self::Image { image: other, .. }) => image == other,
+            // The turns after it say whether it's outdated.
+            (Self::Outcome { outcome, .. }, Self::Outcome { outcome: other, .. }) => {
+                outcome == other
+            }
             _ => false,
         }
     }
@@ -1020,6 +1079,7 @@ impl Thought {
             code: None,
             keeps_end: false,
             note: String::new(),
+            keeps_words: false,
             time: self.since.filter(|_| !self.is_over).map(Time::Since),
             is_open: (!self.text.blocks().is_empty()).then_some(is_open),
         }

@@ -443,6 +443,7 @@ impl Core {
                 is_new: rows.is_new,
                 changes: rows.changes,
                 place: rows.place,
+                opened: rows.opened,
             });
         }
         let ready = ready.into_iter().map(|(question, ready)| Show::Ready {

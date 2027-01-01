@@ -251,7 +251,18 @@ class PicturesTest(private val name: String, private val screen: Screen) {
         @Parameters(name = "{0}")
         fun screens(): List<Array<Any>> {
             val scenes =
-                listOf("reply", "work", "edits", "question", "long-question", "failure", "images", "drawn").map { name ->
+                listOf(
+                    "reply",
+                    "work",
+                    "edits",
+                    "outcome",
+                    "outcomes",
+                    "question",
+                    "long-question",
+                    "failure",
+                    "images",
+                    "drawn",
+                ).map { name ->
                     val told = scene(name)
                     val session = (told.first() as Show.Talk).session
                     val rows = told.filterIsInstance<Show.Rows>().flatMap { it.changes }.flatMap { it.rows }
