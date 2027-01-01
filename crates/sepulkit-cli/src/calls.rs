@@ -253,7 +253,7 @@ pub fn describe(calls: &[FoundCall]) -> String {
 }
 
 /// As the clock on the wall shows it, but always with the day.
-fn moment(time: &str) -> String {
+pub fn moment(time: &str) -> String {
     let Ok(at) = time.parse::<jiff::Timestamp>() else {
         return time.to_owned();
     };

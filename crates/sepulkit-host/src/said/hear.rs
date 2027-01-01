@@ -17,7 +17,7 @@ use sepulkit_import::{answered, is_question};
 use sepulkit_store::said::{SaidText, Speaker};
 use serde::{Deserialize, Serialize};
 
-use crate::{prompts, show};
+use crate::{content::with_names, prompts, show};
 
 /// In bytes. Nobody writes more than that. If somebody pastes a whole file into a prompt, its start is
 /// enough.
@@ -70,9 +70,26 @@ pub struct Ear {
     /// Never saved.
     #[serde(skip)]
     heard: Vec<SaidText>,
+    /// See [`Ear::for_prompts`].
+    #[serde(skip)]
+    only_prompts: bool,
 }
 
 impl Ear {
+    /// Hears everything that somebody has told the agent, word for word as it got that. What the agent says by
+    /// itself doesn't count. Turns have the IDs that it knows.
+    pub fn for_prompts() -> Self {
+        Self {
+            only_prompts: true,
+            ..Self::default()
+        }
+    }
+
+    /// What it has heard since the last time.
+    pub fn take(&mut self) -> Vec<SaidText> {
+        mem::take(&mut self.heard)
+    }
+
     pub fn hear(&mut self, entry: &Entry) {
         let at = entry.at;
         match &entry.record {
@@ -82,7 +99,10 @@ impl Ear {
                 extra,
                 ..
             } => {
-                self.turn = prompts::name(*turn, extra);
+                self.turn = match self.only_prompts {
+                    true => turn.to_string(),
+                    false => prompts::name(*turn, extra),
+                };
                 self.asked.clear();
                 let shown = prompts::show(message, extra, None);
                 let who = match shown.origin.kind {
@@ -91,7 +111,12 @@ impl Ear {
                     MessageKind::SystemNotification => return,
                     _ => Speaker::Other,
                 };
-                self.note(at, who, None, &shown.text);
+                let text = match self.only_prompts {
+                    // The model got more than that, such as the content of a file.
+                    true => with_names(&message.parts),
+                    false => shown.text,
+                };
+                self.note(at, who, None, &text);
             }
             Record::Replied {
                 request,
@@ -116,6 +141,9 @@ impl Ear {
     }
 
     fn hear_reply(&mut self, at: Timestamp, request: RequestId, reply: &AssistantMessage) {
+        if self.only_prompts {
+            return;
+        }
         for (index, text) in texts_of(reply) {
             let part = PartId { request, index };
             self.note(at, Speaker::Agent, Some(part.to_string()), &text);
@@ -143,17 +171,20 @@ impl Ear {
     }
 
     fn note(&mut self, at: Timestamp, who: Speaker, part: Option<String>, text: &str) {
-        let text = text.trim();
-        if text.is_empty() {
+        if text.trim().is_empty() {
             return;
         }
+        let (text, longest) = match self.only_prompts {
+            true => (text, text.len()),
+            false => (text.trim(), LONGEST),
+        };
         self.heard.push(SaidText {
             at,
             who,
             branch: None,
             turn: self.turn.clone(),
             part,
-            text: text[..text.floor_char_boundary(LONGEST)].to_owned(),
+            text: text[..text.floor_char_boundary(longest)].to_owned(),
         });
     }
 }
@@ -345,6 +376,33 @@ mod tests {
         ];
         assert_eq!(hear(&mut ear, &answer), expected);
         assert_eq!(ear.open_questions(), []);
+    }
+
+    /// Clients show less than an agent gets, and the search doesn't need all of it either. But whatever its
+    /// conversation has no room for, an agent wants to see as it was.
+    #[test]
+    fn prompts_can_be_heard_word_for_word() {
+        let mut ear = Ear::for_prompts();
+        let extra = json!({ "id": "mine", "message": { "attachments": [] } });
+        let file = format!("    {}", "é".repeat(LONGEST));
+        let go = prompt(1, Author::User, &["Look at this.", &file], extra);
+        let parts = vec![
+            AssistantPart::Text("What should I do with it?".into()),
+            call("ask_user", json!({ "question": "Which one?" })),
+        ];
+        let answer = end(6, CallEnd::Finished, "User responded: Pearl");
+        for entry in [&go, &reply(parts, &[6]), &answer] {
+            ear.hear(entry);
+        }
+        let heard = ear.take();
+        let heard = heard.iter().map(|it| (it.who, &*it.text));
+        let expected = [
+            (Speaker::User, &*format!("Look at this.\n{file}")),
+            (Speaker::Agent, "Which one?"),
+            (Speaker::User, "Pearl"),
+        ];
+        assert!(heard.eq(expected));
+        assert_eq!(ear.turn, Uuid::from_u128(1).to_string());
     }
 
     #[test]

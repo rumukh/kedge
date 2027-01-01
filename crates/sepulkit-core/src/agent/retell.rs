@@ -8,12 +8,15 @@
 //! What the user has [said](super::said) comes first, because nobody else knows it, and because
 //! everything else gets shorter the less room there is. Only if that isn't enough either, the oldest
 //! steps are missing.
+//!
+//! If even the user's words are too much for one request, it takes several. Each one tells the next part, and
+//! begins with the summary of everything before that.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use super::{
     context::{shorten, text_tokens},
-    said::{Said, Statement, is_gap},
+    said::{Item, Said, Sayings, Statement},
     state::tool_calls,
     words,
 };
@@ -58,35 +61,75 @@ fn size(pieces: &[Piece]) -> u64 {
     sizes.sum()
 }
 
-/// Has at most about as many tokens as there's `room`. `summary` is the place of the one that stands
-/// for everything before this stretch, and `against` has the results of calls that the user didn't
-/// allow.
-pub(super) fn retell(
-    history: &[Arc<Message>],
-    against: &[Arc<Message>],
-    summary: Option<usize>,
-    room: u64,
-) -> String {
+/// A conversation, and what has to be known about it.
+#[derive(Clone, Copy)]
+pub(super) struct Story<'a> {
+    pub history: &'a [Arc<Message>],
+    /// The results of the calls that the user didn't allow.
+    pub against: &'a [Arc<Message>],
+    pub sayings: &'a Sayings,
+    /// The place of the summary that stands for everything before this stretch.
+    pub summary: Option<usize>,
+    /// What was told before, if that was only the beginning.
+    pub told: Option<Beginning<'a>>,
+}
+
+/// How a conversation began, in the words of whoever has written a summary of that.
+#[derive(Clone, Copy)]
+pub(super) struct Beginning<'a> {
+    pub summary: &'a str,
+    /// It's about everything before this place in the history.
+    pub until: usize,
+    /// How many requests it took.
+    pub requests: u32,
+}
+
+/// What somebody is told who should write a summary.
+pub(super) struct Told {
+    pub text: String,
+    /// The place in the history where it goes on with the next request. `None` if this is everything.
+    pub until: Option<usize>,
+}
+
+/// So many requests are fine if the user's prompts are as long in there as they should be.
+const A_FEW: u32 = 4;
+/// Nobody waits for more of them than this. Then prompts are missing in the last one, and a note says so.
+const MOST_REQUESTS: u32 = 16;
+/// The user's texts have at least so many bytes each, unless they're shorter. The first of these counts with
+/// which there are only [`A_FEW`] requests.
+const LEAST: [usize; 2] = [1_000, 400];
+
+/// Has at most about as many tokens as there's `room`. Whatever the user has said is in there. If that
+/// doesn't fit next to the rest, this only tells how it began.
+pub(super) fn retell(story: &Story, room: u64) -> Told {
+    let Story {
+        history, summary, ..
+    } = *story;
     let mut told = Vec::new();
-    if let Some(at) = summary
+    // Half of the room is more than enough for a summary. That's in bytes.
+    let longest = usize::try_from(room.saturating_mul(7) / 6).unwrap_or(usize::MAX);
+    let start = story.told.map_or(0, |told| told.until);
+    if let Some(before) = story.told {
+        let text = shorten(before.summary, longest);
+        told.push((start, words::told_summary(&text)));
+    } else if let Some(at) = summary
         && let Some(Message::User(note)) = history.get(at).map(|message| &**message)
     {
-        // Half of the room is more than enough for one. That's in bytes.
-        let longest = usize::try_from(room.saturating_mul(7) / 6).unwrap_or(usize::MAX);
-        let text = shorten(&texts(&note.parts), longest);
-        told.push((at, words::told_note(&text)));
+        told.push((at, words::told_note(&shorten(&texts(&note.parts), longest))));
     }
     let left = room.saturating_sub(size(&told));
+    let until = how_far(story, start, left);
+    let places = start..until.unwrap_or(history.len());
     let least = LONGEST
         .last()
-        .map_or(0, |longest| size(&tell(history, summary, longest)));
-    let said = Said::in_history(history, against, words::told);
+        .map_or(0, |longest| size(&tell(story, places.clone(), longest)));
+    let said = story.said(places.clone());
     let said = said.fit(left.saturating_sub(least.min(left / 2)));
 
     let mut left = left.saturating_sub(said.tokens());
     let mut rest = Vec::new();
     for longest in &LONGEST {
-        rest = tell(history, summary, longest);
+        rest = tell(story, places.clone(), longest);
         if size(&rest) <= left {
             break;
         }
@@ -98,7 +141,7 @@ pub(super) fn retell(
     });
     let missing = rest.len() - newest.count();
     let start = match missing {
-        0 => 0,
+        0 => start,
         _ => rest.get(missing).map_or(usize::MAX, |(at, _)| *at),
     };
     told.extend(tell_said(said, start));
@@ -109,24 +152,76 @@ pub(super) fn retell(
     // Those with the same place stay in this order.
     told.sort_by_key(|(at, _)| *at);
     let texts: Vec<String> = told.into_iter().map(|(_, text)| text).collect();
-    texts.join("\n\n")
+    Told {
+        text: texts.join("\n\n"),
+        until,
+    }
+}
+
+impl Story<'_> {
+    /// What the user has said in this part of it.
+    fn said(&self, places: Range<usize>) -> Said {
+        let said = Said::in_history(self.history, self.against, self.sayings, words::told);
+        said.only(places).without_commands()
+    }
+}
+
+/// Up to which place the user's words fit from `start` on, if each step only gets one line. `None` if that's
+/// all of them.
+fn how_far(story: &Story, start: usize, left: u64) -> Option<usize> {
+    let requests = story.told.map_or(0, |told| told.requests) + 1;
+    if requests >= MOST_REQUESTS {
+        return None;
+    }
+    let places = start..story.history.len();
+    let least = LONGEST.last()?;
+    let steps = tell(story, places.clone(), least).into_iter();
+    let steps = steps.map(|piece| (piece.0, 0, size(std::slice::from_ref(&piece))));
+    let steps: Vec<(usize, u64, u64)> = steps.collect();
+    let said = story.said(places);
+    let mut until = None;
+    for longest in LEAST {
+        let said = said.sizes(longest).map(|(at, size)| (at, size, 0));
+        let mut all: Vec<_> = said.chain(steps.iter().copied()).collect();
+        all.sort_by_key(|(at, ..)| *at);
+        // Where each of the next requests would begin.
+        let mut begins = Vec::new();
+        let (mut said, mut done) = (0, 0);
+        for (at, more_said, more_done) in all {
+            let is_empty = said + done == 0;
+            (said, done) = (said + more_said, done + more_done);
+            if !is_empty && said + done.min(left / 2) > left {
+                begins.push(at);
+                (said, done) = (more_said, more_done);
+            }
+        }
+        until = begins.first().copied();
+        if begins.len() < A_FEW as usize {
+            break;
+        }
+    }
+    until
 }
 
 /// `start` is where everything else starts. What has to be known about the user's words, but was
 /// before that, is told here.
 fn tell_said(said: Said, start: usize) -> Vec<Piece> {
     let mut told = Vec::new();
-    let (statements, after_gap) = said.into_statements();
-    for statement in statements {
+    for item in said.into_items() {
         let Statement {
             at,
             message,
             question,
             stopped,
-        } = statement;
-        if after_gap == Some(at) {
-            told.push((at, words::PROMPTS_MISSING.to_owned()));
-        }
+            ..
+        } = match item {
+            Item::Said(statement) => statement,
+            Item::Missing(gap) => {
+                let note = format!("[{}]", words::told_missing(gap.what.as_ref()));
+                told.push((gap.at, note));
+                continue;
+            }
+        };
         if let Some((_, question)) = question.filter(|(at, _)| *at < start) {
             told.push((at, words::told_note(&words::asked(&question))));
         }
@@ -138,12 +233,16 @@ fn tell_said(said: Said, start: usize) -> Vec<Piece> {
     told
 }
 
-/// Everything except for the summary and what the user has said.
-fn tell(history: &[Arc<Message>], summary: Option<usize>, longest: &Longest) -> Vec<Piece> {
+/// Everything in this part of it, except for the summary and what the user has said.
+fn tell(story: &Story, places: Range<usize>, longest: &Longest) -> Vec<Piece> {
+    let Story {
+        history, summary, ..
+    } = *story;
     let tell = |(at, message): (usize, &Arc<Message>)| {
         let text = match &**message {
             Message::User(note) => {
-                if note.author == Author::User || summary == Some(at) || is_gap(note) {
+                let is_said = note.author == Author::User || story.sayings.is_gap(message);
+                if is_said || summary == Some(at) {
                     return None;
                 }
                 words::told_note(&shorten(&texts(&note.parts), longest.note))
@@ -160,7 +259,9 @@ fn tell(history: &[Arc<Message>], summary: Option<usize>, longest: &Longest) -> 
         };
         Some((at, text))
     };
-    history.iter().enumerate().filter_map(tell).collect()
+    let messages = history.iter().enumerate();
+    let messages = messages.take(places.end).skip(places.start);
+    messages.filter_map(tell).collect()
 }
 
 /// A reply and what came of its calls. The results have the same order, and nothing else says which

@@ -545,6 +545,9 @@ pub struct Stretch {
     /// Which messages of the history are results of calls that the user didn't allow.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub against: Vec<usize>,
+    /// Where the user's words in the history come from. Earlier versions didn't save it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sayings: Vec<Saying>,
     /// Whether the server only has to keep this for a [short time](crate::model::ModelRequest::short_cache).
     /// That stays until the next stretch, because nothing that was written for a short time can be kept for a
     /// long one.
@@ -569,6 +572,7 @@ impl Stretch {
             summary: self.summary,
             summary_at: None,
             against: Vec::new(),
+            sayings: Vec::new(),
             short_cache: self.short_cache,
             carried: Carried::new(self.carried.model.clone()),
         }
@@ -577,6 +581,36 @@ impl Stretch {
 
 fn is_zero(count: &u32) -> bool {
     *count == 0
+}
+
+/// Words of the user in the history of a [`Stretch`]. If some are missing there, a note says so and has the
+/// command that shows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saying {
+    /// The message that has them, or the note.
+    pub place: usize,
+    pub origin: Origin,
+    /// It's a note: these are missing, and so are others after them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<Missing>,
+}
+
+/// Where the user has said something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    /// Counts all that they've said in this conversation, as far as this version knows it. Times don't always
+    /// grow.
+    pub number: u32,
+    pub turn: PromptId,
+    pub at: Timestamp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Missing {
+    /// How many are missing, from the first one to the last one. Between those, there may be others that
+    /// aren't.
+    pub count: u32,
+    pub last: Origin,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -35,6 +35,7 @@ use crate::{
     images::{self, Image},
     link::{Link, NOT_ALL, Result, Sessions, Talk, is_quotable, is_word},
     running,
+    said::{self, Turns},
     screen::{self, Page, Script, Silent, has_user, print},
     transcript::{Input, Progress, Question, Screen, gap, question, show_turn},
     versions::{describe_end, describe_running},
@@ -226,6 +227,36 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                         let output = calls::output(link, &talk, call.as_deref()).await?;
                         show_output(link, &talk, &output, json);
                     }
+                }
+            }
+        }
+        Command::Said { session, turns } => {
+            let own = work::own_session().filter(|_| link.there().is_none());
+            let own = own.map(|own| Talk::new(&own));
+            let only = match &turns {
+                None => session.as_deref().and_then(Turns::read),
+                Some(_) => None,
+            };
+            match (session, own, only) {
+                (None, Some(own), _) => print_prompts(link, &own, None, json).await?,
+                // It could also mean another session.
+                (Some(id), Some(own), Some(turns)) => {
+                    let problem = match print_prompts(link, &own, Some(&turns), json).await {
+                        Ok(()) => return Ok(0),
+                        Err(problem) => problem,
+                    };
+                    let talk = open(link, &id).await;
+                    let talk = talk.map_err(|other| format!("{problem}\n{other}"))?;
+                    print_prompts(link, &talk, None, json).await?;
+                }
+                (session, ..) => {
+                    let talk = open(link, &session.unwrap_or_default()).await?;
+                    let read = |turns: String| {
+                        let problem = format!("\"{turns}\" isn't the end of an ID.");
+                        Turns::read(&turns).ok_or(problem)
+                    };
+                    let turns = turns.map(read).transpose()?;
+                    print_prompts(link, &talk, turns.as_ref(), json).await?;
                 }
             }
         }
@@ -870,6 +901,42 @@ async fn list_calls(link: &mut Link, talk: &Talk, json: bool) -> Result<()> {
         print_json(&all);
     } else if last.is_none() {
         Script.note("No call of this session has ended yet.");
+    }
+    Ok(())
+}
+
+/// What was said in these turns, word for word, or a list of everything.
+async fn print_prompts(
+    link: &mut Link,
+    talk: &Talk,
+    turns: Option<&Turns>,
+    json: bool,
+) -> Result<()> {
+    let (mut all, mut next, mut are_any) = (Vec::new(), None, false);
+    loop {
+        let found = said::page(link, talk, turns, next).await?;
+        are_any |= !found.prompts.is_empty();
+        match turns {
+            _ if json => all.extend(found.prompts),
+            Some(_) => print(&said::whole(&found.prompts)),
+            None => print(&said::list(&found.prompts)),
+        }
+        next = found.next;
+        if next.is_none() {
+            break;
+        }
+    }
+    if let (Some(turns), false) = (turns, are_any) {
+        let (program, session) = (link.program(), calls::in_command(talk));
+        return Err(format!(
+            "This session has no turn \"{turns}\". `{program} said {session}` lists everything that somebody \
+             has said."
+        ));
+    }
+    if json {
+        print_json(&all);
+    } else if !are_any {
+        Script.note("Nobody has told the agent of this session anything yet.");
     }
     Ok(())
 }

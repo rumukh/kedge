@@ -1124,6 +1124,21 @@ pub(crate) fn read_said(
     Ok(entries)
 }
 
+/// See [`Reader::starts_of_turns`](crate::Reader::starts_of_turns).
+pub(crate) fn read_starts(
+    db: &Connection,
+    id_ends_with: &str,
+) -> Result<Option<(i64, i64)>, StoreError> {
+    let mut statement = db.prepare_cached(
+        "SELECT min(first), max(first) FROM turns WHERE substr(id, -length(?1)) = ?1",
+    )?;
+    let starts = statement.query_row([id_ends_with], |row| {
+        let (first, last): (Option<i64>, Option<i64>) = (row.get(0)?, row.get(1)?);
+        Ok(first.zip(last))
+    })?;
+    Ok(starts)
+}
+
 /// Earlier versions didn't have all of them.
 fn has_table(db: &Connection, name: &str) -> rusqlite::Result<bool> {
     db.prepare_cached("SELECT count(*) > 0 FROM sqlite_schema WHERE name = ?1")?

@@ -240,27 +240,7 @@ impl Content {
                 Ok((arguments.into_bytes(), JSON.into()))
             }
             Self::Output { talk, call } => {
-                let mut text = String::new();
-                for part in result(talk, call)?.parts {
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    match part {
-                        Part::Text(part) => text.push_str(&part),
-                        Part::Image { blob, .. } => {
-                            _ = write!(text, "[{}]", Self::Blob(blob).uri());
-                        }
-                        // Programs take the others for images, and so much of an ID is enough for all.
-                        Part::File { ref blob, .. } => {
-                            let what = if part.is_recording() {
-                                "recording"
-                            } else {
-                                "file"
-                            };
-                            _ = write!(text, "[{what} {}]", blob.short());
-                        }
-                    }
-                }
+                let text = with_names(&result(talk, call)?.parts);
                 Ok((text.into_bytes(), TEXT.into()))
             }
             Self::Details { talk, call } => {
@@ -316,6 +296,32 @@ impl Content {
             }
         }
     }
+}
+
+/// All of this as a text. Images and recordings only have their names in there.
+pub fn with_names(parts: &[Part]) -> String {
+    let mut text = String::new();
+    for part in parts {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        match part {
+            Part::Text(part) => text.push_str(part),
+            Part::Image { blob, .. } => {
+                _ = write!(text, "[{}]", Content::Blob(blob.clone()).uri());
+            }
+            // Programs take the others for images, and so much of an ID is enough for all.
+            Part::File { blob, .. } => {
+                let what = if part.is_recording() {
+                    "recording"
+                } else {
+                    "file"
+                };
+                _ = write!(text, "[{what} {}]", blob.short());
+            }
+        }
+    }
+    text
 }
 
 /// The last part of an address.

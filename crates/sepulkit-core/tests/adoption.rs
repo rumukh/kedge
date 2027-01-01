@@ -364,9 +364,14 @@ fn everything_fits_in_the_budget() {
             .iter()
             .partition(|line| line.starts_with("User: Prompt"));
         assert!(prompts.len() > 40, "{}", prompts.len());
-        let gap = "Sepulkit: [Some of the user's prompts are missing here, because there were too many \
-                   of them.]";
-        assert_eq!(notes, [gap]);
+        // A large model has at least the beginning of each one.
+        let there = sent.iter().filter(|line| line.starts_with("User: Prompt"));
+        let missing = format!(" {} others are missing.", 1_000 - there.count());
+        let is_it = match max_input_tokens {
+            1_000_000 => notes.is_empty(),
+            _ => notes.len() == 1 && notes[0].contains(&missing),
+        };
+        assert!(is_it, "{notes:?}{missing}");
         // What's in between only has the titles of the calls.
         let old = "Sepulkit: What the tools of Theirs did next:\n\n- Read a.txt";
         assert!(sent.iter().any(|line| line == old));
@@ -466,7 +471,7 @@ fn old_pastes_leave_the_last_steps_alone() {
         assert!(stretch.size() <= 240_000, "{}", stretch.size());
         let sent = readable(&stretch.history);
         assert!(sent.last().unwrap().len() > 34 * 8_000);
-        let is_shorter = |line: &&String| line.contains("left out to save space");
+        let is_shorter = |line: &&String| line.contains(" left out. To see it: sepulkit said ");
         let shorter = sent.iter().filter(is_shorter);
         assert_eq!(shorter.count(), 2, "only what was pasted");
     }
@@ -545,6 +550,43 @@ fn what_the_user_has_said_keeps_its_meaning() {
         "User: Now chart number 0.",
     ];
     assert_eq!(sent[..old.len()], old, "\n{}", sent[..old.len()].join("\n"));
+
+    // An agent can look up what's missing later. For that, all of it has to know its turn, also an answer.
+    let (mut said, mut turn) = (Vec::new(), None);
+    for record in &recording.records {
+        match record {
+            Record::TurnStarted {
+                turn: this,
+                message,
+                ..
+            } => {
+                turn = Some(*this);
+                said.push((message.parts.clone(), *this));
+            }
+            Record::CallEnded(ended) => {
+                if let [Part::Text(text)] = &*ended.parts
+                    && let Some(answer) = text.strip_prefix("Answer: ")
+                {
+                    said.push((vec![Part::Text(answer.into())], turn.unwrap()));
+                }
+            }
+            _ => {}
+        }
+    }
+    let of_user = stretch.history.iter().enumerate();
+    let of_user = of_user.filter_map(|(place, message)| match &**message {
+        Message::User(message) if message.author == Author::User => Some((place, &message.parts)),
+        _ => None,
+    });
+    let of_user: Vec<_> = of_user.collect();
+    assert_eq!(of_user.len(), stretch.sayings.len());
+    for ((place, parts), saying) in of_user.iter().zip(&stretch.sayings) {
+        assert_eq!(*place, saying.place);
+        let is_it = said.contains(&((*parts).clone(), saying.origin.turn));
+        assert!(is_it, "{parts:?} is from another turn");
+    }
+    let numbers = stretch.sayings.iter().map(|saying| saying.origin.number);
+    assert!(numbers.is_sorted());
 
     // In the part that's still there, everything is in its place.
     let start = |line: &String| line.chars().take(60).collect::<String>();

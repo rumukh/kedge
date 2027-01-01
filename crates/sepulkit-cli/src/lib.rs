@@ -27,6 +27,7 @@ mod install;
 mod link;
 mod once;
 mod running;
+mod said;
 mod saved;
 mod screen;
 mod service;

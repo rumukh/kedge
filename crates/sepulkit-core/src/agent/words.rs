@@ -2,19 +2,22 @@
 //!
 //! What was already sent is saved word for word and stays as it was. So changing a text is safe, except
 //! for those that [`said`](super::said) looks for: [`NOT_ALLOWED`], [`NOT_ANSWERED`], [`STOPPED`],
-//! [`ASKED`], [`PROMPTS_MISSING`] and [`AUTOMATION`]. It wouldn't recognise the old ones any more, and
-//! then the next fresh stretch wouldn't have what they say. What [`instead_of`] says and [`REJECTED`] aren't
-//! saved either. With other words, every open conversation that has them costs the full price once more.
+//! [`ASKED`], [`PROMPTS_MISSING`], [`SOME_MISSING`] and [`AUTOMATION`]. It wouldn't recognise the old ones any
+//! more, and then the next fresh stretch wouldn't have what they say. What [`instead_of`] says and
+//! [`REJECTED`] aren't saved either. With other words, every open conversation that has them costs the full
+//! price once more.
 
-use std::{path::Path, time::Duration};
+use std::{ops::Range, path::Path, time::Duration};
 
 use super::{
     context::{Others, shorten},
     input::Stopped,
+    record::Saying,
     state::InBackground,
 };
 use crate::{
     blob::BlobId,
+    id::PromptId,
     message::{AssistantMessage, AssistantPart, Author, Part, ToolCall, UserMessage},
     time::length,
     tool::Background,
@@ -244,22 +247,22 @@ pub(super) fn objection(result: &str) -> Option<&str> {
     result.strip_prefix(NOT_ALLOWED)
 }
 
-/// The same as a prompt.
-pub(super) fn said_against(call: Option<&ToolCall>, result: &str) -> Option<String> {
-    let said = objection(result)?;
-    let call = call.map_or("something".into(), describe);
-    Some(format!(
-        "When you wanted to call {call}, I didn't allow it: {said}"
-    ))
+/// The same as a prompt. If it has to get shorter, its end goes first, so the user's own words are at the start.
+/// What follows is short enough to stay whole.
+pub(super) fn said_against(call: Option<&ToolCall>, result: &str) -> Option<[String; 2]> {
+    let said = objection(result).filter(|said| !said.trim().is_empty())?;
+    let call = call.map_or("something".into(), |call| describe(call, 80));
+    let about = format!("(I said that when I didn't allow you to call {call}.)");
+    Some([said.into(), about])
 }
 
 /// The question that a call was, for a user who has written something new instead of an answer.
 pub(super) fn may_i(call: &ToolCall) -> String {
-    format!("May I call {}?", describe(call))
+    format!("May I call {}?", describe(call, 200))
 }
 
-fn describe(call: &ToolCall) -> String {
-    format!("`{}` with {}", call.name, shorten(&call.arguments, 200))
+fn describe(call: &ToolCall, longest: usize) -> String {
+    format!("`{}` with {}", call.name, shorten(&call.arguments, longest))
 }
 
 pub(super) fn broken_arguments(problem: &str) -> String {
@@ -453,13 +456,43 @@ pub(super) fn output_cleared(bytes: usize, others: Others, id: Option<&str>) -> 
 /// The command with which an agent finds what a call has returned.
 const OUTPUT: &str = "sepulkit output";
 
-/// In the middle of a text. `id` is the call that has returned it.
-pub(super) fn left_out(bytes: usize, id: Option<&str>) -> String {
+/// The same with the ID of the call, or its end.
+pub(super) fn get_output(call: &str) -> String {
+    format!("{OUTPUT} {call}")
+}
+
+/// The command with which an agent finds what the user has said in a turn, or in all of them from one to another.
+/// Among thousands of turns, no two have the same end in practice.
+pub(super) fn get_said(from: PromptId, to: PromptId) -> String {
+    let end = |turn: PromptId| turn.to_string().split_off(36 - 8);
+    match from == to {
+        true => format!("sepulkit said {}", end(from)),
+        false => format!("sepulkit said {}..{}", end(from), end(to)),
+    }
+}
+
+/// In the middle of a text. `command` shows all of it.
+pub(super) fn left_out(bytes: usize, command: Option<&str>) -> String {
     let size = size(bytes);
-    match id {
-        Some(id) => format!("\n[… {size} left out. To see it: {OUTPUT} {id} …]\n"),
+    match command {
+        Some(command) => format!("\n[… {size} left out. To see it: {command} …]\n"),
         None => format!("\n[… {size} left out to save space …]\n"),
     }
+}
+
+/// Finds such a note in a text, and says how many bytes were left out there. That's only as exact as the note is.
+pub(super) fn find_left_out(text: &str) -> Option<(Range<usize>, usize)> {
+    let start = text.find("\n[… ")?;
+    let (note, _) = text[start..].split_once(" …]\n")?;
+    let (size, _) = note["\n[… ".len()..].split_once(" left out")?;
+    let (number, unit) = size.split_once(' ')?;
+    let unit = match unit {
+        "bytes" => 1,
+        "KB" => 1_000,
+        _ => return None,
+    };
+    let bytes = number.parse::<usize>().ok()?.checked_mul(unit)?;
+    Some((start..start + note.len() + " …]\n".len(), bytes))
 }
 
 fn size(bytes: usize) -> String {
@@ -469,9 +502,55 @@ fn size(bytes: usize) -> String {
     }
 }
 
-/// In the place of prompts in the middle of a very long conversation.
-pub(super) const PROMPTS_MISSING: &str =
+/// In the place of the first prompt that's missing in a very long conversation. `None` is for those that an earlier
+/// version has left out.
+///
+/// There's only one such note, because a short prompt needs less room than it does. And a prompt that's still there
+/// can be older than others that aren't, so the note says that.
+pub(super) fn prompts_missing(gap: Option<&Saying>) -> String {
+    let Some((first, missing)) = gap.and_then(|gap| Some((gap.origin, gap.missing?))) else {
+        return SOME_MISSING.into();
+    };
+    let what = told_missing(gap);
+    let command = get_said(first.turn, missing.last.turn);
+    let them = match missing.count {
+        1 => "it",
+        _ => "everything that the user has said in that time",
+    };
+    format!("[{what} To see {them}, run `{command}` in your shell.]")
+}
+
+/// The same for somebody who can't look.
+pub(super) fn told_missing(gap: Option<&Saying>) -> String {
+    let Some((first, missing)) = gap.and_then(|gap| Some((gap.origin, gap.missing?))) else {
+        return PROMPTS_MISSING.trim_matches(['[', ']']).into();
+    };
+    let (from, to) = (first.at.minute(), missing.last.at.minute());
+    match missing.count {
+        1 => format!("Before the user's next prompt, one is missing. It's from {from} UTC."),
+        count => format!(
+            "Before the user's next prompts and between them, {count} others are missing. They're from {from} to \
+             {to} UTC."
+        ),
+    }
+}
+
+/// What earlier versions have said in that place. They didn't know more.
+const PROMPTS_MISSING: &str =
     "[Some of the user's prompts are missing here, because there were too many of them.]";
+
+const SOME_MISSING: &str = "[Some of the user's prompts are missing here, because there were too many of them. To \
+     read everything that they've said, run `sepulkit said` in your shell.]";
+
+/// Whether this says that prompts are missing. Which ones they are is only known if it was saved, too, and earlier
+/// versions don't do that.
+pub(super) fn says_some_are_missing(note: &UserMessage) -> bool {
+    let is_it = |text: &str| {
+        [PROMPTS_MISSING, SOME_MISSING].contains(&text)
+            || text.starts_with("[Before the user's next prompt")
+    };
+    note.author == Author::Sepulkit && matches!(&note.parts[..], [Part::Text(text)] if is_it(text))
+}
 
 /// The question follows, or whatever the agent had said last.
 const ASKED: &str = "Before the user's next prompt, you had asked:\n";
@@ -507,12 +586,33 @@ messages.
 
 Leave out what can easily be looked up again, such as the content of files.";
 
-/// For a model that hasn't got the conversation itself.
-pub(super) fn summarise_told(told: &str) -> String {
+/// For a model that hasn't got the conversation itself. If that's too long for one request, there may be another
+/// one before this, and after it.
+pub(super) fn summarise_told(told: &str, has_before: bool, has_more: bool) -> String {
+    let what = match (has_before, has_more) {
+        (false, false) => "This is what has happened in this conversation so far.",
+        (false, true) => {
+            "This is how this conversation began. It's too long to tell you all of it at once, so you'll get the \
+             rest after your summary of this."
+        }
+        (true, true) => {
+            "This is the next part of this conversation. It begins with your summary of everything before it, and \
+             your new one replaces that. You'll get the rest after it."
+        }
+        (true, false) => {
+            "This is the last part of this conversation. It begins with your summary of everything before it, and \
+             your new one replaces that."
+        }
+    };
     format!(
-        "This is what has happened in this conversation so far. Long texts are cut, and most outputs \
-         are missing.\n\n<conversation>\n{told}\n</conversation>\n\n{SUMMARISE}"
+        "{what} Long texts are cut, and most outputs are missing.\n\n<conversation>\n{told}\n\
+         </conversation>\n\n{SUMMARISE}"
     )
+}
+
+/// See [`summarise_told`].
+pub(super) fn told_summary(text: &str) -> String {
+    format!("Your summary of everything before this:\n{text}")
 }
 
 pub(super) fn told_prompt(text: &str) -> String {
@@ -714,3 +814,38 @@ pub(super) fn gave_up_repeating(tool: &str, calls: u32) -> String {
 /// For the user.
 pub(super) const GAVE_UP_CUT_OFF: &str =
     "The model's replies ended too early several times in a row.";
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::{
+        agent::record::{Missing, Origin},
+        time::Timestamp,
+    };
+
+    /// If somebody goes back to an earlier version for a while, it keeps this note, but not where those prompts
+    /// come from.
+    #[test]
+    fn a_note_about_missing_prompts_is_known_by_its_words() {
+        let origin = |number: u32| Origin {
+            number,
+            turn: PromptId(Uuid::from_u128(number.into())),
+            at: Timestamp(0),
+        };
+        let gap = |count| Saying {
+            place: 0,
+            origin: origin(1),
+            missing: Some(Missing {
+                count,
+                last: origin(count),
+            }),
+        };
+        for gap in [None, Some(gap(1)), Some(gap(2))] {
+            let text = prompts_missing(gap.as_ref());
+            assert!(says_some_are_missing(&note(text.clone())), "{text}");
+        }
+        assert!(!says_some_are_missing(&note(asked("Which one?"))));
+    }
+}

@@ -1297,7 +1297,7 @@ impl<D: Disk> World<D> {
         }
         let decision = match self.rng.below(10) {
             0..3 => Decision::Deny {
-                message: self.rng.percent(50).then(|| "Don't.".into()),
+                message: self.rng.percent(50).then(|| format!("Don't do {call}.")),
             },
             _ => Decision::Approve,
         };
@@ -1417,7 +1417,10 @@ impl<D: Disk> World<D> {
                             _ => Author::User,
                         },
                         parts: {
-                            let mut parts = vec![Part::Text(format!("Prompt {number}, please."))];
+                            // Some people have more to say.
+                            let more = " Or else.".repeat([0, 0, 30, 0, 60][number % 5]);
+                            let text = format!("Prompt {number}, please.{more}");
+                            let mut parts = vec![Part::Text(text)];
                             // For known models, that's too much.
                             if !self.model.kinds.are_known && self.rng.percent(10) {
                                 parts.push(fakes::some_file(&mut self.rng));
@@ -1445,7 +1448,10 @@ impl<D: Disk> World<D> {
                 prompt.message.parts = vec![Part::Text(format!("Prompt changed by {number}."))];
                 match self.rng.below(10) {
                     0..5 => prompt.delivery = Delivery::Steer,
-                    5 => prompt.delivery = Delivery::Note,
+                    5 => {
+                        prompt.message.author = Author::Sepulkit;
+                        prompt.delivery = Delivery::Note;
+                    }
                     _ => {}
                 }
                 Input::Prompt(prompt)

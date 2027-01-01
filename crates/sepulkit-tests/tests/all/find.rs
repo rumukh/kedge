@@ -386,14 +386,14 @@ async fn nobody_gets_the_words_of_another_session_after_a_damage() {
     drop(blocked);
 }
 
-fn as_agent(rig: &Rig, session: &str, arguments: &[&str]) -> cli::Done {
+pub fn as_agent(rig: &Rig, session: &str, arguments: &[&str]) -> cli::Done {
     let mut command = rig.sepulkit(arguments);
     command.env(AGENT_MARK, "1").env(SESSION_MARK, session);
     end(start(&mut command))
 }
 
 /// The last 8 characters.
-fn short(id: &str) -> &str {
+pub fn short(id: &str) -> &str {
     &id[id.len() - 8..]
 }
 

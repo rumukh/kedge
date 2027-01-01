@@ -15,6 +15,7 @@
 //! | [`FIND_TEXT`] | What was said in all conversations. AHP only has the list of sessions, and a client would have to load all of them |
 //! | [`ADD_FILE`] | A file from the client's device for the agent. With AHP's `resourceWrite`, a client would have to know a good place for it |
 //! | [`FIND_CALLS`] | A chat only has the calls of the turns that a client has loaded. This finds each one in a session, also by the end of its ID |
+//! | [`FIND_PROMPTS`] | A chat only has the turns that a client has loaded, and prompts as people see them. This has them word for word, also by the ends of their IDs |
 //! | [`READ_IMAGE`] | An image in the size that a client needs. `resourceRead` always has all of it, and a screenshot can take seconds on a slow line |
 //! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
 //! | [`ALLOW_ALL`] | AHP only knows an answer to each single question, not that a session needn't ask any |
@@ -378,6 +379,51 @@ pub struct FoundCall {
     pub ended_at: String,
     /// `resourceRead` has everything that the agent got to see of it.
     pub output: Uri,
+}
+
+/// A request with [`FindPrompts`], answered with [`FoundPrompts`]. It's for everything that somebody has told
+/// the agent of a chat, word for word as it got that: prompts, and what the user has said to a call.
+///
+/// If there's no room for all of it in a conversation, its agent only sees how the IDs of these turns end.
+pub const FIND_PROMPTS: &str = "x-sepulkit/findPrompts";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindPrompts {
+    /// The chat.
+    pub channel: Uri,
+    /// How the ID of a turn ends. What was said before that isn't meant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<String>,
+    /// The same for a turn after which nothing is meant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundPrompts {
+    /// The oldest ones first. If there's no such turn, there are none.
+    pub prompts: Vec<FoundPrompt>,
+    /// If these aren't all, the ID of the turn with which it goes on. For the rest, ask again with it in
+    /// `first`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundPrompt {
+    /// The ID of its turn, as the agent knows it. Clients may have another one for it.
+    pub turn: String,
+    pub at: String,
+    /// It's from the agent if it's a question to the user. Their answer follows.
+    pub by: SaidBy,
+    /// The ID of the call, if it was said to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
+    /// Images and recordings only have their names in there.
+    pub text: String,
 }
 
 /// A request with [`ReadImage`], answered with [`SmallerImage`]. It's for images of conversations, and

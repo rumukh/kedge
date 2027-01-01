@@ -22,6 +22,27 @@ impl Timestamp {
     pub fn since(self, earlier: Timestamp) -> Duration {
         Duration::from_millis(self.0.saturating_sub(earlier.0))
     }
+
+    /// The day and the minute in UTC, as in `2026-12-03 14:02`.
+    pub fn minute(self) -> String {
+        let minutes = self.0 / 60_000;
+        let (days, minutes) = (minutes / 1_440, minutes % 1_440);
+        // A year begins in March here, so that its last day is the one that isn't always there. Then each period of
+        // 400 years has the same days.
+        let days = days + 719_468;
+        let (period, day) = (days / 146_097, days % 146_097);
+        let year = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365;
+        let day = day - (365 * year + year / 4 - year / 100);
+        let month = (5 * day + 2) / 153;
+        let day = day - (153 * month + 2) / 5 + 1;
+        let (year, month) = match month {
+            0..10 => (year, month + 3),
+            _ => (year + 1, month - 9),
+        };
+        let year = year + 400 * period;
+        let (hour, minute) = (minutes / 60, minutes % 60);
+        format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02}")
+    }
 }
 
 /// How long something is, for people and for models: `2.7 s`, `2:36 min` or `1:02:10 h`.
@@ -57,6 +78,23 @@ impl Add<Duration> for Timestamp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_minute_has_its_day() {
+        for (seconds, expected) in [
+            (0, "1970-01-01 00:00"),
+            (951_782_399, "2000-02-28 23:59"),
+            (951_782_400, "2000-02-29 00:00"),
+            (951_868_800, "2000-03-01 00:00"),
+            (1_796_306_579, "2026-12-03 14:02"),
+            (1_798_761_599, "2026-12-31 23:59"),
+            (1_798_761_600, "2027-01-01 00:00"),
+            (4_107_542_400, "2100-03-01 00:00"),
+        ] {
+            let time = Timestamp(seconds * 1_000 + 999);
+            assert_eq!(time.minute(), expected, "{seconds}");
+        }
+    }
 
     #[test]
     fn a_length_is_easy_to_read() {
