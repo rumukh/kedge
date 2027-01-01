@@ -354,9 +354,15 @@ impl Shell {
 pub fn variables(own_programs: &OwnPrograms) -> Variables {
     let mut variables = Variables::own();
     own_programs.add_to(&mut variables);
-    // Git would wait for a password that nobody can type.
-    if variables.get("GIT_TERMINAL_PROMPT").is_none() {
-        variables.set("GIT_TERMINAL_PROMPT", "0");
+    for (name, value) in [
+        // Git would wait for a password that nobody can type.
+        ("GIT_TERMINAL_PROMPT", "0"),
+        // Some programs look at this. They print less then, and no colours.
+        ("AI_AGENT", "sepulkit"),
+    ] {
+        if variables.get(name).is_none() {
+            variables.set(name, value);
+        }
     }
     variables
 }
