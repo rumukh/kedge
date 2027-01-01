@@ -104,6 +104,11 @@ jobs:
         run: >-
           cargo test --workspace --locked --no-run ${{ matrix.part == 'app' && '--test all --test desktop --test engine' || '' }}
           --message-format=json-render-diagnostics > "$RUNNER_TEMP/tests.json"
+      # If a test fails on `main`, there would be no new cache, and all branches would compile everything until the next
+      # run there. From here on, it's complete, so it gets saved whatever the tests say.
+      - name: Save the cache in any case
+        shell: bash
+        run: echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
       # With SEPULKIT_WINDOWS, the desktop app may open its window, see crates/sepulkit-tests/tests/desktop.rs. Linux
       # has no screen here, and without a window manager, no window would ever get the focus.
       - name: Run them

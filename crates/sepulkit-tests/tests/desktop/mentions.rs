@@ -1,11 +1,8 @@
 //! Finding what was said in all conversations, below the sessions that have it in their title.
 
-use std::{
-    fs,
-    time::{Duration, Instant},
-};
+use std::{fs, time::Duration};
 
-use gpui_kit::App;
+use gpui_kit::{App, Window, test::TestWindowExt as _};
 use sepulkit_desktop::view::{frame::Frame, pane::Pane};
 use sepulkit_tests::script::{prompt, say};
 use serde_json::json;
@@ -108,34 +105,25 @@ pub fn play_with_copilot() {
 }
 
 /// What's in the list besides titles, as a screen reader says it.
-fn said(app: &mut Driver) -> Vec<String> {
-    let count = app.frame_now(|frame, cx| frame.list().read(cx).count());
-    let mut said = Vec::new();
-    for index in 0..count {
-        for kind in ["note", "place"] {
-            if app.is_there((kind, index)) {
-                said.push(app.label((kind, index)));
-            }
-        }
-    }
-    said
+fn said(count: usize, window: &Window) -> Vec<String> {
+    let places = (0..count).flat_map(|index| ["note", "place"].map(|kind| (kind, index)));
+    let found = places.filter_map(|place| window.try_find(place));
+    let labels = found.map(|it| it.label().expect("it has a label").to_owned());
+    labels.collect()
 }
 
 async fn until_said(app: &mut Driver, expected: &[&str]) {
-    let start = Instant::now();
-    loop {
-        let found = said(app);
+    let list = app.frame_now(|frame, _| frame.list().clone());
+    app.until_drawn(|window, cx| {
+        let found = said(list.read(cx).count(), window);
         // How much there's around the words depends on how wide the list is.
         let is_it = |(found, expected): (&String, &&str)| found.contains(expected);
-        if found.len() == expected.len() && found.iter().zip(expected).all(is_it) {
-            return;
+        match found.len() == expected.len() && found.iter().zip(expected).all(is_it) {
+            true => Ok(()),
+            false => Err(format!("{expected:?}: {found:?}")),
         }
-        if start.elapsed() > app.patience {
-            app.picture("failed");
-            panic!("{expected:?}: {found:?}");
-        }
-        app.wait(Duration::from_millis(5)).await;
-    }
+    })
+    .await;
 }
 
 /// Waits until the conversation shows this line, and the words in it are marked.
@@ -184,7 +172,6 @@ async fn find_a_pearl(app: &mut Driver) {
 
     // Ctrl+F knows what it's about.
     app.press("ctrl-f");
-    app.until_there("found").await;
     app.until_label("found", "1 of 1").await;
     app.press("escape");
     app.until_gone("found").await;
@@ -199,7 +186,7 @@ async fn find_a_pearl(app: &mut Driver) {
     until_said(app, &[]).await;
     app.press("escape");
     app.until_there(("head", 0_usize)).await;
-    assert_eq!(said(app), [""; 0]);
+    until_said(app, &[]).await;
 }
 
 /// Nobody has ever opened these. They get imported for it.

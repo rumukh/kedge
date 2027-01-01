@@ -2,7 +2,6 @@
 
 use std::{fs, path::Path};
 
-use gpui_kit::Window;
 use sepulkit_link::files;
 
 use super::*;
@@ -97,14 +96,14 @@ async fn until_deleted(app: &mut Driver) {
 /// Waits until the user has to choose a folder, or until they don't any more. The page for a new session may be behind
 /// that, and has the same fields.
 async fn until_chooses(app: &mut Driver, chooses: bool) {
-    let is_asked = |window: &mut Window, cx: &mut App| {
-        window.render_frame(cx);
+    app.until_drawn(|window, _| {
         let question = window.try_find_by_label("Where should the agent work now?");
-        question.is_some()
-    };
-    while app.window(is_asked) != chooses {
-        app.wait(Duration::from_millis(5)).await;
-    }
+        match question.is_some() == chooses {
+            true => Ok(()),
+            false => Err(format!("the question for a folder: not {chooses}")),
+        }
+    })
+    .await;
     app.wait(MOVE).await;
 }
 

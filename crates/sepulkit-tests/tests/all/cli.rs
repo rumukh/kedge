@@ -61,18 +61,24 @@ pub fn json(rig: &Rig, arguments: &[&str]) -> Value {
     serde_json::from_str(&out).unwrap()
 }
 
-/// Writes these lines into the standard input.
-fn start_talk(rig: &Rig, arguments: &[&str], lines: &[&str]) -> Child {
+/// It reads from the standard input, and goes on for as long as that's open.
+fn start_talk(rig: &Rig, arguments: &[&str]) -> (Child, ChildStdin) {
     let mut child = start(rig.sepulkit(arguments).stdin(Stdio::piped()));
-    let mut input = child.stdin.take().unwrap();
+    let input = child.stdin.take().unwrap();
+    (child, input)
+}
+
+fn write_lines(mut input: &ChildStdin, lines: &[&str]) {
     for line in lines {
         input.write_all(format!("{line}\n").as_bytes()).unwrap();
     }
-    child
 }
 
 pub fn talk(rig: &Rig, arguments: &[&str], lines: &[&str]) -> Done {
-    end(start_talk(rig, arguments, lines))
+    let (client, input) = start_talk(rig, arguments);
+    write_lines(&input, lines);
+    drop(input);
+    end(client)
 }
 
 /// Sends these prompts one after another.
@@ -1332,6 +1338,7 @@ fn a_talk_can_do_everything() {
     rig.hold("x");
     let run = [call("run", json!({ "id": "x" })), say("Done running.")];
     let run = one_line("Run", &run);
+    let (client, input) = start_talk(&rig, &["open", &session]);
     let lines = [
         "/help",
         "/nonsense",
@@ -1342,6 +1349,11 @@ fn a_talk_can_do_everything() {
         "y",
         "/wait",
         &run,
+    ];
+    write_lines(&input, &lines);
+    // Before that, the agent would get "Faster" at once, because it hasn't started anything yet.
+    wait_until("the command", || rig.ledger().contains_key("x"));
+    let lines = [
         "/queue Later",
         "/queue Never",
         "Faster",
@@ -1359,7 +1371,8 @@ fn a_talk_can_do_everything() {
         "/stop",
         "/resume",
     ];
-    let client = start_talk(&rig, &["open", &session], &lines);
+    write_lines(&input, &lines);
+    drop(input);
     let queue = || fine(&rig, &["queue", &session]);
     wait_until("the queue", || queue() == "1. Faster (steers)\n2. Later\n");
     rig.release("x");

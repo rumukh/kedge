@@ -49,6 +49,9 @@ pub const FORGET: &str = "SEPULKIT_TEST_FORGET";
 /// The same for something that the agent waits for, until the agent has to look at it.
 pub const SILENCE: &str = "SEPULKIT_TEST_SILENCE";
 
+/// How many milliseconds a call waits for a server that doesn't say when it's ready.
+pub const FIRST_LOOK: &str = "SEPULKIT_TEST_FIRST_LOOK";
+
 /// How often an agent asks once more if it can't reach the model.
 pub const RETRIES: &str = "SEPULKIT_TEST_RETRIES";
 

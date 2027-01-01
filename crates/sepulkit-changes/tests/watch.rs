@@ -33,7 +33,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
-/// A look at the files may take 150 s until it's given up. On a busy computer, something else comes on top of that.
+/// A look at the files may take 150 s until it's given up. And it lets everybody else go first, so on a busy computer,
+/// something comes on top of that.
 const PATIENCE: Duration = Duration::from_secs(200);
 
 /// Nobody needs large content here.

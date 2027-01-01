@@ -23,7 +23,9 @@ use gpui_kit::{
         notification::Notification,
         scroll::ScrollableElement as _,
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 use jiff::{Timestamp, Zoned};
 use sepulkit_link::{
@@ -745,9 +747,15 @@ impl AutomationsPage {
         }
         let all: [_; BUTTONS] = [Some(first), turn, Some(What::Change), Some(What::Remove)];
         let all = all.into_iter().zip(places);
+        let is_busy = self.busy.contains_key(key);
         let all = all.filter_map(|(what, place)| {
             let what = what?;
-            Some(self.button(key, about, what, what == main, place, cx))
+            let button = self.button(key, about, what, what == main, place, cx);
+            // A question only gives the keys back to its button a moment after it has closed. While the host is still
+            // busy with the answer, the button is locked, and then it takes no keys. So this does it instead.
+            let stands_in = is_busy && !place.is_focused(window);
+            let around = div().when(stands_in, |it| it.track_focus(place));
+            Some(around.child(button))
         });
         let all: Vec<_> = all.collect();
         let buttons = div()
