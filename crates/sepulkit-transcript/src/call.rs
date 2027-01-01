@@ -8,7 +8,7 @@ use ahp_types::state::{
 use jiff::Timestamp;
 use sepulkit_highlight::{Kind, Language, Span};
 use sepulkit_link::{
-    extension::{self, CallEnding, CallExtra, ShownPicture},
+    extension::{self, CallEnding, CallExtra, ShownPicture, ThrownAway},
     extensions::PrivilegeKind,
 };
 use sepulkit_text::tricks;
@@ -105,8 +105,9 @@ pub struct Call {
     pub title: String,
     /// The rest of the title, from this place on, is code.
     pub code: Option<usize>,
-    /// Why it isn't just done, in a few words.
+    /// Why it isn't just done, in a few words, and what has become of files that it has thrown away.
     pub note: String,
+    pub thrown_away: ThrownAway,
     /// In milliseconds.
     pub took: Option<i64>,
     /// It publishes an extension, and that wants to be allowed something.
@@ -223,6 +224,7 @@ impl Call {
             title: String::new(),
             code: None,
             note: String::new(),
+            thrown_away: ThrownAway::default(),
             took: extra.duration,
             view: None,
             images: None,
@@ -234,7 +236,14 @@ impl Call {
         if call.tool == Tool::Command && call.title.starts_with("Run ") {
             call.code = Some("Run ".len());
         }
+        if let ToolCallState::Completed(done) = &call.state {
+            call.thrown_away = ThrownAway::of(done.structured_content.as_ref());
+        }
         call.note = call.find_note();
+        for more in call.thrown_away.describe() {
+            let end = if call.note.is_empty() { "" } else { ". " };
+            call.note += &format!("{end}{}", safe::joined(&more, LONGEST_PROBLEM));
+        }
         call.images = shown(&extra.pictures).or_else(|| call.find_images());
         call
     }

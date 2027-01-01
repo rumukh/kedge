@@ -909,17 +909,17 @@ fn the_model_knows_what_has_happened() {
         Message::ToolResult(result) => panic!("{result:?}"),
     });
     let history: Vec<String> = history.collect();
-    // `show_parts` leaves out the last letters.
-    let cleared = format!(
-        "[An old image was cleared. To see it: sepulkit image {}",
-        &blob(b"screenshot").0[..7]
-    );
-    let prompt = format!(
-        "Look at this./Please./Attached: C:\\work\\a.txt {cleared} Attached: C:\\work\\gone.png \
-         [An image was here, but Copilot hasn't kept it.]"
-    );
+    let way_back = format!("run `sepulkit image {}`", &blob(b"screenshot").0[..8]);
+    let Message::User(first) = &*request.history[0] else {
+        panic!("{:?}", request.history[0]);
+    };
+    let has_way_back = |part: &Part| matches!(part, Part::Text(text) if text.contains(&way_back));
+    assert!(first.parts.iter().any(has_way_back), "{first:?}");
+    // `show_parts` leaves out the end of each text.
     let expected = [
-        &*prompt,
+        "Look at this./Please./Attached: C:\\work\\a.txt \
+         [You saw an image here. To see it again, run `sepulkit image \
+         Attached: C:\\work\\gone.png [An image was here, but Copilot hasn't kept it.]",
         "Now the other one.",
         "Faster!",
         "Sepulkit: The user stopped you here. Don't go on with this unless they",

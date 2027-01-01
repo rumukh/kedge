@@ -22,6 +22,7 @@ flate2.workspace = true
 html5gum.workspace = true
 jiff.workspace = true
 sepulkit-link.workspace = true
+sepulkit-saved.workspace = true
 sepulkit-supervisor.workspace = true
 sepulkit-text.workspace = true
 # The same features as in `sepulkit-models`, so that it isn't built twice.
@@ -40,6 +41,7 @@ uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process", "termios"] }
+sepulkit-contain.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

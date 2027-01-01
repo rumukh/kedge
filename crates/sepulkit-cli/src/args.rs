@@ -90,6 +90,7 @@ impl Arguments {
                     | Command::Service { .. }
                     | Command::Handover(_)
                     | Command::Install(_)
+                    | Command::Saved { .. }
                     | Command::Uninstall(_)
             )
         );
@@ -124,11 +125,24 @@ Look something up on the web:
   sepulkit web https://doc.rust-lang.org/stable/releases.html
   This prints a page as Markdown. All of it, so for a long one, add `| rg -C 5 'WORD'`.
 
+Use a page or an app in a real browser, above all what you've just built:
+  sepulkit browser
+  This prints a short guide. You click and type there, and take pictures. Nothing else shows what a
+  user would see.
+
 See again what one of your calls has returned, also if it isn't in your conversation any more:
   sepulkit output                   lists your calls and their IDs, one per line, the latest first
   sepulkit output | rg 'npm test'   lists only those with this in their title
   sepulkit output 2b68b7            prints what this one has returned, as it was then
-  sepulkit image 5c3c1f0a           saves this image, and prints where. Then read that file
+  sepulkit image 5c3c1f0a           saves an image, and prints where. Then read that file. This is
+                                    the ID of the image, or of the call that has returned it
+
+Get back what a command has deleted or replaced. If it says that Sepulkit has saved something, you can
+have that for 14 days, also in later sessions:
+  sepulkit saved                    lists what was saved: an ID for each command
+  sepulkit saved 2b68b7             lists the files that this one has thrown away
+  sepulkit saved --restore 2b68b7   puts them back. What's there now is saved before that
+  sepulkit saved --restore 2b68b7 src/main.rs   only puts back this one. It can also be a folder
 
 See what has changed since the last prompt, by you or by others, and what was checked after that:
   sepulkit changes                  lists the files, and how each test, lint and build has ended
@@ -308,7 +322,8 @@ pub enum Command {
     /// Save an image of a session as a file, and print where it is.
     ///
     /// Agents can use this for an image that isn't in their conversation any more. `sepulkit image ID` is
-    /// enough for one of their own session, and it's saved in the folder for temporary files.
+    /// enough for one of their own session, with the ID of the image or of the call that has returned it.
+    /// It's saved in the folder for temporary files.
     Image {
         #[arg(help = session_help!("Not needed for an agent's own session. "))]
         session: String,
@@ -361,6 +376,23 @@ pub enum Command {
         /// Wait until the one with this ID has ended, and print how, with the end of its output.
         #[arg(long, value_name = "ID")]
         wait: Option<String>,
+    },
+    /// List what agents have thrown away, or get it back.
+    ///
+    /// Before a command of an agent deletes or replaces files that nobody could get back otherwise,
+    /// Sepulkit saves them. They're there for 14 days. What git has in a commit isn't saved, and neither is
+    /// what a build makes again.
+    Saved {
+        /// The ID of a command, or its end. Then this lists its files. With `--restore`, these are the
+        /// files or folders that you want back, if you don't want all of them.
+        what: Vec<String>,
+        /// Put back what the command with this ID has thrown away. What's there now is saved before
+        /// that, so you can also have that again.
+        #[arg(long, value_name = "ID", conflicts_with = "delete")]
+        restore: Option<String>,
+        /// Delete what the command with this ID has thrown away, for good. `all` deletes everything.
+        #[arg(long, value_name = "ID")]
+        delete: Option<String>,
     },
     /// Go on with a turn that has failed.
     Resume {
@@ -521,6 +553,25 @@ pub enum Command {
         all: bool,
         /// An address that starts with `https://` or `http://`. Everything else is a question.
         #[arg(required = true)]
+        what: Vec<String>,
+    },
+    /// Use a page or an app in a real browser that has no window. That's for agents, above all for what they've
+    /// just built.
+    ///
+    /// Without anything else, this prints a short guide. The browser is the Chrome or Edge of this computer, but
+    /// it starts empty each time: nobody is signed in anywhere. Playwright controls it. The first time, Sepulkit
+    /// downloads that (4 MB), and it needs Node.js.
+    ///
+    /// For a site where you have to sign in, a window of its own opens for you. To do that in advance, for all agents
+    /// on this computer: `sign-in ADDRESS --keep NAME`. `forget NAME` deletes it again.
+    #[command(disable_help_flag = true)]
+    Browser {
+        /// A command such as `open http://localhost:3000/`, `click e12`, `look NAME` or `close`. `help` lists all.
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "COMMAND"
+        )]
         what: Vec<String>,
     },
     /// Copy all sessions of the GitHub Copilot app and the Copilot CLI into Sepulkit now. Copilot's own
@@ -1225,10 +1276,18 @@ mod tests {
             [
                 "web",
                 "web",
+                "browser",
                 "output",
                 "output",
                 "output",
                 "image",
+                "saved",
+                "saved",
+                "saved",
+                "saved",
+                "changes",
+                "changes",
+                "changes",
                 "automation",
                 "automation",
                 "automation",
@@ -1239,6 +1298,7 @@ mod tests {
                 "list",
                 "show",
                 "prompt",
+                "changes",
                 "wait",
                 "stop"
             ]

@@ -254,6 +254,9 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 true => print_json(&json!({ "path": path })),
                 false => line(&path.display().to_string()),
             }
+            if work::is_agent() && !json {
+                Script.note("To see it, read this file.");
+            }
         }
         Command::Question { session } => {
             let talk = open(link, &session).await?;
@@ -448,11 +451,13 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         Command::Status => status(link, json).await?,
         // These are handled before this.
         Command::Autostart { .. }
+        | Command::Browser { .. }
         | Command::Open { .. }
         | Command::Pair { .. }
         | Command::Service { .. }
         | Command::Handover(_)
         | Command::Install(_)
+        | Command::Saved { .. }
         | Command::Uninstall(_)
         | Command::Update(_)
         | Command::Versions { .. }
@@ -869,10 +874,13 @@ async fn own_output(link: &mut Link, own: &Talk, id: &str, json: bool) -> Result
     Ok(())
 }
 
-/// The same for an image.
+/// The same for an image. It can also be the ID of the call that has returned it. The list of calls only has that
+/// one, and nobody can tell from an ID what it belongs to.
 async fn own_image(link: &mut Link, own: &Talk, id: &str) -> Result<Image> {
     link.open(own, 1).await?;
-    match images::find(link, own, Some(id)).await {
+    let call = calls::find_output(link, own, id).await?;
+    let image = call.and_then(|output| output.image);
+    match images::find(link, own, Some(image.as_deref().unwrap_or(id))).await {
         Ok(image) => Ok(image),
         Err(problem) => {
             let talk = open(link, id).await;

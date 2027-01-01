@@ -637,7 +637,16 @@ fn group(items: &[Item], is_last: bool) -> Option<Line> {
         let count = calls.clone().filter(|call| call.status == *status).count();
         (count > 0).then(|| format!("{count} {name}"))
     });
-    let note = notes.collect::<Vec<_>>().join(", ");
+    let saved = calls.clone().map(|call| call.thrown_away.saved).sum();
+    let saved = (saved > 0).then(|| format!("{} saved", words::count(saved, "file", "files")));
+    let mut all = calls.clone();
+    let is_lost = all.any(|call| call.thrown_away.not_saved.is_some());
+    let lost = is_lost.then(|| "not all files saved".to_owned());
+    let note = notes
+        .chain(saved)
+        .chain(lost)
+        .collect::<Vec<_>>()
+        .join(", ");
     let is_over = calls.clone().all(|call| call.status.is_over());
     let thoughts = items.iter().filter_map(|item| match &item.kind {
         Kind::Thought(thought) => thought.took,

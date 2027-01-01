@@ -7,6 +7,7 @@ mod autostart;
 mod background;
 mod beyond;
 mod boards;
+mod browser;
 mod chain;
 mod changes;
 mod choices;
@@ -41,6 +42,7 @@ mod real;
 mod releases;
 mod remote;
 mod rig;
+mod saved;
 #[cfg(unix)]
 mod service;
 mod sessions;

@@ -36,7 +36,7 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    Parts, Protect, WarmUp,
+    Clean, Parts, Protect, WarmUp,
     automations::Automations,
     choices::Choices,
     connection::Who,
@@ -95,6 +95,8 @@ pub struct Host {
     pub ongoing: Ongoing,
     /// Makes the next call start faster.
     pub warm_up: WarmUp,
+    /// See [`Parts::clean`].
+    pub clean: Clean,
     limits: Limits,
     pub sessions: Sessions,
     /// What the agents do in the same projects.
@@ -229,6 +231,7 @@ impl Host {
             tools: Tools::new(tools),
             ongoing: parts.ongoing,
             warm_up: parts.warm_up,
+            clean: parts.clean,
             limits: parts.limits,
             sessions: Sessions::default(),
             others: Others::default(),

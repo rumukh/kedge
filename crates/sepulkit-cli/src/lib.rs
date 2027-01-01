@@ -8,12 +8,14 @@ mod allow_all;
 mod args;
 mod automations;
 mod autostart;
+mod browser;
 mod calls;
 mod changes;
 mod choices;
 #[cfg(windows)]
 mod console;
 mod devices;
+mod download;
 mod editor;
 mod extensions;
 mod handover;
@@ -22,6 +24,7 @@ mod install;
 mod link;
 mod once;
 mod running;
+mod saved;
 mod screen;
 mod service;
 mod takeover;
@@ -38,6 +41,8 @@ use std::{panic::resume_unwind, process::ExitCode, thread, time::Duration};
 
 use sepulkit_link::remote::known;
 use tokio::time::timeout;
+
+pub use browser::sign_in::FOR_TESTS as WINDOW_FOR_TESTS;
 
 use self::{
     args::{Arguments, Command},
@@ -127,9 +132,18 @@ async fn run(arguments: Arguments) -> Result<u8> {
         Some(Command::Install(wish)) => return change(install::run(wish, json)).await,
         Some(Command::Update(wish)) => return change(update::run(on, wish, json)).await,
         Some(Command::Uninstall(wish)) => return uninstall::run(wish).await.map(|()| once::DONE),
+        Some(Command::Saved {
+            what,
+            restore,
+            delete,
+        }) => {
+            let done = saved::run(&what, restore.as_deref(), delete.as_deref(), json);
+            return done.map(|()| once::DONE);
+        }
         Some(Command::Web { all, what }) => {
             return web::run(on, &what, all, json).await.map(|()| once::DONE);
         }
+        Some(Command::Browser { what }) => return browser::run(on, &what, json).await,
         _ => {}
     }
     let is_talk = matches!(arguments.command, None | Some(Command::Open { .. }));

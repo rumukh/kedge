@@ -128,8 +128,9 @@ enum Token {
     Sign(char),
 }
 
-/// Paths in the home folder start with `~`. `left` is how many more characters to look at.
-pub fn look_through(code: &str, language: &str, left: &Cell<usize>) -> Vec<Does> {
+/// Paths in the home folder start with `~`. `temporary` is the folder for temporary files, and `left` is how
+/// many more characters to look at.
+pub fn look_through(code: &str, language: &str, temporary: &str, left: &Cell<usize>) -> Vec<Does> {
     let tokens = tokens(code, language);
     let ends = ends(&tokens);
     // In these, a list of files is as good as one, and nothing needs brackets.
@@ -138,6 +139,7 @@ pub fn look_through(code: &str, language: &str, left: &Cell<usize>) -> Vec<Does>
         tokens: &tokens,
         ends: &ends,
         variables: HashMap::new(),
+        temporary,
         left,
     };
     let mut found = Vec::new();
@@ -181,10 +183,14 @@ pub fn look_through(code: &str, language: &str, left: &Cell<usize>) -> Vec<Does>
             DELETING => {
                 let rest = given.iter().skip(1).filter(|_| is_loose);
                 let rest = rest.flat_map(|it| scan.values(it));
-                let first = match first.is_empty() {
+                let mut first = match first.is_empty() {
                     true => itself,
                     false => first,
                 };
+                // Without brackets, it may only say where the function is from.
+                if first.is_empty() && after == Some(&Token::Sign('(')) {
+                    first.push(UNKNOWN.into());
+                }
                 found.extend(first.into_iter().chain(rest).map(Does::Deletes));
             }
             // `Path(x).write_text(y)`
@@ -248,6 +254,7 @@ struct Scan<'a> {
     ends: &'a HashMap<usize, usize>,
     /// What's known of their values.
     variables: HashMap<String, Vec<String>>,
+    temporary: &'a str,
     left: &'a Cell<usize>,
 }
 
@@ -377,7 +384,14 @@ impl<'a> Scan<'a> {
         {
             return Some(vec!["~".into()]);
         }
-        self.variables.get(name).cloned()
+        let temporary = self.temporary;
+        self.variables.get(name).cloned().or_else(|| match last {
+            "tmpdir" | "gettempdir" => Some(vec![temporary.into()]),
+            "mkdtemp" | "mkdtempSync" | "mkstemp" | "mktemp" => {
+                Some(vec![format!("{temporary}/{UNKNOWN}")])
+            }
+            _ => None,
+        })
     }
 
     /// `f"{a}/b"`, `` `${a}/b` `` and `"#{a}/b"`
@@ -500,7 +514,7 @@ mod tests {
 
     #[track_caller]
     fn check(language: &str, code: &str, expected: &str) {
-        let found = look_through(code, language, &Cell::new(LONGEST * 1_000))
+        let found = look_through(code, language, "/tmp", &Cell::new(LONGEST * 1_000))
             .into_iter()
             .map(|does| match does {
                 Does::Deletes(path) => format!("-{path}"),
@@ -528,7 +542,7 @@ mod tests {
             ),
             (
                 "p = '/a'\nx = 1\nos.remove(p + '/b.txt')\nos.remove(x)",
-                "-/a/b.txt",
+                "-/a/b.txt, -?",
             ),
             (
                 "d = os.path.join(os.path.expanduser('~'), 'b')\nshutil.rmtree(d)",
@@ -567,7 +581,11 @@ mod tests {
             ),
             (
                 "shutil.rmtree(tempfile.mkdtemp()); print(\"os.remove('/a')\")",
-                "",
+                "-/tmp/?",
+            ),
+            (
+                "d = os.path.join(tempfile.gettempdir(), 'a')\nshutil.rmtree(d)\nos.remove(f'{tempfile.gettempdir()}/b')",
+                "-/tmp/a, -/tmp/b",
             ),
             ("a = 'x'\n", ""),
             (
@@ -585,11 +603,12 @@ mod tests {
         // A value can't grow without end, and nothing here goes in circles.
         let doubled = format!("a = '/x'\n{}os.remove(a)", "a = a + a\n".repeat(200));
         let left = Cell::new(LONGEST * 1_000);
-        let found = look_through(&doubled, "python", &left);
+        let found = look_through(&doubled, "python", "/tmp", &left);
         let is_short = |path: &String| path.starts_with(UNKNOWN) && path.len() <= 2 * LONGEST;
         assert!(matches!(&*found, [Does::Deletes(path)] if is_short(path)));
         let nested = "os.remove(".repeat(3_000);
-        check("python", &nested, "");
+        let found = look_through(&nested, "python", "/tmp", &left);
+        assert!(found.iter().all(|it| *it == Does::Deletes(UNKNOWN.into())));
     }
 
     #[test]

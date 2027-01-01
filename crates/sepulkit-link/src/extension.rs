@@ -1026,6 +1026,38 @@ pub struct CallExtra {
     pub pictures: Vec<ShownPicture>,
 }
 
+/// What a call has thrown away. That's in the `structuredContent` of its result.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThrownAway {
+    /// How many files `sepulkit saved` can bring back.
+    pub saved: usize,
+    /// What it can't, and why.
+    pub not_saved: Option<String>,
+}
+
+impl ThrownAway {
+    pub fn of(details: Option<&Map<String, Value>>) -> Self {
+        let get = |name| details?.get(name);
+        let files = get("saved").and_then(|it| it.get("files")?.as_u64());
+        Self {
+            saved: usize::try_from(files.unwrap_or_default()).unwrap_or(usize::MAX),
+            not_saved: get("not_saved").and_then(|it| Some(it.as_str()?.into())),
+        }
+    }
+
+    /// For the user, a sentence for each.
+    pub fn describe(&self) -> Vec<String> {
+        let files = match self.saved {
+            1 => "1 file".into(),
+            files => format!("{} files", grouped(files)),
+        };
+        let saved = (self.saved > 0).then(|| format!("Saved {files} that this throws away"));
+        let not_saved = self.not_saved.as_ref();
+        let not_saved = not_saved.map(|what| format!("Not saved: {}", what.replace('`', "")));
+        saved.into_iter().chain(not_saved).collect()
+    }
+}
+
 /// An image that an answer shows, as in `![A chart](out/chart.png)`. The host keeps a copy of that
 /// file, and a `contentRef` after the text says where. AHP has no place there for anything else that a
 /// client has to know. So the address of the content says it, too, and reading it works all the same.

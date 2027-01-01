@@ -169,8 +169,9 @@ fn next_step(request: &Value) -> Step {
             && command.contains(AS_IT_SAYS)
         {
             let all = messages.iter().map(text).collect::<String>();
-            let (_, rest) = all.split_once("cleared. To see it: ").unwrap();
-            let found = rest.split_once(']').unwrap().0;
+            let (_, rest) = all.split_once("To see it").unwrap();
+            let rest = &rest[rest.find("sepulkit").unwrap()..];
+            let found = rest.split(['`', ']']).next().unwrap();
             call.arguments["command"] = command.replace(AS_IT_SAYS, found).into();
         }
         if call.arguments["path"] == AS_IT_SAYS {
@@ -888,7 +889,8 @@ fn an_agent_looks_something_up_on_the_web() {
     let text = prompt("Open it", &[open, say("There's a clock.")]);
     let answer = real.fine(&["prompt", "web", &text]);
     assert_eq!(answer, "There's a clock.\n\n");
-    let page = "# News\n\nThere's a **clock** now.\nExit code: 0";
+    let page = "# News\n\nThere's a **clock** now.\n\
+                This is only its text. Nobody has looked at the page or tried it.\nExit code: 0";
     assert_eq!(real.results().last().unwrap(), page);
 }
 
@@ -936,7 +938,8 @@ fn a_conversation_says_how_to_see_what_was_cleared() {
     let long = |what: &str| format!("{what}\n").repeat(1_000);
     let file = real.rig.project().join("a.txt");
     fs::write(&file, long("as it was")).unwrap();
-    fs::write(real.rig.project().join("b.txt"), long("something")).unwrap();
+    // What was read last stays. If that's too much, there's a summary instead.
+    fs::write(real.rig.project().join("b.txt"), "something\n".repeat(700)).unwrap();
     let sepulkit = env!("CARGO_BIN_EXE_sepulkit-test-cli");
     // That's its name outside of tests.
     let find = match cfg!(windows) {
@@ -950,6 +953,7 @@ fn a_conversation_says_how_to_see_what_was_cleared() {
         read("b.txt"),
         read("b.txt"),
         read("b.txt"),
+        read("b.txt"),
         call("shell", json!({ "command": find })),
         say("Now I know."),
     ];
@@ -958,7 +962,7 @@ fn a_conversation_says_how_to_see_what_was_cleared() {
     let cleared = "[10 KB of old output cleared. To see it: sepulkit output ";
     assert!(results[0].starts_with(cleared), "{}", results[0]);
     let again = format!("Read a.txt\n\n{}Exit code: 0", long("as it was"));
-    assert_eq!(results[5], again);
+    assert_eq!(results[6], again);
 }
 
 /// Four of these images are as much as the server takes. But none of its requests is refused, nothing is

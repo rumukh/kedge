@@ -251,7 +251,8 @@ pub fn visible(text: &str) -> Cow<'_, str> {
     }
 }
 
-fn one_line(text: &str) -> String {
+/// The same in a single line.
+pub fn one_line(text: &str) -> String {
     let words: Vec<_> = text.split_whitespace().collect();
     visible(&words.join(" ")).into_owned()
 }

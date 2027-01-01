@@ -715,10 +715,22 @@ mod tests {
                     child.env("SEPULKIT_COUNT_FAILS", "1");
                 }
                 let mut child = child.spawn().unwrap();
-                while fs::read_dir(&plans).map_or(0, Iterator::count) == 0 {
-                    thread::sleep(Duration::from_millis(1));
-                }
+                let mut wait_until = |is_so: &dyn Fn() -> bool| {
+                    while !is_so() {
+                        assert!(
+                            child.try_wait().unwrap().is_none(),
+                            "it has ended by itself"
+                        );
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                };
+                wait_until(&|| fs::read_dir(&plans).is_ok_and(|mut all| all.next().is_some()));
                 thread::sleep(Duration::from_millis(20 + round * 17));
+                // Any moment will do for half of them, and the others are in the middle of it.
+                if round % 2 == 1 {
+                    let read = |name| fs::read(folder.join(name)).ok();
+                    wait_until(&|| read("a") != read("c"));
+                }
                 child.kill().unwrap();
                 child.wait().unwrap();
                 let left = numbers(folder);

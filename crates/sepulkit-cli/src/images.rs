@@ -136,9 +136,12 @@ fn returned(part: &ResponsePart) -> Vec<Image> {
         ToolCallState::Completed(call) => call.content.iter().flatten(),
         _ => return Vec::new(),
     };
+    let title = title(&call.tool_call);
+    // It becomes the name of the file. GPT-6 Luna didn't see that `/tmp/Read a.png` is a path, and gave up.
+    let name = title.strip_prefix("Read ").unwrap_or(title);
     let images = content.filter_map(|part| match part {
         ToolResultContent::Resource(it) if is_image(it.content_type.as_deref()) => Some(Image {
-            name: title(&call.tool_call).to_owned(),
+            name: name.to_owned(),
             uri: it.uri.clone(),
             kind: it.content_type.clone(),
             size: None,

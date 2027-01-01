@@ -359,7 +359,19 @@ impl<'a> Parser<'a> {
             }
         }
         self.reader.at = start;
-        steps.extend(self.steps(Some(')')));
+        let inner = self.steps(Some(')'));
+        let first = match inner.first() {
+            Some(Step::Assign(name, values)) => Some((name.clone(), values.clone())),
+            _ => None,
+        };
+        steps.extend(inner);
+        self.skip_lines();
+        // `for ($i = 1; $i -le 3; $i++)`: only running it tells what comes after the first one.
+        if let Some((name, mut values)) = first.filter(|_| self.reader.eat("{")) {
+            values.push(unknown([]));
+            let body = self.steps(Some('}'));
+            steps.push(Step::For(name, values, body));
+        }
     }
 
     /// What a function or a script takes.
@@ -1719,7 +1731,7 @@ mod tests {
         );
         check(
             "for ($i = 0; $i -lt 3; $i++) { a }",
-            "i = 0\nwrite-output ?{$i 3}\nwrite-output $i\na",
+            "i = 0\nwrite-output ?{$i 3}\nwrite-output $i\nfor i = 0 ? {a}",
         );
         check("try { a } catch [X] { b } finally { c }", "a\nmaybe {b}\nc");
         check(
