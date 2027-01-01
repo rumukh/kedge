@@ -113,8 +113,9 @@ impl<W: World> Random<W> {
             turn: PromptId::new(),
             at: world.now(),
             folder: "/project".into(),
-            top: None,
+            top: Some("/project".into()),
             blind: Blind::NoRepository,
+            after_gap: false,
         };
         let mut this = Self {
             world,
@@ -174,13 +175,7 @@ impl<W: World> Random<W> {
             return;
         }
         let (now, kind) = (self.now(), self.dice.below(3));
-        let nobody = Span::new(
-            self.span.begun.clone(),
-            Observer::default(),
-            Vec::new(),
-            None,
-        );
-        let before = std::mem::replace(&mut self.span, nobody);
+        let before = self.take_span();
         if kind == 0 {
             before.close(now);
         }
@@ -197,12 +192,27 @@ impl<W: World> Random<W> {
         self.restarts += 1;
     }
 
+    fn take_span(&mut self) -> Span {
+        let begun = self.span.begun.clone();
+        let nobody = Span::new(begun, Observer::default(), Vec::new(), None);
+        std::mem::replace(&mut self.span, nobody)
+    }
+
     fn now(&self) -> Timestamp {
         self.world.now()
     }
 
     fn wait(&mut self) {
         self.world.wait(STEP);
+    }
+
+    /// Between two things that the agent does, or its commands. Some follow each other at once.
+    fn step(&mut self) {
+        let millis = match self.dice.chance(40) {
+            true => 1 + self.dice.below(3) as u64,
+            false => STEP,
+        };
+        self.world.wait(millis);
     }
 
     fn lines(&mut self, count: usize) -> String {
@@ -355,8 +365,6 @@ impl<W: World> Random<W> {
         self.span.command(command.clone());
         self.seen.commands.push(command);
         self.restart();
-        self.look(30);
-        self.restart();
     }
 
     fn command(&mut self, who: Actor) {
@@ -371,7 +379,7 @@ impl<W: World> Random<W> {
             self.begins(&mut command);
             self.meddle(12);
         }
-        self.wait();
+        self.step();
         self.note(who, |it| {
             for _ in 0..it.dice.below(4) {
                 let name = it.any(20);
@@ -380,7 +388,7 @@ impl<W: World> Random<W> {
                 it.put(who, &name, text, whole);
             }
         });
-        self.wait();
+        self.step();
         if is_own {
             self.meddle(12);
         }
@@ -404,7 +412,7 @@ impl<W: World> Random<W> {
             ..Command::default()
         };
         self.begins(&mut command);
-        self.wait();
+        self.step();
         let who = if what == "merge" {
             Actor::Git
         } else {
@@ -423,7 +431,7 @@ impl<W: World> Random<W> {
                 it.world.git(Git::Restore(name));
             }
         });
-        self.wait();
+        self.step();
         self.ends(command);
     }
 
@@ -511,21 +519,26 @@ impl<W: World> Random<W> {
         wrong
     }
 
-    /// The turn ends, and the next one begins. In between, the user does something.
+    /// The turn ends, and the next one begins. In between, the user does something. Sometimes, there are also turns in
+    /// which the agent only says something.
     fn next_turn(&mut self, tally: &mut Tally) -> Vec<String> {
         let wrong = self.end_turn(tally);
         let end = self.now();
-        for _ in 0..self.dice.below(3) {
-            self.meddle(60);
+        loop {
+            for _ in 0..self.dice.below(3) {
+                self.meddle(60);
+            }
+            self.wait();
+            let begun = Begun {
+                at: self.now(),
+                ..self.span.begun.clone()
+            };
+            self.span = self.take_span().next(begun, None);
+            self.look(30);
+            if !self.dice.chance(25) {
+                break;
+            }
         }
-        self.wait();
-        let begun = Begun {
-            at: self.now(),
-            ..self.span.begun.clone()
-        };
-        let observer = self.span.observer.clone();
-        self.span = Span::new(begun, observer, Vec::new(), None);
-        self.look(30);
         let first = &self.span.seen().looks[0];
         self.first_look = match first.is_old {
             // Nobody has seen what was there when the turn began.
@@ -542,14 +555,35 @@ impl<W: World> Random<W> {
             if self.remembered.is_none() && self.dice.chance(8) {
                 wrong.extend(self.next_turn(tally));
             }
-            self.meddle(12);
-            self.wait();
-            match self.dice.below(25) {
-                0..10 => self.edit(Actor::Agent),
-                10..16 => self.command(Actor::Agent),
-                16..19 => self.with_git(),
-                _ => self.check(),
+            let is_command = match self.dice.below(25) {
+                0..10 => {
+                    self.edit(Actor::Agent);
+                    false
+                }
+                10..16 => {
+                    self.command(Actor::Agent);
+                    true
+                }
+                16..19 => {
+                    self.with_git();
+                    true
+                }
+                _ => {
+                    self.check();
+                    true
+                }
+            };
+            if self.dice.chance(40) {
+                // The next one is from the same reply, so there's no time to look.
+                self.world.wait(1 + self.dice.below(3) as u64);
+                continue;
             }
+            if is_command {
+                self.look(30);
+                self.restart();
+            }
+            self.wait();
+            self.meddle(12);
             self.wait();
         }
         self.wait();
@@ -648,8 +682,16 @@ impl<W: World> Random<W> {
                         count("pieces: while a command ran, but by somebody else".into());
                     }
                 } else if matches!(piece.who, Who::Command(_) | Who::Git(_)) {
-                    // The last one gets all of it.
+                    // The last one gets all of it. But all commands of the agent that it can be are named.
                     count("pieces: two at the same file between two looks".into());
+                    let has_all = |span: &&[&&Happened]| {
+                        self.names_all(&piece.who, span)
+                            || self.names_all(&piece.who, &without_detours(span))
+                    };
+                    if !spans.iter().any(has_all) {
+                        let (who, story) = (&piece.who, self.tell(name));
+                        never(format!("{who:?} leaves one out: {name}\n{story}"));
+                    }
                 } else if matches!(piece.who, Who::Edit | Who::OtherAfter(_)) {
                     // Then it's right, and only nobody can see why: the file was the same again in between.
                     count("pieces: somebody has taken back something in between".into());
@@ -711,6 +753,23 @@ impl<W: World> Random<W> {
         wrong
     }
 
+    /// Whether all commands of the agent that have changed something in this time are in the name.
+    fn names_all(&self, who: &Who, span: &[&&Happened]) -> bool {
+        let (Who::Command(name) | Who::Git(name)) = who else {
+            return true;
+        };
+        let has_more = name.contains('…');
+        let is_named = |it: &&Command| has_more || name.split("; ").any(|name| *it.name == *name);
+        let named: Vec<&Command> = self.seen.commands.iter().filter(is_named).collect();
+        let mut own = span.iter().filter(|it| it.who < Actor::Other);
+        own.all(|it| {
+            let ran = |command: &&Command| {
+                command.begun <= it.at && command.ended.is_some_and(|ended| it.at <= ended)
+            };
+            named.iter().any(ran)
+        })
+    }
+
     /// Whether that's true for what has happened in this time. `all` is everything that has happened to the file.
     fn is_right(
         &self,
@@ -730,8 +789,11 @@ impl<W: World> Random<W> {
                 has_saved || all.iter().any(|happened| happened.who == it)
             }),
             // It only says "while this ran". That's also true for what somebody else did at that time.
-            Who::Command(command) | Who::Git(command) => {
-                let named = self.seen.commands.iter().filter(|it| it.name == *command);
+            Who::Command(name) | Who::Git(name) => {
+                let has_more = name.contains('…');
+                let is_named =
+                    |it: &&Command| has_more || name.split("; ").any(|name| *it.name == *name);
+                let named = self.seen.commands.iter().filter(is_named);
                 let times: Vec<_> = named.map(|it| (it.begun, it.ended.unwrap())).collect();
                 let ran = |at: Timestamp| {
                     let is_then = |(begun, ended): &(Timestamp, Timestamp)| {
@@ -740,7 +802,7 @@ impl<W: World> Random<W> {
                     times.iter().any(is_then)
                 };
                 let mut others = span.iter().filter(|it| it.who >= Actor::Other);
-                others.all(|it| ran(it.at))
+                others.all(|it| ran(it.at)) && self.names_all(&piece.who, span)
             }
             Who::Between => is_by(&[Actor::Other, Actor::User]),
             Who::Maybe(_) | Who::Unknown => true,
@@ -802,6 +864,18 @@ impl<W: World> Random<W> {
             text
         })
     }
+}
+
+/// Without what somebody has taken back in between, because nobody can see that.
+fn without_detours<'a>(span: &[&'a &Happened]) -> Vec<&'a &'a Happened> {
+    let mut left: Vec<&&Happened> = Vec::new();
+    for it in span {
+        match left.iter().position(|before| before.before == it.after) {
+            Some(at) => left.truncate(at),
+            None => left.push(it),
+        }
+    }
+    left
 }
 
 fn is_it(state: &State, text: Option<&String>) -> bool {

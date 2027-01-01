@@ -84,8 +84,14 @@ impl Fake {
         folders
     }
 
+    /// The time that a file gets. Most systems only look at the clock now and then for that.
+    fn on_disk_now(&self) -> u64 {
+        const TICK: u64 = 16;
+        self.now - self.now % TICK
+    }
+
     fn touch_folder(&mut self, name: &str) {
-        let now = self.now;
+        let now = self.on_disk_now();
         for (at, folder) in Self::folders_of(name).into_iter().enumerate() {
             let is_new = !self.folders.contains_key(&folder);
             if at == 0 || is_new {
@@ -150,7 +156,7 @@ impl World for Fake {
     }
 
     fn write(&mut self, name: &str, text: &str) {
-        let now = self.now;
+        let now = self.on_disk_now();
         match self.files.get_mut(name) {
             Some(file) => {
                 file.text = text.into();
@@ -161,7 +167,7 @@ impl World for Fake {
     }
 
     fn replace(&mut self, name: &str, text: &str) {
-        let now = self.now;
+        let now = self.on_disk_now();
         let file = OnFakeDisk {
             text: text.into(),
             written: now,

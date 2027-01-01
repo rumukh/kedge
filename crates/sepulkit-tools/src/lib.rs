@@ -36,6 +36,7 @@ pub use access::{Access, Ended, Program, Reach};
 use automations::KnownAutomations;
 pub use automations::{AutomationCall, AutomationEffect, Automations, WorkCall};
 use edit::{Edit, Write};
+pub use edit::{file_at, paths_in};
 use files::{Journal, Permit};
 pub use process::{Thing, ThingRef};
 use read::Read;

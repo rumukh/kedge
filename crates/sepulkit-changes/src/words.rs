@@ -39,6 +39,9 @@ const MOST_NAMES: usize = 2;
 /// How many files a list names for a check.
 const MOST_SINCE: usize = 20;
 
+/// How many files a list has. Nobody reads more, and a client has to show them.
+const MOST_FILES: usize = 1_000;
+
 /// `None` if there's nothing to say. What others have changed isn't worth a line.
 pub fn line(evidence: &Evidence) -> Option<Line> {
     let names = Names::of(evidence);
@@ -203,6 +206,24 @@ fn about_checks(
     (Some(text), false)
 }
 
+/// What the agent has changed in all files together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Total {
+    pub files: u64,
+    pub added: u64,
+    pub removed: u64,
+}
+
+pub fn total(evidence: &Evidence) -> Total {
+    let own = evidence.own();
+    let sum = Sum::of(own.iter().map(|(_, pieces)| pieces.as_slice()), true);
+    Total {
+        files: own.len() as u64,
+        added: sum.added,
+        removed: sum.removed,
+    }
+}
+
 /// Everything behind the line.
 pub fn list(evidence: &Evidence, around: &Surroundings) -> Changes {
     let names = Names::of(evidence);
@@ -237,6 +258,16 @@ pub fn list(evidence: &Evidence, around: &Surroundings) -> Changes {
         });
     }
     list.others = [others.0, others.1].concat();
+    let all = list.files.len() + list.others.len();
+    list.files.truncate(MOST_FILES);
+    list.others.truncate(MOST_FILES - list.files.len());
+    if all > MOST_FILES {
+        let all = number(all as u64);
+        list.notes.push(format!(
+            "This list only has the first {} of {all} files.",
+            number(MOST_FILES as u64)
+        ));
+    }
     for it in latest(evidence) {
         list.checks
             .push(it.shown(&names, evidence.blind.is_some(), around));
@@ -327,6 +358,11 @@ fn gaps(all: &[Gap]) -> Vec<String> {
                 let turns = count(*count_, "turn", "turns");
                 format!("In {turns}, nobody could look at the files, so what commands have changed there is missing.")
             }
+            Gap::Unseen(1) => "One turn is missing here, because nobody has looked at what changed in it.".into(),
+            Gap::Unseen(turns) => format!(
+                "{} turns are missing here, because nobody has looked at what changed in them.",
+                number(*turns)
+            ),
             Gap::Other => "Only a newer version of Sepulkit can say what else isn't known.".into(),
         })
     }));

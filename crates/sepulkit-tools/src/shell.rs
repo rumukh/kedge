@@ -1060,6 +1060,10 @@ impl Ran {
         if !checks.is_empty() {
             details["checks"] = json!(checks);
         }
+        if self.programs.as_ref().is_some_and(|it| it.has_gaps) {
+            // So there may have been other checks.
+            details["missed_programs"] = true.into();
+        }
         details
     }
 

@@ -50,6 +50,8 @@ fn texts(seen: &Seen) -> HashMap<&Hash, &File> {
     let looks = seen.looks.iter();
     let changes = looks.flat_map(|look| look.changes.values());
     let states = changes.flat_map(|change| [&change.before, &change.after]);
+    let edits = seen.edits.iter().chain(&seen.other_edits);
+    let states = states.chain(edits.flat_map(|edit| [&edit.before, &edit.after]));
     let files = states.flatten().filter(|file| file.text.is_some());
     files.flat_map(hashes).collect()
 }

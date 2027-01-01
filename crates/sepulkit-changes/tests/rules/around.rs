@@ -14,7 +14,7 @@ use sepulkit_changes::{
     look::{Observer, Project},
     rules::{Blind, Edit, Evidence, Gap, Who},
     span::Span,
-    state::{File, Hash},
+    state::File,
 };
 use sepulkit_core::{id::PromptId, time::Timestamp};
 use tempfile::TempDir;
@@ -32,6 +32,7 @@ fn begun(at: u64) -> Begun {
         folder: "/project".into(),
         top: None,
         blind: Blind::NoRepository,
+        after_gap: false,
     }
 }
 
@@ -54,7 +55,7 @@ fn some_log(folder: &TempDir) -> Vec<u8> {
         let edit = Edit {
             name: "c.txt".into(),
             has_worked: true,
-            after: Some(File::with_hash(Hash::of(text.as_bytes()))),
+            after: Some(File::on_disk(format!("mine {text}").as_bytes())),
             ..Edit::default()
         };
         span.edits("1", vec![edit]);

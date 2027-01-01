@@ -11,6 +11,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
+    slice,
     sync::Arc,
 };
 
@@ -46,6 +47,8 @@ pub enum Entry {
     ClockWasSetBack,
     /// There's Git by now, and this is the top of its project.
     Found(PathBuf),
+    /// Nobody can look any more, or for another reason.
+    Blind(Blind),
     /// Sepulkit has ended, and nothing is missing.
     Closed(Timestamp),
     /// Somebody goes on with it. Between the two times, nobody was there.
@@ -70,6 +73,10 @@ pub struct Begun {
     /// Otherwise, that's why nobody can look.
     #[serde(default)]
     pub blind: Blind,
+    /// The agent has only talked since a time that nobody knows anything about. So nobody knows what has changed before
+    /// this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub after_gap: bool,
 }
 
 impl Begun {
@@ -240,6 +247,12 @@ fn files_in(entry: &Entry) -> impl Iterator<Item = &State> {
         Entry::Look(look, learned) => (Some(look), Some(learned)),
         _ => (None, None),
     };
+    let edits = match entry {
+        Entry::Edits { edits, .. } => &edits[..],
+        Entry::OtherEdit(edit) => slice::from_ref(edit),
+        _ => &[],
+    };
+    let edits = edits.iter().flat_map(|edit| [&edit.before, &edit.after]);
     let changes = look.into_iter().flat_map(|look| look.changes.values());
     let same = look.into_iter().flat_map(|look| look.same.values());
     let files = learned.into_iter().flat_map(|it| it.files.values());
@@ -247,13 +260,19 @@ fn files_in(entry: &Entry) -> impl Iterator<Item = &State> {
         .flat_map(|change| [&change.before, &change.after])
         .chain(same)
         .chain(files.map(|file| &file.state))
+        .chain(edits)
 }
 
 fn files_in_mut(entry: &mut Entry) -> impl Iterator<Item = &mut State> {
-    let (look, learned) = match entry {
-        Entry::Look(look, learned) => (Some(look), Some(learned)),
-        _ => (None, None),
-    };
+    let (mut look, mut learned, mut edits) = (None, None, Default::default());
+    match entry {
+        Entry::Look(all, also) => (look, learned) = (Some(all), Some(also)),
+        Entry::Edits { edits: all, .. } => edits = &mut all[..],
+        Entry::OtherEdit(edit) => edits = slice::from_mut(edit),
+        _ => {}
+    }
+    let edits = edits.iter_mut();
+    let edits = edits.flat_map(|edit| [&mut edit.before, &mut edit.after]);
     let (changes, same) = match look {
         Some(look) => (Some(&mut look.changes), Some(&mut look.same)),
         None => (None, None),
@@ -265,4 +284,5 @@ fn files_in_mut(entry: &mut Entry) -> impl Iterator<Item = &mut State> {
         .flat_map(|change| [&mut change.before, &mut change.after])
         .chain(same)
         .chain(files.map(|file| &mut file.state))
+        .chain(edits)
 }

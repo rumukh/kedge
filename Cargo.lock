@@ -6769,6 +6769,7 @@ name = "sepulkit-changes"
 version = "0.7.2"
 dependencies = [
  "ahp-types",
+ "bytes",
  "rustix",
  "sepulkit-core",
  "sepulkit-link",
@@ -6778,6 +6779,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
  "tracing",
  "windows-sys 0.101.0",
 ]
@@ -6976,6 +6978,7 @@ dependencies = [
  "jiff 0.2.46",
  "rustix",
  "same-file",
+ "sepulkit-changes",
  "sepulkit-contain",
  "sepulkit-core",
  "sepulkit-extensions",

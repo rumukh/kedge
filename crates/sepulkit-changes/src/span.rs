@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sepulkit_core::time::Timestamp;
+use sepulkit_core::{id::PromptId, time::Timestamp};
 
 use crate::{
     compare::compare,
@@ -23,6 +23,8 @@ const SET_BACK: u64 = 1_000;
 
 pub struct Span {
     pub begun: Begun,
+    /// The newest turn in it.
+    pub last: PromptId,
     pub observer: Observer,
     seen: Seen,
     /// The latest time that somebody has seen.
@@ -51,8 +53,29 @@ pub struct Wanted {
 }
 
 impl Span {
-    /// `observer` knows what the project was like the last time, if somebody has looked at it before. Commands that
-    /// still run come along from the span before this one.
+    /// The next prompt has come. What's known about the project comes along, and so do commands that still run.
+    pub fn next(mut self, begun: Begun, log: Option<&Path>) -> Self {
+        let running = self.running();
+        // What was there the last time is only worth something in the same project.
+        let is_same = begun.top.is_some() && self.begun.top == begun.top;
+        let only_talked = is_same && !self.has_activity();
+        let observer = std::mem::take(&mut self.observer);
+        let between = self.seen.between.take().filter(|_| only_talked);
+        let has_looked = observer.last_look().is_some();
+        let after_gap = only_talked && has_looked && between.is_none();
+        self.forget();
+        let begun = Begun { after_gap, ..begun };
+        let observer = if is_same {
+            observer
+        } else {
+            Observer::default()
+        };
+        let mut span = Self::new(begun, observer, running, log);
+        span.seen.between = between;
+        span
+    }
+
+    /// `observer` knows what the project was like the last time, if somebody has looked at it before.
     pub fn new(
         begun: Begun,
         observer: Observer,
@@ -75,6 +98,7 @@ impl Span {
 
     fn blank(begun: Begun) -> Self {
         Self {
+            last: begun.turn,
             latest: begun.at,
             seen: Seen {
                 begun: begun.at,
@@ -113,6 +137,7 @@ impl Span {
                 Entry::OtherCommand(command) => add(&mut span.seen.other_commands, command),
                 Entry::ClockWasSetBack => span.seen.clock_was_set_back = true,
                 Entry::Found(top) => span.move_to(top),
+                Entry::Blind(why) => span.seen.blind = why,
                 Entry::Opened {
                     at,
                     since,
@@ -249,7 +274,19 @@ impl Span {
             .chain(&mut self.seen.other_edits)
             .for_each(|edit| rename(&mut edit.name));
         self.begun.top = Some(top);
-        self.begun.blind = Blind::default();
+    }
+
+    /// Nobody can look, and that's why.
+    pub fn is_blind(&mut self, why: Blind) {
+        if self.seen.blind != why {
+            self.write(|| Entry::Blind(why));
+            self.seen.blind = why;
+        }
+    }
+
+    /// Something from before this was lost, although nobody knows what.
+    pub fn has_lost_something(&mut self) {
+        self.has_crashed = true;
     }
 
     /// Somebody has looked, and `observer` knows what the project is like now.
@@ -310,9 +347,10 @@ impl Span {
         }
     }
 
-    /// Whether the agent has done something that there could be something to say about.
-    pub fn has_activity(&self) -> bool {
-        !self.seen.edits.is_empty() || !self.seen.commands.is_empty()
+    /// Whether the agent has done something since the prompt. What still runs from before that doesn't count.
+    fn has_activity(&self) -> bool {
+        let is_new = |command: &Command| command.begun >= self.begun.at;
+        !self.seen.edits.is_empty() || self.seen.commands.iter().any(is_new)
     }
 
     /// Whether somebody has looked since the last thing that the agent has done.
@@ -344,6 +382,7 @@ impl Span {
     /// What follows from all of that. This takes some time if many files have changed.
     pub fn evidence(&self) -> Evidence {
         let mut evidence = evidence(&self.seen);
+        evidence.between = evidence.between.filter(|_| !self.begun.after_gap);
         compare(&mut evidence, &self.seen);
         let is_late = evidence.blind.is_none() && !self.is_up_to_date();
         let gaps = [
@@ -398,7 +437,7 @@ fn time_of(entry: &Entry) -> Timestamp {
         Entry::Edits { edits, .. } => edits.iter().map(|it| it.ended).max().unwrap_or_default(),
         Entry::OtherEdit(edit) => edit.ended,
         Entry::Look(look, _) => look.ended,
-        Entry::ClockWasSetBack | Entry::Found(_) => Timestamp::default(),
+        Entry::ClockWasSetBack | Entry::Found(_) | Entry::Blind(_) => Timestamp::default(),
         Entry::Closed(at) | Entry::Opened { at, .. } => *at,
     }
 }

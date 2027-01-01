@@ -4,7 +4,7 @@ use std::{fmt::Debug, path::PathBuf};
 
 use sepulkit_changes::{
     log::Begun,
-    look::{Name, Project},
+    look::{Name, Observer, Project},
     rules::{Blind, Check, Command, Edit, Evidence, Place},
     span::{Span, Wanted},
     state::File,
@@ -97,19 +97,15 @@ impl<W: World> Story<W> {
             turn: PromptId::new(),
             at: self.now(),
             folder: "/project".into(),
-            top: None,
+            top: Some("/project".into()),
             blind: Blind::NoRepository,
+            after_gap: false,
         };
-        let before = self.span.take();
-        let observer = before.as_ref().map(|span| span.observer.clone());
         let log = self.log();
-        let span = Span::new(
-            begun,
-            observer.unwrap_or_default(),
-            Vec::new(),
-            log.as_deref(),
-        );
-        self.span = Some(span);
+        self.span = Some(match self.span.take() {
+            Some(before) => before.next(begun, log.as_deref()),
+            None => Span::new(begun, Observer::default(), Vec::new(), log.as_deref()),
+        });
         self.restart();
     }
     /// With some files and two commits, the second one of which is on the side.

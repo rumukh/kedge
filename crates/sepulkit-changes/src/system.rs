@@ -134,6 +134,34 @@ pub fn stay_in_background(command: &mut Command) {
     command.process_group(0);
 }
 
+/// The same for what this thread does meanwhile.
+#[cfg(windows)]
+pub fn quietly<T>(work: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+
+    struct Back;
+
+    impl Drop for Back {
+        fn drop(&mut self) {
+            // SAFETY: It's about this thread, which certainly exists.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
+        }
+    }
+
+    // SAFETY: The same.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    let _back = Back;
+    work()
+}
+
+/// Elsewhere, a thread couldn't take that back.
+#[cfg(unix)]
+pub fn quietly<T>(work: impl FnOnce() -> T) -> T {
+    work()
+}
+
 /// The same for systems where that's only possible once it runs.
 #[cfg(unix)]
 pub fn take_it_easy(child: &Child) {
