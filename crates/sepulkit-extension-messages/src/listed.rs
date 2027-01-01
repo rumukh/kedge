@@ -72,6 +72,10 @@ pub struct Setback {
     /// The states are those from before this version, too. What it had changed is in this file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lost: Option<String>,
+    /// The Sepulkit that it doesn't work with, if it was fine with another one. Every other one tries it
+    /// again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub with: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

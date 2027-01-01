@@ -598,6 +598,7 @@ Extensions can add agent tools, MCP servers, loop hooks, commands with keys, pan
 
 - **An error in a handler** isn't a failure. Whoever has clicked or called the tool gets to see it, and everything the handler had started ends.
 - **After an update of Sepulkit,** all of them are checked again in the background. One that doesn't work any more goes back or is switched off. It never keeps the host or the app from starting, and neither does a damaged file with all of them.
+- **After a while with an older Sepulkit,** everything is as it was. The older one can't run what needs something newer, so it goes back to other versions or switches extensions off. The next one tries again what only didn't work with another Sepulkit, and goes on with what works. What somebody has decided in the meantime stays.
 - **Safe mode.** With `{ "extensions": false }` in `settings.json`, all of them start switched off. The desktop app has a safe mode of its own, see [below](#in-the-window).
 
 **Nobody's work gets lost.** Every version stays, with its author and what has changed. Agents work on any extension, whoever has written it. If somebody else has published one in the meantime, the agent gets the difference first and puts both together. If the user removes an extension, only its last number stays. An agent has to ask before it brings that extension back, and its versions go on from there, so nobody mistakes them for the old ones.
