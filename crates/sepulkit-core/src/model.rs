@@ -92,6 +92,10 @@ pub struct ModelRequest {
     /// The same for all requests of a conversation, so that they reach the same prompt cache.
     pub cache_key: String,
     pub max_output_tokens: Option<u32>,
+    /// This is a single question. Nothing that starts like this ever comes again, so the server doesn't have
+    /// to keep it in its cache, because that costs more with many models. And if it turns out that the model
+    /// can't hear, that's an error, because an answer without the recordings would be worth nothing.
+    pub once: bool,
     /// Isn't sent.
     pub expected: Expected,
 }
@@ -139,6 +143,8 @@ pub struct ModelInfo {
     /// From lowest to highest. Empty if the model has no such setting.
     pub efforts: Vec<String>,
     pub accepts_images: bool,
+    /// Whether it can hear [recordings](crate::message::Part::is_recording).
+    pub accepts_audio: bool,
     /// `None` if a token costs the same in a long request.
     pub price_step: Option<PriceStep>,
     /// How long the server keeps a conversation in its cache, from the start of the last request
@@ -218,8 +224,8 @@ pub enum ModelErrorKind {
     TooManyBytes,
     /// The server rejected the request, and sending it again won't help.
     Rejected,
-    /// The same, but nothing is wrong with the request. The user has used up their allowance, or
-    /// somebody doesn't allow it.
+    /// The same, but nothing is wrong with the request. The user has used up their allowance, somebody
+    /// doesn't allow it, or there's no such model for them.
     NotAllowed,
     /// The server sent something we don't understand.
     Protocol,

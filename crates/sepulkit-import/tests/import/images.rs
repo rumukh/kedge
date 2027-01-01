@@ -13,6 +13,7 @@ fn show_prompt(sepulkit: &Sepulkit, copilot: &Copilot, id: SessionId) -> [Vec<St
     let parts = head.message.parts.iter().map(|part| match part {
         Part::Text(text) => text.replace(&copilot.path(""), "~"),
         Part::Image { blob, media_type } => format!("<{} {media_type}>", &blob.0[..4]),
+        Part::File { .. } => unreachable!("only images are imported"),
     });
     let images = head.extra["message"]["attachments"].as_array().unwrap();
     let images = images.iter().map(|image| {

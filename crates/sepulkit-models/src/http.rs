@@ -76,6 +76,8 @@ pub(crate) struct Http {
 pub(crate) enum Failure {
     /// The server doesn't accept the credential.
     Credential(ModelError),
+    /// The model can't hear.
+    Hearing(ModelError),
     /// The server may not know something that's in the request.
     Format(ModelError),
     Other(ModelError),
@@ -367,6 +369,7 @@ async fn refusal(mut response: Response, endpoint: &Endpoint, until: Instant) ->
     let complaint = Complaint::from_answer(status, &String::from_utf8_lossy(&body));
     let failure = match &complaint {
         it if it.is_about_credentials() => Failure::Credential,
+        it if it.is_about_hearing() => Failure::Hearing,
         it if it.is_about_format() => Failure::Format,
         _ => Failure::Other,
     };

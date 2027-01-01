@@ -154,7 +154,7 @@ fn readable(history: &[Arc<Message>]) -> Vec<String> {
         Message::User(UserMessage { author, parts }) => {
             let texts = parts.iter().map(|part| match part {
                 Part::Text(text) => text.as_str(),
-                Part::Image { .. } => "+",
+                Part::Image { .. } | Part::File { .. } => "+",
             });
             format!("{author:?}: {}", texts.collect::<Vec<_>>().join(" "))
         }

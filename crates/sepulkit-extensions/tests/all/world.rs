@@ -359,6 +359,7 @@ pub fn text(outcome: &ToolOutcome) -> String {
     let parts = outcome.parts.iter().map(|part| match part {
         Part::Text(text) => text.as_str(),
         Part::Image { .. } => "(image)",
+        Part::File { .. } => "(recording)",
     });
     parts.collect()
 }

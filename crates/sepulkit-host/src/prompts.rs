@@ -10,14 +10,15 @@ use ahp_types::state::{
 use base64::{Engine, prelude::BASE64_STANDARD};
 use sepulkit_core::{
     agent::{Delivery, ModelChoice, Prompt},
-    blob::Blobs,
+    blob::{BlobId, Blobs},
     id::PromptId,
     message::{Author, Part, UserMessage},
 };
 use sepulkit_link::{
-    extension::{self, MessageExtra, Timing},
+    extension::{self, LARGEST_ATTACHMENT, MessageExtra, Timing},
     files,
 };
+use sepulkit_tools::media;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -26,9 +27,6 @@ use crate::{
     models, names,
     rpc::Fault,
 };
-
-/// In bytes. Model servers don't take more either.
-const LARGEST_ATTACHMENT: usize = 20 * 1024 * 1024;
 
 /// What's in [`Prompt::extra`]. These values are saved, so they may only grow.
 #[derive(Default, Serialize, Deserialize)]
@@ -225,7 +223,7 @@ pub fn work_of(message: &Message) -> Option<PromptId> {
 }
 
 /// Turns the message of a client into a prompt. `model` is the one that the client has chosen for
-/// it. Blocks if the message has images, because those are saved.
+/// it. Blocks if the message has images or recordings, because those are saved.
 pub fn read(
     name: &str,
     message: &Message,
@@ -313,6 +311,34 @@ pub fn read(
     })
 }
 
+/// What a model gets if this is all that it ever gets: first the files, each after its name, and then the
+/// question. Blocks if there are images or recordings.
+pub fn question(message: &Message, blobs: &dyn Blobs) -> Result<Vec<Part>, Fault> {
+    if message.text.trim().is_empty() {
+        return Err(Fault::invalid("What's the question?"));
+    }
+    let mut parts = Vec::new();
+    for attachment in message.attachments.iter().flatten() {
+        let label = match attachment {
+            MessageAttachment::EmbeddedResource(it) => &it.label,
+            MessageAttachment::Simple(it) => &it.label,
+            MessageAttachment::Resource(it) if it.uri.starts_with(extension::BLOB) => &it.label,
+            // An agent could look there with its tools.
+            _ => {
+                let message = "The model has no tools, so it needs what's in the file itself.";
+                return Err(Fault::invalid(message));
+            }
+        };
+        let (part, _) = read_attachment(attachment, blobs)?;
+        if part.blob().is_some() {
+            parts.push(Part::Text(format!("{label}:")));
+        }
+        parts.push(part);
+    }
+    parts.push(Part::Text(message.text.clone()));
+    Ok(parts)
+}
+
 /// Tells the model that another agent has written this prompt. `is_delegated` if one has also started the
 /// session that gets it. Clients show that in their own way, so they don't get these words.
 pub fn say_who(prompt: &mut Prompt, is_delegated: bool) {
@@ -397,18 +423,7 @@ fn read_attachment(
             return read_embedded(embedded, blobs);
         }
         MessageAttachment::Resource(resource) => match Content::parse(&resource.uri) {
-            Some(Content::Blob(blob)) => {
-                // The session that it comes from may be gone.
-                if !blobs.keep(&blob) {
-                    let label = &resource.label;
-                    let message = format!("The image \"{label}\" is gone. Attach it once more.");
-                    return Err(Fault::invalid(message));
-                }
-                Part::Image {
-                    blob,
-                    media_type: resource.content_type.clone().unwrap_or_default(),
-                }
-            }
+            Some(Content::Blob(blob)) => return read_kept(resource, blob, blobs),
             _ => Part::Text(describe(resource)),
         },
         _ => {
@@ -417,6 +432,48 @@ fn read_attachment(
         }
     };
     Ok((part, attachment.clone()))
+}
+
+/// Something that the host has already. `blob` can be the start of its name, because nobody writes all of it.
+fn read_kept(
+    resource: &MessageResourceAttachment,
+    blob: BlobId,
+    blobs: &dyn Blobs,
+) -> Result<(Part, MessageAttachment), Fault> {
+    let label = &resource.label;
+    let blob = blobs.find(&blob.0).unwrap_or(blob);
+    // The session that it comes from may be gone.
+    let is_gone = || Fault::invalid(format!("\"{label}\" is gone. Attach it once more."));
+    if !blobs.keep(&blob) {
+        return Err(is_gone());
+    }
+    let known = resource.content_type.as_ref();
+    let part = match known.filter(|kind| kind.starts_with("image/")) {
+        Some(media_type) => Part::Image {
+            blob: blob.clone(),
+            media_type: media_type.clone(),
+        },
+        // Only its content says what it is, and how long it takes.
+        None => {
+            let content = blobs.read(&blob).map_err(|_| is_gone())?;
+            let part = save(label, content.into(), blobs)?;
+            let is_other = || format!("\"{label}\" is neither an image nor a recording.");
+            part.ok_or_else(|| Fault::invalid(is_other()))?
+        }
+    };
+    let (Part::Image { blob, media_type }
+    | Part::File {
+        blob, media_type, ..
+    }) = &part
+    else {
+        return Err(is_gone());
+    };
+    let reference = MessageAttachment::Resource(MessageResourceAttachment {
+        uri: Content::Blob(blob.clone()).uri(),
+        content_type: Some(media_type.clone()),
+        ..resource.clone()
+    });
+    Ok((part, reference))
 }
 
 fn read_embedded(
@@ -431,10 +488,22 @@ fn read_embedded(
         let message = format!("\"{label}\" is too large. The limit is 20 MB.");
         return Err(Fault::invalid(message));
     }
-    if let Some(media_type) = image_type(&bytes) {
-        let blob = blobs.write(&bytes).map_err(|error| {
-            Fault::internal(format!("The image \"{label}\" couldn't be saved: {error}."))
-        })?;
+    let size = bytes.len();
+    let part = match image_type(&bytes) {
+        Some(media_type) if !media::is_too_large(&bytes) => {
+            let blob = write(label, &bytes, blobs)?;
+            let media_type = media_type.into();
+            Some(Part::Image { blob, media_type })
+        }
+        _ => save(label, bytes.clone(), blobs)?,
+    };
+    if let Some(
+        part @ (Part::Image { blob, media_type }
+        | Part::File {
+            blob, media_type, ..
+        }),
+    ) = &part
+    {
         // Everyone who opens the chat gets the message, so it shouldn't have megabytes in it.
         let reference = MessageAttachment::Resource(MessageResourceAttachment {
             label: label.clone(),
@@ -442,26 +511,42 @@ fn read_embedded(
             display_kind: embedded.display_kind.clone(),
             meta: embedded.meta.clone(),
             uri: Content::Blob(blob.clone()).uri(),
-            size_hint: i64::try_from(bytes.len()).ok(),
-            content_type: Some(media_type.into()),
+            size_hint: i64::try_from(size).ok(),
+            content_type: Some(media_type.clone()),
             nonce: None,
             selection: None,
             extra: embedded.extra.clone(),
         });
-        let media_type = media_type.into();
-        return Ok((Part::Image { blob, media_type }, reference));
+        return Ok((part.clone(), reference));
     }
     let Ok(text) = String::from_utf8(bytes) else {
         let kind = &embedded.content_type;
         return Err(Fault::invalid(format!(
-            "Models can't read \"{label}\" ({kind}). They can read text and images of the types \
-             PNG, JPEG, GIF and WebP."
+            "Models can't read \"{label}\" ({kind}). They can read text and images of the types PNG, JPEG, \
+             GIF and WebP, and some can hear recordings of the types WAV, Ogg, MP3, M4A and WebM."
         )));
     };
     let lines = lines(embedded.selection.as_ref());
     let text = format!("Attached: {label}{lines}:\n{text}");
     let attachment = MessageAttachment::EmbeddedResource(embedded.clone());
     Ok((Part::Text(text), attachment))
+}
+
+/// Makes an image or a recording fit for a model. `None` if it's something else.
+pub fn save(label: &str, bytes: Vec<u8>, blobs: &dyn Blobs) -> Result<Option<Part>, Fault> {
+    let Some(kind) = media::Kind::of(&bytes) else {
+        return Ok(None);
+    };
+    let media = kind
+        .prepare(bytes)
+        .map_err(|problem| Fault::invalid(format!("\"{label}\": {problem}.")))?;
+    let blob = write(label, &media.bytes, blobs)?;
+    Ok(Some(media.part(blob)))
+}
+
+fn write(label: &str, bytes: &[u8], blobs: &dyn Blobs) -> Result<BlobId, Fault> {
+    let failed = |error| Fault::internal(format!("\"{label}\" couldn't be saved: {error}."));
+    blobs.write(bytes).map_err(failed)
 }
 
 /// The agent can look at it with its tools.
@@ -516,6 +601,14 @@ pub fn show(message: &UserMessage, extra: &Value, model: Option<ModelSelection>)
                     "contentType": media_type,
                     "displayKind": "image",
                 })),
+                Part::File {
+                    blob, media_type, ..
+                } => images.push(json!({
+                    "type": "resource",
+                    "label": "Recording",
+                    "uri": Content::Blob(blob.clone()).uri(),
+                    "contentType": media_type,
+                })),
             }
         }
         if !images.is_empty() {
@@ -550,7 +643,7 @@ pub fn show(message: &UserMessage, extra: &Value, model: Option<ModelSelection>)
 fn as_text(part: &Part) -> Option<&str> {
     match part {
         Part::Text(text) => Some(text),
-        Part::Image { .. } => None,
+        Part::Image { .. } | Part::File { .. } => None,
     }
 }
 
@@ -622,6 +715,11 @@ mod tests {
             let content = Bytes::copy_from_slice(content);
             self.0.lock().unwrap().insert(id.clone(), content);
             Ok(id)
+        }
+
+        fn find(&self, start: &str) -> Option<BlobId> {
+            let known = self.0.lock().unwrap();
+            known.keys().find(|id| id.0.starts_with(start)).cloned()
         }
     }
 
@@ -922,21 +1020,160 @@ mod tests {
         assert!(read_json("turn-3", embedded(b"\xFF\x00 no idea")).is_err());
     }
 
+    /// Silence, with 8,000 samples per second.
+    fn wav(millis: usize) -> Vec<u8> {
+        let size = (16 * millis) as u32;
+        let mut wav =
+            b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data"
+                .to_vec();
+        wav.extend(size.to_le_bytes());
+        wav.resize(wav.len() + size as usize, 0);
+        wav
+    }
+
+    /// Nobody believes what a client says about a file, because then a model's server would refuse it, and
+    /// everything after it.
+    #[test]
+    fn recordings_are_saved_like_images() {
+        let attached = |label: &str, data: &[u8]| {
+            json!({
+                "text": "what's this?",
+                "origin": { "kind": "user" },
+                "attachments": [{
+                    "type": "embeddedResource",
+                    "label": label,
+                    "contentType": "application/x-something",
+                    "data": BASE64_STANDARD.encode(data),
+                }],
+            })
+        };
+        let blobs = FakeBlobs::default();
+        let recording = wav(2_600);
+        let prompt = read_with(&blobs, "turn-1", attached("bell", &recording)).unwrap();
+        let expected = Part::File {
+            blob: BlobId(format!("blob-{}", recording.len())),
+            media_type: "audio/wav".into(),
+            millis: Some(2_600),
+        };
+        assert_eq!(prompt.message.parts[1], expected);
+        let message = shown(&prompt);
+        let attachment = &message["attachments"][0];
+        assert_eq!(attachment["type"], "resource");
+        assert_eq!(attachment["contentType"], "audio/wav");
+        assert!(attachment.get("data").is_none());
+        // Somebody edits the prompt and sends it again.
+        let again = read_with(&blobs, "turn-2", message.clone()).unwrap();
+        assert_eq!(again.message, prompt.message);
+        assert_eq!(shown(&again), message);
+        let gone = read_json("turn-2", message).unwrap_err();
+        assert_eq!(gone.message, "\"bell\" is gone. Attach it once more.");
+
+        for (data, problem) in [
+            (
+                wav(20),
+                "\"a\": this recording is too short: 20 ms. Models can't hear less than 50 ms.",
+            ),
+            (
+                b"fLaC\0\0\0\x22".to_vec(),
+                "\"a\": this is a recording, but models can't hear FLAC files.",
+            ),
+            (
+                b"\xFF\x00 no idea".to_vec(),
+                "Models can't read \"a\" (application/x-something).",
+            ),
+        ] {
+            let fault = read_json("turn-3", attached("a", &data)).unwrap_err();
+            assert!(fault.message.starts_with(problem), "{}", fault.message);
+        }
+    }
+
+    /// A model has nothing but this. So each file needs its name, and a path is no use.
+    #[test]
+    fn a_question_comes_after_its_files() {
+        let blobs = FakeBlobs::default();
+        let sound = wav(500);
+        let recording = Part::File {
+            blob: blobs.write(&sound).unwrap(),
+            media_type: "audio/wav".into(),
+            millis: Some(500),
+        };
+        let message = |text: &str, attachments: Value| json!({ "text": text, "origin": { "kind": "user" }, "attachments": attachments });
+        let file = |label: &str, content: &[u8]| {
+            json!({
+                "type": "embeddedResource",
+                "label": label,
+                "contentType": "application/octet-stream",
+                "data": BASE64_STANDARD.encode(content),
+            })
+        };
+        let place =
+            |label: &str, uri: &str| json!({ "type": "resource", "label": label, "uri": uri });
+        // Nobody writes all of an ID.
+        let kept = place("b", "x-sepulkit-content:/blob/blob-8");
+        let all = json!([file("a", &sound), kept, file("c.txt", b"Notes")]);
+        let asked = serde_json::from_value(message("Which one?", all)).unwrap();
+        let text = |text: &str| Part::Text(text.into());
+        let expected = [
+            text("a:"),
+            recording.clone(),
+            text("b:"),
+            recording.clone(),
+            text("Attached: c.txt:\nNotes"),
+            text("Which one?"),
+        ];
+        assert_eq!(question(&asked, &blobs).unwrap(), expected);
+
+        for (text, attachments, problem) in [
+            (" \n", json!([]), "What's the question?"),
+            (
+                "Why?",
+                json!([place("d", "file:///d.ogg")]),
+                "The model has no tools",
+            ),
+            (
+                "Why?",
+                json!([place("e", "x-sepulkit-content:/blob/e")]),
+                "\"e\" is gone.",
+            ),
+        ] {
+            let asked = serde_json::from_value(message(text, attachments)).unwrap();
+            let fault = question(&asked, &blobs).unwrap_err();
+            assert!(fault.message.starts_with(problem), "{}", fault.message);
+        }
+
+        // In a prompt, the same is enough, and everybody who sees it gets the rest.
+        let prompt = read_with(&blobs, "turn-1", message("Listen", json!([kept]))).unwrap();
+        assert_eq!(prompt.message.parts, [text("Listen"), recording]);
+        let attachment = &shown(&prompt)["attachments"][0];
+        let uri = format!("x-sepulkit-content:/blob/blob-{}", sound.len());
+        assert_eq!(attachment["uri"], uri);
+        assert_eq!(attachment["contentType"], "audio/wav");
+    }
+
     #[test]
     fn a_prompt_without_details_shows_all_its_parts() {
         let image = Part::Image {
             blob: BlobId("ab".into()),
             media_type: "image/png".into(),
         };
+        let recording = Part::File {
+            blob: BlobId("cd".into()),
+            media_type: "audio/ogg".into(),
+            millis: None,
+        };
+        let text = |text: &str| Part::Text(text.into());
         let message = UserMessage {
             author: Author::User,
-            parts: vec![Part::Text("a".into()), image, Part::Text("b".into())],
+            parts: vec![text("a"), image, text("b"), recording],
         };
 
         let shown = show(&message, &Value::Null, None);
 
         assert_eq!(shown.text, "a\nb");
-        assert_eq!(shown.attachments.unwrap().len(), 1);
+        let attachments = json!(shown.attachments.unwrap());
+        assert_eq!(attachments[0]["displayKind"], "image");
+        assert_eq!(attachments[1]["contentType"], "audio/ogg");
+        assert_eq!(attachments[1].get("displayKind"), None);
 
         // An imported one can be from someone else.
         let extra = json!({ "from": { "kind": "agent", "name": "Boss" } });

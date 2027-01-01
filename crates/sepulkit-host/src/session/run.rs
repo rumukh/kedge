@@ -565,6 +565,23 @@ impl Open {
         }
     }
 
+    /// This call goes on in the background, and has asked a model something after the end of its turn. That's in
+    /// what the turn has cost, but so far, no automation has heard of it.
+    pub fn has_spent_later(&mut self, call: Option<ExecutionId>) {
+        let mut background = self.agent.agent().background().iter();
+        let left = background.find(|it| Some(it.call) == call);
+        let Some(work) = left.and_then(|it| it.work) else {
+            return;
+        };
+        let (costs, limit) = self.look_at_limit(work);
+        for cost in costs {
+            self.tell(work, cost.into_news());
+        }
+        if let Some(limit) = limit.filter(|_| !self.halts.contains_key(&work)) {
+            self.halt(work, limit);
+        }
+    }
+
     fn costs_of(&self, work: PromptId) -> Result<Vec<Cost>, StoreError> {
         costs_of(&self.host.store, self.id, work)
     }

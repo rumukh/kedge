@@ -123,6 +123,8 @@ impl fmt::Debug for Sizes {
 #[derive(Debug)]
 struct Asking {
     purpose: Purpose,
+    /// Who gets it. The user may choose another one in the meantime.
+    model: String,
     draft: Draft,
     /// Whether the reply knows that it has to [make way](Action::MakeWay). `None` if it never does.
     makes_way: Option<bool>,
@@ -371,6 +373,13 @@ impl Agent {
     /// What goes on in the background. The one that was started first comes first.
     pub fn background(&self) -> &[InBackground] {
         &self.state.carried.background
+    }
+
+    /// The turn in which this call has started, if it goes on in the background and that one isn't running.
+    pub fn earlier_turn_of(&self, call: Option<ExecutionId>) -> Option<PromptId> {
+        let mut background = self.background().iter();
+        let turn = background.find(|it| Some(it.call) == call)?.turn;
+        turn.filter(|turn| self.turn() != Some(*turn))
     }
 
     /// The tasks in the background for which the agent waits, and then it goes on by itself. One that has
@@ -669,6 +678,20 @@ impl Agent {
             } => Ok(self.show_picture(fx, request, address, picture)),
             Input::ReplyFailed { request, error } => Ok(self.take_failure(fx, request, error)),
             Input::Refreshed { request, result } => Ok(self.take_refresh(fx, request, result)),
+            Input::Spent { call, model, usage } => {
+                let record = Record::Spent {
+                    turn: self.earlier_turn_of(call),
+                    call,
+                    model,
+                    usage,
+                };
+                let is_earlier = matches!(record, Record::Spent { turn: Some(_), .. });
+                self.save(fx, record);
+                if let Some(turn) = self.turn().filter(|_| !is_earlier) {
+                    self.show_usage(fx, turn);
+                }
+                Ok(Taken::Done)
+            }
             Input::Advised { request, notes } => Ok(self.take_advice(fx, request, notes)),
             Input::Checked { call, check } => Ok(self.take_check(fx, call, check)),
             Input::Ran { call, outcome } => Ok(self.take_outcome(fx, call, outcome)),
@@ -787,7 +810,7 @@ impl Agent {
         let prompt = Prompt { by, ..prompt };
         let says_something = |part: &Part| match part {
             Part::Text(text) => !text.trim().is_empty(),
-            Part::Image { .. } => true,
+            Part::Image { .. } | Part::File { .. } => true,
         };
         if !prompt.message.parts.iter().any(says_something) {
             return Err(Refusal::Empty);
@@ -1186,6 +1209,7 @@ impl Agent {
                 retry_at: None,
                 usage,
                 bytes: None,
+                without_files: false,
             },
         );
         if usage.is_some() {
@@ -1215,6 +1239,7 @@ impl Agent {
                 retry_at: None,
                 usage,
                 bytes: None,
+                without_files: false,
             },
         );
         if usage.is_some() {
@@ -1223,6 +1248,25 @@ impl Agent {
         if let Some(thoughts) = thoughts {
             self.tell(fx, turn, None, thoughts, NoteReason::LastThought);
         }
+    }
+
+    /// No server has ever taken what's new here, and this one rejects the request. It may not like an image
+    /// or a recording, although its tool or the user's app had no objection. Without this, no request would
+    /// work any more, and the agent would never know why. So it hears the reason, and the model gets the same
+    /// again without those.
+    fn try_without_files(&mut self, fx: &mut Effects, turn: PromptId, failure: Failure) {
+        let text = words::went_out(&failure.message);
+        self.save(
+            fx,
+            Record::RequestFailed {
+                failure,
+                retry_at: None,
+                usage: None,
+                bytes: None,
+                without_files: true,
+            },
+        );
+        self.note(fx, turn, text, NoteReason::WentOut);
     }
 
     fn last_thoughts(&self) -> Option<UserMessage> {
@@ -1284,6 +1328,9 @@ impl Agent {
         let trouble = &self.state.carried.trouble;
         let is_too_long = error.kind == ModelErrorKind::InputTooLong;
         let is_too_large = error.kind == ModelErrorKind::TooManyBytes;
+        // The new one may have nothing against it. The state can't say that: it doesn't know who was only
+        // told what to summarise.
+        let asks_another = asking.model != self.state.carried.model.model;
         if error.kind.is_temporary() && trouble.failures < self.setup.limits.retries {
             let at = fx.now + self.pause(self.state.carried.trouble.failures, error.retry_after);
             let failure = Failure::from(error);
@@ -1294,18 +1341,19 @@ impl Agent {
                     retry_at: Some(at),
                     usage: None,
                     bytes: None,
+                    without_files: false,
                 },
             );
             fx.events.push(Event::Retrying { turn, failure, at });
-        } else if error.kind == ModelErrorKind::Rejected
-            && asking.purpose == Purpose::Reply
-            && self.state.may_mind_way()
-        {
+        } else if is_rejected && asking.purpose == Purpose::Reply && self.state.may_mind_way() {
             let asked = self.state.whom.last();
             self.live.suspected = asked.map(|asked| asked.model.clone());
             self.try_without_thought(fx, turn, error.message, None);
+        } else if is_rejected && asking.purpose == Purpose::Reply && self.state.may_mind_files() {
+            self.try_without_files(fx, turn, error.into());
         } else if (is_too_long || is_too_large)
             && trouble.too_long.max(trouble.too_large) < MOST_SQUEEZES
+            || is_rejected && asks_another
         {
             let size_of = &*self.live.sizes.0;
             let bytes = is_too_large.then(|| bytes::of_request(&self.state, size_of));
@@ -1316,6 +1364,7 @@ impl Agent {
                     retry_at: None,
                     usage: None,
                     bytes,
+                    without_files: false,
                 },
             );
         } else {
@@ -2115,6 +2164,7 @@ impl Agent {
         let id = self.ids.request(fx.now);
         self.live.asking = Some(Asking {
             purpose,
+            model: request.model.clone(),
             draft: Draft::new(id),
             makes_way: can_make_way.then_some(false),
         });
@@ -2163,9 +2213,10 @@ impl Agent {
             },
             system: head.system.clone(),
             tools: head.tools.clone(),
-            history: context::readable(history, self.state.carried.model.accepts_images),
+            history: context::readable(history, &self.state.carried.model),
             cache_key: self.session.to_string(),
             max_output_tokens: None,
+            once: false,
             expected: Expected::default(),
         })
     }

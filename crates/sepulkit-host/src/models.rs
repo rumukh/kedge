@@ -10,7 +10,8 @@ use sepulkit_core::{
     model::{ModelInfo, PriceStep},
 };
 use sepulkit_link::extension::{
-    CONTEXT_TIER, DEFAULT_CONTEXT, LONG_CONTEXT, THINKING_LEVEL, select_model, with_context,
+    self, CONTEXT_TIER, DEFAULT_CONTEXT, LONG_CONTEXT, ModelExtra, THINKING_LEVEL, select_model,
+    with_context,
 };
 use serde_json::Value;
 
@@ -104,6 +105,9 @@ fn show(info: &ModelInfo, long_context: Option<bool>) -> SessionModelInfo {
         settings.insert(CONTEXT_TIER.to_owned(), context);
     }
     let count = |tokens: u64| i64::try_from(tokens).ok();
+    let extra = ModelExtra {
+        supports_audio: info.accepts_audio,
+    };
     SessionModelInfo {
         id: info.id.clone(),
         provider: PROVIDER.into(),
@@ -118,7 +122,9 @@ fn show(info: &ModelInfo, long_context: Option<bool>) -> SessionModelInfo {
             properties: settings,
             required: None,
         }),
-        meta: None,
+        meta: (extra != ModelExtra::default())
+            .then(|| extension::to_meta(&extra))
+            .flatten(),
         vendor: Some(info.vendor.clone()),
     }
 }
@@ -210,6 +216,7 @@ mod tests {
             max_request_bytes: None,
             efforts: vec!["low".into(), "high".into()],
             accepts_images: true,
+            accepts_audio: false,
             price_step: Some(PriceStep {
                 tokens: 272_000,
                 input: 2.0,
@@ -236,6 +243,18 @@ mod tests {
         assert!(choose(select_model("m", Some("max"))).is_err());
         assert!(choose(select_model("other", None)).is_err());
         assert!(choose(with_context(select_model("m", None), "endless")).is_err());
+    }
+
+    #[test]
+    fn clients_hear_which_models_can_hear() {
+        for hears in [true, false] {
+            let info = ModelInfo {
+                accepts_audio: hears,
+                ..info()
+            };
+            let extra: Option<ModelExtra> = extension::from_meta(show(&info, None).meta.as_ref());
+            assert_eq!(extra.unwrap_or_default().supports_audio, hears);
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use sepulkit_core::{
     agent::{Limits, ModelChoice, Setup, Work},
     blob::BlobId,
+    id::RequestId,
     message::{
         AssistantMessage, AssistantPart, Author, Message, NativeReply, Part, Picture, StopReason,
         ToolCall, Usage,
@@ -56,6 +57,8 @@ pub struct Kind {
     promise: Option<u32>,
     /// Whether its server accepts what was finished of a reply that has made way.
     takes_back: bool,
+    /// Whether it gets recordings.
+    hears: bool,
     /// More bytes than this are too many, however few tokens they are.
     most_bytes: u64,
     /// Whether the host knows that. Then no request may ever have more.
@@ -69,9 +72,9 @@ pub struct Kinds {
     /// The host knows all of the above, except for how they count. Then no request may ever be too
     /// large or cost more than the user wants.
     pub are_known: bool,
-    /// How many calls return an image, in percent. For models as small as the known ones, a few of them
-    /// would have too many tokens.
-    images: u64,
+    /// How many calls return an image or a recording, in percent. For models as small as the known ones, a
+    /// few of them would have too many tokens.
+    files: u64,
 }
 
 impl Kinds {
@@ -83,24 +86,26 @@ impl Kinds {
         let takes_back = rng.percent(80);
         let kind = Kind {
             name: String::new(),
-            // What the model hasn't seen yet never goes out, so some messages have to fit. One of them may
-            // say what another one was thinking.
-            limit: limit.max(45_000 / bytes_for_ten_tokens),
+            // What the model hasn't seen yet never goes out, so all prompts have to fit, with what Sepulkit says
+            // about them. That may also be what a model was thinking.
+            limit: limit.max(70_000 / bytes_for_ten_tokens),
             bytes_for_ten_tokens,
             price_step: None,
             promise: None,
             takes_back,
+            hears: false,
             most_bytes: rng.pick(&[5 << 20, 10_000_000, 20_000_000]),
             says_most_bytes: rng.percent(50),
         };
         let kind = |number| Kind {
             name: format!("model-{number}"),
+            hears: number > 0,
             ..kind.clone()
         };
         Self {
             kinds: (0..3).map(kind).collect(),
             are_known: false,
-            images: rng.pick(&[5, 60, 60]),
+            files: rng.pick(&[5, 60, 60]),
         }
     }
 
@@ -114,6 +119,7 @@ impl Kinds {
             price_step,
             promise,
             takes_back: name.len() as u64 != 10 + refuses,
+            hears: false,
             most_bytes: u64::MAX,
             says_most_bytes: false,
         };
@@ -125,7 +131,7 @@ impl Kinds {
                 kind("third-small", 12_000, bytes, None, None),
             ],
             are_known: true,
-            images: 0,
+            files: 0,
         }
     }
 
@@ -155,6 +161,7 @@ impl Kinds {
             },
             cache_minutes_from_start: kind.promise,
             cache_renews: self.are_known && kind.promise.is_none() && rng.percent(80),
+            accepts_audio: kind.hears,
             ..ModelChoice::unknown(&kind.name)
         }
     }
@@ -173,7 +180,7 @@ impl Kinds {
         match self.are_known {
             true => 4,
             // There have to be some before they're too many.
-            false if self.images > 50 => 12,
+            false if self.files > 50 => 12,
             false => 25,
         }
     }
@@ -214,11 +221,20 @@ pub struct Model {
     /// Like Claude, it refuses everything as long as it gets something that it has refused.
     bears_grudges: bool,
     grudges: Vec<Grudge>,
+    /// The one whose refusal the host has in mind. It still gets what it has refused.
+    refused: Option<String>,
     /// It has refused only because it still gets something that the host knew about.
     pub refuses_again: bool,
     /// The last request didn't work because of what was finished of a reply that has made way. The host
     /// can do something about that.
     pub minds_way: bool,
+    /// The same because of an image or a recording.
+    pub minds_file: bool,
+    /// It's about to reject this request.
+    pub rejects: Option<(RequestId, String)>,
+    /// What it has rejected last, and the host knows that. Until the end of the turn, nobody may send it again
+    /// unless the user has done something since.
+    pub rejected: Option<String>,
     /// Fewer calls and no trouble, so that everything comes to an end.
     pub calm: bool,
     calls: u64,
@@ -254,8 +270,12 @@ impl Model {
             cut_off: rng.pick(&[4, 4, 4, 4, 60]),
             bears_grudges: rng.percent(60),
             grudges: Vec::new(),
+            refused: None,
             refuses_again: false,
             minds_way: false,
+            minds_file: false,
+            rejects: None,
+            rejected: None,
             rng,
             calm: false,
             calls: 0,
@@ -288,6 +308,7 @@ impl Model {
     pub fn answer(&mut self, request: &ModelRequest, choice: &ModelChoice) -> Stream {
         self.kind = self.kind_of(request).clone();
         (self.refuses_again, self.minds_way) = (false, false);
+        self.minds_file = false;
         let (size, bytes) = (self.tokens(request), self.bytes(request));
         if bytes > self.kind.most_bytes {
             let about = format!("{bytes} of {} bytes", self.kind.most_bytes);
@@ -304,6 +325,22 @@ impl Model {
         }
         if let (Some(step), false) = (self.kind.price_step, choice.long_context == Some(true)) {
             assert!(size <= step, "{size} tokens cost more than the user wants");
+        }
+        // A server looks at these before it asks any model.
+        let files = request.history.iter().flat_map(|message| message.parts());
+        let files: Vec<&Part> = files.filter(|part| part.blob().is_some()).collect();
+        let hears = self.kind.hears || !files.iter().any(|file| file.is_recording());
+        assert!(hears, "it can't hear, and the host knows that");
+        let lengths = files.iter().map(|file| match file {
+            Part::File { millis, .. } => millis.unwrap_or(0),
+            _ => 0,
+        });
+        let fits = !self.has_images || lengths.sum::<u64>() <= MOST_SOUND;
+        assert!(fits, "the host sends more sound than any server takes");
+        let is_broken = |file: &&Part| file.blob().is_some_and(|blob| blob.0.starts_with(BROKEN));
+        if files.iter().any(is_broken) {
+            self.minds_file = true;
+            return self.fail(ModelErrorKind::Rejected, 0, None);
         }
         let made_way = made_way(&request.history, &self.kind.name);
         if !made_way.is_empty() && !is_summary(request) {
@@ -401,19 +438,30 @@ impl Model {
         self.stream(parts, StopReason::Refusal, size)
     }
 
-    /// The host has saved that this model has refused.
-    pub fn refusal_arrived(&mut self, model: &str) {
+    /// The host has saved this.
+    pub fn reply_arrived(&mut self, reply: &AssistantMessage) {
+        let model = &reply.model;
+        let is_same = self.refused.as_ref() == Some(model);
+        if reply.stop != StopReason::Refusal {
+            // Nobody knows how one that has made way would have ended.
+            self.refused
+                .take_if(|_| is_same && !reply.stop.is_made_way());
+            return;
+        }
         // Nobody asks it once more if the user has chosen another one by then.
-        self.refuses_again &= self.chosen == model;
+        self.refuses_again &= self.chosen == *model;
         self.others_are_forgotten(model);
+        self.refused = Some(model.clone());
         for grudge in &mut self.grudges {
-            grudge.is_known |= grudge.is_new && grudge.model == model;
+            // If it had refused something before, the host takes that for the reason.
+            grudge.is_known |= !is_same && grudge.is_new && grudge.model == *model;
         }
     }
 
     /// The host has begun a fresh stretch. The model that's chosen doesn't get what it has refused. But what
     /// others have refused is still there.
     pub fn stretch_began(&mut self) {
+        self.refused = None;
         self.others_are_forgotten(&self.chosen.clone());
     }
 
@@ -467,6 +515,8 @@ impl Model {
             number if number < self.kinds.done() => 0,
             ..75 => 1,
             75..85 => 2,
+            // With more, a single step could be too large for the smallest of the known ones.
+            _ if self.kinds.are_known => 3 + self.rng.below(4),
             _ => 3 + self.rng.below(6),
         };
         let mut parts = Vec::new();
@@ -522,11 +572,9 @@ impl Model {
             "fail": trouble && self.rng.percent(25),
             "bad": trouble && self.rng.percent(4),
             "ask": self.rng.percent(12),
-            "image": match self.rng.percent(self.kinds.images) {
-                // The largest one is more than some servers take.
-                true => self.rng.pick(&[50, 1_000, 3_000, 9_000]) * 1_000,
-                false => 0,
-            },
+            "file": self.rng.percent(self.kinds.files).then(|| kind_of_file(&mut self.rng)),
+            // The largest one is more than some servers take.
+            "bytes": self.rng.pick(&[50, 1_000, 3_000, 9_000]) * 1_000,
             "stubborn": trouble && self.rng.percent(10),
         });
         if name == "shell" {
@@ -649,6 +697,50 @@ impl Model {
     }
 }
 
+/// In milliseconds. Every server that can hear has this limit, and the host knows it.
+const MOST_SOUND: u64 = 23 * 60_000;
+
+/// What a tool or a user can come up with. Mostly, a server takes it.
+fn kind_of_file(rng: &mut Rng) -> &'static str {
+    match rng.percent(7) {
+        true => rng.pick(&["broken image", "broken recording"]),
+        false => rng.pick(&["image", "recording"]),
+    }
+}
+
+/// How the names of those begin that no server takes, although nobody has noticed that before.
+const BROKEN: &str = "bad";
+
+/// `number` tells them apart, mostly already at the start of the ID. The end says how many bytes it has.
+fn file(what: &str, number: u64, bytes: u64) -> Part {
+    let start = match what.starts_with("broken") {
+        true => BROKEN,
+        false => "a11",
+    };
+    let first = number & 0xfffff;
+    let blob = BlobId(format!("{start}{first:05x}{number:040x}{bytes:016x}"));
+    match what.ends_with("recording") {
+        // As many tokens as an image.
+        true => Part::File {
+            blob,
+            media_type: "audio/ogg".into(),
+            millis: Some(60_000),
+        },
+        false => Part::Image {
+            blob,
+            media_type: "image/png".into(),
+        },
+    }
+}
+
+pub fn size_of(blob: &BlobId) -> Option<u64> {
+    u64::from_str_radix(blob.0.get(48..)?, 16).ok()
+}
+
+pub fn some_file(rng: &mut Rng) -> Part {
+    let what = kind_of_file(rng);
+    file(what, rng.next(), 1_000 * rng.pick(&[50, 1_000]))
+}
 /// The replies that have made way since the last complete one, if this model gets them back as they came.
 fn made_way<'a>(history: &'a [Arc<Message>], model: &str) -> Vec<&'a AssistantMessage> {
     let history = history.iter().rev().take_while(|it| !is_answer(it));
@@ -733,7 +825,7 @@ fn size(request: &ModelRequest) -> u64 {
     let parts = |parts: &[Part]| -> u64 {
         let sizes = parts.iter().map(|part| match part {
             Part::Text(text) => text.len() as u64,
-            Part::Image { .. } => 3_000,
+            Part::Image { .. } | Part::File { .. } => 3_000,
         });
         sizes.sum()
     };
@@ -748,6 +840,19 @@ fn size(request: &ModelRequest) -> u64 {
         }
     });
     history.sum::<u64>() + 300
+}
+
+/// The same for two requests that only differ in their number.
+pub fn whole(request: &ModelRequest) -> String {
+    let messages = request.history.iter().map(|it| as_json(it));
+    let start = format!(
+        "{}\n{:?}\n{}",
+        request.model, request.effort, request.system
+    );
+    std::iter::once(start)
+        .chain(messages)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn is_summary(request: &ModelRequest) -> bool {
@@ -822,8 +927,9 @@ pub fn outcome(work: &Work, is_partial: bool) -> ToolOutcome {
         if is_partial { "only half of it " } else { "" },
         "x".repeat(size)
     ))];
-    if let Some(size @ 1..) = work.arguments["image"].as_u64() {
-        parts.push(image(work.arguments["n"].as_u64().unwrap(), size));
+    if let Some(what) = work.arguments["file"].as_str() {
+        let bytes = work.arguments["bytes"].as_u64().unwrap();
+        parts.push(file(what, work.call.0.as_u128() as u64, bytes));
     }
     let count = match &work.state {
         Some(state) => state["count"].as_u64().unwrap() + 1,
@@ -836,18 +942,6 @@ pub fn outcome(work: &Work, is_partial: bool) -> ToolOutcome {
         state: (!flag(work, "read")).then(|| json!({ "count": count })),
         ..ToolOutcome::default()
     }
-}
-
-/// Its ID looks like all others, but it says how many bytes it has.
-pub fn image(number: u64, size: u64) -> Part {
-    Part::Image {
-        blob: BlobId(format!("{number:08x}{size:056x}")),
-        media_type: "image/png".into(),
-    }
-}
-
-pub fn size_of(blob: &BlobId) -> Option<u64> {
-    u64::from_str_radix(blob.0.get(48..)?, 16).ok()
 }
 
 pub fn images(request: &ModelRequest) -> impl Iterator<Item = &BlobId> {

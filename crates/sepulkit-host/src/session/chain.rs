@@ -14,7 +14,7 @@
 
 use ahp_types::{errors::ahp_error_codes as ahp, state::MessageKind};
 use sepulkit_core::{
-    agent::Left,
+    agent::{Left, ModelChoice},
     id::{ExecutionId, GrantId, PromptId, SessionId},
     message::{Author, UserMessage},
 };
@@ -90,16 +90,33 @@ impl Actor {
         });
     }
 
-    /// What the agent of this session passes on.
-    fn next_in_chain(&mut self, wish: &Wish) -> Result<Giver, Fault> {
-        let (id, starts_agent) = (self.id, wish.starts_agent);
-        let limit = wish.work.and_then(|work| match self.open() {
+    /// A command of this agent wants to ask a model something. Gives the model of the session, or `None` if
+    /// there's no such session.
+    pub fn may_ask(&mut self, work: Option<PromptId>) -> Result<Option<ModelChoice>, Fault> {
+        self.is_within_limit(work)?;
+        match self.open() {
+            Ok(open) => Ok(Some(open.current_model())),
+            Err(fault) if fault.code == ahp::SESSION_NOT_FOUND => Ok(None),
+            Err(fault) => Err(fault),
+        }
+    }
+
+    /// Fails if this is for a run of an automation that has reached its limit.
+    fn is_within_limit(&mut self, work: Option<PromptId>) -> Result<(), Fault> {
+        let limit = work.and_then(|work| match self.open() {
             Ok(open) => open.limit_of(work),
             Err(_) => self.host.automations.limit_of(work),
         });
-        if let Some(limit) = limit {
-            return Err(Fault::invalid(&*limit.message));
+        match limit {
+            Some(limit) => Err(Fault::invalid(&*limit.message)),
+            None => Ok(()),
         }
+    }
+
+    /// What the agent of this session passes on.
+    fn next_in_chain(&mut self, wish: &Wish) -> Result<Giver, Fault> {
+        let (id, starts_agent) = (self.id, wish.starts_agent);
+        self.is_within_limit(wish.work)?;
         let open = match self.open() {
             Ok(open) => open,
             // Somebody tries out another Sepulkit, for example, and the agent is from the usual one.

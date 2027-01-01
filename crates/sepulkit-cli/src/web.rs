@@ -79,11 +79,7 @@ async fn ask<R: DeserializeOwned>(
     let mut link = Link::connect(on).await?;
     let answer = link.try_to(method, params).await?;
     answer.map_err(|failure: Failure| match failure.code() {
-        Some(METHOD_NOT_FOUND) => {
-            let device = link.there().unwrap_or("this computer");
-            let program = link.program();
-            format!("The Sepulkit on {device} is too old for that. `{program} update` helps.")
-        }
+        Some(METHOD_NOT_FOUND) => link.too_old(),
         _ => failure.to_string(),
     })
 }

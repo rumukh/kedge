@@ -23,7 +23,7 @@ fn count(request: &ModelRequest) -> u64 {
     let parts = |parts: &[Part]| -> usize {
         let sizes = parts.iter().map(|part| match part {
             Part::Text(text) => length(text),
-            Part::Image { .. } => 4_000,
+            Part::Image { .. } | Part::File { .. } => 4_000,
         });
         sizes.sum()
     };
@@ -170,7 +170,7 @@ impl Rig {
         }
     }
 
-    /// All but the first one.
+    /// All but the first one. Images and recordings are counted together.
     pub fn stretches(&self) -> Vec<(StretchReason, u32, u32, bool)> {
         let items = self.events.iter().filter_map(|event| match event {
             Event::ItemAdded {
@@ -179,10 +179,11 @@ impl Rig {
                         why,
                         cleared,
                         images,
+                        recordings,
                         summarised,
                     },
                 ..
-            } => Some((*why, *cleared, *images, *summarised)),
+            } => Some((*why, *cleared, images + recordings, *summarised)),
             _ => None,
         });
         items.collect()
@@ -605,6 +606,30 @@ fn what_was_counted_isnt_questioned_because_of_new_tools() {
     rig.crash();
     assert!(rig.asked().size > 760_000);
     assert_eq!(rig.stretches(), [(StretchReason::NewTools, 0, 0, false)]);
+}
+
+/// A fresh stretch with new tools is as large as the conversation was. If there's no answer before the computer
+/// falls asleep, all of it costs the full price again.
+#[test]
+fn a_long_break_also_counts_before_the_first_answer_of_a_stretch() {
+    let mut rig = Rig::at_work(claude());
+    rig.fill(700_000, &"x".repeat(23_000));
+    let mut tools = rig.setup.tools.to_vec();
+    tools[0].description = "Does it better.".into();
+    rig.setup.tools = tools.into();
+    rig.crash();
+    assert_eq!(rig.stretches(), [(StretchReason::NewTools, 0, 0, false)]);
+    rig.wait(Duration::from_secs(3_660));
+    rig.crash();
+    let [(StretchReason::Break, cleared, 0, false)] = rig.stretches()[..] else {
+        panic!("{:?}", rig.stretches());
+    };
+    assert!(cleared > 10);
+    assert!(rig.asked().size < 200_000);
+    // That's as small as it gets.
+    rig.wait(Duration::from_secs(3_660));
+    rig.crash();
+    assert_eq!(rig.stretches(), []);
 }
 
 /// An hour after the last request, no server has anything of a conversation in its cache any more, so
@@ -1031,6 +1056,31 @@ fn a_model_that_takes_over_is_told_what_has_happened() {
     assert!(summary < gap && gap < newest);
 }
 
+/// For example because nobody may use it any more. Each try would be rejected, and there'd be no end to it.
+#[test]
+fn a_model_that_rejects_what_it_was_told_isnt_asked_again() {
+    let mut rig = Rig::at_work(claude());
+    let asked = rig.asked();
+    let long = text(&"z".repeat(1_000_000));
+    rig.reply_to(&asked, vec![long, call("shell", "{\"n\":0}")]);
+    rig.runs_with(outcome("ok", false));
+    let asked = rig.asked();
+    let next = ModelChoice {
+        max_input_tokens: 272_000,
+        ..ModelChoice::unknown("gpt-5.3-codex")
+    };
+    rig.send(Input::UseModel(next)).unwrap();
+    rig.reply_to(&asked, vec![text("Wait."), call("shell", "{}")]);
+    rig.runs_with(outcome("ok", false));
+
+    let asked = rig.asked();
+    assert!(wants_summary(&asked.request));
+    assert_eq!(asked.request.history.len(), 1);
+    fail(&mut rig, &asked, ModelErrorKind::Rejected);
+    assert!(rig.asks_nothing());
+    assert!(matches!(rig.ends()[..], [(_, TurnEnd::Failed(_))]));
+}
+
 #[test]
 fn old_thinking_goes_out_with_the_outputs() {
     let mut rig = Rig::at_work(claude());
@@ -1055,15 +1105,20 @@ fn old_thinking_goes_out_with_the_outputs() {
         rig.runs_with(outcome("ok", false));
     };
     think(&mut rig, "claude-opus-5.6");
-    // An output with two images, and the last ones are recent.
+    // An output with two images and a recording, and the last ones are recent.
     let asked = rig.asked();
     rig.reply_to(&asked, vec![call("shell", "{}")]);
-    let mut pictures = outcome("", false);
+    let mut pictures = outcome(&"x".repeat(2_000), false);
     let image = Part::Image {
         blob: BlobId("00".into()),
         media_type: "image/png".into(),
     };
-    pictures.parts = vec![image.clone(), image];
+    let recording = Part::File {
+        blob: BlobId("01".into()),
+        media_type: "audio/ogg".into(),
+        millis: Some(2_000),
+    };
+    pictures.parts.extend([image.clone(), image, recording]);
     rig.runs_with(pictures);
     rig.fill(700_000, &"x".repeat(100_000));
     think(&mut rig, "claude-opus-5.6");
@@ -1082,11 +1137,16 @@ fn old_thinking_goes_out_with_the_outputs() {
         });
     // No other model can use the thoughts of Sonnet.
     assert_eq!(thoughts.collect::<Vec<_>>(), ["claude-opus-5.6"]);
-    let [(StretchReason::Full, cleared, images, false)] = rig.stretches()[..] else {
+    let [(StretchReason::Full, cleared, others, false)] = rig.stretches()[..] else {
         panic!("{:?}", rig.stretches());
     };
     assert!(cleared > 10);
-    assert_eq!(images, 2);
+    assert_eq!(others, 3);
+    let lines = readable(&request);
+    let is_named = |line: &&String| {
+        line.contains(" and 2 images and a recording of old output cleared. To see it: ")
+    };
+    assert_eq!(lines.iter().filter(is_named).count(), 1);
 }
 
 /// So earlier versions can read them.

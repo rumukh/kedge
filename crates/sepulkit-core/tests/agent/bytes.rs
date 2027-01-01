@@ -23,11 +23,29 @@ fn gemini() -> ModelChoice {
     }
 }
 
+/// It can hear.
+fn astra() -> ModelChoice {
+    ModelChoice {
+        max_request_bytes: Some(LARGE),
+        accepts_audio: true,
+        ..model("gpt-6.3-astra")
+    }
+}
+
 /// An image whose ID says how many KB it has.
 fn image(number: u64, kilobytes: u64) -> Part {
     Part::Image {
         blob: BlobId(format!("{number:08x}-{kilobytes}")),
         media_type: "image/png".into(),
+    }
+}
+
+/// The same for a song of 2:36 minutes.
+fn recording(number: u64, kilobytes: u64) -> Part {
+    Part::File {
+        blob: BlobId(format!("{number:08x}-{kilobytes}")),
+        media_type: "audio/ogg".into(),
+        millis: Some(156_000),
     }
 }
 
@@ -91,27 +109,25 @@ impl Rig {
 }
 
 #[test]
-fn many_images_never_make_a_request_too_large_and_need_no_summary() {
-    // With 1,600 tokens for each, that's half of what a request may have.
-    for (model, kilobytes, most, stretches) in [
-        (claude(), 1_000, LARGE, 3),
-        (gemini(), 300, SMALL, 7),
+fn many_images_and_recordings_never_make_a_request_too_large_and_need_no_summary() {
+    let of_unknown_size = ModelChoice {
+        max_request_bytes: None,
+        ..claude()
+    };
+    let look: fn(u64, u64) -> Part = image;
+    // With 1,600 tokens for each, that's half of what a request may have. And a song has 3,100.
+    for (model, content, kilobytes, most, stretches, at_once) in [
+        (claude(), look, 1_000, LARGE, 3, 6),
+        (gemini(), look, 300, SMALL, 7, 6),
         // Nobody has said how much it takes.
-        (
-            ModelChoice {
-                max_request_bytes: None,
-                ..claude()
-            },
-            1_000,
-            LARGE,
-            3,
-        ),
+        (of_unknown_size, look, 1_000, LARGE, 3, 6),
+        (astra(), recording, 3_600, LARGE, 11, 5),
     ] {
         let mut rig = Rig::looks_at_images(model);
         rig.send(say(1, "Watch it grow.", Delivery::Queue)).unwrap();
         let mut last: Option<ModelRequest> = None;
         for number in 0..60 {
-            let request = rig.look_at(&[image(number, kilobytes)]);
+            let request = rig.look_at(&[content(number, kilobytes)]);
             assert!(bytes(&request) < most, "{number}: {}", bytes(&request));
             if number > 0 {
                 assert_eq!(
@@ -139,7 +155,7 @@ fn many_images_never_make_a_request_too_large_and_need_no_summary() {
                 (why, outputs, is_summarised),
                 (StretchReason::Full, 0, false)
             );
-            assert!(images > 5, "{images} at once");
+            assert!(images >= at_once, "{images} at once");
         }
     }
 }
@@ -226,6 +242,70 @@ fn new_images_only_go_out_if_there_is_no_room_at_all() {
     let request = rig.look_at(&[]);
     assert_eq!(numbers(&request), [2]);
     assert_eq!(rig.stretches(), [], "it's still the first stretch");
+}
+
+/// Speech has few bytes, but a server takes only so many minutes of sound, whatever that is.
+#[test]
+fn nobody_gets_more_sound_than_a_server_takes() {
+    const MINUTES: u64 = 5;
+    let speech = |number: u64| Part::File {
+        blob: BlobId(format!("{number:08x}-{}", MINUTES * 120)),
+        media_type: "audio/ogg".into(),
+        millis: Some(MINUTES * 60_000),
+    };
+    let mut rig = Rig::looks_at_images(astra());
+    rig.send(say(1, "Write down what they say.", Delivery::Queue))
+        .unwrap();
+    for number in 0..12 {
+        let request = rig.look_at(&[speech(number)]);
+        let heard = numbers(&request);
+        assert!(heard.len() as u64 * MINUTES <= 23, "{heard:?}");
+        assert_eq!(heard.last().copied(), number.checked_sub(1));
+    }
+    let shrunk = rig.stretches();
+    assert!(shrunk.len() > 1);
+    for (why, _, recordings, is_summarised) in shrunk {
+        assert_eq!((why, is_summarised), (StretchReason::Full, false));
+        assert!(recordings > 1);
+    }
+}
+
+/// A model that can't hear only gets a text for each of them, so nothing has to go out. But then the user
+/// chooses one that can.
+#[test]
+fn recordings_only_count_for_models_that_can_hear() {
+    let mut rig = Rig::looks_at_images(claude());
+    rig.send(say(1, "Find the best one.", Delivery::Queue))
+        .unwrap();
+    for number in 0..20 {
+        rig.look_at(&[recording(number, 3_600)]);
+    }
+    let request = rig.look_at(&[]);
+    assert!(numbers(&request).is_empty());
+    assert_eq!(rig.stretches(), []);
+
+    rig.send(Input::UseModel(astra())).unwrap();
+    let all: Vec<_> = (20..30).map(|number| recording(number, 3_600)).collect();
+    rig.look_at(&all);
+    let request = rig.look_at(&[]);
+    // Those that it has never got don't all fit.
+    assert_eq!(numbers(&request), (24..30).collect::<Vec<_>>());
+    assert!(bytes(&request) < LARGE);
+    assert!(
+        rig.stretches()
+            .iter()
+            .all(|(_, _, _, is_summarised)| !is_summarised)
+    );
+    let texts = readable(&request).join("\n");
+    for text in [
+        "[A recording was here. To ask a model about it, run `sepulkit ask --attach 00000000-360 \
+         'QUESTION'` in your shell.]",
+        "[There was no room for this recording, so you haven't heard it. If that happens again, make it \
+         smaller. To ask a model about it, run `sepulkit ask --attach 00000017-360 'QUESTION'` in your \
+         shell.]",
+    ] {
+        assert!(texts.contains(text), "{texts}");
+    }
 }
 
 /// Nobody notices a limit that's lower than what we think, except by trying.

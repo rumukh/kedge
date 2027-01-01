@@ -264,7 +264,7 @@ impl Offer {
         let model = models.find(|model| model.info.id == id);
         model.cloned().ok_or_else(|| {
             error(
-                ModelErrorKind::Rejected,
+                ModelErrorKind::NotAllowed,
                 format!("Copilot doesn't offer the model {id} to you."),
             )
         })

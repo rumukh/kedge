@@ -56,8 +56,9 @@ impl Store {
         Ok(swept)
     }
 
-    /// Somebody is about to delete a session or to replace it, so its content may stay behind.
-    pub(crate) fn leave_content_behind(&self) {
+    /// Soon, there may be content that no session has. Somebody is about to delete or to replace a session, for
+    /// example, or needs the content for something else. The next [sweep](Self::sweep) looks for it.
+    pub fn leave_content_behind(&self) {
         self.0.left_behind.fetch_add(1, Ordering::SeqCst);
         if let Err(error) = self.look_again() {
             tracing::warn!(%error, "couldn't note that there's content to delete");

@@ -520,9 +520,25 @@ impl Link {
         method: &str,
         params: impl Serialize,
     ) -> Result<R> {
-        let client = self.client.clone();
-        let answer = self.hear(client.request_now(method, params)).await?;
+        let answer = self.try_now(method, params).await?;
         answer.map_err(|failure| failure.to_string())
+    }
+
+    /// The same if it matters why there's no answer.
+    pub async fn try_now<R: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<std::result::Result<R, Failure>> {
+        let client = self.client.clone();
+        self.hear(client.request_now(method, params)).await
+    }
+
+    /// What to say if the host doesn't know a request yet.
+    pub fn too_old(&self) -> String {
+        let device = self.there().unwrap_or("this computer");
+        let program = self.program();
+        format!("The Sepulkit on {device} is too old for that. `{program} update` helps.")
     }
 
     /// The same if it matters why the host refuses it.

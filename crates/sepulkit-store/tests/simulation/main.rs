@@ -144,6 +144,10 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             without_thought,
             in_a_row,
             thoughts_told,
+            without_files,
+            spent,
+            spent_later,
+            spent_beside,
             too_early,
             approvals,
             consulted,
@@ -189,6 +193,8 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             without_thought,
             in_a_row,
             thoughts_told,
+            spent,
+            spent_later,
             too_early,
             approvals,
             consulted,
@@ -206,8 +212,9 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             beside,
         ];
         assert!(least.iter().all(|count| *count > 100), "{least:?}");
-        // At most once in each run, because the host remembers it.
-        assert!(too_large > 20, "{too_large}");
+        // The first one comes at most once in each run, because the host remembers it. The others are rare, too.
+        let rare = [too_large, without_files, spent_beside];
+        assert!(rare.iter().all(|count| *count > 10), "{rare:?}");
     }
 }
 

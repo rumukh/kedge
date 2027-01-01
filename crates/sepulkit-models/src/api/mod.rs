@@ -10,7 +10,7 @@ mod responses;
 #[cfg(test)]
 mod simulation;
 
-pub(crate) use history::Images;
+pub(crate) use history::Files;
 use sepulkit_core::{
     message::{AssistantMessage, Cost, CostUnit, Usage},
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
@@ -76,12 +76,17 @@ impl Api {
 pub(crate) struct Input<'a> {
     pub model: &'a Model,
     pub request: &'a ModelRequest,
-    pub images: &'a Images,
+    pub files: &'a Files,
     /// Ask for an error if something before an earlier thought has changed.
     pub strict: bool,
     /// Leave out everything that only newer models know: that the effort changes within the
     /// conversation, and how to use the cache.
     pub plain: bool,
+}
+
+/// Whether the model gets recordings as they are. Only one of the APIs has a word for them.
+pub(crate) fn hears(model: &Model) -> bool {
+    model.info.accepts_audio && model.endpoint.api == Api::Responses
 }
 
 impl Input<'_> {

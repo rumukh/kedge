@@ -726,15 +726,28 @@ impl State {
                 usage,
                 failure,
             } => self.take_refresh(sent_at(*request, at), usage.as_ref(), *failure),
+            Record::Spent { usage, turn, .. } => {
+                if turn.is_none() {
+                    self.carried.usage += *usage;
+                }
+                // If it goes on, it does so with this.
+                let failed = self.carried.failed.as_mut();
+                let failed = failed.filter(|failed| turn.is_none_or(|turn| turn == failed.id));
+                if let Some(failed) = failed {
+                    failed.usage += *usage;
+                }
+            }
             Record::RequestFailed {
                 failure,
                 retry_at,
                 usage,
                 bytes,
+                without_files,
             } => {
                 let size = context::size(self);
                 let may_mind_way = self.may_mind_way();
                 let has_content = bytes::has_content(self);
+                let asks_another = self.asks_another();
                 let trouble = &mut self.carried.trouble;
                 trouble.failures += 1;
                 trouble.wait = retry_at.map(|until| Wait { since: at, until });
@@ -755,8 +768,11 @@ impl State {
                         trouble.too_long += 1;
                         trouble.rejected.get_or_insert(size);
                     }
+                    FailureKind::Rejected if *without_files => self.lose_new_files(),
                     // It may only be about what the model has thought last.
                     FailureKind::Rejected if may_mind_way => lose_originals(&mut self.history),
+                    // The new one may have nothing against it.
+                    FailureKind::Rejected if asks_another => {}
                     // The same request would only be rejected again.
                     FailureKind::Rejected | FailureKind::NotAllowed => trouble.repair = true,
                     _ => {}
@@ -1230,6 +1246,37 @@ impl State {
         made_way(&self.history).any(|(_, reply)| Some(context::family(&reply.model)) == asked)
     }
 
+    /// Whether the last request had an image or a recording that the server of its model has never taken.
+    pub fn may_mind_files(&self) -> bool {
+        !self.asks_another() && self.new_files().next().is_some()
+    }
+
+    fn lose_new_files(&mut self) {
+        for (place, rest) in self.new_files().collect::<Vec<_>>() {
+            self.history[place] = rest;
+        }
+    }
+
+    /// The messages with files that this model has never answered to, and what's left of them without those.
+    /// Others may have had fewer objections, or never got what's in there: if they can't hear, they only had
+    /// a text for a recording.
+    fn new_files(&self) -> impl Iterator<Item = (usize, Arc<Message>)> {
+        let model = &self.carried.model;
+        let is_answer = |message: &Arc<Message>| matches!(&**message, Message::Assistant(it) if it.model == model.model);
+        let last = self.history.iter().rposition(is_answer);
+        let messages = self.history.iter().enumerate();
+        let new = messages.skip(last.map_or(0, |last| last + 1));
+        new.filter_map(move |(place, message)| {
+            Some((place, context::without_files(message, model)?))
+        })
+    }
+
+    /// Whether the user has chosen another model since the last request.
+    pub fn asks_another(&self) -> bool {
+        let chosen = &self.carried.model.model;
+        self.whom.last().is_some_and(|asked| asked.model != *chosen)
+    }
+
     /// Whether the model would get its own words last. No server accepts that.
     pub fn ends_with_made_way(&self) -> bool {
         let last = self.history.last().map(|message| &**message);
@@ -1334,11 +1381,11 @@ impl State {
         });
         let texts = parts.flatten().filter_map(|part| match part {
             Part::Text(text) => Some(text),
-            Part::Image { .. } => None,
+            Part::Image { .. } | Part::File { .. } => None,
         });
         message.parts.iter().all(|part| match part {
             Part::Text(text) => texts.clone().any(|result| result.contains(text.trim())),
-            Part::Image { .. } => false,
+            Part::Image { .. } | Part::File { .. } => false,
         })
     }
 

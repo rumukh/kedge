@@ -4,6 +4,7 @@
 mod background;
 mod bytes;
 mod context;
+mod files;
 mod keep;
 mod said;
 mod way;
@@ -403,6 +404,7 @@ fn readable(request: &ModelRequest) -> Vec<String> {
         let texts = parts.iter().map(|part| match part {
             Part::Text(text) => text.clone(),
             Part::Image { .. } => "(image)".into(),
+            Part::File { .. } => "(recording)".into(),
         });
         texts.collect::<Vec<_>>().join(" ")
     };
@@ -1781,12 +1783,15 @@ fn a_rejected_history_can_be_repaired() {
     picture.parts.push(image);
     rig.ran(read, picture);
 
+    // It has taken the picture, so that isn't the reason.
+    rig.reply(vec![text("A cat.")]);
+    rig.send(say(2, "Sure?", Delivery::Queue)).unwrap();
     let reject = |rig: &mut Rig| {
         let (request, sent) = rig.ask();
         let error = error(ModelErrorKind::Rejected, None);
         rig.send(Input::ReplyFailed { request, error }).unwrap();
         assert_eq!(rig.agent.status(), Status::Failed);
-        rig.send(Input::Resume { turn: id(1) }).unwrap();
+        rig.send(Input::Resume { turn: id(2) }).unwrap();
         sent
     };
     assert_eq!(readable(&reject(&mut rig))[2], "Result: a picture (image)");

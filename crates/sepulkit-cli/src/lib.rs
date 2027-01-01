@@ -6,6 +6,8 @@
 
 mod allow_all;
 mod args;
+mod ask;
+mod attach;
 mod automations;
 mod autostart;
 mod browser;
@@ -143,6 +145,14 @@ async fn run(arguments: Arguments) -> Result<u8> {
             return web::run(on, &what, all, json).await.map(|()| once::DONE);
         }
         Some(Command::Browser { what }) => return browser::run(on, &what, json).await,
+        Some(Command::Ask {
+            model,
+            attach,
+            question,
+        }) => {
+            let asked = ask::run(on, model.as_deref(), &attach, &question, json);
+            return asked.await.map(|()| once::DONE);
+        }
         _ => {}
     }
     let is_talk = matches!(arguments.command, None | Some(Command::Open { .. }));

@@ -234,12 +234,16 @@ impl Draft {
 
     /// For the app to add their content after loading a draft.
     pub fn images_mut(&mut self) -> impl Iterator<Item = &mut Image> {
+        self.prompts_mut().flat_map(Prompt::images_mut)
+    }
+
+    /// Everything in here that the user has written.
+    pub fn prompts_mut(&mut self) -> impl Iterator<Item = &mut Prompt> {
         let waiting = self.waiting.iter_mut().chain(&mut self.left);
         let waiting = waiting.flat_map(|waiting| [&mut waiting.original, &mut waiting.prompt]);
         let sent = self.sent.iter_mut().map(|sent| &mut sent.prompt);
         let prompts = std::iter::once(&mut self.prompt).chain(waiting).chain(sent);
-        let prompts = prompts.chain(&mut self.unfinished);
-        prompts.flat_map(Prompt::images_mut)
+        prompts.chain(&mut self.unfinished)
     }
 }
 

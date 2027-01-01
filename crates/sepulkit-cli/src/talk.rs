@@ -980,6 +980,7 @@ impl Chatting {
         let prompt = Prompt {
             id: Uuid::now_v7().to_string(),
             text: text.to_owned(),
+            attachments: Vec::new(),
             model: None,
             // If the agent isn't working any more, or not yet, this starts it.
             steers: now,

@@ -36,7 +36,7 @@ use ahp_types::{
 };
 use sepulkit_core::{
     agent::{Input, ModelChoice, NoteReason, Prompt, Stopped},
-    id::{ExecutionId, GrantId, RequestId, SessionId},
+    id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
     message::UserMessage,
 };
 use sepulkit_extensions as extensions;
@@ -145,6 +145,15 @@ pub enum Job {
     Where(Box<dyn FnOnce(Result<extensions::Place, Fault>) + Send>),
     /// An agent wants to give work to another one.
     GiveWork(Wish),
+    /// A command of this agent wants to ask a model something, see [`ask`](crate::ask). The answer is the
+    /// model of the session, or `None` if there's no such session.
+    MayAsk {
+        /// See [`Wish::work`].
+        work: Option<PromptId>,
+        answer: oneshot::Sender<Result<Option<ModelChoice>, Fault>>,
+    },
+    /// What that has used, see [`Input::Spent`].
+    Spent(Input),
     /// The user has done something in an extension that sends this.
     Prompt {
         prompt: Prompt,
@@ -725,6 +734,16 @@ impl Actor {
                 work(open.map(|open| open.whereabouts()));
             }
             Job::GiveWork(wish) => self.give_work(wish),
+            Job::MayAsk { work, answer } => {
+                let _ = answer.send(self.may_ask(work));
+            }
+            Job::Spent(input) => match self.open() {
+                Ok(open) => open.report(input),
+                Err(fault) => {
+                    let session = self.id;
+                    tracing::warn!(%session, "couldn't save what an agent has asked: {}", fault.message);
+                }
+            },
             Job::Prompt { prompt, answer } => {
                 let done = match self.open() {
                     Ok(open) => {

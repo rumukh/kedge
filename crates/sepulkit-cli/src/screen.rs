@@ -22,7 +22,7 @@ use rustyline::{
 pub use sepulkit_link::text::clean;
 use sepulkit_link::{remote::invitation::Squares, text::is_tricky};
 
-use crate::{editor, images::Image, terminal::AsBefore, transcript::Screen};
+use crate::{editor, terminal::AsBefore, transcript::Screen};
 
 const DIM: &str = "\x1b[2m";
 const BOLD: &str = "\x1b[1m";
@@ -142,7 +142,7 @@ impl Screen for Script {
     }
 
     /// The user has just written it.
-    fn prompt(&mut self, _: &str, _: &str, _: &[Image]) {}
+    fn prompt(&mut self, _: &str, _: &str, _: &[String]) {}
 }
 
 /// Everything goes to the standard output, to be read from top to bottom.
@@ -157,9 +157,9 @@ impl Screen for Page {
         write_out(&format!("{DIM}{}{PLAIN}\n", clean(line)));
     }
 
-    fn prompt(&mut self, _: &str, text: &str, images: &[Image]) {
+    fn prompt(&mut self, _: &str, text: &str, attached: &[String]) {
         write_out(&format!("{BOLD}{}{PLAIN}\n", clean(&quoted(text))));
-        images.iter().for_each(|image| self.note(&image.describe()));
+        attached.iter().for_each(|line| self.note(line));
         write_out("\n");
     }
 }
@@ -170,7 +170,7 @@ pub struct Silent;
 impl Screen for Silent {
     fn say(&mut self, _: &str) {}
     fn note(&mut self, _: &str) {}
-    fn prompt(&mut self, _: &str, _: &str, _: &[Image]) {}
+    fn prompt(&mut self, _: &str, _: &str, _: &[String]) {}
 }
 
 /// For talking. Whole lines appear above the line that the user is writing.
@@ -232,13 +232,11 @@ impl Screen for Console {
         self.print(DIM, line);
     }
 
-    fn prompt(&mut self, turn: &str, text: &str, images: &[Image]) {
+    fn prompt(&mut self, turn: &str, text: &str, attached: &[String]) {
         self.end_line();
         if self.just_written.take().as_deref() != Some(turn) {
             self.print(BOLD, &quoted(text));
-            for image in images {
-                self.print(DIM, &image.describe());
-            }
+            attached.iter().for_each(|line| self.print(DIM, line));
         }
     }
 

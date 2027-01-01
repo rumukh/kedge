@@ -1,11 +1,12 @@
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use async_trait::async_trait;
 use sepulkit_core::{
     blob::Blobs,
+    message::Part,
     model::{
         MakeWay, ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, ReplyStream,
     },
@@ -14,7 +15,7 @@ use tokio::task::spawn_blocking;
 
 use crate::{
     access::{Access, Model},
-    api::{Images, Input, Prepared, prepare, reader},
+    api::{Files, Input, Prepared, hears, prepare, reader},
     error::error,
     http::{Failure, Http, Limits},
 };
@@ -25,12 +26,21 @@ pub struct Provider<A> {
     blobs: Arc<dyn Blobs>,
     http: Http,
     strict: bool,
-    /// Models that turned out to know less than expected, see [`Input::plain`].
-    plain: Mutex<HashSet<String>>,
+    /// Models that turned out to be capable of less than expected.
+    lacking: Mutex<HashMap<String, Lacks>>,
+}
+
+/// What a model can't do, although its name promised it.
+#[derive(Clone, Copy, Default)]
+struct Lacks {
+    /// See [`Input::plain`].
+    news: bool,
+    /// See [`ModelInfo::accepts_audio`].
+    hearing: bool,
 }
 
 impl<A: Access> Provider<A> {
-    /// `blobs` has the images of the conversations.
+    /// `blobs` has the images and recordings of the conversations.
     pub fn new(access: A, blobs: Arc<dyn Blobs>) -> Result<Self, ModelError> {
         Self::with_limits(access, blobs, Limits::default())
     }
@@ -45,7 +55,7 @@ impl<A: Access> Provider<A> {
             blobs,
             http: Http::new(limits)?,
             strict: false,
-            plain: Mutex::default(),
+            lacking: Mutex::default(),
         })
     }
 
@@ -67,53 +77,81 @@ impl<A: Access> Provider<A> {
         way: &MakeWay,
     ) -> Result<ReplyStream, Failure> {
         let id = &model.info.id;
-        let plain = self.plain().contains(id);
-        let prepared = self.prepare(model, request, plain).await?;
-        let is_plain = prepared.plain;
-        let send = |prepared| {
+        let mut lacks = self.lacks(id);
+        let mut doubtful = None;
+        let mut parts = request.history.iter().flat_map(|message| message.parts());
+        let has_to_hear = request.once && parts.any(Part::is_recording);
+        loop {
+            if has_to_hear && (lacks.hearing || !hears(model)) {
+                let problem = error(ModelErrorKind::Rejected, "This model can't hear.");
+                return Err(Failure::Hearing(problem));
+            }
+            let prepared = self.prepare(model, request, lacks).await?;
+            let is_plain = prepared.plain;
             let reader = reader(model, self.strict);
             let (way, expected) = (way.clone(), request.expected);
-            self.http.ask(model, prepared, reader, way, expected)
-        };
-        let refused = match send(prepared).await {
-            Err(Failure::Format(reason)) if !is_plain => reason,
-            result => return result,
-        };
-        // Maybe this server doesn't know everything we have used. Then no conversation could ever
-        // go on. This isn't a second attempt at the same request, and one that's refused costs
-        // nothing.
-        let prepared = self.prepare(model, request, true).await?;
-        let reply = send(prepared).await?;
-        tracing::warn!(model = id, reason = %refused, "the model knows less than expected");
-        self.plain().insert(id.clone());
-        Ok(reply)
+            // None of these is a second attempt at the same request, and one that's refused costs nothing.
+            match self.http.ask(model, prepared, reader, way, expected).await {
+                Err(Failure::Hearing(reason)) if !lacks.hearing => {
+                    tracing::warn!(model = id, %reason, "the model can't hear");
+                    lacks.hearing = true;
+                    self.note(id, |known| known.hearing = true);
+                }
+                // Maybe this server doesn't know everything we have used. Then no conversation could
+                // ever go on.
+                Err(Failure::Format(reason)) if !is_plain => {
+                    lacks.news = true;
+                    doubtful = Some(reason);
+                }
+                Ok(reply) => {
+                    if let Some(reason) = doubtful {
+                        tracing::warn!(model = id, %reason, "the model knows less than expected");
+                        self.note(id, |known| known.news = true);
+                    }
+                    return Ok(reply);
+                }
+                refused => return refused,
+            }
+        }
     }
-    fn plain(&self) -> MutexGuard<'_, HashSet<String>> {
-        self.plain.lock().unwrap_or_else(PoisonError::into_inner)
+
+    fn lacks(&self, model: &str) -> Lacks {
+        self.known().get(model).copied().unwrap_or_default()
+    }
+
+    fn note(&self, model: &str, change: impl FnOnce(&mut Lacks)) {
+        change(self.known().entry(model.to_owned()).or_default());
+    }
+
+    fn known(&self) -> MutexGuard<'_, HashMap<String, Lacks>> {
+        self.lacking.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     async fn prepare(
         &self,
         model: &Arc<Model>,
         request: &Arc<ModelRequest>,
-        plain: bool,
+        lacks: Lacks,
     ) -> Result<Prepared, Failure> {
         let prepared = spawn_blocking({
             let (model, request) = (model.clone(), request.clone());
             let (blobs, strict) = (self.blobs.clone(), self.strict);
             move || {
-                let images = Images::load(&request.history, &*blobs).map_err(|reason| {
+                let hears = hears(&model) && !lacks.hearing;
+                let files = Files::load(&request.history, hears, &*blobs).map_err(|reason| {
                     error(
                         ModelErrorKind::Rejected,
-                        format!("Can't read an image of this conversation: {reason}"),
+                        format!(
+                            "Can't read an image or a recording of this conversation: {reason}"
+                        ),
                     )
                 })?;
                 prepare(&Input {
                     model: &model,
                     request: &request,
-                    images: &images,
+                    files: &files,
                     strict,
-                    plain,
+                    plain: lacks.news,
                 })
             }
         });
@@ -129,7 +167,14 @@ impl<A: Access> Provider<A> {
 impl<A: Access> ModelProvider for Provider<A> {
     async fn models(&self) -> Result<Vec<ModelInfo>, ModelError> {
         let models = self.access.models().await?;
-        Ok(models.iter().map(|model| model.info.clone()).collect())
+        let infos = models.iter().map(|model| {
+            let hears = hears(model) && !self.lacks(&model.info.id).hearing;
+            ModelInfo {
+                accepts_audio: hears,
+                ..model.info.clone()
+            }
+        });
+        Ok(infos.collect())
     }
 
     async fn reply(&self, request: ModelRequest, way: MakeWay) -> Result<ReplyStream, ModelError> {
@@ -137,15 +182,20 @@ impl<A: Access> ModelProvider for Provider<A> {
         let request = Arc::new(request);
         match self.ask(&model, &request, &way).await {
             Ok(stream) => return Ok(stream),
-            Err(Failure::Format(reason) | Failure::Other(reason)) => return Err(reason),
+            Err(Failure::Hearing(reason) | Failure::Format(reason) | Failure::Other(reason)) => {
+                return Err(reason);
+            }
             Err(Failure::Credential(_)) => {}
         }
         tracing::info!("the credential was refused, asking for a new one");
         let model = self.access.renew(&model).await?;
-        self.ask(&model, &request, &way).await.map_err(|failure| {
-            let (Failure::Credential(reason) | Failure::Format(reason) | Failure::Other(reason)) =
-                failure;
-            reason
-        })
+        self.ask(&model, &request, &way)
+            .await
+            .map_err(|failure| match failure {
+                Failure::Credential(it)
+                | Failure::Hearing(it)
+                | Failure::Format(it)
+                | Failure::Other(it) => it,
+            })
     }
 }

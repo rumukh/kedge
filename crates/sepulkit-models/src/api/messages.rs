@@ -16,7 +16,7 @@ use super::{
     Api, Bill, Input, Progress, ReadReply, Sorted, Transformation, check_thoughts,
     effort::{Change, Efforts},
     half_known,
-    history::{Entry, Image, Piece, entries, note},
+    history::{Entry, File, Piece, entries, note},
     lenient, object, parse,
     parts::Parts,
     sealed_tokens,
@@ -164,7 +164,9 @@ impl<'a> From<Piece<'a>> for Block<'a> {
     fn from(piece: Piece<'a>) -> Self {
         match piece {
             Piece::Text(text) => Self::text(text),
-            Piece::Image(Image { media_type, data }) => Self::Image {
+            // This API has no word for it, so no model here hears anything.
+            Piece::Recording(_) => Self::text("[A recording.]"),
+            Piece::Image(File { media_type, data }) => Self::Image {
                 source: Source {
                     r#type: "base64",
                     media_type,
@@ -221,14 +223,18 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
             }
         }
     }
-    mark_end(&mut messages);
+    if !request.once {
+        mark_end(&mut messages);
+    }
     change_effort(&mut messages, new_effort);
 
     let mut system = Vec::new();
     let (shared, own) = request.system_parts();
     if !shared.trim().is_empty() {
         let mut block = Block::text(shared);
-        block.mark();
+        if !request.once {
+            block.mark();
+        }
         system.push(block);
     }
     if !own.is_empty() {
