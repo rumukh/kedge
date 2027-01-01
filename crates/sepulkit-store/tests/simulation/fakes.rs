@@ -56,6 +56,10 @@ pub struct Kind {
     promise: Option<u32>,
     /// Whether its server accepts what was finished of a reply that has made way.
     takes_back: bool,
+    /// More bytes than this are too many, however few tokens they are.
+    most_bytes: u64,
+    /// Whether the host knows that. Then no request may ever have more.
+    says_most_bytes: bool,
 }
 
 /// The models that the user can choose.
@@ -65,6 +69,9 @@ pub struct Kinds {
     /// The host knows all of the above, except for how they count. Then no request may ever be too
     /// large or cost more than the user wants.
     pub are_known: bool,
+    /// How many calls return an image, in percent. For models as small as the known ones, a few of them
+    /// would have too many tokens.
+    images: u64,
 }
 
 impl Kinds {
@@ -83,6 +90,8 @@ impl Kinds {
             price_step: None,
             promise: None,
             takes_back,
+            most_bytes: rng.pick(&[5 << 20, 10_000_000, 20_000_000]),
+            says_most_bytes: rng.percent(50),
         };
         let kind = |number| Kind {
             name: format!("model-{number}"),
@@ -91,6 +100,7 @@ impl Kinds {
         Self {
             kinds: (0..3).map(kind).collect(),
             are_known: false,
+            images: rng.pick(&[5, 60, 60]),
         }
     }
 
@@ -104,6 +114,8 @@ impl Kinds {
             price_step,
             promise,
             takes_back: name.len() as u64 != 10 + refuses,
+            most_bytes: u64::MAX,
+            says_most_bytes: false,
         };
         let bytes = rng.pick(&[24, 30, 36]);
         Self {
@@ -113,6 +125,7 @@ impl Kinds {
                 kind("third-small", 12_000, bytes, None, None),
             ],
             are_known: true,
+            images: 0,
         }
     }
 
@@ -131,6 +144,7 @@ impl Kinds {
         ModelChoice {
             effort: rng.pick(&[None, Some("low"), Some("high")]).map(Into::into),
             max_input_tokens: if self.are_known { kind.limit } else { 0 },
+            max_request_bytes: kind.says_most_bytes.then_some(kind.most_bytes),
             price_step: kind.price_step,
             long_context: kind
                 .price_step
@@ -158,6 +172,8 @@ impl Kinds {
     fn done(&self) -> u64 {
         match self.are_known {
             true => 4,
+            // There have to be some before they're too many.
+            false if self.images > 50 => 12,
             false => 25,
         }
     }
@@ -208,6 +224,8 @@ pub struct Model {
     pub calm: bool,
     calls: u64,
     last_call: Option<(String, String)>,
+    /// Whether the images of the conversation are really there.
+    pub has_images: bool,
 }
 
 struct Grudge {
@@ -243,6 +261,7 @@ impl Model {
             calm: false,
             calls: 0,
             last_call: None,
+            has_images: true,
         }
     }
 
@@ -257,11 +276,28 @@ impl Model {
         size(request) * 10 / self.kind_of(request).bytes_for_ten_tokens
     }
 
+    /// The size of its body. An image that's gone is only a few words.
+    pub fn bytes(&self, request: &ModelRequest) -> u64 {
+        let messages = request.history.iter();
+        let texts = messages.map(|it| as_json(it).len() as u64).sum::<u64>();
+        let images = images(request).filter(|_| self.has_images);
+        let images = images.filter_map(size_of).map(|size| size.div_ceil(3) * 4);
+        texts + images.sum::<u64>()
+    }
+
     /// `choice` is the one that the request is for.
     pub fn answer(&mut self, request: &ModelRequest, choice: &ModelChoice) -> Stream {
         self.kind = self.kind_of(request).clone();
         (self.refuses_again, self.minds_way) = (false, false);
-        let size = self.tokens(request);
+        let (size, bytes) = (self.tokens(request), self.bytes(request));
+        if bytes > self.kind.most_bytes {
+            let about = format!("{bytes} of {} bytes", self.kind.most_bytes);
+            assert!(
+                !self.kind.says_most_bytes,
+                "the host sends too much: {about}"
+            );
+            return self.fail(ModelErrorKind::TooManyBytes, 0, None);
+        }
         if size > self.kind.limit {
             let about = format!("{size} of {} tokens", self.kind.limit);
             assert!(!self.kinds.are_known, "the host sends too much: {about}");
@@ -487,8 +523,11 @@ impl Model {
             "fail": trouble && self.rng.percent(25),
             "bad": trouble && self.rng.percent(4),
             "ask": self.rng.percent(12),
-            // For models as small as the known ones, a few of them would be too much.
-            "image": !self.kinds.are_known && self.rng.percent(5),
+            "image": match self.rng.percent(self.kinds.images) {
+                // The largest one is more than some servers take.
+                true => self.rng.pick(&[50, 1_000, 3_000, 9_000]) * 1_000,
+                false => 0,
+            },
             "stubborn": trouble && self.rng.percent(10),
         });
         if name == "shell" {
@@ -784,11 +823,8 @@ pub fn outcome(work: &Work, is_partial: bool) -> ToolOutcome {
         if is_partial { "only half of it " } else { "" },
         "x".repeat(size)
     ))];
-    if flag(work, "image") {
-        parts.push(Part::Image {
-            blob: BlobId("ab".repeat(32)),
-            media_type: "image/png".into(),
-        });
+    if let Some(size @ 1..) = work.arguments["image"].as_u64() {
+        parts.push(image(work.arguments["n"].as_u64().unwrap(), size));
     }
     let count = match &work.state {
         Some(state) => state["count"].as_u64().unwrap() + 1,
@@ -801,6 +837,27 @@ pub fn outcome(work: &Work, is_partial: bool) -> ToolOutcome {
         state: (!flag(work, "read")).then(|| json!({ "count": count })),
         ..ToolOutcome::default()
     }
+}
+
+/// Its ID looks like all others, but it says how many bytes it has.
+pub fn image(number: u64, size: u64) -> Part {
+    Part::Image {
+        blob: BlobId(format!("{number:08x}{size:056x}")),
+        media_type: "image/png".into(),
+    }
+}
+
+pub fn size_of(blob: &BlobId) -> Option<u64> {
+    u64::from_str_radix(blob.0.get(48..)?, 16).ok()
+}
+
+pub fn images(request: &ModelRequest) -> impl Iterator<Item = &BlobId> {
+    let parts = request.history.iter().flat_map(|message| match &**message {
+        Message::User(message) => &message.parts[..],
+        Message::ToolResult(result) => &result.parts,
+        Message::Assistant(_) => &[],
+    });
+    parts.filter_map(Part::blob)
 }
 
 pub fn picture() -> Picture {

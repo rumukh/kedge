@@ -1,6 +1,7 @@
 //! Single commands, for people in a hurry and for scripts.
 
 use std::{
+    env,
     io::{self, Read},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -30,7 +31,7 @@ use crate::{
     calls::{self, Output},
     choices, devices, editor,
     extensions::{self, asked_by},
-    images,
+    images::{self, Image},
     link::{Link, NOT_ALL, Result, Sessions, Talk, is_quotable, is_word},
     running,
     screen::{self, Page, Script, Silent, has_user, print},
@@ -215,8 +216,17 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             }
         }
         Command::Image { session, image, to } => {
-            let talk = open(link, &session).await?;
-            let image = images::find(link, &talk, image.as_deref()).await?;
+            let own = work::own_session().filter(|_| link.there().is_none());
+            let is_id = image.is_none() && images::is_start_of_id(&session);
+            let image = match own.filter(|_| is_id) {
+                Some(own) => own_image(link, &Talk::new(&own), &session).await?,
+                None => {
+                    let talk = open(link, &session).await?;
+                    images::find(link, &talk, image.as_deref()).await?
+                }
+            };
+            // An agent only wants to read it. In the project, nobody would clean it up.
+            let to = to.or_else(|| work::is_agent().then(env::temp_dir));
             let path = images::save(link, &image, to.as_deref()).await?;
             match json {
                 true => print_json(&json!({ "path": path })),
@@ -836,6 +846,19 @@ async fn own_output(link: &mut Link, own: &Talk, id: &str, json: bool) -> Result
     }
     show_output(link, &talk, &output, json);
     Ok(())
+}
+
+/// The same for an image.
+async fn own_image(link: &mut Link, own: &Talk, id: &str) -> Result<Image> {
+    link.open(own, 1).await?;
+    match images::find(link, own, Some(id)).await {
+        Ok(image) => Ok(image),
+        Err(problem) => {
+            let talk = open(link, id).await;
+            let talk = talk.map_err(|other| format!("{problem}\n{other}"))?;
+            images::find(link, &talk, None).await
+        }
+    }
 }
 
 fn show_output(link: &Link, talk: &Talk, output: &Output, json: bool) {

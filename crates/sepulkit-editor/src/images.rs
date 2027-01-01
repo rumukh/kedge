@@ -22,6 +22,11 @@ use crate::content::Image;
 
 /// Copilot's models take up to 3 MB for one image.
 const LARGEST: usize = 3 * 1024 * 1024;
+/// Each request has all images of its conversation, and no server takes a request of any size. So a larger
+/// file is also tried as a JPEG, as for the images that an agent looks at itself.
+const LARGE_FILE: usize = 500_000;
+/// With this, models read small text nearly as well as in a PNG.
+const QUALITY: u8 = 90;
 /// Some models take no larger ones, whatever their size in bytes.
 const LONGEST_SIDE: u32 = 8_000;
 /// Models make larger images smaller before they look at them, so nothing gets lost with this.
@@ -126,7 +131,8 @@ pub fn load(source: Source, name: Option<String>) -> Option<Loaded> {
             content,
             media_type,
             size: (decoded.width(), decoded.height()),
-        },
+        }
+        .or_smaller(&decoded),
         None => encode(decoded)?,
     };
     let Encoded {
@@ -202,6 +208,25 @@ struct Encoded {
     size: (u32, u32),
 }
 
+impl Encoded {
+    /// The same image as a JPEG, if this is a large file and that one is smaller. Nothing in a JPEG can move
+    /// or be transparent.
+    fn or_smaller(self, image: &DynamicImage) -> Self {
+        let is_small = self.content.len() <= LARGE_FILE;
+        if is_small || self.media_type == "image/gif" || is_transparent(image) {
+            return self;
+        }
+        match jpeg(image) {
+            Some(content) if content.len() < self.content.len() => Self {
+                content: content.into(),
+                media_type: "image/jpeg",
+                ..self
+            },
+            _ => self,
+        }
+    }
+}
+
 /// As a PNG if that's small enough, or else as a smaller image, or else as a JPEG.
 fn encode(mut image: DynamicImage) -> Option<Encoded> {
     let done = |content: Vec<u8>, media_type, image: &DynamicImage| {
@@ -215,19 +240,27 @@ fn encode(mut image: DynamicImage) -> Option<Encoded> {
     if longest(&image) <= LONGEST_SIDE
         && let Some(encoded) = done(png(&image)?, "image/png", &image)
     {
-        return Some(encoded);
+        return Some(encoded.or_smaller(&image));
     }
     if longest(&image) > USEFUL_SIDE {
         image = image.resize(USEFUL_SIDE, USEFUL_SIDE, FilterType::CatmullRom);
         if let Some(encoded) = done(png(&image)?, "image/png", &image) {
-            return Some(encoded);
+            return Some(encoded.or_smaller(&image));
         }
     }
-    let image = DynamicImage::from(on_white(&image));
+    done(jpeg(&image)?, "image/jpeg", &image)
+}
+
+fn is_transparent(image: &DynamicImage) -> bool {
+    let is_clear = |pixel: &image::Rgba<u8>| pixel.0[3] < u8::MAX;
+    image.color().has_alpha() && image.to_rgba8().pixels().any(is_clear)
+}
+
+fn jpeg(image: &DynamicImage) -> Option<Vec<u8>> {
     let mut content = Vec::new();
-    let encoder = JpegEncoder::new_with_quality(&mut content, 88);
-    image.write_with_encoder(encoder).ok()?;
-    done(content, "image/jpeg", &image)
+    let encoder = JpegEncoder::new_with_quality(&mut content, QUALITY);
+    on_white(image).write_with_encoder(encoder).ok()?;
+    Some(content)
 }
 
 fn png(image: &DynamicImage) -> Option<Vec<u8>> {
@@ -385,6 +418,32 @@ mod tests {
         let content = saved(&drawn(9_000, 10), ImageFormat::Png);
         let image = load(Source::File(content), None).unwrap().image;
         assert_eq!((image.width, image.height), (2_048, 2));
+    }
+
+    #[test]
+    fn a_large_file_is_sent_in_its_smallest_form() {
+        let large = noise(700, 500);
+        let original = saved(&large, ImageFormat::Png);
+        let image = load(Source::File(original.clone()), None).unwrap().image;
+        let content = image.content.unwrap();
+        assert_eq!(image.media_type, "image/jpeg");
+        assert_eq!((image.width, image.height), (700, 500));
+        assert_eq!(image.blob, blob_id(&content));
+        assert!(content.len() < original.len());
+
+        // As a JPEG, one of them would look different, and the other one would be larger.
+        let mut glass = large.to_rgba8();
+        glass.put_pixel(0, 0, image::Rgba([0; 4]));
+        let mut random = Random::new(6);
+        let dots = image::RgbImage::from_fn(900, 900, |_, _| {
+            image::Rgb([random.below(2) as u8 * 255; 3])
+        });
+        for image in [DynamicImage::from(glass), dots.into()] {
+            let original = saved(&image, ImageFormat::Png);
+            assert!((LARGE_FILE..LARGEST).contains(&original.len()));
+            let image = load(Source::File(original.clone()), None).unwrap().image;
+            assert!(image.content == Some(original), "{}", image.media_type);
+        }
     }
 
     #[test]

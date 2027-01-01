@@ -229,7 +229,7 @@ async fn nothing_else_is_tried_again() {
     for (status, code, kind) in [
         (400, "model_not_supported", ModelErrorKind::Rejected),
         (403, "cyber_policy", ModelErrorKind::NotAllowed),
-        (413, "", ModelErrorKind::InputTooLong),
+        (413, "", ModelErrorKind::TooManyBytes),
         (429, "", ModelErrorKind::RateLimited),
         (500, "", ModelErrorKind::Unavailable),
         (529, "", ModelErrorKind::Unavailable),
@@ -244,6 +244,36 @@ async fn nothing_else_is_tried_again() {
             assert_eq!((reason.kind, requests), (kind, 1), "{api:?} {status}");
             assert_eq!(reason.retry_after, Some(Duration::from_secs(7)));
         }
+    }
+}
+
+/// Sending 40 MB only to hear that would take a while.
+#[tokio::test]
+async fn a_request_with_too_many_bytes_is_never_sent() {
+    let long = |length: usize| {
+        request(
+            Api::Responses,
+            vec![says(Author::User, &"x".repeat(length))],
+        )
+    };
+    let body = {
+        let server = Server::start([Answer::new(500, "text/plain", "enough")]).await;
+        let _ = provider(&server.url)
+            .reply(long(3_000), MakeWay::default())
+            .await;
+        server.requests().remove(0).body.len() as u64
+    };
+    for (most, kind, requests) in [
+        (body, ModelErrorKind::Unavailable, 1),
+        (body - 1, ModelErrorKind::TooManyBytes, 0),
+    ] {
+        let server = Server::start([Answer::new(500, "text/plain", "enough")]).await;
+        let mut access = TestAccess::new(&server.url);
+        access.max_request_bytes = Some(most);
+        let provider = Provider::new(access, Arc::new(TestBlobs::default())).unwrap();
+        let reason = provider.reply(long(3_000), MakeWay::default()).await;
+        assert_eq!(reason.err().unwrap().kind, kind);
+        assert_eq!(server.requests().len(), requests);
     }
 }
 

@@ -9,6 +9,7 @@ use std::path::Path;
 
 use super::{context::shorten, input::Stopped, state::InBackground};
 use crate::{
+    blob::BlobId,
     message::{AssistantMessage, AssistantPart, Author, Part, ToolCall, UserMessage},
     tool::Background,
 };
@@ -329,7 +330,38 @@ pub(super) const USER_IS_ASKED: &str = "From now on, the user is asked again bef
 
 pub(super) const NO_IMAGES: &str = "[An image. You can't see images.]";
 
+/// Nobody says how to get it back, because maybe it was the reason why nothing went on.
 pub(super) const IMAGE_CLEARED: &str = "[An image was here. It was cleared to save space.]";
+
+/// Where an image was that the agent has seen. It's still saved, like an [output](output_cleared).
+pub(super) fn image_cleared(blob: &BlobId) -> String {
+    format!(
+        "[An old image was cleared. To see it: {IMAGE} {}]",
+        start(blob)
+    )
+}
+
+/// What's left of a content that went out because the request had too many bytes. Text never does. If it's
+/// new, the agent has to know that it hasn't seen it.
+pub(super) fn content_cleared(part: &Part, is_new: bool) -> String {
+    match part {
+        Part::Text(text) => text.clone(),
+        Part::Image { blob, .. } if is_new => format!(
+            "[There was no room for this image, so you haven't seen it. If that happens again, make it \
+             smaller. To see it: {IMAGE} {}]",
+            start(blob)
+        ),
+        Part::Image { blob, .. } => image_cleared(blob),
+    }
+}
+
+/// The command with which an agent gets an image of its conversation as a file.
+const IMAGE: &str = "sepulkit image";
+
+/// As much of an ID as that command needs. Two images never have the same start in practice.
+fn start(blob: &BlobId) -> &str {
+    blob.0.get(..8).unwrap_or(&blob.0)
+}
 
 /// What was there is still saved. If it's a file, it may look different by now, so reading it again is no
 /// answer to what the agent saw then. There can be hundreds of these, so they're short.

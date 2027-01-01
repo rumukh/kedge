@@ -422,14 +422,14 @@ impl<'a> Adoption<'a> {
                     self.images += 1;
                     self.image_bytes = bytes;
                 }
-                _ => *part = Part::Text(words::IMAGE_CLEARED.into()),
+                _ => *part = Part::Text(words::image_cleared(blob)),
             }
         }
     }
 }
 
 fn said_in(history: &[Arc<Message>]) -> Said {
-    Said::in_history(history, &[], words::IMAGE_CLEARED)
+    Said::in_history(history, &[], words::image_cleared)
 }
 
 /// A reply without its calls and its thinking. `None` if there's nothing else.

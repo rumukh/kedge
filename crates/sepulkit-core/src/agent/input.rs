@@ -296,6 +296,9 @@ pub struct ModelChoice {
     pub effort: Option<String>,
     /// Zero if nobody knows.
     pub max_input_tokens: u64,
+    /// See [`ModelInfo::max_request_bytes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_bytes: Option<u64>,
     pub accepts_images: bool,
     /// The most input tokens at the normal price, see [`ModelInfo::price_step`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,6 +324,7 @@ impl ModelChoice {
             model: info.id.clone(),
             effort,
             max_input_tokens: info.max_input_tokens,
+            max_request_bytes: info.max_request_bytes,
             accepts_images: info.accepts_images,
             price_step: info.price_step.map(|step| step.tokens),
             long_context,
@@ -336,6 +340,7 @@ impl ModelChoice {
             model: model.into(),
             effort: None,
             max_input_tokens: 0,
+            max_request_bytes: None,
             accepts_images: true,
             price_step: None,
             long_context: None,

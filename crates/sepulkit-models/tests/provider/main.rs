@@ -49,6 +49,7 @@ struct TestAccess {
     is_old: bool,
     has_prices: bool,
     price_step: Option<PriceStep>,
+    max_request_bytes: Option<u64>,
 }
 
 impl TestAccess {
@@ -67,6 +68,7 @@ impl TestAccess {
             is_old: false,
             has_prices: false,
             price_step: None,
+            max_request_bytes: None,
         }
     }
 }
@@ -109,6 +111,7 @@ impl Access for TestAccess {
                     vendor: "Test".into(),
                     max_input_tokens: 100_000,
                     max_output_tokens: 64_000,
+                    max_request_bytes: self.max_request_bytes,
                     efforts: ["none", "low", "medium", "high"].map(String::from).into(),
                     accepts_images: true,
                     price_step: self.price_step,

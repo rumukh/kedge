@@ -124,6 +124,9 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             told,
             stretches,
             found_again,
+            images_found_again,
+            lighter,
+            too_large,
             breaks,
             kept,
             changed,
@@ -167,6 +170,8 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             told,
             stretches,
             found_again,
+            images_found_again,
+            lighter,
             breaks,
             kept,
             changed,
@@ -201,6 +206,8 @@ fn nothing_is_lost_and_nothing_runs_twice() {
             beside,
         ];
         assert!(least.iter().all(|count| *count > 100), "{least:?}");
+        // At most once in each run, because the host remembers it.
+        assert!(too_large > 20, "{too_large}");
     }
 }
 

@@ -908,9 +908,17 @@ fn the_model_knows_what_has_happened() {
         Message::ToolResult(result) => panic!("{result:?}"),
     });
     let history: Vec<String> = history.collect();
+    // `show_parts` leaves out the last letters.
+    let cleared = format!(
+        "[An old image was cleared. To see it: sepulkit image {}",
+        &blob(b"screenshot").0[..7]
+    );
+    let prompt = format!(
+        "Look at this./Please./Attached: C:\\work\\a.txt {cleared} Attached: C:\\work\\gone.png \
+         [An image was here, but Copilot hasn't kept it.]"
+    );
     let expected = [
-        "Look at this./Please./Attached: C:\\work\\a.txt [An image was here. It was cleared to save \
-         space.] Attached: C:\\work\\gone.png [An image was here, but Copilot hasn't kept it.]",
+        &*prompt,
         "Now the other one.",
         "Faster!",
         "Sepulkit: The user stopped you here. Don't go on with this unless they",

@@ -26,7 +26,10 @@ use super::{
     state::tool_calls,
     words,
 };
-use crate::message::{AssistantMessage, AssistantPart, Author, Message, Part, UserMessage};
+use crate::{
+    blob::BlobId,
+    message::{AssistantMessage, AssistantPart, Author, Message, Part, UserMessage},
+};
 
 /// Texts of up to this many bytes stay whole for as long as there's any room for it.
 const NOT_LONG: usize = 1_000;
@@ -116,7 +119,7 @@ impl Said {
     pub fn in_history(
         history: &[Arc<Message>],
         against: &[Arc<Message>],
-        instead_of_image: &str,
+        instead_of_image: impl Fn(&BlobId) -> String,
     ) -> Self {
         let mut said = Self::default();
         let mut calls = VecDeque::new();
@@ -126,7 +129,7 @@ impl Said {
                     if let Some(automation) = words::automation_of(message) {
                         said.forget_automation(automation);
                     }
-                    let parts = replace_images(&message.parts, instead_of_image);
+                    let parts = replace_images(&message.parts, &instead_of_image);
                     let mut statement = Statement::new(at, parts);
                     statement.question = question_before(message, &history[..at]);
                     said.all.push(statement);
