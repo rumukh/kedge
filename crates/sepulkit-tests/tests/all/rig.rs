@@ -699,13 +699,18 @@ impl Rig {
 /// Waits until a client has ended, but not forever. Then it's killed, and the error says what was
 /// missing.
 pub fn output_within(time: Duration, client: Child) -> Result<Output, &'static str> {
-    let process = client.id();
+    output_of(Path::new(CLI), client, time)
+}
+
+/// The same for another program.
+pub fn output_of(program: &Path, child: Child, time: Duration) -> Result<Output, &'static str> {
+    let process = child.id();
     let (ended, end) = mpsc::channel();
-    thread::spawn(move || ended.send(client.wait_with_output()));
+    thread::spawn(move || ended.send(child.wait_with_output()));
     match end.recv_timeout(time) {
         Ok(output) => Ok(output.unwrap()),
         // The thread has it open.
-        Err(_) if hosts::kill(process, None, Path::new(CLI)) => Err("it was still running"),
+        Err(_) if hosts::kill(process, None, program) => Err("it was still running"),
         Err(_) => Err("it had ended, but somebody still had its output open"),
     }
 }

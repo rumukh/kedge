@@ -116,9 +116,10 @@ On Windows, the build folders have to be on the same drive as the code. To have 
 - `./gradlew -Pabis=x86_64 :app:testDebugUnitTest` draws every screen, light, dark and with large text.
   With `SEPULKIT_PICTURES=<folder>`, you can look at them. The conversations and panels in there come from
   `cargo run -p sepulkit-mobile --example phone-scenes -- android/app/src/test/resources/scenes`.
-- `SEPULKIT_PHONE=emulator-5554 cargo test -p sepulkit-tests --test all -- --ignored --test-threads=1 android::`
+- `SEPULKIT_PHONE=emulator-5554 cargo test -p sepulkit-tests --test all -- --ignored --no-capture --test-threads=1 android::`
   uses the whole app on an emulator where it's installed: it looks for words on the screen and taps on
-  them. It also lets Android end the app, sends the phone to sleep and waits for notifications.
+  them. It also lets Android end the app, sends the phone to sleep and waits for notifications. If one of
+  these tests fails or hangs, it says what it has done, and what the phone shows.
 - In CI, `android.yml` builds and checks the app whenever something has changed that it's made of. If that
   was the app itself, `phone.yml` also uses it on Android 10 and 16.
 - **The scanner** also works without a phone. The emulator has a camera in a made-up room, and a picture
