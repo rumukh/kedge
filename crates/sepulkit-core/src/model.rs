@@ -68,6 +68,10 @@ impl MakeWay {
     }
 }
 
+/// With the last one of these, the part of a [system prompt](ModelRequest::system) begins that others can't have,
+/// because it's about this very conversation.
+pub const THIS_SESSION: &str = "\n# This session\n";
+
 #[derive(Clone, Debug)]
 pub struct ModelRequest {
     pub model: String,
@@ -81,6 +85,7 @@ pub struct ModelRequest {
     /// it in its cache. That's why a request also counts if the user has stopped it before there
     /// was a reply.
     pub asked: Vec<Asked>,
+    /// It has [two parts](Self::system_parts).
     pub system: Arc<str>,
     pub tools: Arc<[ToolSpec]>,
     pub history: Vec<Arc<Message>>,
@@ -89,6 +94,16 @@ pub struct ModelRequest {
     pub max_output_tokens: Option<u32>,
     /// Isn't sent.
     pub expected: Expected,
+}
+
+impl ModelRequest {
+    /// What the system prompt can say in other conversations, too, and the rest. Servers find the first part in
+    /// their cache if another one has asked before. But they only look at certain places, so a provider has to
+    /// keep the two apart. If there's no second part, that's from an earlier version.
+    pub fn system_parts(&self) -> (&str, &str) {
+        let own = self.system.rfind(THIS_SESSION);
+        self.system.split_at(own.unwrap_or(self.system.len()))
+    }
 }
 
 /// How large a request probably is, in tokens. A server says that at the end of a reply. If the reply

@@ -374,6 +374,11 @@ fn a_command_that_looks_first_is_checked_like_all_others() {
             let says_so = asked.contains("o Sepulkit can't tell");
             assert_eq!(says_so, is_unclear, "{}, {command}: {asked}", shell.name());
         }
+        // Windows is stuck, and the agent knows it. But this host has only just started.
+        let mut stuck = place.clone();
+        stuck.state = Some(json!({ "knows_other": true }));
+        let asked = ask("sepulkit automation change News ''", &stuck);
+        assert!(asked.contains("o Sepulkit can't tell"), "{asked}");
         // Whoever allows it there has to know that it isn't only for once.
         place.trusted = false;
         let expected = "This folder isn't trusted.\nIt goes on for ever.";
@@ -1477,7 +1482,7 @@ async fn a_pause_after_the_limit_comes_too_late() {
             folder: folder.path(),
             variables: &BTreeMap::new(),
             #[cfg(windows)]
-            fits_both: true,
+            knows_other: None,
         };
         let stop = Stop::new().unwrap();
         let watch = Watch {
@@ -2074,21 +2079,23 @@ async fn odd_variables_do_no_harm() {
     }
 }
 
-/// Something else has got Windows stuck. Each agent hears that before anything of it runs in a shell that it
-/// doesn't expect.
+/// Something else has got Windows stuck, and later the user frees it. Each agent hears both, and the command with
+/// which it finds out doesn't run.
 #[cfg(windows)]
 #[tokio::test]
-async fn commands_go_on_in_the_other_powershell() {
+async fn commands_run_in_the_other_powershell_while_windows_is_stuck() {
     let _turn = turn().await;
-    let Some(new) = Interpreter::new(&variables(&OwnPrograms::default())) else {
+    let variables = variables(&OwnPrograms::default());
+    let with = |interpreter| Shell::with(interpreter, OwnPrograms::default(), Arc::default());
+    let start_host = || Interpreter::new(&variables).map(with);
+    let Some(shell) = start_host() else {
         return;
     };
-    let shell = Shell::with(new, OwnPrograms::default(), Arc::default());
-    let command = "'ran' > ran.txt; $PSVersionTable.PSVersion.Major";
+    let command = "'ran' > ran.txt; (Get-Process -Id $PID).ProcessName";
     let mut before = Session::new();
     assert_eq!(
         text(&run(&mut before, &shell, command).await),
-        "7\nExit code: 0"
+        "pwsh\nExit code: 0"
     );
     // One that's just being created would still work.
     let begun = Instant::now();
@@ -2096,30 +2103,99 @@ async fn commands_go_on_in_the_other_powershell() {
         assert!(begun.elapsed() < LONGEST_START, "the spares don't start");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    shell.interpreter.get_stuck();
+    shell.interpreter.act_stuck(true);
     shell.interpreter.kill_spares();
-    for mut session in [before, Session::new()] {
+    let mut sessions = [before, Session::new()];
+    let way_out = [
+        "Stop-Process -Force -Id (Get-CimInstance Win32_Service -Filter \"Name='Appinfo'\").ProcessId",
+        "Start-Sleep 2",
+        "Start-Service Appinfo",
+    ]
+    .join("\n");
+    for session in &mut sessions {
         let file = session.folder().join("ran.txt");
         let _ = fs::remove_file(&file);
-        let outcome = run(&mut session, &shell, command).await;
+        let outcome = run(session, &shell, command).await;
         let said = text(&outcome);
         assert!(
-            outcome.is_error && said.contains("Windows PowerShell 5.1"),
+            outcome.is_error && said.contains("as administrator"),
             "{said}"
         );
-        assert!(
-            said.contains("restarted") && said.contains("hasn't run"),
-            "{said}"
-        );
+        // The user copies the lines, and sees the last one first.
+        assert!(said.contains(&format!("\n\n{way_out}\n\n")), "{said}");
+        let last = said.lines().last().unwrap();
+        assert!(last.starts_with("This command hasn't run, because Windows is stuck."));
         assert!(!file.exists());
         for _ in 0..2 {
-            let outcome = run(&mut session, &shell, command).await;
-            assert_eq!(text(&outcome), "5\nExit code: 0");
+            let outcome = run(session, &shell, command).await;
+            assert_eq!(text(&outcome), "powershell\nExit code: 0");
         }
         assert!(file.exists());
     }
+    // It asks because it has forgotten that.
+    let which = "$PSVersionTable.PSVersion.Major";
+    let said = text(&run(&mut sessions[0], &shell, which).await);
+    assert!(
+        said.starts_with("5\nCommands run in Windows PowerShell 5.1"),
+        "{said}"
+    );
+    assert!(
+        said.ends_with(&format!("\n\n{way_out}\n\nExit code: 0")),
+        "{said}"
+    );
     assert!(shell.interpreter.changes_arguments("echo"));
     assert_eq!(shell.try_out(), Ok(()));
+
+    // A new host doesn't know yet that Windows is still stuck, and says nothing wrong about that.
+    let next = start_host().unwrap();
+    next.interpreter.act_stuck(true);
+    let outcome = run(&mut sessions[0], &next, command).await;
+    assert_eq!(text(&outcome), "powershell\nExit code: 0");
+
+    // Somebody has removed PowerShell 7 meanwhile, so there's nothing new for this one.
+    let only = || with(Interpreter::old(variables.clone()).unwrap());
+    let outcome = run(&mut sessions[1], &only(), command).await;
+    assert_eq!(text(&outcome), "powershell\nExit code: 0");
+    // If this one can't be started either, there's no other.
+    let broken = only();
+    broken.interpreter.act_stuck(true);
+    let said = text(&run(&mut sessions[1], &broken, command).await);
+    assert!(
+        said.starts_with("The shell failed: Windows is stuck"),
+        "{said}"
+    );
+
+    shell.interpreter.act_stuck(false);
+    let outcome = run(&mut sessions[0], &shell, command).await;
+    assert_eq!(text(&outcome), "powershell\nExit code: 0");
+    let begun = Instant::now();
+    while shell.interpreter.changes_arguments("echo") {
+        assert!(begun.elapsed() < LONGEST_START, "nobody notices it");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The other one hears it from a new host, because the user has restarted the computer.
+    let restarted = start_host().unwrap();
+    for (session, shell) in sessions.iter_mut().zip([&shell, &restarted]) {
+        let file = session.folder().join("ran.txt");
+        fs::remove_file(&file).unwrap();
+        let outcome = run(session, shell, command).await;
+        let said = text(&outcome);
+        assert!(
+            outcome.is_error && said.starts_with("PowerShell 7 works again"),
+            "{said}"
+        );
+        assert!(said.contains("hasn't run") && !file.exists(), "{said}");
+        let outcome = run(session, shell, command).await;
+        assert_eq!(text(&outcome), "pwsh\nExit code: 0");
+        assert!(file.exists());
+    }
+    assert_eq!(
+        text(&run(&mut sessions[0], &shell, which).await),
+        "7\nExit code: 0"
+    );
+    // Whoever hasn't run anything in the meantime doesn't have to know.
+    let outcome = run(&mut Session::new(), &shell, command).await;
+    assert_eq!(text(&outcome), "pwsh\nExit code: 0");
 }
 
 /// Two agents begin their commands at the very moment when the last PowerShell has ended. If that's the one

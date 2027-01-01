@@ -167,6 +167,9 @@ pub struct Situation<'a> {
     pub shell: &'a str,
     /// Today, such as `2026-12-26`. Without the time, because then every text would be different.
     pub date: &'a str,
+    /// The folder for files that nobody needs after this session. Only this one has it, so it comes behind
+    /// [`THIS_SESSION`](sepulkit_core::model::THIS_SESSION). It doesn't have to exist yet.
+    pub scratch: &'a Path,
 }
 
 impl<'a> Situation<'a> {

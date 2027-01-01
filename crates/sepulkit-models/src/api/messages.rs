@@ -225,10 +225,14 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
     change_effort(&mut messages, new_effort);
 
     let mut system = Vec::new();
-    if !request.system.trim().is_empty() {
-        let mut block = Block::text(&*request.system);
+    let (shared, own) = request.system_parts();
+    if !shared.trim().is_empty() {
+        let mut block = Block::text(shared);
         block.mark();
         system.push(block);
+    }
+    if !own.is_empty() {
+        system.push(Block::text(own));
     }
     let tools = request.tools.iter().map(|tool| Tool {
         name: &tool.name,

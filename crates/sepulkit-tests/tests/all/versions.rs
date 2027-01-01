@@ -343,9 +343,14 @@ async fn commands_go_on_in_the_next_version() {
     rig.release("film");
     let film = client.until("the end of the film", turn(2)).await;
     assert_eq!(text(&film), "The film is ready.");
-    let waited = waits.wait_with_output().unwrap();
-    assert!(words(&waited).starts_with("It has ended"), "{waited:?}");
-    let file = film.message.text.rsplit_once("Its output: ").unwrap().1;
+    // Whoever has waited reads the same as the agent, unless that was faster.
+    let (waited, said) = (waits.wait_with_output().unwrap(), &film.message.text);
+    let waited = words(&waited);
+    assert!(
+        waited.trim_end() == said || waited.starts_with("It has ended"),
+        "{waited}"
+    );
+    let file = said.rsplit_once("Its output: ").unwrap().1;
     let output = fs::read_to_string(file).unwrap();
     let lines = (0..LINES).map(|line| format!("line {line} of film"));
     let expected: Vec<String> = lines.chain(["film is done".into()]).collect();

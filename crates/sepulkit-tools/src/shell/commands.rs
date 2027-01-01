@@ -89,7 +89,7 @@ impl Commands {
             folder: &folder,
             variables: &variables,
             #[cfg(windows)]
-            fits_both: true,
+            knows_other: None,
         };
         let (mut bytes, mut is_too_long) = (Vec::new(), false);
         let mut take = |more: Option<&[u8]>| {
@@ -123,7 +123,7 @@ impl Commands {
                     "There's no folder {folder}, or it can't be entered."
                 ));
             }
-            Err(Trouble::Shell(problem)) => return Err(format!("The shell failed: {problem}.")),
+            Err(trouble) => return Err(format!("{}.", trouble.says())),
         };
         let start = printed.len().saturating_sub(LARGEST_REASON);
         let reason = printed[printed.ceil_char_boundary(start)..].trim();
