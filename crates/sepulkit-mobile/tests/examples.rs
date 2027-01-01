@@ -281,9 +281,14 @@ fn orders() -> Vec<Order> {
             width: 40,
             height: 30,
         },
+        Order::AttachFile {
+            session: session.clone(),
+            file: "/data/new/3".into(),
+            name: "Voice 001.m4a".into(),
+        },
         Order::Detach {
             session: session.clone(),
-            image: "cd34".into(),
+            id: "cd34".into(),
         },
         Order::Write {
             session: session.clone(),
@@ -446,6 +451,7 @@ fn kind_of_order(order: &Order) -> usize {
         Order::AskAgain { .. } => 57,
         Order::ArchiveAll { .. } => 58,
         Order::ReadAll { .. } => 59,
+        Order::AttachFile { .. } => 60,
     }
 }
 
@@ -768,23 +774,28 @@ fn shows() -> Vec<Show> {
         },
         Show::Attached {
             session: session.clone(),
-            images: vec![
+            all: vec![
                 Attached {
                     id: "cd34".into(),
                     name: some("holiday.jpg"),
-                    file: "/data/images/cd34".into(),
+                    picture: Some("/data/images/cd34".into()),
                 },
                 Attached {
                     id: "ef56".into(),
                     name: None,
-                    file: "/data/images/ef56".into(),
+                    picture: Some("/data/images/ef56".into()),
+                },
+                Attached {
+                    id: "/data/files/1/Voice 001.m4a".into(),
+                    name: some("Voice 001.m4a"),
+                    picture: None,
                 },
             ],
             done: Some("/data/new/2.png".into()),
         },
         Show::Attached {
             session: session.clone(),
-            images: Vec::new(),
+            all: Vec::new(),
             done: None,
         },
         Show::Image {
@@ -1472,7 +1483,7 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 59));
+    assert!(has_all(orders.iter().map(kind_of_order), 60));
     assert!(has_all(shows.iter().map(kind_of_show), 26));
     assert!(has_all(contents().iter().map(kind_of_content), 20));
     // The spacer is in a row.

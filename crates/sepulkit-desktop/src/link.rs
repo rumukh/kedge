@@ -46,6 +46,7 @@ use tokio::{
     task::JoinSet,
     time::{sleep, sleep_until, timeout},
 };
+use uuid::Uuid;
 
 use crate::{folder::Paths, memory::Notebook};
 
@@ -301,10 +302,9 @@ impl Link {
         self.client().await.dispatch(channel, action).await
     }
 
-    /// Copies a file from this device for the agent of a session. Returns its URI there, or an error
-    /// for the user.
-    pub async fn add_file(&self, session: &str, path: &Path) -> Result<Uri, String> {
-        let adding = self.client().await.add_file(session, path);
+    /// See [`Client::add_file`].
+    pub async fn add_file(&self, session: &str, path: &Path, id: Uuid) -> Result<Uri, String> {
+        let adding = self.client().await.add_file(session, path, id);
         self.with_tokio(adding).await
     }
 

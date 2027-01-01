@@ -104,10 +104,11 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                 listOf(
                     Attached("1", "before.png", drawing("before", 900, 1_600)),
                     Attached("2", null, drawing("after", 1_600, 900)),
+                    Attached("3", "Meeting about the new cache, part 1.m4a", null),
                 )
             val session = newSession.session
             val phone = phone(listOf(newSession, Show.Attached(session, pictures, null)))
-            phone.conversation(session).isComing("3")
+            phone.conversation(session).isComing("4")
             return phone
         }
 

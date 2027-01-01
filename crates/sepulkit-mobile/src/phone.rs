@@ -7,6 +7,7 @@
 mod background;
 mod commands;
 mod ears;
+mod files;
 mod images;
 mod manage;
 mod panels;
@@ -72,7 +73,7 @@ use self::{
     shelf::{Files, Reason, Shelf, is_forgotten},
 };
 use crate::{
-    desk::Desk,
+    desk::{Desk, files_in},
     list::{self, Wanted},
     message::{self, Alerts, AllowsAll, Connection, Notice, Order, Pairing, Scope, Show},
     pace::Pace,
@@ -668,7 +669,12 @@ impl Core {
                 };
                 self.attach(session, added);
             }
-            Order::Detach { session, image } => self.detach(&session, &image),
+            Order::AttachFile {
+                session,
+                file,
+                name,
+            } => self.attach_file(session, file, name),
+            Order::Detach { session, id } => self.detach(&session, &id),
             Order::Write { session, text } => self.write(&session, &text),
             Order::MoveDraft { from, to } => self.move_draft(&from, &to),
             Order::Send {
@@ -722,9 +728,11 @@ impl Core {
     /// Reads what was there the last time.
     fn load(&mut self) {
         let loaded = store::load(self.store.folder());
+        files::tidy_up(self.store.folder());
         self.state = loaded.state;
         for mut saved in loaded.drafts {
             store::load_images(self.store.folder(), &mut saved.draft);
+            self.find_files(&mut saved.draft);
             self.desks.push(Desk::unpack(saved));
         }
         self.store.started_well();
@@ -1417,9 +1425,11 @@ impl Core {
         let Some(desk) = desks.find(|desk| desk.session == *session) else {
             return;
         };
+        let mut arrived = Vec::new();
         match desk.outbox.ended(outcome) {
             None => return,
-            Some(Ended::Stuck | Ended::Arrived(_) | Ended::Ready(_)) => {}
+            Some(Ended::Stuck | Ended::Ready(_)) => {}
+            Some(Ended::Arrived(sending)) => arrived.extend(files_in(&sending.prompt).cloned()),
             Some(Ended::Refused(sending, _)) if sending.is_removal() => {}
             Some(Ended::Refused(sending, problem)) => {
                 // It's nowhere else any more.
@@ -1433,6 +1443,7 @@ impl Core {
             }
         }
         self.desk_changed(session);
+        self.forget_files(&arrived);
     }
 
     /// There's a connection again, so everything that waited goes out.

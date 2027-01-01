@@ -190,7 +190,7 @@ private fun Field(
             }
         }
     Column(Modifier.fillMaxWidth().border(1.dp, look.border, shape).background(look.surface, shape)) {
-        AttachedPictures(conversation)
+        AttachedFiles(conversation)
         Row(Modifier.padding(4.dp), verticalAlignment = Alignment.Bottom) {
             Attach(conversation, attaching)
             BasicTextField(

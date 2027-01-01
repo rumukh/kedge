@@ -3,6 +3,7 @@ package io.github.rumukh.sepulkit.ui
 import android.content.ActivityNotFoundException
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments
 import androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia
 import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
 import androidx.activity.result.contract.ActivityResultContracts.TakePicture
@@ -12,11 +13,14 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -37,6 +41,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import io.github.rumukh.sepulkit.Attached
@@ -52,7 +57,7 @@ private const val AT_ONCE = 10
 
 private val SIZE = 72.dp
 
-/** Adds pictures to what the user is writing. */
+/** Adds pictures and other files to what the user is writing. */
 @Composable
 fun Attach(conversation: Conversation, attaching: Attaching) {
     val context = LocalContext.current
@@ -60,6 +65,10 @@ fun Attach(conversation: Conversation, attaching: Attaching) {
     val gallery =
         rememberLauncherForActivityResult(PickMultipleVisualMedia(AT_ONCE)) { chosen ->
             chosen.forEach { attaching.add(conversation, it) }
+        }
+    val files =
+        rememberLauncherForActivityResult(OpenMultipleDocuments()) { chosen ->
+            chosen.forEach { attaching.addFile(conversation, it) }
         }
     // Android can end this app while the camera is open.
     var photo by rememberSaveable { mutableStateOf<String?>(null) }
@@ -83,7 +92,7 @@ fun Attach(conversation: Conversation, attaching: Attaching) {
     }
     Box {
         IconButton({ isOpen = true }, Modifier.size(40.dp), conversation.hasDraft) {
-            Picture(Icon.Add, "Add a picture", size = 22.dp)
+            Picture(Icon.Add, "Add a picture or a file", size = 22.dp)
         }
         DropdownMenu(isOpen, { isOpen = false }) {
             DropdownMenuItem(
@@ -104,13 +113,21 @@ fun Attach(conversation: Conversation, attaching: Attaching) {
                     leadingIcon = { Picture(Icon.Camera, null, size = 22.dp) },
                 )
             }
+            DropdownMenuItem(
+                { Text("Choose files", style = look.line) },
+                {
+                    isOpen = false
+                    files.launch(arrayOf("*/*"))
+                },
+                leadingIcon = { Picture(Icon.Read, null, size = 22.dp) },
+            )
         }
     }
 }
 
-/** The pictures that go with what the user is writing. */
+/** The pictures and files that go with what the user is writing. */
 @Composable
-fun AttachedPictures(conversation: Conversation) {
+fun AttachedFiles(conversation: Conversation) {
     val attached = conversation.attached
     if (attached.isEmpty() && conversation.coming.isEmpty()) return
     Row(
@@ -119,15 +136,14 @@ fun AttachedPictures(conversation: Conversation) {
             .padding(start = 12.dp, end = 12.dp, top = 12.dp),
         Arrangement.spacedBy(8.dp),
     ) {
-        attached.forEachIndexed { index, picture ->
-            val name = picture.name ?: "Picture ${index + 1}"
-            AttachedPicture(picture, name, conversation) {
-                val shown = attached.mapIndexed { at, it ->
-                    Viewed.Shown(Pictures.Source.Here(it.file), it.name ?: "Picture ${at + 1}")
-                }
-                conversation.viewed = Viewed(shown, index)
-            }
+        val (pictures, files) = attached.partition { it.picture != null }
+        val shown = pictures.mapIndexed { index, it ->
+            Viewed.Shown(Pictures.Source.Here(it.picture.orEmpty()), it.name ?: "Picture ${index + 1}")
         }
+        pictures.forEachIndexed { index, it ->
+            AttachedPicture(it, shown[index], conversation) { conversation.viewed = Viewed(shown, index) }
+        }
+        files.forEach { AttachedFile(it, conversation) }
         for (file in conversation.coming) {
             Box(
                 Modifier.size(SIZE).background(look.background, RoundedCornerShape(8.dp)),
@@ -135,7 +151,7 @@ fun AttachedPictures(conversation: Conversation) {
             ) {
                 CircularProgressIndicator(Modifier.size(20.dp), look.quiet, 2.dp)
                 // It can be somewhere on the internet, and nobody can send the prompt without it.
-                TakeAway("Don't wait for this picture") { conversation.isNotComing(file) }
+                TakeAway("Don't wait for this file") { conversation.isNotComing(file) }
             }
         }
     }
@@ -143,16 +159,32 @@ fun AttachedPictures(conversation: Conversation) {
 
 @Composable
 private fun AttachedPicture(
-    picture: Attached,
-    name: String,
+    attached: Attached,
+    picture: Viewed.Shown,
     conversation: Conversation,
     view: () -> Unit,
 ) {
     val side = with(LocalDensity.current) { SIZE.roundToPx() }
-    val wish = Pictures.Wish(Pictures.Source.Here(picture.file), IntSize(side, side), fills = true)
+    val wish = Pictures.Wish(picture.source, IntSize(side, side), fills = true)
     Box(Modifier.size(SIZE)) {
-        ImageView(wish, name, conversation.pictures, Modifier.fillMaxSize(), view = view)
-        TakeAway("Don't send $name") { conversation.detach(picture) }
+        ImageView(wish, picture.name, conversation.pictures, Modifier.fillMaxSize(), view = view)
+        TakeAway("Don't send ${picture.name}") { conversation.detach(attached) }
+    }
+}
+
+@Composable
+private fun AttachedFile(file: Attached, conversation: Conversation) {
+    val name = file.name ?: "File"
+    Box(
+        Modifier.height(SIZE)
+            .widthIn(min = SIZE, max = SIZE * 2)
+            .background(look.background, RoundedCornerShape(8.dp))
+    ) {
+        Column(Modifier.padding(start = 8.dp, top = 8.dp, end = 32.dp), Arrangement.spacedBy(4.dp)) {
+            Picture(Icon.Read, null, size = 18.dp, color = look.quiet)
+            Text(name, style = look.small, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        TakeAway("Don't send $name") { conversation.detach(file) }
     }
 }
 

@@ -261,7 +261,7 @@ class Conversation(
     /** What belongs to the end of [draft] as soon as that's there. */
     private var added = ""
 
-    /** The pictures that belong to [draft]. */
+    /** The pictures and files that belong to [draft]. */
     var attached: List<Attached> by mutableStateOf(emptyList())
         private set
 
@@ -336,11 +336,11 @@ class Conversation(
     }
 
     fun take(show: Show.Attached) {
-        attached = show.images
+        attached = show.all
         show.done?.let(::isNotComing)
     }
 
-    fun detach(picture: Attached) = send(Order.Detach(key, picture.id))
+    fun detach(attached: Attached) = send(Order.Detach(key, attached.id))
 
     /** Whether there's nothing to send. */
     val isEmpty: Boolean

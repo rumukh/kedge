@@ -68,10 +68,11 @@ data class Shared(
     val text: String = "",
     val pictures: List<String> = emptyList(),
     val texts: List<String> = emptyList(),
+    val files: List<String> = emptyList(),
     val from: SessionKey? = null,
 )
 
-/** Nobody wants more pictures than this for one prompt. */
+/** Nobody wants more pictures or files than this for one prompt. */
 const val MOST_PICTURES = 20
 
 /**
@@ -107,10 +108,13 @@ private fun find(intent: Intent): Shared? {
     val isNews = given.isEmpty() && !text.contains(subject)
     // With one character more, everybody can see that it's too long.
     val words = (if (isNews) "$subject\n$text".trim() else text).take(LONGEST_TEXT + 1)
-    val isText = intent.type?.startsWith("text/") == true
+    val some = given.take(MOST_PICTURES + 1)
     val shared =
-        if (isText) Shared(words, texts = given.take(1))
-        else Shared(words, pictures = given.take(MOST_PICTURES + 1))
+        when (intent.type?.substringBefore('/')) {
+            "text" -> Shared(words, texts = given.take(1))
+            "image" -> Shared(words, pictures = some)
+            else -> Shared(words, files = some)
+        }
     return shared.takeIf { it != Shared() }
 }
 

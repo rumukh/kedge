@@ -185,8 +185,14 @@ pub enum Order {
         width: u32,
         height: u32,
     },
-    /// The user doesn't want to send this picture. It's the ID from [`Attached`].
-    Detach { session: SessionKey, image: String },
+    /// The same for any other file, such as a recording. The agent sees what it's called.
+    AttachFile {
+        session: SessionKey,
+        file: PathBuf,
+        name: String,
+    },
+    /// The user doesn't want to send this one. It's the ID from [`Attached`].
+    Detach { session: SessionKey, id: String },
     /// The user is writing this.
     Write { session: SessionKey, text: String },
     /// They've written something for a session that doesn't exist any more, and it goes to this one.
@@ -356,15 +362,16 @@ pub enum Show {
     },
     /// What the user was writing there the last time. It only comes when a conversation is opened.
     Draft { session: SessionKey, text: String },
-    /// The pictures that belong to it.
+    /// The pictures that belong to it, and then the other files.
     Attached {
         session: SessionKey,
-        images: Vec<Attached>,
-        /// The file of the [`Order::Attach`] that this answers. It may not have worked.
+        all: Vec<Attached>,
+        /// The file of the [`Order::Attach`] or [`Order::AttachFile`] that this answers. It may not have
+        /// worked.
         done: Option<PathBuf>,
     },
     /// The host didn't want this prompt. So it's a part of the draft again, before the rest of it.
-    /// If there were pictures in it, [`Self::Attached`] follows.
+    /// If there were pictures or files in it, [`Self::Attached`] follows.
     Returned { session: SessionKey, text: String },
     /// An image that was [asked for](Order::LoadImage), whichever conversation it's in. It may have
     /// more pixels than that.
@@ -489,13 +496,14 @@ pub struct Field {
     pub is_selected: bool,
 }
 
-/// A picture that the user is about to send.
+/// A picture or another file that the user is about to send.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Attached {
     pub id: String,
     pub name: Option<String>,
-    pub file: PathBuf,
+    /// Where it is. `None` if it isn't a picture, because then there's nothing to see.
+    pub picture: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
