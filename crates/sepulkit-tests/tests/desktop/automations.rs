@@ -377,15 +377,10 @@ fn has_focus(app: &mut Driver, field: &str) -> bool {
     })
 }
 
-/// Waits until this button is there and has the keys.
+/// Waits until this button is there and has the keys. From a question that closes, they only come back after that.
 async fn until_focus(app: &mut Driver, button: ElementId) {
-    app.until_there(button.clone()).await;
     app.until_enabled(button.clone()).await;
-    let has_focus = app.window(|window, cx| {
-        window.render_frame(cx);
-        window.find(button.clone()).focused()
-    });
-    assert_eq!(has_focus, Some(true), "{button}");
+    app.until_focused(button).await;
 }
 
 async fn until_ran(app: &mut Driver, name: &str) {

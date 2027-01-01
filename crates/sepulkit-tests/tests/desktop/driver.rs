@@ -556,6 +556,19 @@ impl Driver {
         }
     }
 
+    /// Waits until it has the keys.
+    pub async fn until_focused(&mut self, id: impl Into<ElementId>) {
+        let (id, start) = (id.into(), Instant::now());
+        let is_focused = |window: &mut Window, cx: &mut App| {
+            window.render_frame(cx);
+            window.find(id.clone()).focused() == Some(true)
+        };
+        while !self.window(is_focused) {
+            assert!(start.elapsed() < self.patience, "{id} has no focus");
+            self.wait(Duration::from_millis(5)).await;
+        }
+    }
+
     /// What a screen reader would say about it.
     pub fn label(&mut self, id: impl Into<ElementId>) -> String {
         self.window(|window, cx| {

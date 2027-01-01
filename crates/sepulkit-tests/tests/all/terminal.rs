@@ -79,6 +79,8 @@ impl Terminal {
             ..PtySize::default()
         };
         let pair = native_pty_system().openpty(size).unwrap();
+        #[cfg(windows)]
+        hear_ctrl_c();
         let before = mode(&*pair.master);
         command.cwd(rig.project());
         command.env("TERM", "xterm-256color");
@@ -281,6 +283,15 @@ impl Terminal {
         let screen = self.lines().join("\n");
         panic!("waited too long for {what}. The screen:\n{screen}\n\nAnd how it came:\n{end}")
     }
+}
+
+/// Git Bash makes everything that it starts ignore Ctrl+C, and that's inherited. So these tests would depend on who has
+/// started them.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn hear_ctrl_c() {
+    // SAFETY: Without a function, it only says whether this program ignores it.
+    unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0) };
 }
 
 /// Windows has no such thing, and some systems don't say it any more after the end of the program.

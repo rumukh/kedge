@@ -413,12 +413,29 @@ impl Rig {
         self.start_host_with(&[]);
     }
 
+    /// Waits until it's ready. Otherwise, a client could be faster and start one without these variables.
     pub fn start_host_with(&self, variables: &[(&str, &str)]) {
         let mut command = self.command_for(HOST);
         command.envs(variables.iter().copied());
         command.stdout(Stdio::null()).stderr(Stdio::inherit());
-        let before = self.host().replace(command.spawn().unwrap());
+        let host = command.spawn().unwrap();
+        let process = format!(" process={} ", host.id());
+        let before = self.host().replace(host);
         assert!(before.is_none(), "there's already a host");
+        if variables.is_empty() {
+            return;
+        }
+        let is_ready = || {
+            let log = self.log();
+            let mut lines = log.lines();
+            lines.any(|line| line.contains("the host is ready") && line.contains(&process))
+        };
+        let has_ended = || {
+            let mut host = self.host();
+            host.as_mut()
+                .is_none_or(|host| host.try_wait().unwrap().is_some())
+        };
+        wait_until("the host", || is_ready() || has_ended());
     }
 
     /// The same on another computer, which is a network namespace.
