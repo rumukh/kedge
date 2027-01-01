@@ -871,6 +871,28 @@ async fn a_folder_that_is_gone_isnt_the_end() {
     }
 }
 
+/// Otherwise an agent couldn't clean up where it has worked.
+#[tokio::test]
+async fn a_folder_can_be_deleted_as_soon_as_a_command_has_left_it() {
+    let _turn = turn().await;
+    for shell in shells() {
+        if shell.name().starts_with("Windows PowerShell") {
+            continue;
+        }
+        let mut session = Session::new();
+        run(&mut session, &shell, "mkdir left; cd left").await;
+        let clean_up = on(
+            "cd ..; Remove-Item left; [Environment]::CurrentDirectory",
+            "cd ..; rmdir left; pwd",
+        );
+        let outcome = run(&mut session, &shell, clean_up).await;
+        let home = session.folder().display();
+        let expected = format!("{home}\nFolder: {home}\nExit code: 0");
+        assert_eq!(text(&outcome), expected);
+        assert!(!session.folder().join("left").exists());
+    }
+}
+
 #[tokio::test]
 async fn without_the_folder_of_its_session_nothing_runs() {
     let _turn = turn().await;
