@@ -590,7 +590,7 @@ impl Rig {
         fs::remove_file(self.place.folder.join(format!("{id}.hold"))).unwrap();
     }
 
-    /// A command that starts something that looks like the server of a compiler, and returns without it. It does
+    /// A command that starts something that looks like the server of a compiler, and returns once it's there. It does
     /// nothing until somebody ends it.
     pub fn start_build_server(&self, id: &str) -> String {
         const TIME: u32 = 600_000;
@@ -616,7 +616,12 @@ impl Rig {
                 "Start-Process -WindowStyle Hidden '{server}' -ArgumentList '{id}', {TIME}, 0, '\"{ledger}\"', \
                  '{argument}'"
             ),
-            false => format!("('{server}' {id} {TIME} 0 '{ledger}' {argument} > /dev/null 2>&1 &)"),
+            // At first, it's only a copy of the shell, and that would end with the command. Real tools also wait until
+            // their server answers.
+            false => format!(
+                "('{server}' {id} {TIME} 0 '{ledger}' {argument} > /dev/null 2>&1 &)\n\
+                 until grep -qs '^{id} Started' '{ledger}'; do sleep 0.01; done"
+            ),
         }
     }
 
