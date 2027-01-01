@@ -27,10 +27,11 @@ const MOST_STARTS: u32 = 3;
 
 impl Client {
     /// Gives the agent of a session a file from this device. Returns where the agent finds it, or
-    /// an error for the user. Like every request, this survives a lost connection.
+    /// an error for the user. Like every request, this survives a lost connection. With the same `id`, it
+    /// also survives the end of this program: the host still has the file, in the same place.
     ///
     /// If the host is on the same device, the agent can read the file where it is.
-    pub async fn add_file(&self, session: &str, path: &Path) -> Result<Uri, String> {
+    pub async fn add_file(&self, session: &str, path: &Path, id: Uuid) -> Result<Uri, String> {
         let unreadable = |error: io::Error| format!("Can't read {}: {error}.", path.display());
         let opened = {
             let path = path.to_owned();
@@ -40,7 +41,7 @@ impl Client {
         let name = path.file_name().unwrap_or(path.as_os_str());
         let mut piece = AddFile {
             channel: session.to_owned(),
-            id: Uuid::now_v7(),
+            id,
             name: name.to_string_lossy().into_owned(),
             size,
             position: 0,

@@ -19,6 +19,7 @@ use ahp_types::{
     state::{AutomationDefinitionPatch, Message, ModelSelection, PendingMessageKind},
 };
 use jiff::Timestamp;
+use sepulkit_core::id::PromptId;
 use sepulkit_editor::{Part, Prompt};
 use sepulkit_link::{
     automations::{AUTOMATIONS, CHANGE_AUTOMATION, ChangeAutomation},
@@ -269,10 +270,14 @@ impl Link {
     /// Copies the files of a prompt that are only [on this device](sepulkit_editor::File::is_here), and
     /// tells the agent where they are now. `tell` gets the name of each one.
     ///
+    /// A prompt with the same `id` always has them in the same places. So if it's sent again after a restart,
+    /// it's still the same for the host, which may have it already.
+    ///
     /// The error is for the user.
     pub async fn bring_files(
         &self,
         session: &str,
+        id: PromptId,
         prompt: &mut Prompt,
         mut tell: impl FnMut(&str),
     ) -> Result<(), String> {
@@ -280,9 +285,11 @@ impl Link {
             Part::File(file) if file.is_here => Some(file),
             _ => None,
         });
-        for file in files {
+        for (number, file) in (1..).zip(files) {
             tell(&file.label);
-            let there = self.add_file(session, Path::new(&file.path)).await?;
+            let id = Uuid::from_u128(id.0.as_u128().wrapping_add(number));
+            let there = self.add_file(session, Path::new(&file.path), id);
+            let there = there.await?;
             let path = folder::path_of(&there);
             file.path = path.ok_or("The host has the file, but says strange things about it.")?;
             file.is_here = false;

@@ -418,7 +418,8 @@ fn read<T: DeserializeOwned>(path: &Path, is_ours: bool) -> Option<T> {
 
 /// Deletes images that no draft has, unless they're newer than this, and takes them out of `on_disk`.
 fn remove_old_images(folder: &Path, keep: Duration, on_disk: &mut HashSet<BlobId>) {
-    let removed = find_old_images(folder, keep).and_then(|old| {
+    let before = SystemTime::now().checked_sub(keep).unwrap_or(UNIX_EPOCH);
+    let removed = find_unused(folder, IMAGES, before).and_then(|old| {
         old.into_iter().try_for_each(|name| {
             fs::remove_file(folder.join(IMAGES).join(&name))?;
             on_disk.remove(&BlobId(name));
@@ -430,19 +431,20 @@ fn remove_old_images(folder: &Path, keep: Duration, on_disk: &mut HashSet<BlobId
     }
 }
 
-/// If a draft can't be read, nobody knows which images it has, so this fails. A damaged one counts as
-/// well, because somebody may repair it. So this looks for the names, and doesn't care what else is
-/// in there.
-fn find_old_images(folder: &Path, keep: Duration) -> io::Result<HashSet<String>> {
+/// What's in this part of the `folder`, hasn't changed since `before`, and isn't in a draft either. Returns
+/// the names, which have to be made of letters and digits. Blocks.
+///
+/// If a draft can't be read, nobody knows what it has, so this fails. A damaged one counts as well, because
+/// somebody may repair it. So this looks for the names, and doesn't care what else is in there.
+pub fn find_unused(folder: &Path, part: &str, before: SystemTime) -> io::Result<HashSet<String>> {
     let list = |name: &str| match fs::read_dir(folder.join(name)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         entries => entries?.collect::<io::Result<Vec<_>>>(),
     };
-    let before = SystemTime::now().checked_sub(keep).unwrap_or(UNIX_EPOCH);
     let mut old = HashSet::new();
-    for image in list(IMAGES)? {
-        if image.metadata()?.modified()? <= before {
-            old.extend(image.file_name().into_string());
+    for found in list(part)? {
+        if found.metadata()?.modified()? <= before {
+            old.extend(found.file_name().into_string());
         }
     }
     if old.is_empty() {

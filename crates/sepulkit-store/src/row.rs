@@ -145,6 +145,8 @@ fn read_stretch(json: &str) -> Result<Stretch> {
         cleared: u32,
         #[serde(default)]
         cleared_images: u32,
+        #[serde(default)]
+        cleared_recordings: u32,
         #[serde(borrow, default)]
         summary: Option<&'a RawValue>,
         #[serde(default)]
@@ -167,6 +169,7 @@ fn read_stretch(json: &str) -> Result<Stretch> {
         history: history.collect::<Result<_>>()?,
         cleared: raw.cleared,
         cleared_images: raw.cleared_images,
+        cleared_recordings: raw.cleared_recordings,
         summary: match raw.summary {
             Some(usage) => strict_or_soft::<Option<Usage>>(usage.get())?,
             None => None,

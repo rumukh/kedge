@@ -10,7 +10,7 @@ use sepulkit_desktop::{
     store::{Saved, Start},
     work::When,
 };
-use sepulkit_editor::{Draft, Image, Outgoing, Part, Prompt};
+use sepulkit_editor::{Draft, File, Image, Outgoing, Part, Prompt};
 
 pub struct Desk {
     pub session: SessionKey,
@@ -19,6 +19,8 @@ pub struct Desk {
     pub text: String,
     /// The pictures that belong to it.
     pub images: Vec<Image>,
+    /// The other files, such as recordings. All of them are still on the phone.
+    pub files: Vec<File>,
     pub outbox: Outbox,
     /// Commands on their way to an extension, as the user has written them.
     orders: Vec<(PromptId, String)>,
@@ -36,6 +38,7 @@ impl Desk {
             session,
             text: String::new(),
             images: Vec::new(),
+            files: Vec::new(),
             outbox: Outbox::default(),
             orders: Vec::new(),
             lost: Vec::new(),
@@ -45,9 +48,13 @@ impl Desk {
 
     pub fn is_empty(&self) -> bool {
         self.text.trim().is_empty()
-            && self.images.is_empty()
+            && !self.has_attached()
             && self.outbox.is_empty()
             && self.commands().next().is_none()
+    }
+
+    pub fn has_attached(&self) -> bool {
+        !self.images.is_empty() || !self.files.is_empty()
     }
 
     /// All commands that the user may still need.
@@ -63,7 +70,7 @@ impl Desk {
         let mut commands = self.commands();
         match commands.next() {
             Some((_, written)) => message::line(&written.as_str().into()),
-            None => message::line(&prompt(&self.text, self.images.clone())),
+            None => message::line(&prompt(&self.text, self.files.clone(), self.images.clone())),
         }
     }
 
@@ -71,6 +78,7 @@ impl Desk {
     pub fn unpack(saved: Saved) -> Self {
         let draft = saved.draft.prompt();
         let (text, images) = (text_of(draft), draft.images().cloned().collect());
+        let files = files_in(draft).cloned().collect();
         let lost = saved.draft.sent().iter();
         let lost = lost.filter(|outgoing| saved.orders.contains(&outgoing.id));
         let lost = lost.map(|outgoing| (outgoing.id, text_of(&outgoing.prompt)));
@@ -87,6 +95,7 @@ impl Desk {
             chat: saved.chat,
             text,
             images,
+            files,
             outbox,
             orders: Vec::new(),
             lost,
@@ -121,9 +130,10 @@ impl Desk {
     fn draft(&self) -> Prompt {
         let text = Some(&self.text).filter(|text| !text.is_empty());
         let text = text.map(|text| Part::Text(text.clone()));
+        let files = self.files.iter().cloned().map(Part::File);
         let images = self.images.iter().cloned().map(Part::Image);
         Prompt {
-            parts: text.into_iter().chain(images).collect(),
+            parts: text.into_iter().chain(files).chain(images).collect(),
         }
     }
 
@@ -134,7 +144,11 @@ impl Desk {
         let outgoing = Outgoing {
             id: PromptId::new(),
             replaces: None,
-            prompt: prompt(text, std::mem::take(&mut self.images)),
+            prompt: prompt(
+                text,
+                std::mem::take(&mut self.files),
+                std::mem::take(&mut self.images),
+            ),
         };
         let start = self.start.as_ref();
         let wish = Wish {
@@ -181,6 +195,7 @@ impl Desk {
         let all = self.draft();
         self.text.clear();
         self.images.clear();
+        self.files.clear();
         all
     }
 
@@ -192,32 +207,47 @@ impl Desk {
             false => format!("{text}\n\n{}", self.text),
         };
         self.images.splice(0..0, prompt.images().cloned());
+        self.files.splice(0..0, files_in(prompt).cloned());
         text
     }
 }
 
-/// The pictures are in one line below the text, so they're shown beside each other.
-fn prompt(text: &str, images: Vec<Image>) -> Prompt {
+/// Each file has a line below the text. The pictures are all in the last one, so they're shown beside each
+/// other.
+fn prompt(text: &str, files: Vec<File>, images: Vec<Image>) -> Prompt {
     let mut parts = Vec::new();
     let text = text.trim_end();
     if !text.is_empty() {
         parts.push(Part::Text(text.to_owned()));
     }
-    let mut before = if text.is_empty() { "" } else { "\n" };
-    for image in images {
-        if !before.is_empty() {
+    let files = files.into_iter().map(|file| ("\n", Part::File(file)));
+    let images = images.into_iter().enumerate();
+    let images = images.map(|(index, image)| {
+        let before = if index == 0 { "\n" } else { " " };
+        (before, Part::Image(image))
+    });
+    for (before, part) in files.chain(images) {
+        if !parts.is_empty() {
             parts.push(Part::Text(before.to_owned()));
         }
-        parts.push(Part::Image(image));
-        before = " ";
+        parts.push(part);
     }
     Prompt { parts }
+}
+
+/// Those that are still on the phone.
+pub fn files_in(prompt: &Prompt) -> impl Iterator<Item = &File> {
+    prompt.parts.iter().filter_map(|part| match part {
+        Part::File(file) if file.is_here => Some(file),
+        _ => None,
+    })
 }
 
 /// What the user has typed in a prompt.
 fn text_of(prompt: &Prompt) -> String {
     let parts = prompt.parts.iter().filter_map(|part| match part {
         Part::Image(_) => None,
+        Part::File(file) if file.is_here => None,
         Part::Text(text) => Some(text.as_str()),
         Part::File(file) => Some(file.label.as_str()),
         Part::Session(session) => Some(session.title.as_str()),
@@ -334,6 +364,32 @@ mod tests {
         assert_eq!(other.text, "Look\n\nMore");
         let images = other.images.iter().map(|image| &*image.blob.0);
         assert_eq!(images.collect::<Vec<_>>(), ["aa", "bb", "dd"]);
+    }
+
+    #[test]
+    fn files_go_along_until_a_computer_has_them() {
+        let file = |name: &str| File {
+            path: format!("/files/1/{name}"),
+            label: name.into(),
+            is_here: true,
+        };
+        let mut desk = Desk::new(SessionKey::fresh(&HostId::here()));
+        desk.text = "Listen".into();
+        desk.files = vec![file("a.ogg"), file("b.ogg")];
+        let mut desk = restart(&desk);
+        assert_eq!((&*desk.text, desk.files.len()), ("Listen", 2));
+        send(&mut desk, "Listen", When::Now);
+        assert!(desk.files.is_empty());
+        let desk = restart(&desk);
+        let sent = desk.outbox.iter().next().unwrap().prompt.clone();
+        let text = message::message(&sent, None, Vec::new()).text;
+        assert_eq!(text, "Listen\n`/files/1/a.ogg`\n`/files/1/b.ogg`");
+
+        let mut other = Desk::new(SessionKey::fresh(&HostId::here()));
+        other.files = vec![file("c.ogg")];
+        assert_eq!(other.put_back(&sent), "Listen");
+        let names = other.files.iter().map(|file| &*file.label);
+        assert_eq!(names.collect::<Vec<_>>(), ["a.ogg", "b.ogg", "c.ogg"]);
     }
 
     #[test]

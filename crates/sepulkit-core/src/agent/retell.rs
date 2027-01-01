@@ -80,7 +80,7 @@ pub(super) fn retell(
     let least = LONGEST
         .last()
         .map_or(0, |longest| size(&tell(history, summary, longest)));
-    let said = Said::in_history(history, against, |_| words::TOLD_IMAGE.into());
+    let said = Said::in_history(history, against, words::told);
     let said = said.fit(left.saturating_sub(least.min(left / 2)));
 
     let mut left = left.saturating_sub(said.tokens());
@@ -196,8 +196,8 @@ fn step<'a>(
 
 fn texts(parts: &[Part]) -> String {
     let texts = parts.iter().map(|part| match part {
-        Part::Text(text) => text,
-        Part::Image { .. } => words::TOLD_IMAGE,
+        Part::Text(text) => text.clone(),
+        other => words::told(other).unwrap_or_default(),
     });
     texts.collect::<Vec<_>>().join("\n")
 }

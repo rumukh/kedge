@@ -410,7 +410,7 @@ impl SavedSession for FileSession {
 pub fn text_of(message: &UserMessage) -> String {
     let texts = message.parts.iter().filter_map(|part| match part {
         Part::Text(text) => Some(text.as_str()),
-        Part::Image { .. } => None,
+        Part::Image { .. } | Part::File { .. } => None,
     });
     texts.collect()
 }

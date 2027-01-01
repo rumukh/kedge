@@ -726,16 +726,30 @@ impl State {
                 usage,
                 failure,
             } => self.take_refresh(sent_at(*request, at), usage.as_ref(), *failure),
+            Record::Spent { usage, turn, .. } => {
+                if turn.is_none() {
+                    self.carried.usage += *usage;
+                }
+                // If it goes on, it does so with this.
+                let failed = self.carried.failed.as_mut();
+                let failed = failed.filter(|failed| turn.is_none_or(|turn| turn == failed.id));
+                if let Some(failed) = failed {
+                    failed.usage += *usage;
+                }
+            }
             Record::Changed(_) => {}
             Record::RequestFailed {
                 failure,
                 retry_at,
                 usage,
                 bytes,
+                without_files,
+                of_another: false,
             } => {
                 let size = context::size(self);
                 let may_mind_way = self.may_mind_way();
                 let has_content = bytes::has_content(self);
+                let refuses_again = self.refused().is_some();
                 let trouble = &mut self.carried.trouble;
                 trouble.failures += 1;
                 trouble.wait = retry_at.map(|until| Wait { since: at, until });
@@ -756,14 +770,15 @@ impl State {
                         trouble.too_long += 1;
                         trouble.rejected.get_or_insert(size);
                     }
+                    FailureKind::Rejected if *without_files => self.lose_new_files(),
                     // It may only be about what the model has thought last.
                     FailureKind::Rejected if may_mind_way => lose_originals(&mut self.history),
-                    // The same request would only be rejected again.
-                    FailureKind::Rejected | FailureKind::NotAllowed => trouble.repair = true,
+                    FailureKind::Rejected if refuses_again => trouble.repair = true,
                     _ => {}
                 }
                 self.carried.usage += usage.unwrap_or_default();
             }
+            Record::RequestFailed { .. } => {}
 
             Record::ApprovalWanted {
                 call,
@@ -954,10 +969,10 @@ impl State {
             .take()
             .filter(|failed| failed.id == turn);
         self.carried.trouble = Trouble {
-            // The same request would only be rejected again.
+            // The same request would only be rejected again. But if the user had used up their allowance, for
+            // example, nothing was wrong with it.
             repair: failed.as_ref().is_some_and(|failed| {
-                let kind = failed.failure.kind;
-                matches!(kind, FailureKind::Rejected | FailureKind::NotAllowed)
+                failed.failure.kind == FailureKind::Rejected
                     && failed.model == self.carried.model.model
             }),
             ..Trouble::default()
@@ -1231,6 +1246,31 @@ impl State {
         made_way(&self.history).any(|(_, reply)| Some(context::family(&reply.model)) == asked)
     }
 
+    /// Whether the last request had an image or a recording that the server of its model has never taken.
+    pub fn may_mind_files(&self) -> bool {
+        self.new_files().next().is_some()
+    }
+
+    fn lose_new_files(&mut self) {
+        for (place, rest) in self.new_files().collect::<Vec<_>>() {
+            self.history[place] = rest;
+        }
+    }
+
+    /// The messages with files that this model has never answered to, and what's left of them without those.
+    /// Others may have had fewer objections, or never got what's in there: if they can't hear, they only had
+    /// a text for a recording.
+    fn new_files(&self) -> impl Iterator<Item = (usize, Arc<Message>)> {
+        let model = &self.carried.model;
+        let is_answer = |message: &Arc<Message>| matches!(&**message, Message::Assistant(it) if it.model == model.model);
+        let last = self.history.iter().rposition(is_answer);
+        let messages = self.history.iter().enumerate();
+        let new = messages.skip(last.map_or(0, |last| last + 1));
+        new.filter_map(move |(place, message)| {
+            Some((place, context::without_files(message, model)?))
+        })
+    }
+
     /// Whether the model would get its own words last. No server accepts that.
     pub fn ends_with_made_way(&self) -> bool {
         let last = self.history.last().map(|message| &**message);
@@ -1335,11 +1375,11 @@ impl State {
         });
         let texts = parts.flatten().filter_map(|part| match part {
             Part::Text(text) => Some(text),
-            Part::Image { .. } => None,
+            Part::Image { .. } | Part::File { .. } => None,
         });
         message.parts.iter().all(|part| match part {
             Part::Text(text) => texts.clone().any(|result| result.contains(text.trim())),
-            Part::Image { .. } => false,
+            Part::Image { .. } | Part::File { .. } => false,
         })
     }
 

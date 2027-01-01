@@ -178,6 +178,12 @@ fn keeps_thoughts(id: &str) -> bool {
     }
 }
 
+/// Nor this, not even in Copilot's own list. Tried with each model in January 2027: only GPT-6.3 Astra can
+/// hear. If a newer one can't after all, its server says so, and [`Provider`](crate::Provider) remembers it.
+fn hears(id: &str) -> bool {
+    id.starts_with("gpt-") && version(id) >= Some((6, 3))
+}
+
 /// The first number in an ID such as `gpt-6-luna` or `claude-opus-5.6`.
 fn version(id: &str) -> Option<(u32, u32)> {
     id.split('-').find_map(|part| {
@@ -232,6 +238,7 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
                 cache_renews: false,
                 new_effort_price: cache_prices.filter(|_| forgets).map(of_forgetting),
                 cache_prices,
+                accepts_audio: hears(&entry.id),
                 id: entry.id,
                 name: entry.name,
                 vendor: entry.vendor.unwrap_or_default(),
@@ -315,27 +322,30 @@ mod tests {
 
     #[test]
     fn newer_models_can_do_more() {
-        for (id, effort, cache, thoughts) in [
-            ("claude-opus-5.6", true, false, true),
-            ("claude-haiku-5.5", true, false, true),
-            ("claude-sonnet-5", false, false, false),
-            ("claude-haiku-4.5", false, false, false),
-            ("claude-opus-6-fast", true, false, true),
-            ("gpt-6-luna", true, true, true),
-            ("gpt-10.1-sol", true, true, true),
-            ("gpt-5.6-sol-fast", false, true, true),
-            ("gpt-5.3-codex", false, false, false),
-            ("gpt-next", false, false, false),
-            ("grok-6.1", false, false, true),
-            ("mai-code-2-flash", false, false, false),
-            ("gemini-4-neon", false, false, false),
+        for (id, effort, cache, thoughts, sound) in [
+            ("claude-opus-5.6", true, false, true, false),
+            ("claude-haiku-5.5", true, false, true, false),
+            ("claude-sonnet-5", false, false, false, false),
+            ("claude-haiku-4.5", false, false, false, false),
+            ("claude-opus-6-fast", true, false, true, false),
+            ("gpt-6-luna", true, true, true, false),
+            ("gpt-6.2-astra", true, true, true, false),
+            ("gpt-6.3-astra", true, true, true, true),
+            ("gpt-10.1-sol", true, true, true, true),
+            ("gpt-5.6-sol-fast", false, true, true, false),
+            ("gpt-5.3-codex", false, false, false, false),
+            ("gpt-next", false, false, false, false),
+            ("grok-6.4", false, false, true, false),
+            ("mai-code-2-flash", false, false, false, false),
+            ("gemini-4-neon", false, false, false, false),
         ] {
             let can = (
                 can_change_effort(id),
                 has_cache_options(id),
                 keeps_thoughts(id),
+                hears(id),
             );
-            assert_eq!(can, (effort, cache, thoughts), "{id}");
+            assert_eq!(can, (effort, cache, thoughts, sound), "{id}");
         }
     }
 

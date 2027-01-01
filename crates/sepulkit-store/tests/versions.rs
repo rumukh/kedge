@@ -281,6 +281,19 @@ impl Player {
         self.send(Input::Ran { call, outcome });
     }
 
+    /// The model reads a file, and it's a recording.
+    fn hear(&mut self, path: &str) {
+        let arguments = json!({ "path": path }).to_string();
+        self.reply(vec![calls("read", &arguments)], Some("[2.50]"));
+        let call = self.check(true, None);
+        let outcome = ToolOutcome {
+            parts: vec![text("Recording, 0:02 min"), recording(path)],
+            ..ToolOutcome::default()
+        };
+        self.send(Input::Ran { call, outcome });
+        self.advise(&[]);
+    }
+
     /// The call returns, but something of it goes on.
     fn leave(&mut self, call: ExecutionId, kind: Background) {
         let outcome = ToolOutcome {
@@ -297,6 +310,14 @@ fn image() -> Part {
     Part::Image {
         blob: BlobId("0123456789abcdef".repeat(4)),
         media_type: "image/png".into(),
+    }
+}
+
+fn recording(path: &str) -> Part {
+    Part::File {
+        blob: BlobId(format!("{:064x}", path.len())),
+        media_type: "audio/ogg".into(),
+        millis: Some(2_000),
     }
 }
 
@@ -446,6 +467,21 @@ fn write_everything(folder: &Path) -> Vec<String> {
         call: hang,
         parts: vec![text("It's silent.")],
     });
+    // The server asks a model something by itself.
+    player.send(Input::Spent {
+        call: Some(server),
+        model: "gpt-6.3-astra".into(),
+        usage: Usage {
+            input: 300,
+            output: 20,
+            cost: Some(Cost {
+                nanos: 7,
+                unit: CostUnit::CopilotAiCredit,
+                is_estimate: false,
+            }),
+            ..Usage::default()
+        },
+    });
 
     // It fails and goes on.
     player.fail(ModelErrorKind::SignInNeeded);
@@ -470,6 +506,8 @@ fn write_everything(folder: &Path) -> Vec<String> {
     player.send(Input::Stop { turn: id(3) });
     player.send(Input::UseModel(ModelChoice {
         max_input_tokens: 1_000_000,
+        // Otherwise, the words that stand for a recording could never change any more.
+        accepts_audio: true,
         ..ModelChoice::unknown("gpt-6-luna")
     }));
 
@@ -513,6 +551,11 @@ fn write_everything(folder: &Path) -> Vec<String> {
         calls("read", r#"{"path":"\u0061"}"#),
     ];
     player.make_way(parts, native, "In b.rs?");
+
+    // Its server doesn't take the first recording. So that goes out, the agent hears why, and goes on.
+    player.hear("broken.ogg");
+    player.fail(ModelErrorKind::Rejected);
+    player.hear("a.ogg");
 
     let (request, sent) = player.ask();
     player.actions.push(Action::Ask {
@@ -794,9 +837,9 @@ fn the_written_session_has_everything_in_it() {
     let all = reader.all_changed(..=id(1)).unwrap();
     assert_eq!((all.known, all.unknown), (vec![whole(1, true)], 0));
     assert_eq!(reader.all_changed(..id(1)).unwrap(), AllChanged::default());
-    // The third turn is also about the first one. After that, nobody has said anything, and only one turn had a call.
+    // The third turn is also about the first one. After that, nobody has said anything, and two of the turns had calls.
     let all = reader.all_changed(..).unwrap();
-    assert_eq!((all.known, all.unknown), (vec![whole(3, false)], 1));
+    assert_eq!((all.known, all.unknown), (vec![whole(3, false)], 2));
 
     let third = reader.turn(id(3)).unwrap().unwrap();
     let pictures = third.items.iter().find_map(|item| match item {
@@ -838,6 +881,18 @@ fn the_written_session_has_everything_in_it() {
         )
     };
     assert!(log.iter().any(|it| had_too_many_bytes(&it.record)));
+    let lost_files = |record: &Record| {
+        matches!(
+            record,
+            Record::RequestFailed {
+                without_files: true,
+                ..
+            }
+        )
+    };
+    assert!(log.iter().any(|it| lost_files(&it.record)));
+    let has_asked = |record: &Record| matches!(record, Record::Spent { call: Some(_), .. });
+    assert!(log.iter().any(|it| has_asked(&it.record)));
     let stretches = log.iter().filter_map(|entry| match &entry.record {
         Record::StretchStarted(stretch) => Some(&**stretch),
         _ => None,

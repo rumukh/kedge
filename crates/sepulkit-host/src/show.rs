@@ -239,6 +239,7 @@ fn part(item: &Item) -> Option<ResponsePart> {
                 NoteReason::Stopped
                 | NoteReason::Steered
                 | NoteReason::LastThought
+                | NoteReason::WentOut
                 | NoteReason::Prompt
                 | NoteReason::AllowsAll
                 | NoteReason::AsksAgain => NoteExtra::Other,
@@ -249,8 +250,9 @@ fn part(item: &Item) -> Option<ResponsePart> {
             why,
             cleared,
             images,
+            recordings,
             summarised,
-        } => fresh_stretch(*why, (*cleared, *images), *summarised),
+        } => fresh_stretch(*why, [*cleared, *images, *recordings], *summarised),
         Item::Failed(failure) => ResponsePart::Error(error(failure)),
         Item::Text { .. } | Item::Call(_) | Item::Changed(_) => return None,
     })
@@ -275,18 +277,14 @@ fn steered() -> ResponsePart {
 pub fn texts(parts: &[Part]) -> String {
     let texts = parts.iter().filter_map(|part| match part {
         Part::Text(text) => Some(text.as_str()),
-        Part::Image { .. } => None,
+        Part::Image { .. } | Part::File { .. } => None,
     });
     texts.collect::<Vec<_>>().join("\n")
 }
 
-fn fresh_stretch(
-    why: StretchReason,
-    (cleared, images): (u32, u32),
-    summarised: bool,
-) -> ResponsePart {
+fn fresh_stretch(why: StretchReason, counts: [u32; 3], summarised: bool) -> ResponsePart {
     use sepulkit_link::extension::StretchReason as Shown;
-    let smaller = |purpose| made_smaller(cleared, images, summarised, purpose);
+    let smaller = |purpose| made_smaller(counts, summarised, purpose);
     let (why, text) = match why {
         StretchReason::Full => (Shown::Full, smaller("to make room")),
         StretchReason::TooLong => {
@@ -320,25 +318,32 @@ fn fresh_stretch(
             return notification("The conversation starts here.", NoteExtra::Other);
         }
     };
+    let [cleared, images, recordings] = counts;
     let about = NoteExtra::FreshStretch {
         why,
         cleared,
         images,
+        recordings,
         summarised,
     };
     notification(text, about)
 }
 
-/// This is normal upkeep, so it shouldn't alarm anyone.
-fn made_smaller(outputs: u32, images: u32, summarised: bool, purpose: &str) -> String {
+/// This is normal upkeep, so it shouldn't alarm anyone. The counts are of outputs, images and recordings.
+fn made_smaller(counts: [u32; 3], summarised: bool, purpose: &str) -> String {
     let count = |count: u32, what: &str| match count {
         0 => None,
         1 => Some(format!("1 {what}")),
         more => Some(format!("{more} {what}s")),
     };
-    let cleared = [count(outputs, "old output"), count(images, "image")];
+    let [outputs, images, recordings] = counts;
+    let cleared = [
+        count(outputs, "old output"),
+        count(images, "image"),
+        count(recordings, "recording"),
+    ];
     let cleared: Vec<String> = cleared.into_iter().flatten().collect();
-    let (were, them) = match outputs.saturating_add(images) {
+    let (were, them) = match counts.iter().map(|it| u64::from(*it)).sum::<u64>() {
         // Without old outputs, only long texts can get shorter.
         _ if summarised || cleared.is_empty() => {
             let what = if summarised {
@@ -354,9 +359,16 @@ fn made_smaller(outputs: u32, images: u32, summarised: bool, purpose: &str) -> S
         1 => ("was", "it"),
         _ => ("were", "them"),
     };
-    let cleared = cleared.join(" and ");
-    let read = if outputs == 0 { "look at" } else { "read" };
-    format!("{cleared} {were} cleared {purpose}. The agent can {read} {them} again.")
+    let cleared = match &cleared[..] {
+        [first, second, last] => format!("{first}, {second} and {last}"),
+        fewer => fewer.join(" and "),
+    };
+    let again = match (outputs, recordings) {
+        (0, 0) => format!("look at {them} again"),
+        (_, 0) => format!("read {them} again"),
+        _ => format!("still use {them}"),
+    };
+    format!("{cleared} {were} cleared {purpose}. The agent can {again}.")
 }
 
 fn turn_state(end: &TurnEnd) -> TurnState {
@@ -377,6 +389,7 @@ fn error(failure: &Failure) -> ErrorResponsePart {
         FailureKind::TooManyBytes => "tooManyBytes",
         FailureKind::Rejected => "rejected",
         FailureKind::NotAllowed => "notAllowed",
+        FailureKind::NoModel => "noModel",
         FailureKind::Protocol => "protocol",
         FailureKind::OutputLimit => "outputLimit",
         FailureKind::Repeating => "repeating",
@@ -396,7 +409,7 @@ fn error(failure: &Failure) -> ErrorResponsePart {
     }
 }
 
-fn usage(usage: &Usage, model: &str) -> Option<UsageInfo> {
+pub fn usage(usage: &Usage, model: &str) -> Option<UsageInfo> {
     if *usage == Usage::default() {
         return None;
     }
@@ -601,12 +614,13 @@ impl ShowCall<'_> {
             };
             content.push(resource(&output, Some(result.left_out.parts), "text/plain"));
         }
-        // If the rest is left out, the images are still there.
+        // If the rest is left out, the images and recordings are still there.
         content.extend(result.parts.iter().map(|part| match part {
             Part::Text(part) => text(part),
-            Part::Image { blob, media_type } => {
-                resource(&Content::Blob(blob.clone()), None, media_type)
-            }
+            Part::Image { blob, media_type }
+            | Part::File {
+                blob, media_type, ..
+            } => resource(&Content::Blob(blob.clone()), None, media_type),
         }));
         ToolCallResult {
             content: Some(content),
@@ -707,7 +721,7 @@ fn refusal(result: &CallResult) -> StringOrMarkdown {
 fn problem(result: &CallResult) -> String {
     let texts = result.parts.iter().rev().filter_map(|part| match part {
         Part::Text(text) => text.trim().lines().last(),
-        Part::Image { .. } => None,
+        Part::Image { .. } | Part::File { .. } => None,
     });
     let line = texts.map(str::trim).find(|line| !line.is_empty());
     let line = line.unwrap_or("It failed. Its output says more.");
@@ -1214,60 +1228,73 @@ mod tests {
         for (why, cleared, summarised, expected) in [
             (
                 Full,
-                (25, 0),
+                [25, 0, 0],
                 false,
                 "25 old outputs were cleared to make room. The agent can read them again.",
             ),
             (
                 Full,
-                (1, 0),
+                [1, 0, 0],
                 false,
                 "1 old output was cleared to make room. The agent can read it again.",
             ),
             (
                 Full,
-                (3, 2),
+                [3, 2, 0],
                 false,
                 "3 old outputs and 2 images were cleared to make room. The agent can read them \
                  again.",
             ),
             (
                 Full,
-                (0, 14),
+                [0, 14, 0],
                 false,
                 "14 images were cleared to make room. The agent can look at them again.",
             ),
             (
+                Full,
+                [0, 0, 1],
+                false,
+                "1 recording was cleared to make room. The agent can still use it.",
+            ),
+            (
+                Full,
+                [2, 1, 3],
+                false,
+                "2 old outputs, 1 image and 3 recordings were cleared to make room. The agent can \
+                 still use them.",
+            ),
+            (
                 TooLong,
-                (1, 1),
+                [1, 1, 0],
                 false,
                 "The conversation was too long for the model. 1 old output and 1 image were \
                  cleared to make room. The agent can read them again.",
             ),
             (
                 Full,
-                (0, 0),
+                [0, 0, 0],
                 false,
                 "The older part of the conversation was shortened to make room. You still see all \
                  of it here.",
             ),
             (
                 Full,
-                (2, 0),
+                [2, 0, 0],
                 true,
                 "The older part of the conversation was summarised to make room. You still see all \
                  of it here.",
             ),
             (
                 Break,
-                (25, 0),
+                [25, 0, 0],
                 false,
                 "After a long break, the whole conversation has to be paid for again. 25 old \
                  outputs were cleared to save some of that. The agent can read them again.",
             ),
             (
                 Break,
-                (25, 0),
+                [25, 0, 0],
                 true,
                 "After a long break, the whole conversation has to be paid for again. The older \
                  part of the conversation was summarised to save some of that. You still see all \

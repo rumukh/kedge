@@ -93,14 +93,20 @@ private fun New(choose: () -> Unit) {
 
 /** What it is, so that nobody sends the wrong thing. */
 fun described(shared: Shared): String {
-    val pictures =
-        when (val count = shared.pictures.size) {
+    val all = { what: String, count: Int ->
+        when (count) {
             0 -> null
-            1 -> "A picture"
-            in 2..MOST_PICTURES -> "$count pictures"
-            else -> "More than $MOST_PICTURES pictures"
+            1 -> "A $what"
+            in 2..MOST_PICTURES -> "$count ${what}s"
+            else -> "More than $MOST_PICTURES ${what}s"
         }
-    val file = if (shared.texts.isEmpty()) null else "A text"
+    }
     val text = shared.text.lineSequence().firstOrNull { it.isNotBlank() }?.trim()
-    return listOfNotNull(pictures, file, text).joinToString(": ")
+    val kinds =
+        listOf(
+            all("picture", shared.pictures.size),
+            all("file", shared.files.size),
+            all("text", shared.texts.size),
+        )
+    return (kinds + text).filterNotNull().joinToString(": ")
 }

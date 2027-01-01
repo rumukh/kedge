@@ -23,6 +23,11 @@ const SESSION_HELP: &str = session_help!();
 /// What a command gets to name a waiting prompt.
 const WAITING_HELP: &str = "A waiting prompt: its number in the list, or a part of its ID that no other waiting prompt has.";
 
+/// What a command gets to send a file along.
+const ATTACH_HELP: &str = "Attach an image, a recording or a text file. You can repeat this. The model sees the name of the \
+     file, or only NAME if you write NAME=PATH. Instead of a path, this can be the ID of an image or a recording that \
+     Sepulkit has already.";
+
 /// What a command gets to name a device.
 const DEVICE_HELP: &str =
     "A device: its name, or the start of its name if no other device has the same.";
@@ -129,6 +134,15 @@ Use a page or an app in a real browser, above all what you've just built:
   sepulkit browser
   This prints a short guide. You click and type there, and take pictures. Nothing else shows what a
   user would see.
+
+Ask a model something that needs no tools, also about images and recordings:
+  sepulkit ask --attach out/song.ogg 'Is the voice clear? Write down what it says.'
+  sepulkit ask --attach 1=old/shot.png --attach 2=new/shot.png 'Which page is easier to read?'
+  The model gets the question and the files and nothing else, and this prints its answer. There's no
+  session afterwards, so it costs little. Not every model can hear: without `--model`, one that can
+  gets the question, and `sepulkit model` shows which ones can. The model sees the names of the files,
+  and with `1=…`, they don't tell it what you expect. But it isn't a measuring device, and some prefer
+  whatever comes last. So if you compare, ask again in the other order, and measure what can be measured.
 
 See again what one of your calls has returned, also if it isn't in your conversation any more:
   sepulkit output                   lists your calls and their IDs, one per line, the latest first
@@ -573,6 +587,26 @@ pub enum Command {
             value_name = "COMMAND"
         )]
         what: Vec<String>,
+    },
+    /// Ask a model something that needs no tools, also about images and recordings. Prints its answer.
+    ///
+    /// The model gets the question and the files and nothing else: no tools, no instructions, and nothing
+    /// of any conversation. There's no session afterwards either. So this costs hardly more than the
+    /// question, the files and the answer. For work with files and commands, there's `sepulkit new`.
+    ///
+    /// If you compare things with this, ask again in the other order: a model isn't a measuring device, and
+    /// some prefer whatever comes last. And with NAME=PATH, the names don't tell it what you expect.
+    Ask {
+        /// Ask this model, for example `name` or `name:high`. Without this, it's the one of the session
+        /// that an agent asks from, or the one for new sessions. If that one can't see or hear the
+        /// files, it's one that can.
+        #[arg(short, long)]
+        model: Option<String>,
+        #[arg(long, value_name = "PATH", help = ATTACH_HELP)]
+        attach: Vec<String>,
+        /// The question. `-` reads it from the standard input.
+        #[arg(required = true)]
+        question: Vec<String>,
     },
     /// Copy all sessions of the GitHub Copilot app and the Copilot CLI into Sepulkit now. Copilot's own
     /// files always stay as they are.
@@ -1120,6 +1154,8 @@ pub struct How {
     /// more.
     #[arg(short, long)]
     pub model: Option<String>,
+    #[arg(long, value_name = "PATH", help = ATTACH_HELP, requires = "prompt")]
+    pub attach: Vec<String>,
     /// Return at once. Prints the ID of the prompt.
     #[arg(long)]
     pub no_wait: bool,
@@ -1160,7 +1196,7 @@ mod tests {
             &["resume"],
             &[],
         ];
-        const PARTS: [&[&str]; 29] = [
+        const PARTS: [&[&str]; 30] = [
             &[],
             &[],
             &[],
@@ -1186,6 +1222,7 @@ mod tests {
             &["--folder=x"],
             &["--json"],
             &["--no-wait"],
+            &["--attach", "a=b.ogg"],
             &["--allow-all"],
             &["--yolo"],
             &["--help"],
@@ -1277,6 +1314,8 @@ mod tests {
                 "web",
                 "web",
                 "browser",
+                "ask",
+                "ask",
                 "output",
                 "output",
                 "output",

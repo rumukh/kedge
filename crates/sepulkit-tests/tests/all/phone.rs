@@ -84,7 +84,7 @@ struct Conversation {
     rows: Vec<Row>,
     ready: HashMap<u32, Ready>,
     draft: String,
-    /// The pictures that belong to it, and the file that became one the last time.
+    /// The pictures and files that belong to it, and the file that became one the last time.
     attached: Vec<Attached>,
     done: Option<PathBuf>,
     /// Where it was told to go.
@@ -138,13 +138,9 @@ impl Screen {
             Show::Draft { session, text } => {
                 self.talks.entry(name(&session)).or_default().draft = text;
             }
-            Show::Attached {
-                session,
-                images,
-                done,
-            } => {
+            Show::Attached { session, all, done } => {
                 let talk = self.talks.entry(name(&session)).or_default();
-                talk.attached = images;
+                talk.attached = all;
                 talk.done = done.or(talk.done.take());
             }
             Show::Image {
@@ -267,8 +263,19 @@ impl App {
     /// Android ends the app and starts it again, and nobody looks. Only what's on the disk at that
     /// moment is still there, whatever the old one does while it ends.
     fn restart_in_the_pocket(&mut self) {
+        let now = self.saved();
+        self.restart_with(now);
+    }
+
+    /// What's on the disk at this moment.
+    fn saved(&self) -> TempDir {
         let folder = tempfile::tempdir().unwrap();
         copy(self.folder.path(), folder.path());
+        folder
+    }
+
+    /// Android ends the app, and this is all that it has written until then.
+    fn restart_with(&mut self, folder: TempDir) {
         self.end();
         let (phone, shows) = start(folder.path().to_owned());
         (self.phone, self.shows, self.screen) = (Some(phone), shows, Screen::default());
@@ -437,18 +444,25 @@ impl App {
         });
     }
 
-    /// The user adds a picture to what they're writing.
+    /// The user adds a picture or another file to what they're writing.
     fn attach(&mut self, talk: &Talk, name: &str, content: &[u8]) {
         let file = self.folder.path().join(Uuid::now_v7().to_string());
         fs::write(&file, content).unwrap();
         let session = self.key(talk);
-        self.order(Order::Attach {
-            session,
-            file: file.clone(),
-            name: Some(name.into()),
-            media_type: "image/png".into(),
-            width: 3,
-            height: 2,
+        self.order(match name.ends_with(".png") {
+            true => Order::Attach {
+                session,
+                file: file.clone(),
+                name: Some(name.into()),
+                media_type: "image/png".into(),
+                width: 3,
+                height: 2,
+            },
+            false => Order::AttachFile {
+                session,
+                file: file.clone(),
+                name: name.into(),
+            },
         });
         self.until(name, |screen| {
             let talk = &screen.talks[&talk.session];
@@ -2117,7 +2131,7 @@ async fn pictures_arrive_with_their_prompt() {
     let second = attached(&app.screen)[1].clone();
     app.order(Order::Detach {
         session: app.key(&talk),
-        image: second.id,
+        id: second.id,
     });
     app.until("two of them", |screen| {
         (attached(screen).len() == 2).then_some(())
@@ -2130,7 +2144,8 @@ async fn pictures_arrive_with_their_prompt() {
         (attached(screen).len() == 2).then_some(())
     });
     let last = &attached(&app.screen)[1];
-    assert_eq!(fs::read(&last.file).unwrap(), picture(3));
+    let file = last.picture.as_ref().unwrap();
+    assert_eq!(fs::read(file).unwrap(), picture(3));
 
     app.send(&talk, &prompt("Look", &[say("I see.")]), When::Now);
     app.until("an empty field", |screen| {
@@ -2158,6 +2173,83 @@ async fn pictures_arrive_with_their_prompt() {
     for (number, (_, image)) in [1, 3].into_iter().zip(&shown) {
         assert_eq!(app.image(&talk, image, None).unwrap(), picture(number));
     }
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
+/// A recording, for example. The agent gets the path that it has on the computer, so all of its tools can work
+/// with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_arrive_before_their_prompt() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let talk = there.new_session(&server).await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.open(&talk);
+    line.set(Weather::Gone);
+    line.forget();
+    app.attach(&talk, "Voice 1.ogg", b"one");
+    app.attach(&talk, "Voice 2.ogg", b"two");
+    let attached = |screen: &Screen| -> Vec<Attached> {
+        let attached = &screen.talks[&talk.session].attached;
+        attached.clone()
+    };
+    let [first, second] = &attached(&app.screen)[..] else {
+        panic!("{:?}", attached(&app.screen));
+    };
+    assert_eq!((&first.picture, &second.picture), (&None, &None));
+    let detach = Order::Detach {
+        session: app.key(&talk),
+        id: second.id.clone(),
+    };
+    app.wait_until_saved(|text| text.contains("Voice 2.ogg"));
+    app.order(detach);
+    app.wait_until_saved(|text| text.contains("Voice 1.ogg") && !text.contains("Voice 2.ogg"));
+    let files = app.folder.path().join("app/files");
+    wait_until("the end of the second file", || {
+        fs::read_dir(&files).is_ok_and(|files| files.count() == 1)
+    });
+    app.restart();
+    app.until("the device", |screen| screen.hosts.first().map(drop));
+    app.open(&talk);
+    app.until("the file", |screen| {
+        (attached(screen).len() == 1).then_some(())
+    });
+
+    app.send(&talk, "Listen", When::Now);
+    app.until("an empty field", |screen| {
+        attached(screen).is_empty().then_some(())
+    });
+    app.wait_until_saved(|text| text.contains("Listen"));
+    let before = app.saved();
+    app.restart();
+    line.set(Weather::Fine);
+    app.until_there();
+    app.open(&talk);
+    app.wait_for_words(&talk, "Deterministic echo: Listen");
+    there.open(&talk, None).await;
+    let text = &there.chat(&talk).turns[0].message.text;
+    let [words, path, ""] = text.split('`').collect::<Vec<_>>()[..] else {
+        panic!("{text}");
+    };
+    assert_eq!(words, "Listen\n");
+    assert!(path.ends_with("Voice 1.ogg"), "{path}");
+    assert_eq!(fs::read(path).unwrap(), b"one");
+    // The phone doesn't need them any more.
+    wait_until("the end of the files on the phone", || {
+        let files = fs::read_dir(app.folder.path().join("app/files"));
+        files.is_ok_and(|mut files| files.next().is_none())
+    });
+    assert_eq!(app.screen.problems, [""; 0]);
+
+    // If the app had been ended before it knew that, it would send the same again.
+    app.restart_with(before);
+    app.order(Order::Look { is_visible: true });
+    app.until_there();
+    app.open(&talk);
+    app.send(&talk, "And now?", When::Now);
+    app.wait_for_words(&talk, "Deterministic echo: And now?");
+    there.open(&talk, None).await;
+    assert_eq!(there.chat(&talk).turns.len(), 2);
     assert_eq!(app.screen.problems, [""; 0]);
 }
 

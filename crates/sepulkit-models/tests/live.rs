@@ -166,6 +166,7 @@ impl Task {
             history: serde_json::from_str(&saved).unwrap(),
             cache_key: self.run.clone(),
             max_output_tokens: None,
+            once: false,
             expected: Expected::default(),
         };
         let start = Instant::now();
@@ -509,6 +510,100 @@ async fn every_model_understands_pictures_and_notes() {
         assert!(answer.contains("red") && answer.contains("blue") && answer.contains("no"));
     }
     assert!(logs::lines() > 100, "the logs aren't complete");
+}
+
+/// The second one is low, and the others are high.
+fn beeps() -> Vec<u8> {
+    const RATE: usize = 16_000;
+    let beep = |tone: f64| {
+        (0..RATE / 2).map(move |at| {
+            let wave = (at as f64 / RATE as f64 * tone * std::f64::consts::TAU).sin();
+            // The second half of the time is silent.
+            if at < RATE / 4 {
+                (wave * 12_000.0) as i16
+            } else {
+                0
+            }
+        })
+    };
+    let sound: Vec<u8> = [1_200.0, 200.0, 1_200.0, 1_200.0]
+        .into_iter()
+        .flat_map(beep)
+        .flat_map(i16::to_le_bytes)
+        .collect();
+    let size = sound.len() as u32;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + size).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend((RATE as u32).to_le_bytes());
+    wav.extend((RATE as u32 * 2).to_le_bytes());
+    wav.extend(b"\x02\0\x10\0data");
+    wav.extend(size.to_le_bytes());
+    wav.extend(sound);
+    wav
+}
+
+/// The user goes to a model that can't hear, and back. Copilot doesn't say which ones can, so this also shows
+/// whether that has changed.
+#[tokio::test]
+#[ignore = "costs AI credits"]
+async fn a_recording_is_heard_by_the_model_that_can() {
+    let user = |parts| {
+        Arc::new(Message::User(UserMessage {
+            author: Author::User,
+            parts,
+        }))
+    };
+    let text = |text: &str| Part::Text(text.into());
+    let recording = Part::File {
+        blob: BlobId(BASE64_STANDARD.encode(beeps())),
+        media_type: "audio/wav".into(),
+        millis: Some(2_000),
+    };
+    let call = Arc::new(Message::Assistant(AssistantMessage {
+        model: "another".into(),
+        parts: vec![AssistantPart::ToolCall(ToolCall {
+            id: "call-1".into(),
+            name: "read".into(),
+            arguments: r#"{"path": "beeps.wav"}"#.into(),
+        })],
+        native: None,
+        stop: StopReason::ToolCalls,
+        usage: None,
+    }));
+    let result = Arc::new(Message::ToolResult(ToolResult {
+        call_id: "call-1".into(),
+        parts: vec![
+            text("Recording, 0:02 min, mono, 16 kHz, WAV"),
+            recording.clone(),
+        ],
+        is_error: false,
+        execution: None,
+    }));
+    let question = "There are four beeps. Which one is the low one: the first, second, third or fourth? \
+                    Answer with that word only, or \"deaf\" if you can't hear it.";
+    for history in [
+        vec![user(vec![text(question), recording])],
+        vec![says(question), call, result],
+    ] {
+        let mut task = Task::new("");
+        task.system = "Answer briefly.".into();
+        task.history = history;
+        for (model, expected) in [
+            ("gpt-6.3-astra:low", "second"),
+            ("claude-haiku-5.5:low", "deaf"),
+            ("gpt-6.3-astra:low", "second"),
+        ] {
+            let answer = task
+                .step(&choices_in(model)[0])
+                .await
+                .unwrap()
+                .to_lowercase();
+            println!("{model}: {answer}");
+            assert!(answer.contains(expected), "{answer}");
+            task.history.push(says("And now you: the same question."));
+        }
+    }
 }
 
 /// Small pictures in one colour each.

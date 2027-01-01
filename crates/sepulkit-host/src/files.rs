@@ -205,9 +205,12 @@ pub fn add(scratch: &Path, piece: &AddFile) -> Result<AddedFile, Fault> {
     }
     let written = file.seek(SeekFrom::Start(piece.position));
     let written = written.and_then(|_| file.write_all(&data));
+    let is_last = end == piece.size;
+    // The client may have tried it before, when the file was longer.
+    let written = written.and_then(|()| if is_last { file.set_len(end) } else { Ok(()) });
     written.and_then(|()| file.sync_all()).map_err(fault)?;
     drop(file);
-    if end < piece.size {
+    if !is_last {
         return Ok(AddedFile { file: None });
     }
     fs::create_dir_all(&folder).map_err(fault)?;
@@ -322,19 +325,22 @@ mod tests {
     fn a_file_from_elsewhere_comes_in_pieces() {
         let scratch = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::now_v7();
-        let add = |position: usize, data: &str| {
+        let add_of = |size: u64, position: usize, data: &str| {
             let piece = AddFile {
                 channel: "ahp-session:/a".into(),
                 id,
                 name: "../../a.txt".into(),
-                size: 6,
+                size,
                 position: position as u64,
                 data: BASE64_STANDARD.encode(data),
             };
             let added = add(scratch.path(), &piece);
             added.map(|it| it.file).map_err(|fault| fault.code)
         };
+        let add = |position: usize, data: &str| add_of(6, position, data);
         assert_eq!(add(3, "def"), Err(ahp::CONFLICT));
+        // The app was ended after this. When it began again, the file had become shorter.
+        assert_eq!(add_of(12, 0, "123456789"), Ok(None));
         assert_eq!(add(0, "abc"), Ok(None));
         // The answer to that got lost.
         assert_eq!(add(0, "abc"), Ok(None));

@@ -198,6 +198,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 pub use self::{
     adopt::Adoption,
+    context::recording_tokens,
     input::{
         BackgroundEnd, Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Stopped, Taken,
     },
@@ -209,7 +210,7 @@ pub use self::{
     },
     state::{Carried, InBackground, KnownPrompt, Left},
     turn::{Call, CallResult, CallState, Ended, Item, PartId, Turn, TurnHead, texts_of},
-    words::from_automation,
+    words::{from_automation, instead_of},
 };
 use crate::tool::ToolSpec;
 

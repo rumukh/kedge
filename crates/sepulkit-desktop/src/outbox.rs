@@ -680,8 +680,8 @@ impl Delivery {
                 let place = to.place.as_deref().unwrap_or("the host");
                 tell(format!("Copying {file} to {place}…"));
             };
-            let brought = link.bring_files(&to.session, &mut prompt, copying).await;
-            brought.map_err(NotSent::Refused)?;
+            let brought = link.bring_files(&to.session, about.id, &mut prompt, copying);
+            brought.await.map_err(NotSent::Refused)?;
             let (name, when) = (&about.name, about.when);
             let mut prompt = message::message(&prompt, about.model, about.kept);
             if about.is_open {

@@ -2280,7 +2280,7 @@ fn a_command_that_may_not_look_any_more_is_told_too() {
         let prompt = prompt::of(it, &it.runs[0]).unwrap();
         let texts = prompt.message.parts.iter().map(|part| match part {
             Part::Text(text) => text.as_str(),
-            Part::Image { .. } => unreachable!("it has no pictures"),
+            Part::Image { .. } | Part::File { .. } => unreachable!("it only has words"),
         });
         let text = texts.collect::<Vec<_>>().join("\n");
         assert_eq!(prompt.missing.as_deref(), Some(problem));

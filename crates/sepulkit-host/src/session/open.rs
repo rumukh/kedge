@@ -415,7 +415,21 @@ impl Open {
             }
             _ => {}
         }
+        // Clients don't hear any more what a turn costs that's over, so they only see it in the total.
+        let spent_later = match &input {
+            Input::Spent { call, .. } => {
+                let agent = self.agent.agent();
+                let is_over = agent.turn().is_none() || agent.earlier_turn_of(*call).is_some();
+                is_over.then_some(*call)
+            }
+            _ => None,
+        };
         let given = self.give(input);
+        if let Some(call) = spent_later {
+            self.gauges.is_old = true;
+            self.host.extensions.costs_grow(self.id);
+            self.has_spent_later(call);
+        }
         if let Some(call) = ended {
             // The agent has it now, also if it can't save it at the moment.
             self.host.ongoing.forget(call);
@@ -917,7 +931,7 @@ impl Open {
     }
 
     /// The model of this session, with what's known about it now. The next prompt is for this one.
-    fn current_model(&self) -> ModelChoice {
+    pub fn current_model(&self) -> ModelChoice {
         let choice = self.agent.agent().model();
         let current = self.host.remembered.choose_again(choice);
         current.unwrap_or_else(|| choice.clone())
@@ -1827,7 +1841,7 @@ fn is_echo(sent: &StateAction, told: &StateAction) -> bool {
 fn automatic_title(message: &UserMessage) -> Option<String> {
     let mut lines = message.parts.iter().filter_map(|part| match part {
         message::Part::Text(text) => text.lines().map(str::trim).find(|line| !line.is_empty()),
-        message::Part::Image { .. } => None,
+        message::Part::Image { .. } | message::Part::File { .. } => None,
     });
     let line = for_people(lines.next()?);
     let Some((end, _)) = line.char_indices().nth(LONGEST_AUTOMATIC_TITLE) else {

@@ -751,7 +751,7 @@ impl Asking {
     }
 
     pub async fn add_file(&self, session: &str, file: &Path) -> Result<Uri, String> {
-        in_time("the file", self.0.add_file(session, file)).await
+        in_time("the file", self.0.add_file(session, file, Uuid::now_v7())).await
     }
 }
 

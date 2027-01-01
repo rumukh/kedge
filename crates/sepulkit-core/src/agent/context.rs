@@ -19,7 +19,7 @@
 //! So our own estimate is what Claude would count. It's only for what no server has counted yet, and
 //! it's corrected by [what they have counted before](ratio).
 
-use std::{sync::Arc, time::Duration};
+use std::{ops::AddAssign, sync::Arc, time::Duration};
 
 use super::{
     ContextUse, Limits, Setup, Trust, bytes,
@@ -31,7 +31,7 @@ use super::{
     words::{self, Older},
 };
 use crate::{
-    blob::{BlobId, SizeOf},
+    blob::SizeOf,
     id::ExecutionId,
     message::{AssistantMessage, AssistantPart, Message, Part, Usage, UserMessage},
     model::Expected,
@@ -50,6 +50,8 @@ pub(super) const LARGEST_WHOLE: u64 = 400_000;
 const HOUR: u32 = 60;
 /// Roughly what an image costs, in tokens.
 const IMAGE: u64 = 1_600;
+/// The same for a second of a recording. That's what OpenAI takes.
+const SECOND: u64 = 20;
 /// Old tool output of more bytes than this is cleared.
 const BULKY: usize = 1_000;
 /// Texts aren't cut to less than this many bytes.
@@ -142,8 +144,10 @@ pub(super) fn plan(
         return start(StretchReason::Repair, material);
     }
     // If it was made for this model, it's small enough, or it can't get any smaller. Unless the
-    // server disagrees, of course.
-    let is_fine = state.history.len() == head.messages
+    // server disagrees, of course, or there was a long break since then.
+    let had_break = is_after_break(state, now) && !is_after_break(state, head.began);
+    let is_fine = !had_break
+        && state.history.len() == head.messages
         && head.made_for.as_ref() == Some(&state.carried.model);
     let is_full = !is_fine && used(state, setup) > limit_at(state, setup, now);
     if is_full || trouble.too_long > head.too_long {
@@ -196,9 +200,9 @@ struct Material {
     against: Vec<Arc<Message>>,
     /// See [`Stretch::summary_at`].
     summary: Option<usize>,
-    /// How many outputs were cleared, and how many images, with them or alone.
+    /// How many outputs were cleared, and what went out with them or alone.
     cleared: u32,
-    images: u32,
+    others: Others,
 }
 
 impl Material {
@@ -248,19 +252,19 @@ fn accepted(state: &State) -> Material {
             against,
             summary,
             cleared: 0,
-            images: 0,
+            others: Others::default(),
         };
     };
     let mut kept = history[..refused.messages.start].to_vec();
     let removed = history[refused.messages.clone()].iter();
     // The last calls are still there and need results.
     let results = removed.clone();
-    let (mut cleared, mut images) = (0, 0);
+    let (mut cleared, mut others) = (0, Others::default());
     kept.extend(results.map_while(|message| match &**message {
         Message::ToolResult(result) => {
             let left = words::without_output(&result.parts);
             cleared += u32::from(left == words::OUTPUT_REFUSED);
-            images += text_size(&result.parts).1 as u32;
+            others += text_size(&result.parts).1;
             let mut result = result.clone();
             result.parts = vec![Part::Text(left.into())];
             Some(Arc::new(Message::ToolResult(result)))
@@ -280,7 +284,7 @@ fn accepted(state: &State) -> Material {
         against,
         summary: summary.filter(|at| *at < refused.messages.start),
         cleared,
-        images,
+        others,
     }
 }
 
@@ -308,7 +312,7 @@ fn shrink(state: &State, setup: &Setup, size_of: &SizeOf, now: Timestamp) -> Pla
     let mut material = compact(state);
     let history = &material.history;
     let (old, recent) = history.split_at(sizes.recent(history));
-    let (cleared, count, images) = clear(old, &material.against, &Ends::of_calls(history));
+    let (cleared, count, others) = clear(old, &material.against, &Ends::of_calls(history));
     let old_size = tokens(&cleared);
     let is_enough = sizes.fixed + old_size + tokens(recent) <= sizes.target();
     // Without anything old, a summary would only repeat what's there anyway.
@@ -319,7 +323,7 @@ fn shrink(state: &State, setup: &Setup, size_of: &SizeOf, now: Timestamp) -> Pla
     material.history = [&cleared, recent].concat();
     material.cut(sizes.room());
     material.cleared += count;
-    material.images += images;
+    material.others += others;
     let why = full(state, setup, now);
     let stretch = stretch(state, setup, size_of, why, material, None);
     Plan::Start(Box::new(stretch))
@@ -357,11 +361,11 @@ pub(super) fn summarised(
     keep_question(old, &mut recent);
     if state.carried.trouble.too_long >= DESPERATE {
         for message in &mut recent {
-            *message = without_images(message, words::image_cleared);
+            *message = replace(message, words::cleared);
         }
     }
 
-    let said = Said::in_history(old, &material.against, words::image_cleared);
+    let said = Said::in_history(old, &material.against, words::cleared);
     let has_newer = recent.iter().any(|message| is_prompt(message));
     let older = Older::new(!said.is_empty(), has_newer);
     let summary = match (summary, before) {
@@ -406,7 +410,8 @@ fn stretch(
 ) -> Stretch {
     material.tell_last_thoughts(state);
     let take_out = |history: &mut Vec<_>| bytes::take_out(history, state, setup, size_of);
-    material.images += material.change(take_out);
+    let others = material.change(take_out);
+    material.others += others;
     let mut carried = state.carried.clone();
     carried.trouble.repair = false;
     carried.since = state.unseen_since();
@@ -422,7 +427,8 @@ fn stretch(
         against: material.places_against(),
         history: material.history,
         cleared: material.cleared,
-        cleared_images: material.images,
+        cleared_images: material.others.images,
+        cleared_recordings: material.others.recordings,
         summary,
         summary_at: material.summary,
         carried,
@@ -535,7 +541,7 @@ pub(super) fn family(model: &str) -> &str {
 pub(super) fn estimate(state: &State, messages: usize) -> u64 {
     let head = state.stretch.as_ref();
     let fixed = head.map_or(0, |head| fixed(&head.system, &head.tools));
-    fixed + tokens(&state.history[..messages])
+    fixed + tokens_for(&state.carried.model, &state.history[..messages])
 }
 
 /// The most tokens the next request may have. If the server has rejected one, it's half of that,
@@ -611,16 +617,22 @@ pub(super) fn whole(model: &ModelChoice, limits: &Limits) -> u64 {
 fn used(state: &State, setup: &Setup) -> u64 {
     match &state.stretch {
         Some(_) => size(state),
-        None => fixed(&setup.system, &setup.tools) + tokens(&state.history),
+        None => {
+            let history = tokens_for(&state.carried.model, &state.history);
+            fixed(&setup.system, &setup.tools) + history
+        }
     }
 }
 
 /// The same once there's a stretch. The part that the server has already counted is exact.
 pub(super) fn size(state: &State) -> u64 {
-    let model = &state.carried.model.model;
-    let is_alike = |measured: &&Measured| family(&measured.model) == family(model);
+    let model = &state.carried.model;
+    let is_alike = |measured: &&Measured| family(&measured.model) == family(&model.model);
     let (known, new) = match state.measured.as_ref().filter(is_alike) {
-        Some(measured) => (measured.tokens, tokens(&state.history[measured.messages..])),
+        Some(measured) => {
+            let new = &state.history[measured.messages..];
+            (measured.tokens, tokens_for(model, new))
+        }
         None => (0, estimate(state, state.history.len())),
     };
     known + (new as f64 * ratio(state)) as u64
@@ -659,6 +671,20 @@ pub(super) fn tokens(history: &[Arc<Message>]) -> u64 {
     history.iter().map(|message| message_tokens(message)).sum()
 }
 
+/// The same without recordings that this model doesn't get to hear. Many of them can be as long as a whole
+/// conversation, so another model would start with a summary for nothing.
+fn tokens_for(model: &ModelChoice, history: &[Arc<Message>]) -> u64 {
+    let unheard = |message: &Arc<Message>| {
+        let recordings = message.parts().iter().filter(|it| it.is_recording());
+        recordings.map(part_tokens).sum::<u64>()
+    };
+    let unheard: u64 = match model.accepts_audio {
+        true => 0,
+        false => history.iter().map(unheard).sum(),
+    };
+    tokens(history) - unheard
+}
+
 pub(super) fn message_tokens(message: &Message) -> u64 {
     let size = match message {
         Message::User(message) => parts_tokens(&message.parts),
@@ -677,30 +703,38 @@ pub(super) fn message_tokens(message: &Message) -> u64 {
     size + 8
 }
 
-/// How many tokens are left of a message that was [cut] as much as possible. Images don't count: if
-/// there are too many, the server says so, and then they go out.
+/// How many tokens are left of a message that was [cut] as much as possible. Images and recordings don't
+/// count: if there are too many, the server says so, and then they go out.
 fn least_tokens(message: &Message) -> u64 {
-    let parts = match message {
-        Message::User(message) => &message.parts,
-        Message::ToolResult(result) => &result.parts,
-        Message::Assistant(_) => return message_tokens(message),
-    };
-    let least = parts.iter().map(|part| match part {
+    if let Message::Assistant(_) = message {
+        return message_tokens(message);
+    }
+    let least = message.parts().iter().map(|part| match part {
         // The cut gets shorter by half each time, so it can end just before that.
         Part::Text(text) => text_tokens(text.len().min(2 * SHORTEST_CUT)),
-        Part::Image { .. } => 0,
+        Part::Image { .. } | Part::File { .. } => 0,
     });
     least.sum::<u64>() + 8
 }
 
 fn parts_tokens(parts: &[Part]) -> u64 {
-    parts
-        .iter()
-        .map(|part| match part {
-            Part::Text(text) => text_tokens(text.len()),
-            Part::Image { .. } => IMAGE,
-        })
-        .sum()
+    parts.iter().map(part_tokens).sum()
+}
+
+fn part_tokens(part: &Part) -> u64 {
+    match part {
+        Part::Text(text) => text_tokens(text.len()),
+        Part::File {
+            millis: Some(millis),
+            ..
+        } => recording_tokens(*millis),
+        Part::Image { .. } | Part::File { .. } => IMAGE,
+    }
+}
+
+/// Roughly what a recording costs that's this long.
+pub fn recording_tokens(millis: u64) -> u64 {
+    millis.saturating_mul(SECOND) / 1_000
 }
 
 /// See [the module](self).
@@ -708,13 +742,38 @@ pub(super) fn text_tokens(bytes: usize) -> u64 {
     bytes as u64 * 3 / 7
 }
 
-fn text_size(parts: &[Part]) -> (usize, usize) {
-    parts
-        .iter()
-        .fold((0, 0), |(bytes, images), part| match part {
-            Part::Text(text) => (bytes + text.len(), images),
-            Part::Image { .. } => (bytes, images + 1),
-        })
+/// What there is in a message besides its text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Others {
+    pub images: u32,
+    pub recordings: u32,
+}
+
+impl Others {
+    pub fn count(&mut self, part: &Part) {
+        match part {
+            Part::Text(_) => {}
+            Part::Image { .. } => self.images += 1,
+            Part::File { .. } => self.recordings += u32::from(part.is_recording()),
+        }
+    }
+}
+
+impl AddAssign for Others {
+    fn add_assign(&mut self, more: Self) {
+        self.images += more.images;
+        self.recordings += more.recordings;
+    }
+}
+
+fn text_size(parts: &[Part]) -> (usize, Others) {
+    let mut others = Others::default();
+    parts.iter().for_each(|part| others.count(part));
+    let bytes = parts.iter().map(|part| match part {
+        Part::Text(text) => text.len(),
+        Part::Image { .. } | Part::File { .. } => 0,
+    });
+    (bytes.sum(), others)
 }
 
 /// The IDs of all calls in a history, to name one of them by its end.
@@ -743,38 +802,38 @@ impl Ends {
     }
 }
 
-/// Clears bulky tool output, images and the thinking. Also returns how many outputs and how many images
-/// that were. What the user says `against` a call isn't an output.
+/// Clears bulky tool output, images, recordings and the thinking. Also returns how many outputs and how many
+/// of the others that were. What the user says `against` a call isn't an output.
 fn clear(
     history: &[Arc<Message>],
     against: &[Arc<Message>],
     ends: &Ends,
-) -> (Vec<Arc<Message>>, u32, u32) {
-    let (mut count, mut all_images) = (0, 0);
+) -> (Vec<Arc<Message>>, u32, Others) {
+    let (mut count, mut all_others) = (0, Others::default());
     let history = history
         .iter()
         .map(|message| {
             let Message::ToolResult(result) = &**message else {
                 return without_original(message);
             };
-            let (bytes, images) = text_size(&result.parts);
-            if (bytes <= BULKY && images == 0) || is_among(message, against) {
+            let (bytes, others) = text_size(&result.parts);
+            if (bytes <= BULKY && others == Others::default()) || is_among(message, against) {
                 return message.clone();
             }
-            all_images += images as u32;
+            all_others += others;
             let mut result = result.clone();
             if bytes <= BULKY {
-                result.parts = replace_images(&result.parts, words::image_cleared);
+                result.parts = replace_in(&result.parts, words::cleared);
             } else {
                 count += 1;
                 let id = result.execution.map(|id| ends.of(id));
-                let text = words::output_cleared(bytes, images, id.as_deref());
+                let text = words::output_cleared(bytes, others, id.as_deref());
                 result.parts = vec![Part::Text(text)];
             }
             Arc::new(Message::ToolResult(result))
         })
         .collect();
-    (history, count, all_images)
+    (history, count, all_others)
 }
 
 /// What the model gets to write a summary of it.
@@ -859,13 +918,13 @@ fn without_middle(text: &str, longest: usize, id: Option<&str>) -> String {
     format!("{}{note}{}", &text[..start], &text[end..])
 }
 
-/// Without everything that a server could reject: images, and replies in their original form.
+/// Without everything that a server could reject: images and recordings, and replies in their original form.
 fn plain(history: &[Arc<Message>]) -> Vec<Arc<Message>> {
     history
         .iter()
         .map(|message| match &**message {
             Message::Assistant(_) => without_original(message),
-            _ => without_images(message, |_| words::IMAGE_CLEARED.into()),
+            _ => replace(message, words::taken_out),
         })
         .collect()
 }
@@ -886,42 +945,48 @@ pub(super) fn without_original(message: &Arc<Message>) -> Arc<Message> {
     }
 }
 
-/// The history as this model can read it.
-pub(super) fn readable(history: &[Arc<Message>], accepts_images: bool) -> Vec<Arc<Message>> {
-    if accepts_images {
-        return history.to_vec();
-    }
+/// The history as this model can take it.
+pub(super) fn readable(history: &[Arc<Message>], model: &ModelChoice) -> Vec<Arc<Message>> {
     history
         .iter()
-        .map(|message| without_images(message, |_| words::NO_IMAGES.into()))
+        .map(|message| {
+            replace(message, |part| {
+                (!model.takes(part)).then(|| words::instead_of(part))
+            })
+        })
         .collect()
 }
 
-fn without_images(message: &Arc<Message>, instead: impl Fn(&BlobId) -> String) -> Arc<Message> {
-    let has_image = |parts: &[Part]| parts.iter().any(|part| matches!(part, Part::Image { .. }));
-    match &**message {
-        Message::User(message) if has_image(&message.parts) => {
-            Arc::new(Message::User(UserMessage {
-                author: message.author,
-                parts: replace_images(&message.parts, instead),
-            }))
-        }
-        Message::ToolResult(result) if has_image(&result.parts) => {
-            let mut result = result.clone();
-            result.parts = replace_images(&result.parts, instead);
-            Arc::new(Message::ToolResult(result))
-        }
-        _ => message.clone(),
+/// The message without the images and recordings that this model gets from it. `None` if there are none.
+pub(super) fn without_files(message: &Message, model: &ModelChoice) -> Option<Arc<Message>> {
+    let goes = |part: &Part| part.blob().is_some() && model.takes(part);
+    if !message.parts().iter().any(goes) {
+        return None;
     }
+    let mut message = message.clone();
+    let parts = message.parts_mut()?;
+    parts.retain(|part| !goes(part));
+    if parts.is_empty() {
+        parts.push(Part::Text(words::REJECTED.into()));
+    }
+    Some(Arc::new(message))
 }
 
-pub(super) fn replace_images(parts: &[Part], instead: impl Fn(&BlobId) -> String) -> Vec<Part> {
+/// Puts a text in the place of each part that there's one for.
+fn replace(message: &Arc<Message>, instead: impl Fn(&Part) -> Option<String>) -> Arc<Message> {
+    let mut message = message.clone();
+    if message.parts().iter().any(|part| part.blob().is_some())
+        && let Some(parts) = Arc::make_mut(&mut message).parts_mut()
+    {
+        *parts = replace_in(parts, instead);
+    }
+    message
+}
+
+pub(super) fn replace_in(parts: &[Part], instead: impl Fn(&Part) -> Option<String>) -> Vec<Part> {
+    let parts = parts.iter();
     parts
-        .iter()
-        .map(|part| match part {
-            Part::Image { blob, .. } => Part::Text(instead(blob)),
-            Part::Text(_) => part.clone(),
-        })
+        .map(|part| instead(part).map_or_else(|| part.clone(), Part::Text))
         .collect()
 }
 

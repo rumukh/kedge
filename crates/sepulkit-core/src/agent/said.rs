@@ -22,14 +22,11 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use super::{
-    context::{replace_images, shorten, text_tokens},
+    context::{replace_in, shorten, text_tokens},
     state::tool_calls,
     words,
 };
-use crate::{
-    blob::BlobId,
-    message::{AssistantMessage, AssistantPart, Author, Message, Part, UserMessage},
-};
+use crate::message::{AssistantMessage, AssistantPart, Author, Message, Part, UserMessage};
 
 /// Texts of up to this many bytes stay whole for as long as there's any room for it.
 const NOT_LONG: usize = 1_000;
@@ -93,7 +90,7 @@ impl Statement {
     fn shorten(&mut self, longest: usize) {
         let parts = self.message.parts.iter_mut().filter_map(|part| match part {
             Part::Text(text) => Some(text),
-            Part::Image { .. } => None,
+            Part::Image { .. } | Part::File { .. } => None,
         });
         for text in parts.chain(self.question.iter_mut().map(|(_, text)| text)) {
             if text.len() > longest + NOTE {
@@ -114,12 +111,12 @@ impl Statement {
 }
 
 impl Said {
-    /// Everything that the user has said in this history, with a text instead of each image. `against`
-    /// has the results of the calls that they didn't allow.
+    /// Everything that the user has said in this history, with a text `instead` of each image and each
+    /// recording. `against` has the results of the calls that they didn't allow.
     pub fn in_history(
         history: &[Arc<Message>],
         against: &[Arc<Message>],
-        instead_of_image: impl Fn(&BlobId) -> String,
+        instead: fn(&Part) -> Option<String>,
     ) -> Self {
         let mut said = Self::default();
         let mut calls = VecDeque::new();
@@ -129,7 +126,7 @@ impl Said {
                     if let Some(automation) = words::automation_of(message) {
                         said.forget_automation(automation);
                     }
-                    let parts = replace_images(&message.parts, &instead_of_image);
+                    let parts = replace_in(&message.parts, instead);
                     let mut statement = Statement::new(at, parts);
                     statement.question = question_before(message, &history[..at]);
                     said.all.push(statement);
@@ -362,7 +359,7 @@ fn question_in(text: &str) -> Option<String> {
 fn lengths(message: &UserMessage) -> impl Iterator<Item = usize> {
     message.parts.iter().map(|part| match part {
         Part::Text(text) => text.len(),
-        Part::Image { .. } => 0,
+        Part::Image { .. } | Part::File { .. } => 0,
     })
 }
 

@@ -55,7 +55,7 @@ impl Work {
             let place = match name {
                 "on" => &mut on,
                 "id" => &mut id,
-                "m" | "model" | "f" | "folder" => &mut ignored,
+                "m" | "model" | "f" | "folder" | "attach" => &mut ignored,
                 "h" | "help" | "V" | "version" => return None,
                 "" | "json" | "no-wait" | "yes" | "steer" | "allow-all" | "yolo" => continue,
                 _ => {
@@ -136,6 +136,7 @@ mod tests {
             ("--on=server|new|Go", Some("server: +")),
             ("new|Go", Some("+")),
             ("new|-f|../x|--no-wait|--id=abc|Go", Some("+abc")),
+            ("prompt|--attach|a=b.ogg|abc|--attach=c|Go", Some("abc")),
             ("--allow-all|new|-", Some("+")),
             // After this, everything is part of the prompt.
             ("prompt|abc|--|--on|server|--help", Some("abc")),

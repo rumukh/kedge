@@ -107,6 +107,14 @@ pub enum Input {
         result: Result<Usage, ModelErrorKind>,
     },
 
+    /// A command of this agent has asked a model something on its own, and this is what it has used. Nothing of
+    /// that is in the conversation.
+    Spent {
+        call: Option<ExecutionId>,
+        model: String,
+        usage: Usage,
+    },
+
     // From the tools.
     Checked {
         call: ExecutionId,
@@ -303,6 +311,9 @@ pub struct ModelChoice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_request_bytes: Option<u64>,
     pub accepts_images: bool,
+    /// See [`ModelInfo::accepts_audio`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepts_audio: bool,
     /// The most input tokens at the normal price, see [`ModelInfo::price_step`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_step: Option<u64>,
@@ -329,6 +340,7 @@ impl ModelChoice {
             max_input_tokens: info.max_input_tokens,
             max_request_bytes: info.max_request_bytes,
             accepts_images: info.accepts_images,
+            accepts_audio: info.accepts_audio,
             price_step: info.price_step.map(|step| step.tokens),
             long_context,
             cache_minutes: info.cache_minutes,
@@ -345,11 +357,21 @@ impl ModelChoice {
             max_input_tokens: 0,
             max_request_bytes: None,
             accepts_images: true,
+            accepts_audio: false,
             price_step: None,
             long_context: None,
             cache_minutes: None,
             cache_minutes_from_start: None,
             cache_renews: false,
+        }
+    }
+
+    /// Whether it can take this as it is. Otherwise, it gets a [text](super::instead_of).
+    pub fn takes(&self, part: &Part) -> bool {
+        match part {
+            Part::Text(_) => true,
+            Part::Image { .. } => self.accepts_images,
+            Part::File { .. } => self.accepts_audio && part.is_recording(),
         }
     }
 }

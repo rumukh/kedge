@@ -139,9 +139,14 @@ impl Session {
         let has_moved = self.held_back.has_moved;
         if has_moved || !self.held_back.records.is_empty() {
             let mut info = self.info.clone();
-            // Nobody has done anything if it was only kept in the server's cache, or if the host has found out more.
+            // Nobody has done anything if it was only kept in the server's cache, if a command has asked a model something,
+            // or if the host has found out more.
             let is_change = |entry: &&Entry| {
-                !matches!(entry.record, Record::Refreshed { .. } | Record::Changed(_))
+                let is_none = matches!(
+                    entry.record,
+                    Record::Refreshed { .. } | Record::Spent { .. } | Record::Changed(_)
+                );
+                !is_none
             };
             let mut changes = self.held_back.records.iter().filter(is_change);
             info.changed = changes.next_back().map_or(info.changed, |last| last.at);

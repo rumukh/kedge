@@ -4,6 +4,7 @@ use std::{borrow::Cow, collections::HashMap, io, sync::Arc};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use sepulkit_core::{
+    agent::instead_of,
     blob::{BlobId, Blobs},
     message::{AssistantMessage, AssistantPart, Author, Message, Part, ToolResult, UserMessage},
 };
@@ -47,10 +48,12 @@ pub(super) struct Call<'a> {
     pub arguments: &'a str,
 }
 
-/// Text or an image. Text is never empty, because Claude refuses that.
+/// Text is never empty, because Claude refuses that.
 pub(super) enum Piece<'a> {
     Text(Cow<'a, str>),
-    Image(Image<'a>),
+    Image(File<'a>),
+    /// Only for models that [hear](super::hears).
+    Recording(File<'a>),
 }
 
 /// Turns a conversation into entries that are valid in every API.
@@ -58,7 +61,7 @@ pub(super) enum Piece<'a> {
 /// All APIs want the results of a reply's calls directly after it. So messages that arrived
 /// between two results go behind them, and a result that's missing is replaced by a note.
 pub(super) fn entries<'a>(input: &Input<'a>, efforts: &Efforts<'a>) -> Vec<Entry<'a>> {
-    let (history, images) = (&input.request.history, input.images);
+    let (history, files) = (&input.request.history, input.files);
     let mut entries = Vec::with_capacity(history.len());
     let mut open = Open::default();
     let mut changes = efforts.changes.iter().copied().peekable();
@@ -78,7 +81,7 @@ pub(super) fn entries<'a>(input: &Input<'a>, efforts: &Efforts<'a>) -> Vec<Entry
         }
         match &**message {
             Message::User(message) => {
-                open.waiting.push(Entry::User(said(message, images)));
+                open.waiting.push(Entry::User(said(message, files)));
                 if open.calls.is_empty() {
                     entries.append(&mut open.waiting);
                 }
@@ -86,7 +89,7 @@ pub(super) fn entries<'a>(input: &Input<'a>, efforts: &Efforts<'a>) -> Vec<Entry
             Message::Assistant(reply) => {
                 entries.extend(open.reply(reply, input.model.endpoint.api));
             }
-            Message::ToolResult(result) => open.result(result, images, &mut entries),
+            Message::ToolResult(result) => open.result(result, files, &mut entries),
         }
     }
     open.close(&mut entries);
@@ -140,7 +143,7 @@ impl<'a> Open<'a> {
         }
     }
 
-    fn result(&mut self, result: &'a ToolResult, images: &'a Images, entries: &mut Vec<Entry<'a>>) {
+    fn result(&mut self, result: &'a ToolResult, files: &'a Files, entries: &mut Vec<Entry<'a>>) {
         let call = self.calls.iter().position(|(id, _)| *id == result.call_id);
         let Some(call) = call else {
             tracing::error!("a tool result without a call was left out");
@@ -148,7 +151,7 @@ impl<'a> Open<'a> {
         };
         entries.push(Entry::Result {
             id: self.calls.remove(call).1,
-            pieces: pieces(&result.parts, images),
+            pieces: pieces(&result.parts, files),
             is_error: result.is_error,
         });
         if self.calls.is_empty() {
@@ -172,8 +175,8 @@ impl<'a> Open<'a> {
     }
 }
 
-fn said<'a>(message: &'a UserMessage, images: &'a Images) -> Vec<Piece<'a>> {
-    let mut pieces = pieces(&message.parts, images);
+fn said<'a>(message: &'a UserMessage, files: &'a Files) -> Vec<Piece<'a>> {
+    let mut pieces = pieces(&message.parts, files);
     if message.author == Author::Sepulkit {
         for piece in &mut pieces {
             if let Piece::Text(text) = piece {
@@ -195,13 +198,21 @@ pub(super) fn note(text: &str) -> String {
     )
 }
 
-fn pieces<'a>(parts: &'a [Part], images: &'a Images) -> Vec<Piece<'a>> {
+fn pieces<'a>(parts: &'a [Part], files: &'a Files) -> Vec<Piece<'a>> {
+    let data = |blob| files.data.get(blob)?.as_deref();
     let pieces = parts.iter().map(|part| match part {
         Part::Text(text) => Piece::Text(text.into()),
-        Part::Image { blob, media_type } => match images.0.get(blob) {
-            Some(Some(data)) => Piece::Image(Image { media_type, data }),
-            _ => Piece::Text("[This image is no longer available.]".into()),
+        Part::Image { blob, media_type } => match data(blob) {
+            Some(data) => Piece::Image(File { media_type, data }),
+            None => Piece::Text("[This image is no longer available.]".into()),
         },
+        Part::File {
+            blob, media_type, ..
+        } if files.hears && part.is_recording() => match data(blob) {
+            Some(data) => Piece::Recording(File { media_type, data }),
+            None => Piece::Text("[This recording is no longer available.]".into()),
+        },
+        Part::File { .. } => Piece::Text(instead_of(part).into()),
     });
     pieces
         .filter(|piece| !matches!(piece, Piece::Text(text) if text.trim().is_empty()))
@@ -236,54 +247,53 @@ impl<'a> Ids<'a> {
     }
 }
 
-/// The images of a conversation, ready to be sent.
+/// The images and recordings of a conversation, ready to be sent.
 #[derive(Default)]
-pub(crate) struct Images(HashMap<BlobId, Option<String>>);
+pub(crate) struct Files {
+    data: HashMap<BlobId, Option<String>>,
+    /// See [`hears`](super::hears).
+    hears: bool,
+}
 
-impl Images {
+impl Files {
     /// Reads them from disk, so it blocks.
     ///
-    /// An image that's gone for good doesn't fail, because then the session could never go on.
-    pub fn load(history: &[Arc<Message>], blobs: &dyn Blobs) -> io::Result<Self> {
-        let mut images = HashMap::new();
-        for message in history {
-            let parts = match &**message {
-                Message::User(message) => &message.parts,
-                Message::ToolResult(result) => &result.parts,
-                Message::Assistant(_) => continue,
-            };
-            for blob in parts.iter().filter_map(Part::blob) {
-                if images.contains_key(blob) {
-                    continue;
-                }
-                let image = match blobs.read(blob) {
-                    Ok(content) => Some(BASE64_STANDARD.encode(content)),
-                    Err(reason)
-                        if matches!(
-                            reason.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-                        ) =>
-                    {
-                        tracing::error!(%blob, %reason, "an image is gone");
-                        None
-                    }
-                    Err(reason) => return Err(reason),
-                };
-                images.insert(blob.clone(), image);
+    /// Something that's gone for good doesn't fail, because then the session could never go on.
+    pub fn load(history: &[Arc<Message>], hears: bool, blobs: &dyn Blobs) -> io::Result<Self> {
+        let mut data = HashMap::new();
+        let parts = history.iter().flat_map(|message| message.parts());
+        let parts = parts.filter(|part| hears || matches!(part, Part::Image { .. }));
+        for blob in parts.filter_map(Part::blob) {
+            if data.contains_key(blob) {
+                continue;
             }
+            let content = match blobs.read(blob) {
+                Ok(content) => Some(BASE64_STANDARD.encode(content)),
+                Err(reason)
+                    if matches!(
+                        reason.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                    ) =>
+                {
+                    tracing::error!(%blob, %reason, "an image or a recording is gone");
+                    None
+                }
+                Err(reason) => return Err(reason),
+            };
+            data.insert(blob.clone(), content);
         }
-        Ok(Self(images))
+        Ok(Self { data, hears })
     }
 }
 
-pub(super) struct Image<'a> {
+pub(super) struct File<'a> {
     pub media_type: &'a str,
     /// In Base64.
     pub data: &'a str,
 }
 
-impl Image<'_> {
-    /// The image as an address. Written directly into the request, because images are large.
+impl File<'_> {
+    /// Its content as an address. Written directly into the request, because it can be large.
     pub fn url<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(&format_args!(
             "data:{};base64,{}",
@@ -292,7 +302,7 @@ impl Image<'_> {
     }
 }
 
-/// For fields that take an [`Image`] as an address.
+/// For fields that take a [`File`] as an address.
 #[derive(Serialize)]
 #[serde(transparent)]
-pub(super) struct ImageUrl<'a>(#[serde(serialize_with = "Image::url")] pub Image<'a>);
+pub(super) struct FileUrl<'a>(#[serde(serialize_with = "File::url")] pub File<'a>);

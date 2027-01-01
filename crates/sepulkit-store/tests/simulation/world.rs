@@ -13,8 +13,8 @@ use sepulkit_core::{
         Status, Stopped, Taken, Turn, TurnEnd, Work,
     },
     id::{ExecutionId, GrantId, PromptId, RequestId},
-    message::{AssistantMessage, Author, Part, StopReason, UserMessage},
-    model::ReplyEvent,
+    message::{AssistantMessage, Author, Part, Usage, UserMessage},
+    model::{ModelErrorKind, ReplyEvent},
     time::Timestamp,
     tool::Background,
 };
@@ -77,6 +77,8 @@ pub struct World<D: Disk> {
     model: Model,
     wishes: Vec<Wish>,
     client: Client,
+    /// These have used something after their end, because of a command in the background.
+    paid_later: HashSet<PromptId>,
     /// How many records the checks have seen.
     seen: usize,
     pub checks: Checks,
@@ -255,6 +257,7 @@ impl<D: Disk> World<D> {
             model,
             wishes: Vec::new(),
             client: Client::default(),
+            paid_later: HashSet::new(),
             seen: 0,
             checks,
             calm: false,
@@ -432,7 +435,10 @@ impl<D: Disk> World<D> {
             }
             Happening::Report { life, input } => {
                 if life == self.life && self.host.is_some() {
-                    self.deliver(*input);
+                    match *input {
+                        Input::Spent { call, usage, .. } => self.has_spent(call, usage, *input),
+                        input => _ = self.deliver(input),
+                    }
                 }
             }
             Happening::MakesWay {
@@ -503,6 +509,7 @@ impl<D: Disk> World<D> {
                 "nobody would open the session"
             );
         }
+        self.model.rejected = None;
         let (setup, now) = (self.setup(), self.wall_clock());
         let alive = std::mem::take(&mut self.alive);
         let count = alive.len();
@@ -599,6 +606,11 @@ impl<D: Disk> World<D> {
             self.client.turns.truncate(index);
             self.client.turns.push(turn);
         }
+        for turn in &mut self.client.turns {
+            if self.paid_later.contains(&turn.head.id) {
+                turn.head.usage = self.disk.turn(turn.head.id).head.usage;
+            }
+        }
     }
 
     fn kill_host(&mut self) {
@@ -652,6 +664,9 @@ impl<D: Disk> World<D> {
             }
             _ => false,
         };
+        if is_wish || matches!(input, Input::UseModel(_)) {
+            self.model.rejected = None;
+        }
         let halts = match &input {
             Input::Halt { work, .. } => Some((*work, true)),
             Input::Lift { work } => Some((*work, false)),
@@ -670,7 +685,16 @@ impl<D: Disk> World<D> {
             }),
             _ => false,
         };
+        let failed = match &input {
+            Input::ReplyFailed { request, .. } => Some(*request),
+            _ => None,
+        };
         let output = host.session.handle(by, now, input);
+        if output.answer == Ok(Taken::Done)
+            && let Some((_, rejected)) = self.model.rejects.take_if(|(id, _)| Some(*id) == failed)
+        {
+            self.model.rejected = Some(rejected);
+        }
         let is_fine = !comes_twice || output.answer == Ok(Taken::Already);
         assert!(is_fine, "it has only come twice");
         if let Some((work, halts)) = halts.filter(|_| output.answer == Ok(Taken::Done)) {
@@ -699,9 +723,7 @@ impl<D: Disk> World<D> {
         self.seen += entries.len();
         for entry in &entries {
             match &entry.record {
-                Record::Replied { reply, .. } if reply.stop == StopReason::Refusal => {
-                    self.model.refusal_arrived(&reply.model);
-                }
+                Record::Replied { reply, .. } => self.model.reply_arrived(reply),
                 Record::ModelChosen(choice) => self.model.chosen.clone_from(&choice.model),
                 Record::StretchStarted(_) => self.model.stretch_began(),
                 _ => {}
@@ -789,6 +811,11 @@ impl<D: Disk> World<D> {
                     !is_about_way || !self.model.minds_way,
                     "it ends because of a reply that has made way"
                 );
+                assert!(
+                    !is_about_way || !self.model.minds_file,
+                    "it ends because of a file, and nobody hears why"
+                );
+                self.model.rejected = None;
                 // Whoever starts something new may try at once. Steering isn't new.
                 if *end != TurnEnd::Steered
                     && let Some(host) = &mut self.host
@@ -853,7 +880,14 @@ impl<D: Disk> World<D> {
                 if is_told && self.model.kinds.are_known {
                     self.checks.counts.told += 1;
                 }
+                let is_same = |rejected: String| rejected == fakes::whole(&request);
+                let is_repeated = self.model.rejected.take().is_some_and(is_same);
+                assert!(!is_repeated, "it sends again what was rejected");
                 let stream = self.model.answer(&request, host.session.agent().model());
+                let failure = stream.failure.as_ref().map(|(_, error)| error.kind);
+                if failure == Some(ModelErrorKind::Rejected) {
+                    self.model.rejects = Some((id, fakes::whole(&request)));
+                }
                 let mut time = self.rng.below(200);
                 let mut borders = stream.borders.into_iter().peekable();
                 let mut way = Way {
@@ -971,6 +1005,19 @@ impl<D: Disk> World<D> {
                 }
                 let (time, is_partial) = (fakes::time_of(&work), false);
                 self.schedule(time, Happening::Over { call, is_partial });
+                if self.rng.percent(10) {
+                    let usage = Usage {
+                        input: 1 + self.rng.below(100),
+                        ..Usage::default()
+                    };
+                    let input = Input::Spent {
+                        call: Some(call),
+                        model: "another".into(),
+                        usage,
+                    };
+                    let time = self.rng.below(20_000);
+                    self.report(time, life, input);
+                }
                 let command = Command {
                     work,
                     is_in_background: false,
@@ -1004,6 +1051,24 @@ impl<D: Disk> World<D> {
                 let input = Input::Wake;
                 self.report(time, life, input);
             }
+        }
+    }
+
+    /// A command has asked a model something. If its turn is over by then, clients only see that in the turn
+    /// when they read it again. Another one may start right then.
+    fn has_spent(&mut self, call: Option<ExecutionId>, usage: Usage, input: Input) {
+        let agent = self.host.as_ref().unwrap().session.agent();
+        let last = self.client.turns.last().map(|turn| turn.head.id);
+        let over = agent.earlier_turn_of(call);
+        let over = over.or(last.filter(|_| agent.turn().is_none()));
+        self.paid_later.extend(over);
+        if self.deliver(input).is_none() {
+            return;
+        }
+        // Clients don't hear any more what such a turn has used.
+        let mut turns = self.client.turns.iter_mut();
+        if let Some(turn) = turns.find(|turn| Some(turn.head.id) == over) {
+            turn.head.usage += usage;
         }
     }
 
@@ -1288,9 +1353,11 @@ impl<D: Disk> World<D> {
                 let known = known.filter_map(|turn| turn.head.work).next();
                 let elsewhere = 0xbbbb_0000 + u128::from(self.rng.below(3));
                 let elsewhere = PromptId(Uuid::from_u128(elsewhere));
+                // An agent doesn't remember what has become of more than 20.
+                let is_room = self.checks.works.others().count() < 12;
                 let (work, from_agent) = match self.rng.below(20) {
                     _ if delivery == Delivery::Note => (None, false),
-                    0..8 => (Some(id), false),
+                    0..8 if is_room => (Some(id), false),
                     8..11 => (known, true),
                     // An automation goes on with what has failed.
                     11..13 => (self.checks.works.newest_broken_off(), false),
@@ -1310,7 +1377,14 @@ impl<D: Disk> World<D> {
                             Delivery::Note => Author::Sepulkit,
                             _ => Author::User,
                         },
-                        parts: vec![Part::Text(format!("Prompt {number}, please."))],
+                        parts: {
+                            let mut parts = vec![Part::Text(format!("Prompt {number}, please."))];
+                            // For known models, that's too much.
+                            if !self.model.kinds.are_known && self.rng.percent(10) {
+                                parts.push(fakes::some_file(&mut self.rng));
+                            }
+                            parts
+                        },
                     },
                     delivery,
                     model: match self.rng.percent(10) {

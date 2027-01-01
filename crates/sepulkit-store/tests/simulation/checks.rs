@@ -12,6 +12,7 @@ use sepulkit_core::{
         Item, Left, Limits, MOST_REMINDERS, Matter, Moment, NoteReason, Prompt, Record,
         StretchReason, Turn, TurnEnd, TurnHead, Work,
     },
+    blob::BlobId,
     id::{ExecutionId, GrantId, PromptId, RequestId},
     message::{AssistantMessage, AssistantPart, Message, Part, StopReason, Usage},
     model::{Asked, ModelRequest},
@@ -74,8 +75,12 @@ pub struct Checks {
     whole: HashSet<String>,
     /// It thinks so of this one.
     suspected: Option<String>,
+    /// Something was wrong with the last request, or its model has refused again.
+    was_rejected: bool,
     /// The replies that have made way since the last complete one.
     finished: Vec<Finished>,
+    /// Images and recordings that a server has rejected.
+    minded: HashSet<String>,
     /// Every call that a tool has really run.
     executed: HashSet<ExecutionId>,
     running: HashMap<ExecutionId, bool>,
@@ -83,6 +88,8 @@ pub struct Checks {
     were_told: HashSet<ExecutionId>,
     detached: HashSet<ExecutionId>,
     background: HashMap<ExecutionId, Background>,
+    /// In which turn each of them has started.
+    turns_of_background: HashMap<ExecutionId, PromptId>,
     /// What this host was told to end there.
     ends_wanted: HashSet<ExecutionId>,
     ended_in_background: HashSet<ExecutionId>,
@@ -114,7 +121,7 @@ pub struct Checks {
     is_refused: bool,
     /// What the next request has to contain.
     expected: Vec<String>,
-    /// How the images of the conversation are called.
+    /// How the images and recordings of the conversation are called.
     images: HashSet<String>,
     /// A server has refused a request with so many bytes, so every later one has fewer.
     refused_bytes: Option<u64>,
@@ -147,9 +154,9 @@ pub struct Counts {
     pub stretches: usize,
     /// Outputs in requests that say where the whole one is.
     pub found_again: usize,
-    /// The same for images.
+    /// The same for images and recordings.
     pub images_found_again: usize,
-    /// Conversations that got smaller only because of their images.
+    /// Conversations that got smaller only because of their images and recordings.
     pub lighter: usize,
     /// Requests that had more bytes than a server takes. It hadn't said that before.
     pub too_large: usize,
@@ -164,6 +171,7 @@ pub struct Counts {
     /// Stopped by a limit of what they may cost.
     pub halted: usize,
     pub failed_turns: usize,
+    pub repairs: usize,
     pub steered: usize,
     /// Calls that didn't run because a new prompt came first.
     pub overtaken: usize,
@@ -181,6 +189,15 @@ pub struct Counts {
     pub in_a_row: usize,
     /// Requests that say in words what the last model was thinking.
     pub thoughts_told: usize,
+    /// Requests that were rejected, maybe because of an image or a recording.
+    pub without_files: usize,
+    pub of_another: usize,
+    /// How often a command has asked a model something itself.
+    pub spent: usize,
+    /// Some of them when no turn was running any more.
+    pub spent_later: usize,
+    /// Some of them while another turn was running, which has nothing to do with it.
+    pub spent_beside: usize,
     pub too_early: usize,
     pub approvals: usize,
     pub consulted: usize,
@@ -254,6 +271,7 @@ impl Counts {
         self.stopped += more.stopped;
         self.halted += more.halted;
         self.failed_turns += more.failed_turns;
+        self.repairs += more.repairs;
         self.steered += more.steered;
         self.overtaken += more.overtaken;
         self.unanswered += more.unanswered;
@@ -264,6 +282,11 @@ impl Counts {
         self.without_thought += more.without_thought;
         self.in_a_row += more.in_a_row;
         self.thoughts_told += more.thoughts_told;
+        self.without_files += more.without_files;
+        self.of_another += more.of_another;
+        self.spent += more.spent;
+        self.spent_later += more.spent_later;
+        self.spent_beside += more.spent_beside;
         self.too_early += more.too_early;
         self.approvals += more.approvals;
         self.consulted += more.consulted;
@@ -308,6 +331,8 @@ impl Checks {
                 let Some(kind) = ended.background else { return };
                 assert_eq!(ended.end, CallEnd::Finished);
                 self.background.insert(ended.call, kind);
+                let turn = self.turn.expect("no turn has this call");
+                self.turns_of_background.insert(ended.call, turn);
                 self.counts.background += 1;
                 let wanted = self.calls[&ended.call].arguments.contains("\"background\"");
                 self.counts.let_go += usize::from(!wanted);
@@ -431,6 +456,7 @@ impl Checks {
                 self.writing = None;
                 if matches!(end, TurnEnd::Failed(it) if it.kind == FailureKind::Rejected) {
                     self.suspected = None;
+                    self.was_rejected = true;
                 }
                 self.all_calls_have_ended();
                 let is_stop = matches!(end, TurnEnd::Stopped | TurnEnd::TakenBack);
@@ -487,6 +513,12 @@ impl Checks {
                     assert!(is_real, "there was no long break");
                     self.counts.breaks += 1;
                 }
+                if stretch.why == StretchReason::Repair {
+                    assert!(self.was_rejected, "nothing was wrong with the last request");
+                    self.counts.repairs += 1;
+                }
+                // If the session has only moved, the turn hasn't gone on yet.
+                self.was_rejected &= self.turn.is_none();
                 self.counts.new_trust += usize::from(stretch.why == StretchReason::NewTrust);
                 self.stretches += 1;
                 self.began = now;
@@ -495,7 +527,8 @@ impl Checks {
                 self.last_asked.clear();
                 self.counts.stretches += 1;
                 self.counts.summaries += usize::from(stretch.summary.is_some());
-                let is_lighter = stretch.cleared_images > 0 && stretch.cleared == 0;
+                let others = stretch.cleared_images + stretch.cleared_recordings;
+                let is_lighter = others > 0 && stretch.cleared == 0;
                 self.counts.lighter += usize::from(is_lighter);
                 if self.turn.is_none() {
                     // The session has moved, so the tools start over.
@@ -515,6 +548,7 @@ impl Checks {
             } => {
                 self.has_answered(*request, reply);
                 self.all_calls_have_ended();
+                self.was_rejected = false;
                 let made_way = reply.stop.is_made_way();
                 self.is_ending = calls.is_empty() && !made_way;
                 self.refused = reply.stop == StopReason::Refusal;
@@ -548,25 +582,57 @@ impl Checks {
                     assert!(twin.is_none(), "two calls have the same ID");
                 }
             }
-            Record::RequestFailed { failure, bytes, .. } => {
+            Record::Spent { call, turn, .. } => {
+                let call = call.filter(|call| self.background.contains_key(call));
+                let own = call.map(|call| self.turns_of_background[&call]);
+                let earlier = own.filter(|own| self.turn != Some(*own));
+                assert_eq!(*turn, earlier, "somebody else pays for it");
+                self.counts.spent += 1;
+                self.counts.spent_later += usize::from(self.turn.is_none());
+                self.counts.spent_beside += usize::from(turn.is_some() && self.turn.is_some());
+            }
+            Record::RequestFailed {
+                failure,
+                bytes,
+                without_files,
+                of_another,
+                ..
+            } => {
                 self.writing = None;
                 self.counts.failed_requests += 1;
                 let is_too_large = failure.kind == FailureKind::TooManyBytes;
-                assert_eq!(is_too_large, bytes.is_some());
+                assert_eq!(is_too_large && !of_another, bytes.is_some());
                 if let Some(bytes) = bytes {
                     self.counts.too_large += 1;
                     self.refused_bytes.get_or_insert(*bytes);
                 }
-                if failure.kind == FailureKind::Rejected {
-                    if self.may_be_about_finished() {
+                if *of_another {
+                    let is_rejected = failure.kind == FailureKind::Rejected;
+                    self.suspected.take_if(|_| is_rejected);
+                    self.counts.of_another += 1;
+                } else if *without_files {
+                    assert_eq!(failure.kind, FailureKind::Rejected);
+                    self.counts.without_files += 1;
+                    self.lose_files();
+                    self.suspected = None;
+                } else if failure.kind == FailureKind::Rejected {
+                    let is_about_finished = self.may_be_about_finished();
+                    let asked = self.whom.last().map(|asked| asked.0.clone());
+                    let suspected = self.suspected.take();
+                    // That's what the server says. If only the model has refused, the loop says it, and
+                    // then its server had nothing against the request.
+                    if failure.message == "Rejected" {
+                        self.suspected = asked.filter(|_| is_about_finished);
+                    } else {
+                        let is_it = |suspected: &String| Some(suspected) == asked.as_ref();
+                        self.whole.extend(suspected.filter(is_it));
+                    }
+                    if is_about_finished {
                         self.counts.without_thought += 1;
                         self.lose_originals();
-                    } else {
+                    } else if failure.message != "Rejected" {
+                        self.was_rejected = true;
                         self.counts.refused_again += 1;
-                    }
-                    // That's what the server says. If only the model has refused, the loop says it.
-                    if failure.message == "Rejected" {
-                        self.suspected = self.whom.last().map(|asked| asked.0.clone());
                     }
                 }
             }
@@ -686,6 +752,33 @@ impl Checks {
         }
     }
 
+    /// The last request was rejected. From now on, models get it without the images and recordings that this
+    /// one has never answered to.
+    fn lose_files(&mut self) {
+        let asked = &self.whom.last().expect("nobody was asked").0;
+        let (_, lines) = self.last_request.as_mut().expect("nothing was sent");
+        let read = |line: &String| serde_json::from_str::<Message>(line);
+        let is_own = |line: &String| matches!(read(line), Ok(Message::Assistant(reply)) if reply.model == *asked);
+        let taken = lines.iter().rposition(is_own).map_or(0, |last| last + 1);
+        let before = self.minded.len();
+        for line in &mut lines[taken..] {
+            let Ok(mut message) = read(line) else {
+                continue;
+            };
+            let Some(parts) = message.parts_mut() else {
+                continue;
+            };
+            let files = parts.iter().filter_map(Part::blob);
+            let files: Vec<String> = files.map(|blob| blob.0.clone()).collect();
+            if !files.is_empty() {
+                parts.retain(|part| part.blob().is_none());
+                *line = serde_json::to_string(&message).unwrap();
+                self.minded.extend(files);
+            }
+        }
+        assert!(self.minded.len() > before, "that wasn't the reason");
+    }
+
     pub fn drops_reply(&mut self, id: RequestId) {
         self.writing.take_if(|(writing, _)| *writing == id);
     }
@@ -768,6 +861,13 @@ impl Checks {
             assert!(bytes < most, "{bytes} bytes were too many before");
         }
         accepted_by_server(request);
+        let files = request.history.iter().flat_map(|message| message.parts());
+        let mut files = files.filter_map(Part::blob);
+        let is_minded = |file: &BlobId| self.minded.contains(&file.0);
+        assert!(
+            !files.any(is_minded),
+            "it still gets what its server didn't take"
+        );
         let lines = lines_of(request);
         let sent = Sent {
             at: now,
@@ -810,7 +910,11 @@ impl Checks {
         if let Some((stretch, before)) = &self.last_request
             && *stretch == self.stretches
         {
-            assert!(lines.starts_with(before), "what was sent has changed");
+            // If one of the models can't hear, each of them gets something else for a recording.
+            let is_same =
+                |(new, old): (&String, &String)| new == old || is_the_same_unheard(new, old);
+            let are_same = before.len() <= lines.len() && lines.iter().zip(before).all(is_same);
+            assert!(are_same, "what was sent has changed");
         }
         let mut are_told = false;
         for finished in &self.finished {
@@ -830,6 +934,7 @@ impl Checks {
             // A stretch may cut long prompts, too.
             let start: String = words.chars().take(60).collect();
             let start = start.trim_end_matches('\\');
+
             assert!(
                 everything.contains(start),
                 "the model never hears \"{start}\""
@@ -859,9 +964,11 @@ impl Checks {
             };
             for part in &result.parts {
                 let Part::Text(text) = part else { continue };
-                if let Some((_, image)) = text.split_once("run `sepulkit image ") {
-                    assert!(self.images.contains(&image[..8]), "{text}");
-                    self.counts.images_found_again += 1;
+                for command in ["run `sepulkit image ", "run `sepulkit ask --attach "] {
+                    if let Some((_, id)) = text.split_once(command) {
+                        assert!(self.images.contains(&id[..8]), "{text}");
+                        self.counts.images_found_again += 1;
+                    }
                 }
                 let Some((_, end)) = text.split_once("To see it: sepulkit output ") else {
                     continue;
@@ -1071,7 +1178,7 @@ impl Checks {
 fn first_text(parts: &[Part]) -> Option<String> {
     match parts.first()? {
         Part::Text(text) => Some(text.chars().take(60).collect()),
-        Part::Image { .. } => None,
+        Part::Image { .. } | Part::File { .. } => None,
     }
 }
 
@@ -1150,6 +1257,23 @@ fn is_kept(reply: &AssistantMessage) -> bool {
 
 fn whom_of(request: &ModelRequest) -> Whom {
     (request.model.clone(), request.effort.clone())
+}
+
+/// Whether they only differ because one of the models can't hear.
+fn is_the_same_unheard(one: &str, other: &str) -> bool {
+    unheard(one).is_some_and(|one| unheard(other) == Some(one))
+}
+
+/// The same line for models that can hear and for those that can't. `None` if it can't have a recording.
+fn unheard(line: &str) -> Option<String> {
+    let mut message: Message = serde_json::from_str(line).ok()?;
+    for part in message.parts_mut()? {
+        let is_told = matches!(part, Part::Text(text) if text.starts_with("[A recording, "));
+        if is_told || part.is_recording() {
+            *part = Part::Text("(a recording)".into());
+        }
+    }
+    serde_json::to_string(&message).ok()
 }
 
 /// What the server compares, one line after the other.

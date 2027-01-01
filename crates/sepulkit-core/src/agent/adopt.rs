@@ -321,6 +321,7 @@ impl<'a> Adoption<'a> {
             history,
             cleared: 0,
             cleared_images: 0,
+            cleared_recordings: 0,
             summary: None,
             summary_at,
             against: Vec::new(),
@@ -375,8 +376,7 @@ impl<'a> Adoption<'a> {
                 .map_or(Vec::new(), |ended| ended.parts.clone());
             self.limit_images(&mut parts, true);
             text += &describe(call, &title, &parts, ended.as_ref());
-            let is_image = |part: &Part| matches!(part, Part::Image { .. });
-            images.extend(parts.into_iter().filter(is_image));
+            images.extend(parts.into_iter().filter(|part| part.blob().is_some()));
         }
         for (question, answer) in answers.into_iter().rev() {
             self.push(answer);
@@ -409,10 +409,10 @@ impl<'a> Adoption<'a> {
         }
     }
 
-    /// Keeps the newest images. The last one of a message is the newest.
+    /// Keeps the newest images and recordings. The last one of a message is the newest.
     fn limit_images(&mut self, parts: &mut [Part], is_recent: bool) {
         for part in parts.iter_mut().rev() {
-            let Part::Image { blob, .. } = part else {
+            let Some(blob) = part.blob() else {
                 continue;
             };
             let may_stay = is_recent && self.images < MOST_IMAGES;
@@ -422,14 +422,14 @@ impl<'a> Adoption<'a> {
                     self.images += 1;
                     self.image_bytes = bytes;
                 }
-                _ => *part = Part::Text(words::image_cleared(blob)),
+                _ => *part = Part::Text(words::cleared(part).unwrap_or_default()),
             }
         }
     }
 }
 
 fn said_in(history: &[Arc<Message>]) -> Said {
-    Said::in_history(history, &[], words::image_cleared)
+    Said::in_history(history, &[], words::cleared)
 }
 
 /// A reply without its calls and its thinking. `None` if there's nothing else.
@@ -463,10 +463,7 @@ fn describe(call: &ToolCall, title: &str, parts: &[Part], ended: Option<&CallEnd
         if !output.is_empty() && !output.ends_with('\n') {
             output.push('\n');
         }
-        output += match part {
-            Part::Text(text) => text,
-            Part::Image { .. } => words::ADOPTED_IMAGE,
-        };
+        output += words::adopted_part(part);
     }
     let output = shorten(output.trim_end(), LONGEST_OUTPUT);
     let has_failed = match ended {
@@ -502,6 +499,7 @@ impl Stretch {
             history: vec![Arc::new(Message::User(words::note(summary)))],
             cleared: 0,
             cleared_images: 0,
+            cleared_recordings: 0,
             summary: Some(usage),
             summary_at: Some(0),
             against: Vec::new(),
