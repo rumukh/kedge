@@ -1,7 +1,8 @@
-//! Images that are only known by their path: in an answer, or in what another program has recorded.
+//! Images and recordings that are only known by their path: in an answer, or in what another program has
+//! recorded.
 //!
 //! Such a path can come from anywhere. So nobody contacts another computer for it, and only what really
-//! is an image counts, whatever the file is called.
+//! is one of them counts, whatever the file is called.
 
 mod named;
 
@@ -11,9 +12,9 @@ use image::ImageFormat;
 
 pub use self::named::{Finder, Named};
 pub use crate::image::{Picture, Smaller, shrink};
-use crate::{image as format, paths};
+use crate::{image as format, paths, recording};
 
-/// No image that's larger is read.
+/// Nothing that's larger is read.
 pub const LARGEST: u64 = 20 << 20;
 
 /// An image that can be shown.
@@ -35,8 +36,49 @@ pub fn is_image(path: &str) -> bool {
     ending.is_some_and(|ending| ENDINGS.iter().any(|it| it.eq_ignore_ascii_case(ending)))
 }
 
+/// Something that an answer can show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub content: Vec<u8>,
+    pub media_type: &'static str,
+    /// The same as in [`Found`], for an image.
+    pub size: Option<(u32, u32)>,
+    /// How long it takes to hear it, for a recording that says so.
+    pub millis: Option<u64>,
+}
+
+/// The same as [`find`], but it can also be a recording. Blocks.
+pub fn find_shown(path: &Path) -> Option<Shown> {
+    let (content, modified) = content_of(path, |path| fs::read(path))?;
+    if format::format(&content).is_none() {
+        let (media_type, millis) = recording::for_people(&content)?;
+        return Some(Shown {
+            content,
+            media_type,
+            size: None,
+            millis,
+        });
+    }
+    let image = image(content, modified)?;
+    Some(Shown {
+        content: image.content,
+        media_type: image.media_type,
+        size: Some(image.size),
+        millis: None,
+    })
+}
+
 /// Finds an image on this computer. `read` gets its content, because some files need care. Blocks.
 pub fn find(path: &Path, read: impl FnOnce(&Path) -> io::Result<Vec<u8>>) -> Option<Found> {
+    let (content, modified) = content_of(path, read)?;
+    image(content, modified)
+}
+
+/// What's in a file on this computer, and when somebody last wrote to it.
+fn content_of(
+    path: &Path,
+    read: impl FnOnce(&Path) -> io::Result<Vec<u8>>,
+) -> Option<(Vec<u8>, Option<SystemTime>)> {
     if !path.is_absolute() || paths::other_computer(path, &[]).is_some() {
         return None;
     }
@@ -44,7 +86,10 @@ pub fn find(path: &Path, read: impl FnOnce(&Path) -> io::Result<Vec<u8>>) -> Opt
     if !about.is_file() || about.len() > LARGEST {
         return None;
     }
-    let content = read(path).ok()?;
+    Some((read(path).ok()?, about.modified().ok()))
+}
+
+fn image(content: Vec<u8>, modified: Option<SystemTime>) -> Option<Found> {
     let media_type = match format::format(&content)? {
         ImageFormat::Png => "image/png",
         ImageFormat::Jpeg => "image/jpeg",
@@ -57,7 +102,7 @@ pub fn find(path: &Path, read: impl FnOnce(&Path) -> io::Result<Vec<u8>>) -> Opt
         content,
         media_type,
         size,
-        modified: about.modified().ok(),
+        modified,
     })
 }
 
@@ -125,6 +170,30 @@ mod tests {
             let read = |_: &Path| panic!("{path} was read");
             assert_eq!(find(Path::new(path), read), None, "{path}");
         }
+    }
+
+    #[test]
+    fn an_answer_can_also_show_recordings() {
+        let recordings = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recordings");
+        let shown = |name: &str| {
+            let shown = find_shown(&recordings.join(name))?;
+            assert_eq!(shown.size, None, "{name}");
+            Some((shown.media_type, shown.millis))
+        };
+        assert_eq!(shown("vorbis.ogg"), Some(("audio/ogg", Some(400))));
+        assert_eq!(shown("tone.m4a"), Some(("audio/mp4", Some(400))));
+        assert_eq!(shown("from-a-pipe.webm"), Some(("audio/webm", None)));
+        for film in ["film.mp4", "film.webm", "missing.ogg"] {
+            assert_eq!(shown(film), None, "{film}");
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.ogg");
+        fs::write(&path, drawn(30, 20, ImageFormat::Png)).unwrap();
+        let image = find_shown(&path).unwrap();
+        assert_eq!(
+            (image.media_type, image.size),
+            ("image/png", Some((30, 20)))
+        );
     }
 
     #[test]

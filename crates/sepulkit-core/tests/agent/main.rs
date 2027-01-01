@@ -1466,6 +1466,7 @@ fn a_picture_has_its_place_in_the_text() {
         blob: Some(BlobId("ab12".into())),
         media_type: "image/png".into(),
         size: Some((40, 30)),
+        millis: None,
     };
     /// The texts of a turn, with the names of the pictures at their places.
     fn show(items: &[Item]) -> Vec<String> {

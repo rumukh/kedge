@@ -112,8 +112,8 @@ const WRITING: [&str; 4] = [
     "Use plain words, whole sentences and Markdown. Leave out routine steps. Name files with their \
      path and, if it helps, the line, such as `src/main.rs:42`.",
     // Otherwise they only name the file, and the user has to look for it.
-    "If the user should see an image, show it in your answer with the path of its file, such as \
-     `![The new page](out/page.png)`.",
+    "If the user should see an image or hear a recording, show it in your answer with the path of its \
+     file, such as `![The new page](out/page.png)`.",
 ];
 
 /// It comes last, because the user's own instructions may say to follow an `AGENTS.md`, and that's

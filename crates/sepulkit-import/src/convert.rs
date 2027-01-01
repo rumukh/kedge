@@ -1254,6 +1254,7 @@ impl<O: Output> Speaker<'_, O> {
                 blob,
                 media_type,
                 size,
+                millis: None,
             });
         }
         Ok(pictures)
@@ -1295,6 +1296,7 @@ impl<O: Output> Speaker<'_, O> {
                     blob,
                     media_type,
                     size,
+                    millis: None,
                 },
                 address: image.address,
             });
