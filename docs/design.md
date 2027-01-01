@@ -533,6 +533,7 @@ Two things cost something while the user does nothing: [copying all of Copilot's
 - **The newest session comes first,** and those where only a sub-agent has said it come last. So with two or three words that somebody remembers, the right session was among the first ten in 74 to 97 % of all tries.
 - **Each search begins with a look for what's new.** So it also finds what Copilot has written a moment ago. The host remembers where it has stopped in each log, and jumps over images without reading them. If the look takes longer than a moment, the answer comes first and says how many sessions are still missing.
 - **Nobody notices the rest.** The host also looks every five minutes, so that the next search has less to do. It rests for as long as it works, and it waits as long as the user types or moves the mouse. Only a search that's waiting for it ends the rests.
+- **Agents hear of it on the page that `sepulkit --help` shows them.** When they were asked about a decision from an earlier session, GPT-6 Luna and Claude Haiku 5.5 looked into the project first, then there, and found it. In one of four tries, Haiku stopped at `sepulkit output`, which only knows the calls of its own session. Since the help of that command leads on, both of them found it in all eight tries.
 - **It can always be made again.** If the file is damaged, or from another version of Sepulkit, the host throws it away and reads everything once more. So nobody has to repair it, and a damaged one can't keep what was deleted.
 
 ## Automations

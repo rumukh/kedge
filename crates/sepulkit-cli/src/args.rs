@@ -151,6 +151,11 @@ See again what one of your calls has returned, also if it isn't in your conversa
   sepulkit image 5c3c1f0a           saves an image, and prints where. Then read that file. This is
                                     the ID of the image, or of the call that has returned it
 
+Look up how something was done or decided before. This finds it in all sessions of the user, also in
+those of GitHub Copilot:
+  sepulkit find 'release notes'     lists where somebody has said both words in the same prompt or
+                                    answer, with the command that shows more there
+
 Get back what a command has deleted or replaced. If it says that Sepulkit has saved something, you can
 have that for 14 days, also in later sessions:
   sepulkit saved                    lists what was saved: an ID for each command
@@ -184,11 +189,6 @@ Have another agent check your work with fresh eyes, once it's done:
   Such a check is worth it if a mistake would be expensive. But don't split your own work among
   several agents. Each has to read everything again, so it costs several times as much and is rarely
   faster.
-
-Look up how something was done or decided before. This finds it in all sessions of the user, also in
-those of GitHub Copilot:
-  sepulkit find 'release notes'     lists where somebody has said both words in the same prompt or
-                                    answer, with the command that shows more there
 
 Look at other sessions, and talk to their agents:
   sepulkit list -n 20               lists the latest 20. Without `-n`, it's all of them
@@ -326,7 +326,8 @@ pub enum Command {
     ///
     /// That's what the agent saw then, and not what's in the file today, for example. Agents can use
     /// this for what isn't in their conversation any more. `sepulkit output ID` is enough for a call
-    /// of their own session, and `sepulkit output` lists all of them.
+    /// of their own session, and `sepulkit output` lists all of them. For what was said in other sessions,
+    /// there's `sepulkit find`.
     Output {
         #[arg(help = session_help!("Not needed for an agent's own session. "))]
         session: Option<String>,
@@ -1323,6 +1324,7 @@ mod tests {
                 "output",
                 "output",
                 "image",
+                "find",
                 "saved",
                 "saved",
                 "saved",
@@ -1334,7 +1336,6 @@ mod tests {
                 "automation",
                 "automation",
                 "new",
-                "find",
                 "list",
                 "show",
                 "prompt",
