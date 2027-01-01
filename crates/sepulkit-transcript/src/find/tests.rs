@@ -47,7 +47,7 @@ impl Reader {
         let query = Query::new(text).unwrap();
         let mut texts = Vec::new();
         for part in self.index.turns.iter().flat_map(|turn| &turn.parts) {
-            let plain = &part.text.plain.text;
+            let plain = part.text.plain.text();
             part.text.find(&query, |_, at, _| {
                 let start = plain[..at].rfind('\n').map_or(0, |end| end + 1);
                 texts.push(plain[start..].lines().next().unwrap());
