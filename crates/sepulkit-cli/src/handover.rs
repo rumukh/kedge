@@ -282,6 +282,14 @@ async fn metadata(folder: &Path) -> Result<Option<Metadata>> {
         let folder = folder.display();
         format!("Sepulkit is built with Cargo, and that doesn't start in {folder}: {error}.")
     })?;
+    let problem = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() && !problem.contains("could not find `Cargo.toml`") {
+        return Err(format!(
+            "Cargo can't read the code in {}. It says:\n{}",
+            folder.display(),
+            problem.trim()
+        ));
+    }
     Ok(serde_json::from_slice(&output.stdout).ok())
 }
 

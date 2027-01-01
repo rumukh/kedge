@@ -1046,6 +1046,12 @@ async fn sepulkit_handover_builds_the_next_version() {
     let words = words(&output);
     assert!(words.contains("can't be built"), "{words}");
     assert!(words.contains("cannot find value `oops`"), "{words}");
+    fs::write(code.folder.join("Cargo.toml"), "<<<<<<< HEAD\n").unwrap();
+    let output = code.handover(&rig, &["--anyway"]).output().unwrap();
+    assert!(!output.status.success());
+    let words = self::words(&output);
+    assert!(words.contains("can't read the code"), "{words}");
+    assert!(words.contains("<<<<<<< HEAD"), "{words}");
     let turn = client.ask(&talk, "Still there?").await;
     assert!(is_complete(&turn));
     client.runs("A calendar").await;
