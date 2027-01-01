@@ -208,6 +208,8 @@ impl Terminal {
             let new = rows.skip(lines.len() - top);
             lines.extend(new.map(|line| line.trim_end().to_owned()));
             if screen.scrollback() == 0 {
+                // If the disk is slow, there's also how long a call has taken.
+                lines.retain(|line| !line.contains(" is done after "));
                 return lines;
             }
             screen.set_scrollback(above.saturating_sub(lines.len()));

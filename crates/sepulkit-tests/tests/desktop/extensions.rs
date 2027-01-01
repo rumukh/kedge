@@ -26,7 +26,7 @@ use crate::{
     devices::{find, in_the_background, make_session},
     driver::{Driver, Part as Process, play as play_with},
     pair::{self, Pair, Weather},
-    rig::Rig,
+    rig::{Rig, wait_until},
     tests::{data, draft, project, real_host, start, tell_the_rig},
 };
 
@@ -191,11 +191,7 @@ pub fn an_app_that_crashes_gets_safe() {
     let is_ready = rig.project().join("ready");
     for _ in 0..2 {
         let app = Process::start(&rig, "extensions/crash");
-        let start = Instant::now();
-        while std::fs::remove_file(&is_ready).is_err() {
-            assert!(start.elapsed() < Duration::from_secs(60), "it isn't ready");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until("the app", || std::fs::remove_file(&is_ready).is_ok());
         app.kill();
     }
     Process::start(&rig, "extensions/after two crashes").finish();
@@ -540,7 +536,7 @@ async fn there(app: &mut Driver) {
 pub async fn until_note(app: &mut Driver) {
     let start = Instant::now();
     while app.window(|window, cx| window.notifications(cx).is_empty()) {
-        assert!(start.elapsed() < Duration::from_secs(20), "there's no note");
+        assert!(start.elapsed() < app.patience, "there's no note");
         app.wait(Duration::from_millis(5)).await;
     }
     // It moves for a moment.
@@ -899,7 +895,7 @@ async fn until_background(app: &mut Driver, expected: &str) {
         if now == expected {
             break;
         }
-        let is_late = start.elapsed() > Duration::from_secs(20);
+        let is_late = start.elapsed() > app.patience;
         assert!(!is_late, "the background is {now} instead of {expected}");
         app.wait(Duration::from_millis(5)).await;
     }

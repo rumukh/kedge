@@ -130,7 +130,7 @@ async fn until_label(app: &mut Driver, what: &str, is_it: impl Fn(&str) -> bool)
         if let Some(label) = labels.iter().find(|label| is_it(label)) {
             return label.clone();
         }
-        if start.elapsed() > Duration::from_secs(60) {
+        if start.elapsed() > app.patience {
             app.picture("in-vain");
             panic!("nothing says {what:?}: {labels:?}");
         }

@@ -44,7 +44,7 @@ use sepulkit_link::{client::HostProgram, place::Place};
 
 use crate::{
     desktop,
-    rig::{Rig, calls, message},
+    rig::{PATIENCE, Rig, calls, message},
 };
 
 /// In the environment of a process that plays a part.
@@ -54,11 +54,8 @@ pub const PART: &str = "SEPULKIT_TEST_PART";
 /// another scale.
 pub const SCALE: &str = "SEPULKIT_SCALE";
 
-/// Nothing takes this long, unless something is broken or the computer is very busy.
-const PATIENCE: Duration = Duration::from_secs(60);
-
-/// The same for a whole part.
-const LONGEST_PART: Duration = Duration::from_secs(300);
+/// The same for a whole part, see [`PATIENCE`].
+const LONGEST_PART: Duration = Duration::from_secs(600);
 
 pub type Test = (&'static str, fn());
 

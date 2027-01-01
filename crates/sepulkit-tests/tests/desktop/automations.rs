@@ -286,15 +286,10 @@ fn first_session(rig: &Rig) -> String {
 /// Waits until this one isn't in the list any more.
 #[cfg(windows)]
 fn until_none(rig: &Rig, name: &str) {
-    let start = std::time::Instant::now();
-    loop {
+    wait_until("a list without it", || {
         let all = String::from_utf8(sepulkit(rig, &[])).unwrap();
-        if !all.contains(name) {
-            return;
-        }
-        assert!(start.elapsed() < Duration::from_secs(60), "{all}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        !all.contains(name)
+    });
 }
 
 /// Dialogs move for a moment when they come and go.

@@ -809,7 +809,8 @@ async fn uncounted_work(rig: &Rig) -> (Follower, PathBuf) {
     set_clock(rig, &at("08:59:59"));
     rig.command("first").await;
     eventually("the cost of its first reply", || async {
-        saved(rig, "work")?["runs"][0]["cost"].as_u64()
+        let cost = saved(rig, "work")?["runs"][0]["cost"].as_u64();
+        cost.filter(|cost| *cost > 0)
     })
     .await;
     let in_the_way = block_saving(rig).await;

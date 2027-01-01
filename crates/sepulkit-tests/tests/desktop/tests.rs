@@ -1125,7 +1125,23 @@ async fn background(app: &mut Driver) {
     )
     .await;
     app.until_turns(3).await;
-    assert!(app.look(strip).is_empty(), "it has ended before its call");
+    // Usually, it has ended before its call returns, and then there's nothing to say about it. On a busy computer, it
+    // may be too slow for that.
+    let goes_on = |call: &ToolCallState| match call {
+        ToolCallState::Completed(call) => {
+            let details = call.structured_content.as_ref();
+            details.and_then(|it| it.get("ended")) == Some(&json!("goes_on"))
+        }
+        _ => false,
+    };
+    let is_late = app.look(|pane, cx| {
+        let turn = &pane.state(cx).unwrap().turns[2];
+        calls(&turn.response_parts).any(goes_on)
+    });
+    match is_late {
+        true => until_strip(app, &["has ended with exit code 0"]).await,
+        false => assert!(app.look(strip).is_empty(), "it has ended before its call"),
+    }
     app.press("f1");
     app.write("background");
     app.picture("commands");
