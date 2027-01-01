@@ -65,6 +65,8 @@ pub struct LeftParts {
 
 impl Left {
     pub fn new(jobs: Vec<Job>) -> Self {
+        // Whoever has watched the command doesn't do that any more.
+        jobs.iter().for_each(Job::reports_to_nobody);
         Self { jobs }
     }
 

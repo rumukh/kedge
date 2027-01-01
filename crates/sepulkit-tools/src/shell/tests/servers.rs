@@ -73,12 +73,7 @@ impl BuildServer {
     /// A command that starts it. As with a real one, whoever has started it is gone by then.
     fn start(&self) -> String {
         let (own, arguments) = (env::current_exe().unwrap(), ROLE.join(" "));
-        let folder = self.hearts.folder.path().display();
-        let role = format!(
-            "launch {}|{folder}|{}",
-            self.argument,
-            self.program.display()
-        );
+        let role = format!("launch {}", self.described());
         let (own, server) = (own.display(), self.hearts.file("server"));
         let server = server.display();
         match cfg!(windows) {
@@ -91,6 +86,29 @@ impl BuildServer {
                  while [ ! -e '{server}' ]; do sleep 0.02; done"
             ),
         }
+    }
+
+    /// For [`launch`].
+    fn described(&self) -> String {
+        let (folder, program) = (self.hearts.folder.path(), &self.program);
+        format!(
+            "{}|{}|{}",
+            self.argument,
+            folder.display(),
+            program.display()
+        )
+    }
+
+    /// A program that leaves a check to it, as `gradlew` does. That one gets the last argument.
+    fn write_client(&self, folder: &Path, check: &str) {
+        let (own, arguments) = (env::current_exe().unwrap(), ROLE.join(" "));
+        let (own, check) = (own.display(), folder.join(check));
+        let role = format!("build {}|{}", self.described(), check.display());
+        let line = match cfg!(windows) {
+            true => format!("set \"SEPULKIT_ROLE={role} %2\"& \"{own}\" {arguments} >nul"),
+            false => format!("SEPULKIT_ROLE=\"{role} $2\" '{own}' {arguments} > /dev/null"),
+        };
+        write_program(folder, "gradlew", &line);
     }
 
     fn is_there(&self) -> bool {
@@ -110,9 +128,7 @@ impl BuildServer {
     }
 
     fn tell(&self, order: &str) {
-        let early = self.hearts.file("early");
-        fs::write(&early, order).unwrap();
-        fs::rename(early, self.hearts.file("order")).unwrap();
+        send(self.hearts.folder.path(), "order", order);
     }
 
     async fn wait_until(&self, is_so: impl Fn() -> bool, problem: &str) {
@@ -130,6 +146,13 @@ impl BuildServer {
     }
 }
 
+/// Whoever sees the file sees all of it.
+fn send(folder: &Path, name: &str, text: &str) {
+    let early = folder.join(format!("{name}.early"));
+    fs::write(&early, text).unwrap();
+    fs::rename(early, folder.join(name)).unwrap();
+}
+
 /// Starts the stand-in, and is gone then. On Unix, real ones stay in the group of the command, too.
 pub fn launch(what: &str) {
     let mut parts = what.split('|');
@@ -138,6 +161,26 @@ pub fn launch(what: &str) {
     let mut server = Command::new(program);
     server.args(ROLE).args(["--", argument]);
     leave_behind(server.env("SEPULKIT_ROLE", format!("serve {folder}")));
+}
+
+/// Starts the stand-in if there's none, lets it run a check, and ends with the exit code of that.
+pub fn build(what: &str) {
+    let (server, check) = what.rsplit_once('|').unwrap();
+    let folder = Path::new(server.split('|').nth(1).unwrap());
+    if !folder.join("server").exists() {
+        launch(server);
+    }
+    // Real ones get the variables of whoever asks them.
+    let call = env::var(CALL_MARK).unwrap();
+    send(folder, "order", &format!("check {call}|{check}"));
+    let (begun, result) = (Instant::now(), folder.join("result"));
+    while !result.exists() {
+        assert!(begun.elapsed() < LONGEST_START, "the server doesn't answer");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let code = fs::read_to_string(&result).unwrap();
+    fs::remove_file(result).unwrap();
+    std::process::exit(code.parse().unwrap());
 }
 
 /// What the stand-in does.
@@ -164,6 +207,20 @@ pub fn serve(folder: &Path) {
                 };
                 // Real ones don't always take care of those either.
                 all.push(work.spawn().unwrap());
+            }
+            Some(("check", what)) => {
+                let (call, line) = what.split_once('|').unwrap();
+                let (program, code) = line.rsplit_once(' ').unwrap();
+                let mut check = match cfg!(windows) {
+                    true => Command::new("cmd"),
+                    false => Command::new(program),
+                };
+                if cfg!(windows) {
+                    check.args(["/c", &format!("{program}.cmd")]);
+                }
+                check.arg(code).env(CALL_MARK, call).stdout(Stdio::null());
+                let code = check.status().unwrap().code().unwrap();
+                send(folder, "result", &code.to_string());
             }
             _ => {
                 let end = Instant::now() + Duration::from_millis(500);
@@ -334,6 +391,45 @@ async fn a_command_that_has_to_be_stopped_takes_servers_along() {
             .hearts
             .assert_all_stop("the command may have waited for it");
         assert!(idle.is_there());
+    }
+}
+
+/// The second time, the server is there already, and nobody sees what it starts. So that never counts. Otherwise, a
+/// check that has failed would have another name than the same one when it passes, and nobody would know that they
+/// belong together.
+#[tokio::test]
+async fn a_check_has_the_same_name_with_a_new_server_and_with_an_old_one() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        let folder = session.folder().to_owned();
+        write_checks(&folder);
+        let server = BuildServer::new();
+        server.write_client(&folder, "pytest");
+        for code in [7, 0] {
+            let outcome = run(&mut session, &shell, &format!("./gradlew test {code}")).await;
+            let expected = format!("gradlew test {code}: {code}");
+            assert_eq!(
+                checks_in(&outcome, &folder),
+                [expected],
+                "{}",
+                text(&outcome)
+            );
+            assert!(server.is_there());
+        }
+
+        // The command that has started it can go on for longer. What it does for others is none of its checks.
+        let server = BuildServer::new();
+        server.write_client(&folder, "pytest");
+        let arguments = json!({ "command": server.start() + SLEEP, "background": "server" });
+        let (first, _) = start(&shell, &session, arguments).await;
+        server
+            .wait_until(|| server.is_there(), "it doesn't start")
+            .await;
+        let outcome = run(&mut session, &shell, "./gradlew test 3").await;
+        assert_eq!(checks_in(&outcome, &folder), ["gradlew test 3: 3"]);
+        shell.ongoing().stop(first);
+        assert_eq!(checks_in(&end_of(&shell, first).await, &folder), [""; 0]);
     }
 }
 

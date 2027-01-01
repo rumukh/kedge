@@ -217,20 +217,22 @@ impl State {
             && let Some(line) = line_of(&process)
             && let Some(interest) = self.interests.and_then(|interests| interests(&line))
         {
-            alive.own = Some(self.seen.len());
-            alive.is_enough = interest == Interest::Itself;
-            self.seen.push(Seen {
-                program: Program {
-                    line,
-                    folder: folder_of(id),
-                    interest,
-                    within: alive.within,
-                    begun: when(created),
-                    ended: None,
-                },
-                process: Some(process),
-            });
-            alive.within = alive.own;
+            alive.is_enough = interest != Interest::Both;
+            if interest != Interest::Neither {
+                alive.own = Some(self.seen.len());
+                self.seen.push(Seen {
+                    program: Program {
+                        line,
+                        folder: folder_of(id),
+                        interest,
+                        within: alive.within,
+                        begun: when(created),
+                        ended: None,
+                    },
+                    process: Some(process),
+                });
+                alive.within = alive.own;
+            }
         }
         self.alive.insert(id, alive);
     }
@@ -438,5 +440,41 @@ impl Drop for Watched {
         if let Some(post) = post() {
             post.all().remove(&self.key);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        os::windows::{io::AsHandle, process::CommandExt},
+        process::Command,
+    };
+
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+
+    use super::{super::left::Left, *};
+
+    /// Servers of build tools stay in there, and they can start thousands of programs.
+    #[test]
+    fn nobody_hears_of_a_job_whose_command_is_over() {
+        let job = Job::new().unwrap();
+        let watched = Watched::new(&job, |_| None).unwrap();
+        // It never runs.
+        let run_one = || {
+            let mut child = Command::new("cmd");
+            child.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+            let mut child = child.spawn().unwrap();
+            job.add(&child.as_handle().try_clone_to_owned().unwrap())
+                .unwrap();
+            child.kill().unwrap();
+            child.wait().unwrap();
+            watched.catch_up();
+            watched.about.state().count
+        };
+        assert_eq!(run_one(), 1);
+        let same = Job(job.0.try_clone().unwrap());
+        let left = Left::new(vec![same]);
+        assert_eq!(run_one(), 1);
+        drop(left);
     }
 }

@@ -19,7 +19,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 mod known;
-pub use known::{AboutCalls, Call, Server};
+pub use known::{AboutCalls, Call, Server, server};
 mod variables;
 pub use variables::Variables;
 
@@ -105,6 +105,8 @@ pub enum Interest {
     Itself,
     /// It may only be there to start others. So both can count.
     Both,
+    /// Neither of them does.
+    Neither,
 }
 
 /// Says that for a program by its name and its arguments. `None` if it's like any other.

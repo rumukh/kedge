@@ -2213,6 +2213,7 @@ fn a_role_for_another_test() {
             leave_behind(&mut command);
         }
         Some(("launch", what)) => servers::launch(what),
+        Some(("build", what)) => servers::build(what),
         Some(("serve", folder)) => servers::serve(Path::new(folder)),
         Some(("host", number)) => {
             let shell = shells().swap_remove(number.parse().unwrap());

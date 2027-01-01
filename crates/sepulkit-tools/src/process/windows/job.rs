@@ -633,24 +633,31 @@ impl Job {
     /// From now on, Windows sends a message to this port when a process begins or ends in here, and nobody else
     /// gets one any more. It starts with those that are there already.
     pub fn reports_to(&self, port: &OwnedHandle, key: usize) -> io::Result<()> {
-        let send = |port: HANDLE| {
-            let to = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
-                CompletionKey: key as *mut _,
-                CompletionPort: port,
-            };
-            // SAFETY: Pointer and size describe `to`, which outlives the call. The port is open or null.
-            check(unsafe {
-                SetInformationJobObject(
-                    self.0.as_raw_handle(),
-                    JobObjectAssociateCompletionPortInformation,
-                    (&raw const to).cast(),
-                    size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
-                )
-            })
+        // There can only be one.
+        self.reports_to_nobody();
+        self.send_to(port.as_raw_handle(), key)
+    }
+
+    /// Nobody gets a message any more. They only pile up in a port that nobody reads.
+    pub fn reports_to_nobody(&self) {
+        // This fails if nobody gets one now.
+        let _ = self.send_to(null_mut(), 0);
+    }
+
+    fn send_to(&self, port: HANDLE, key: usize) -> io::Result<()> {
+        let to = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+            CompletionKey: key as *mut _,
+            CompletionPort: port,
         };
-        // There can only be one. This fails if there's none yet.
-        let _ = send(null_mut());
-        send(port.as_raw_handle())
+        // SAFETY: Pointer and size describe `to`, which outlives the call. The port is open or null.
+        check(unsafe {
+            SetInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectAssociateCompletionPortInformation,
+                (&raw const to).cast(),
+                size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
+            )
+        })
     }
 
     fn has(&self, process: &OwnedHandle) -> bool {
