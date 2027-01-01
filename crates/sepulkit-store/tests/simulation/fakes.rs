@@ -75,6 +75,16 @@ pub struct Kinds {
     /// How many calls return an image or a recording, in percent. For models as small as the known ones, a
     /// few of them would have too many tokens.
     files: u64,
+    /// Some of these take many minutes, longer than a server keeps what it only has to keep for a short time.
+    pub slow: Option<Slow>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Slow {
+    Thoughts,
+    Commands,
+    /// In the background.
+    Tasks,
 }
 
 impl Kinds {
@@ -106,6 +116,7 @@ impl Kinds {
             kinds: (0..3).map(kind).collect(),
             are_known: false,
             files: rng.pick(&[5, 60, 60]),
+            slow: None,
         }
     }
 
@@ -132,6 +143,14 @@ impl Kinds {
             ],
             are_known: true,
             files: 0,
+            slow: rng.pick(&[
+                None,
+                None,
+                None,
+                Some(Slow::Thoughts),
+                Some(Slow::Commands),
+                Some(Slow::Tasks),
+            ]),
         }
     }
 
@@ -161,6 +180,8 @@ impl Kinds {
             },
             cache_minutes_from_start: kind.promise,
             cache_renews: self.are_known && kind.promise.is_none() && rng.percent(80),
+            short_cache_minutes: (self.are_known && kind.promise.is_none() && rng.percent(80))
+                .then_some(5),
             accepts_audio: kind.hears,
             ..ModelChoice::unknown(&kind.name)
         }
@@ -178,6 +199,7 @@ impl Kinds {
     /// How often a model is done, in percent.
     fn done(&self) -> u64 {
         match self.are_known {
+            true if self.slow == Some(Slow::Tasks) => 15,
             true => 4,
             // There have to be some before they're too many.
             false if self.files > 50 => 12,
@@ -425,6 +447,7 @@ impl Model {
                 cache_write: input,
                 ..found
             }),
+            3 if self.rng.percent(20) => Err(ModelErrorKind::Rejected),
             _ => Ok(found),
         }
     }
@@ -581,16 +604,26 @@ impl Model {
             "stubborn": trouble && self.rng.percent(10),
         });
         if name == "shell" {
-            // With known models, there's always something else to do by then.
-            let often = if self.kinds.are_known { 20 } else { 80 };
+            // With known models, there's mostly something else to do by then.
+            let waits = self.kinds.slow == Some(Slow::Tasks);
+            let often = if self.kinds.are_known && !waits {
+                20
+            } else {
+                80
+            };
             if self.rng.percent(often) {
                 let kinds = ["task", "task", "server"];
                 arguments["background"] = self.rng.pick(&kinds).into();
-                let more = [0, 3_000, 20_000, 20_000, 60_000, FOREVER];
+                let long = if waits { 1_500_000 } else { 20_000 };
+                let more = [0, 3_000, long, long, 60_000, FOREVER];
                 let more = self.rng.pick(&more);
                 arguments["more"] = more.into();
             } else if self.rng.percent(30) {
-                arguments["ms"] = 20_000.into();
+                let times = match self.kinds.slow {
+                    Some(Slow::Commands) => [20_000, 280_000, 1_500_000],
+                    _ => [20_000; 3],
+                };
+                arguments["ms"] = self.rng.pick(&times).into();
             }
             arguments["lets_go"] = self.rng.percent(80).into();
         }
@@ -669,6 +702,9 @@ impl Model {
         };
         let finished = ReplyEvent::Finished(Box::new(reply));
         pieces.push((self.rng.below(100), finished));
+        if self.kinds.slow == Some(Slow::Thoughts) && self.rng.percent(15) {
+            pieces[0].0 += self.rng.pick(&[280_000, 600_000, 1_500_000]);
+        }
         Stream {
             pieces,
             failure: None,

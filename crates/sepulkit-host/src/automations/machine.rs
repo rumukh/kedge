@@ -603,6 +603,8 @@ pub enum News {
         turn: PromptId,
         cost: u64,
         is_estimate: bool,
+        /// Some of it has only come after the end of the turn. So it doesn't say anything about how the run is.
+        is_late: bool,
     },
     /// Whether something still goes on there without the run. It comes right before the end, and once more
     /// if it isn't so any more. From another session than its own, this is all that counts, apart from the
@@ -702,6 +704,7 @@ impl Machine {
                         turn,
                         cost,
                         is_estimate,
+                        is_late: false,
                     };
                     self.hear(now, run, Some(session), news, &mut actions);
                 }
@@ -1697,6 +1700,7 @@ impl Automation {
                 turn,
                 cost,
                 is_estimate,
+                is_late,
             } => {
                 let session = from;
                 let cost = Cost {
@@ -1705,7 +1709,8 @@ impl Automation {
                     cost,
                     is_estimate,
                 };
-                return self.count(now, id, cost, from == home, actions);
+                let is_alive = from == home && !is_late;
+                return self.count(now, id, cost, is_alive, actions);
             }
             News::Leaves(leaves) => {
                 if from == home {
@@ -1882,13 +1887,14 @@ impl Automation {
         }
     }
 
-    /// Each turn says what it has cost all in all, so it doesn't matter if this comes twice.
+    /// Each turn says what it has cost all in all, so it doesn't matter if this comes twice. `is_alive` if the
+    /// session of the run says it while it's at work.
     fn count(
         &mut self,
         now: Timestamp,
         id: Uuid,
         new: Cost,
-        is_home: bool,
+        is_alive: bool,
         actions: &mut Vec<Action>,
     ) {
         let Some(run) = self.runs.iter_mut().find(|run| run.id == id) else {
@@ -1908,7 +1914,7 @@ impl Automation {
         }
         run.cost += more;
         run.is_estimate |= is_estimate;
-        if is_home {
+        if is_alive {
             run.stuck_since = None;
             if more > 0 {
                 run.started.get_or_insert(now);

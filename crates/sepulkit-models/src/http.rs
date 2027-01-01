@@ -164,6 +164,7 @@ impl Http {
             ending: None,
             held: Vec::new(),
             expected,
+            short_cache: prepared.short_cache,
         };
         Ok(stream::unfold(reading, |mut reading| async {
             Some((reading.next().await?, reading))
@@ -200,6 +201,8 @@ struct Reading {
     /// What there is to show of a piece that may be left out.
     held: Vec<ReplyEvent>,
     expected: Expected,
+    /// See [`ModelRequest::short_cache`](sepulkit_core::model::ModelRequest::short_cache).
+    short_cache: bool,
 }
 
 /// How a reply ends that has to make way.
@@ -259,8 +262,9 @@ impl Reading {
         let reply = reader.make_way();
         tracing::debug!(model = reply.model, "a reply has made way");
         let told = reply.usage.unwrap_or_default();
+        let usage = estimate::complete(told, self.expected, &self.model, self.short_cache);
         AssistantMessage {
-            usage: Some(estimate::complete(told, self.expected, &self.model)),
+            usage: Some(usage),
             ..reply
         }
     }

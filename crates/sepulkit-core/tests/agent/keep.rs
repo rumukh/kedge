@@ -1,5 +1,7 @@
 //! Keeping a conversation in the server's cache while nobody asks anything.
 
+use sepulkit_core::tool::Background;
+
 use super::*;
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -93,7 +95,7 @@ impl Rig {
         let mut count = 0;
         while let Some(at) = self.wanted_wake() {
             if at > end {
-                self.actions.push(Action::Wake { at });
+                self.actions.push(Action::Wake { at: Some(at) });
                 break;
             }
             self.now = self.now.max(at);
@@ -115,7 +117,7 @@ impl Rig {
             Action::Wake { at } => Some(*at),
             _ => None,
         }) {
-            wanted = Some(at);
+            wanted = at;
         }
         wanted
     }
@@ -458,10 +460,11 @@ fn a_failure_is_no_reason_to_try_again() {
     for (result, goes_on_later) in [
         (Err(Connection), true),
         (Err(SignInNeeded), true),
+        // Maybe there were too many at once.
+        (Err(RateLimited), true),
         // The server doesn't have it any more, although it should.
         (Ok(not_found), true),
-        // The user has reached a limit or has no credits any more.
-        (Err(RateLimited), false),
+        // It doesn't take a request like this one.
         (Err(Rejected), false),
     ] {
         let mut rig = Rig::at_leisure(claude(), 60_000);
@@ -537,4 +540,304 @@ fn it_waits_for_better_times() {
     rig.now = rig.now + 8 * MINUTE;
     rig.send(Input::Wake).unwrap();
     assert!(rig.refresh().is_none());
+}
+
+/// The host closes a session that has no plans, and a hold can last longer than that takes.
+#[test]
+fn on_hold_it_is_still_planned() {
+    let mut rig = Rig::at_leisure(claude(), 60_000);
+    assert!(rig.wanted_wake().is_some());
+    rig.send(Input::Hold).unwrap();
+    rig.send(Input::Release).unwrap();
+    let is_wish = |action: &Action| matches!(action, Action::Wake { .. });
+    assert!(!rig.actions.iter().any(is_wish));
+}
+
+/// Another agent has asked for this.
+fn delegate(number: u128, text: &str) -> Input {
+    let Input::Prompt(mut prompt) = say(number, text, Delivery::Queue) else {
+        unreachable!("it's a prompt");
+    };
+    prompt.from_agent = true;
+    Input::Prompt(prompt)
+}
+
+impl Rig {
+    /// It works for another agent, and nobody has asked the user whether they want to keep anything.
+    fn delegated(choice: ModelChoice) -> Self {
+        let mut rig = Self::new();
+        rig.send(Input::UseModel(choice)).unwrap();
+        rig.send(delegate(1, "Find the bug.")).unwrap();
+        rig
+    }
+
+    /// After how many seconds requests were repeated while this time has passed.
+    fn repeated_in(&mut self, time: Duration) -> Vec<u64> {
+        let (start, before) = (self.now, self.entries().len());
+        self.sit_through(time);
+        let new = self.entries().into_iter().skip(before);
+        let times = new.filter_map(|entry| match entry.record {
+            Record::Refreshing { .. } => Some(entry.at.since(start).as_secs_f64().round() as u64),
+            _ => None,
+        });
+        times.collect()
+    }
+}
+
+fn brief() -> ModelChoice {
+    ModelChoice {
+        short_cache_minutes: Some(5),
+        ..claude()
+    }
+}
+
+/// It comes again after this.
+const AGAIN: Duration = Duration::from_secs(270);
+
+/// Nobody comes back to it, so the server only has to keep it for some minutes. But a command may take longer.
+#[test]
+fn what_an_agent_has_started_is_only_kept_while_it_works() {
+    let mut rig = Rig::delegated(brief());
+    let asked = rig.now;
+    let last = rig.reply_with(vec![call("shell", "{}")], 9_000);
+    assert!(last.short_cache);
+    let running = rig.check(false, None);
+    rig.events.clear();
+    assert_eq!(rig.repeated_in(4 * MINUTE), [0; 0]);
+    rig.now = asked + AGAIN;
+    rig.send(Input::Wake).unwrap();
+    let refresh = rig.refresh().unwrap();
+    assert_eq!(refresh.until, asked + 5 * MINUTE);
+    assert!(refresh.request.short_cache);
+    assert_eq!(readable(&refresh.request), readable(&last));
+    // It's a part of what the turn costs.
+    let used = |rig: &Rig| rig.turn(1).head.usage;
+    let before = used(&rig);
+    rig.refreshed(&refresh, Ok(found(9_000)));
+    let after = used(&rig);
+    assert_eq!(after.cache_read - before.cache_read, 8_996);
+    let shown = Event::UsageChanged {
+        turn: id(1),
+        usage: after,
+    };
+    assert_eq!(rig.events, [shown]);
+
+    // After three in a row, it costs more than it saves.
+    assert_eq!(rig.repeated_in(HOUR), [270, 540]);
+    rig.ran(running, outcome("It's in line 7.", false));
+    rig.reply_with(vec![call("shell", "{}")], 10_000);
+    let running = rig.check(false, None);
+    assert_eq!(rig.repeated_in(2 * AGAIN).len(), 2);
+    rig.ran(running, outcome("Done.", false));
+    rig.reply_with(vec![text("Fixed.")], 11_000);
+    // Otherwise, its session would stay open for nothing.
+    assert!(matches!(
+        rig.actions.last(),
+        Some(Action::Wake { at: None })
+    ));
+    // Whatever the user has said about their own conversations.
+    rig.agent.keeps_cache(true);
+    assert_eq!(rig.repeated_in(3 * HOUR), [0; 0]);
+}
+
+/// If a request had to be sent a second time, its server has the conversation from then on.
+#[test]
+fn a_second_try_is_also_kept() {
+    let mut rig = Rig::delegated(brief());
+    let (request, _) = rig.ask();
+    rig.now = rig.now + 3 * MINUTE;
+    let error = error(ModelErrorKind::Connection, None);
+    rig.send(Input::ReplyFailed { request, error }).unwrap();
+    rig.now = rig.wanted_wake().unwrap();
+    rig.send(Input::Wake).unwrap();
+    assert_eq!(rig.repeated_in(10 * MINUTE), [270, 540]);
+}
+
+/// If a run has reached its limit, or if the user stops it, its model isn't asked again.
+#[test]
+fn nothing_is_kept_for_what_has_to_end() {
+    let work = id(1);
+    let message = "It has cost enough.".into();
+    let halt = Input::Halt { work, message };
+    let stop = Input::Stop { turn: id(1) };
+    for (end, waits) in [(stop, false), (halt.clone(), false), (halt, true)] {
+        let mut rig = Rig::new();
+        rig.send(Input::UseModel(brief())).unwrap();
+        let Input::Prompt(mut prompt) = say(1, "Look at the issues.", Delivery::Queue) else {
+            unreachable!("it's a prompt");
+        };
+        prompt.work = Some(work);
+        rig.send(Input::Prompt(prompt)).unwrap();
+        rig.reply_with(vec![call("shell", "{}")], 9_000);
+        let running = rig.check(false, None);
+        if waits {
+            let task = ToolOutcome {
+                background: Some(Background::Task),
+                ..outcome("It goes on.", false)
+            };
+            rig.ran(running, task);
+            rig.reply_with(vec![text("Now I wait.")], 10_000);
+        }
+        assert_eq!(rig.repeated_in(AGAIN), [270]);
+        rig.send(end).unwrap();
+        assert_eq!(rig.repeated_in(HOUR), [0; 0]);
+    }
+}
+/// An agent can also end its turn and go on by itself when its tests are through.
+#[test]
+fn it_also_comes_while_an_agent_waits_for_its_task() {
+    for (kind, times) in [(Background::Task, 3), (Background::Server, 0)] {
+        let mut rig = Rig::delegated(brief());
+        rig.reply_with(vec![call("shell", "{}")], 9_000);
+        let left = rig.check(false, None);
+        let goes_on = ToolOutcome {
+            background: Some(kind),
+            ..outcome("It goes on.", false)
+        };
+        rig.ran(left, goes_on);
+        rig.reply_with(vec![text("Now I wait.")], 10_000);
+        assert_eq!(rig.agent.status(), Status::Idle);
+        rig.events.clear();
+        let used = |rig: &Rig| rig.turn(1).head.usage.cache_read;
+        let before = used(&rig);
+        assert_eq!(rig.repeated_in(HOUR).len(), times);
+        // It's a part of what that turn costs, but nobody hears any more of one that's over.
+        let each = rig.agent.context().used - 4;
+        assert_eq!(used(&rig) - before, each * times as u64);
+        assert_eq!(rig.events, []);
+    }
+}
+/// The five minutes begin with the request, and a thought can take longer.
+#[test]
+fn it_also_comes_while_the_model_is_still_replying() {
+    let mut rig = Rig::delegated(brief());
+    rig.reply_with(vec![call("shell", "{}")], 9_000);
+    let running = rig.check(false, None);
+    assert_eq!(rig.repeated_in(AGAIN), [270]);
+    rig.ran(running, outcome("It's in line 7.", false));
+    let asked = rig.now;
+    let (request, sent) = rig.ask();
+    rig.actions.push(Action::Ask {
+        id: request,
+        request: sent.clone(),
+    });
+    rig.now = rig.now + AGAIN;
+    let piece = ReplyEvent::Thinking("Hm".into());
+    let event = piece.clone();
+    rig.send(Input::Reply { request, event }).unwrap();
+    let refresh = rig.refresh().unwrap();
+    assert_eq!(readable(&refresh.request), readable(&sent));
+    rig.refreshed(&refresh, Ok(found(10_000)));
+    assert_eq!(rig.repeated_in(AGAIN + MINUTE), [270]);
+    // These were all for the same request, so there's one left.
+    rig.reply_with(vec![call("shell", "{}")], 10_000);
+    rig.check(false, None);
+    assert_eq!(rig.repeated_in(HOUR).len(), 1);
+    let last = rig.entries().into_iter().rev();
+    let mut last = last.filter(|entry| matches!(entry.record, Record::Refreshing { .. }));
+    let after = last.next().unwrap().at.since(asked + 3 * AGAIN);
+    assert!(after < Duration::from_secs(1), "{after:?}");
+
+    // If the user has chosen another model, the next request goes there.
+    let mut rig = Rig::delegated(brief());
+    let (request, _) = rig.ask();
+    rig.send(Input::UseModel(model("other"))).unwrap();
+    let event = piece;
+    rig.send(Input::Reply { request, event }).unwrap();
+    assert_eq!(rig.repeated_in(HOUR), [0; 0]);
+}
+
+/// What was written for a few minutes can't be kept for an hour. So that only begins when all of it is written
+/// again anyway.
+#[test]
+fn if_the_user_goes_on_with_it_the_next_stretch_is_like_their_others() {
+    let mut rig = Rig::delegated(brief());
+    rig.agent.keeps_cache(true);
+    rig.reply_with(vec![text("Fixed.")], 60_000);
+    rig.send(say(2, "And the tests?", Delivery::Queue)).unwrap();
+    assert!(
+        rig.reply_with(vec![call("shell", "{}")], 61_000)
+            .short_cache
+    );
+    let running = rig.check(false, None);
+    assert_eq!(rig.repeated_in(AGAIN), [270]);
+    rig.ran(running, outcome("They pass.", false));
+    rig.reply_with(vec![text("They pass.")], 62_000);
+    assert_eq!(rig.sit_through(2 * HOUR), 0);
+    for (number, is_short) in [(3, true), (4, false)] {
+        if !is_short {
+            let new = ToolSpec {
+                name: "new".into(),
+                ..rig.setup.tools[0].clone()
+            };
+            rig.setup.tools = rig.setup.tools.iter().cloned().chain([new]).collect();
+            rig.agent.set_setup(rig.setup.clone());
+        }
+        // Agents may still write to it, too.
+        rig.send(delegate(number, "Go on.")).unwrap();
+        let sent = rig.reply_with(vec![text("Done.")], 63_000);
+        assert_eq!(sent.short_cache, is_short);
+        rig.crash();
+        rig.agent.keeps_cache(true);
+        rig.send(Input::Wake).unwrap();
+        assert_eq!(rig.sit_through(HOUR), usize::from(!is_short));
+    }
+}
+
+/// In one that the user has begun, an agent can also say something.
+#[test]
+fn a_conversation_of_the_user_is_kept_for_an_hour() {
+    let mut rig = Rig::new();
+    rig.send(Input::UseModel(brief())).unwrap();
+    rig.send(say(1, "Find the bug.", Delivery::Queue)).unwrap();
+    rig.reply_with(vec![text("Fixed.")], 9_000);
+    rig.send(delegate(2, "Are you done?")).unwrap();
+    assert!(!rig.reply_with(vec![call("shell", "{}")], 9_000).short_cache);
+    rig.check(false, None);
+    assert_eq!(rig.repeated_in(HOUR), [0; 0]);
+}
+
+/// The host has died, or another one has taken over, and nobody knows what has come of it.
+#[test]
+fn nobody_sends_it_twice() {
+    for is_handover in [false, true] {
+        let mut rig = Rig::at_leisure(claude(), 60_000);
+        rig.now = rig.now + 57 * MINUTE;
+        rig.send(Input::Wake).unwrap();
+        assert!(rig.refresh().is_some());
+        match is_handover {
+            true => rig.hand_over(),
+            false => rig.crash(),
+        }
+        rig.agent.keeps_cache(true);
+        rig.send(Input::Wake).unwrap();
+        assert!(rig.refresh().is_none());
+        assert_eq!(rig.sit_through(HOUR), 0);
+        rig.send(say(2, "And the tests?", Delivery::Queue)).unwrap();
+        rig.work_and_rest(61_000);
+        assert_eq!(rig.sit_through(HOUR), 1);
+    }
+}
+
+/// Nothing of the conversation is in the cache after that.
+#[test]
+fn it_doesnt_come_while_a_summary_is_written() {
+    let mut rig = Rig::delegated(ModelChoice {
+        max_input_tokens: 100_000,
+        ..brief()
+    });
+    let is_summary = |rig: &Rig| {
+        let mut events = rig.events.iter();
+        events.any(|event| matches!(event, Event::Summarising { .. }))
+    };
+    let mut tokens = 9_000;
+    while !is_summary(&rig) {
+        tokens += 15_000;
+        let long = text(&"x".repeat(50_000));
+        rig.reply_with(vec![long, call("shell", "{}")], tokens);
+        let running = rig.check(false, None);
+        rig.ran(running, outcome("Done.", false));
+        assert!(rig.entries().len() < 200, "there was never a summary");
+    }
+    assert_eq!(rig.repeated_in(HOUR), [0; 0]);
 }

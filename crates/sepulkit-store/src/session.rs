@@ -130,7 +130,10 @@ impl Session {
             // a model something.
             let is_change = |entry: &&Entry| {
                 let record = &entry.record;
-                !matches!(record, Record::Refreshed { .. } | Record::Spent { .. })
+                !matches!(
+                    record,
+                    Record::Refreshing { .. } | Record::Refreshed { .. } | Record::Spent { .. }
+                )
             };
             let mut changes = self.held_back.records.iter().filter(is_change);
             info.changed = changes.next_back().map_or(info.changed, |last| last.at);

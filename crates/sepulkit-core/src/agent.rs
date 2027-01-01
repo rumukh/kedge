@@ -127,6 +127,10 @@
 //! If the host has switched [`Agent::keeps_cache`] on, the agent sends the last request once more
 //! before that, see [`Action::Refresh`]. That's no turn and changes nothing in the conversation.
 //!
+//! What another agent or an automation has started is only kept for some minutes, because that's cheaper, and
+//! hardly anybody comes back to it. There, the same happens while the agent is at work or waits for a task, and
+//! never after that.
+//!
 //! # Others who have a say
 //!
 //! Extensions can follow what an agent does. If the host has some, it switches

@@ -148,6 +148,7 @@ async fn models_that_cannot_be_called_are_left_out() {
             cache_minutes: Some(60),
             cache_minutes_from_start: None,
             cache_renews: true,
+            short_cache_minutes: Some(5),
             new_effort_price: None,
             cache_prices: Some(CachePrices {
                 found: credits(20),
@@ -165,6 +166,10 @@ async fn models_that_cannot_be_called_are_left_out() {
     let promised = promised.map(|model| model.info.cache_minutes_from_start);
     assert_eq!(promised.collect::<Vec<_>>(), [None, Some(720), None]);
     assert!(models[1..].iter().all(|model| !model.info.cache_renews));
+    let short = models[1..]
+        .iter()
+        .map(|model| model.info.short_cache_minutes);
+    assert_eq!(short.collect::<Vec<_>>(), [Some(5), None, None]);
     let steps = models[1..].iter().map(|model| model.info.price_step);
     let gpt = PriceStep {
         tokens: 272_000,
@@ -193,6 +198,9 @@ async fn models_that_cannot_be_called_are_left_out() {
     );
     let prices = models.iter().map(|model| model.output_price);
     let expected = [2_000, 500, 600, 1_200].map(|price| Some(credits(price)));
+    assert_eq!(prices.collect::<Vec<_>>(), expected);
+    let prices = models.iter().map(|model| model.short_cache_price);
+    let expected = [Some(credits(500)), Some(credits(125)), None, None];
     assert_eq!(prices.collect::<Vec<_>>(), expected);
     // One answer is enough for everything, and then the runtime has to go.
     copilot.model("gpt-6-luna").await.unwrap();

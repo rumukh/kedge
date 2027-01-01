@@ -96,6 +96,11 @@ pub struct Carried {
     pub(super) asked: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Keeping::is_new")]
     pub(super) keeping: Keeping,
+    /// Whether an agent or an automation has started this conversation, and the user has never written in it.
+    /// They hardly ever come back to one of those. `None` if nobody has written anything yet, or if it's from an
+    /// earlier version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) is_delegated: Option<bool>,
     /// The one that was started first comes first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) background: Vec<InBackground>,
@@ -155,12 +160,17 @@ pub enum Left {
 /// How often the conversation was [kept](super::keep) in the server's cache.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Keeping {
-    /// Since the last reply. It doesn't go on after one that has failed or found nothing, so that
-    /// counts like all of them.
+    /// The request that was sent once more. Earlier versions didn't save it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<RequestId>,
+    /// How often. It doesn't go on after one that has failed or found nothing, so that counts like all of them.
     #[serde(default)]
     pub times: u32,
-    /// The server has refused it, for example because the user has reached a limit. So this session
-    /// doesn't try it again.
+    /// The last time, as long as nobody knows what has come of it. If the host has died since then, nobody ever
+    /// will.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<RequestId>,
+    /// The server doesn't take such a request. So this session doesn't try it again.
     #[serde(default)]
     pub is_over: bool,
 }
@@ -168,6 +178,17 @@ pub(super) struct Keeping {
 impl Keeping {
     fn is_new(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Whatever comes now is about this request.
+    fn turn_to(&mut self, again: RequestId) {
+        if self.again != Some(again) {
+            *self = Self {
+                again: Some(again),
+                is_over: self.is_over,
+                ..Self::default()
+            };
+        }
     }
 }
 
@@ -470,6 +491,8 @@ pub(super) struct Head {
     pub made_for: Option<ModelChoice>,
     /// See [`CallEnded::instructions`].
     pub instructions: BTreeSet<String>,
+    /// See [`Stretch::short_cache`].
+    pub short_cache: bool,
 }
 
 /// The size of a request, as the server counted it.
@@ -493,6 +516,7 @@ pub(super) struct Answered {
     pub messages: usize,
     /// How many entries of [`State::whom`] there were. The last one is this request.
     pub asked: usize,
+    pub request: RequestId,
 }
 
 /// Some models go on refusing everything as long as they get something that they have refused.
@@ -567,6 +591,7 @@ impl Carried {
             refused_bytes: BTreeMap::new(),
             asked: None,
             keeping: Keeping::default(),
+            is_delegated: None,
             background: Vec::new(),
         }
     }
@@ -710,33 +735,30 @@ impl State {
                 calls,
                 ..
             } => {
-                self.take_answer(sent_at(*request, at));
+                self.take_answer(*request, at);
                 self.take_reply(reply, calls);
                 self.seen = self.history.len();
             }
             Record::CutShort { request, reply, .. } => {
-                self.take_answer(sent_at(*request, at));
+                self.take_answer(*request, at);
                 if has_content(reply) {
                     self.tell(Message::Assistant(reply.clone()));
                 }
                 self.seen = self.history.len();
             }
+            Record::Refreshing { request, again } => self.begin_refresh(*request, *again),
             Record::Refreshed {
                 request,
+                turn,
                 usage,
                 failure,
-            } => self.take_refresh(sent_at(*request, at), usage.as_ref(), *failure),
-            Record::Spent { usage, turn, .. } => {
-                if turn.is_none() {
-                    self.carried.usage += *usage;
-                }
-                // If it goes on, it does so with this.
-                let failed = self.carried.failed.as_mut();
-                let failed = failed.filter(|failed| turn.is_none_or(|turn| turn == failed.id));
-                if let Some(failed) = failed {
-                    failed.usage += *usage;
+            } => {
+                self.take_refresh(*request, at, usage.as_ref(), *failure);
+                if let (Some(turn), Some(usage)) = (turn, usage) {
+                    self.spend(Some(*turn), *usage);
                 }
             }
+            Record::Spent { usage, turn, .. } => self.spend(*turn, *usage),
             Record::RequestFailed {
                 failure,
                 retry_at,
@@ -845,6 +867,11 @@ impl State {
     }
 
     fn accept(&mut self, prompt: &Prompt) {
+        if !prompt.delivery.is_note() {
+            let is_new = self.stretch.is_none() && self.history.is_empty();
+            let was_delegated = self.carried.is_delegated.unwrap_or(is_new);
+            self.carried.is_delegated = Some(was_delegated && !prompt.is_from_user());
+        }
         self.known.insert(
             prompt.id,
             KnownPrompt {
@@ -1081,6 +1108,11 @@ impl State {
 
     fn start_stretch(&mut self, at: Timestamp, stretch: &Stretch) {
         self.carried = stretch.carried.clone();
+        // That was about the last one.
+        self.carried.keeping = Keeping {
+            is_over: self.carried.keeping.is_over,
+            ..Keeping::default()
+        };
         let since = self.carried.since.take();
         // The model may have forgotten what others have told it, so they're asked again.
         self.fresh = Fresh {
@@ -1101,6 +1133,7 @@ impl State {
                 _ => Some(stretch.carried.model.clone()),
             },
             instructions: BTreeSet::new(),
+            short_cache: stretch.short_cache,
         });
         self.history = stretch.history.clone();
         self.against = stretch.against.clone();
@@ -1115,36 +1148,64 @@ impl State {
         }
     }
 
-    /// A model has said something to the request that was sent at this time.
-    fn take_answer(&mut self, sent: Timestamp) {
-        self.carried.asked = Some(sent);
-        self.carried.keeping.times = 0;
+    /// Something has cost this besides the requests of the turn. `None` is the running one, or else the last.
+    fn spend(&mut self, turn: Option<PromptId>, usage: Usage) {
+        let running = self.carried.turn.as_ref().map(|turn| turn.id);
+        if turn.is_none() || turn == running {
+            self.carried.usage += usage;
+        }
+        // If it goes on, it does so with this.
+        let failed = self.carried.failed.as_mut();
+        if let Some(failed) = failed.filter(|failed| turn.is_none_or(|turn| turn == failed.id)) {
+            failed.usage += usage;
+        }
+    }
+
+    /// A model has said something to this request, which has ended now.
+    fn take_answer(&mut self, request: RequestId, now: Timestamp) {
+        // While it was still talking, this may have been sent once more.
+        let sent = sent_at(request, now);
+        let last = self
+            .carried
+            .asked
+            .filter(|_| self.carried.keeping.again == Some(request));
+        self.carried.asked = Some(last.map_or(sent, |last| last.max(sent)));
+        self.carried.keeping.turn_to(request);
         self.answered = Some(Answered {
             messages: self.history.len(),
             asked: self.whom.len(),
+            request,
         });
+    }
+
+    /// A request goes out once more, and this is what it's called then.
+    fn begin_refresh(&mut self, request: RequestId, again: RequestId) {
+        let keeping = &mut self.carried.keeping;
+        keeping.turn_to(again);
+        keeping.times = keeping.times.saturating_add(1);
+        keeping.open = Some(request);
     }
 
     fn take_refresh(
         &mut self,
-        sent: Timestamp,
+        request: RequestId,
+        now: Timestamp,
         usage: Option<&Usage>,
         failure: Option<FailureKind>,
     ) {
-        // Without it, a fresh stretch has started since then, and no server knows that one.
-        if let (Some(asked), Some(_)) = (&mut self.carried.asked, usage) {
-            *asked = sent.max(*asked);
-        }
         let keeping = &mut self.carried.keeping;
-        keeping.times = match usage {
-            Some(usage) if usage.cache_read >= usage.input / 10 * 9 => keeping.times + 1,
+        // Otherwise, it's about an earlier request.
+        let is_last = keeping.open.take_if(|open| *open == request).is_some();
+        let has_found_it = |usage: &Usage| usage.cache_read >= usage.input / 10 * 9;
+        if is_last && !usage.is_some_and(has_found_it) {
             // Something is different from what we think. Better not pay for that again.
-            _ => u32::MAX,
-        };
-        keeping.is_over |= matches!(
-            failure,
-            Some(FailureKind::RateLimited | FailureKind::Rejected)
-        );
+            keeping.times = u32::MAX;
+        }
+        keeping.is_over |= failure == Some(FailureKind::Rejected);
+        // If nothing was answered yet, a fresh stretch may have started since then, and no server knows that one.
+        if usage.is_some() && (is_last || self.carried.asked.is_some()) {
+            self.carried.asked = self.carried.asked.max(Some(sent_at(request, now)));
+        }
     }
 
     fn take_reply(&mut self, reply: &AssistantMessage, calls: &[ExecutionId]) {
@@ -1436,6 +1497,7 @@ impl State {
                 "summary": head.summary,
                 "too_long": head.too_long,
                 "made_for": head.made_for,
+                "short_cache": head.short_cache,
             })),
             "history": self.history.iter().map(serde_json::to_string)
                 .collect::<Result<Vec<_>, _>>().unwrap_or_default(),
@@ -1454,7 +1516,7 @@ impl State {
 
 /// When a request was sent that was over at `end`. If somebody has set the clock back since then,
 /// that's all we know.
-fn sent_at(request: RequestId, end: Timestamp) -> Timestamp {
+pub(super) fn sent_at(request: RequestId, end: Timestamp) -> Timestamp {
     time_of(request.0).map_or(end, |sent| sent.min(end))
 }
 

@@ -24,7 +24,7 @@ use uuid::Uuid;
 use crate::{
     checks::{Checks, Client},
     disk::{Disk, SavedSession},
-    fakes::{self, Kinds, Model, Rng},
+    fakes::{self, Kinds, Model, Rng, Slow},
 };
 
 /// In milliseconds since the start.
@@ -75,6 +75,8 @@ pub struct World<D: Disk> {
     /// How often the host dies before or after it saves something, in percent.
     deaths: u64,
     model: Model,
+    /// Only agents and automations write something.
+    is_delegated: bool,
     wishes: Vec<Wish>,
     client: Client,
     /// These have used something after their end, because of a command in the background.
@@ -231,7 +233,11 @@ impl<D: Disk> World<D> {
         checks.after_break = model.kinds.are_known.then_some(after_break);
         checks.promises = model.kinds.promises();
         checks.model.clone_from(&first_model.model);
+        checks.has_short_cache = first_model.short_cache_minutes.is_some();
         let deaths = rng.pick(&[0, 1, 1]);
+        // Mostly, what takes its time was started by another agent.
+        let often = if model.kinds.slow.is_some() { 80 } else { 30 };
+        let is_delegated = model.kinds.are_known && rng.percent(often);
         let mut world = Self {
             rng,
             now: 0,
@@ -255,6 +261,7 @@ impl<D: Disk> World<D> {
             ways: HashMap::new(),
             deaths,
             model,
+            is_delegated,
             wishes: Vec::new(),
             client: Client::default(),
             paid_later: HashSet::new(),
@@ -274,8 +281,14 @@ impl<D: Disk> World<D> {
         let is_long = self.model.kinds.are_known;
         // In some of the others, there's time between the prompts.
         let is_quiet = self.rng.percent(40);
-        let end = if is_long || is_quiet { 300_000 } else { 60_000 };
-        for _ in 0..if is_long { 10 } else { 2 } + self.rng.below(7) {
+        let end = match is_long || is_quiet {
+            true if self.model.kinds.slow.is_some() => 4_000_000,
+            true => 300_000,
+            false => 60_000,
+        };
+        // An agent that waits for its tasks needs some peace.
+        let is_busy = is_long && self.model.kinds.slow != Some(Slow::Tasks);
+        for _ in 0..if is_busy { 10 } else { 2 } + self.rng.below(7) {
             let delivery = self.rng.pick(&[
                 Delivery::Queue,
                 Delivery::Queue,
@@ -429,6 +442,12 @@ impl<D: Disk> World<D> {
                 if life == self.life && self.host.is_some() {
                     match *input {
                         Input::Spent { call, usage, .. } => self.has_spent(call, usage, *input),
+                        Input::Refreshed { request, result } => {
+                            let agent = self.host.as_ref().unwrap().session.agent();
+                            let over = agent.earlier_turn_kept_by(request);
+                            let over = over.map(|(turn, _)| turn);
+                            self.pay_later(over, result.unwrap_or_default(), *input);
+                        }
                         input => _ = self.deliver(input),
                     }
                 }
@@ -480,6 +499,12 @@ impl<D: Disk> World<D> {
                 self.note(|| "it calms down".into());
                 self.calm = true;
                 self.model.calm = true;
+                if self.model.kinds.slow == Some(Slow::Tasks) {
+                    // Now it can wait for them in peace.
+                    for _ in 0..3 {
+                        self.wish(3_000_000, WishKind::Prompt(Delivery::Queue));
+                    }
+                }
                 // The real limit of the server stays, but nothing is close to it any more.
                 self.schedule(0, Happening::Nurse);
             }
@@ -933,7 +958,8 @@ impl<D: Disk> World<D> {
             Action::Refresh { id, request, until } => {
                 self.checks.keeps(id, &request, now);
                 let left = until.since(self.wall_clock());
-                assert!(left >= Duration::from_secs(60), "only {left:?} left");
+                let least = if request.short_cache { 10 } else { 60 };
+                assert!(left >= Duration::from_secs(least), "only {left:?} left");
                 let result = self.model.keep(&request);
                 let longest = self.rng.pick(&[100, 10_000]);
                 let time = self.rng.below(longest);
@@ -1031,9 +1057,11 @@ impl<D: Disk> World<D> {
                 self.stop_soon(call);
             }
             Action::Wake { at } => {
-                let time = at.since(self.wall_clock()).as_millis() as u64;
-                let input = Input::Wake;
-                self.report(time, life, input);
+                self.forget(|input| matches!(input, Input::Wake));
+                if let Some(at) = at {
+                    let time = at.since(self.wall_clock()).as_millis() as u64;
+                    self.report(time, life, Input::Wake);
+                }
             }
         }
     }
@@ -1045,6 +1073,11 @@ impl<D: Disk> World<D> {
         let last = self.client.turns.last().map(|turn| turn.head.id);
         let over = agent.earlier_turn_of(call);
         let over = over.or(last.filter(|_| agent.turn().is_none()));
+        self.pay_later(over, usage, input);
+    }
+
+    /// The turn that pays for this may be `over`.
+    fn pay_later(&mut self, over: Option<PromptId>, usage: Usage, input: Input) {
         self.paid_later.extend(over);
         if self.deliver(input).is_none() {
             return;
@@ -1058,15 +1091,20 @@ impl<D: Disk> World<D> {
 
     /// Nothing more comes of this request.
     fn cancel(&mut self, id: RequestId) {
+        self.forget(|input| match input {
+            Input::Reply { request, .. }
+            | Input::Picture { request, .. }
+            | Input::ReplyFailed { request, .. }
+            | Input::Refreshed { request, .. }
+            | Input::Advised { request, .. } => *request == id,
+            _ => false,
+        });
+    }
+
+    /// The host won't tell its agent any of these.
+    fn forget(&mut self, is_it: impl Fn(&Input) -> bool) {
         self.happenings.retain(|_, happening| match happening {
-            Happening::Report { input, .. } => match **input {
-                Input::Reply { request, .. }
-                | Input::Picture { request, .. }
-                | Input::ReplyFailed { request, .. }
-                | Input::Refreshed { request, .. }
-                | Input::Advised { request, .. } => request != id,
-                _ => true,
-            },
+            Happening::Report { input, .. } => !is_it(input),
             _ => true,
         });
         let left: HashSet<u64> = self.happenings.keys().copied().collect();
@@ -1337,17 +1375,18 @@ impl<D: Disk> World<D> {
                 let known = known.filter_map(|turn| turn.head.work).next();
                 let elsewhere = 0xbbbb_0000 + u128::from(self.rng.below(3));
                 let elsewhere = PromptId(Uuid::from_u128(elsewhere));
-                // An agent doesn't remember what has become of more than 20.
+                // An agent doesn't remember what has become of more than 20. So at some point, only the user says
+                // something.
                 let is_room = self.checks.works.others().count() < 12;
                 let (work, from_agent) = match self.rng.below(20) {
-                    _ if delivery == Delivery::Note => (None, false),
-                    0..8 if is_room => (Some(id), false),
+                    _ if delivery == Delivery::Note || !is_room => (None, false),
+                    0..8 => (Some(id), false),
                     8..11 => (known, true),
                     // An automation goes on with what has failed.
                     11..13 => (self.checks.works.newest_broken_off(), false),
                     // An agent of another session wants something here for an automation that isn't.
                     13..15 => (Some(elsewhere), true),
-                    _ => (None, self.rng.percent(30)),
+                    _ => (None, self.is_delegated || self.rng.percent(30)),
                 };
                 let goes_on = work.is_some_and(|work| work != id) && !from_agent;
                 let delivery = match goes_on {
@@ -1480,8 +1519,9 @@ impl<D: Disk> World<D> {
         } else if status == Status::Idle
             && let Some(call) = left
         {
-            // Most of it ends by itself.
-            if self.rng.percent(1) {
+            // Most of it ends by itself, and some of it takes its time.
+            let is_slow = self.model.kinds.slow == Some(Slow::Tasks);
+            if self.rng.below(if is_slow { 2_000 } else { 100 }) == 0 {
                 let why = Stopped::ByUser;
                 self.deliver(Input::StopBackground { call, why });
             }
@@ -1516,6 +1556,6 @@ fn brief_action(action: &Action) -> String {
         Action::Cancel { call } => format!("Cancel({call})"),
         Action::Detach { call } => format!("Detach({call})"),
         Action::EndBackground { call } => format!("EndBackground({call})"),
-        Action::Wake { at } => format!("Wake({})", at.0 as i64 - START as i64),
+        Action::Wake { at } => format!("Wake({:?})", at.map(|at| at.0 as i64 - START as i64)),
     }
 }

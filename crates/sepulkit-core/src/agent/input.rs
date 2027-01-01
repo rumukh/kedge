@@ -327,6 +327,9 @@ pub struct ModelChoice {
     /// See [`ModelInfo::cache_renews`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cache_renews: bool,
+    /// See [`ModelInfo::short_cache_minutes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_cache_minutes: Option<u32>,
 }
 
 impl ModelChoice {
@@ -343,6 +346,7 @@ impl ModelChoice {
             cache_minutes: info.cache_minutes,
             cache_minutes_from_start: info.cache_minutes_from_start,
             cache_renews: info.cache_renews,
+            short_cache_minutes: info.short_cache_minutes,
         }
     }
 
@@ -360,6 +364,7 @@ impl ModelChoice {
             cache_minutes: None,
             cache_minutes_from_start: None,
             cache_renews: false,
+            short_cache_minutes: None,
         }
     }
 

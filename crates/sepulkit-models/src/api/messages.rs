@@ -4,7 +4,7 @@ use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use sepulkit_core::{
     message::{AssistantMessage, Cost, NativeReply, StopReason, Usage},
-    model::{ModelError, ReplyEvent},
+    model::{ModelError, ModelRequest, ReplyEvent},
     tool::ToolSpec,
 };
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
@@ -139,7 +139,19 @@ struct CacheControl {
     /// Without it, the cache is gone after 5 minutes. People often need longer for their next
     /// prompt, and so do builds. Then everything has to be written again, which costs far more
     /// than the higher price of this.
-    ttl: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl: Option<&'static str>,
+}
+
+impl CacheControl {
+    /// All marks of a request are the same. A request for an hour can't use what was written for 5 minutes,
+    /// so with both of them in one, everything new would be paid twice.
+    fn of(request: &ModelRequest) -> Option<Self> {
+        (!request.once).then_some(Self {
+            r#type: "ephemeral",
+            ttl: (!request.short_cache).then_some("1h"),
+        })
+    }
 }
 
 impl<'a> Block<'a> {
@@ -150,15 +162,12 @@ impl<'a> Block<'a> {
         }
     }
 
-    fn mark(&mut self) {
+    fn mark(&mut self, mark: Option<CacheControl>) {
         if let Self::Text { cache_control, .. }
         | Self::Image { cache_control, .. }
         | Self::ToolResult { cache_control, .. } = self
         {
-            *cache_control = Some(CacheControl {
-                r#type: "ephemeral",
-                ttl: "1h",
-            });
+            *cache_control = mark;
         }
     }
 }
@@ -183,12 +192,13 @@ impl<'a> From<Piece<'a>> for Block<'a> {
 
 pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8>> {
     let request = input.request;
+    let mark = CacheControl::of(request);
     let mut messages = Vec::new();
     let mut new_effort = None;
     for entry in entries(input, &efforts) {
         match entry {
             Entry::NewEffort(change) => new_effort = Some(change),
-            Entry::EarlierRequest { .. } => mark_end(&mut messages),
+            Entry::EarlierRequest { .. } => mark_end(&mut messages, mark),
             Entry::User(pieces) => say(&mut messages, pieces.into_iter().map(Block::from)),
             Entry::Result {
                 id,
@@ -226,18 +236,14 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
             }
         }
     }
-    if !request.once {
-        mark_end(&mut messages);
-    }
+    mark_end(&mut messages, mark);
     change_effort(&mut messages, new_effort);
 
     let mut system = Vec::new();
     let (shared, own) = request.system_parts();
     if !shared.trim().is_empty() {
         let mut block = Block::text(shared);
-        if !request.once {
-            block.mark();
-        }
+        block.mark(mark);
         system.push(block);
     }
     if !own.is_empty() {
@@ -287,13 +293,13 @@ fn say<'a>(messages: &mut Vec<Turn<'a>>, blocks: impl IntoIterator<Item = Block<
 /// mark, the server looks back over about 20 blocks for something in its cache. So it finds the
 /// earlier one no matter how much came in between, also from other models. There may be four
 /// marks, and one is for the system prompt.
-fn mark_end(messages: &mut [Turn]) {
+fn mark_end(messages: &mut [Turn], mark: Option<CacheControl>) {
     let end = messages.iter_mut().rev().find_map(|turn| match turn {
         Turn::User { content } => content.last_mut(),
         _ => None,
     });
     if let Some(end) = end {
-        end.mark();
+        end.mark(mark);
     }
 }
 
