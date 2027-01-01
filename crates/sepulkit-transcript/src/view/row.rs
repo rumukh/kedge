@@ -13,7 +13,10 @@ use gpui_kit::{
     *,
 };
 use jiff::{Timestamp, tz::TimeZone};
-use sepulkit_link::extensions::{Place as Cell, PrivilegeKind};
+use sepulkit_link::{
+    changes,
+    extensions::{Place as Cell, PrivilegeKind},
+};
 
 use super::{
     Scope, Transcript,
@@ -749,6 +752,14 @@ impl RowView {
                 (Icon::Group, color)
             }
             What::Call(status) => (tool_icon(line.tool), self.status_color(status)),
+            What::Outcome { tone, is_known } => {
+                let color = if is_known {
+                    self.tone_color(tone)
+                } else {
+                    palette.active
+                };
+                (tool_icon(line.tool), color)
+            }
         };
         let note_color = match line.what {
             What::Call(Status::Failed)
@@ -756,6 +767,7 @@ impl RowView {
                 has_problem: true, ..
             } => palette.danger,
             What::Call(Status::Lost | Status::NeedsSignIn | Status::NotRun) => palette.warning,
+            What::Outcome { tone, .. } => self.tone_color(tone),
             _ => palette.muted,
         };
         let time = line.time.and_then(|time| match time {
@@ -781,29 +793,73 @@ impl RowView {
         };
         let beside = |text: &SharedString| width(text, &small, &[small.run(text.len())]);
         let has_room = || {
-            let enough = width(&text, &title, &runs).min(palette.space(ENOUGH_OF_A_TITLE));
+            // Of a path, the name of the file is enough. What stands for the rest is as wide as the slash.
+            let name = text.rfind(['/', '\\']).filter(|_| line.keeps_end);
+            let enough = match name.map(|start| SharedString::from(text[start..].to_owned())) {
+                Some(name) => {
+                    let code = self.look(Class::Code);
+                    width(&name, &code, &[code.run(name.len())])
+                }
+                None => width(&text, &title, &runs),
+            };
+            let enough = match line.keeps_words && !line.keeps_end {
+                // There's another place for the note.
+                true => enough,
+                false => enough.min(palette.space(ENOUGH_OF_A_TITLE)),
+            };
             let others = beside(&note) + time.as_ref().map_or(Pixels::ZERO, beside);
             enough + others + palette.space(AROUND_A_TITLE) <= self.inside()
         };
         // It says nothing bad then. So it goes first, because the title says what this is about.
-        let can_go = line.what == What::Call(Status::Done);
-        let has_note = !note.is_empty() && (!can_go || has_room());
+        let can_go = line.keeps_words || line.what == What::Call(Status::Done);
+        let is_beside = !note.is_empty() && (!can_go || has_room());
+        let is_below = !note.is_empty() && !is_beside && line.keeps_words;
+        let about = || {
+            sized(&small)
+                .debug_selector(|| "note".into())
+                .text_color(note_color)
+                .child(note.clone())
+        };
         let passage = Passage::new(text, runs, Place::new(&self.row, 0), &self.shared.texts);
-        let passage = self.marked(passage.in_one_line(title.clone()));
+        let wraps = line.keeps_words && line.code.is_none();
+        let passage = match line.keeps_end {
+            _ if wraps => passage,
+            true => passage.in_one_line_to_its_end(title.clone()),
+            false => passage.in_one_line(title.clone()),
+        };
+        let passage = self.marked(passage);
         let chevron = line.is_open.map(|is_open| {
             let icon = if is_open { Icon::Open } else { Icon::Closed };
             self.icon(icon, palette.muted.opacity(0.7))
         });
         let can_open = line.is_open.is_some();
+        let (size, space) = (palette.space(1.0), palette.space(0.5));
+        let first = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(space)
+            .child(self.icon(icon, color))
+            .child(
+                sized(&title)
+                    .min_w_0()
+                    .flex_shrink_1()
+                    .when(!wraps, |title| title.overflow_hidden().whitespace_nowrap())
+                    .child(passage),
+            )
+            .when(is_beside, |row| {
+                let most = if line.keeps_words { 1.0 } else { 0.5 };
+                row.child(about().flex_none().max_w(relative(most)).truncate())
+            })
+            .child(div().flex_1())
+            .children(time.map(|time| sized(&small).flex_none().child(time)))
+            .children(chevron);
         div()
             .id("line")
             .role(accesskit::Role::Button)
             .aria_label(format!("{} {}", line.title.text(), line.note))
             .when_some(line.is_open, |row, is_open| row.aria_expanded(is_open))
             .w_full()
-            .flex()
-            .items_center()
-            .gap(palette.space(0.5))
             .px(palette.space(0.35))
             .py(palette.space(0.12))
             .rounded(palette.radius)
@@ -814,27 +870,17 @@ impl RowView {
                     .hover(|style| style.bg(palette.hover))
                     .on_click(self.act(Spot::Toggle))
             })
-            .child(self.icon(icon, color))
-            .child(
-                sized(&title)
-                    .min_w_0()
-                    .flex_shrink_1()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(passage),
-            )
-            .when(has_note, |row| {
-                let place = sized(&small)
-                    .debug_selector(|| "note".into())
-                    .text_color(note_color)
-                    .flex_none()
-                    .max_w(relative(0.5))
-                    .truncate();
-                row.child(place.child(note))
-            })
-            .child(div().flex_1())
-            .children(time.map(|time| sized(&small).flex_none().child(time)))
-            .children(chevron)
+            .child(first)
+            .when(is_below, |row| row.child(about().pl(size + space)))
+    }
+
+    fn tone_color(&self, tone: changes::Tone) -> Hsla {
+        let palette = self.palette();
+        match tone {
+            changes::Tone::Failed => palette.danger,
+            changes::Tone::Warning => palette.warning,
+            changes::Tone::Quiet => palette.muted,
+        }
     }
 
     fn status_color(&self, status: Status) -> Hsla {

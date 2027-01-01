@@ -18,6 +18,7 @@ use crate::{
     code,
     contents::{Content, Contents, Read},
     diff::{self, Maker},
+    document::{self, Line},
     drawings::Subject,
     gallery::{self, Gallery, Image, Source},
     link::Target,
@@ -25,10 +26,12 @@ use crate::{
     safe, sentence, words,
 };
 
+pub(crate) mod files;
 mod input;
 mod privileges;
 
-use input::Arguments;
+use files::File;
+use input::{Arguments, Edit};
 use privileges::Privileges;
 
 /// An output with more lines than this is folded.
@@ -179,6 +182,12 @@ pub enum Section {
     Place,
     Input,
     Diff,
+    /// One of several files that were changed: its line, and what's different in there.
+    File(u32),
+    /// A line in the list of what has come of a turn, and what's behind that.
+    Entry(u32),
+    /// The same in the list of everything that has changed in the session.
+    EntryOfSession(u32),
     Start,
     Fold,
     End,
@@ -197,7 +206,8 @@ pub enum Known {
     Hidden,
 }
 
-pub type Details = Vec<(Section, u32, Detail)>;
+/// Mostly [`Detail`]s. A part that has a line of its own begins with that.
+pub type Details = Vec<(Section, u32, document::Content)>;
 
 impl Call {
     pub fn new(state: &ToolCallState) -> Self {
@@ -269,6 +279,13 @@ impl Call {
                 Some("Create") => "The agent wants to create a file".into(),
                 Some("Replace") => "The agent wants to replace a file".into(),
                 _ if name(&self.state) == "write" => "The agent wants to write a file".into(),
+                // The host says `Edit a.rs and 2 more files`.
+                _ if [" more file", " more files"]
+                    .iter()
+                    .any(|end| self.title.ends_with(end)) =>
+                {
+                    "The agent wants to change several files".into()
+                }
                 _ => "The agent wants to change a file".into(),
             },
             Tool::Read => "The agent wants to read a file".into(),
@@ -534,22 +551,36 @@ impl Call {
         }
         let details = self.details(contents);
         let arguments = self.arguments(contents);
-        let file = arguments.text("path").filter(|_| self.tool.has_file());
+        // The arguments have the path as the model has written it.
+        let real = details.get("path").and_then(Value::as_str);
+        let file = real.or_else(|| arguments.text("path"));
+        let file = file.filter(|_| self.tool.has_file());
         let language = file.and_then(Language::of_file);
         if let Some(path) = file {
-            // The arguments have the path as the model has written it.
-            let real = details.get("path").and_then(Value::as_str);
-            let line = arguments.number("offset");
-            let caption = open_file(real.unwrap_or(path), line);
+            let caption = open_file(path, arguments.number("offset"));
             body.add(Section::Place, Detail::Caption(caption));
         }
         let diff = details.get("diff").and_then(Value::as_str);
+        let files = details.get("files").and_then(Value::as_array);
+        let files: Vec<File> = files.into_iter().flatten().filter_map(File::read).collect();
+        for (number, file) in files.iter().enumerate() {
+            let section = Section::File(number as u32);
+            let is_open = is_open(section);
+            body.add_line(section, file.line(is_open));
+            if is_open {
+                body.add_diff(section, file.difference());
+            }
+        }
         match diff {
             Some(diff) => body.add_diff(Section::Diff, diff::read(diff, Maker::Unknown, language)),
-            None => self.show_input(&arguments, language, Some(&details), &mut body),
+            None if files.is_empty() => {
+                self.show_input(&arguments, language, Some(&details), &mut body);
+            }
+            None => {}
         }
-        // Otherwise, it would only say again that the file has changed.
-        if diff.is_none() || self.status != Status::Done {
+        // Otherwise, it would only say again that the files have changed.
+        let has_changed = diff.is_some() || !files.is_empty();
+        if !has_changed || self.status != Status::Done {
             let language = language.filter(|_| self.tool == Tool::Read);
             let is_unfolded = is_open(Section::Fold);
             self.show_output(contents, &details, language, is_unfolded, &mut body);
@@ -645,17 +676,28 @@ impl Call {
         }
         if self.tool == Tool::Edit {
             if let (Some(old), Some(new)) = (text("old_text"), text("new_text")) {
-                match old == new {
-                    true => body.add(
-                        Section::Input,
-                        note("The old and the new text are the same."),
-                    ),
-                    false => body.add_diff(Section::Diff, diff::between(old, new, language)),
-                }
+                body.add_edit(old, new, language);
                 shown.extend(["old_text", "new_text"]);
             } else if let Some(content) = text("content") {
                 body.add_code(Role::File, &safe::code(content), language);
                 shown.push("content");
+            } else if let Some(edits) = values.get("changes").and_then(Edit::read_all) {
+                let mut before = None;
+                for edit in edits {
+                    if before != Some(edit.path) {
+                        body.add(Section::Place, Detail::Caption(open_file(edit.path, None)));
+                        before = Some(edit.path);
+                    }
+                    if edit.is_everywhere {
+                        body.add(
+                            Section::Input,
+                            note("Everywhere in this file, but only as a whole word:"),
+                        );
+                    }
+                    let language = details.and_then(|_| Language::of_file(edit.path));
+                    body.add_edit(edit.old, edit.new, language);
+                }
+                shown.push("changes");
             }
         }
         body.add_values(values.iter().filter(|(name, _)| !shown.contains(&&***name)));
@@ -695,19 +737,10 @@ impl Call {
                         others.push(note(&describe(kind, size)));
                         continue;
                     }
-                    match contents.get(&part.uri, part.nonce.as_deref(), part.size_hint) {
-                        Content::Coming => others.push(note(LOADING)),
-                        Content::Text(start, None) => add(&self.without_addresses(start)),
-                        Content::Text(start, Some((missing, end))) => {
-                            let (start, end) =
-                                (self.without_addresses(start), self.without_addresses(end));
-                            let size = words::size(*missing);
-                            add(&format!("{start}\n[{size} aren't shown here]\n{end}"));
-                        }
-                        Content::Other(what) => others.push(note(what)),
-                        Content::Failed(why) => {
-                            others.push(problem(&format!("The output couldn't be loaded: {why}")));
-                        }
+                    let content = contents.get(&part.uri, part.nonce.as_deref(), part.size_hint);
+                    match loaded(content, "The output") {
+                        Ok(text) => add(&self.without_addresses(&text)),
+                        Err(instead) => others.push(*instead),
                     }
                 }
                 ToolResultContent::EmbeddedResource(part) => {
@@ -774,9 +807,17 @@ struct Body {
 
 impl Body {
     fn add(&mut self, section: Section, detail: Detail) {
+        self.add_row(section, document::Content::Detail(detail));
+    }
+
+    fn add_line(&mut self, section: Section, line: Line) {
+        self.add_row(section, document::Content::Line(line));
+    }
+
+    fn add_row(&mut self, section: Section, content: document::Content) {
         let same = self.rows.iter().rev().find(|(it, ..)| *it == section);
         let number = same.map_or(0, |(_, number, _)| number + 1);
-        self.rows.push((section, number, detail));
+        self.rows.push((section, number, content));
     }
 
     /// The text is safe already.
@@ -804,6 +845,17 @@ impl Body {
                 is_last: is_last && index == last,
             };
             self.add(section, code);
+        }
+    }
+
+    /// What a model wants to change.
+    fn add_edit(&mut self, old: &str, new: &str, language: Option<Language>) {
+        match old == new {
+            true => self.add(
+                Section::Input,
+                note("The old and the new text are the same."),
+            ),
+            false => self.add_diff(Section::Diff, diff::between(old, new, language)),
         }
     }
 
@@ -888,6 +940,20 @@ impl Body {
     }
 }
 
+/// The text of something that was loaded, or what there's to say instead. `what` is its name.
+pub(crate) fn loaded<'a>(content: &'a Content, what: &str) -> Result<Cow<'a, str>, Box<Detail>> {
+    match content {
+        Content::Coming => Err(note(LOADING).into()),
+        Content::Text(text, None) => Ok(Cow::Borrowed(text)),
+        Content::Text(start, Some((missing, end))) => {
+            let size = words::size(*missing);
+            Ok(format!("{start}\n[{size} aren't shown here]\n{end}").into())
+        }
+        Content::Other(kind) => Err(note(kind).into()),
+        Content::Failed(why) => Err(problem(&format!("{what} couldn't be loaded: {why}")).into()),
+    }
+}
+
 /// The output of something that isn't a call.
 pub(crate) fn output(text: &str, is_open: impl Fn(Section) -> bool) -> Details {
     let mut body = Body::default();
@@ -913,7 +979,7 @@ fn nth_line(text: &str, number: usize) -> usize {
     ends.take(number).last().unwrap_or_default()
 }
 
-fn note(text: &str) -> Detail {
+pub(crate) fn note(text: &str) -> Detail {
     Detail::Note(Rich::literal(&safe::message(text)))
 }
 

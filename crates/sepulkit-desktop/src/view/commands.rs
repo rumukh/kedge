@@ -274,7 +274,7 @@ pub const HINTS: &[Hint] = &[
     hint(
         "Go to the next button or link",
         "In the conversation",
-        "Tab",
+        "Tab, or Shift+Tab from the end",
     ),
     hint("Press it", "In the conversation", "Enter"),
     hint("Copy what's selected", "In the conversation", "Ctrl+C"),

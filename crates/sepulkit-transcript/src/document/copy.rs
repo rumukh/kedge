@@ -66,7 +66,9 @@ impl Copy {
             item: None,
             drawn: Vec::new(),
         };
-        let items = items.iter().filter(|item| !item.is_invisible());
+        // What has come of a turn only counts what's in the turn already.
+        let is_worth_it = |item: &&Item| !item.is_invisible() && item.outcome().is_none();
+        let items = items.iter().filter(is_worth_it);
         let items = items.map(|item| {
             let drawn: Vec<Row> = item.drawn().cloned().collect();
             Piece {
@@ -107,6 +109,7 @@ impl Piece {
             contents,
             drawings: &Drawings::off(),
             failure: None,
+            is_last: false,
             device: None,
             is_view_only: true,
             offers_all: false,
@@ -233,8 +236,8 @@ impl Document {
             Place::Detail(Section::Start | Section::End, _) => {
                 covers.push(with(Place::Detail(Section::Fold, 0)));
             }
-            Place::Detail(Section::Code, _) => {
-                covers.push(with(Place::Detail(Section::Code, 0)));
+            Place::Detail(section @ (Section::Code | Section::File(_)), _) => {
+                covers.push(with(Place::Detail(section, 0)));
             }
             Place::Prompt(_) => covers.push(prompt::key(key.turn, 0)),
             // It can be in the middle of some code that an extension has drawn.

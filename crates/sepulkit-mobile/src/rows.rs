@@ -9,6 +9,7 @@ use std::ops::Range;
 use jiff::Timestamp;
 use sepulkit_desktop::key::HostId;
 use sepulkit_highlight::Kind;
+use sepulkit_link::changes;
 use sepulkit_transcript::{
     call::{self, Detail},
     diff::{self, Change},
@@ -144,8 +145,14 @@ pub enum Content {
         title: Text,
         /// The rest of the title, from this place on, is code.
         code: Option<u32>,
-        /// Why it isn't just done.
+        /// If there's no room for all of it, it loses its beginning. The name of a file is at the end of its path.
+        #[serde(default, skip_serializing_if = "is_false")]
+        keeps_end: bool,
+        /// Why it isn't just done, or what else there's to say.
         note: String,
+        /// Nobody may miss what it says, so all of its words have to be there, except for code.
+        #[serde(default, skip_serializing_if = "is_false")]
+        keeps_words: bool,
         /// In milliseconds.
         took: Option<i64>,
         since: Option<i64>,
@@ -735,21 +742,36 @@ fn from_line(line: &document::Line) -> Content {
                 has_problem,
             },
             What::Call(status) => Doing::Call {
-                tool: match line.tool {
-                    call::Tool::Command => Tool::Command,
-                    call::Tool::Edit => Tool::Edit,
-                    call::Tool::Read => Tool::Read,
-                    call::Tool::Other => Tool::Other,
-                },
+                tool: from_tool(line.tool),
                 status: from_status(status),
+            },
+            What::Outcome { tone, is_known } => Doing::Call {
+                tool: from_tool(line.tool),
+                status: match tone {
+                    _ if !is_known => Status::Active,
+                    changes::Tone::Failed => Status::Failed,
+                    changes::Tone::Warning => Status::Unclear,
+                    changes::Tone::Quiet => Status::Done,
+                },
             },
         },
         title,
         code,
+        keeps_end: line.keeps_end,
         note: line.note.clone(),
+        keeps_words: line.keeps_words,
         took,
         since,
         is_open: line.is_open,
+    }
+}
+
+fn from_tool(tool: call::Tool) -> Tool {
+    match tool {
+        call::Tool::Command => Tool::Command,
+        call::Tool::Edit => Tool::Edit,
+        call::Tool::Read => Tool::Read,
+        call::Tool::Other => Tool::Other,
     }
 }
 

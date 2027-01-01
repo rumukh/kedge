@@ -19,7 +19,7 @@ use sepulkit_transcript::{
 };
 use serde_json::{Value, json};
 
-use crate::sample::Chat;
+use crate::sample::{Chat, outcome};
 
 #[path = "scenes/panels.rs"]
 mod panels;
@@ -34,7 +34,7 @@ struct Scene {
     open: &'static [&'static str],
 }
 
-const SCENES: [Scene; 7] = [
+const SCENES: [Scene; 10] = [
     Scene {
         name: "reply",
         title: "Why the cache is slow",
@@ -46,6 +46,24 @@ const SCENES: [Scene; 7] = [
         title: "Make the cache faster",
         fill: work,
         open: &["--all-targets", "src/cache.rs"],
+    },
+    Scene {
+        name: "edits",
+        title: "Another name for the index",
+        fill: edits,
+        open: &["and 2 more files", "attachments.rs"],
+    },
+    Scene {
+        name: "outcome",
+        title: "Drafts survive a crash",
+        fill: outcome::drafts,
+        open: &["4 files changed", "store.rs"],
+    },
+    Scene {
+        name: "outcomes",
+        title: "All kinds of lines",
+        fill: outcome::all_kinds,
+        open: &[],
     },
     Scene {
         name: "question",
@@ -117,6 +135,11 @@ fn draw(scene: &Scene) -> [Show; 2] {
     for title in scene.open {
         for key in with_title(&document, title) {
             document.toggle(key);
+            for read in document.take_wanted() {
+                if let Some(content) = outcome::content(&read.uri) {
+                    document.loaded(&read, Ok(content));
+                }
+            }
         }
     }
     let host: HostId = serde_json::from_value(json!("3k9q-example")).unwrap();
@@ -149,6 +172,7 @@ fn draw(scene: &Scene) -> [Show; 2] {
             is_new: true,
             changes,
             place: None,
+            opened: None,
         },
     ]
 }
@@ -228,6 +252,32 @@ fn work(chat: &mut Chat) {
     let title = "Run cargo test --package cache a_damaged_index";
     chat.run(&id, title, command);
     chat.activity(Some("Running cargo test --package cache a_damaged_index"));
+}
+
+/// One call has changed several files.
+fn edits(chat: &mut Chat) {
+    chat.prompt("`Index` isn't a good name for it. Please find a better one.");
+    let diff = "@@ -12,3 +12,3 @@\n /// Which files there are.\n-pub struct Index {\n+pub struct Listing {\n     \
+                files: Vec<File>,\n";
+    chat.edit_all(&[
+        ("src/index.rs", diff, 14, 14),
+        (
+            "crates/desktop/src/view/pane/composer/attachments.rs",
+            diff,
+            2,
+            2,
+        ),
+        ("tests/cache.rs", diff, 9, 6),
+    ]);
+    chat.command(
+        "cargo test --package cache",
+        "test result: ok. 3 passed; 0 failed",
+        0,
+        7_800,
+    );
+    chat.say("It's called `Listing` now, in all three files.");
+    chat.usage(210_000_000);
+    chat.end(26_000);
 }
 
 fn question(chat: &mut Chat) {

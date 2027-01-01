@@ -12,6 +12,7 @@ use super::{
     Around, Models, Sent, Wish,
     copy::Copy,
     item::{self, About, Context, Item, Kind, Opened},
+    outcome::Outcome,
     prompt,
     row::{Content, End, Footer, Frame, Gap, Key, Line, Place, Row, Time, What, Working},
 };
@@ -90,6 +91,8 @@ pub struct Turn {
     /// The user wants to stop it.
     stop: Option<Sent>,
     failures: usize,
+    /// Which item says what has come of it.
+    outcome: Option<usize>,
     pub items: Vec<Item>,
     next_part: u32,
     /// The parts before this one are at the same place as in the last layout.
@@ -101,6 +104,8 @@ pub struct Turn {
     end: Option<Row>,
     /// Nothing has changed since a search got a [`Copy`] of it.
     pub is_copied: bool,
+    /// It has to be laid out again.
+    pub is_stale: bool,
 }
 
 /// Rows that were made together: those of one part, or of several steps in a row.
@@ -135,6 +140,7 @@ impl Turn {
             usage: None,
             stop: None,
             failures: 0,
+            outcome: None,
             items: Vec::new(),
             next_part: 0,
             moved: 0,
@@ -142,6 +148,7 @@ impl Turn {
             chunks: Vec::new(),
             end: None,
             is_copied: false,
+            is_stale: true,
         }
     }
 
@@ -172,14 +179,14 @@ impl Turn {
         let has_moved = was_last != is_last;
         if seen.is_some() && seen == self.seen {
             if has_moved {
-                self.forget_failures();
+                self.forget_ends();
             }
-            return has_moved;
+            return self.look_again(view) || has_moved;
         }
         let is_live = view.end.is_none();
         let mut has_changed = has_moved || seen != self.seen;
         if has_changed {
-            self.forget_failures();
+            self.forget_ends();
         }
         self.seen = seen;
         if view.usage != self.usage.as_ref() {
@@ -194,7 +201,22 @@ impl Turn {
             self.stop = None;
         }
         self.failures = failures;
+        // If it has gone on after a failure, it can have several. Then only the last one counts.
+        self.outcome = self.items.iter().rposition(|item| item.outcome().is_some());
+        for item in &mut self.items[..self.outcome.unwrap_or_default()] {
+            has_changed |= item.set_outdated(true);
+        }
         has_changed || items.has_changed
+    }
+
+    /// Whoever comes back later gets to know what Sepulkit was still looking for when the turn was over.
+    /// Returns whether that's so.
+    fn look_again(&mut self, view: &View) -> bool {
+        let index = self.outcome.filter(|index| {
+            let outcome = self.items[*index].outcome();
+            outcome.is_some_and(|outcome| outcome.summary.is_looking)
+        });
+        index.is_some_and(|index| self.items[index].update(&view.parts[index], false))
     }
 
     /// What the user can decide has to be made again. Returns whether there can be anything.
@@ -208,10 +230,22 @@ impl Turn {
         self.is_last
     }
 
-    /// How it can go on after a failure depends on the turn.
-    fn forget_failures(&mut self) {
-        let failures = self.items.iter_mut().filter(|item| item.is_failure());
-        failures.for_each(Item::forget);
+    /// How it can go on after a failure depends on the turn, and so do the words for what has come of it.
+    fn forget_ends(&mut self) {
+        let is_end = |item: &&mut Item| item.is_failure() || item.outcome().is_some();
+        self.items.iter_mut().filter(is_end).for_each(Item::forget);
+    }
+
+    /// What has come of it, if it says that.
+    pub fn outcome(&self) -> Option<&Outcome> {
+        self.items.get(self.outcome?)?.outcome()
+    }
+
+    /// Whether a later turn says what has come of this one, too.
+    pub fn set_outdated(&mut self, is_outdated: bool) {
+        if let Some(outcome) = self.outcome {
+            self.is_stale |= self.items[outcome].set_outdated(is_outdated);
+        }
     }
 
     /// The first call that waits for an answer.
@@ -314,6 +348,7 @@ impl Turn {
             contents: &mut around.contents,
             drawings: &around.drawings,
             failure: self.failure().map(|item| item.part),
+            is_last: self.is_last,
             device: around.device.as_deref(),
             is_view_only: around.is_view_only,
             offers_all: around.offers_all,
@@ -456,7 +491,8 @@ impl Turn {
     }
 
     fn footer(&self, seen: &Seen, models: &Models) -> Option<Content> {
-        let last_note = self.items.last().and_then(|item| match &item.kind {
+        let last = self.items.iter().rfind(|item| item.outcome().is_none());
+        let last_note = last.and_then(|item| match &item.kind {
             Kind::Note(_, about) => Some(*about),
             _ => None,
         });
@@ -551,6 +587,10 @@ impl Rows {
 /// The space between two parts of a turn.
 fn gap(before: &Row, row: &Row) -> Gap {
     match (&*before.content, &*row.content) {
+        // What has come of all steps isn't one more of them.
+        (Content::Line(_), Content::Line(line)) if row.level == 0 && line.is_outcome() => {
+            Gap::Medium
+        }
         (Content::Line(_), Content::Line(_)) => Gap::Tiny,
         // They're about the line above them.
         (Content::Line(_), Content::Images(_)) => Gap::Small,
@@ -626,7 +666,9 @@ fn group(items: &[Item], is_last: bool) -> Option<Line> {
         tool: Tool::Other,
         title: Rich::title(&title),
         code: None,
+        keeps_end: false,
         note,
+        keeps_words: false,
         time: (!is_live && took > 0).then_some(Time::Took(took)),
         is_open: Some(false),
     })

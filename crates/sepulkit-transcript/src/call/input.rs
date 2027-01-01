@@ -90,6 +90,41 @@ impl Arguments {
     }
 }
 
+/// One of several changes that a model wants to make at once.
+pub struct Edit<'a> {
+    pub path: &'a str,
+    pub old: &'a str,
+    pub new: &'a str,
+    /// It's about every place in the file where the old text is.
+    pub is_everywhere: bool,
+}
+
+impl<'a> Edit<'a> {
+    /// All of them, or nothing if there's anything in there that isn't known. Then somebody has to show it as it
+    /// is, or the user would allow something that they haven't seen.
+    pub fn read_all(changes: &'a Value) -> Option<Vec<Self>> {
+        let changes = changes.as_array().filter(|changes| !changes.is_empty())?;
+        changes.iter().map(Self::read).collect()
+    }
+
+    fn read(change: &'a Value) -> Option<Self> {
+        let values = change.as_object()?;
+        let text = |name: &str| values.get(name)?.as_str();
+        let known = ["path", "old_text", "new_text", "all"];
+        let is_everywhere = match values.get("all") {
+            None => false,
+            Some(all) => all.as_bool()?,
+        };
+        let is_known = values.keys().all(|name| known.contains(&&**name));
+        is_known.then_some(Self {
+            path: text("path")?,
+            old: text("old_text")?,
+            new: text("new_text")?,
+            is_everywhere,
+        })
+    }
+}
+
 fn add_object<'a>(values: &'a Map<String, Value>, texts: &mut Vec<&'a str>) {
     for (name, value) in values {
         texts.push(name);

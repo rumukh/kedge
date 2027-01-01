@@ -587,10 +587,16 @@ private fun Line(line: Content.Line, toggle: () -> Unit) {
                         addStyle(look.mono.toSpanStyle(), code, text.length)
                     }
                 }
-            Text(title, style = style, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            val most = if (line.keepsWords) Int.MAX_VALUE else 2
+            if (line.keepsEnd) {
+                Text(title, style = style, maxLines = 1, overflow = TextOverflow.StartEllipsis)
+            } else {
+                val lines = if (line.code == null) most else 2
+                Text(title, style = style, maxLines = lines, overflow = TextOverflow.Ellipsis)
+            }
             if (line.note.isNotEmpty()) {
                 val small = look.small.copy(color = noteColor)
-                Text(line.note, style = small, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(line.note, style = small, maxLines = most, overflow = TextOverflow.Ellipsis)
             }
         }
         // Less than a tenth of a second is as good as no time at all.

@@ -15,13 +15,14 @@ use sepulkit_link::extension::{self, ImageInText, NoteExtra, StretchReason};
 use super::{
     Sent, Wish,
     drawing::{self, Drawable, HEAD, count_pieces, first_to_show},
+    outcome::Outcome,
     row::{
         Choice, Content, Drawn, Failure, Frame, Gap, Key, Line, Note, Place, Question, Row, Time,
         Tone, Way, What,
     },
 };
 use crate::{
-    call::{self, Call, Detail, Details, Tool},
+    call::{self, Call, Detail, Details, Section, Tool},
     contents::Contents,
     drawings::{Drawings, Shown, Subject},
     gallery::{self, Gallery, Image},
@@ -44,6 +45,8 @@ pub struct Context<'a> {
     pub drawings: &'a Drawings,
     /// The part whose failure has ended the turn, if nothing has come after that.
     pub failure: Option<u32>,
+    /// No turn has come after this one.
+    pub is_last: bool,
     pub device: Option<&'a str>,
     pub is_view_only: bool,
     pub offers_all: bool,
@@ -121,6 +124,11 @@ pub enum Kind {
         text: Rich,
         needs_sign_in: bool,
         can_resume: bool,
+    },
+    Outcome {
+        outcome: Outcome,
+        /// A later turn says the same and more.
+        is_outdated: bool,
     },
 }
 
@@ -424,7 +432,8 @@ impl Item {
         is_news
     }
 
-    fn update(&mut self, part: &ResponsePart, can_grow: bool) -> bool {
+    /// Returns whether something is different.
+    pub fn update(&mut self, part: &ResponsePart, can_grow: bool) -> bool {
         let first = match (&mut self.kind, part) {
             (Kind::Text(text), ResponsePart::Markdown(part)) => {
                 text.update(&part.content, !can_grow)
@@ -479,6 +488,26 @@ impl Item {
         matches!(self.kind, Kind::Failure { .. })
     }
 
+    pub fn outcome(&self) -> Option<&Outcome> {
+        match &self.kind {
+            Kind::Outcome { outcome, .. } => Some(outcome),
+            _ => None,
+        }
+    }
+
+    /// See [`Kind::Outcome`]. Returns whether something is different.
+    pub fn set_outdated(&mut self, is_now: bool) -> bool {
+        let Kind::Outcome { is_outdated, .. } = &mut self.kind else {
+            return false;
+        };
+        let is_new = *is_outdated != is_now;
+        if is_new {
+            *is_outdated = is_now;
+            self.forget();
+        }
+        is_new
+    }
+
     /// Whether the user can decide something about it, now or as soon as they may.
     pub fn needs_decision(&self) -> bool {
         self.is_failure() || matches!(&self.kind, Kind::Call(call) if call.asks())
@@ -491,6 +520,7 @@ impl Item {
             Kind::Thought(thought) => thought.is_invisible(),
             Kind::Note(_, about) => matches!(about, About::Steering | About::News),
             Kind::Image { is_in_text, .. } => *is_in_text,
+            Kind::Outcome { is_outdated, .. } => *is_outdated,
             Kind::Call(_) | Kind::Ended { .. } | Kind::Failure { .. } => false,
         }
     }
@@ -581,9 +611,7 @@ impl Item {
                     reason: Rich::sentence(&call.reason()),
                 });
                 let mut rows = vec![row(Place::Question, Gap::Medium, 0, head)];
-                rows.extend(detail_rows(details, |place, gap, detail| {
-                    row(place, gap, 0, Content::Detail(detail))
-                }));
+                rows.extend(detail_rows(details, 0, row));
                 let choice = Content::Choice(Choice {
                     turn: context.turn_id.to_owned(),
                     call: id,
@@ -610,7 +638,9 @@ impl Item {
                     tool: call.tool,
                     title: Rich::title(&call.title),
                     code: call.code,
+                    keeps_end: false,
                     note: call.note.clone(),
+                    keeps_words: false,
                     time: call.time(),
                     is_open: Some(is_open || view.is_some()),
                 });
@@ -621,9 +651,7 @@ impl Item {
                         context.open.contains(&key)
                     };
                     let details = call.body(context.contents, is_open);
-                    rows.extend(detail_rows(details, |place, gap, detail| {
-                        row(place, gap, 1, Content::Detail(detail))
-                    }));
+                    rows.extend(detail_rows(details, 1, row));
                 }
                 if let Some(gallery) = &call.images
                     && (is_open || !self.is_grouped)
@@ -677,7 +705,9 @@ impl Item {
                     tool: Tool::Command,
                     title: Rich::title(title),
                     code: *code,
+                    keeps_end: false,
                     note: String::new(),
+                    keeps_words: false,
                     time: None,
                     is_open: Some(is_open),
                 });
@@ -688,9 +718,7 @@ impl Item {
                         context.open.contains(&key)
                     };
                     let details = call::output(output, is_open);
-                    rows.extend(detail_rows(details, |place, gap, detail| {
-                        row(place, gap, 1, Content::Detail(detail))
-                    }));
+                    rows.extend(detail_rows(details, 1, row));
                 }
                 rows
             }
@@ -723,6 +751,17 @@ impl Item {
                     problem,
                 });
                 vec![row(Place::Line, Gap::Medium, 0, failure)]
+            }
+            Kind::Outcome {
+                is_outdated: true, ..
+            } => Vec::new(),
+            Kind::Outcome { outcome, .. } => {
+                let open = context.open;
+                let is_open = |place| open.contains(&self.key(turn, place));
+                let made = outcome.rows(context.contents, &is_open, context.is_last);
+                made.into_iter()
+                    .map(|(place, gap, level, content)| row(place, gap, level, content))
+                    .collect()
             }
         }
     }
@@ -840,6 +879,12 @@ impl Kind {
             ResponsePart::ToolCall(part) => Self::Call(Arc::new(Call::new(&part.tool_call))),
             ResponsePart::SystemNotification(part) => {
                 let extra = extension::from_meta(part.meta.as_ref()).unwrap_or(NoteExtra::Other);
+                if let NoteExtra::Changes(summary) = extra {
+                    return Self::Outcome {
+                        outcome: Outcome { summary },
+                        is_outdated: false,
+                    };
+                }
                 let tone = match extra {
                     // The model lacks something that the user may count on.
                     NoteExtra::FreshStretch {
@@ -957,6 +1002,13 @@ impl Kind {
                 needs_sign_in: *needs_sign_in,
                 can_resume: *can_resume,
             },
+            Self::Outcome {
+                outcome,
+                is_outdated,
+            } => Self::Outcome {
+                outcome: outcome.clone(),
+                is_outdated: *is_outdated,
+            },
         }
     }
 
@@ -986,6 +1038,10 @@ impl Kind {
             ) => text == other && needs_sign_in == needs && can_resume == can,
             // The text before it says where it is.
             (Self::Image { image, .. }, Self::Image { image: other, .. }) => image == other,
+            // The turns after it say whether it's outdated.
+            (Self::Outcome { outcome, .. }, Self::Outcome { outcome: other, .. }) => {
+                outcome == other
+            }
             _ => false,
         }
     }
@@ -1022,7 +1078,9 @@ impl Thought {
             tool: Tool::Other,
             title: Rich::title(&title),
             code: None,
+            keeps_end: false,
             note: String::new(),
+            keeps_words: false,
             time: self.since.filter(|_| !self.is_over).map(Time::Since),
             is_open: (!self.text.blocks().is_empty()).then_some(is_open),
         }
@@ -1049,11 +1107,20 @@ pub(crate) fn block_gap(block: &markdown::Block) -> Gap {
     }
 }
 
-fn detail_rows(details: Details, row: impl Fn(Place, Gap, Detail) -> Row) -> Vec<Row> {
+fn detail_rows(
+    details: Details,
+    level: u8,
+    row: impl Fn(Place, Gap, u8, Content) -> Row,
+) -> Vec<Row> {
     let mut rows = Vec::with_capacity(details.len());
     let (mut was_want, mut was_means) = (false, false);
-    for (section, number, detail) in details {
-        let gap = match &detail {
+    for (section, number, content) in details {
+        let place = Place::Detail(section, number);
+        let Content::Detail(detail) = &content else {
+            rows.push(row(place, Gap::Tiny, level, content));
+            continue;
+        };
+        let gap = match detail {
             Detail::Code { is_first, .. } | Detail::Diff { is_first, .. } if *is_first => {
                 Gap::Small
             }
@@ -1071,13 +1138,15 @@ fn detail_rows(details: Details, row: impl Fn(Place, Gap, Detail) -> Row) -> Vec
             | Detail::Quote(_)
             | Detail::Means(_) => Gap::Small,
         };
-        was_means = matches!(&detail, Detail::Means(_));
-        was_want = match &detail {
+        was_means = matches!(detail, Detail::Means(_));
+        was_want = match detail {
             Detail::Want(..) | Detail::Change(_) | Detail::Toggle { .. } => true,
             Detail::Quote(_) => was_want,
             _ => false,
         };
-        rows.push(row(Place::Detail(section, number), gap, detail));
+        // It belongs to the line of its file.
+        let is_below = matches!(section, Section::File(_));
+        rows.push(row(place, gap, level + u8::from(is_below), content));
     }
     rows
 }

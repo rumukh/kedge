@@ -397,12 +397,13 @@ pub fn was_steered(turn: &Turn) -> bool {
     last_note(&turn.response_parts) == Some(NoteExtra::Steered)
 }
 
-/// What a turn ends with, if that's a note.
+/// What a turn ends with, if that's a note. What has come of it doesn't count.
 fn last_note(parts: &[ResponsePart]) -> Option<NoteExtra> {
-    match parts.last()? {
+    let mut notes = parts.iter().rev().map(|part| match part {
         ResponsePart::SystemNotification(note) => extension::from_meta(note.meta.as_ref()),
         _ => None,
-    }
+    });
+    notes.find(|note| !matches!(note, Some(NoteExtra::Changes(_))))?
 }
 
 /// A call that waits for the user.
@@ -782,6 +783,26 @@ mod tests {
             "content": [{ "type": "text", "text": "a\nb\n" }],
             "_meta": { "sepulkit": { "duration": 65_000 } },
         } })
+    }
+
+    /// Or whoever waits for the end of the work would go on in the middle of it.
+    #[test]
+    fn what_has_come_of_a_turn_doesnt_hide_that_it_was_steered() {
+        let note = |about: Value| {
+            let meta = json!({ "sepulkit": about });
+            json!({ "kind": "systemNotification", "content": "Note", "_meta": meta })
+        };
+        let steered = || note(json!({ "kind": "steered" }));
+        let changes =
+            || note(json!({ "kind": "changes", "title": "1 file changed", "list": "x:/1" }));
+        for (parts, expected) in [
+            (json!([steered(), changes()]), true),
+            (json!([changes()]), false),
+            (json!([steered(), text("a", "Done."), changes()]), false),
+        ] {
+            let turn = serde_json::from_value(turn("1", "complete", parts)).unwrap();
+            assert_eq!(was_steered(&turn), expected, "{turn:?}");
+        }
     }
 
     #[test]

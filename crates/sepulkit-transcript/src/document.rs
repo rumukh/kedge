@@ -15,7 +15,7 @@ use std::{
 use ahp_types::{commands::ResourceReadResult, state::ChatState};
 
 use crate::{
-    call::{Detail, Section},
+    call::Detail,
     contents::{Contents, Read},
     drawings::{Drawings, Order, Painters, Shown, Subject},
     gallery::{Image, Look},
@@ -27,6 +27,7 @@ use crate::{
 mod copy;
 mod drawing;
 mod item;
+mod outcome;
 mod position;
 mod prompt;
 mod row;
@@ -233,12 +234,39 @@ impl Document {
 
     /// The row that has to stay where it is when this one is opened or closed.
     pub fn held_by(&self, index: usize) -> usize {
-        match self.rows[index].key.place {
+        let row = &self.rows[index];
+        match (row.key.place, &*row.content) {
             // The hidden lines appear below the ones before it.
-            Place::Detail(Section::Fold, _) => index.saturating_sub(1),
-            Place::Prompt(number) => index - (number as usize).min(index),
+            (_, Content::Detail(Detail::Fold(_))) => index.saturating_sub(1),
+            (Place::Prompt(number), _) => index - (number as usize).min(index),
             _ => index,
         }
+    }
+
+    /// The last row of what's only there because this one is open.
+    pub fn end_of_open(&self, key: Key) -> Option<Key> {
+        let index = self.find(key)?;
+        let row = &self.rows[index];
+        let Content::Line(Line {
+            is_open: Some(true),
+            ..
+        }) = &*row.content
+        else {
+            return None;
+        };
+        let inside = self.rows[index + 1..].iter();
+        let inside = inside.take_while(|it| it.key.turn == key.turn && it.level > row.level);
+        inside.last().map(|row| row.key)
+    }
+
+    /// Whether one of these changes, which have just been made, is in there.
+    pub fn is_in_open(&self, key: Key, changes: &[Change]) -> bool {
+        let last = self.end_of_open(key).and_then(|last| self.find(last));
+        let (Some(first), Some(last)) = (self.find(key), last) else {
+            return false;
+        };
+        let mut new = changes.iter().map(|it| it.old.start..it.old.start + it.new);
+        new.any(|rows| rows.start <= last && first < rows.end)
     }
 
     /// The last row of a box around code that starts with this row.
@@ -342,37 +370,70 @@ impl Document {
         // From the first turn on that isn't where it was, those that weren't found yet, in the
         // reverse order. Usually there are none, because moving thousands of turns takes time.
         let mut waiting = Vec::new();
+        // How many rows are gone with the turns before which one.
+        let mut gone = Vec::new();
         for (index, view) in ended.chain(active).enumerate() {
             if self.turns.get(index).is_none_or(|turn| turn.id != view.id) {
                 waiting.extend(self.turns.drain(index..).rev());
-                let turn = self.find_turn(&view, &mut waiting, &mut edit);
+                let turn = self.find_turn(&view, &mut waiting, |count| gone.push((index, count)));
                 self.turns.push(turn);
             }
             let turn = &mut self.turns[index];
             let has_changed = turn.update(&view, index + 1 == last);
-            if has_changed || turn.is_live() && is_active_elsewhere {
-                edit.lay_out(turn, &mut self.around);
-            } else {
-                edit.keep(turn.count);
-            }
+            turn.is_stale |= has_changed || turn.is_live() && is_active_elsewhere;
         }
         waiting.extend(self.turns.drain(last..).rev());
-        for gone in waiting.into_iter().rev() {
-            edit.replace(gone.count, Vec::new());
+        gone.extend(waiting.iter().rev().map(|turn| (last, turn.count)));
+        self.mark_outdated();
+        let mut gone = gone.into_iter().peekable();
+        for (index, turn) in self.turns.iter_mut().enumerate() {
+            while let Some((_, count)) = gone.next_if(|(before, _)| *before == index) {
+                edit.replace(count, Vec::new());
+            }
+            match turn.is_stale {
+                true => edit.lay_out(turn, &mut self.around),
+                false => edit.keep(turn.count),
+            }
         }
+        gone.for_each(|(_, count)| edit.replace(count, Vec::new()));
         edit.finish(&mut self.rows)
     }
 
-    /// The turn that this is about, or a new one. All turns before it are gone.
-    fn find_turn(&mut self, view: &View, waiting: &mut Vec<Turn>, edit: &mut Edit) -> Turn {
+    /// The turn that this is about, or a new one. All turns before it are gone, and `forget` gets to know
+    /// how many rows each of them had.
+    fn find_turn(
+        &mut self,
+        view: &View,
+        waiting: &mut Vec<Turn>,
+        forget: impl FnMut(usize),
+    ) -> Turn {
         let Some(same) = waiting.iter().rposition(|turn| turn.id == view.id) else {
             self.next_turn += 1;
             return Turn::new(self.next_turn, view);
         };
-        for gone in waiting.drain(same + 1..).rev() {
-            edit.replace(gone.count, Vec::new());
-        }
+        let gone = waiting.drain(same + 1..).rev();
+        gone.map(|turn| turn.count).for_each(forget);
         waiting.pop().expect("it was found")
+    }
+
+    /// If something has woken the agent up, the last turn says what has come of everything since the
+    /// user has written something. So what the turns before it say about that is outdated.
+    fn mark_outdated(&mut self) {
+        // The first turn that a later one speaks for.
+        let mut first: Option<String> = None;
+        for turn in self.turns.iter_mut().rev() {
+            turn.set_outdated(first.is_some());
+            match &first {
+                Some(id) if *id == turn.id => first = None,
+                Some(_) => {}
+                None => {
+                    let from = turn
+                        .outcome()
+                        .and_then(|outcome| outcome.summary.from.as_ref());
+                    first = from.filter(|from| **from != turn.id).cloned();
+                }
+            }
+        }
     }
 
     /// Opens or closes what this row stands for.
@@ -713,6 +774,7 @@ impl Edit {
 
     /// Makes the rows of a turn again, but only those that can have changed.
     fn lay_out(&mut self, turn: &mut Turn, around: &mut Around) {
+        turn.is_stale = false;
         let (kept, rows) = turn.lay_out(around);
         let before = std::mem::replace(&mut turn.count, kept + rows.len());
         self.keep(kept);

@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     document::Content,
     drawings::{Painter, Painters},
-    random::{Random, Talk, any_view},
+    random::{Random, Talk, any_list, any_view},
 };
 
 /// Knows what the user has seen of each question, but finds it out in another way than the
@@ -366,9 +366,10 @@ fn follow(
             Want::LoadOlder { .. } => user.change(|chat| chat.load_older(3)),
             Want::Read(read) => {
                 let result = ResourceReadResult {
-                    data: match read.uri.starts_with("x:/view") {
-                        true => json!({ "view": any_view(random) }).to_string(),
-                        false => "line\n".repeat(1 + random.below(300)),
+                    data: match read.uri.split('/').nth(1) {
+                        Some("view") => json!({ "view": any_view(random) }).to_string(),
+                        Some("list") => any_list(random).to_string(),
+                        _ => "line\n".repeat(1 + random.below(300)),
                     },
                     encoding: ContentEncoding::Utf8,
                     content_type: None,

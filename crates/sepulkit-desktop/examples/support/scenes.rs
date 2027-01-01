@@ -27,11 +27,16 @@ use sepulkit_supervisor::{
     state::{self, StateFile, Version},
     version::{Manifest, Versions},
 };
+use sepulkit_transcript::contents::Read;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
-use crate::{desktop, world};
+use crate::{
+    desktop,
+    sample::{Chat, outcome},
+    world,
+};
 
 const WIDTH: f32 = 1_280.0;
 /// For scenes with that in their name.
@@ -113,6 +118,18 @@ fn finished_with(details: Value) -> Vec<Update> {
             world::chat(&world::conversation()),
         ],
     )
+}
+
+/// Turns that say what they've changed.
+fn changed(title: &str, fill: fn(&mut Chat)) -> Vec<Update> {
+    let session = world::session(title, world::details(true, 82_400));
+    with(host(), [session, world::chat(&world::with_outcomes(fill))])
+}
+
+fn edited() -> Vec<Update> {
+    let title = "A better name for `save`";
+    let session = world::session(title, world::details(true, 31_000));
+    with(host(), [session, world::chat(&world::with_edits())])
 }
 
 /// Something goes on next to the agent, or has ended.
@@ -250,6 +267,114 @@ const SCENES: &[Scene] = &[
         there: nothing,
         then: open,
         typed: "Use the same thread as for drafts",
+        keys: &[],
+    },
+    Scene {
+        name: "outcome",
+        updates: || changed("Drafts survive a crash", outcome::drafts),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f6", "end", "shift-tab", "enter", "tab", "enter"],
+    },
+    Scene {
+        name: "outcome-narrow",
+        updates: || changed("Drafts survive a crash", outcome::drafts),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f6", "end", "shift-tab", "enter", "tab", "enter"],
+    },
+    Scene {
+        name: "outcome-check",
+        updates: || changed("Drafts survive a crash", outcome::drafts),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[
+            "f6",
+            "end",
+            "shift-tab",
+            "enter",
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "enter",
+        ],
+    },
+    Scene {
+        name: "outcome-session",
+        updates: || changed("Drafts survive a crash", outcome::drafts),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[
+            "f6",
+            "end",
+            "shift-tab",
+            "enter",
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "enter",
+        ],
+    },
+    Scene {
+        name: "outcome-many",
+        updates: || changed("One form for everything", outcome::large),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f6", "end", "shift-tab", "enter", "tab", "enter"],
+    },
+    Scene {
+        name: "outcomes",
+        updates: || changed("All kinds of lines", outcome::all_kinds),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "outcomes-narrow",
+        updates: || changed("All kinds of lines", outcome::all_kinds),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "edits",
+        updates: edited,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f6", "home", "tab", "enter", "tab", "tab", "enter"],
+    },
+    Scene {
+        name: "edits-narrow",
+        updates: edited,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f6", "home", "tab", "enter", "tab", "tab", "enter"],
+    },
+    Scene {
+        name: "edits-question",
+        updates: || {
+            let session = world::session("Another port", world::details(true, 9_000));
+            with(host(), [session, world::chat(&world::asking_for_edits())])
+        },
+        there: nothing,
+        then: open,
+        typed: "",
         keys: &[],
     },
     Scene {
@@ -980,6 +1105,7 @@ async fn prepare(
         });
     });
     wait(cx).await;
+    let _ = window.update(cx, |_, _, cx| load(frame, cx));
     for character in scene.typed.chars() {
         let _ = window.update(cx, |_, window, cx| {
             if let Some(pane) = frame.read(cx).pane().cloned()
@@ -1012,6 +1138,20 @@ async fn prepare(
         wait(cx).await;
         let _ = window.update(cx, |_, window, cx| window.draw(cx).clear(cx));
     }
+}
+
+/// There's no host that could answer, so it's all there before somebody asks.
+fn load(frame: &Entity<Frame>, cx: &mut App) {
+    let pane = frame.read(cx).pane().cloned();
+    let Some(transcript) = pane.and_then(|pane| pane.read(cx).transcript().cloned()) else {
+        return;
+    };
+    transcript.update(cx, |transcript, cx| {
+        for address in outcome::ALL {
+            let content = outcome::content(address).expect("it's known");
+            transcript.loaded(&Read::whole(address, None), Ok(content), cx);
+        }
+    });
 }
 
 fn another_device() -> known::Device {
