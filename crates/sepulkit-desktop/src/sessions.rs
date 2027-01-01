@@ -515,9 +515,10 @@ impl Sessions {
     }
 
     /// Folders for a new session, the latest first. Copilot gives each of its sessions a copy of
-    /// the project or an empty folder. So for those, it's the project itself.
+    /// the project or an empty folder. So for those, it's the project itself. The folder of a chat is only for that.
     pub fn folders(&self) -> Vec<Folder> {
-        let mut entries: Vec<&Entry> = self.all.values().collect();
+        let entries = self.all.values();
+        let mut entries: Vec<&Entry> = entries.filter(|it| !it.project.key.is_empty()).collect();
         entries.sort_by_key(|entry| Reverse(entry.started));
         let mut seen = HashSet::new();
         let folders = entries.into_iter().filter_map(|entry| match &entry.import {

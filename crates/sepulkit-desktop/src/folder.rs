@@ -17,6 +17,14 @@ use crate::key::HostId;
 #[serde(transparent)]
 pub struct Folder(String);
 
+/// Where a new session works.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Workplace {
+    Folder(Folder),
+    /// It has nothing to do with any of them. The host makes an empty one for it.
+    Chat,
+}
+
 impl Folder {
     pub fn new(path: impl Into<String>) -> Self {
         Self(path.into())

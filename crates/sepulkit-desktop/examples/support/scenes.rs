@@ -163,6 +163,20 @@ fn select_in_families(frame: &mut Frame, window: &mut Window, cx: &mut Context<F
     list.update(cx, |list, cx| list.select_from_here(window, cx));
 }
 
+/// Above the folders, there's "No folder".
+fn start_chat(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
+    frame.start(&HostId::here(), None, window, cx);
+    cx.spawn_in(window, async move |_, cx| {
+        for key in ["up", "enter"] {
+            let _ = cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                press(key, window, cx);
+            });
+        }
+    })
+    .detach();
+}
+
 fn delete_family(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
     self::open(frame, window, cx);
     let hearing = SessionKey::new(&HostId::here(), "ahp-session:/70");
@@ -981,6 +995,22 @@ const SCENES: &[Scene] = &[
         there: nothing,
         then: open,
         typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "chats-where",
+        updates: families,
+        there: nothing,
+        then: |frame, window, cx| frame.start(&HostId::here(), None, window, cx),
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "chats-new",
+        updates: families,
+        there: nothing,
+        then: start_chat,
+        typed: "How long do lentils have to cook? I have the small green ones.",
         keys: &[],
     },
     Scene {
