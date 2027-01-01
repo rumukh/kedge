@@ -36,7 +36,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use sepulkit_core::{
     agent::{Changed, ModelChoice, Status},
-    id::{ExecutionId, GrantId, SessionId},
+    id::{ExecutionId, GrantId, PromptId, SessionId},
     message::Cost,
     time::Timestamp,
 };
@@ -102,6 +102,8 @@ pub struct AllChanged {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallHead {
     pub id: ExecutionId,
+    /// The turn that it was made in.
+    pub turn: Option<PromptId>,
     /// The [title](sepulkit_core::agent::Call::title) of the call. If its tool has never checked it,
     /// this is the name of the tool.
     pub title: String,

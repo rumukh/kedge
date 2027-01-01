@@ -926,10 +926,31 @@ fn an_agent_finds_what_it_saw_before() {
              '{sepulkit}' output ${{line:2:6}}"
         ),
     };
+    // A command can go into a file and run again, so nobody has to write a long one twice.
+    let (command, run_again) = match cfg!(windows) {
+        true => (
+            "$word = 'one'\n\"$word and two\"",
+            format!(
+                "$line = & '{sepulkit}' output | Select-String 'Run .word = '
+                 & '{sepulkit}' output $line.Line.Substring(2, 6) --call > again.txt
+                 Invoke-Expression (Get-Content -Raw again.txt)"
+            ),
+        ),
+        false => (
+            "word='one'\necho \"$word and two\"",
+            format!(
+                "line=$('{sepulkit}' output | grep 'Run word=')
+                 '{sepulkit}' output ${{line:2:6}} --call > again.txt
+                 . ./again.txt"
+            ),
+        ),
+    };
     let steps = [
         call("read", json!({ "path": "a.txt" })),
         call("write", json!({ "path": "a.txt", "content": "as it is\n" })),
         call("shell", json!({ "command": find })),
+        call("shell", json!({ "command": command })),
+        call("shell", json!({ "command": run_again })),
         say("It said something else."),
     ];
     real.fine(&["new", "--id", "again", &prompt("Look again", &steps)]);
@@ -938,6 +959,8 @@ fn an_agent_finds_what_it_saw_before() {
     let again = format!("Read a.txt\n\n{}\nExit code: 0", results[0].trim_end());
     assert!(results[0].contains("as it was"), "{results:?}");
     assert_eq!(results[2], again);
+    assert_eq!(results[3], "one and two\nExit code: 0");
+    assert_eq!(results[4], results[3]);
 }
 
 /// The same, but the way an agent mostly gets there: the conversation gets too long, and where the output
