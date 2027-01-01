@@ -177,13 +177,11 @@ impl Turn {
         });
         let was_last = std::mem::replace(&mut self.is_last, is_last);
         let has_moved = was_last != is_last;
-        // Whoever comes back later gets to know what Sepulkit was still looking for.
-        let is_looking = self.outcome().is_some_and(|it| it.summary.is_looking);
-        if seen.is_some() && seen == self.seen && !is_looking {
+        if seen.is_some() && seen == self.seen {
             if has_moved {
                 self.forget_ends();
             }
-            return has_moved;
+            return self.look_again(view) || has_moved;
         }
         let is_live = view.end.is_none();
         let mut has_changed = has_moved || seen != self.seen;
@@ -209,6 +207,16 @@ impl Turn {
             has_changed |= item.set_outdated(true);
         }
         has_changed || items.has_changed
+    }
+
+    /// Whoever comes back later gets to know what Sepulkit was still looking for when the turn was over.
+    /// Returns whether that's so.
+    fn look_again(&mut self, view: &View) -> bool {
+        let index = self.outcome.filter(|index| {
+            let outcome = self.items[*index].outcome();
+            outcome.is_some_and(|outcome| outcome.summary.is_looking)
+        });
+        index.is_some_and(|index| self.items[index].update(&view.parts[index], false))
     }
 
     /// What the user can decide has to be made again. Returns whether there can be anything.

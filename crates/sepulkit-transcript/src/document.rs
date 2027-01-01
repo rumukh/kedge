@@ -259,6 +259,16 @@ impl Document {
         inside.last().map(|row| row.key)
     }
 
+    /// Whether one of these changes, which have just been made, is in there.
+    pub fn is_in_open(&self, key: Key, changes: &[Change]) -> bool {
+        let last = self.end_of_open(key).and_then(|last| self.find(last));
+        let (Some(first), Some(last)) = (self.find(key), last) else {
+            return false;
+        };
+        let mut new = changes.iter().map(|it| it.old.start..it.old.start + it.new);
+        new.any(|rows| rows.start <= last && first < rows.end)
+    }
+
     /// The last row of a box around code that starts with this row.
     pub fn end_of_box(&self, first: usize) -> usize {
         let rest = self.rows[first + 1..].iter();

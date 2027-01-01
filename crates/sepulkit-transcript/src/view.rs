@@ -612,9 +612,17 @@ impl Transcript {
         self.apply(&changes, cx);
         if let Some((opened, moves)) = self.opened
             && moves == self.scroll.moves()
+            && self.document.is_in_open(opened, &changes)
+            && self.is_on_screen(opened)
         {
             self.show_opened(opened);
         }
+    }
+
+    /// Whether some of this row was visible in the last picture.
+    fn is_on_screen(&self, key: Key) -> bool {
+        let index = self.document.find(key);
+        index.is_some_and(|index| self.scroll.find(index).is_some())
     }
 
     /// What somebody has opened doesn't stay below the view.

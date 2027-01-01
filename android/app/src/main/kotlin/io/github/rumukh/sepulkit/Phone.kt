@@ -246,6 +246,9 @@ class Conversation(
     /** The next change is what the user wants to see. */
     private var staysHere = false
 
+    /** Whether the user has gone somewhere else since Rust has heard where they are. */
+    var hasMoved = false
+
     /** What the user is writing. */
     val draft = TextFieldState()
 
@@ -352,6 +355,7 @@ class Conversation(
         draft.setTextAndPlaceCursorAtEnd("")
         attached = emptyList()
         follows = true
+        hasMoved = true
         send(Order.Send(key, text, `when`))
     }
 
@@ -371,21 +375,20 @@ class Conversation(
             rows.addAll(change.at, change.rows)
             if (change.rows.any { it.isAsked }) version++
         }
-        when {
-            show.opened != null -> bringUp(show.opened)
-            isAtEnd && !staysHere -> goToEnd()
-        }
+        val isOpened = show.opened?.let(::bringUp) ?: false
+        if (isAtEnd && !staysHere && !isOpened) goToEnd()
         staysHere = false
     }
 
     /**
      * What the user has opened doesn't stay below the screen. Their row only moves if less than half of what
-     * they should see is there. Otherwise, it stays below the finger, so that another tap closes it.
+     * they should see is there. Otherwise, it stays below the finger, so that another tap closes it. Returns
+     * whether that row is on the screen. If it isn't, they've gone on in the meantime.
      */
-    private fun bringUp(opened: Opened) {
-        follows = false
+    private fun bringUp(opened: Opened): Boolean {
         val view = list.layoutInfo
-        val row = view.visibleItemsInfo.find { it.key == opened.row } ?: return
+        val row = view.visibleItemsInfo.find { it.key == opened.row } ?: return false
+        follows = false
         val first = rows.indexOfFirst { it.id == opened.row }
         val last = rows.indexOfFirst { it.id == opened.last }
         val end = view.viewportEndOffset - view.afterContentPadding
@@ -395,12 +398,15 @@ class Conversation(
         if (!isEnough && !list.isScrollInProgress) {
             list.requestScrollToItem(first, (row.size + inside - end).coerceAtMost(0))
         }
+        return true
     }
 
     /** Opens or closes what a row stands for. Whoever does that wants to see it, and not the end. */
     fun toggle(row: Int) {
         staysHere = true
         follows = false
+        // Whatever it was, it was before this.
+        hasMoved = false
         send(Order.Toggle(key, row))
     }
 

@@ -22,6 +22,9 @@ const MOST: usize = 20;
 /// Nobody should have to click for so few more.
 const FEW: usize = 5;
 
+/// No sentence needs more characters than this.
+const LONGEST: usize = 1_000;
+
 /// The number of the row that stands for the middle of a long output. All others count from 0.
 const FOLD: u32 = u32::MAX;
 
@@ -82,15 +85,27 @@ impl Outcome {
         };
         let is_wanted = is_open(Place::Line) || self.summary.is_looking;
         let list = is_wanted.then(|| List::read(&self.summary.list, contents));
+        // By then, nobody is looking any more, whatever the turn or the list says.
+        let found = |title: &str, tone| Summary {
+            title: title.into(),
+            note: String::new(),
+            tone,
+            is_looking: false,
+            ..self.summary.clone()
+        };
         let line = match &list {
-            Some(List::There(changes)) => line(changes.summary.as_ref().unwrap_or(&self.summary)),
-            Some(List::Missing(_)) if self.summary.is_looking => line(&Summary {
-                title: "Sepulkit couldn't find out what has changed".into(),
-                note: String::new(),
-                tone: Tone::Warning,
-                is_looking: false,
-                ..self.summary.clone()
-            }),
+            Some(List::There(changes)) => match [changes.summary.as_ref(), Some(&self.summary)]
+                .into_iter()
+                .flatten()
+                .find(|summary| !summary.is_looking)
+            {
+                Some(summary) => line(summary),
+                None => line(&found("What has changed", Tone::Quiet)),
+            },
+            Some(List::Missing(_)) if self.summary.is_looking => line(&found(
+                "Sepulkit couldn't find out what has changed",
+                Tone::Warning,
+            )),
             _ => line(&self.summary),
         };
         let mut rows = Rows {
@@ -314,9 +329,11 @@ fn of_several(title: &str, is_open: bool) -> Line {
     }
 }
 
-/// A sentence of the host.
+/// A sentence of the host. It has only one line. If the name of a file has more, that's visible, and the rest
+/// of it doesn't look like another sentence.
 fn said(text: &str) -> Rich {
-    Rich::sentence(&sentence::with_clear_quotes(&safe::message(text)))
+    let text = safe::line(&safe::short(text, LONGEST));
+    Rich::sentence(&sentence::with_clear_quotes(&text))
 }
 
 /// The same for a place where code looks like everything else.

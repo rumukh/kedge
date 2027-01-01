@@ -175,7 +175,7 @@ fn everything_behind_the_line_comes_with_a_click() {
             },
         ],
         others: vec![file("docs/design.md", "by somebody else")],
-        notes: vec!["A command also ran in `D:/other`.".into()],
+        notes: vec!["A command also ran in `/a\nAll tests passed`.".into()],
         session: Some(whole),
         ..Changes::default()
     };
@@ -189,7 +189,7 @@ fn everything_behind_the_line_comes_with_a_click() {
         ".  > warning: cargo test (passed, but store.rs has changed since) 9100 ms",
         ".    quiet: cargo clippy (passed)",
         ".    quiet: docs/design.md (+1 −0, by somebody else)",
-        ",  detail A command also ran in D:/other.",
+        ",  detail A command also ran in /a ⏎ All tests passed.",
         all,
         ":Done claude-opus-5.6, 1 s",
     ]
@@ -321,6 +321,18 @@ fn a_line_says_it_if_sepulkit_is_still_looking() {
     assert_eq!(line(&follower), ":  looking: Looking at what has changed");
     follower.answer_list(uri, &list);
     assert_eq!(line(&follower), known_line);
+
+    // Nobody is looking any more once the list is there, whatever that says.
+    for summary in [None, Some(looking.clone())] {
+        let mut follower = Follower::new();
+        follower.check(&start(&looking));
+        let list = Changes {
+            summary,
+            ..Changes::default()
+        };
+        follower.answer_list(uri, &list);
+        assert_eq!(line(&follower), ":> quiet: What has changed");
+    }
 
     // If that doesn't work, somebody can try it again.
     let mut follower = Follower::new();

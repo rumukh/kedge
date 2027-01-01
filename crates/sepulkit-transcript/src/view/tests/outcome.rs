@@ -1,6 +1,8 @@
 //! What has come of a turn: the line at its end, and the list behind it.
 
 use super::*;
+use sepulkit_link::changes::Summary;
+
 use crate::sample::outcome;
 
 impl User<'_> {
@@ -55,6 +57,60 @@ fn a_note_that_has_no_room_comes_below(cx: &mut TestAppContext) {
     });
     let note = user.button("note").unwrap();
     assert!(note.size.height > line * 2.0, "{note:?}");
+}
+
+/// Somebody has opened a call before that, and hasn't moved the view since then.
+#[gpui_kit::test]
+fn what_arrives_for_something_else_doesnt_move_the_end_away(cx: &mut TestAppContext) {
+    let mut user = User::new(cx, |chat| {
+        chat.prompt("Go");
+        let id = chat.plan("shell");
+        chat.run(&id, "Run make", json!({ "command": "make" }));
+        chat.finish_large(&id, "example:/output-of-test", 9_000);
+        chat.say("Done.");
+        chat.end(1_000);
+    });
+    let call = user.place("make");
+    user.click(call);
+    let output = user.wants();
+    assert!(user.is_following());
+    user.change(|chat| {
+        (0..9).for_each(|_| {
+            chat.prompt("Go");
+            chat.say("Done.");
+            chat.end(1_000);
+        });
+        chat.prompt("Go");
+        chat.outcome(&Summary {
+            is_looking: true,
+            ..outcome::summary("Looking at what has changed", "")
+        });
+        chat.end(1_000);
+    });
+    assert!(user.is_following());
+    let note =
+        "then `cargo clippy` passed, but `cargo test --workspace` ran before the last change";
+    let list = json!({ "summary": { "title": "1 file changed", "note": note, "list": "example:/changes" } });
+    let list = || ResourceReadResult {
+        data: list.to_string(),
+        encoding: ContentEncoding::Utf8,
+        content_type: None,
+        size: None,
+    };
+    let wants = user.wants();
+    let [Want::Read(read)] = &wants[..] else {
+        panic!("{wants:?}");
+    };
+    user.update(|transcript, cx| transcript.loaded(read, Ok(list()), cx));
+    assert!(user.find("1 file changed").is_some() && user.is_following());
+
+    // The output arrives late. By then, nobody sees the call any more.
+    let [Want::Read(read)] = &output[..] else {
+        panic!("{output:?}");
+    };
+    let content = outcome::content(&read.uri).unwrap();
+    user.update(|transcript, cx| transcript.loaded(read, Ok(content), cx));
+    assert!(user.find("1 file changed").is_some() && user.is_following());
 }
 
 /// Usually, the line is the last thing on the screen. So the list would open below that.

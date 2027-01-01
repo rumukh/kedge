@@ -663,8 +663,8 @@ impl Talk {
     /// Takes what the host has answered.
     pub fn loaded(&mut self, read: &Read, result: Result<ResourceReadResult, String>) {
         let changes = self.document.loaded(read, result);
-        if let Some((_, is_news)) = &mut self.opened {
-            *is_news = true;
+        if let Some((opened, is_news)) = &mut self.opened {
+            *is_news |= self.document.is_in_open(*opened, &changes);
         }
         self.apply(&changes);
     }
@@ -1062,9 +1062,15 @@ mod tests {
         talk.loaded(read, Ok(list()));
         assert_eq!(opened(&mut talk).as_deref(), Some("b.rs"));
 
-        // Nobody wants to be brought back from where they've gone.
+        // Nobody wants to be brought back from where they've gone, or by something else that arrives.
         talk.toggle(line);
         assert_eq!(opened(&mut talk), None);
+        talk.toggle(line);
+        assert_eq!(opened(&mut talk).as_deref(), Some("b.rs"));
+        let other = Read::whole("x:/2", None);
+        talk.loaded(&other, Ok(list()));
+        assert!(!talk.opened.unwrap().1);
+        talk.toggle(line);
         talk.toggle(line);
         assert!(talk.see((line, line), 0.0, false, true));
         assert_eq!(opened(&mut talk), None);

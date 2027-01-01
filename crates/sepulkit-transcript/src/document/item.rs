@@ -432,7 +432,8 @@ impl Item {
         is_news
     }
 
-    fn update(&mut self, part: &ResponsePart, can_grow: bool) -> bool {
+    /// Returns whether something is different.
+    pub fn update(&mut self, part: &ResponsePart, can_grow: bool) -> bool {
         let first = match (&mut self.kind, part) {
             (Kind::Text(text), ResponsePart::Markdown(part)) => {
                 text.update(&part.content, !can_grow)
