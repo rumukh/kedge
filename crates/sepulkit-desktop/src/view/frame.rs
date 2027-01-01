@@ -387,13 +387,22 @@ impl Frame {
         let changes = match wanted {
             Wanted::Rename(key) | Wanted::Delete(key) => Some(key),
             Wanted::Archive(keys, _) | Wanted::MarkRead(keys, _) => keys.first(),
-            Wanted::Open(_) | Wanted::Start(..) | Wanted::Leave | Wanted::Look => None,
+            Wanted::Open(_)
+            | Wanted::OpenAt(..)
+            | Wanted::Start(..)
+            | Wanted::Leave
+            | Wanted::Look => None,
         };
         if changes.is_some_and(|key| self.is_refused(key, window, cx)) {
             return;
         }
         match wanted {
             Wanted::Open(key) => self.open(key.clone(), window, cx),
+            Wanted::OpenAt(key, chat, mention) => {
+                self.open_chat(key.clone(), chat.clone(), window, cx);
+                let mention = mention.clone();
+                self.with_pane(cx, |pane, cx| pane.go_to_mention(mention, window, cx));
+            }
             Wanted::Start(host, folder) => self.start(host, folder.clone(), window, cx),
             Wanted::Leave => self.focus_pane(window, cx),
             Wanted::Look => self.save_soon(cx),
