@@ -83,7 +83,9 @@ impl Store {
     /// pretend to crash.
     #[doc(hidden)]
     pub fn open_for_simulation(folder: &Path, seed: u64) -> Result<Store, StoreError> {
-        let store = Self::open_with(folder, Duration::ZERO, Safety::None)?;
+        // On Unix, a program that another test starts right now also has the lock until it runs.
+        let patience = Duration::from_secs(10);
+        let store = Self::open_with(folder, patience, Safety::None)?;
         store.0.seed.store(seed.max(1), Ordering::Relaxed);
         Ok(store)
     }
