@@ -10,6 +10,7 @@ use std::{
 
 use ahp_types::state::{MessageAttachment, ResponsePart, Turn, TurnState};
 use sepulkit_link::{
+    changes::Undid,
     client::Event,
     devices::Rights,
     extension,
@@ -48,6 +49,7 @@ pub const NO_KEYRING: &str = "This computer has no keyring for the token. Sepulk
                               as plain text, in a file that nobody but you can read.";
 
 pub const DONE: u8 = 0;
+pub const NOT_DONE: u8 = 1;
 pub const NEEDS_APPROVAL: u8 = 3;
 pub const FAILED: u8 = 4;
 pub const STOPPED: u8 = 5;
@@ -268,7 +270,26 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 }
             }
         }
-        Command::Changes { session, all, diff } => {
+        Command::Changes {
+            session,
+            undo,
+            redo,
+            sure,
+            ..
+        } if !undo.is_empty() || !redo.is_empty() => {
+            let talk = match (session, work::own_talk(link).await?) {
+                (None, Some(own)) => own,
+                (session, _) => work::find_session(link, &session.unwrap_or_default()).await?,
+            };
+            let (files, puts_back) = match redo.is_empty() {
+                true => (undo, false),
+                false => (redo, true),
+            };
+            return take_back(link, &talk, &files, puts_back, sure, json).await;
+        }
+        Command::Changes {
+            session, all, diff, ..
+        } => {
             let own = work::own_session().filter(|_| link.there().is_none());
             let (talk, call) = match (session, own) {
                 // Otherwise, everybody would wait for the end of this call.
@@ -702,6 +723,56 @@ async fn extension_command(
         | ExtensionCommand::Remove { .. } => {}
     }
     Ok(DONE)
+}
+
+/// Takes back what the agent has done in these files, one after the other, or puts it back again.
+async fn take_back(
+    link: &mut Link,
+    talk: &Talk,
+    files: &[String],
+    puts_back: bool,
+    is_sure: bool,
+    json: bool,
+) -> Result<u8> {
+    let (mut all, mut code) = (Vec::new(), DONE);
+    for file in files {
+        let mut done = changes::undo(link, talk, file, puts_back, is_sure).await?;
+        if let Undid::Asks { text } = &done
+            && !json
+            && has_user()
+        {
+            screen::note(text);
+            if !confirm("Take it back all the same? y or n:").await? {
+                code = code.max(NOT_DONE);
+                continue;
+            }
+            done = changes::undo(link, talk, file, puts_back, true).await?;
+        }
+        code = code.max(match &done {
+            Undid::Done { .. } => DONE,
+            Undid::Asks { .. } => NEEDS_APPROVAL,
+            Undid::Stopped { .. } => NOT_DONE,
+        });
+        if json {
+            all.push(json!({ "file": file, "result": done }));
+            continue;
+        }
+        match &done {
+            Undid::Done { text, .. } if puts_back => line(text),
+            Undid::Done { text, .. } => line(&format!("{text} `--redo` puts it back.")),
+            Undid::Asks { text } if work::is_agent() => screen::note(&format!(
+                "{text} Only the user can say whether that's fine. So ask them, or change the file yourself."
+            )),
+            Undid::Asks { text } => {
+                screen::note(&format!("{text} `--sure` takes it back all the same."))
+            }
+            Undid::Stopped { text, .. } => screen::note(text),
+        }
+    }
+    if json {
+        print_json(&all);
+    }
+    Ok(code)
 }
 
 /// Asks the user, if there's one. Otherwise it says how a script can say yes.

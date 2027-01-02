@@ -178,6 +178,10 @@ See what has changed since the last prompt, by you or by others, and what was ch
   sepulkit changes                  lists the files, and how each test, lint and build has ended
   sepulkit changes --diff           also shows what's different in the files
   sepulkit changes --all            the same for this whole session
+  sepulkit changes --undo src/main.rs      takes back what you've changed in this file the last time. What
+                                    was there before stays, and so does what others have changed since
+  sepulkit changes --undo src/main.rs:42   only takes back the change with this line in `--diff`
+  sepulkit changes --redo src/main.rs      puts it back again
 
 Do something later or regularly, or as soon as something has happened. This starts an agent by
 itself, so it's also how to remind or warn the user:
@@ -387,6 +391,18 @@ pub enum Command {
         /// Also show what's different in each file.
         #[arg(short, long)]
         diff: bool,
+        /// Take back what the agent has changed in this file the last time. `FILE:LINE` is only the change
+        /// that has this line in `--diff`. What was there before stays, and so does what others have changed
+        /// since. If that doesn't fit together, nothing happens, and this says where. What's in the file now
+        /// is saved before that.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "diff", "redo"])]
+        undo: Vec<String>,
+        /// Put back what was taken back in this file the last time.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "diff"])]
+        redo: Vec<String>,
+        /// Take it back although it isn't certain that all of it was the agent. Only the user can say that.
+        #[arg(long, requires = "undo")]
+        sure: bool,
     },
     /// Save an image of a session as a file, and print where it is.
     ///
@@ -1396,6 +1412,9 @@ mod tests {
                 "saved",
                 "saved",
                 "saved",
+                "changes",
+                "changes",
+                "changes",
                 "changes",
                 "changes",
                 "changes",

@@ -8,14 +8,17 @@ use ahp_types::{
     state::{ResponsePart, Turn},
 };
 use sepulkit_link::{
-    changes::{Changes, Summary, latest},
+    changes::{Changes, Summary, UNDO, Undid, Undo, latest},
     client::Client,
     extension::{self, NoteExtra},
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
-use crate::link::{Link, Result, Talk};
+use crate::{
+    link::{Link, Result, Talk},
+    work,
+};
 
 /// If the host is still looking at the files when a turn ends, somebody waits for it at most this long.
 pub const LONGEST_LOOK: Duration = Duration::from_secs(10);
@@ -74,6 +77,44 @@ pub async fn add_differences(link: &mut Link, list: &mut Changes) -> Result<()> 
         }
     }
     Ok(())
+}
+
+/// Takes back what the agent of this session has done in a file, or puts it back again. `file` can end with `:` and
+/// the number of a line.
+pub async fn undo(
+    link: &mut Link,
+    talk: &Talk,
+    file: &str,
+    puts_back: bool,
+    is_sure: bool,
+) -> Result<Undid> {
+    let own = work::own_session().filter(|_| link.there().is_none());
+    let is_own = own.as_ref() == Some(&talk.session);
+    if work::is_agent() && !is_own {
+        return Err(
+            "That's the work of another agent. Only that one can take it back, or the user.".into(),
+        );
+    }
+    let (file, line) = match file.rsplit_once(':') {
+        Some((file, line)) if !puts_back && !file.is_empty() => match line.parse() {
+            Ok(line) => (file, Some(line)),
+            Err(_) => return Err(format!("\"{line}\" isn't the number of a line.")),
+        },
+        _ => (file, None),
+    };
+    let wish = Undo {
+        channel: talk.session.clone(),
+        file: file.into(),
+        line,
+        puts_back,
+        is_sure,
+        call: work::own_call()
+            .filter(|_| is_own)
+            .map(|call| call.to_string()),
+        ..Undo::default()
+    };
+    // Nobody wants this to happen later.
+    link.request_now(UNDO, wish).await
 }
 
 async fn read(link: &mut Link, address: &str) -> Result<String> {
