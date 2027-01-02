@@ -45,7 +45,8 @@ use keeping::Keeping;
 pub use process::{Origin, Server, Thing, ThingRef};
 use read::Read;
 pub use shell::{
-    Commands, Held, Look, Offered, Ongoing, folder as shell_folder, temporary as temporary_folder,
+    Commands, Held, Look, Offered, Ongoing, folder as shell_folder, keep_limits_up_to,
+    temporary as temporary_folder,
 };
 use shell::{OwnPrograms, Shell};
 use trust::CurrentSettings;

@@ -120,6 +120,8 @@ pub struct Host {
     pub forget: Duration,
     /// See [`Parts::silence`].
     pub silence: Duration,
+    /// See [`Parts::overtime`].
+    pub overtime: Duration,
     /// See [`Parts::keep_content`].
     pub keep_content: Duration,
     /// The clients that are connected.
@@ -240,6 +242,7 @@ impl Host {
             linger: parts.linger,
             forget: parts.forget,
             silence: parts.silence,
+            overtime: parts.overtime,
             keep_content: parts.keep_content,
             connections: TaskTracker::new(),
             work,

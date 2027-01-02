@@ -11,6 +11,7 @@ use std::{
     collections::VecDeque,
     ffi::{OsStr, OsString},
     io, mem,
+    ops::AddAssign,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime},
@@ -65,11 +66,14 @@ pub struct Channels {
 pub struct Watch<'a> {
     pub limit: &'a Limit,
     pub stop: &'a Stop,
+    /// Asked when its time is over, right after `effort`: whether it may go on all the same. Whoever says so
+    /// has changed the limit. `None` if it never may.
+    pub goes_on: Option<&'a dyn Fn() -> bool>,
     /// Gets the output as it comes, and `None` when there's nothing new for a moment.
     pub output: &'a mut dyn FnMut(Option<&[u8]>),
-    /// Hears now and then how much processor time all of it has used until then. Not on macOS, because
-    /// nobody knows there what belongs to a program.
-    pub used: &'a dyn Fn(Duration),
+    /// Hears now and then how much all of it has done until then, and which [servers](Server) may be at work
+    /// for it. Not on macOS, because nobody knows there what belongs to a program.
+    pub effort: &'a dyn Fn(Effort, &[&'static str]),
     /// See [`Finished::programs`].
     #[cfg_attr(unix, expect(dead_code, reason = "nobody tells who they are"))]
     pub interests: Option<Interests>,
@@ -77,6 +81,23 @@ pub struct Watch<'a> {
     pub talk: Option<Talk<'a>>,
     /// Whether the [servers of build tools](known) stay when it's over. `None` if nothing of it may.
     pub stays: Option<Stays<'a>>,
+}
+
+/// How much a program has done so far, together with everything that it has started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Effort {
+    /// Processor time.
+    pub time: Duration,
+    /// How many bytes it has read and written. A quiet download needs hardly any time, so this is all that
+    /// tells it from a program that hangs.
+    pub bytes: u64,
+}
+
+impl AddAssign for Effort {
+    fn add_assign(&mut self, more: Self) {
+        self.time += more.time;
+        self.bytes += more.bytes;
+    }
 }
 
 /// See [`Watch::stays`].
@@ -276,13 +297,14 @@ impl Limit {
     }
 }
 
-/// When to measure a program's processor time next: for the first time soon after its start, and later
-/// once a minute.
+/// How long it takes at most until somebody measures the [effort](Effort) of a program again.
+pub const LONGEST_STEP: Duration = Duration::from_secs(60);
+
+/// When to measure it next. The first time is soon after the start of the program.
 #[cfg(any(windows, target_os = "linux"))]
 fn next_measure(begun: Instant, now: Instant) -> Instant {
     const FIRST: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
-    const LATER: Duration = Duration::from_secs(60);
-    now + (now - begun).clamp(FIRST, LATER)
+    now + (now - begun).clamp(FIRST, LONGEST_STEP)
 }
 
 /// What has come of looking after a program.

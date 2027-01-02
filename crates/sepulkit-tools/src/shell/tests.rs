@@ -25,6 +25,7 @@ use crate::{
     testing::{Session, at, link_folder, text, write_program},
 };
 
+mod limits;
 mod servers;
 
 /// Shells take a lot of time to start if all tests do it at once. Hold the permit while a test
@@ -1098,25 +1099,27 @@ async fn nothing_is_in_use_after_a_call() {
 async fn nothing_outlives_the_time_limit() {
     let _turn = turn().await;
     for shell in shells() {
-        let mut session = Session::new();
-        // How long everything takes to start depends on what else the computer has to do.
-        let mut seconds = 5;
-        loop {
+        let session = Session::new();
+        // How long everything takes to start depends on what else the computer has to do. As long as it does that,
+        // it's at work.
+        for seconds in [5, 10, 20, 40, 80, 160] {
             let hearts = Hearts::new();
             let command =
                 hearts.start_all() + on("; 'alive'; Start-Sleep 600", "\necho alive\nsleep 600");
             let arguments = json!({ "command": command, "timeout": seconds });
-            let outcome = session.call(&shell, arguments).await;
-            assert_eq!(outcome.details["ended"], "timed_out");
-            assert!(outcome.is_error);
-            if text(&outcome).contains("alive") {
+            let (call, outcome) = start(&shell, &session, arguments).await;
+            let said = text(&outcome);
+            if outcome.background.is_some() {
+                shell.ongoing().stop(call);
+                end_of(&shell, call).await;
+            } else if said.contains("alive") {
                 hearts.assert_none_beats("the time was up");
+                assert_eq!(outcome.details["ended"], "timed_out");
                 let expected = format!("after its limit of {seconds} s");
-                assert!(text(&outcome).contains(&expected), "{}", text(&outcome));
+                assert!(outcome.is_error && said.contains(&expected), "{said}");
                 break;
             }
-            seconds *= 2;
-            assert!(seconds < 100, "{}", text(&outcome));
+            assert!(seconds < 160, "{said}");
         }
     }
 }
@@ -1157,6 +1160,26 @@ async fn start(shell: &Shell, session: &Session, arguments: Value) -> (Execution
     (call, shell.run(arguments, context).await)
 }
 
+/// Starts something that hangs, until its limit has stopped it. On a busy computer, it may still be starting by then.
+/// That's work, so it goes on, and the next one gets more time. Returns what the call says, and its limit.
+async fn until_stopped(
+    shell: &Shell,
+    session: &Session,
+    command: impl Fn() -> String,
+) -> (ToolOutcome, u32) {
+    for limit in [4, 8, 16, 32, 64] {
+        let arguments = json!({ "command": command(), "timeout": limit });
+        let (call, outcome) = start(shell, session, arguments).await;
+        if outcome.background.is_none() {
+            assert_eq!(outcome.details["ended"], "timed_out", "{}", text(&outcome));
+            return (outcome, limit);
+        }
+        shell.ongoing().stop(call);
+        end_of(shell, call).await;
+    }
+    panic!("it never comes to rest");
+}
+
 async fn end_of(shell: &Shell, call: ExecutionId) -> ToolOutcome {
     let end = shell.ongoing().end_of(call);
     let end = tokio::time::timeout(Duration::from_secs(120), end).await;
@@ -1173,10 +1196,11 @@ async fn a_task_goes_on_after_its_call_and_says_how_it_ended() {
             "'first'; Start-Sleep 4; 'second'; cmd /c exit 3",
             "echo first; sleep 4; echo second; exit 3",
         );
-        let arguments = json!({ "command": command, "background": "task" });
+        let arguments = json!({ "command": command, "background": "task", "timeout": 600 });
         let (call, outcome) = start(&shell, &session, arguments).await;
         assert_eq!(outcome.background, Some(Background::Task));
         assert!(!outcome.is_error && outcome.state.is_none());
+        assert!(!shell.ongoing().look(call).unwrap().is_over_time);
         let file = shell.ongoing().look(call).unwrap().file;
         let id = call.to_string();
         let expected = format!(
@@ -1409,7 +1433,7 @@ async fn a_call_can_be_told_to_let_go() {
         let session = Session::new();
         let seconds = |command: &str| on("Start-Sleep #", "sleep #").replace('#', command);
         // Whoever has set a limit wants it to count all the same.
-        for (seconds, limit) in [(seconds("3"), None), (seconds("600"), Some(4))] {
+        for (seconds, limit) in [(seconds("3"), None), (seconds("600"), Some(8))] {
             let mut arguments = json!({ "command": format!("echo a; {seconds}; echo b") });
             if let Some(limit) = limit {
                 arguments["timeout"] = json!(limit);
@@ -1426,7 +1450,7 @@ async fn a_call_can_be_told_to_let_go() {
                     "{end}"
                 ),
                 Some(_) => assert!(
-                    end.starts_with("This was stopped after its limit of 4 s: "),
+                    end.starts_with("This was stopped after its limit of 8 s: "),
                     "{end}"
                 ),
             }
@@ -1566,19 +1590,20 @@ async fn a_limit_moves_with_its_command() {
     for shell in shells() {
         let session = Session::new();
         let command = on("echo a; Start-Sleep 600", "echo a; sleep 600");
-        let arguments = json!({ "command": command, "background": "task", "timeout": 6 });
-        let begun = Instant::now();
+        let arguments = json!({ "command": command, "background": "task", "timeout": 12 });
+        // That returns when it has been running for a second.
         let (call, _) = start(&shell, &session, arguments).await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
         let next = Ongoing::default();
         move_over(shell.ongoing(), &next, call).await;
+        let moved = Instant::now();
         let end = text(&next.end_of(call).await.unwrap());
         assert!(
-            end.starts_with("This was stopped after its limit of 6 s: "),
+            end.starts_with("This was stopped after its limit of 12 s: "),
             "{end}"
         );
-        let took = begun.elapsed();
-        assert!(took < Duration::from_secs(12), "{took:?}");
+        let took = moved.elapsed();
+        assert!(took < Duration::from_secs(11), "{took:?}");
     }
 }
 
@@ -1695,8 +1720,8 @@ fn checks_in(outcome: &ToolOutcome, folder: &Path) -> Vec<String> {
     runs.into_iter().map(show).collect()
 }
 
-/// Programs that end with the exit code that they get. The second one starts the first one, and then it ends
-/// with its own.
+/// Programs that end with the exit code that they get. One starts another one, and then it ends with its own. And
+/// one hangs.
 fn write_checks(folder: &Path) {
     let test = on(
         "echo 3 passed in 0.10s& exit /b %1",
@@ -1706,11 +1731,16 @@ fn write_checks(folder: &Path) {
         "echo begun& ping -n 5 127.0.0.1 >nul& echo 1 passed in 4.00s& exit /b %1",
         "echo begun; sleep 4; echo '1 passed in 4.00s'; exit $1",
     );
+    let hangs = on(
+        "echo begun& ping -n 600 127.0.0.1 >nul",
+        "echo begun; sleep 600",
+    );
     let runner = on("cmd /c pytest.cmd %2& exit /b %3", "./pytest $2; exit $3");
     for (folder, name, line) in [
         (folder.to_owned(), "pytest", test),
         (folder.join("web"), "pytest", test),
         (folder.to_owned(), "ava", slow),
+        (folder.to_owned(), "mocha", hangs),
         (folder.to_owned(), "npm", runner),
     ] {
         write_program(&folder, name, line);
@@ -2044,12 +2074,12 @@ async fn a_check_that_is_stopped_has_no_exit_code() {
         let session = Session::new();
         let folder = session.folder().to_owned();
         write_checks(&folder);
-        for (command, limit, expected) in [
-            ("./ava 0", Some(2), &["ava 0: stopped"][..]),
+        let (outcome, _) = until_stopped(&shell, &session, || "./mocha".into()).await;
+        assert_eq!(checks_in(&outcome, &folder), ["mocha: stopped"]);
+        for (command, expected) in [
             (
                 on("./ava 0 | Select-Object -First 1", "./ava 0 | head -1"),
-                None,
-                &[on("ava 0: stopped", "ava 0: ?")],
+                &[on("ava 0: stopped", "ava 0: ?")][..],
             ),
             // It may be through before anybody can end it. But if it writes more, it can fail because of that.
             (
@@ -2057,12 +2087,12 @@ async fn a_check_that_is_stopped_has_no_exit_code() {
                     "./pytest 5 | Select-Object -First 1",
                     "./pytest 5 | head -1",
                 ),
-                None,
                 &["pytest 5: ?", "pytest 5: stopped"],
             ),
         ] {
-            let arguments = json!({ "command": command, "timeout": limit });
-            let outcome = start(&shell, &session, arguments).await.1;
+            let outcome = start(&shell, &session, json!({ "command": command }))
+                .await
+                .1;
             let found = checks_in(&outcome, &folder);
             let is_it = found.len() == 1 && expected.contains(&&*found[0]);
             assert!(is_it, "{command}: {found:?}");
@@ -2149,6 +2179,7 @@ async fn a_pause_after_the_limit_comes_too_late() {
         let stop = Stop::new().unwrap();
         let watch = Watch {
             limit: &Limit::new(Some(Duration::from_millis(500))),
+            goes_on: None,
             stop: &stop,
             output: &mut |bytes| {
                 if bytes.is_some() {
@@ -2156,7 +2187,7 @@ async fn a_pause_after_the_limit_comes_too_late() {
                     thread::sleep(Duration::from_secs(1));
                 }
             },
-            used: &|_| {},
+            effort: &|_, _| {},
             interests: None,
             talk: None,
             stays: None,
@@ -2263,6 +2294,15 @@ async fn a_session_cant_have_any_number_of_them() {
         10,
         "{said}"
     );
+    // One that waits for its end could only go on there.
+    let talks = on(
+        "while ($true) { 'a'; Start-Sleep -Milliseconds 200 }",
+        "while :; do echo a; sleep 0.2; done",
+    );
+    let (_, stopped) = start(&shell, &session, json!({ "command": talks, "timeout": 3 })).await;
+    let said = text(&stopped);
+    let why = "after its limit of 3 s. It was still at work, but 10 are the most that can run in the background.";
+    assert!(stopped.is_error && said.contains(why), "{said}");
     // It's about one session, and about as many as there are right now.
     let (call, outcome) = start(&shell, &other, arguments.clone()).await;
     assert!(outcome.background.is_some());
