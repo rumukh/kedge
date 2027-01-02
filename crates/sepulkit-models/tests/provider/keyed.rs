@@ -288,11 +288,9 @@ async fn claude_comes_from_anthropic_and_its_price_from_elsewhere() {
         (step.tokens, step.input.round(), step.output.round()),
         (100_000, 5.0, 5.0)
     );
-    assert_eq!(
-        (old.efforts.len(), old.cache_prices),
-        (0, None),
-        "nobody knows this one"
-    );
+    // That one isn't on the list, but Sepulkit knows it.
+    assert!(old.efforts.is_empty());
+    assert_eq!(old.cache_prices.unwrap().found, Cost::dollars(0.0000001));
 
     // It costs as much as all of its tokens: what was found, what was written for an hour, the rest and the reply.
     let reply = ask(&provider, hello_to("anthropic/claude-opus-5.6"))
@@ -538,31 +536,36 @@ async fn a_key_that_is_refused_has_nothing_to_do_with_github() {
 async fn prices_are_kept_for_the_time_when_nobody_answers() {
     let broken = || Answer::new(503, "text/plain", "no");
     let usage = || hi_from_claude(json!({ "input_tokens": 1_000, "output_tokens": 0 }));
+    let cheaper = || {
+        let prices = json!({ "prompt": "0.000001", "completion": "0.000002" });
+        opus(json!({ "pricing": prices }))
+    };
     let keys = Keys::new([
-        // Nobody knows the prices yet. That's no reason to go without the models.
+        // Nobody says what they cost now. But no automation may go on for ever because of that.
         claudes(),
         broken(),
         usage(),
         claudes(),
-        list([opus(json!({})), haiku()]),
+        list([cheaper(), haiku()]),
+        usage(),
         // Another process, a moment later. It asks again because of a model that isn't on the list, but only once an
         // hour.
         claudes(),
         usage(),
     ])
     .await;
-    let provider = keys.provider(&ANTHROPIC);
     let model = "anthropic/claude-opus-5.6";
-    assert_eq!(provider.models().await.unwrap()[0].cache_prices, None);
-    let reply = ask(&provider, hello_to(model)).await.unwrap();
-    assert_eq!(in_dollars(reply.usage), None, "nobody makes up a price");
-    assert!(provider.models().await.unwrap()[0].cache_prices.is_some());
-
+    let cost_of = async |provider: &Provider<Keyed>| {
+        provider.models().await.unwrap();
+        let reply = ask(provider, hello_to(model)).await.unwrap();
+        in_dollars(reply.usage)
+    };
+    let provider = keys.provider(&ANTHROPIC);
+    assert_eq!(cost_of(&provider).await, Some((0.004, true)));
+    assert_eq!(cost_of(&provider).await, Some((0.001, true)));
     let other = keys.provider(&ANTHROPIC);
-    assert!(other.models().await.unwrap()[0].cache_prices.is_some());
-    let reply = ask(&other, hello_to(model)).await.unwrap();
-    assert_eq!(in_dollars(reply.usage), Some((0.004, true)));
-    assert_eq!(keys.server.requests().len(), 7);
+    assert_eq!(cost_of(&other).await, Some((0.001, true)));
+    assert_eq!(keys.server.requests().len(), 8);
 }
 
 #[tokio::test]

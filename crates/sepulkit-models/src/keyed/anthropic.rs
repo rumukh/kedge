@@ -6,7 +6,7 @@ use sepulkit_core::model::{ModelError, ModelErrorKind};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Keyed, Listed, Offer, in_order, sorted};
+use super::{Keyed, Listed, Offer, in_order, openrouter, sorted};
 use crate::error::error;
 
 /// An entry of the list, as far as Sepulkit needs it.
@@ -59,12 +59,10 @@ pub(super) async fn offers(keyed: &Keyed) -> Result<Vec<Offer>, ModelError> {
     let names: Vec<_> = offers.iter().map(|offer| offer.id.as_str()).collect();
     let known = keyed.prices.of_claude(&keyed.client, &names).await;
     for offer in &mut offers {
-        let Some(known) = known.as_ref().and_then(|known| known.find(&offer.id)) else {
-            tracing::warn!(model = offer.id, "nobody knows what this model costs");
-            continue;
-        };
-        offer.listed = known.listed();
-        offer.default_effort = known.default_effort();
+        offer.listed = known.price_of(&offer.id);
+        offer.default_effort = known
+            .find(&offer.id)
+            .and_then(openrouter::Entry::default_effort);
     }
     in_order(&mut offers);
     Ok(offers)
