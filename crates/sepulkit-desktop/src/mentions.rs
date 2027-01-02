@@ -303,7 +303,10 @@ impl Mentions {
         found: Result<FoundText, Failure>,
         now: Instant,
     ) {
-        self.asked.remove(host);
+        // The user may have removed this device in the meantime.
+        if self.asked.remove(host).is_none() {
+            return;
+        }
         if let Some(next) = self.next.as_mut().filter(|next| next.text == text) {
             next.take(host, found, now);
         } else if let Some(shown) = self.shown.as_mut().filter(|shown| shown.text == text) {
@@ -314,6 +317,7 @@ impl Mentions {
 
     /// Nothing that somebody has said on this host stays here.
     pub fn forget(&mut self, host: &HostId) {
+        self.asked.remove(host);
         for answer in [&mut self.shown, &mut self.next].into_iter().flatten() {
             answer.talks.retain(|(key, _)| key.host != *host);
             answer.replies.remove(host);
@@ -881,5 +885,14 @@ mod tests {
         search.connect("server", false);
         assert!(search.look_for("pearls").is_empty());
         assert!(search.mentions.is_known() && search.rows(0).is_empty());
+
+        // The user removes one while its answer is on its way.
+        search.connect("server", true);
+        assert_eq!(search.step().questions, [(id("server"), "pearls".into())]);
+        let server = search.hosts.remove(0);
+        search.mentions.forget(&server.id);
+        search.take("server", "pearls", found(&[1], &[], 0, 0));
+        search.hosts.push(server);
+        assert_eq!(search.rows(0), "");
     }
 }
