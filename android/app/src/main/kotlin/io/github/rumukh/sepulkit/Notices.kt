@@ -105,9 +105,9 @@ class Notices(private val context: Context) {
     }
 
     /**
-     * From two on, Android shows them as one. It also does that by itself, but then a tap leads to where somebody
-     * was the last time. This one leads to the list, where all of them are. Its time begins again with each new one,
-     * because it takes all of them along when it goes.
+     * From two on, Android shows them as one. It also does that by itself, but then only the first one rings on
+     * Android 16, and a tap leads to where somebody was the last time. This one leads to the list, where all of them
+     * are. Its time begins again with each new one, because it takes all of them along when it goes.
      */
     private fun bundle(): Notification {
         val list = Intent(context, MainActivity::class.java).setAction(ALL)

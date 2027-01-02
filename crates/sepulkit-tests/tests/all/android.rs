@@ -273,6 +273,22 @@ impl Phone {
         });
     }
 
+    /// Android doesn't let each notification ring, but it writes down what it has done.
+    fn wait_for_sound(&self, talk: &Talk) {
+        let alerts = "logcat -b events -d -v raw notification_alert:I '*:S'";
+        let start = Instant::now();
+        loop {
+            let alerts = self.shell([alerts]);
+            // Each line has the key of the notification, and whether it has vibrated and made a sound.
+            let mut its = alerts.lines().filter(|line| line.contains(&talk.session));
+            if its.any(|line| line.contains(",1,1,")) {
+                return;
+            }
+            assert!(start.elapsed() < PATIENCE, "it's silent: {alerts}");
+            sleep(Duration::from_millis(300));
+        }
+    }
+
     /// The user does something else, and Android needs the memory.
     fn end_app(&self) {
         self.shell(["input", "keyevent", "KEYCODE_HOME"]);
@@ -888,6 +904,8 @@ async fn a_phone_in_a_pocket_rings() {
     let (server, line, mut there) = server().await;
     let phone = Phone::with_new_app(&limit);
     phone.allow_everything();
+    // Newer versions of Android become silent if there are many notifications in a short time, and each run has many.
+    phone.shell(["settings put system notification_cooldown_enabled 0"]);
     phone.pair(&there, &line, "At once").await;
     // The first question comes while the app is still on the screen, but nobody looks at it any more.
     let home = SlowHome::new(&phone);
@@ -898,6 +916,8 @@ async fn a_phone_in_a_pocket_rings() {
     let asleep = Asleep::new(&phone);
     let second = ask(&mut there, &server, "second").await;
     phone.wait_for_questions(&["first", "second"]);
+    // If the app left it to Android to make a bundle of them, only the first one would ring on Android 16.
+    phone.wait_for_sound(&second);
     // If what was on top of the app ends, Android 10 starts the app for a moment, although the screen is off.
     drop(home);
     // The network has forgotten the connection, and nobody has told the phone. If Android changes to another
@@ -946,7 +966,14 @@ async fn a_phone_in_a_pocket_rings() {
     let activity = format!("{APP}/.MainActivity");
     phone.shell(["am", "start", "-a", "all", "-n", &activity]);
     phone.wait_for_questions(&[]);
-    phone.tap("Settings");
+    // For a moment, the banner of a notification still covers the top of the screen, and gets the tap.
+    phone.until("the settings", |nodes| {
+        let find = |words: &str| nodes.iter().find(|node| node.text == words);
+        let is_there = find("Hear from your agents when this app is closed").is_some();
+        let button = find("Settings").filter(|_| !is_there);
+        button.inspect(|button| phone.tap_at(button.middle));
+        is_there.then_some(())
+    });
     ask(&mut there, &server, "seventh").await;
     phone.wait_for_questions(&["seventh"]);
     phone.shell(["input", "keyevent", "KEYCODE_BACK"]);
