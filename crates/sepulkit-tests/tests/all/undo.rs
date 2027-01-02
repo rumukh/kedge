@@ -27,9 +27,14 @@ struct Project(Real);
 
 impl Project {
     fn new() -> Self {
+        let it = Self::without_git();
+        it.0.rig.commit_project();
+        it
+    }
+
+    fn without_git() -> Self {
         let real = Real::new().and_sepulkit();
         real.rig.file("text.txt", TEXT);
-        real.rig.commit_project();
         real.fine(&["trust"]);
         Self(real)
     }
@@ -165,6 +170,33 @@ fn what_an_agent_has_done_goes_away_and_comes_back() {
         2,
         "{saved}"
     );
+}
+
+/// Then there's no commit that has the file as it was before, so the turn itself has to remember that.
+#[test]
+fn it_works_without_git() {
+    let it = Project::without_git();
+    let steps = [
+        write("text.txt", WRITTEN),
+        write("new.txt", "new\n"),
+        say("Done."),
+    ];
+    it.0.fine(&["new", "--id", "one", &prompt("Write", &steps)]);
+    it.list("one");
+    it.change("text.txt", "5", "five");
+    it.0.kill_host();
+    for file in ["text.txt:2", "new.txt", "text.txt"] {
+        let (code, said) = it.undo("one", file);
+        assert_eq!(code, 0, "{said}");
+    }
+    assert_eq!(it.read("text.txt").unwrap(), TEXT.replace('5', "five"));
+    assert_eq!(it.read("new.txt"), None);
+    for file in ["text.txt", "new.txt", "text.txt"] {
+        let (code, said) = it.redo("one", file);
+        assert_eq!(code, 0, "{said}");
+    }
+    let text = WRITTEN.replace('5', "five");
+    assert_eq!(it.read("text.txt").unwrap(), text);
 }
 
 /// The agent hears of it with the next prompt. If the user has put it back before that, there's nothing to say.
