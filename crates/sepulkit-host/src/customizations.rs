@@ -196,6 +196,7 @@ mod tests {
                 left_out("work/.agents/skills", Reason::NotChosen),
                 left_out("more/AGENTS.md", Reason::Replaced(path("user/AGENTS.md"))),
             ],
+            is_locked: false,
         };
 
         let shown = json!(show(&prompt));

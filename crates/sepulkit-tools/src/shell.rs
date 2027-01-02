@@ -4,6 +4,10 @@
 //! variables: a command reports them when it ends, and the next one starts with them.
 //!
 //! A call can also return before its command has ended, see [`ongoing`]. Then nothing carries over.
+//!
+//! Where the user doesn't trust the folder, commands are [locked in](locked), if the system can do that. The user is
+//! only asked about those that have to get out, or that want the internet. A call that nobody has said yes to never
+//! runs without a lock there.
 
 use std::{
     cell::Cell,
@@ -32,32 +36,35 @@ use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
 
 use crate::{
-    AGENT_MARK, AutomationCall, CALL_MARK, IMAGES_MARK, KnownAutomations, SERVER_MARK,
+    AGENT_MARK, AutomationCall, CALL_MARK, FAR_MARK, IMAGES_MARK, KnownAutomations, SERVER_MARK,
     SESSION_MARK, WORK_MARK, WorkCall, ZONE_MARK, arguments,
     automations::STARTS_AGENTS,
     call_check,
     checks::{self, About, Run, Seen},
-    failure,
+    failure, in_one_line,
     irreversible::{
-        Found, Situation, Start, in_time, project, read_settings, takes, why_ask, within,
+        Found, Situation, Start, in_time, project, read_settings, takes, why_ask, why_ask_in_lock,
+        within,
     },
     keeping::{Keeping, Kept, News, Taking},
     paths,
     process::{self, End, Finished, Left, Limit, Paused, Programs, Stop, Variables, Watch},
-    trust::{CurrentSettings, UNTRUSTED},
+    trust::{CurrentSettings, INTERNET, OUTSIDE, UNTRUSTED, quote},
 };
 
 mod commands;
 mod folders;
-#[cfg(windows)]
-#[cfg_attr(not(test), expect(dead_code))]
+#[cfg_attr(unix, path = "shell/not_locked.rs")]
 mod locked;
+mod mask;
 pub mod meaning;
 mod ongoing;
 mod output;
 mod own_programs;
 mod places;
 pub use commands::Commands;
+pub use locked::Locks;
+use mask::Mask;
 pub use ongoing::{Held, Look, Offered, Ongoing, keep_limits_up_to};
 use ongoing::{SHORT_LIMIT, Watched};
 use output::{Collected, Output};
@@ -90,6 +97,7 @@ const LONGEST_KEEPING: Duration = Duration::from_secs(60);
 
 pub struct Shell {
     spec: ToolSpec,
+    spec_in_lock: ToolSpec,
     earlier: [ToolSpec; 1],
     interpreter: Arc<Interpreter>,
     own_programs: OwnPrograms,
@@ -98,6 +106,7 @@ pub struct Shell {
     ongoing: Ongoing,
     automations: KnownAutomations,
     keeping: Arc<Keeping>,
+    locks: Arc<Locks>,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +116,9 @@ struct Arguments {
     timeout: Option<f64>,
     #[serde(default, deserialize_with = "background")]
     background: Option<Background>,
+    /// The last two only matter where commands are locked in.
+    internet: Option<bool>,
+    outside: Option<String>,
 }
 
 fn background<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Background>, D::Error> {
@@ -134,9 +146,40 @@ struct State {
     variables: BTreeMap<String, Option<String>>,
     /// Whether the agent has heard that its commands run in the other PowerShell, and not yet that this is over.
     knows_other: bool,
+    /// The lock that all of this is from, if it's from one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lock: Option<InLock>,
     /// The last folder, if no command can start there any more.
     #[serde(skip_serializing_if = "Option::is_none")]
     lost: Option<Lost>,
+}
+
+impl State {
+    /// These two are in the lock that they're from. A version before 0.11 doesn't look there. Otherwise, the `PATH` that a
+    /// stranger has left behind would count outside after somebody has gone back to one.
+    const FROM_LOCK: [&str; 2] = ["folder", "variables"];
+
+    fn read(saved: &Value) -> Option<Self> {
+        let mut saved = saved.clone();
+        for name in Self::FROM_LOCK {
+            if let Some(it) = saved.get_mut("lock").and_then(|lock| lock.get_mut(name)) {
+                let it = it.take();
+                saved[name] = it;
+            }
+        }
+        serde_json::from_value(saved).ok()
+    }
+
+    fn save(&self) -> Value {
+        let mut saved = json!(self);
+        if self.lock.is_some() {
+            for name in Self::FROM_LOCK {
+                let it = saved.as_object_mut().and_then(|all| all.remove(name));
+                saved["lock"][name] = it.unwrap_or_default();
+            }
+        }
+        saved
+    }
 }
 
 /// A folder in which no command can start any more, for example because it was deleted.
@@ -147,6 +190,27 @@ struct Lost {
     /// the same reply for this folder, so they don't run either. Somewhere else, an `rm -r build` would delete
     /// something else.
     request: RequestId,
+}
+
+/// What others have to know about the lock of a session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct InLock {
+    /// Where its temporary files are.
+    temporary: PathBuf,
+    internet: bool,
+}
+
+/// Where a command runs.
+#[derive(Clone, Debug, PartialEq)]
+enum Runs {
+    Freely,
+    /// The same, but the user doesn't trust its folder. A program of a stranger could have left another `PATH` behind, for
+    /// example. So this starts anew, and nothing of it carries over.
+    Outside,
+    /// The same, but the user hasn't agreed to it, because it's harmless. So it doesn't even start in that folder: some
+    /// programs look for a part of themselves in the one where they're started.
+    Apart,
+    In(InLock),
 }
 
 struct Command<'a> {
@@ -239,20 +303,36 @@ struct Snapshot {
 /// Where the next command starts, by what the last one has left behind. `None` if none has ever left
 /// the session's folder.
 pub fn folder(state: &Value) -> Option<PathBuf> {
-    State::deserialize(state).ok()?.folder
+    State::read(state)?.folder
 }
 
 /// Where the next command has its temporary files, by the same.
 pub fn temporary(state: Option<&Value>) -> PathBuf {
     let name = if cfg!(windows) { "TEMP" } else { "TMPDIR" };
+    let state = state.and_then(State::read).unwrap_or_default();
     let mut changed = Variables::default();
-    if let Some(state) = state.and_then(|state| State::deserialize(state).ok()) {
-        changed.change(&state.variables);
-    }
-    let folder = changed.get(name).map(ToOwned::to_owned);
+    changed.change(&state.variables);
+    let folder = changed.get(name).map(PathBuf::from);
     folder
-        .or_else(|| env::var_os(name))
-        .map_or_else(env::temp_dir, PathBuf::from)
+        .or(state.lock.map(|lock| lock.temporary))
+        .or_else(|| env::var_os(name).map(Into::into))
+        .unwrap_or_else(env::temp_dir)
+}
+
+/// Whether an agent with these tools knows that its commands may be locked in, and how to let one out.
+pub fn knows_lock(tools: &[ToolSpec]) -> bool {
+    let shell = tools.iter().find(|tool| tool.name == "shell");
+    shell.is_some_and(|it| it.parameters["properties"].get("outside").is_some())
+}
+
+/// Whether a command of this session could use the internet although it was locked in, by the same.
+pub fn had_internet(state: &Value) -> bool {
+    lock_of(state).is_some_and(|lock| lock.internet)
+}
+
+/// The lock of the last command, if it was in one.
+fn lock_of(state: &Value) -> Option<InLock> {
+    State::read(state)?.lock
 }
 
 impl Shell {
@@ -261,9 +341,13 @@ impl Shell {
         own_programs: OwnPrograms,
         own_settings: Arc<CurrentSettings>,
         keeping: Arc<Keeping>,
+        locks: Arc<Locks>,
     ) -> Result<Self, String> {
         let interpreter = Interpreter::find(variables(&own_programs))?;
-        Ok(Self::with(interpreter, own_programs, own_settings, keeping))
+        Ok(Self {
+            locks,
+            ..Self::with(interpreter, own_programs, own_settings, keeping)
+        })
     }
 
     fn with(
@@ -312,6 +396,18 @@ impl Shell {
                 "additionalProperties": false,
             }),
         };
+        let mut spec_in_lock = spec.clone();
+        let more = &mut spec_in_lock.parameters["properties"];
+        more["internet"] = json!({
+            "type": "boolean",
+            "description": "Set this if the command needs the internet. In this folder, there's none until the user \
+                            agrees, once for all commands that come later.",
+        });
+        more["outside"] = json!({
+            "type": "string",
+            "description": "Only if the command can't work in the lock, not even with `internet`: why. The user reads \
+                            this and decides whether it may run with all of their rights.",
+        });
         // Until 0.9. If a command goes on at its limit now, its result says so.
         let mut before_it_could_go_on = spec.clone();
         before_it_could_go_on.parameters["properties"]["timeout"]["description"] =
@@ -320,6 +416,7 @@ impl Shell {
                 .into();
         Self {
             spec,
+            spec_in_lock,
             earlier: [before_it_could_go_on],
             interpreter: Arc::new(interpreter),
             own_programs,
@@ -327,6 +424,7 @@ impl Shell {
             ongoing: Ongoing::default(),
             automations: KnownAutomations::default(),
             keeping,
+            locks: Arc::default(),
         }
     }
 
@@ -418,6 +516,10 @@ impl Tool for Shell {
         &self.spec
     }
 
+    fn spec_in_lock(&self) -> Option<&ToolSpec> {
+        Some(&self.spec_in_lock)
+    }
+
     fn earlier(&self) -> &[ToolSpec] {
         &self.earlier
     }
@@ -436,24 +538,16 @@ impl Tool for Shell {
         if lines.next().is_some() {
             title.push_str(" ...");
         }
-        let words = ["sepulkit", "automation"];
-        let starts_agents = words.iter().any(|word| call.command.contains(word));
-        let (check, place) = (Check::new(self), place.clone());
-        let why_ask = match place.trusted {
-            true => in_time(move || check.trusted(&call, &place))?,
-            // Whoever allows this has to know what goes on after it, or where nothing asks them.
-            false if starts_agents => {
-                let more = in_time(move || check.untrusted(&call, &place))?;
-                let more = more.map(|more| format!("\n{more}"));
-                Some(format!("{UNTRUSTED}{}", more.unwrap_or_default()))
-            }
-            false => Some(UNTRUSTED.into()),
-        };
+        let why_ask = self.why_ask(call, place.clone())?;
         Ok(call_check(&title, false, why_ask.as_deref()))
     }
 
     async fn run(&self, arguments: Value, context: ToolContext) -> ToolOutcome {
-        let call = match Call::new(&arguments, &context.place) {
+        let call = Call::new(&arguments, &context.place).and_then(|call| {
+            let runs = self.runs(&call.command, &context)?;
+            Ok(call.in_there(runs))
+        });
+        let call = match call {
             Ok(call) => call,
             Err(problem) => return failure(problem),
         };
@@ -464,22 +558,34 @@ impl Tool for Shell {
             return failure(problem);
         }
         let file = output::file(&context.scratch, context.execution);
+        let mut output = Output::new(file, Arc::clone(&context.live_output));
+        let stranger = match &call.runs {
+            Runs::In(_) => {
+                output = output.hiding(Mask::of_user());
+                Some(call.session_folder.clone())
+            }
+            _ => None,
+        };
         let command = Watched::new(
             context.execution,
             call.session,
             call.command.clone(),
             call.limit,
-            Output::new(file, Arc::clone(&context.live_output)),
+            output,
             self.own_programs.folders(),
             self.ongoing.folder_of(context.execution),
         );
         let command = match command {
             Ok(mut command) => {
                 command.is_server = wanted == Some(Background::Server);
+                command.about_lock = call.about_lock();
+                command.stranger = stranger;
                 Arc::new(command.in_place(call.folder()))
             }
             Err(problem) => return failure(format!("The command wasn't started: {problem}")),
         };
+        // Its thread can't ask for them: as long as somebody has the list, nothing in there ends by itself.
+        let has_locked = self.ongoing.has_locked(call.session);
         self.ongoing.add(Arc::clone(&command));
         // If nobody waits for the result any more, the command has to end as well.
         let _guard = StopOnDrop(&self.ongoing, Arc::clone(&command));
@@ -495,24 +601,47 @@ impl Tool for Shell {
             let blobs = Arc::clone(&context.blobs);
             let check = Check::new(self);
             let place = context.place.clone();
+            let locks = Arc::clone(&self.locks);
+            let live_output = Arc::clone(&context.live_output);
             // A thread of its own can wait for the process, its output and its time limit all at
             // once, and it keeps the time limit even if everything else is busy.
             thread::Builder::new().name("shell".into()).spawn(move || {
                 let run = || {
+                    let (mut interpreter, mut is_apart) = (interpreter, call.has_left_lock);
+                    if let Runs::In(lock) = &call.runs {
+                        let place = Workplace {
+                            internet: lock.internet,
+                            ..place.clone()
+                        };
+                        let mut more = own_programs.in_lock();
+                        more.push(place.scratch.clone());
+                        let say = &mut |news: &str| live_output(&format!("{news}\n"));
+                        let shell =
+                            locks.shell_for(&interpreter, &place, &more, &command.stop, say);
+                        (interpreter, is_apart) = match shell {
+                            Ok(shell) => shell,
+                            Err(problem) => return Some((command.is_over(), failure(problem))),
+                        };
+                    }
                     let keeping = Arc::clone(&check.keeping);
                     let kept = check.keep(&call, place, command.call);
                     let settle = || match kept {
                         Some(kept) => keeping.settle(kept),
                         None => Some(News::of_nothing()),
                     };
-                    call.run(
+                    let (was_let_go, mut outcome) = call.run(
                         &interpreter,
                         &own_programs,
                         &command,
                         &*instructions,
                         &*blobs,
                         settle,
-                    )
+                    )?;
+                    if is_apart && has_locked && !was_let_go {
+                        let about = if call.has_left_lock { LEFT } else { APART };
+                        outcome.parts.push(Part::Text(about.into()));
+                    }
+                    Some((was_let_go, outcome))
                 };
                 let ended = panic::catch_unwind(AssertUnwindSafe(run));
                 let ended = ended.unwrap_or_else(|_| Some((command.is_over(), failure(CRASHED))));
@@ -563,7 +692,162 @@ impl Tool for Shell {
 
 const CRASHED: &str = "Sepulkit failed while it ran the command.";
 
+/// For an agent whose servers can't be reached by its commands any more.
+const APART: &str = "\nCommands are in a new lock from now on. They can't reach what you've started in the background before, so \
+                     start that again if you need it.";
+
+/// The same for one whose commands aren't locked in any more, because the user trusts the folder by now, for example.
+const LEFT: &str = "\nCommands aren't locked in any more. They can't reach what you've started in the background before, so start \
+                    that again if you need it.";
+
+const NOT_ASKED: &str = "Commands in this folder can't be locked in any more, so the user has to agree to each of them. This one \
+                         hasn't run. Call it again, then they're asked.";
+
+/// Whether it's only about what this session has in the background. Such a command can't do anything else, so it's the
+/// only one that runs outside of the lock without a question.
+fn only_looks_after(command: &str) -> bool {
+    let words: Vec<_> = command.split(' ').filter(|word| !word.is_empty()).collect();
+    let is_id = |id: &str| id.bytes().all(|it| it.is_ascii_alphanumeric());
+    match *words {
+        ["sepulkit", "running"] => true,
+        ["sepulkit", "running", "--stop" | "--wait", id] => is_id(id),
+        _ => false,
+    }
+}
+
+/// Whether it only looks something up in the web. In a lock, there's no `sepulkit`, so it does that outside, as soon as
+/// commands may use the internet.
+fn only_looks_up(command: &str) -> bool {
+    let Some(what) = command.trim().strip_prefix("sepulkit web ") else {
+        return false;
+    };
+    let what = what.trim_start();
+    let quoted = ['\'', '"']
+        .iter()
+        .find_map(|quote| what.strip_prefix(*quote)?.strip_suffix(*quote));
+    // What a shell or a program could take for more than a single text.
+    let is_plain = match quoted {
+        Some(what) => !what.contains(|it: char| it.is_control() || "$`\\'\"‘’‚‛“”„".contains(it)),
+        None => what
+            .chars()
+            .all(|it| it.is_alphanumeric() || "-._~:/?%=+".contains(it)),
+    };
+    is_plain && quoted.unwrap_or(what).starts_with(char::is_alphanumeric)
+}
+
+/// What an agent has to know if its command may have failed because of the lock. Agents often wrap a command in others,
+/// and then it ends with 0 whatever has happened. Without this, a small model took "Access is denied" for a problem of
+/// the computer.
+fn hint_at_lock(command: &Watched, is_error: bool, output: &str) -> Option<&'static str> {
+    const SIGNS: &str = "denied|eperm|eacces|not permitted|forbidden|not recognized|resolve host|no such host|\
+                         enotfound|eai_again|getaddrinfo|unknownhost";
+    let hint = command.about_lock?;
+    let speaks_of_it = || {
+        let output = output.to_ascii_lowercase();
+        SIGNS.split('|').any(|sign| output.contains(sign))
+    };
+    (is_error || speaks_of_it()).then_some(hint)
+}
+
+/// One after the other. `None` if there's none.
+fn in_lines<const N: usize>(all: [Option<String>; N]) -> Option<String> {
+    let all: Vec<_> = all.into_iter().flatten().collect();
+    (!all.is_empty()).then(|| all.join("\n"))
+}
+
 impl Shell {
+    /// Why the user has to agree to a command. What has an answer here runs where [`Self::runs`] says.
+    fn why_ask(&self, call: Call, place: Workplace) -> Result<Option<String>, String> {
+        let check = Check::new(self);
+        if place.trusted {
+            let call = call.in_there(Runs::Freely);
+            return in_time(move || check.trusted(&call, &place));
+        }
+        let Some(temporary) = self.locks.temporary(&place) else {
+            let call = call.in_there(Runs::Freely);
+            // Whoever allows this has to know what goes on after it, or where nothing asks them.
+            let words = ["sepulkit", "automation"];
+            let more = match words.iter().any(|word| call.command.contains(word)) {
+                true => in_time(move || check.untrusted(&call, &place))?,
+                false => None,
+            };
+            return Ok(in_lines([Some(UNTRUSTED.into()), more]));
+        };
+        if only_looks_after(&call.command) {
+            return Ok(None);
+        }
+        if call.outside.is_some() {
+            let why = call.outside.as_deref().map(|why| {
+                // Otherwise, nobody would see the other reasons.
+                const LONGEST: usize = 300;
+                let why = in_one_line(why);
+                let end = why.floor_char_boundary(LONGEST);
+                let more = if end < why.len() { " …" } else { "" };
+                format!("The agent says why: {}{more}", quote(&why[..end]))
+            });
+            let call = call.in_there(Runs::Outside);
+            let reasons = in_time(move || check.trusted(&call, &place))?;
+            return Ok(in_lines([Some(OUTSIDE.into()), why, reasons]));
+        }
+        let needs_internet = call.internet || only_looks_up(&call.command);
+        let internet = (needs_internet && !place.internet).then(|| {
+            let about_variables = mask::warning().map(|it| format!(" {it}"));
+            format!("{INTERNET}{}", about_variables.unwrap_or_default())
+        });
+        let reasons = match place.allows_all {
+            // Nobody would read them.
+            true => None,
+            false => {
+                let internet = place.internet;
+                let call = call.in_there(Runs::In(InLock {
+                    temporary,
+                    internet,
+                }));
+                in_time(move || check.in_lock(&call, &place))?
+            }
+        };
+        Ok(in_lines([internet, reasons]))
+    }
+
+    /// Where a call runs that was checked. That depends on what the user has read before they've agreed to it. If nobody
+    /// has asked them, or about something else, it's in the lock.
+    fn runs(&self, command: &str, context: &ToolContext) -> Result<Runs, String> {
+        let place = &context.place;
+        // They may have allowed everything just when they were asked about the internet.
+        if place.trusted || place.allows_all && !place.locks {
+            return Ok(Runs::Freely);
+        }
+        let approved = context.approved.as_deref().unwrap_or_default();
+        let may_leave = approved.starts_with(UNTRUSTED);
+        if !self.locks.are_on() {
+            // A question can outlast its host. If it was about a lock, and there's none any more, a yes means something else
+            // than all of their rights.
+            let was_locked = || place.state.as_ref().and_then(lock_of).is_some();
+            let is_about_lock = approved.starts_with(INTERNET)
+                || !approved.is_empty() && !may_leave && was_locked();
+            return match is_about_lock {
+                true => Err(NOT_ASKED.into()),
+                false => Ok(Runs::Freely),
+            };
+        }
+        match self.locks.temporary(place) {
+            Some(_) if may_leave => Ok(Runs::Outside),
+            Some(_) if only_looks_after(command) => Ok(Runs::Apart),
+            Some(temporary) => {
+                let internet = place.internet || approved.starts_with(INTERNET);
+                Ok(match internet && only_looks_up(command) {
+                    true => Runs::Apart,
+                    false => Runs::In(InLock {
+                        temporary,
+                        internet,
+                    }),
+                })
+            }
+            None if may_leave => Ok(Runs::Freely),
+            None => Err(NOT_ASKED.into()),
+        }
+    }
+
     /// What a call returns while its command goes on.
     fn goes_on(
         &self,
@@ -581,13 +865,21 @@ impl Shell {
             ),
             Background::Server => "It stays until somebody stops it.".into(),
         };
+        // It comes last, because small models overlook it in the middle.
+        let who = match kind {
+            Background::Server if command.about_lock.is_some() => {
+                "\nThe user can't open it, because it's locked in, and only your own commands can reach it. If they \
+                 should, stop it and start it with `outside`."
+            }
+            _ => "",
+        };
         let place = command.output().place();
         let (so_it_goes, to_stop) = command.how_it_goes_on();
         // The description of the tool promises that they do, and that's right for all other commands.
         let text = format!(
             "{}{so_it_goes} Its folder and variables don't carry over. {about}\n\
-             {to_stop}: sepulkit running --stop {id}\n{place}",
-            with_line_end(so_far.text)
+             {to_stop}: sepulkit running --stop {id}\n{place}{who}",
+            with_line_end(so_far.text),
         );
         ToolOutcome {
             parts: vec![Part::Text(text)],
@@ -650,6 +942,13 @@ impl Check {
         self.in_place(call, place, |at| self.why_ask(&call.command, at))
     }
 
+    /// In a lock.
+    fn in_lock(&self, call: &Call, place: &Workplace) -> Option<String> {
+        self.in_place(call, place, |at| {
+            self.with_situation(&call.command, at, |it| why_ask_in_lock(&call.command, it))
+        })
+    }
+
     /// Saves what a command takes away, right before it runs. `None` if nobody could find out what that is.
     fn keep(self, call: &Arc<Call>, place: Workplace, id: ExecutionId) -> Option<Kept> {
         let call = Arc::clone(call);
@@ -685,7 +984,7 @@ impl Check {
     fn in_place<T>(&self, call: &Call, place: &Workplace, action: impl FnOnce(&At) -> T) -> T {
         let mut variables = self.interpreter.variables().clone();
         let start = start(&variables);
-        variables.change(&call.state.variables);
+        variables.change(call.variables());
         let scratch = paths::scratch(&place.scratch);
         let session = paths::real(&place.folder).unwrap_or_else(|_| place.folder.clone());
         action(&At {
@@ -706,7 +1005,7 @@ impl Check {
     fn untrusted(&self, call: &Call, place: &Workplace) -> Option<String> {
         let mut variables = self.interpreter.variables().clone();
         let start = start(&variables);
-        variables.change(&call.state.variables);
+        variables.change(call.variables());
         let at = At {
             session: place.session,
             project: &place.folder,
@@ -837,7 +1136,18 @@ struct Call {
     session_folder: PathBuf,
     time_zone: Option<String>,
     work: Option<PromptId>,
+    internet: bool,
+    /// Why it can't be locked in.
+    outside: Option<String>,
+    runs: Runs,
+    /// Whether the last one was locked in, and none of them is from now on.
+    has_left_lock: bool,
+    /// Where it starts if that isn't where the last one has ended.
+    start: Option<PathBuf>,
+    /// What the last one has left behind, as far as that counts here.
     state: State,
+    /// The same as it was saved.
+    saved: State,
 }
 
 impl Call {
@@ -846,6 +1156,8 @@ impl Call {
             command,
             timeout,
             background,
+            internet,
+            outside,
         } = arguments(arguments_)?;
         if command.contains('\0') {
             return Err("The command contains a NUL character.".into());
@@ -859,8 +1171,8 @@ impl Call {
             Some(_) => return Err("`timeout` must be more than 0.".into()),
         };
         // If the state is from a version that did this differently, starting over is fine.
-        let state = place.state.clone().map(serde_json::from_value::<State>);
-        let state = state.and_then(Result::ok).unwrap_or_default();
+        let state = place.state.as_ref().and_then(State::read);
+        let state = state.unwrap_or_default();
         let lost = state.lost.as_ref();
         if let Some(Lost { folder, .. }) = lost.filter(|lost| lost.request == place.request) {
             let next = next_folder(&place.folder);
@@ -876,13 +1188,84 @@ impl Call {
             session_folder: place.folder.clone(),
             time_zone: place.time_zone.clone(),
             work: place.work,
+            internet: internet.unwrap_or_default(),
+            // Some models write something for everything that they may leave out.
+            outside: outside.filter(|why| !why.trim().is_empty()),
+            runs: Runs::Freely,
+            has_left_lock: false,
+            start: None,
+            saved: state.clone(),
             state,
         })
     }
 
+    fn in_there(mut self, runs: Runs) -> Self {
+        let was_locked = self.state.lock.is_some();
+        let lock = match &runs {
+            Runs::Freely => None,
+            Runs::In(lock) => Some(lock.clone()),
+            // They neither get what's in there nor change that.
+            Runs::Outside | Runs::Apart => self.state.lock.clone(),
+        };
+        // In a lock, a stranger may have had a say in them. And without one, there can be keys among them.
+        if was_locked != lock.is_some() {
+            self.state.variables.clear();
+        }
+        self.state.lock = lock;
+        self.has_left_lock = was_locked && runs == Runs::Freely;
+        self.start = match &runs {
+            Runs::In(_) => None,
+            Runs::Freely if !was_locked => None,
+            // A program could have made up where the last one has ended, such as in the user's documents.
+            Runs::Freely | Runs::Outside => {
+                let is_in_there = |folder: &Path| {
+                    if paths::away_from(&self.session_folder, folder).is_some() {
+                        return false;
+                    }
+                    let real = [folder, &self.session_folder].map(paths::real);
+                    matches!(real, [Ok(folder), Ok(own)] if paths::is_in(&folder, &own))
+                };
+                let has_left = !is_in_there(self.folder());
+                has_left.then(|| self.session_folder.clone())
+            }
+            // Nobody else can write there.
+            Runs::Apart => env::var_os("SystemRoot").map(Into::into),
+        };
+        self.runs = runs;
+        self
+    }
+
+    /// What to change compared with the variables that all commands start with.
+    fn variables(&self) -> &BTreeMap<String, Option<String>> {
+        static NONE: BTreeMap<String, Option<String>> = BTreeMap::new();
+        match self.runs {
+            Runs::Outside | Runs::Apart => &NONE,
+            Runs::Freely | Runs::In(_) => &self.state.variables,
+        }
+    }
+
+    /// For an agent that wonders why something has failed.
+    fn about_lock(&self) -> Option<&'static str> {
+        match &self.runs {
+            Runs::Freely | Runs::Outside | Runs::Apart => None,
+            Runs::In(InLock { internet: true, .. }) => Some(
+                "Sepulkit has locked this in. If that may be why something has failed, you aren't done yet: call it \
+                 again with `outside` and the reason. The user decides before it runs.",
+            ),
+            Runs::In(_) => Some(
+                "Sepulkit has locked this in, without the internet. If that may be why something has failed, you \
+                 aren't done yet: call it again with `internet`, or with `outside` and the reason. The user decides \
+                 before it runs.",
+            ),
+        }
+    }
+
     /// Where the command starts: in the folder that the last one has left behind.
     fn folder(&self) -> &Path {
-        self.state.folder.as_ref().unwrap_or(&self.session_folder)
+        self.start
+            .as_ref()
+            .or(self.state.folder.as_ref())
+            .unwrap_or(&self.session_folder)
     }
 
     /// Runs it until it has ended. Returns whether its call has returned before that. Then the outcome is
@@ -896,7 +1279,7 @@ impl Call {
         blobs: &dyn Blobs,
         settle: impl FnOnce() -> Option<News>,
     ) -> Option<(bool, ToolOutcome)> {
-        let mut variables = self.state.variables.clone();
+        let mut variables = self.variables().clone();
         own_programs.add_to_changes(&mut variables);
         // Whatever another command has made of them.
         variables.insert(AGENT_MARK.into(), Some("1".into()));
@@ -906,11 +1289,15 @@ impl Call {
         variables.insert(CALL_MARK.into(), Some(command.call.to_string()));
         let is_server = self.background == Some(Background::Server);
         let text = |path: PathBuf| path.into_os_string().into_string().ok();
-        let own_folder = command.folder();
+        // Nobody in a lock can write there.
+        let is_locked = matches!(self.runs, Runs::In(_));
+        let own_folder = command.folder().filter(|_| !is_locked);
         let for_server = own_folder.filter(|_| is_server).map(Path::to_owned);
         variables.insert(SERVER_MARK.into(), for_server.and_then(text));
         let for_images = own_folder.map(folders::list_of_images);
         variables.insert(IMAGES_MARK.into(), for_images.and_then(text));
+        let only_far = (self.runs == Runs::Apart).then(|| "1".into());
+        variables.insert(FAR_MARK.into(), only_far);
         let knows_other = Cell::new(self.state.knows_other);
         let shell_command = Command {
             text: &self.command,
@@ -950,9 +1337,7 @@ impl Call {
                 let mut places = places::named(&self.command, &[self.folder(), &now]);
                 places.push(now);
                 outcome.instructions = instructions(&places);
-                let images = command
-                    .folder()
-                    .map(|folder| folders::images(folder, blobs));
+                let images = own_folder.map(|folder| folders::images(folder, blobs));
                 outcome.parts.extend(images.unwrap_or_default());
                 outcome
             }
@@ -986,24 +1371,35 @@ impl Call {
                 self.lose(folder, &mut state);
                 let next = next_folder(&self.session_folder);
                 return ToolOutcome {
-                    state: Some(json!(state)),
+                    state: Some(state.save()),
                     ..failure(format!("{problem}\n{next}"))
                 };
             }
             Err(trouble) => {
                 let text = with_line_end(collected.text);
                 return ToolOutcome {
-                    state: (state != self.state).then(|| json!(state)),
+                    state: (state != self.saved).then(|| state.save()),
                     ..failure(format!("{text}{notes}{}", trouble.says()))
                 };
             }
         };
 
-        let changes = ran.changes.take();
-        let last = changes.as_ref().map_or(folder, |it| &it.folder);
-        notes += &self.ends_in(last, &mut state);
-        if let Some(mut changes) = changes {
+        let mut changes = ran.changes.take();
+        if let Some(changes) = &mut changes {
             own_programs.remove_from_changes(&mut changes.variables);
+        }
+        let is_outside = matches!(self.runs, Runs::Outside | Runs::Apart);
+        if let Some(changes) = changes.take_if(|_| is_outside)
+            && (changes.folder != folder || !changes.variables.is_empty())
+        {
+            notes +=
+                "This ran outside of the lock, so its folder and variables don't carry over.\n";
+        }
+        if !is_outside {
+            let last = changes.as_ref().map_or(folder, |it| &it.folder);
+            notes += &self.ends_in(last, &mut state);
+        }
+        if let Some(changes) = changes {
             if cfg!(windows) {
                 // `Foo` and `FOO` are the same variable there.
                 let changed = &changes.variables;
@@ -1018,6 +1414,10 @@ impl Call {
         let meaning = ran.meaning(&self.command, &collected.text);
         let inside = ran.inside(meaning, took, &collected, command);
         notes += &ran.how_it_ended(meaning, inside.but, command);
+        if let Some(hint) = hint_at_lock(command, ran.is_error(meaning), &collected.text) {
+            notes += "\n";
+            notes += hint;
+        }
         let mut details = ran.details(meaning, took, &collected, &inside.checks);
         let folder = state.folder.as_ref().unwrap_or(&self.session_folder);
         details["folder"] = json!(folder.to_string_lossy());
@@ -1026,7 +1426,7 @@ impl Call {
             parts: vec![Part::Text(with_line_end(collected.text) + &notes)],
             is_error: ran.is_error(meaning),
             details,
-            state: (state != self.state).then(|| json!(state)),
+            state: (state != self.saved).then(|| state.save()),
             ..ToolOutcome::default()
         }
     }
@@ -1034,7 +1434,12 @@ impl Call {
     /// The next command starts where this one has ended, if it can. Returns what the agent has to know about that.
     fn ends_in(&self, folder: &Path, state: &mut State) -> String {
         let name = folder.display();
+        // A program in the lock could have made that up, and Windows would sign in there.
+        let is_away = || paths::away_from(&self.session_folder, folder).is_some();
         let problem = match folder.to_str() {
+            _ if matches!(self.runs, Runs::In(_)) && is_away() => {
+                format!("No command can start there, because it's on another computer: {name}")
+            }
             _ if is_gone(folder) => format!("The folder is gone: {name}"),
             None => {
                 format!("Folder: {name}\nNo command can start there, because the name isn't UTF-8.")
@@ -1187,14 +1592,16 @@ fn end_of(command: &Watched, over: Over) -> ToolOutcome {
     };
     let why = (ran.end == End::TimedOut).then(why).flatten();
     let more = ran.what_else().map(|more| format!("{more}\n"));
+    let hint = hint_at_lock(command, ran.is_error(meaning), &rest.text);
     let mut details = ran.details(meaning, took, &rest, &inside.checks);
     add_to(&mut details, news.details);
     let text = format!(
-        "This {how}: {name}\n{}{}{}{}{}",
+        "This {how}: {name}\n{}{}{}{}{}{}",
         why.unwrap_or_default(),
         with_line_end(rest.text),
         with_line_end(news.text),
         more.unwrap_or_default(),
+        with_line_end(hint.unwrap_or_default().into()),
         command.output().place(),
     );
     ToolOutcome {

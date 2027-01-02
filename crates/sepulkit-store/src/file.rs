@@ -27,8 +27,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    AllChanged, Branch, CallHead, SessionInfo, Spent, StoreError,
-    disk::{Safety, begin, close_unfinished, create_unfinished, open_database, open_unfinished},
+    AllChanged, Branch, CallHead, Care, SessionInfo, Spent, StoreError,
+    disk::{
+        LOCK_PATIENCE, Safety, begin, close_unfinished, create_unfinished, open_database,
+        open_unfinished, set_care,
+    },
     row::{from_row, to_row},
 };
 
@@ -104,6 +107,11 @@ const IMPORT: &str = "import";
 
 pub(crate) struct SessionFile {
     db: Connection,
+    safety: Safety,
+    /// How SQLite saves at the moment.
+    care: Care,
+    /// A power cut could still undo something that was [saved quickly](Care::Quick).
+    is_at_risk: bool,
     /// The newest turn, which new records belong to.
     turn: Option<TurnRow>,
 }
@@ -156,7 +164,18 @@ impl SessionFile {
         let mut turn = None;
         append(&tx, &mut turn, entries)?;
         tx.commit()?;
-        Ok(Self { db, turn })
+        Ok(Self::new(db, safety, turn))
+    }
+
+    /// A database starts with [`Care::Sync`].
+    fn new(db: Connection, safety: Safety, turn: Option<TurnRow>) -> Self {
+        Self {
+            db,
+            safety,
+            care: Care::Sync,
+            is_at_risk: false,
+            turn,
+        }
     }
 
     /// `None` if the file was never finished, because Sepulkit died while creating it.
@@ -166,7 +185,43 @@ impl SessionFile {
             return Ok(None);
         }
         let turn = newest_turn(&db)?;
-        Ok(Some(Self { db, turn }))
+        Ok(Some(Self::new(db, safety, turn)))
+    }
+
+    /// Saves all that `change` does, or nothing at all.
+    fn save(
+        &mut self,
+        care: Care,
+        change: impl FnOnce(&Connection) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        if self.care != care {
+            set_care(&self.db, self.safety, care)?;
+            self.care = care;
+        }
+        let tx = begin(&mut self.db)?;
+        change(&tx)?;
+        if care == Care::Sync && self.is_at_risk {
+            write_something(&tx)?;
+        }
+        tx.commit()?;
+        self.is_at_risk = care == Care::Quick;
+        Ok(())
+    }
+
+    pub fn is_at_risk(&self) -> bool {
+        self.is_at_risk
+    }
+
+    /// From now on, a power cut doesn't undo anything that was [saved quickly](Care::Quick) before. That can be done
+    /// later, too, so this fails at once if something else has the file locked.
+    pub fn settle(&mut self) -> Result<(), StoreError> {
+        if !self.is_at_risk {
+            return Ok(());
+        }
+        self.db.busy_timeout(Duration::ZERO)?;
+        let settled = self.save(Care::Sync, |_| Ok(()));
+        self.db.busy_timeout(LOCK_PATIENCE)?;
+        settled
     }
 
     pub fn db(&self) -> &Connection {
@@ -182,33 +237,35 @@ impl SessionFile {
         has_moved: bool,
     ) -> Result<(), StoreError> {
         let mut turn = self.turn;
-        let tx = begin(&mut self.db)?;
-        append(&tx, &mut turn, entries)?;
-        set_now(&tx, info, unfinished)?;
-        if has_moved {
-            set(&tx, "folder", &info.folder)?;
-        }
-        tx.commit()?;
+        self.save(Care::Sync, |db| {
+            append(db, &mut turn, entries)?;
+            set_now(db, info, unfinished)?;
+            if has_moved {
+                set(db, "folder", &info.folder)?;
+            }
+            Ok(())
+        })?;
         self.turn = turn;
         Ok(())
     }
 
-    pub fn set_title(&mut self, title: &str) -> Result<(), StoreError> {
-        let tx = begin(&mut self.db)?;
-        set(&tx, "title", &title)?;
-        Ok(tx.commit()?)
+    pub fn set_title(&mut self, title: &str, care: Care) -> Result<(), StoreError> {
+        self.save(care, |db| set(db, "title", &title))
     }
 
-    pub fn set_extra(&mut self, key: &str, value: Option<&Value>) -> Result<(), StoreError> {
+    pub fn set_extra(
+        &mut self,
+        key: &str,
+        value: Option<&Value>,
+        care: Care,
+    ) -> Result<(), StoreError> {
         let key = format!("{EXTRA}{key}");
-        let tx = begin(&mut self.db)?;
-        match value {
-            Some(value) => set(&tx, &key, value)?,
-            None => tx
+        self.save(care, |db| match value {
+            Some(value) => set(db, &key, value),
+            None => Ok(db
                 .execute("DELETE FROM info WHERE key = ?1", [&key])
-                .map(drop)?,
-        }
-        Ok(tx.commit()?)
+                .map(drop)?),
+        })
     }
 
     /// What an agent needs to go on. Reads nothing that's older than the current stretch.
@@ -266,7 +323,7 @@ impl SessionFile {
         db.execute_batch("BEGIN")?;
         db.execute_batch(SCHEMA)?;
         db.execute_batch(BRANCHES)?;
-        Ok(Self { db, turn: None })
+        Ok(Self::new(db, Safety::None, None))
     }
 
     /// Goes on with a new file after a [break](SessionFile::pause).
@@ -274,7 +331,7 @@ impl SessionFile {
         let db = open_unfinished(path)?;
         let turn = newest_turn(&db)?;
         db.execute_batch("BEGIN")?;
-        Ok(Self { db, turn })
+        Ok(Self::new(db, Safety::None, turn))
     }
 
     /// Closes a new file, but only for a while.
@@ -1239,6 +1296,12 @@ fn set(db: &Connection, key: &str, value: &impl Serialize) -> Result<(), StoreEr
     Ok(())
 }
 
+/// If nothing changes, SQLite writes nothing, and then it doesn't wait for the disk either. It always writes this.
+fn write_something(db: &Connection) -> rusqlite::Result<()> {
+    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    db.pragma_update(None, "user_version", version)
+}
+
 fn json(value: &impl Serialize) -> Result<String, StoreError> {
     serde_json::to_string(value).map_err(|error| StoreError::Disk(error.to_string()))
 }
@@ -1280,4 +1343,56 @@ fn from_text<T: std::str::FromStr<Err: std::error::Error + Send + Sync + 'static
 
 pub(crate) fn parse_session_id(name: &str) -> Option<SessionId> {
     name.parse().ok().map(SessionId)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::disk::testing::{info, is_careful, written};
+
+    #[test]
+    fn what_was_saved_quickly_gets_to_the_disk_with_the_next_careful_change() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("session.db");
+        let info = info();
+        let mut file = SessionFile::create(&path, &info, &[], Safety::PowerCut).unwrap();
+        let settles = |file: &mut SessionFile| {
+            let before = written(&path);
+            file.settle().unwrap();
+            assert!(!file.is_at_risk() && is_careful(&file.db));
+            written(&path) > before
+        };
+        assert!(!settles(&mut file));
+
+        file.set_title("Quick", Care::Quick).unwrap();
+        assert!(file.is_at_risk() && !is_careful(&file.db));
+        // The disk is full, for example.
+        let failed = file.save(Care::Sync, |_| Err(StoreError::NotFound));
+        assert!(failed.is_err() && file.is_at_risk());
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let start = Instant::now();
+        assert!(file.settle().is_err() && file.is_at_risk());
+        assert!(start.elapsed() < LOCK_PATIENCE / 2, "it has waited");
+        drop(other);
+        assert!(settles(&mut file));
+        assert!(!settles(&mut file));
+
+        // It's the same value, but this time, it has to stay.
+        file.set_extra("read", Some(&json!(true)), Care::Quick)
+            .unwrap();
+        let before = written(&path);
+        file.set_extra("read", Some(&json!(true)), Care::Sync)
+            .unwrap();
+        assert!(written(&path) > before && is_careful(&file.db));
+        assert!(!settles(&mut file));
+
+        file.set_title("Quick again", Care::Quick).unwrap();
+        file.append(&[], &info, false, false).unwrap();
+        assert!(!settles(&mut file));
+    }
 }

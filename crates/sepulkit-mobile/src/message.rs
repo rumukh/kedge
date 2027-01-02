@@ -894,6 +894,8 @@ pub struct Talk {
     /// Where it works there, the way in which people write it.
     pub folder: Option<String>,
     pub is_trusted: Option<bool>,
+    /// Whether commands are locked in there as long as the user doesn't trust the folder.
+    pub is_locked: bool,
     pub allows_all: AllowsAll,
     /// For what it counts if the user changes that here.
     pub scope: Scope,

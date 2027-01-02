@@ -344,6 +344,7 @@ mod tests {
             choices: None,
             allows_all: None,
             last_change: None,
+            locks_strangers: false,
         };
         let mut heard = Heard::now(&host);
         assert!(heard.news(&host).is_empty());

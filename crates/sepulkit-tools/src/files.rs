@@ -22,6 +22,8 @@ mod system;
 use journal::{Decided, Move, Plan};
 pub use journal::{Journal, finish};
 use system::Draft;
+#[cfg(windows)]
+pub use system::create_folders;
 
 /// How long to wait for a file that another program has locked. Virus scanners do that for a
 /// moment after a file was written, and on a busy computer the moment can be long.
@@ -588,7 +590,7 @@ mod tests {
             assert!(!ren.output().unwrap().status.success());
         }
         drop(draft);
-        let held = system::hold(&sub).unwrap();
+        let held = crate::paths::held::hold(&sub).unwrap();
         assert!(fs::rename(&sub, root.join("other")).is_err());
         assert!(fs::rename(root.join("project"), root.join("other")).is_err());
         drop(held);

@@ -21,8 +21,9 @@ use serde_json::{Value, json};
 
 use crate::{
     Count, arguments, blocking, call_check, failure, files, is_unclear, media, paths,
+    shell::Locks,
     text::Encoding,
-    trust::{MOVED_AWAY, away},
+    trust::{MOVED, MOVED_AWAY, UNTRUSTED, away, is_own},
 };
 
 /// How much text a model gets at once, in bytes. That's a long source file, and about 12,000
@@ -41,6 +42,7 @@ const LARGEST_COUNTED: u64 = 1 << 30;
 
 pub struct Read {
     spec: ToolSpec,
+    locks: Arc<Locks>,
     earlier: [ToolSpec; 1],
 }
 
@@ -53,7 +55,7 @@ struct Arguments {
 }
 
 impl Read {
-    pub fn new() -> Self {
+    pub fn new(locks: Arc<Locks>) -> Self {
         let spec = ToolSpec {
             name: "read".into(),
             description: format!(
@@ -92,6 +94,7 @@ impl Read {
         Self {
             spec,
             earlier: [before_recordings],
+            locks,
         }
     }
 }
@@ -110,12 +113,13 @@ impl Tool for Read {
         let Arguments { path, .. } = arguments(arguments_)?;
         let path = paths::absolute(&place.folder, &path);
         let title = format!("Read {}", paths::short(&path, &place.folder));
-        let why_ask = why_ask(&path, place);
+        let why_ask = why_ask(&path, place).or_else(|| is_private(&path, place, &self.locks));
         Ok(call_check(&title, true, why_ask.as_deref()))
     }
 
     async fn run(&self, arguments_: Value, context: ToolContext) -> ToolOutcome {
         let cancel = context.cancel.clone();
+        let locks = self.locks.clone();
         blocking(&cancel, move |_| {
             let arguments: Arguments = arguments(&arguments_)?;
             let place = &context.place;
@@ -128,7 +132,18 @@ impl Tool for Read {
             if context.approved.is_none() && why_ask(&path, place).is_some() {
                 return Err(format!("{name}: {MOVED_AWAY}"));
             }
-            let opened = files::open(&path).map_err(|problem| {
+            let open = || {
+                if place.trusted || !place.locks || context.approved.is_some() {
+                    return files::open(&path);
+                }
+                // A program of a stranger could put a link there at any moment.
+                let target = paths::target(&path)?;
+                match is_private(&target, place, &locks) {
+                    Some(_) => Err(io::Error::other(MOVED)),
+                    None => files::open_target(&target),
+                }
+            };
+            let opened = open().map_err(|problem| {
                 let is_missing = problem.kind() == io::ErrorKind::NotFound;
                 let others = is_missing.then(|| close_by(&arguments.path, place));
                 let others = others.flatten().unwrap_or_default();
@@ -154,6 +169,19 @@ fn why_ask(path: &Path, place: &Workplace) -> Option<String> {
         return None;
     }
     paths::away_from(&place.folder, path).map(|name| away(&name, false))
+}
+
+/// Commands that are locked in can't read this file. But if they may use the internet, they could send away what the
+/// agent tells them. So the user has to know before it gets to know that.
+fn is_private(path: &Path, place: &Workplace, locks: &Locks) -> Option<String> {
+    let temporary = place.internet.then(|| locks.temporary(place))??;
+    // Nobody can read what isn't there.
+    let target = paths::target(path).ok()?;
+    (!is_own(&target, place, &temporary)).then(|| {
+        format!(
+            "{UNTRUSTED} Its commands may use the internet, so they could send away what's in here."
+        )
+    })
 }
 
 /// What else to say if there's nothing at a path: where the file is, if it's in a place that an agent mixes
@@ -415,7 +443,7 @@ mod tests {
     use crate::testing::{Session, text};
 
     async fn read(session: &mut Session, arguments: Value) -> String {
-        let outcome = session.call(&Read::new(), arguments).await;
+        let outcome = session.call(&Read::new(Arc::default()), arguments).await;
         assert!(!outcome.is_error, "{}", text(&outcome));
         text(&outcome)
     }
@@ -426,7 +454,7 @@ mod tests {
     #[tokio::test]
     async fn a_stranger_never_gets_a_sign_in_without_a_question() {
         let session = Session::new();
-        let tool = Read::new();
+        let tool = Read::new(Arc::default());
         let away = json!({ "path": r"\\sepulkit.invalid\share\a.txt" });
         let ask = |arguments: &Value, place: &Workplace| {
             let check = tool.check(arguments, place).unwrap();
@@ -514,7 +542,7 @@ mod tests {
         }
 
         let arguments = json!({ "path": "a", "offset": 60_001 });
-        let outcome = session.call(&Read::new(), arguments).await;
+        let outcome = session.call(&Read::new(Arc::default()), arguments).await;
         assert_eq!(text(&outcome), "a: the file has only 60000 lines");
     }
 
@@ -558,7 +586,9 @@ mod tests {
             .unwrap();
         // The content decides, not the name.
         fs::write(session.folder().join("a.txt"), &png).unwrap();
-        let outcome = session.call(&Read::new(), json!({ "path": "a.txt" })).await;
+        let outcome = session
+            .call(&Read::new(Arc::default()), json!({ "path": "a.txt" }))
+            .await;
         let [Part::Text(note), Part::Image { blob, media_type }] = &*outcome.parts else {
             panic!("{outcome:?}");
         };
@@ -575,7 +605,7 @@ mod tests {
         let recording = include_bytes!("../tests/recordings/vorbis.ogg");
         fs::write(session.folder().join("bell.dat"), recording).unwrap();
         let arguments = json!({ "path": "bell.dat" });
-        let outcome = session.call(&Read::new(), arguments).await;
+        let outcome = session.call(&Read::new(Arc::default()), arguments).await;
         let [
             Part::Text(note),
             Part::File {
@@ -596,7 +626,7 @@ mod tests {
         large.resize(20_000_001, 0);
         fs::write(session.folder().join("large.wav"), large).unwrap();
         let outcome = session
-            .call(&Read::new(), json!({ "path": "large.wav" }))
+            .call(&Read::new(Arc::default()), json!({ "path": "large.wav" }))
             .await;
         let problem = "large.wav: this recording is too large: 20 MB. At most 20 MB fit";
         assert!(text(&outcome).starts_with(problem), "{}", text(&outcome));
@@ -620,14 +650,16 @@ mod tests {
                 ("/dev/zero", "isn't an ordinary file")
             },
         ] {
-            let outcome = session.call(&Read::new(), json!({ "path": path })).await;
+            let outcome = session
+                .call(&Read::new(Arc::default()), json!({ "path": path }))
+                .await;
             let text = text(&outcome).replace('\\', "/");
             assert!(
                 outcome.is_error && text.contains(expected),
                 "{path}: {text}"
             );
         }
-        let place = session.place(&Read::new());
+        let place = session.place(&Read::new(Arc::default()));
         for (arguments, expected) in [
             (json!({}), "missing field `path`"),
             (json!({ "path": "a", "lines": 3 }), "unknown field `lines`"),
@@ -637,7 +669,9 @@ mod tests {
                 "must be a whole number",
             ),
         ] {
-            let problem = Read::new().check(&arguments, &place).unwrap_err();
+            let problem = Read::new(Arc::default())
+                .check(&arguments, &place)
+                .unwrap_err();
             assert!(problem.contains(expected), "{problem}");
         }
     }

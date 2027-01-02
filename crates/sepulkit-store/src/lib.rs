@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use self::{
-    disk::{Obstacle, look_for_obstacle, remove_folder},
+    disk::{Care, Obstacle, look_for_obstacle, remove_folder},
     import::{Branch, Import, Origin, Recording, Since},
     reader::Reader,
     session::Session,

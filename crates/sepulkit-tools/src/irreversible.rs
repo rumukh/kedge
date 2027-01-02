@@ -255,6 +255,14 @@ pub fn why_ask(command: &str, situation: &Situation) -> Option<String> {
     walker.why_ask()
 }
 
+/// The same for a command that's locked in. Only what's in the project can get lost there, so nothing else counts.
+pub fn why_ask_in_lock(command: &str, situation: &Situation) -> Option<String> {
+    let mut walker = walk::Walker::new(situation);
+    walker.go_through(command);
+    let inside = walker.places.inside.take();
+    (!inside.is_empty()).then(|| Vec::from_iter(inside).join("\n"))
+}
+
 /// What a command takes away, or could take away.
 #[derive(Debug, Default)]
 pub struct Taken {

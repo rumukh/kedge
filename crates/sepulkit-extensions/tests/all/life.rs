@@ -1565,6 +1565,10 @@ export default extension({
     assert_eq!(asks("files.tidy"), Some(both));
     session.ok("files.write", json!({})).await;
     assert_eq!(session.ok("files.find", json!({})).await, "a.txt");
+    // A command could send away what this has only read.
+    session.internet.store(true, Ordering::Relaxed);
+    assert_eq!(asks("files.find").as_deref(), Some(untrusted));
+    session.internet.store(false, Ordering::Relaxed);
     let extensions = &world.extensions;
     let problems = [
         session.err("files.sneaky", json!({})).await,

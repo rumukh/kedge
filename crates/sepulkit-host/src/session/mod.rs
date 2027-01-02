@@ -53,7 +53,7 @@ use sepulkit_link::{
     extension::{AddFile, Chain, Dispatched, FromAgent, Starter},
     files, memory,
 };
-use sepulkit_store::{NewSession, StoreError};
+use sepulkit_store::{Care, NewSession, StoreError};
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, mpsc::UnboundedSender, oneshot};
 
@@ -501,6 +501,8 @@ impl Actor {
                     job.map_err(|_| RecvTimeoutError::Disconnected)
                 }
             };
+            // Something else may already be there.
+            let is_busy = job.is_ok();
             match job {
                 Ok(job) => {
                     pulse.start();
@@ -518,6 +520,7 @@ impl Actor {
                 open.on_time();
                 open.sync();
                 open.answer_late_ones();
+                open.settle(is_busy);
             }
             self.go_on_letting_go();
             self.go_on_ending();
@@ -1149,7 +1152,7 @@ impl Actor {
         if let Some(chat) = chat {
             chat.keep();
         }
-        agent.set_extra(Marks::KEY, Some(marks.to_json()))?;
+        agent.set_extra(Marks::KEY, Some(marks.to_json()), Care::Sync)?;
         let mut open = Open::new(host.clone(), agent, self.reports.clone())?;
         open.look_at_allow_all();
         open.look_at_change();
@@ -1180,7 +1183,7 @@ impl Actor {
             open.marks.chain = new.chain;
             open.marks.sent_from = new.sent_from;
             let marks = open.marks.to_json();
-            let saved = open.agent.set_extra(Marks::KEY, Some(marks));
+            let saved = open.agent.set_extra(Marks::KEY, Some(marks), Care::Sync);
             // All names in there are made from this one. And if it isn't saved, whoever tries again
             // has to get here again.
             self.open = None;

@@ -14,9 +14,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ahp_types::state::{SessionStatus, SessionSummary};
+use ahp_types::{
+    actions::{SessionIsReadChangedAction, StateAction},
+    state::{SessionStatus, SessionSummary},
+};
 use sepulkit_link::{
-    client::Target,
+    client::{self, Target},
     devices::Rights,
     extensions::{
         CHANGE_EXTENSION, ChangeExtension, Changed, ChangedTo, EXTENSIONS, Event, ExtensionChange,
@@ -36,7 +39,7 @@ use crate::{
     extensions::{change, event_in, ext, panel, start},
     imports::{ONLY_WHEN_OPENED, new_log},
     pair,
-    rig::{Follower, Rig, Talk, options},
+    rig::{Follower, Rig, Talk, options, turn_started},
 };
 
 fn print_head() {
@@ -132,6 +135,116 @@ async fn speed_from_a_prompt_to_the_request() {
         waits.push(start.elapsed());
     }
     sum_up("from a question to the answer, at the same time", waits);
+}
+
+/// The same as [`Follower::prompt`], but whatever happens in the meantime can be seen at once.
+fn send(client: &Follower, talk: &Talk, title: &str) {
+    let (asking, chat) = (client.client.clone(), talk.chat.clone());
+    let prompt = turn_started(&Uuid::now_v7().to_string(), title);
+    tokio::spawn(async move { asking.dispatch(&chat, &prompt).await.unwrap() });
+}
+
+/// Who says that the agent is done: the conversation or the list. A phone in a pocket hears of it two seconds after the
+/// list, on purpose.
+#[derive(Clone, Copy, PartialEq)]
+enum Says {
+    Chat,
+    Row,
+}
+
+fn says_end(event: &client::Event, talk: &Talk) -> Option<Says> {
+    use client::Event::{Changed, SessionChanged};
+    match event {
+        Changed(change) if change.channel == talk.chat => {
+            matches!(change.action, StateAction::ChatTurnComplete(_)).then_some(Says::Chat)
+        }
+        SessionChanged { session, changes } if *session == talk.session => {
+            let status = SessionStatus(changes.status?);
+            (!status.contains(SessionStatus::InProgress)).then_some(Says::Row)
+        }
+        _ => None,
+    }
+}
+
+/// When each of these has said it.
+async fn ends(client: &mut Follower, talk: &Talk, all: &[Says]) -> Vec<u64> {
+    let mut times = vec![None; all.len()];
+    while times.contains(&None) {
+        client.next().await;
+        let now = micros_now();
+        let said = client.events.last().and_then(|it| says_end(it, talk));
+        let place = all.iter().position(|it| Some(*it) == said);
+        if let Some(time) = place.map(|place| &mut times[place]) {
+            time.get_or_insert(now);
+        }
+    }
+    times.into_iter().flatten().collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it only measures"]
+async fn speed_at_the_end_of_a_turn() {
+    let rig = Rig::with_host();
+    let mut client = rig.client().await;
+    let talk = client.new_session(&rig).await;
+    client.ask(&talk, "first").await;
+    let all = [Says::Chat, Says::Row];
+    let (mut ended, mut sent) = (HashMap::new(), HashMap::new());
+    let (mut later, mut later_if_seen) = (Vec::new(), Vec::new());
+    let between = |times: &[u64]| Duration::from_micros(times[1].saturating_sub(times[0]));
+    for number in 0..200 {
+        // Until nothing of the last turn is on its way any more.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        while client.try_next() {}
+        let title = format!("one {number}");
+        send(&client, &talk, &title);
+        let times = ends(&mut client, &talk, &all).await;
+        ended.insert(title, times[0]);
+        later.push(between(&times));
+
+        // The user looks at it while it's at work. So its end is news again, and there's more to save.
+        let slow = Step {
+            pieces: 2,
+            pause: 50,
+            ..say("Done.")
+        };
+        send(&client, &talk, &prompt("Take your time", &[slow]));
+        let is_busy = |it: &Follower| it.chat(&talk).active_turn.as_ref().map(drop);
+        client.until("the start", is_busy).await;
+        let seen = StateAction::SessionIsReadChanged(SessionIsReadChangedAction { is_read: true });
+        client.client.dispatch(&talk.session, &seen).await.unwrap();
+        let times = ends(&mut client, &talk, &all).await;
+        later_if_seen.push(between(&times));
+
+        // They've already written the next prompt, and send it at the very moment when the last turn is over.
+        send(&client, &talk, &format!("two {number}"));
+        ends(&mut client, &talk, &all[..1]).await;
+        let title = format!("three {number}");
+        sent.insert(title.clone(), micros_now());
+        send(&client, &talk, &title);
+        ends(&mut client, &talk, &all[..1]).await;
+    }
+    print_head();
+    let requests = rig.requests();
+    let asked = |title: &String| {
+        let request = requests.iter().find(|it| it.title == *title);
+        request.map(|it| it.at).unwrap()
+    };
+    let took = ended.iter().map(|(title, ended)| ended - asked(title));
+    sum_up(
+        "from the last request until the conversation says it's done",
+        took.map(Duration::from_micros).collect(),
+    );
+    sum_up("from then until the list says so, too", later);
+    sum_up(
+        "the same if the user has looked at it meanwhile",
+        later_if_seen,
+    );
+    let waits = sent.iter().map(|(title, sent)| asked(title) - sent);
+    sum_up(
+        "from a prompt at that moment to the request",
+        waits.map(Duration::from_micros).collect(),
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -30,7 +30,7 @@ use sepulkit_import::{
     Client, FoundState, ImportError, Imported, Importer, News, Progress, Source, Starter, Totals,
     What,
 };
-use sepulkit_store::{Branch, Origin, Reader, Session, Store};
+use sepulkit_store::{Branch, Care, Origin, Reader, Session, Store};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -1193,7 +1193,10 @@ fn going_back_in_copilot_loses_nothing() {
     let before = sepulkit.show(log.id);
     let agents = sepulkit.store.read(log.id).unwrap().branches().unwrap();
     assert_eq!(agents.len(), 1);
-    sepulkit.open(log.id).set_title("Mine".into()).unwrap();
+    sepulkit
+        .open(log.id)
+        .set_title("Mine".into(), Care::Sync)
+        .unwrap();
 
     log.go_back_to(&one);
     log.prompt("Three");
@@ -1645,7 +1648,10 @@ fn titles_and_archived_sessions() {
     );
 
     // A new title counts as something new, but the user's own title in Sepulkit counts more.
-    sepulkit.open(ids[1]).set_title("Mine".into()).unwrap();
+    sepulkit
+        .open(ids[1])
+        .set_title("Mine".into(), Care::Sync)
+        .unwrap();
     app.execute_batch("UPDATE sessions SET title = 'New'; UPDATE workspaces SET name = 'New'")
         .unwrap();
     let list = sepulkit.importer.list().unwrap();

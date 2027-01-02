@@ -400,6 +400,11 @@ fn an_agent_changes_files_with_the_real_tools() {
     let result = requests[3]["messages"].as_array().unwrap().last().unwrap();
     assert_eq!(result["role"], "tool");
     assert!(result["content"].to_string().contains("Ahoy"), "{result}");
+    // As long as nobody wants locks, it doesn't hear of them.
+    let mut tools = requests[0]["tools"].as_array().unwrap().iter();
+    let shell = tools.find(|it| it["function"]["name"] == "shell").unwrap();
+    let parameters = &shell["function"]["parameters"]["properties"];
+    assert!(parameters.get("command").is_some() && parameters.get("outside").is_none());
 
     let status = || real.fine(&["status"]);
     wait_until("the account", || {

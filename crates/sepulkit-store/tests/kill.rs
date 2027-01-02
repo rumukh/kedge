@@ -7,6 +7,9 @@
 //! Some commands go on for a moment after their calls, and end with the process. Some prompts come while
 //! the model is thinking, and then its reply has to make way for them.
 //!
+//! After each step, the host notes something without waiting for the disk, and says so. A kill doesn't undo that
+//! either.
+//!
 //! `SEPULKIT_KILLS` sets the number of kills.
 
 use std::{
@@ -19,7 +22,7 @@ use std::{
         Arc, Mutex,
         mpsc::{self, Receiver, RecvTimeoutError},
     },
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -37,7 +40,7 @@ use sepulkit_core::{
     time::Timestamp,
     tool::{Background, CallCheck, ToolOutcome, ToolSpec},
 };
-use sepulkit_store::{NewSession, Session, Store};
+use sepulkit_store::{Care, NewSession, Session, SessionInfo, Store};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -46,6 +49,8 @@ const SESSIONS: usize = 3;
 /// How many prompts a session may have left before it gets more, so that they don't pile up on a
 /// slow disk.
 const MOST_OPEN: usize = 4;
+/// Where the host notes how many steps it has done in a session.
+const STEPS: &str = "steps";
 
 fn session_id(number: usize) -> SessionId {
     SessionId(Uuid::from_u128(0x5e55_0000 + number as u128))
@@ -53,6 +58,10 @@ fn session_id(number: usize) -> SessionId {
 
 fn now() -> Timestamp {
     SystemTime::now().into()
+}
+
+fn steps_of(info: &SessionInfo) -> u64 {
+    info.extra.get(STEPS).map_or(0, |it| it.as_u64().unwrap())
 }
 
 fn setup() -> Setup {
@@ -124,6 +133,7 @@ fn serve(store: &Store, number: usize, folder: &Path, prompts: &Receiver<String>
     }
     session.consults(true);
     let mut later = Later::default();
+    let mut steps = steps_of(session.info());
     loop {
         while let Ok(prompt) = prompts.try_recv() {
             inputs.push_back(prompt_input(&prompt));
@@ -148,6 +158,13 @@ fn serve(store: &Store, number: usize, folder: &Path, prompts: &Receiver<String>
             }
         };
         step(&mut session, number, folder, input, &mut inputs, &mut later);
+        steps += 1;
+        let noted = session.set_extra(STEPS, Some(steps.into()), Care::Quick);
+        noted.unwrap();
+        say(format!("noted {number} {steps}"));
+        if steps.is_multiple_of(5) {
+            session.settle().unwrap();
+        }
     }
 }
 
@@ -372,6 +389,7 @@ fn fnv(text: &str) -> u64 {
 
 struct Host {
     process: Child,
+    listener: Option<JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -381,6 +399,8 @@ struct Heard {
     idle: HashSet<usize>,
     /// How many prompts each session got since then.
     open: [usize; SESSIONS],
+    /// How many steps of each session the host has noted.
+    steps: [u64; SESSIONS],
 }
 
 impl Host {
@@ -394,7 +414,7 @@ impl Host {
             .spawn()
             .unwrap();
         let lines = BufReader::new(process.stdout.take().unwrap()).lines();
-        thread::spawn(move || {
+        let listener = thread::spawn(move || {
             for line in lines.map_while(Result::ok) {
                 let mut heard = heard.lock().unwrap();
                 let words: Vec<&str> = line.split(' ').collect();
@@ -409,11 +429,18 @@ impl Host {
                         heard.idle.insert(session);
                         heard.open[session] = 0;
                     }
+                    ["noted", session, steps] => {
+                        let session: usize = session.parse().unwrap();
+                        heard.steps[session] = steps.parse().unwrap();
+                    }
                     _ => {}
                 }
             }
         });
-        Self { process }
+        Self {
+            process,
+            listener: Some(listener),
+        }
     }
 
     /// May fail, because the host can be gone at any time.
@@ -424,11 +451,14 @@ impl Host {
     }
 }
 
-/// Kills it.
+/// Kills it, and listens to its last words.
 impl Drop for Host {
     fn drop(&mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
+        if let Some(listener) = self.listener.take() {
+            let _ = listener.join();
+        }
     }
 }
 
@@ -449,7 +479,7 @@ fn killing_the_process_loses_nothing_and_repeats_nothing() {
         (chance >> 33) % end
     };
 
-    for _ in 0..kills {
+    for kill in 0..kills {
         let mut host = Host::start(folder.path(), heard.clone());
         resend(&mut host, &sent, &heard);
         let end = Instant::now() + Duration::from_millis(30 + random(400));
@@ -467,6 +497,10 @@ fn killing_the_process_loses_nothing_and_repeats_nothing() {
             thread::sleep(Duration::from_millis(random(12)));
         }
         drop(host);
+        // The other half is for the next host, so that it's the first one that looks at what's left.
+        if kill.is_multiple_of(2) {
+            check_notes(folder.path(), &heard);
+        }
     }
 
     // Now in peace.
@@ -497,6 +531,29 @@ fn killing_the_process_loses_nothing_and_repeats_nothing() {
 
     let counts = check(folder.path(), &sent);
     println!("{kills} kills, {} prompts, {counts}", sent.len());
+}
+
+/// What a dead host has noted is in the list and in the session. And if the list doesn't know the last of it, somebody
+/// will look into that.
+fn check_notes(folder: &Path, heard: &Mutex<Heard>) {
+    let store = Store::open(&folder.join("store"), Duration::from_secs(10)).unwrap();
+    let unfinished = store.unfinished().unwrap();
+    let listed = store.list().unwrap();
+    for (number, heard) in heard.lock().unwrap().steps.into_iter().enumerate() {
+        let id = session_id(number);
+        let Some(listed) = listed.iter().find(|it| it.info.id == id) else {
+            assert_eq!(heard, 0, "session {number} is gone");
+            continue;
+        };
+        let (listed, saved) = (&listed.info, store.read(id).unwrap().info().unwrap());
+        let (in_list, in_session) = (steps_of(listed), steps_of(&saved));
+        let all = format!("heard of {heard}, {in_list} in the list, {in_session} in the session");
+        assert!(in_list >= heard && in_session >= heard, "{all}");
+        assert!(
+            in_list == in_session || unfinished.contains(&id),
+            "nobody will find out: {all}"
+        );
+    }
 }
 
 /// The size of everything that requests and commands leave behind.

@@ -34,7 +34,7 @@ use ahp_types::{
 use sepulkit_core::{
     agent::{
         Action, Event, FailureKind, Input, ModelChoice, NoteReason, Output, Prompt, Refusal, Taken,
-        TurnEnd,
+        TurnEnd, Work,
     },
     id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
     message::{self, Usage, UserMessage},
@@ -50,7 +50,8 @@ use sepulkit_link::{
     extension::{self, AddFile, AddedFile, Context, Cost, SessionExtra, UseOfKeeping},
     files,
 };
-use sepulkit_store::{Session, StoreError};
+use sepulkit_store::{Care, Session, StoreError};
+use sepulkit_tools::{INTERNET, had_internet, knows_lock};
 use serde_json::Value;
 
 use super::{
@@ -74,6 +75,7 @@ use crate::{
     models, names, notices, prompts,
     rpc::Fault,
     sessions::Inbox,
+    settings::Memory,
     show::{self, Show},
 };
 
@@ -83,6 +85,9 @@ const OUTPUT_PAUSE: Duration = Duration::from_millis(100);
 /// The pause before trying again to save what couldn't be saved. It doubles each time.
 const FIRST_SAVE_PAUSE: Duration = Duration::from_millis(100);
 const LONGEST_SAVE_PAUSE: Duration = Duration::from_secs(5);
+/// When to [wait for the disk](Open::settle). By then, all clients have done what they do by themselves after they've
+/// heard of something. And if a turn has just started, no model has answered yet.
+const SETTLE_AFTER: Duration = Duration::from_millis(200);
 
 /// Clients only learn that something can't be saved if it takes longer than this.
 const SHORT_TROUBLE: Duration = Duration::from_secs(1);
@@ -116,6 +121,8 @@ pub struct Open {
     pub marks: Marks,
     /// When to save the marks. `None` if they haven't changed.
     pub marks_due: Option<Instant>,
+    /// When to [wait for the disk](Self::settle).
+    settle_at: Option<Instant>,
     /// If another program has recorded it.
     source: Option<Source>,
     /// Why the last import didn't bring what's new.
@@ -306,6 +313,7 @@ impl Open {
             need: None,
             marks,
             marks_due: has_no_project.then(Instant::now),
+            settle_at: None,
             source,
             import_problem: None,
             echo: None,
@@ -578,8 +586,9 @@ impl Open {
         }
         if begins_work && self.marks_due.is_some() {
             // If the host dies right after the prompt is saved, nobody comes here again. It wouldn't know, for
-            // example, that the user has gone on here, and delete that together with an old run.
-            self.save_marks();
+            // example, that the user has gone on here, and delete that together with an old run. They're on the disk
+            // with the prompt, because that's in the same file.
+            self.save_marks(Care::Quick);
         }
         let is_stop = matches!(input, Input::Stop { .. });
         let given = self.give(input);
@@ -658,6 +667,7 @@ impl Open {
             }
             Action::Run(work) => {
                 let call = work.call;
+                self.remember_yes(&work);
                 let place = self.place(work.request, work.state.clone());
                 let was_trusted = self.trusted_calls.remove(&call);
                 let scratch = match self.scratch() {
@@ -707,15 +717,52 @@ impl Open {
         }
     }
 
+    /// If the user has agreed that commands in this folder use the internet, later sessions don't have to ask again.
+    fn remember_yes(&self, work: &Work) {
+        let approved = work.approved.as_deref().unwrap_or_default();
+        // Otherwise, nobody has read it.
+        if approved.starts_with(INTERNET) && self.allowed.is_none() {
+            let go_online = |memory: &mut Memory| memory.go_online(&self.folder, self.id, now());
+            if let Err(error) = self.host.remembered.change(go_online) {
+                tracing::warn!(session = %self.id, %error, "couldn't remember a yes for the internet");
+            }
+        }
+    }
+
+    /// If the conversation has begun without a lock, its agent doesn't know how to ask for more than it gets in one. So
+    /// it goes on without.
+    fn knows_lock(&self) -> bool {
+        let known = self.agent.agent().known_tools();
+        known.is_empty() || knows_lock(known)
+    }
+
     /// `state` is the one of the tool.
     pub fn place(&self, request: RequestId, state: Option<Value>) -> Workplace {
         let shell = self.agent.agent().tool_state("shell");
+        let (host, is_trusted) = (&self.host, self.is_trusted());
+        // Otherwise, it may have read something private before, where nobody was asked.
+        let is_from_here = !self.marks.moved && self.source.is_none();
+        let begun_here = is_from_here.then(|| self.agent.info().created);
+        let is_online = || host.remembered.is_online(&self.folder, self.id, begun_here);
+        // If everything is allowed, only the session itself knows it.
+        let had_internet = || shell.is_some_and(had_internet);
+        let allows_all = self.allowed.is_some();
+        let locks = !is_trusted && host.locks(&self.folder, allows_all) && self.knows_lock();
+        let is_from_trusted = || {
+            let repository = sepulkit_paths::repository(&self.folder)?;
+            let common = files::real_path(&repository.common).ok()?;
+            Some(repository.is_worktree && host.is_trusted(&common))
+        };
         Workplace {
             session: self.id,
             request,
             folder: self.agent.info().folder.clone(),
             scratch: self.host.store.scratch_path(self.id),
-            trusted: self.is_trusted(),
+            trusted: is_trusted,
+            allows_all,
+            locks,
+            is_from_trusted: locks && is_from_trusted() == Some(true),
+            internet: locks && (is_online() || allows_all && had_internet()),
             time_zone: self.marks.zone.clone(),
             work: self.agent.agent().work_of_turn().flatten(),
             trusted_folder: self.host.trusted_folder(&self.folder),
@@ -908,9 +955,11 @@ impl Open {
         self.is_folder_missing = !self.is_far && !self.folder.is_dir();
         let folder = (!self.is_far).then_some(&*self.folder);
         let sent_from = self.marks.sent_from.as_ref();
-        let prompt = self.host.system_prompt(self.id, folder, sent_from);
+        let allows_all = self.allowed.is_some();
+        let host = &self.host;
+        let prompt = host.system_prompt(self.id, folder, sent_from, allows_all);
         let shown = customizations::show(&prompt);
-        self.agent.set_setup(self.host.setup(Some(prompt)));
+        self.agent.set_setup(host.setup(Some(prompt)));
         shown
     }
 
@@ -940,8 +989,8 @@ impl Open {
         if self.agent.agent().turn().is_some() {
             return Err(Refusal::Busy.into());
         }
-        let host = self.host.clone();
-        let prompt = host.system_prompt(self.id, Some(&folder), None);
+        let (host, allows_all) = (self.host.clone(), self.allowed.is_some());
+        let prompt = host.system_prompt(self.id, Some(&folder), None, allows_all);
         let customizations = customizations::show(&prompt);
         let setup = host.setup(Some(prompt));
         // Until others can see that this one is there.
@@ -951,6 +1000,7 @@ impl Open {
         drop(kept);
         // Even if it isn't saved yet, the agent is there from now on.
         host.chats.mark(&mut self.marks, &folder, before);
+        self.marks.moved = true;
         self.marks.sent_from = None;
         self.marks_have_changed();
         self.folder = folder;
@@ -1102,7 +1152,7 @@ impl Open {
 
     // Time.
 
-    /// When [`Open::on_time`] has something to do.
+    /// When there's something to do although nobody asks.
     pub fn next_time(&self) -> Option<Instant> {
         let wake = self.wake.as_ref().map(|wake| {
             // The clock may be set, or the computer may sleep. So better look often.
@@ -1114,8 +1164,9 @@ impl Open {
         let late = self.late.iter().filter(|late| late.answer.is_some());
         let consulting = self.consulting.as_ref().filter(|it| !it.is_shown);
         let consulting = consulting.map(|it| it.since + SHORT_ADVICE);
-        let times = output.chain(wake).chain(save).chain(self.marks_due);
-        let times = times.chain(consulting).chain(self.watch.next_look());
+        let times = output.chain(wake).chain(save).chain(self.next_save());
+        let times = times.chain(self.settle_at).chain(consulting);
+        let times = times.chain(self.watch.next_look());
         let times = times.chain(self.changes.next_time());
         times.chain(late.map(|late| late.until)).min()
     }
@@ -1141,10 +1192,6 @@ impl Open {
         if self.has_old_instructions {
             self.update_instructions();
         }
-        if self.marks_due.is_some_and(|due| due <= at) {
-            // They aren't worth holding anything up, so this happens when there's time.
-            self.save_marks();
-        }
         self.look_at_background();
         self.look_at_changes();
         let is_due = |run: &Running| run.show_at.is_some_and(|due| due <= at);
@@ -1155,16 +1202,44 @@ impl Open {
         }
     }
 
+    /// What was [saved quickly](Care::Quick) has to survive a power cut soon, too. Waits for the disk, so this only
+    /// happens when nothing else `is_waiting`. Mostly, there's nothing left to do, because something else was saved in
+    /// the meantime.
+    pub fn settle(&mut self, is_waiting: bool) {
+        if !self.agent.is_at_risk() {
+            self.settle_at = None;
+            return;
+        }
+        let now = Instant::now();
+        let at = *self.settle_at.get_or_insert(now + SETTLE_AFTER);
+        if at > now || is_waiting {
+            return;
+        }
+        self.settle_at = match self.agent.settle() {
+            Ok(()) => None,
+            Err(error) => {
+                tracing::warn!(session = %self.id, %error, "couldn't wait for the disk");
+                Some(now + LONGEST_SAVE_PAUSE)
+            }
+        };
+    }
+
+    /// They're saved right before the [list and the phone hear of it](Self::sync). So these never say anything that isn't
+    /// true any more once the host was killed. But nobody waits for the disk, that's for [later](Self::settle).
     pub fn marks_have_changed(&mut self) {
         self.marks_due.get_or_insert_with(Instant::now);
     }
 
-    /// The user wants this, so nobody hears of it before it's saved. Otherwise, it would be undone if the host
-    /// died right then.
+    /// When to save the marks. If the agent can't save anything at the moment, this wouldn't work either.
+    fn next_save(&self) -> Option<Instant> {
+        self.marks_due.filter(|_| self.unsaved.is_none())
+    }
+
+    /// The user wants this, so nobody hears of it before it's on the disk. Otherwise, it could be undone.
     pub fn save_decision(&mut self, decide: impl FnOnce(&mut Marks)) -> Result<(), Fault> {
         let before = self.marks.clone();
         decide(&mut self.marks);
-        if self.save_marks() {
+        if self.save_marks(Care::Sync) {
             return Ok(());
         }
         self.marks = before;
@@ -1172,9 +1247,15 @@ impl Open {
     }
 
     /// Returns whether it has worked. If not, it's done later.
-    pub fn save_marks(&mut self) -> bool {
-        let marks = self.marks.to_json();
-        self.marks_due = match self.agent.set_extra(Marks::KEY, Some(marks)) {
+    pub fn save_marks(&mut self, care: Care) -> bool {
+        let mut marks = self.marks.clone();
+        // The end of a turn is news again, whatever the user has seen of it before. So if the host dies right after the
+        // end, the next one knows that, too.
+        let is_over = self.agent.agent().turn().is_none();
+        marks.read &= is_over;
+        marks.chat_read &= is_over;
+        let marks = marks.to_json();
+        self.marks_due = match self.agent.set_extra(Marks::KEY, Some(marks), care) {
             Ok(()) => None,
             Err(error) => {
                 tracing::warn!(session = %self.id, %error, "couldn't save the marks of a session");
@@ -1280,7 +1361,8 @@ impl Open {
                 self.turn_has_ended(&end);
             }
             if let Some(title) = title
-                && let Err(error) = self.agent.set_title(title)
+                // The next message would become the title if a power cut undid this.
+                && let Err(error) = self.agent.set_title(title, Care::Quick)
             {
                 tracing::warn!(session = %self.id, %error, "couldn't save a title");
             }
@@ -1436,6 +1518,9 @@ impl Open {
             self.marks.chat_read = is_read;
             self.marks_have_changed();
         }
+        if self.next_save().is_some_and(|due| due <= Instant::now()) {
+            self.save_marks(Care::Quick);
+        }
         let summary = self.update_list();
         let activity = self.chat.activity.clone();
 
@@ -1449,14 +1534,6 @@ impl Open {
         self.sync_background();
         self.sync_chat();
         self.sync_questions();
-        self.look_at_gauges();
-        let meta = self.meta();
-        // The agent already works with a model that may not be saved yet.
-        if self.unsaved.is_none() && self.state.meta != meta {
-            self.tell_session(StateAction::SessionMetaChanged(SessionMetaChangedAction {
-                meta,
-            }));
-        }
         if self.state.activity != activity {
             let action = SessionActivityChangedAction { activity };
             self.tell_session(StateAction::SessionActivityChanged(action));
@@ -1481,6 +1558,16 @@ impl Open {
             self.summary = summary;
         }
         self.sync_need();
+
+        // This comes last, because it reads on the disk what the session has cost, and nothing above needs that.
+        self.look_at_gauges();
+        let meta = self.meta();
+        // The agent already works with a model that may not be saved yet.
+        if self.unsaved.is_none() && self.state.meta != meta {
+            self.tell_session(StateAction::SessionMetaChanged(SessionMetaChangedAction {
+                meta,
+            }));
+        }
     }
 
     fn sync_need(&mut self) {
@@ -1609,10 +1696,9 @@ impl Open {
             // The agent may only learn it with the next prompt.
             limit: context.limit.min(self.current_model().context_limit()),
         });
-        let spent = self.host.store.read(self.id).and_then(|reader| {
-            let spent = reader.cost()?;
+        let spent = self.agent.cost().and_then(|spent| {
             let is_kept = spent.is_some_and(|spent| spent.kept.is_some());
-            let times = is_kept.then(|| reader.times_kept()).transpose()?;
+            let times = is_kept.then(|| self.agent.times_kept()).transpose()?;
             Ok((spent, times.unwrap_or_default()))
         });
         match spent {
@@ -1656,6 +1742,7 @@ impl Open {
         let chat_folders = self.host.chats.of(self.agent.info());
         let mut extra = SessionExtra {
             trusted: Some(self.is_trusted()),
+            locked: !self.is_trusted() && self.knows_lock() && self.host.can_lock(&self.folder),
             model: Some(models::selection(&model)),
             damaged: None,
             model_missing: self.is_model_missing(),
@@ -1943,9 +2030,45 @@ fn name_of(path: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use sepulkit_core::message::{Author, Part};
+    use std::thread;
 
-    use super::*;
+    use sepulkit_core::{
+        agent::Delivery,
+        message::{Author, Part},
+    };
+
+    use super::{
+        super::testing::{Testing, prompt},
+        *,
+    };
+
+    #[test]
+    fn what_was_saved_quickly_gets_to_the_disk_when_nothing_else_is_waiting() {
+        let mut testing = Testing::new();
+        testing.turn();
+        let open = &mut testing.open;
+        open.sync();
+        assert!(open.marks_due.is_none() && open.agent.is_at_risk());
+        open.settle(false);
+        assert!(open.agent.is_at_risk(), "clients have only just heard");
+        let soon = Instant::now() + SETTLE_AFTER;
+        assert!(open.next_time().is_some_and(|at| at <= soon));
+        thread::sleep(SETTLE_AFTER);
+        open.settle(true);
+        assert!(open.agent.is_at_risk(), "something else is waiting");
+        open.settle(false);
+        assert!(!open.agent.is_at_risk());
+
+        // If something else gets to the disk before that, this goes with it.
+        open.set_read(true);
+        open.sync();
+        open.settle(false);
+        assert!(open.settle_at.is_some());
+        let next = Input::Prompt(prompt(Author::User, Delivery::Queue));
+        assert!(open.pass_on(next).is_ok());
+        open.settle(true);
+        assert!(open.settle_at.is_none());
+    }
 
     #[test]
     fn a_title_is_the_start_of_the_prompt() {
