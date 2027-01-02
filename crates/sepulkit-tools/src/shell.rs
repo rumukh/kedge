@@ -86,6 +86,7 @@ const LONGEST_KEEPING: Duration = Duration::from_secs(60);
 
 pub struct Shell {
     spec: ToolSpec,
+    earlier: [ToolSpec; 1],
     interpreter: Arc<Interpreter>,
     own_programs: OwnPrograms,
     own_settings: Arc<CurrentSettings>,
@@ -262,39 +263,47 @@ impl Shell {
              answer prompts. The middle of long output is left out, and all of it is in a file.",
             interpreter.description
         );
-        Self {
-            spec: ToolSpec {
-                name: "shell".into(),
-                description,
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string" },
-                        "timeout": {
-                            "type": "integer",
-                            "description": format!(
-                                "Seconds until the command is stopped. One that's still at work by then goes \
-                                 on in the background instead, if this is at least {}. {} if left out, and \
-                                 no limit with `background`. It doesn't count for a `server`.",
-                                SHORT_LIMIT.as_secs(),
-                                DEFAULT_LIMIT.as_secs()
-                            ),
-                        },
-                        "background": {
-                            "type": "string",
-                            "enum": ["task", "server"],
-                            "description": "The call returns after 5 seconds, and the command goes \
-                                on. `task` is for something that ends, such as a build, while you \
-                                do something else: you go on when it has ended, even if your turn \
-                                is over by then. `server` is for something that should stay. In \
-                                all other cases, leave this out: waiting for a command costs \
-                                nothing.",
-                        },
+        let spec = ToolSpec {
+            name: "shell".into(),
+            description,
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "timeout": {
+                        "type": "integer",
+                        "description": format!(
+                            "Seconds until the command is stopped. One that's still at work by then goes \
+                             on in the background instead, if this is at least {}. {} if left out, and \
+                             no limit with `background`. It doesn't count for a `server`.",
+                            SHORT_LIMIT.as_secs(),
+                            DEFAULT_LIMIT.as_secs()
+                        ),
                     },
-                    "required": ["command"],
-                    "additionalProperties": false,
-                }),
-            },
+                    "background": {
+                        "type": "string",
+                        "enum": ["task", "server"],
+                        "description": "The call returns after 5 seconds, and the command goes \
+                            on. `task` is for something that ends, such as a build, while you \
+                            do something else: you go on when it has ended, even if your turn \
+                            is over by then. `server` is for something that should stay. In \
+                            all other cases, leave this out: waiting for a command costs \
+                            nothing.",
+                    },
+                },
+                "required": ["command"],
+                "additionalProperties": false,
+            }),
+        };
+        // Until 0.9. If a command goes on at its limit now, its result says so.
+        let mut before_it_could_go_on = spec.clone();
+        before_it_could_go_on.parameters["properties"]["timeout"]["description"] =
+            "Seconds until the command is stopped. 600 if left out, and no limit with `background`. \
+             It doesn't count for a `server`."
+                .into();
+        Self {
+            spec,
+            earlier: [before_it_could_go_on],
             interpreter: Arc::new(interpreter),
             own_programs,
             own_settings,
@@ -390,6 +399,10 @@ pub fn variables(own_programs: &OwnPrograms) -> Variables {
 impl Tool for Shell {
     fn spec(&self) -> &ToolSpec {
         &self.spec
+    }
+
+    fn earlier(&self) -> &[ToolSpec] {
+        &self.earlier
     }
 
     fn check(&self, arguments: &Value, place: &Workplace) -> Result<CallCheck, String> {
