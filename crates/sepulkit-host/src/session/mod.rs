@@ -15,6 +15,8 @@ mod pictures;
 pub mod run;
 pub mod sent;
 pub mod summary;
+#[cfg(test)]
+mod testing;
 mod together;
 mod work;
 

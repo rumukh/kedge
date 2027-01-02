@@ -350,8 +350,9 @@ impl Open {
 
     // The agent.
 
-    /// Passes this to the agent and does what it wants. The events still have to be shown.
-    pub fn give(&mut self, input: Input) -> Result<(Result<Taken, Refusal>, Vec<Event>), Trouble> {
+    /// Passes this to the agent and does what it wants. The events still have to be [shown](Self::show), so this is
+    /// only for the functions below. All others take one of those.
+    fn give(&mut self, input: Input) -> Result<(Result<Taken, Refusal>, Vec<Event>), Trouble> {
         self.let_through();
         let start = Instant::now();
         self.agent
