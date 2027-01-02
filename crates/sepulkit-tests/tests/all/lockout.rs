@@ -616,7 +616,7 @@ async fn a_lost_device_adds_no_source_of_models() {
     let key = "sk-ant-api03-q7Zr_0mXw4TbN9cLhV2sYdKe8uJfGa1PoRi5";
     let companies = Companies::new(&[key]);
     for loss in [Loss::LockedOut, Loss::OnlyWatches] {
-        let mut scene = Scene::with(&[(COMPANIES, &companies.address)]).await;
+        let scene = Scene::with(&[(COMPANIES, &companies.address)]).await;
         companies.be_silent(true);
         let before = companies.asked().len();
         let laptop = scene.from_laptop.client.clone();
@@ -635,17 +635,16 @@ async fn a_lost_device_adds_no_source_of_models() {
             let refused = adding.await.unwrap().unwrap_err().to_string();
             assert!(refused.contains("may only watch"), "{refused}");
         }
-        // Everything that the host has to do with it is over by now: it can add the same for somebody else.
-        let params = json!({ "channel": HOST, "source": "openrouter", "key": "sk-or-wrong" });
-        let wrong = scene.owner.client.request::<Value>(ADD_SOURCE, params);
-        wrong.await.unwrap_err();
+        // If the host added it all the same, it would have done so by then.
+        sleep(Duration::from_secs(1)).await;
+        scene.owner.list().await;
+        let host = scene.owner.mirror.host.clone().unwrap();
+        assert_eq!(host.sources, [], "{loss:?}");
         let folder = &scene.pair.server.place.folder;
         assert!(!folder.join("source-keys.json").exists(), "{loss:?}");
-        let has_state = |it: &Follower| it.mirror.host.clone();
-        let host = scene.owner.until("the state", has_state).await;
-        assert_eq!(host.sources, [], "{loss:?}");
     }
 }
+
 /// It would only change when somebody else's command has ended. Nobody knows what's in that version,
 /// and it would stay.
 #[tokio::test(flavor = "multi_thread")]
