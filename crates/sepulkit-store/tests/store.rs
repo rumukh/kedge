@@ -653,7 +653,6 @@ fn the_list_of_sessions_can_be_rebuilt() {
     assert_eq!(store.list().unwrap().len(), 1);
 }
 
-/// The host has to find them without opening every session, also if it died right after they came.
 /// If a host dies between the session and the list, it leaves the same behind as here, where the list refuses it.
 #[test]
 fn what_the_list_hasnt_heard_of_is_found_at_the_next_start() {
@@ -681,6 +680,7 @@ fn what_the_list_hasnt_heard_of_is_found_at_the_next_start() {
     assert!(store.unfinished().unwrap().is_empty());
 }
 
+/// The host has to find them without opening every session, also if it died right after they came.
 #[test]
 fn the_list_says_who_has_sent_what_still_waits() {
     let folder = temporary_folder();
