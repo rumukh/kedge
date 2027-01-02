@@ -66,9 +66,13 @@ const LONGEST_FIRST_LOOK: Duration = Duration::from_secs(60);
 /// The same if it says itself that it needs longer, for example because it waits for the user.
 const LONGEST_WAIT: Duration = Duration::from_secs(30 * 60);
 
-/// How long it waits for any other command when nobody can wait any longer. Most commands end by
-/// themselves in that time.
+/// How long it waits for any other command when nobody can wait any longer. Of those that have begun less than a second
+/// ago, one in four ends in that time.
 const LAST_CHANCE: Duration = Duration::from_secs(1);
+
+/// Once a command has run for this long, nobody waits for its end any more. Only one or two in 100 would end within the
+/// next second.
+const YOUNG: Duration = Duration::from_secs(2);
 
 /// How long the thread of a command may take to let go of it. Usually it does that at once, but maybe
 /// it's just writing to a busy disk.
@@ -907,7 +911,7 @@ impl Watched {
         };
         let when_told = async {
             detach.cancelled().await;
-            sleep(LAST_CHANCE).await;
+            sleep(LAST_CHANCE.min(YOUNG.saturating_sub(self.age()))).await;
             wanted.unwrap_or(Background::Task)
         };
         let past_its_limit = async {

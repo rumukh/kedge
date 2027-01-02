@@ -1591,8 +1591,31 @@ async fn a_call_can_be_told_to_let_go() {
                 break;
             }
         }
-        // Most commands end by themselves in the last second that they get. On a busy computer, some
-        // don't.
+        // One that has run for a while is hardly ever about to end. So whoever has something to say doesn't wait for
+        // that, unless the computer is busy.
+        let mut tries = 0;
+        loop {
+            let context = session.context(&shell);
+            let (call, detach) = (context.execution, context.detach.clone());
+            let told = async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                detach.cancel();
+                Instant::now()
+            };
+            let arguments = json!({ "command": on("Start-Sleep 600", "sleep 600") });
+            let (outcome, told) = tokio::join!(shell.run(arguments, context), told);
+            let waited = told.elapsed();
+            assert_eq!(outcome.background, Some(Background::Task));
+            shell.ongoing().stop(call);
+            end_of(&shell, call).await;
+            tries += 1;
+            if waited < Duration::from_millis(500) {
+                break;
+            }
+            assert!(tries < 20, "it has waited for {waited:?}");
+        }
+        // But one that has only just begun often ends by itself in the last second that it gets. On a busy computer,
+        // some don't.
         let mut tries = 0;
         let outcome = loop {
             let context = session.context(&shell);
