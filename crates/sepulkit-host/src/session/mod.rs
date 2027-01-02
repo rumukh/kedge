@@ -223,6 +223,8 @@ pub enum Job {
     Outdated,
     /// This session was imported in the background.
     Imported,
+    /// Something else is known about who has started it in the program that it comes from.
+    StarterChanged,
     /// From the import of this session.
     Arrived(Arrival),
     /// What has come of a turn.
@@ -830,8 +832,11 @@ impl Actor {
                 }
             }
             Job::Arrived(Arrival::Done(imported)) => self.has_arrived(imported),
+            Job::StarterChanged if self.open.is_none() && self.coming.is_none() => {
+                self.host.imports.tell_closed(&self.host, self.id);
+            }
             // These are only for what comes before or follows after every job.
-            Job::ModelsChanged | Job::AllowAllChanged => {}
+            Job::ModelsChanged | Job::AllowAllChanged | Job::StarterChanged => {}
             Job::KeepingChanged => {
                 if let Some(open) = &mut self.open {
                     open.look_at_keeping();

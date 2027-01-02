@@ -1,4 +1,4 @@
-//! What the desktop app knows about its sessions: titles, and which ones are archived.
+//! What the desktop app knows about its sessions: titles, which ones are archived, and who has started them.
 //!
 //! That's in `data.db`, an SQLite database that the app uses all the time. SQLite would have to
 //! write next to it even for reading, and could keep the app from cleaning up. So SQLite never gets
@@ -50,6 +50,8 @@ pub(crate) struct Details {
     /// The session that this one started as a copy of.
     pub copy_of: Option<String>,
     pub project: Option<Project>,
+    /// The session whose agent has started this one. That one may be gone.
+    pub started_by: Option<String>,
 }
 
 /// Everything that the app knows. It's empty if this computer doesn't have the app.
@@ -59,6 +61,9 @@ pub(crate) struct App {
     pub sessions: HashMap<String, Details>,
     /// By the name of the repository on GitHub, in small letters, like `owner/name`.
     pub projects: HashMap<String, Project>,
+    /// Whether it has a place for who has started a session. If not, that isn't there for any of them, and nobody
+    /// can tell.
+    pub says_who: bool,
 }
 
 pub(crate) fn read(home: &Path, scratch: &Path) -> io::Result<App> {
@@ -177,6 +182,7 @@ fn query(path: &Path) -> Result<App, Box<dyn Error + Send + Sync>> {
             changed: time(changed),
             copy_of,
             project: None,
+            started_by: None,
         };
         app.sessions.insert(id, details);
     })?;
@@ -208,25 +214,58 @@ fn query(path: &Path) -> Result<App, Box<dyn Error + Send + Sync>> {
     })?;
 
     // Most sessions belong to a workspace. Then the app shows its name instead of the title, and
-    // it's the workspace that gets archived.
-    let names = ["session_id", "name", "archived_at", "project_id"];
+    // it's the workspace that gets archived. If the user takes it out from under the session that has
+    // started it, nobody has created it any more.
+    let names = [
+        "session_id",
+        "name",
+        "archived_at",
+        "project_id",
+        "creator_session_id",
+    ];
     read_table(&db, "workspaces", names, &mut left, |row| {
-        let [id, name, archived, project] = row;
+        let [id, name, archived, project, started_by] = row;
         let Some(details) = id.and_then(|id| app.sessions.get_mut(&id)) else {
             return;
         };
         details.title = name.or(details.title.take());
         details.is_archived |= archived.is_some();
         details.project = project.and_then(|id| projects.get(&id).cloned());
+        details.started_by = started_by;
     })?;
+
+    // The others are chats.
+    let names = ["session_id", "parent_session_id"];
+    read_table(&db, "chat_parent_links", names, &mut left, |row| {
+        let [id, started_by] = row;
+        if let Some(details) = id.and_then(|id| app.sessions.get_mut(&id)) {
+            details.started_by = details.started_by.take().or(started_by);
+        }
+    })?;
+    app.says_who = columns_of(&db, "workspaces")?.contains("creator_session_id")
+        && columns_of(&db, "chat_parent_links")?.contains("parent_session_id");
     Ok(app)
 }
 
+/// Empty if there's no such table. Only an ordinary one counts. Whatever a view or a computed column has in it
+/// comes from a question to the database, and that could be about anything, without an end.
+fn columns_of(
+    db: &Connection,
+    table: &str,
+) -> Result<HashSet<String>, Box<dyn Error + Send + Sync>> {
+    let kind = "SELECT type FROM pragma_table_list WHERE schema = 'main' AND name = ?1";
+    let kind = db.query_row(kind, [table], |row| row.get::<_, String>(0));
+    if kind.optional()?.as_deref() != Some("table") {
+        return Ok(HashSet::new());
+    }
+    let mut columns = db.prepare("SELECT name FROM pragma_table_info(?1)")?;
+    let columns = columns.query_map([table], |row| row.get(0))?;
+    Ok(columns.collect::<Result<_, _>>()?)
+}
+
 /// Passes on the texts in some columns of a table, row by row. Those that are empty are missing, and so
-/// are the columns that this version of the app doesn't have. Returns whether there's such a table.
-///
-/// Only an ordinary one counts. Whatever a view or a computed column has in it comes from a question to
-/// the database, and that could be about anything, without an end. `left` is what may still be read.
+/// are the columns that this version of the app doesn't have. Returns whether there's such a table. `left` is
+/// what may still be read.
 fn read_table<const N: usize>(
     db: &Connection,
     table: &str,
@@ -234,14 +273,10 @@ fn read_table<const N: usize>(
     left: &mut usize,
     mut take: impl FnMut([Option<String>; N]),
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-    let kind = "SELECT type FROM pragma_table_list WHERE schema = 'main' AND name = ?1";
-    let kind = db.query_row(kind, [table], |row| row.get::<_, String>(0));
-    if kind.optional()?.as_deref() != Some("table") {
+    let columns = columns_of(db, table)?;
+    if columns.is_empty() {
         return Ok(false);
     }
-    let mut columns = db.prepare("SELECT name FROM pragma_table_info(?1)")?;
-    let columns = columns.query_map([table], |row| row.get(0))?;
-    let columns: HashSet<String> = columns.collect::<Result<_, _>>()?;
     let wanted = names.map(|name| if columns.contains(name) { name } else { "NULL" });
     let mut statement = db.prepare(&format!("SELECT {} FROM {table}", wanted.join(", ")))?;
     let mut rows = statement.query([])?;
@@ -268,7 +303,8 @@ mod tests {
         CREATE TABLE sessions (id TEXT, title TEXT, title_source TEXT, archived_at TEXT,
             created_at TEXT, updated_at TEXT, forked_from_session_id TEXT);
         CREATE TABLE workspaces (id TEXT, session_id TEXT, name TEXT, archived_at TEXT,
-            project_id TEXT);
+            project_id TEXT, creator_session_id TEXT);
+        CREATE TABLE chat_parent_links (session_id TEXT, parent_session_id TEXT);
         CREATE TABLE projects (id TEXT, name TEXT, main_repo_path TEXT, github_owner TEXT,
             github_repo TEXT);
         INSERT INTO sessions VALUES
@@ -276,8 +312,10 @@ mod tests {
             ('b', 'Title', 'agent', NULL, NULL, NULL, 'a'),
             ('c', NULL, 'auto', '2026-01-01T00:00:00.000Z', NULL, NULL, NULL);
         INSERT INTO workspaces VALUES
-            ('1', 'b', 'Name', '2026-01-01T00:00:00.000Z', 'p'), ('2', NULL, 'x', NULL, 'p'),
-            ('3', 'c', 'C', NULL, 'gone'), ('4', 'gone', 'x', NULL, NULL);
+            ('1', 'b', 'Name', '2026-01-01T00:00:00.000Z', 'p', 'a'),
+            ('2', NULL, 'x', NULL, 'p', 'a'), ('3', 'c', 'C', NULL, 'gone', NULL),
+            ('4', 'gone', 'x', NULL, NULL, NULL);
+        INSERT INTO chat_parent_links VALUES ('a', 'gone'), ('b', 'c'), ('c', NULL), ('x', 'a');
         INSERT INTO projects VALUES ('p', 'Sepulkit', '/work/sepulkit', 'Somebody', 'sepulkit'),
             ('q', 'Local', '/work/local', NULL, NULL);";
 
@@ -315,6 +353,9 @@ mod tests {
         };
         assert_eq!(details["b"].project, Some(project.clone()));
         assert_eq!(details["c"].project, None);
+        let started_by = ["a", "b", "c"].map(|id| details[id].started_by.as_deref());
+        assert_eq!(started_by, [Some("gone"), Some("a"), None]);
+        assert!(known.says_who);
         assert_eq!(
             known.projects,
             [("somebody/sepulkit".into(), project)].into()
@@ -322,11 +363,17 @@ mod tests {
         assert_eq!(files(home.path()), before);
         assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
 
-        // An older version without workspaces, and something that isn't a database.
+        // Older versions, and something that isn't a database.
         app.execute_batch("DROP TABLE workspaces; ALTER TABLE sessions DROP COLUMN archived_at")
             .unwrap();
-        let details = read(home.path(), scratch.path()).unwrap().sessions;
+        let known = read(home.path(), scratch.path()).unwrap();
+        let details = known.sessions;
         assert_eq!(titles(&details)[1], ("b", Some("Title"), false));
+        assert_eq!(details["b"].started_by.as_deref(), Some("c"));
+        assert!(!known.says_who);
+        app.execute_batch("DROP TABLE chat_parent_links").unwrap();
+        let details = read(home.path(), scratch.path()).unwrap().sessions;
+        assert_eq!(details["b"].started_by, None);
         drop(app);
         fs::write(home.path().join(NAME), "nonsense").unwrap();
         assert!(read(home.path(), scratch.path()).is_err());
