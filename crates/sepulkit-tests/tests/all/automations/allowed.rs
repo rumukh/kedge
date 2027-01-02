@@ -1136,7 +1136,10 @@ async fn a_run_goes_on_without_questions_when_its_automation_is_removed() {
     rig.hold("slow");
     set_clock(&rig, &at("08:59:59"));
     rig.command("slow").await;
-    let session = |it: &Follower| Some(talk_of(find(it, "build")?.runs.first()?));
+    let session = |it: &Follower| {
+        let run = find(it, "build")?.runs.first()?;
+        run.primary_session.is_some().then(|| talk_of(run))
+    };
     let run = client.until("the session of the run", session).await;
     client.open(&run, None).await;
     let resource = BUILD.into();
