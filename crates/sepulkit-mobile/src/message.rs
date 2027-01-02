@@ -13,7 +13,7 @@ use sepulkit_desktop::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::rows::Row;
+use crate::rows::{Row, Text};
 
 /// What the user wants, or what Android says.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -78,6 +78,10 @@ pub enum Order {
         is_archive: bool,
         /// The [`Runs`] of which the user wants to see each one, by their keys.
         open_runs: Vec<String>,
+        /// If they look for something, it's also about what was said in the conversations.
+        has_mentions: bool,
+        /// The parts of a search of which they want to see everything: `titles`, and [`Mentions::key`].
+        full: Vec<String>,
     },
     /// The user looks for a folder on this device. Without one, it's about those where somebody has
     /// worked before. [`Show::Folders`] has the answer.
@@ -93,11 +97,15 @@ pub enum Order {
         session: Option<SessionKey>,
     },
     /// The user wants to see this conversation. If it's a new one that has no prompt yet, only
-    /// Kotlin may still know its folder.
+    /// Kotlin may still know its folder. With a `chat`, it's another one of the same session, see
+    /// [`Talk::branch`].
     Open {
         session: SessionKey,
         folder: Option<String>,
+        chat: Option<Uri>,
     },
+    /// The user wants to see this place of a conversation, so [`Self::Open`] comes right after this.
+    GoTo { session: SessionKey, spot: Spot },
     /// The user has left it.
     Close { session: SessionKey },
     /// What's on the screen of a conversation. `share` is how much of the first row is above it.
@@ -616,6 +624,59 @@ pub struct List {
     pub archived: usize,
     /// Some devices haven't said yet which sessions they have.
     pub is_coming: bool,
+    /// If the user looks for something: where somebody has said it. That comes below the sessions that have it
+    /// in their title.
+    pub mentions: Vec<Mentions>,
+    /// Some devices can still find more.
+    pub is_looking: bool,
+    /// What's missing there, in sentences for the user.
+    pub gaps: Vec<String>,
+}
+
+/// A part of what was said about what the user looks for.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Mentions {
+    pub title: String,
+    pub all: Vec<Mention>,
+    /// How many more there are that aren't in here.
+    pub more: usize,
+    /// If there are any: what it's called in [`Order::List`].
+    pub key: String,
+}
+
+/// A prompt or a part of an answer that has the words, and the session that it's in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Mention {
+    pub session: SessionKey,
+    pub title: String,
+    pub project: Option<String>,
+    /// The device that it's on.
+    pub place: String,
+    /// Whether that's there at the moment.
+    pub is_there: bool,
+    pub is_archived: bool,
+    /// When somebody has said it, in milliseconds since 1970.
+    pub at: i64,
+    /// That was the user.
+    pub is_own: bool,
+    /// The words, and as much around them as fits into two or three lines.
+    pub text: Text,
+    pub spot: Spot,
+}
+
+/// A place that a search has found. It's only for [`Order::GoTo`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Spot {
+    /// For [`Order::Open`]. `None` if it's in the conversation with the agent.
+    pub chat: Option<Uri>,
+    pub turn: String,
+    /// `None` if it's the prompt.
+    pub part: Option<String>,
+    /// What the user has looked for.
+    pub words: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -744,6 +805,9 @@ pub struct Talk {
     pub scope: Scope,
     /// The device doesn't know it yet: the first prompt brings it into being.
     pub is_new: bool,
+    /// It isn't the conversation with the agent, but what a sub-agent has done for it, or what the user has left
+    /// behind by going back to an earlier prompt. This says so. Nobody can write there.
+    pub branch: Option<String>,
     pub is_archived: bool,
     /// In words, with how hard it thinks.
     pub model: Option<String>,
@@ -954,6 +1018,9 @@ pub struct Change {
 pub struct Place {
     pub row: u32,
     pub share: f32,
+    /// The user has looked for something, and it's there. So they should see it, and what's around it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_found: bool,
 }
 
 /// A row that's open, and the last one of those that are only there because of that.

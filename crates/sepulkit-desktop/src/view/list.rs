@@ -42,7 +42,7 @@ use crate::{
     host::{Host, News, PATIENCE},
     key::{HostId, SessionKey},
     link::Connection,
-    mentions::{self, Mentions, Place},
+    mentions::{MOST, Mentions, Place},
     sessions::{Background, By, Counts, Entry, Only, Row, Runs, State, Wish, arrange},
     words,
 };
@@ -138,9 +138,8 @@ pub struct List {
     chosen: usize,
     /// What was said about that.
     mentions: Mentions,
-    /// Asks the host for it, or waits until it's time for that.
-    asking: Option<Task<()>>,
-    is_pausing: bool,
+    /// The next step of it, if nothing else happens until then.
+    next_step: Option<Task<()>>,
     /// The user has pressed Enter before there was anything to open.
     is_eager: bool,
     /// The row below the mouse, if it's about a conversation. Two rows belong together there.
@@ -219,8 +218,7 @@ impl List {
             must_reveal: false,
             chosen: 0,
             mentions: Mentions::default(),
-            asking: None,
-            is_pausing: false,
+            next_step: None,
             is_eager: false,
             hovered: None,
             menu: None,
@@ -299,53 +297,39 @@ impl List {
         self.is_old = true;
     }
 
-    /// Asks the host what was said about that. If it's already at it, that comes later, because then it's about
-    /// what's in the field by then.
+    /// Asks the host what was said about that, unless it has said so already.
     fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mentions.question().is_none() || self.asking.is_some() && !self.is_pausing {
-            return;
-        }
-        let pause = self.mentions.pause();
-        self.is_pausing = !pause.is_zero();
-        let link = self.hosts.read(cx).here().link.clone();
-        self.asking = Some(cx.spawn_in(window, async move |this, cx| {
-            if !pause.is_zero() {
-                cx.background_executor().timer(pause).await;
-            }
-            let question = this.update(cx, |this, _| {
-                this.is_pausing = false;
-                this.mentions.question().map(str::to_owned)
-            });
-            let found = match question {
-                Ok(Some(text)) => {
-                    let asked = text.clone();
-                    let found = cx.background_spawn(async move { link.find_text(&asked).await });
-                    Some((text, found.await))
-                }
-                _ => None,
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.asking = None;
-                if let Some((text, found)) = found {
+        let now = Instant::now();
+        let step = self.mentions.step(&[HostId::here()], now);
+        for (host, text) in step.questions {
+            let link = self.hosts.read(cx).get(&host).link.clone();
+            let task = cx.spawn_in(window, async move |this, cx| {
+                let asked = text.clone();
+                let found = cx.background_spawn(async move { link.find_text(&asked, MOST).await });
+                let found = found.await;
+                let _ = this.update_in(cx, |this, window, cx| {
                     if let Err(problem) = &found {
                         tracing::info!("can't look through the conversations: {problem}");
                     }
-                    this.mentions.take(text, found.ok());
-                    this.is_old = true;
-                    cx.notify();
-                }
-                this.ask(window, cx);
-                if this.is_eager {
-                    this.open_chosen(window, cx);
-                }
+                    this.mentions.take(&host, &text, found, Instant::now());
+                    this.ask(window, cx);
+                    if this.is_eager {
+                        this.open_chosen(window, cx);
+                    }
+                });
             });
-        }));
-        // If it takes longer than that, the list says so.
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(mentions::PATIENCE).await;
-            let _ = this.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+            task.detach();
+        }
+        if step.has_news {
+            self.is_old = true;
+            cx.notify();
+        }
+        self.next_step = step.due.map(|due| {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(due - now).await;
+                let _ = this.update_in(cx, |this, window, cx| this.ask(window, cx));
+            })
+        });
     }
 
     /// Shows all sessions again.
@@ -364,7 +348,7 @@ impl List {
         let is_outdated = self.mentions.is_outdated();
         let chosen = chosen.filter(|row| !is_outdated || !matches!(row, Row::Place(..)));
         // It counts as soon as there's something to open.
-        self.is_eager = chosen.is_none() && self.asking.is_some();
+        self.is_eager = chosen.is_none() && !self.mentions.is_known();
         match chosen {
             // Maybe it's the wrong one, and then the next one is only two keys away.
             Some(Row::Place(key, place)) => self.open_place(key, place, cx),
@@ -1361,9 +1345,10 @@ impl List {
             return None;
         }
         let is_known = self.hosts.read(cx).here().sessions.is_complete;
-        let text = if self.mentions.question().is_some() {
+        let text = if !self.mentions.is_known() {
             // Usually, that's over before anybody could read it.
-            self.mentions.is_slow().then_some("Looking…")?
+            let is_slow = self.mentions.is_slow(Instant::now());
+            is_slow.then_some("Looking…")?
         } else if self.is_searching() {
             "Nothing found."
         } else if self.wish.only.is_some() {

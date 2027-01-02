@@ -476,10 +476,11 @@ impl Link {
         self.request(extension::FIND_FILES, params).await
     }
 
-    /// What was said in all conversations there. If that isn't complete, there may be more the next time.
-    pub async fn find_text(&self, text: &str) -> Result<FoundText, Failure> {
-        let params = mentions::params(text);
-        self.request(extension::FIND_TEXT, params).await
+    /// What was said in all conversations there, with up to so many of them. If that isn't complete, there may
+    /// be more the next time. Without a connection, this doesn't wait for the next one.
+    pub async fn find_text(&self, text: &str, most: u32) -> Result<FoundText, Failure> {
+        let params = mentions::params(text, most);
+        self.request_now(extension::FIND_TEXT, params).await
     }
 
     /// The names of the folders in a folder of the host.

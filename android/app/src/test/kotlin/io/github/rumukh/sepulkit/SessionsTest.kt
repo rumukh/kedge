@@ -2,6 +2,7 @@ package io.github.rumukh.sepulkit
 
 import android.app.Application
 import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithText
@@ -9,6 +10,8 @@ import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import io.github.rumukh.sepulkit.ui.SessionsScreen
 import io.github.rumukh.sepulkit.ui.ShareScreen
@@ -88,6 +91,26 @@ class SessionsTest {
         phone.words.single().act()
         val archived = orders.filterIsInstance<Order.Archive>().map { it.session.session to it.isArchived }
         assertEquals(listOf(all[0] to true, all[1] to true, all[1] to false), archived)
+    }
+
+    @Test
+    fun `what was said leads to its place, and there can be more of it`() {
+        phone.take(Show.List(found()))
+        show()
+        val last = { orders.filterIsInstance<Order.List>().last() }
+        compose.onNode(hasSetTextAction()).performTextInput("cache")
+        compose.runOnIdle { assertEquals("cache" to emptyList<String>(), last().run { search to full }) }
+        compose.onNodeWithText("7 more").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(listOf("answers"), last().full) }
+        val mention = found().mentions[1].all.first()
+        compose.onNodeWithText(mention.title).performScrollTo().performClick()
+        val (place, other) = orders.filterIsInstance<Order.GoTo>().single()
+        assertEquals(Triple(mention.session, mention.spot, mention.session), Triple(place, other, opened.single()))
+        // These are other words, so it starts again. And without any, it's the usual list.
+        compose.onNode(hasSetTextAction()).performScrollTo().performTextInput("s")
+        compose.runOnIdle { assertEquals("caches" to emptyList<String>(), last().run { search to full }) }
+        compose.onNodeWithContentDescription("Clear").performClick()
+        compose.runOnIdle { assertEquals("", last().search) }
     }
 
     /** They're about to tap on one of the others. */

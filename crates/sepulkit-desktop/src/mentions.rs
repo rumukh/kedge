@@ -1,19 +1,24 @@
 //! What was said in all conversations, for the list of sessions. Those that have it in their title come first,
 //! and below them come those in which somebody has said it: first the user, and then the agents.
 //!
-//! Only the host knows that, and it [answers](sepulkit_link::extension::FIND_TEXT) in a moment. While the user
-//! types, there's never more than one question at a time. The rows of the last answer stay until the next one
-//! is there, so nobody waits for anything, and nothing flickers.
+//! Only the hosts know that, and they [answer](sepulkit_link::extension::FIND_TEXT) in a moment. All of them are
+//! asked at the same time. While the user types, none of them ever has more than one question at a time. The
+//! rows of the last answer stay until the next one is there, so nobody waits for anything, and nothing flickers.
 
 use std::{
-    collections::HashSet,
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    mem::take,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use ahp_types::common::Uri;
+use ahp_types::{common::Uri, errors::json_rpc_error_codes::METHOD_NOT_FOUND};
 use jiff::Timestamp;
-use sepulkit_link::extension::{FindText, FoundSession, FoundText, HOST, SaidBy};
+use sepulkit_link::{
+    client::Failure,
+    extension::{FindText, FoundSession, FoundText, HOST, Rank, SaidBy},
+};
 use sepulkit_text::find::{Plain, Words};
 
 use crate::{
@@ -25,13 +30,17 @@ use crate::{
 const SHORTEST: usize = 2;
 
 /// Nobody goes through more conversations than this. They need another word.
-const MOST: u32 = 200;
+pub const MOST: u32 = 200;
 
 /// So many of each part are there at first. Otherwise, nobody would see what comes below it.
 const FEW: usize = 5;
 
 /// Most answers are there before anybody could read that they're on their way.
-pub const PATIENCE: Duration = Duration::from_millis(400);
+const PATIENCE: Duration = Duration::from_millis(400);
+
+/// As soon as a host has answered, the others have this time to do the same. So mostly, all rows come at once,
+/// and a slow one never holds up the others for longer than anybody notices.
+const GRACE: Duration = Duration::from_millis(100);
 
 /// If a host is still reading, it's asked again after this time.
 const PAUSE: Duration = Duration::from_millis(500);
@@ -71,6 +80,7 @@ pub struct Place {
     pub is_from_sub_agent: bool,
     /// The words and what's around them. It's more than a row has room for.
     pub text: String,
+    rank: Option<Rank>,
 }
 
 impl Place {
@@ -94,34 +104,103 @@ pub struct Mentions {
     wanted: Option<String>,
     /// Since when nobody knows where that is.
     since: Option<Instant>,
-    answer: Option<Answer>,
+    /// What each host was asked, as long as it hasn't answered.
+    asked: HashMap<HostId, String>,
+    /// The rows are about this.
+    shown: Option<Answer>,
+    /// This takes its place as soon as enough hosts have answered.
+    next: Option<Answer>,
+    /// A host that there's a connection to can still say more.
+    is_open: bool,
+    /// The rows aren't right any more.
+    has_news: bool,
+    /// The list says that it takes a while.
+    was_slow: bool,
 }
 
+/// What the hosts have said about a text.
 struct Answer {
-    /// What it's about.
     text: String,
     words: Words,
     talks: Vec<(SessionKey, Arc<Place>)>,
+    replies: HashMap<HostId, Reply>,
+    /// When the first host has answered.
+    since: Option<Instant>,
+}
+
+/// What a host has said about it, without its conversations.
+#[derive(Default)]
+struct Reply {
     /// How many others there are.
     more: usize,
-    is_complete: bool,
-    /// How many conversations the host still has to read.
+    /// How many it still has to read.
     left: usize,
+    /// It knows more by then, so it's worth another question.
+    again: Option<Instant>,
+    /// Why it can't say anything.
+    problem: Option<String>,
+}
+
+/// What has to happen now.
+#[derive(Debug, Default)]
+pub struct Step {
+    /// Whom to ask, and what. Each answer goes to [`Mentions::take`].
+    pub questions: Vec<(HostId, String)>,
+    /// The list has to be drawn anew.
+    pub has_news: bool,
+    /// When the next step has to come at the latest. Whatever changes before that needs one, too.
+    pub due: Option<Instant>,
 }
 
 impl Answer {
-    /// Adds what has come since the last one. Nobody should click on another row than they mean, so those that
-    /// are there already stay where they are.
-    fn go_on_from(&mut self, last: Self) {
-        let known: HashSet<_> = last.talks.iter().map(|(key, _)| key.clone()).collect();
-        let new = std::mem::replace(&mut self.talks, last.talks);
-        let is_new = |(key, _): &(SessionKey, _)| !known.contains(key);
-        self.talks.extend(new.into_iter().filter(is_new));
+    fn new(text: &str) -> Option<Self> {
+        Some(Self {
+            words: Words::new(text)?,
+            text: text.to_owned(),
+            talks: Vec::new(),
+            replies: HashMap::new(),
+            since: None,
+        })
+    }
+
+    /// Adds what a host has found that it hasn't found before. Nobody should click on another row than they
+    /// mean, so those that are there already stay where they are.
+    fn take(&mut self, host: &HostId, found: Result<FoundText, Failure>, now: Instant) {
+        self.since.get_or_insert(now);
+        let again = Some(now + PAUSE);
+        let reply = match found {
+            Ok(found) => {
+                let known: HashSet<_> = self.talks.iter().map(|(key, _)| key.clone()).collect();
+                let new = found.sessions.into_iter();
+                let new = new.filter_map(|found| read(host, found));
+                self.talks
+                    .extend(new.filter(|(key, _)| !known.contains(key)));
+                Reply {
+                    more: found.more as usize,
+                    left: found.left as usize,
+                    again: again.filter(|_| !found.is_complete),
+                    problem: None,
+                }
+            }
+            // That's only about the connection.
+            Err(Failure::Away | Failure::Lost) => Reply {
+                again,
+                ..Reply::default()
+            },
+            Err(failure) => Reply {
+                problem: Some(match failure.code() {
+                    Some(METHOD_NOT_FOUND) => "The Sepulkit there is too old for that.".into(),
+                    _ => failure.to_string(),
+                }),
+                ..Reply::default()
+            },
+        };
+        self.replies.insert(host.clone(), reply);
     }
 }
 
 impl Mentions {
-    /// The user has typed this.
+    /// The user has typed this. A [step](Self::step) has to follow.
     pub fn look_for(&mut self, text: &str, wish: &mut Wish) {
         let text = text.trim();
         let is_enough = text.len() >= SHORTEST && Words::new(text).is_some();
@@ -130,72 +209,133 @@ impl Mentions {
             return;
         }
         if wanted.is_none() {
-            self.answer = None;
+            (self.shown, self.next) = (None, None);
         }
+        self.is_open = wanted.is_some();
         self.wanted = wanted;
-        self.since = self.question().map(|_| Instant::now());
+        self.since = None;
         for part in [Part::Titles, Part::Prompts, Part::Answers] {
             wish.full.remove(part.key());
         }
     }
 
-    /// What the host has to answer next. `None` if the last answer says everything.
-    pub fn question(&self) -> Option<&str> {
-        let wanted = self.wanted.as_ref()?;
-        let answer = self.answer.as_ref();
-        let is_known = answer.is_some_and(|it| it.text == *wanted && it.is_complete);
-        (!is_known).then_some(wanted)
+    /// Finds out what has to happen now. `hosts` are those that there's a connection to.
+    pub fn step(&mut self, hosts: &[HostId], now: Instant) -> Step {
+        let Some(wanted) = self.wanted.clone() else {
+            return Step::default();
+        };
+        self.show_next(now);
+        if !self.is_outdated() {
+            // They've gone back to what's there already.
+            self.next = None;
+        } else if self.next.is_none() {
+            self.next = Answer::new(&wanted);
+        }
+        let mut questions = Vec::new();
+        let mut due = Vec::new();
+        // If the user has typed more since then, that one gets no other questions.
+        let answer = self.next.as_ref().or(self.shown.as_ref());
+        if let Some(answer) = answer.filter(|answer| answer.text == wanted) {
+            for host in hosts.iter().filter(|host| !self.asked.contains_key(host)) {
+                match answer.replies.get(host).map(|reply| reply.again) {
+                    Some(None) => {}
+                    Some(Some(again)) if again > now => due.push(again),
+                    _ => questions.push((host.clone(), wanted.clone())),
+                }
+            }
+        }
+        self.asked.extend(questions.iter().cloned());
+        // Without a connection, nobody is going to say anything.
+        self.show_next(now);
+        let replies = self.shown.as_ref().map(|shown| &shown.replies);
+        let is_over = |host| {
+            let reply = replies.and_then(|replies| replies.get(host));
+            !self.asked.contains_key(host) && reply.is_some_and(|reply| reply.again.is_none())
+        };
+        self.is_open = self.is_outdated() || !hosts.iter().all(is_over);
+        if self.is_open {
+            let slow = *self.since.get_or_insert(now) + PATIENCE;
+            due.extend((slow > now).then_some(slow));
+        } else {
+            self.since = None;
+        }
+        let next = self.next.as_ref().and_then(|next| next.since);
+        due.extend(next.map(|since| since + GRACE));
+        let is_slow = self.is_slow(now);
+        let has_news = take(&mut self.has_news) || is_slow != self.was_slow;
+        self.was_slow = is_slow;
+        Step {
+            questions,
+            has_news,
+            due: due.into_iter().min(),
+        }
+    }
+
+    /// Shows the next answer, unless more of it is about to come.
+    fn show_next(&mut self, now: Instant) {
+        let Some(next) = &self.next else { return };
+        let is_awaited = self.asked.values().any(|text| *text == next.text);
+        let is_enough = match next.since {
+            Some(since) => !is_awaited || since + GRACE <= now,
+            None => self.asked.is_empty(),
+        };
+        if is_enough && let Some(mut next) = self.next.take() {
+            // Each host has the best ones first. From now on, they stay where they are.
+            next.talks.sort_by_key(|(_, place)| Reverse(place.rank));
+            self.shown = Some(next);
+            self.has_news = true;
+        }
+    }
+
+    /// Takes what a host has said about this text. Another [step](Self::step) has to follow.
+    pub fn take(
+        &mut self,
+        host: &HostId,
+        text: &str,
+        found: Result<FoundText, Failure>,
+        now: Instant,
+    ) {
+        self.asked.remove(host);
+        if let Some(next) = self.next.as_mut().filter(|next| next.text == text) {
+            next.take(host, found, now);
+        } else if let Some(shown) = self.shown.as_mut().filter(|shown| shown.text == text) {
+            shown.take(host, found, now);
+            self.has_news = true;
+        }
+    }
+
+    /// Nothing that somebody has said on this host stays here.
+    pub fn forget(&mut self, host: &HostId) {
+        for answer in [&mut self.shown, &mut self.next].into_iter().flatten() {
+            answer.talks.retain(|(key, _)| key.host != *host);
+            answer.replies.remove(host);
+        }
     }
 
     /// Whether the rows are still about the text before this one.
     pub fn is_outdated(&self) -> bool {
-        let answer = self.answer.as_ref().map(|answer| &answer.text);
-        self.wanted.is_some() && self.wanted.as_ref() != answer
+        let shown = self.shown.as_ref().map(|answer| &answer.text);
+        self.wanted.is_some() && self.wanted.as_ref() != shown
     }
 
-    /// How long to wait before that. Only a question that the host has just answered has to.
-    pub fn pause(&self) -> Duration {
-        match self.is_outdated() {
-            true => Duration::ZERO,
-            false => PAUSE,
-        }
+    /// Whether all hosts that there's a connection to have said all that they know about it.
+    pub fn is_known(&self) -> bool {
+        !self.is_open
     }
 
     /// What the conversations were searched for.
     pub fn words(&self) -> Option<&Words> {
-        self.answer.as_ref().map(|answer| &answer.words)
+        self.shown.as_ref().map(|answer| &answer.words)
+    }
+
+    /// The same as the user has typed it.
+    pub fn text(&self) -> Option<&str> {
+        self.shown.as_ref().map(|answer| &*answer.text)
     }
 
     /// Whether the user has been waiting for a while.
-    pub fn is_slow(&self) -> bool {
-        self.since.is_some_and(|since| since.elapsed() >= PATIENCE)
-    }
-
-    /// Takes the answer for a text. `None` if the host can't say it, and then there's nothing to wait for.
-    pub fn take(&mut self, text: String, found: Option<FoundText>) {
-        // Without the first one, the user has given up.
-        let (Some(_), Some(words)) = (&self.wanted, Words::new(&text)) else {
-            return;
-        };
-        let found = found.unwrap_or_else(|| FoundText {
-            is_complete: true,
-            ..FoundText::default()
-        });
-        let mut answer = Answer {
-            text,
-            words,
-            talks: found.sessions.into_iter().filter_map(read).collect(),
-            more: found.more as usize,
-            is_complete: found.is_complete,
-            left: found.left as usize,
-        };
-        if let Some(last) = self.answer.take_if(|last| last.text == answer.text) {
-            answer.go_on_from(last);
-        }
-        self.answer = Some(answer);
-        if self.question().is_none() {
-            self.since = None;
-        }
+    pub fn is_slow(&self, now: Instant) -> bool {
+        self.since.is_some_and(|since| since + PATIENCE <= now)
     }
 
     /// Puts the conversations below the sessions that have it in their title. `find` knows what the list says
@@ -209,8 +349,8 @@ impl Mentions {
         if self.wanted.is_none() {
             return;
         }
-        let answer = self.answer.as_ref();
-        let talks = answer.iter().flat_map(|answer| &answer.talks);
+        let shown = self.shown.as_ref();
+        let talks = shown.iter().flat_map(|answer| &answer.talks);
         let titles: HashSet<_> = rows.iter().filter_map(Row::target).cloned().collect();
         let is_worth_it = |(key, place): &&(SessionKey, Arc<Place>)| {
             // It may just have been deleted.
@@ -218,8 +358,7 @@ impl Mentions {
             entry.is_some_and(|entry| !titles.contains(key) || !place.is_title_of(entry))
         };
         let talks: Vec<_> = talks.filter(is_worth_it).collect();
-        let is_known = self.question().is_none();
-        if !is_known || !talks.is_empty() {
+        if !self.is_known() || !talks.is_empty() {
             let (shown, count) = few(rows.len(), Part::Titles, wish);
             rows.truncate(shown);
             rows.extend(more(Part::Titles, count));
@@ -243,13 +382,49 @@ impl Mentions {
             }
             rows.extend(more(part, count));
         }
+        let replies = || shown.iter().flat_map(|answer| answer.replies.values());
         // If the user only wants to see some sessions, nobody knows how many of the others are like that.
-        let rest = answer
-            .filter(|_| wish.only.is_none())
-            .map_or(0, |it| it.more);
-        let left = answer.filter(|it| !it.is_complete).map_or(0, |it| it.left);
+        let rest = match wish.only {
+            None => replies().map(|reply| reply.more).sum(),
+            Some(_) => 0,
+        };
+        let left = replies().map(|reply| reply.left).sum();
         if rest > 0 || left > 0 {
             rows.push(Row::Missing { rest, left });
+        }
+    }
+
+    /// What the user should know about a host, if it isn't all there yet. `name` is what they call it, if there
+    /// are others.
+    pub fn gap(
+        &self,
+        host: &HostId,
+        name: Option<&str>,
+        is_there: bool,
+        now: Instant,
+    ) -> Option<String> {
+        self.wanted.as_ref()?;
+        let on = name.map(|name| format!(" on {name}")).unwrap_or_default();
+        let name = name.unwrap_or("this computer");
+        if !is_there {
+            return Some(format!(
+                "This is without {name}, because there's no connection to it."
+            ));
+        }
+        let looking = || self.is_slow(now).then(|| format!("Still looking{on}…"));
+        if self.is_outdated() {
+            return looking();
+        }
+        let replies = self.shown.as_ref().map(|shown| &shown.replies);
+        let Some(reply) = replies.and_then(|replies| replies.get(host)) else {
+            return looking();
+        };
+        match (&reply.problem, reply.left) {
+            (Some(problem), _) => Some(format!("This is without {name}. {problem}")),
+            (None, 0) if reply.again.is_none() => None,
+            (None, 0) => looking(),
+            (None, 1) => Some(format!("Still reading one conversation{on}…")),
+            (None, left) => Some(format!("Still reading {left} conversations{on}…")),
         }
     }
 }
@@ -268,20 +443,21 @@ fn more(part: Part, count: usize) -> Option<Row> {
     (count > 0).then_some(Row::More { key, count })
 }
 
-/// What to ask the host.
-pub fn params(text: &str) -> FindText {
+/// What to ask a host.
+pub fn params(text: &str, most: u32) -> FindText {
     FindText {
         channel: HOST.into(),
         text: text.to_owned(),
-        most: MOST,
+        most,
         // It's the best one. Whoever wants to see the others finds them in the conversation.
         places: 1,
     }
 }
 
 /// `None` if nobody has said anything.
-fn read(found: FoundSession) -> Option<(SessionKey, Arc<Place>)> {
-    let key = SessionKey::new(&HostId::here(), &found.session);
+fn read(host: &HostId, found: FoundSession) -> Option<(SessionKey, Arc<Place>)> {
+    let key = SessionKey::new(host, &found.session);
+    let rank = found.rank();
     let place = found.places.into_iter().next()?;
     let place = Place {
         is_from_sub_agent: place.chat != key.chat(),
@@ -291,19 +467,38 @@ fn read(found: FoundSession) -> Option<(SessionKey, Arc<Place>)> {
         at: place.at.parse().unwrap_or(Timestamp::UNIX_EPOCH),
         by: place.by,
         text: place.text,
+        rank,
     };
     Some((key, Arc::new(place)))
 }
-
 #[cfg(test)]
 mod tests {
+    use ahp_types::messages::JsonRpcError;
     use serde_json::json;
 
     use super::*;
     use crate::sessions::{Only, Sessions, State};
 
-    fn sessions() -> Sessions {
-        let mut sessions = Sessions::new(HostId::here());
+    /// The list of somebody who looks for something on this computer and on another one.
+    struct Search {
+        mentions: Mentions,
+        wish: Wish,
+        sessions: [Sessions; 2],
+        /// Those that there's a connection to.
+        hosts: Vec<HostId>,
+        now: Instant,
+    }
+
+    fn here() -> HostId {
+        HostId::here()
+    }
+
+    fn there() -> HostId {
+        HostId::nobody()
+    }
+
+    fn sessions(host: HostId) -> Sessions {
+        let mut sessions = Sessions::new(host);
         let summary = |number: usize| {
             let at = format!("2026-06-10T12:00:{:02}Z", 59 - number);
             serde_json::from_value(json!({
@@ -319,7 +514,8 @@ mod tests {
         sessions
     }
 
-    /// The user has said it in the first ones, and agents have in the others.
+    /// The user has said it in the first ones, and agents have in the others. The lower its number, the later
+    /// that was.
     fn found(own: &[usize], others: &[usize], more: u32, left: u32) -> FoundText {
         let session = |number: &usize, by: &str| {
             json!({
@@ -327,7 +523,7 @@ mod tests {
                 "places": [{
                     "chat": format!("ahp-chat:/{number}"),
                     "turn": "t",
-                    "at": "2026-06-09T12:00:00Z",
+                    "at": format!("2026-06-09T12:{:02}:00Z", 59 - number.min(&59)),
                     "by": by,
                     "text": "a pearl",
                     "hits": [[2, 7]],
@@ -346,126 +542,257 @@ mod tests {
         .unwrap()
     }
 
-    /// `you:` and `agents:` are above these parts, and `+2` stands for two more rows.
-    fn rows(mentions: &Mentions, titles: usize, wish: &Wish) -> String {
-        let sessions = sessions();
-        let key = |number| SessionKey::new(&HostId::here(), &format!("ahp-session:/{number}"));
-        let mut rows = (0..titles).map(key).map(Row::Session).collect();
-        mentions.add_to(&mut rows, wish, |key| sessions.get(&key.session));
-        let rows = rows.into_iter().filter_map(|row| match row {
-            Row::Session(key) | Row::Place(key, _) => Some(key.id().to_owned()),
-            Row::More { count, .. } => Some(format!("+{count}")),
-            Row::Said("In your prompts") => Some("you:".into()),
-            Row::Said(_) => Some("agents:".into()),
-            Row::Talk(..) => None,
-            Row::Missing { rest, left } => Some(format!("({rest}, {left} left)")),
-            row => panic!("{row:?}"),
-        });
-        rows.collect::<Vec<_>>().join(" ")
-    }
+    impl Search {
+        fn on(hosts: &[HostId]) -> Self {
+            Self {
+                mentions: Mentions::default(),
+                wish: Wish::default(),
+                sessions: [sessions(here()), sessions(there())],
+                hosts: hosts.to_vec(),
+                now: Instant::now(),
+            }
+        }
 
-    fn mentions(text: &str) -> Mentions {
-        let mut mentions = Mentions::default();
-        mentions.look_for(text, &mut Wish::default());
-        mentions
-    }
+        /// The user has typed this. Returns who is asked what.
+        fn look_for(&mut self, text: &str) -> Vec<(HostId, String)> {
+            self.mentions.look_for(text, &mut self.wish);
+            self.step().questions
+        }
 
-    fn take(mentions: &mut Mentions, found: FoundText) {
-        let text = mentions.question().unwrap().to_owned();
-        mentions.take(text, Some(found));
+        fn step(&mut self) -> Step {
+            self.mentions.step(&self.hosts, self.now)
+        }
+
+        fn after(&mut self, millis: u64) -> Step {
+            self.now += Duration::from_millis(millis);
+            self.step()
+        }
+
+        fn take(&mut self, host: HostId, text: &str, found: FoundText) -> Step {
+            self.mentions.take(&host, text, Ok(found), self.now);
+            self.step()
+        }
+
+        fn fail(&mut self, host: HostId, text: &str, failure: Failure) -> Step {
+            self.mentions.take(&host, text, Err(failure), self.now);
+            self.step()
+        }
+
+        /// `you:` and `agents:` are above these parts, and `+2` stands for two more rows. Sessions on the other
+        /// computer have a `b` in front of their number.
+        fn rows(&self, titles: usize) -> String {
+            let key = |number| SessionKey::new(&here(), &format!("ahp-session:/{number}"));
+            let mut rows = (0..titles).map(key).map(Row::Session).collect();
+            self.mentions.add_to(&mut rows, &self.wish, |key| {
+                let sessions = &self.sessions[usize::from(!key.host.is_here())];
+                sessions.get(&key.session)
+            });
+            let rows = rows.into_iter().filter_map(|row| match row {
+                Row::Session(key) | Row::Place(key, _) => Some(match key.host.is_here() {
+                    true => key.id().to_owned(),
+                    false => format!("b{}", key.id()),
+                }),
+                Row::More { count, .. } => Some(format!("+{count}")),
+                Row::Said("In your prompts") => Some("you:".into()),
+                Row::Said(_) => Some("agents:".into()),
+                Row::Talk(..) => None,
+                Row::Missing { rest, left } => Some(format!("({rest}, {left} left)")),
+                row => panic!("{row:?}"),
+            });
+            rows.collect::<Vec<_>>().join(" ")
+        }
+
+        fn gap(&self, is_there: bool) -> Option<String> {
+            self.mentions
+                .gap(&there(), Some("server"), is_there, self.now)
+        }
     }
 
     #[test]
     fn each_part_leaves_room_for_the_next_one() {
-        let mut wish = Wish::default();
-        let mut mentions = mentions("pearl");
-        assert_eq!(rows(&mentions, 2, &wish), "0 1");
+        let mut search = Search::on(&[here()]);
+        search.look_for("pearl");
+        assert_eq!(search.rows(2), "0 1");
         // The last one isn't in the list any more.
-        take(&mut mentions, found(&[1, 5], &[7, 99], 0, 0));
-        assert_eq!(rows(&mentions, 2, &wish), "0 1 you: 1 5 agents: 7");
-        assert_eq!(mentions.question(), None);
-        let expected = "0 1 2 3 4 5 you: 1 5 agents: 7";
-        assert_eq!(rows(&mentions, 6, &wish), expected);
-        let expected = "0 1 2 3 4 +4 you: 1 5 agents: 7";
-        assert_eq!(rows(&mentions, 9, &wish), expected);
+        search.take(here(), "pearl", found(&[1, 5], &[7, 99], 0, 0));
+        assert_eq!(search.rows(2), "0 1 you: 1 5 agents: 7");
+        assert!(search.mentions.is_known());
+        assert_eq!(search.rows(6), "0 1 2 3 4 5 you: 1 5 agents: 7");
+        assert_eq!(search.rows(9), "0 1 2 3 4 +4 you: 1 5 agents: 7");
         // The title of the first one is its first prompt.
-        mentions.look_for("the pearl", &mut wish);
+        search.look_for("the pearl");
         let mut answer = found(&[1, 2], &[], 0, 0);
         answer.sessions[0].places[0].text = "TITLE 1, as it was written".into();
-        take(&mut mentions, answer);
-        assert_eq!(rows(&mentions, 2, &wish), "0 1 you: 2");
-        assert_eq!(rows(&mentions, 1, &wish), "0 you: 1 2");
+        search.take(here(), "the pearl", answer);
+        assert_eq!(search.rows(2), "0 1 you: 2");
+        assert_eq!(search.rows(1), "0 you: 1 2");
 
-        mentions.look_for("black pearl", &mut wish);
+        search.look_for("black pearl");
         let all: Vec<_> = (0..7).collect();
-        take(&mut mentions, found(&all, &[8, 9], 30, 0));
+        search.take(here(), "black pearl", found(&all, &[8, 9], 30, 0));
         let expected = "you: 0 1 2 3 4 +2 agents: 8 9 (30, 0 left)";
-        assert_eq!(rows(&mentions, 0, &wish), expected);
-        wish.full.insert(Part::Prompts.key().into());
+        assert_eq!(search.rows(0), expected);
+        search.wish.full.insert(Part::Prompts.key().into());
         let expected = "you: 0 1 2 3 4 5 6 agents: 8 9 (30, 0 left)";
-        assert_eq!(rows(&mentions, 0, &wish), expected);
+        assert_eq!(search.rows(0), expected);
         // Whoever only wants to see some sessions gets no others here either.
-        let only = Wish {
-            only: Some(Only::In(State::Works)),
-            ..Wish::default()
-        };
-        assert_eq!(rows(&mentions, 0, &only), "you: 3");
+        search.wish.only = Some(Only::In(State::Works));
+        search.wish.full.clear();
+        assert_eq!(search.rows(0), "you: 3");
+        search.wish.only = None;
+        search.wish.full.insert(Part::Prompts.key().into());
 
         // With other words, it starts again.
-        mentions.look_for("the black pearl", &mut wish);
-        assert!(wish.full.is_empty());
+        search.look_for("the black pearl");
+        assert!(search.wish.full.is_empty());
         // Nobody has said it, so there's nothing to leave room for.
-        take(&mut mentions, found(&[], &[], 0, 0));
-        assert_eq!(rows(&mentions, 9, &wish), "0 1 2 3 4 5 6 7 8");
+        search.take(here(), "the black pearl", found(&[], &[], 0, 0));
+        assert_eq!(search.rows(9), "0 1 2 3 4 5 6 7 8");
         // A letter alone says nothing.
-        mentions.look_for("p", &mut wish);
-        assert_eq!(mentions.question(), None);
-        assert_eq!(rows(&mentions, 9, &wish), "0 1 2 3 4 5 6 7 8");
+        assert_eq!(search.look_for("p"), []);
+        assert!(search.mentions.is_known());
+        assert_eq!(search.rows(9), "0 1 2 3 4 5 6 7 8");
     }
 
     #[test]
     fn the_last_rows_stay_until_there_are_others() {
-        let wish = &mut Wish::default();
-        let mut mentions = mentions("pea");
-        mentions.look_for("pear", wish);
-        mentions.take("pea".into(), Some(found(&[1], &[2], 0, 0)));
-        assert_eq!(rows(&mentions, 0, wish), "you: 1 agents: 2");
-        assert_eq!(mentions.question(), Some("pear"));
-        assert!(mentions.is_outdated());
-        take(&mut mentions, found(&[], &[2], 0, 0));
-        assert_eq!(rows(&mentions, 0, wish), "agents: 2");
-        assert!(!mentions.is_outdated());
+        let mut search = Search::on(&[here()]);
+        assert_eq!(search.look_for("pea"), [(here(), "pea".into())]);
+        // One question at a time is enough.
+        assert_eq!(search.look_for("pear"), []);
+        let step = search.take(here(), "pea", found(&[1], &[2], 0, 0));
+        assert_eq!(search.rows(0), "you: 1 agents: 2");
+        assert_eq!(step.questions, [(here(), "pear".into())]);
+        assert!(step.has_news && search.mentions.is_outdated());
+        let step = search.take(here(), "pear", found(&[], &[2], 0, 0));
+        assert_eq!(search.rows(0), "agents: 2");
+        assert!(step.has_news && !search.mentions.is_outdated());
         // A space changes nothing.
-        mentions.look_for("pear ", wish);
-        assert_eq!(mentions.question(), None);
-        mentions.look_for("pearls", wish);
+        assert_eq!(search.look_for("pear "), []);
+        assert!(search.mentions.is_known());
+        search.look_for("pearls");
         // The host can't say it.
-        mentions.take("pearls".into(), None);
-        assert_eq!(
-            (mentions.question(), &*rows(&mentions, 1, wish)),
-            (None, "0")
-        );
+        search.fail(here(), "pearls", Failure::Strange("?".into()));
+        assert_eq!(search.rows(1), "0");
+        assert!(search.mentions.is_known());
         // The user has emptied the field in the meantime.
-        mentions.look_for("", wish);
-        mentions.take("pearls".into(), Some(found(&[2], &[], 0, 0)));
-        assert_eq!(rows(&mentions, 1, wish), "0");
+        search.look_for("a pearl");
+        search.look_for("");
+        search.take(here(), "a pearl", found(&[2], &[], 0, 0));
+        assert_eq!(search.rows(1), "0");
+        // They know this one already.
+        search.look_for("two pearls");
+        search.take(here(), "two pearls", found(&[2], &[], 0, 0));
+        search.look_for("two pearls?");
+        search.look_for("two pearls");
+        assert!(!search.mentions.is_outdated());
+        let step = search.take(here(), "two pearls?", found(&[], &[], 0, 0));
+        assert_eq!((step.questions, &*search.rows(0)), (Vec::new(), "you: 2"));
     }
 
     #[test]
-    fn no_row_moves_while_the_host_is_still_reading() {
-        let wish = Wish::default();
-        let mut mentions = mentions("pearl");
-        assert_eq!(mentions.pause(), Duration::ZERO);
-        take(&mut mentions, found(&[], &[], 0, 300));
-        assert_eq!(rows(&mentions, 0, &wish), "(0, 300 left)");
+    fn no_row_moves_while_a_host_is_still_reading() {
+        let mut search = Search::on(&[here()]);
+        search.look_for("pearl");
+        let step = search.take(here(), "pearl", found(&[], &[], 0, 300));
+        assert_eq!(search.rows(0), "(0, 300 left)");
+        // It has just answered, so it gets some time.
+        assert_eq!(step.questions, []);
+        assert!(!search.mentions.is_known());
+        let step = search.after(500);
+        assert_eq!(step.questions, [(here(), "pearl".into())]);
+        search.take(here(), "pearl", found(&[4], &[6], 0, 200));
+        assert_eq!(search.rows(0), "you: 4 agents: 6 (0, 200 left)");
+        search.after(500);
+        let step = search.take(here(), "pearl", found(&[3, 4], &[5, 6], 0, 0));
+        assert_eq!(search.rows(0), "you: 4 3 agents: 6 5");
+        assert!(search.mentions.is_known() && step.due.is_none());
+    }
+
+    #[test]
+    fn a_slow_host_doesnt_hold_up_the_others() {
+        let mut search = Search::on(&[here(), there()]);
+        let both = |text: &str| [(here(), text.to_owned()), (there(), text.to_owned())];
+        assert_eq!(search.look_for("pearl"), both("pearl"));
+        // Mostly, all of them answer at nearly the same time. So the rows only change once.
+        let step = search.take(here(), "pearl", found(&[1, 5], &[2], 3, 0));
+        assert!(!step.has_news && search.rows(0).is_empty());
+        search.now += Duration::from_millis(20);
+        let step = search.take(there(), "pearl", found(&[3], &[0, 4], 4, 0));
+        assert!(step.has_news && step.due.is_none());
+        let expected = "you: 1 b3 5 agents: b0 2 b4 (7, 0 left)";
+        assert_eq!(search.rows(0), expected);
+
+        assert_eq!(search.look_for("pearls"), both("pearls"));
+        let step = search.take(here(), "pearls", found(&[1], &[2], 0, 0));
+        assert_eq!(search.rows(0), expected);
+        assert_eq!(step.due, Some(search.now + GRACE));
+        assert!(search.after(100).has_news);
+        assert_eq!(search.rows(0), "you: 1 agents: 2");
+        // Nobody reads something that's only there for a moment.
+        assert_eq!(search.gap(true), None);
+        assert!(!search.after(200).has_news && search.after(100).has_news);
+        assert_eq!(search.gap(true).unwrap(), "Still looking on server…");
+
+        // The user goes on, and it still hasn't answered. Then the others don't wait for it at all.
         assert_eq!(
-            (mentions.question(), mentions.pause()),
-            (Some("pearl"), PAUSE)
+            search.look_for("two pearls"),
+            [(here(), "two pearls".into())]
         );
-        take(&mut mentions, found(&[4], &[6], 0, 200));
-        assert_eq!(rows(&mentions, 0, &wish), "you: 4 agents: 6 (0, 200 left)");
-        take(&mut mentions, found(&[3, 4], &[5, 6], 0, 0));
-        assert_eq!(rows(&mentions, 0, &wish), "you: 4 3 agents: 6 5");
-        assert_eq!(mentions.question(), None);
+        let step = search.take(here(), "two pearls", found(&[3], &[2], 0, 0));
+        assert!(step.has_news && !search.mentions.is_known());
+        assert_eq!(search.rows(0), "you: 3 agents: 2");
+        let step = search.take(there(), "pearls", found(&[8], &[], 0, 0));
+        assert_eq!(step.questions, [(there(), "two pearls".into())]);
+        assert!(!step.has_news);
+        // They come last, because somebody may be about to click on one of the others.
+        search.take(there(), "two pearls", found(&[1], &[0], 0, 0));
+        assert_eq!(search.rows(0), "you: 3 b1 agents: 2 b0");
+        assert!(search.mentions.is_known());
+        assert_eq!(search.gap(true), None);
+    }
+
+    #[test]
+    fn the_user_hears_whose_words_are_missing() {
+        let mut search = Search::on(&[here()]);
+        assert_eq!(search.gap(false), None);
+        search.look_for("pearl");
+        search.take(here(), "pearl", found(&[1], &[], 0, 0));
+        assert!(search.mentions.is_known());
+        let away = "This is without server, because there's no connection to it.";
+        assert_eq!(search.gap(false).unwrap(), away);
+
+        // As soon as there's a connection, it's asked as well, and if that breaks, once more.
+        search.hosts.push(there());
+        assert_eq!(search.step().questions, [(there(), "pearl".into())]);
+        let step = search.fail(there(), "pearl", Failure::Lost);
+        assert!(step.questions.is_empty() && step.due.is_some());
+        search.hosts.pop();
+        // While it isn't there, nobody waits for it.
+        assert_eq!(search.step().due, None);
+        assert!(search.mentions.is_known());
+        search.hosts.push(there());
+        assert_eq!(search.after(500).questions, [(there(), "pearl".into())]);
+        search.take(there(), "pearl", found(&[], &[], 0, 1));
+        let reading = "Still reading one conversation on server…";
+        assert_eq!(search.gap(true).unwrap(), reading);
+        search.after(500);
+        let refused = JsonRpcError {
+            code: METHOD_NOT_FOUND,
+            message: "x".into(),
+            data: None,
+        };
+        search.fail(there(), "pearl", Failure::Refused(refused));
+        let old = "This is without server. The Sepulkit there is too old for that.";
+        assert_eq!(search.gap(true).unwrap(), old);
+        assert!(search.mentions.is_known() && search.after(5_000).questions.is_empty());
+
+        search.mentions.forget(&here());
+        assert_eq!(search.rows(0), "");
+
+        // If nobody is there, there's nothing to wait for.
+        search.hosts.clear();
+        assert!(search.look_for("pearls").is_empty());
+        assert!(search.mentions.is_known() && search.rows(0).is_empty());
     }
 }

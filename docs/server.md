@@ -84,6 +84,7 @@ In the desktop app, the sessions of the server are in the list, with its name ne
 sepulkit --on server                                        # talk to the agent of the latest session
 sepulkit --on server new --folder ~/project "Fix the tests"
 sepulkit --on server list
+sepulkit find --everywhere "rate limit"                     # what was said, here and on all other devices
 sepulkit --on server trust ~/project
 sepulkit devices                                            # who's paired, and who's there
 ```

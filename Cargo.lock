@@ -7093,6 +7093,7 @@ dependencies = [
  "sepulkit-highlight",
  "sepulkit-link",
  "sepulkit-panels",
+ "sepulkit-text",
  "sepulkit-transcript",
  "serde",
  "serde_json",

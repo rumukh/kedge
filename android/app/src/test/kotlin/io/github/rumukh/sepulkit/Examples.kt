@@ -35,6 +35,20 @@ fun scene(name: String): List<Show> {
     return json.decodeFromString(text.decodeToString())
 }
 
+/** The user has looked for this [word], and it's in this [row]. */
+fun List<Show>.foundIn(row: Int, word: String): List<Show> = map { show ->
+    fun mark(item: Item): Item {
+        val content = item.content as? Content.Text ?: return item
+        if (item.id != row) return item
+        val start = content.text.text.indexOf(word)
+        val styles = content.text.styles + intArrayOf(start, start + word.length, Looks.FOUND)
+        return item.copy(content = content.copy(text = Rich(content.text.text, styles, content.text.links)))
+    }
+    if (show !is Show.Rows) return@map show
+    val changes = show.changes.map { it.copy(rows = it.rows.map(::mark)) }
+    show.copy(changes = changes, place = Place(row, 0f, isFound = true))
+}
+
 /** The same in a session that an automation has made. */
 fun List<Show>.inRun(scope: Scope): List<Show> = map { show ->
     when (show) {
@@ -244,6 +258,51 @@ fun runs(isOpen: Boolean): Sessions {
     val row = each[1].copy(inRuns = null, runs = Runs("nightly", all, new = 2, goingOn = 0, isOpen))
     val others = sessions().filter { it.section == Section.Working || it.section == Section.New }
     return Sessions(listOf(row) + (if (isOpen) each else emptyList()) + others)
+}
+
+/** Somebody has looked for "cache", and one of their computers isn't there. */
+fun found(): Sessions {
+    val now = System.currentTimeMillis()
+    val word = Regex("cache", RegexOption.IGNORE_CASE)
+    fun said(id: Int, title: String, ago: Long, isOwn: Boolean, text: String, host: Host = server) =
+        Mention(
+            session = SessionKey(host.id, "ahp-session:/said-$id"),
+            title = title,
+            project = "app",
+            place = host.name,
+            isThere = true,
+            isArchived = id == 3,
+            at = now - ago,
+            isOwn = isOwn,
+            text =
+                Rich(
+                    text,
+                    word.findAll(text)
+                        .flatMap { listOf(it.range.first, it.range.last + 1, Looks.FOUND) }
+                        .toList()
+                        .toIntArray(),
+                ),
+            spot = Spot("ahp-chat:/said-$id", "turn-$id", null, "cache"),
+        )
+    val prompts =
+        listOf(
+            said(1, "Update the dependencies", 5 * HOUR, true, "…and can we do without the cache? I'd rather not have files that nobody understands."),
+            said(2, "Speed on Windows", 300 * HOUR, true, "Measure it with an empty cache as well"),
+        )
+    val answers =
+        listOf(
+            said(3, "An old experiment with a name that doesn't fit into one line", 400 * HOUR, false, "…so the cache only stores what was read twice. A larger Cache made no difference in any of the runs."),
+            said(4, "Translate the manual", 410 * HOUR, false, "Sub-agent: 12 places mention the cache."),
+        )
+    return Sessions(
+        sessions().filter { word.containsMatchIn(it.title) },
+        mentions =
+            listOf(
+                Mentions("In your prompts", prompts, more = 0, key = ""),
+                Mentions("In answers", answers, more = 7, key = "answers"),
+            ),
+        gaps = listOf("This is without laptop, because there's no connection to it."),
+    )
 }
 
 private fun sessions(): List<Session> {

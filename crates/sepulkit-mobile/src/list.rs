@@ -13,13 +13,20 @@ use sepulkit_desktop::{
     automations,
     host::Host,
     key::{HostId, SessionKey},
+    mentions::{Mentions, Place},
     sessions::{self, Background, Entry, Row, Wish},
 };
+use sepulkit_link::extension::SaidBy;
+use sepulkit_text::find::excerpt;
 
 use crate::{
     desk::Desk,
-    message::{InBackground, InRuns, List, Runs, Section, Session, State},
+    message::{self, InBackground, InRuns, List, Mention, Runs, Section, Session, Spot, State},
+    rows::Text,
 };
+
+/// How many letters of what somebody has said the list shows. On most phones, that's two or three lines.
+const EXCERPT: usize = 110;
 
 /// What the user wants to see.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +38,8 @@ pub struct Wanted {
     pub is_archive: bool,
     /// See [`Runs::key`].
     pub open_runs: Vec<String>,
+    /// See [`Order::List`](message::Order::List).
+    pub full: Vec<String>,
 }
 
 impl Default for Wanted {
@@ -40,6 +49,7 @@ impl Default for Wanted {
             most: 50,
             is_archive: false,
             open_runs: Vec::new(),
+            full: Vec::new(),
         }
     }
 }
@@ -230,82 +240,180 @@ fn show_unsent(desk: &Desk, host: &Host, is_forgotten: bool, now: Instant) -> Op
 }
 
 /// Puts the sessions of all hosts into one list, with those that are only on this phone so far. The phone
-/// doesn't keep what's on the `forgotten` ones, see [`Host::is_forgotten`](crate::message::Host).
+/// doesn't keep what's on the `forgotten` ones, see [`Host::is_forgotten`](crate::message::Host). If the user
+/// looks for something, `mentions` knows what was said about that.
 pub fn arrange(
     hosts: &[Host],
     desks: &[&Desk],
     wanted: &Wanted,
+    mentions: &Mentions,
     forgotten: &[&HostId],
     now: Instant,
 ) -> List {
     let is_searching = !wanted.search.trim().is_empty();
-    let mut sessions: Vec<Session> = if is_searching {
-        let found = find(hosts, &wanted.search).into_iter();
-        let found = found.filter_map(|key| {
-            let host = hosts.iter().find(|host| host.id == key.host)?;
-            Some(show(host.sessions.get(&key.session)?, host, desks, now))
-        });
-        found.collect()
-    } else {
-        let is_wanted = |entry: &Entry| match wanted.is_archive {
-            true => entry.is_archived,
-            false => !entry.is_archived || entry.is_busy(),
-        };
-        let all = hosts.iter();
-        let all = all.flat_map(|host| host.sessions.iter().map(move |entry| (entry, host)));
-        let mut lines = join(all.filter(|(entry, _)| is_wanted(entry)), desks);
-        lines.sort_by(|a, b| {
-            let (a, b) = (a.first, b.first);
-            let part = section(a);
-            let order = part.cmp(&section(b));
-            let order = order.then_with(|| match part {
-                // The one that has waited for the shortest time is what the user is thinking of.
-                Section::NeedsYou | Section::New => b.changed.cmp(&a.changed),
-                // They keep their places while their agents work.
-                Section::Unsent | Section::Working | Section::Rest => b.started.cmp(&a.started),
-            });
-            order.then_with(|| b.key.cmp(&a.key))
-        });
-        let new = desks.iter().filter(|_| !wanted.is_archive);
-        let new = new.filter_map(|desk| {
-            let host = hosts.iter().find(|host| host.id == desk.session.host)?;
-            show_unsent(desk, host, forgotten.contains(&&host.id), now)
-        });
-        let shown = lines.into_iter();
-        let shown = shown.flat_map(|line| line.show(&wanted.open_runs, desks, now));
-        new.chain(shown).collect()
+    let mut list = match is_searching {
+        true => search(hosts, desks, wanted, mentions, now),
+        false => List {
+            sessions: browse(hosts, desks, wanted, forgotten, now),
+            ..List::default()
+        },
     };
     let urgent = match is_searching {
         true => 0,
-        false => sessions.partition_point(|it| it.section != Section::Rest),
+        false => {
+            let sessions = &list.sessions;
+            sessions.partition_point(|it| it.section != Section::Rest)
+        }
     };
-    let more = sessions.len().saturating_sub(urgent + wanted.most);
-    sessions.truncate(urgent + wanted.most);
+    list.more += list.sessions.len().saturating_sub(urgent + wanted.most);
+    list.sessions.truncate(urgent + wanted.most);
     let all = hosts.iter().flat_map(|host| host.sessions.iter());
     List {
-        sessions,
-        more,
         archived: all.filter(|entry| entry.is_archived).count(),
         // From a device that isn't there, nothing comes at the moment.
         is_coming: hosts
             .iter()
             .any(|host| !host.sessions.is_complete && host.is_there(now)),
+        ..list
     }
 }
 
-/// The sessions with all of these words, the latest first. The desktop app decides that.
-fn find(hosts: &[Host], search: &str) -> Vec<SessionKey> {
+/// What's there while the user doesn't look for anything.
+fn browse(
+    hosts: &[Host],
+    desks: &[&Desk],
+    wanted: &Wanted,
+    forgotten: &[&HostId],
+    now: Instant,
+) -> Vec<Session> {
+    let is_wanted = |entry: &Entry| match wanted.is_archive {
+        true => entry.is_archived,
+        false => !entry.is_archived || entry.is_busy(),
+    };
+    let all = hosts.iter();
+    let all = all.flat_map(|host| host.sessions.iter().map(move |entry| (entry, host)));
+    let mut lines = join(all.filter(|(entry, _)| is_wanted(entry)), desks);
+    lines.sort_by(|a, b| {
+        let (a, b) = (a.first, b.first);
+        let part = section(a);
+        let order = part.cmp(&section(b));
+        let order = order.then_with(|| match part {
+            // The one that has waited for the shortest time is what the user is thinking of.
+            Section::NeedsYou | Section::New => b.changed.cmp(&a.changed),
+            // They keep their places while their agents work.
+            Section::Unsent | Section::Working | Section::Rest => b.started.cmp(&a.started),
+        });
+        order.then_with(|| b.key.cmp(&a.key))
+    });
+    let new = desks.iter().filter(|_| !wanted.is_archive);
+    let new = new.filter_map(|desk| {
+        let host = hosts.iter().find(|host| host.id == desk.session.host)?;
+        show_unsent(desk, host, forgotten.contains(&&host.id), now)
+    });
+    let shown = lines.into_iter();
+    let shown = shown.flat_map(|line| line.show(&wanted.open_runs, desks, now));
+    new.chain(shown).collect()
+}
+
+/// The sessions with all of these words in their title, the latest first, and then those in which somebody has
+/// said them. The desktop app decides that.
+fn search(
+    hosts: &[Host],
+    desks: &[&Desk],
+    wanted: &Wanted,
+    mentions: &Mentions,
+    now: Instant,
+) -> List {
     let wish = Wish {
-        search: search.to_owned(),
+        search: wanted.search.clone(),
+        full: wanted.full.iter().cloned().collect(),
         ..Wish::default()
     };
+    let find = |key: &SessionKey| {
+        let host = hosts.iter().find(|host| host.id == key.host)?;
+        Some((host.sessions.get(&key.session)?, host))
+    };
     let entries = hosts.iter().flat_map(|host| host.sessions.iter());
-    let rows = sessions::arrange(entries, &wish, &Zoned::now()).into_iter();
-    let keys = rows.filter_map(|row| match row {
-        Row::Session(key) | Row::Run(key) => Some(key),
-        _ => None,
-    });
-    keys.collect()
+    let mut rows = sessions::arrange(entries, &wish, &Zoned::now());
+    mentions.add_to(&mut rows, &wish, |key| Some(find(key)?.0));
+    let mut list = List {
+        is_looking: !mentions.is_known(),
+        ..List::default()
+    };
+    for row in rows {
+        let last = list.mentions.last_mut();
+        match (row, last) {
+            (Row::Session(key) | Row::Run(key), _) => {
+                let found = find(&key).map(|(entry, host)| show(entry, host, desks, now));
+                list.sessions.extend(found);
+            }
+            (Row::Said(title), _) => list.mentions.push(message::Mentions {
+                title: title.into(),
+                ..message::Mentions::default()
+            }),
+            (Row::Place(key, place), Some(last)) => {
+                let found = find(&key);
+                let found = found
+                    .and_then(|(entry, host)| show_mention(entry, host, &place, mentions, now));
+                last.all.extend(found);
+            }
+            (Row::More { key, count }, Some(last)) => (last.key, last.more) = (key, count),
+            (Row::More { count, .. }, None) => list.more = count,
+            (
+                Row::Missing {
+                    rest: rest @ 1.., ..
+                },
+                _,
+            ) => {
+                list.gaps
+                    .push(format!("{rest} more. Another word makes it fewer."));
+            }
+            _ => {}
+        }
+    }
+    list.gaps.extend(hosts.iter().filter_map(|host| {
+        let name = host.place().unwrap_or_default();
+        mentions.gap(&host.id, Some(name), host.is_there(now), now)
+    }));
+    list
+}
+
+fn show_mention(
+    entry: &Entry,
+    host: &Host,
+    place: &Place,
+    mentions: &Mentions,
+    now: Instant,
+) -> Option<Mention> {
+    // The part of the list says whether it's from the user.
+    let label = match (place.by, place.is_from_sub_agent) {
+        (SaidBy::User | SaidBy::Agent, false) | (SaidBy::User, true) => "",
+        (SaidBy::Other, false) => "Prompt: ",
+        (SaidBy::Other | SaidBy::Agent, true) => "Sub-agent: ",
+    };
+    let shown = excerpt(&place.text, mentions.words()?, EXCERPT);
+    let hits = shown.hits.iter();
+    let hits: Vec<_> = hits
+        .map(|hit| hit.start + label.len()..hit.end + label.len())
+        .collect();
+    let project = Some(&entry.project.name).filter(|name| !name.is_empty());
+    Some(Mention {
+        session: entry.key.clone(),
+        title: entry.title.clone(),
+        project: project.cloned(),
+        place: host.place().unwrap_or_default().to_owned(),
+        is_there: host.is_there(now),
+        is_archived: entry.is_archived,
+        at: place.at.as_millisecond(),
+        is_own: place.by == SaidBy::User,
+        text: Text::with_hits(format!("{label}{}", shown.text), &hits),
+        spot: Spot {
+            chat: Some(place.chat.clone()).filter(|chat| *chat != entry.key.chat()),
+            turn: place.turn.clone(),
+            part: place.part.clone(),
+            words: mentions.text()?.to_owned(),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -365,7 +473,14 @@ mod tests {
     /// The part of the list, the session that a tap leads to, and those that share the row with it. The
     /// rows of single runs begin with a line.
     fn rows(hosts: &[Host], wanted: &Wanted) -> Vec<String> {
-        let list = arrange(hosts, &[], wanted, &[], Instant::now());
+        let list = arrange(
+            hosts,
+            &[],
+            wanted,
+            &Mentions::default(),
+            &[],
+            Instant::now(),
+        );
         let rows = list.sessions.iter().map(|it| {
             let id = |uri: &str| uri.trim_start_matches("ahp-session:/").to_owned();
             let row = format!("{:?} {}", it.section, id(&it.key.session));
@@ -447,7 +562,14 @@ mod tests {
         let mut hosts = [runs(HostId::here()), runs(HostId::nobody())];
         let closed = "NeedsYou a1 (a3 a2 a1; 2 new)";
         assert_eq!(rows(&hosts, &Wanted::default()), [closed, closed]);
-        let list = arrange(&hosts, &[], &Wanted::default(), &[], Instant::now());
+        let list = arrange(
+            &hosts,
+            &[],
+            &Wanted::default(),
+            &Mentions::default(),
+            &[],
+            Instant::now(),
+        );
         let open = Wanted {
             open_runs: vec![list.sessions[0].runs.clone().unwrap().key],
             ..Wanted::default()
@@ -466,7 +588,7 @@ mod tests {
         let few = Wanted { most: 3, ..open };
         let closed = "Rest a3 (a3 a2 a1; 0 new)";
         assert_eq!(rows(&hosts, &few), [closed, "- Rest a3", "- Rest a2"]);
-        let list = arrange(&hosts, &[], &few, &[], Instant::now());
+        let list = arrange(&hosts, &[], &few, &Mentions::default(), &[], Instant::now());
         assert_eq!(list.more, 2);
     }
 
@@ -517,7 +639,14 @@ mod tests {
             open_runs: vec![format!("{} ahp-automation:/a", HostId::here().name())],
             ..Wanted::default()
         };
-        let list = arrange(&[host], &[], &open, &[], Instant::now());
+        let list = arrange(
+            &[host],
+            &[],
+            &open,
+            &Mentions::default(),
+            &[],
+            Instant::now(),
+        );
         let said = list.sessions.iter().map(|it| {
             let result = it.result.as_deref().unwrap_or_default();
             (&*it.title, result, it.in_runs, it.background)

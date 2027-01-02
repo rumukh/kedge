@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -154,6 +155,15 @@ class PicturesTest(private val name: String, private val screen: Screen) {
             return phone(told + gone + Show.Draft(session, "And what does the index have to do with it?"))
         }
 
+        /** What one agent has done for another one, and nobody can write to it. */
+        private fun phoneWithBranch(told: List<Show>): Phone {
+            val (session, about) = told.first() as Show.Talk
+            val branch = "A sub-agent has done this: Find out why the first request is slow"
+            val phone = phone()
+            phone.conversation(session).changeTo("1")
+            return phone.apply { (told + Show.Talk(session, about.copy(branch = branch))).forEach(::take) }
+        }
+
         private fun phoneWithBackground(isStopped: Boolean): Phone {
             val told = scene("reply")
             val (session, about) = told.first() as Show.Talk
@@ -289,12 +299,27 @@ class PicturesTest(private val name: String, private val screen: Screen) {
             val others =
                 listOf(
                     "sessions" to Screen({ phone() }) { SessionsScreen(it, {}, {}, {}, {}, {}) },
+                    "found" to
+                        Screen({ phone(listOf(Show.List(found()))) }) { phone ->
+                            val search = rememberTextFieldState("cache")
+                            SessionsScreen(phone, {}, {}, {}, {}, {}, search = search)
+                        },
                     "welcome" to
                         Screen({ phone().apply { take(Show.Hosts(emptyList())) } }) {
                             SessionsScreen(it, {}, {}, {}, {}, {})
                         },
                     "nothing-left" to
                         Screen(::phoneWithNothingLeft) { SessionsScreen(it, {}, {}, {}, {}, {}) },
+                    "found-there" to
+                        Screen({ phone(scene("reply").foundIn(5, "index")) }) {
+                            val session = (scene("reply").first() as Show.Talk).session
+                            ConversationScreen(it, session, null, {}, {}, {}, {})
+                        },
+                    "sub-agent" to
+                        Screen({ phoneWithBranch(scene("reply")) }) {
+                            val session = (scene("reply").first() as Show.Talk).session
+                            ConversationScreen(it, session, null, {}, {}, {}, {}, chat = "1")
+                        },
                     "devices" to Screen({ phone() }) { DevicesScreen(it, {}, {}) },
                     "folders" to Screen({ phone() }) { FolderScreen(it, recentFolders) },
                     "folder" to Screen({ phone() }) { FolderScreen(it, oneFolder) },
