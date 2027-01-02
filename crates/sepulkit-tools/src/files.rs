@@ -30,6 +30,13 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// Files are changed in memory, several copies at once. That's for all files of one change together.
 const LARGEST: u64 = 100 << 20;
 
+/// The same for a [`target`](crate::paths::target). Fails if the path leads somewhere else by now.
+pub fn open_target(path: &Path) -> io::Result<(File, Metadata)> {
+    let (file, metadata) = open(path)?;
+    system::check_place(&file, path)?;
+    Ok((file, metadata))
+}
+
 /// Opens a file to read it. Folders, devices and the like are errors.
 pub fn open(path: &Path) -> io::Result<(File, Metadata)> {
     // Opening a named pipe would wait for someone to write to it, so look first.
@@ -232,7 +239,7 @@ pub fn change_all<T>(
 
 /// The content of a file, if there is one. Adds to the size of all of them.
 fn read_all(path: &Path, size: &mut u64) -> Result<Option<(Vec<u8>, Metadata)>, String> {
-    let (mut file, metadata) = match open(path) {
+    let (mut file, metadata) = match open_target(path) {
         Err(problem) if problem.kind() == io::ErrorKind::NotFound => return Ok(None),
         found => found.map_err(explain)?,
     };
@@ -284,7 +291,7 @@ impl<'a> Step<'a> {
                 Some(metadata)
             }
             Err(problem) if problem.kind() == io::ErrorKind::NotFound => {
-                permit.spend(|_| fs::create_dir_all(folder))?;
+                permit.spend(|_| system::create_folders(folder))?;
                 None
             }
             Err(problem) => return Err(problem),
@@ -519,6 +526,67 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// Programs of strangers can do that while a tool of ours is at work, and then it could be any file of the user.
+    #[cfg(windows)]
+    #[test]
+    fn nobody_can_put_another_folder_in_the_place_of_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = crate::paths::real(folder.path()).unwrap();
+        let prepare = || {
+            for name in [r"project\sub", r"project\old", "theirs"] {
+                let _ = fs::remove_dir(root.join(name));
+                let _ = fs::remove_dir_all(root.join(name));
+            }
+            fs::create_dir_all(root.join(r"project\sub")).unwrap();
+            fs::create_dir(root.join("theirs")).unwrap();
+            fs::write(root.join(r"project\sub\a"), "old").unwrap();
+            fs::write(root.join(r"theirs\a"), "secret").unwrap();
+        };
+        let swap = || {
+            fs::rename(root.join(r"project\sub"), root.join(r"project\old")).unwrap();
+            crate::testing::link_folder(&root.join("theirs"), &root.join(r"project\sub"));
+        };
+        for (path, is_early) in [
+            (r"project\sub\a", true),
+            (r"project\sub\a", false),
+            (r"project\sub\new", false),
+            (r"project\sub\more\new", false),
+        ] {
+            prepare();
+            let target = crate::paths::target(&root.join(path)).unwrap();
+            if is_early {
+                swap();
+            }
+            let result = change(&target, "it", &Permit::default(), |old| {
+                assert_ne!(old.as_deref(), Some(&b"secret"[..]));
+                swap();
+                Ok((Some(b"new".to_vec()), ()))
+            });
+            let text = result.unwrap_err().text;
+            assert!(text.contains("somewhere else"), "{path}: {text}");
+            assert_eq!(names(&root.join("theirs")), ["a"], "{path}");
+            assert_eq!(fs::read(root.join(r"theirs\a")).unwrap(), b"secret");
+            assert!(open_target(&root.join(r"project\sub\a")).is_err());
+        }
+
+        // From the moment when it's certain where the new content goes, nobody can do that any more.
+        prepare();
+        let sub = root.join(r"project\sub");
+        let draft = Draft::new(&sub, OsStr::new("a"), false).unwrap();
+        for folder in [&sub, &root.join("project")] {
+            assert!(fs::rename(folder, root.join("other")).is_err());
+            let mut ren = std::process::Command::new("cmd");
+            let ren = ren.args(["/d", "/c", "ren"]).arg(folder).arg("other");
+            assert!(!ren.output().unwrap().status.success());
+        }
+        drop(draft);
+        let held = system::hold(&sub).unwrap();
+        assert!(fs::rename(&sub, root.join("other")).is_err());
+        assert!(fs::rename(root.join("project"), root.join("other")).is_err());
+        drop(held);
+        fs::rename(&sub, root.join("other")).unwrap();
     }
 
     #[test]
