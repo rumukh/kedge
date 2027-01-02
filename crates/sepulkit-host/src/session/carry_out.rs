@@ -388,11 +388,12 @@ impl Open {
         by_agent: bool,
     ) -> Result<Accepted, Trouble> {
         let choice = self.choose(model)?;
-        let accepted = self.pass_on(Input::UseModel(choice.clone()))?;
-        if !by_agent {
+        let accepted = self.pass_on(Input::UseModel(choice.clone()));
+        // If it isn't saved yet, the agent has it all the same, and nobody comes here again.
+        if !by_agent && !matches!(accepted, Err(Trouble::Refused(_))) {
             self.prefer(choice);
         }
-        Ok(accepted)
+        accepted
     }
 
     // The folder.

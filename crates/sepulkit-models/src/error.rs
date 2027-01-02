@@ -69,6 +69,7 @@ impl Complaint {
         };
         // And these say which limit it was.
         let limits = [&metadata["limit_source"], &metadata["reason"]];
+        let limits = limits.into_iter().filter(|_| company.is_some());
         let message = [details, &details["message"], &json["message"]];
         let status = details["code"].as_u64().filter(|_| company.is_some());
         let status = status.and_then(|status| u16::try_from(status).ok());
@@ -141,18 +142,16 @@ impl Complaint {
     }
 
     fn is_about_quota(&self) -> bool {
-        const NAMES: [&str; 9] = [
+        const NAMES: [&str; 6] = [
             "quota",
             "billing",
             "credit",
             "spend",
             "usage_limit",
             "overage",
-            // OpenRouter's. The user can set a limit for each key, and a company for all of them.
-            "payment",
-            "key_limit",
-            "budget",
         ];
+        // OpenRouter's. The user can set a limit for each key, and a company for all of them.
+        const ALSO: [&str; 3] = ["payment", "key_limit", "budget"];
         // Anthropic gives no name to these. The second one is a limit that the user has set.
         const WORDS: [&str; 2] = ["credit balance is too low", "api usage limits"];
         let message = self.message.to_lowercase();
@@ -160,13 +159,14 @@ impl Complaint {
         !self.is_about_waiting()
             && (self.status == Some(402)
                 || self.is_named(&NAMES)
-                || self.company.is_some() && self.status == Some(400) && is_said())
+                || self.company.is_some()
+                    && (self.is_named(&ALSO) || self.status == Some(400) && is_said()))
     }
 
     /// OpenRouter keeps back what the running requests may cost at most. If there isn't enough credit for all of
     /// them, the next one has to wait.
     fn is_about_waiting(&self) -> bool {
-        self.is_named(&["in_flight_budget"])
+        self.company.is_some() && self.is_named(&["in_flight_budget"])
     }
 
     /// OpenRouter knows nobody for this model who promises not to keep what they get, see `routing` in
@@ -353,6 +353,8 @@ mod tests {
             (408, String::new(), Unavailable),
             (429, String::new(), RateLimited),
             (429, github("user_weekly_rate_limited", "x"), RateLimited),
+            // What this means at OpenRouter doesn't count here.
+            (429, github("budget_exceeded", "x"), RateLimited),
             (429, github("quota_exceeded", "x"), NotAllowed),
             (429, r#"{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted"}}"#.into(), NotAllowed),
             (429, r#"{"type":"error","error":{"type":"rate_limit_error","message":"","details":{"error_code":"enforced_spend_limit_reached"}}}"#.into(), NotAllowed),
@@ -678,6 +680,11 @@ mod tests {
             ),
             (421, "misdirected request", true),
             (403, "forbidden", true),
+            (
+                403,
+                r#"{"error":{"message":"No.","metadata":{"reason":"x"}}}"#,
+                true,
+            ),
             (
                 403,
                 r#"{"error":{"code":"cyber_policy","message":"No."}}"#,

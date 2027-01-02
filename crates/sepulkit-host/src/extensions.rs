@@ -823,8 +823,9 @@ pub fn guard(
     let said = host.work.block_on(hook);
     let find = |what: &'static str| {
         said.iter().filter_map(move |(extension, said)| {
-            // The next line would look like something that Sepulkit says.
-            let text = link::quoted(said.get(what)?.as_str()?);
+            // The next line would look like something that Sepulkit says. And it may be about what it has found in a
+            // file.
+            let text = link::quoted(&host.hidden.hide(said.get(what)?.as_str()?));
             Some((extension, text))
         })
     };

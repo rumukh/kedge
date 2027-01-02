@@ -491,8 +491,13 @@ async fn an_agent_stays_with_its_company() {
     let agents = ("the model of this agent", "this");
     let in_one = ("the model of the session `one`", "all of that session");
     let in_two = ("the model of the session `two`", "all of that session");
-    let server = "Only `server` knows which model it uses. If that isn't from GitHub Copilot like the model of \
-                  this agent, another company gets to read this, and you pay for it there.";
+    let server = |before: &str, reads: &str| {
+        format!(
+            "Only `server` knows which model it uses. If that isn't from {before}, another company gets to read \
+             {reads}, and you pay for it there."
+        )
+    };
+    let to_server = || server("GitHub Copilot like the model of this agent", "this");
     let go = |command: &str| format!("cat go.txt | sepulkit {command} -");
     for (own, command, expected) in [
         (
@@ -547,11 +552,23 @@ async fn an_agent_stays_with_its_company() {
             "It can use up to $2.00 a day.".into(),
         ),
         // Here, nobody knows what another device has.
-        ("small", go("--on server ask"), server.into()),
+        ("small", go("--on server ask"), to_server()),
+        ("small", go("--on server new -m x/small"), to_server()),
         (
             "small",
             "sepulkit --on server model large".into(),
-            server.into(),
+            server(
+                "the same company as the usual model there",
+                "all new sessions",
+            ),
+        ),
+        (
+            "small",
+            "sepulkit --on server model -s one large".into(),
+            server(
+                "the same company as the model of that session",
+                "all of that session",
+            ),
         ),
     ] {
         let asked = rig.requests().len();

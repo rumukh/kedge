@@ -207,7 +207,7 @@ impl Talk {
             match first {
                 "" => {}
                 "/queue" => has_prompt |= !rest.is_empty(),
-                "/open" => moves_on = true,
+                "/open" | "/new" | "/delete" => moves_on = true,
                 "/model" | "/models" if !rest.is_empty() => models.push(rest.trim().into()),
                 _ => has_prompt |= !first.starts_with('/'),
             }
@@ -361,6 +361,7 @@ mod tests {
             ),
             ("open|abc", &["\0"], Some("abc")),
             ("open|abc", &["/open other\nGo"], Some("\0")),
+            ("open|abc", &["/new", "Go"], Some("\0")),
             ("open|abc", &[r"/wait\nGo"], Some("abc")),
             ("", &["Go"], Some("last")),
             ("--json|--yolo", &["Go"], Some("last")),

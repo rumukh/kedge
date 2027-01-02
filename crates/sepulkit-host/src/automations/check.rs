@@ -24,7 +24,11 @@ use tokio::sync::oneshot;
 use crate::{
     host::Host,
     names,
-    session::{Job, allow_all::There, giving::quote},
+    session::{
+        Job,
+        allow_all::There,
+        giving::{Automated, Payer, quote},
+    },
     sources::source_of_runs,
 };
 
@@ -60,10 +64,10 @@ impl Automations for Check {
                 }
                 Place::Device => There::Unclear,
             },
-            why_ask_for_model: &|name, known, is_elsewhere| {
-                host.why_ask_for_model(call.session, name, known, is_elsewhere)
+            why_ask_for_model: &|name, automation| {
+                host.why_ask_for_model(call.session, name, automation)
             },
-            is_in_dollars: &|model| host.is_in_dollars(call.session, model),
+            is_in_dollars: &|payer| host.is_in_dollars(call.session, payer),
         };
         world.effect(call)
     }
@@ -86,10 +90,6 @@ fn zone_of(host: &Arc<Host>, session: Option<SessionId>) -> TimeZone {
     zone().unwrap_or_else(TimeZone::system)
 }
 
-/// Why they have to agree to the model with this name, for a new automation or for this one. The last one says
-/// whether it's on another device.
-type WhyAskForModel<'a> = dyn Fn(&str, Option<&AutomationEntry>, bool) -> Option<String> + 'a;
-
 struct World<'a> {
     known: Vec<AutomationEntry>,
     /// In the time zone of the user.
@@ -97,9 +97,9 @@ struct World<'a> {
     is_trusted: &'a dyn Fn(&Path) -> bool,
     /// Whether anything asks the user there.
     counts: &'a dyn Fn(&Place) -> There,
-    why_ask_for_model: &'a WhyAskForModel<'a>,
-    /// Whether that's from somebody who wants dollars. Without a name, it's the one that the agent would start.
-    is_in_dollars: &'a dyn Fn(Option<&str>) -> bool,
+    /// Why they have to agree that this one works with the model with this name.
+    why_ask_for_model: &'a dyn Fn(&str, &Automated) -> Option<String>,
+    is_in_dollars: &'a dyn Fn(&Payer) -> bool,
 }
 
 /// Where an agent works.
@@ -155,27 +155,40 @@ impl World<'_> {
             Err(problem) => return ask(problem),
         };
         // Only the host there knows what it has.
-        let there = match on {
-            Some(name) => Some(quote(&name)),
-            None => call.is_remote.then(|| "another computer".to_owned()),
+        let device = on.as_deref().map(quote);
+        let computer = || call.is_remote.then(|| "another computer".to_owned());
+        let there = device.clone().or_else(computer);
+        let elsewhere = |is_new| Automated::Elsewhere {
+            device: device.clone(),
+            is_new,
         };
         match (wish, there) {
             (Wish::Other, _) => AutomationEffect::default(),
             (Wish::Add(details), there) => {
                 let on = there.as_ref().map(|there| format!(" on {there}"));
                 let start = format!("This starts an agent{} by itself", on.unwrap_or_default());
-                self.of_new(call, &start, &details, None, there.map(Elsewhere::Device))
+                let new = match there {
+                    Some(_) => elsewhere(true),
+                    None => Automated::New,
+                };
+                self.of_new(call, &start, &details, &new, there.map(Elsewhere::Device))
             }
             // What it has now may go on for ever.
             (Wish::Change(_, details), Some(there)) if details.when.is_none() => {
-                ask(format!("This changes an automation on {there}."))
+                let about_model = self.about_model(&details, &elsewhere(false));
+                let about_model = about_model.map(|text| format!(" {text}"));
+                let about_model = about_model.unwrap_or_default();
+                ask(format!(
+                    "This changes an automation on {there}.{about_model}"
+                ))
             }
             (Wish::Change(_, details), Some(there)) => {
                 let start = format!(
                     "This changes an automation on {there}. From then on, it starts an agent by \
                      itself"
                 );
-                self.of_new(call, &start, &details, None, Some(Elsewhere::Device(there)))
+                let there = Some(Elsewhere::Device(there));
+                self.of_new(call, &start, &details, &elsewhere(false), there)
             }
             (Wish::Resume(_), Some(there)) => {
                 ask(format!("This lets an automation on {there} go on."))
@@ -190,7 +203,8 @@ impl World<'_> {
                     return ask(format!("{start} {NOT_THERE}"));
                 }
                 let start = format!("{start} From then on, it starts an agent by itself");
-                self.of_new(call, &start, &details, None, Some(Elsewhere::Unknown))
+                let unknown = Some(Elsewhere::Unknown);
+                self.of_new(call, &start, &details, &Automated::New, unknown)
             }
             (Wish::Resume(name), None) if self.find(&name).is_none() => {
                 let name = quote(&name);
@@ -214,7 +228,7 @@ impl World<'_> {
                     "This changes the automation {}. From then on, it starts an agent by itself",
                     quote(&it.definition.title)
                 );
-                self.of_new(call, &start, &details, Some(it), None)
+                self.of_new(call, &start, &details, &Automated::Known(it), None)
             }),
             (Wish::Resume(name), None) => self.of_known(&name, |it| {
                 let start = format!(
@@ -273,18 +287,26 @@ impl World<'_> {
             .map_or_else(AutomationEffect::default, effect)
     }
 
-    /// `known` is how it was before, if it's there already and if that's here.
+    fn about_model(&self, details: &Details, automation: &Automated) -> Option<String> {
+        (self.why_ask_for_model)(details.model.as_deref()?, automation)
+    }
+
     fn of_new(
         &self,
         call: &AutomationCall,
         start: &str,
         details: &Details,
-        known: Option<&AutomationEntry>,
+        automation: &Automated,
         elsewhere: Option<Elsewhere>,
     ) -> AutomationEffect {
         if details.is_unclear() {
             return ask(UNCLEAR.into());
         }
+        // How it was before, if it's there already and if that's here.
+        let known = match automation {
+            Automated::Known(it) => Some(*it),
+            Automated::New | Automated::Elsewhere { .. } => None,
+        };
         // One that has stopped by itself goes on after this. Maybe that was because the user doesn't
         // trust its folder any more.
         let goes_on = known.is_some_and(|it| EntryExtra::of(it).problem.is_some());
@@ -292,10 +314,7 @@ impl World<'_> {
             Some(Elsewhere::Device(_)) => Some(Place::Device),
             _ => self.place(call, details, known),
         };
-        let is_elsewhere = matches!(elsewhere, Some(Elsewhere::Device(_)));
-        let model = details.model.as_deref();
-        let about_model =
-            model.and_then(|model| (self.why_ask_for_model)(model, known, is_elsewhere));
+        let about_model = self.about_model(details, automation);
         let entry = known;
         let known = known.map(|it| &it.definition);
         let zone = details.zone.as_deref().map(when::zone);
@@ -308,7 +327,7 @@ impl World<'_> {
             // `sepulkit` says the same, and changes nothing.
             return AutomationEffect::default();
         }
-        if let Some(model) = model {
+        if let Some(model) = &details.model {
             new.session.model = Some(select_model(model, None));
         }
         let effect = match automations::repeats(&new) {
@@ -393,16 +412,18 @@ impl World<'_> {
             Some(_) => " It only does so if the command that looks first prints something new.",
             None => "",
         };
-        let in_dollars = || match (&definition.session.model, known) {
-            (None, Some(known)) => source_of_runs(known).is_some(),
-            (model, _) => (self.is_in_dollars)(model.as_ref().map(|model| &*model.id)),
+        let in_dollars = || {
+            (self.is_in_dollars)(&match (&place, &definition.session.model, known) {
+                (Some(Place::Session(name)), ..) => Payer::Session(name),
+                (_, Some(model), _) => Payer::Model(&model.id),
+                (Some(Place::Runs(_)), _, Some(known)) => return source_of_runs(known).is_some(),
+                _ => Payer::Agent,
+            })
         };
         let limit = match extra.limit {
             Some(limit) => {
-                format!(
-                    "It can use up to {} a day.",
-                    Cost::limit(limit, in_dollars())
-                )
+                let limit = Cost::limit(limit, in_dollars());
+                format!("It can use up to {limit} a day.")
             }
             None => "There's no limit for what that costs.".into(),
         };
@@ -513,14 +534,24 @@ mod tests {
                     false => There::Asks,
                 }
             },
-            why_ask_for_model: &|name, known, is_elsewhere| {
-                let before = known.and_then(source_of_runs);
+            why_ask_for_model: &|name, automation| {
+                let before = match automation {
+                    Automated::New => None,
+                    Automated::Known(it) => source_of_runs(it),
+                    Automated::Elsewhere { device, is_new } => {
+                        let (device, is) = (device.as_ref()?, if *is_new { "new" } else { "old" });
+                        return Some(format!("Only {device} knows the {is} {name}."));
+                    }
+                };
                 let [new, old] =
                     [origin(name), before.as_deref()].map(|it| it.unwrap_or("Copilot"));
-                let there = if is_elsewhere { " there" } else { "" };
-                (new != old).then(|| format!("It's from {new}{there} and not from {old}."))
+                (new != old).then(|| format!("It's from {new} and not from {old}."))
             },
-            is_in_dollars: &|model| model.is_some_and(|model| model.starts_with("others/")),
+            is_in_dollars: &|payer| match payer {
+                Payer::Model(name) => origin(name).is_some(),
+                Payer::Session(name) => name.ends_with(FREE),
+                Payer::Agent => false,
+            },
         };
         let AutomationEffect { why_ask, look } = world.effect(&AutomationCall {
             session: Some(session),
@@ -830,8 +861,27 @@ mod tests {
             (
                 "--on|server|automation|add|CI|--when|in 5 minutes|-m|others/a|x",
                 "This starts an agent on `server` by itself. Sepulkit can't tell whether anything asks \
-                 you while it works. It's from others there and not from Copilot."
+                 you while it works. Only `server` knows the new others/a."
                     .into(),
+            ),
+            (
+                "--on|server|automation|change|CI|-m|others/a",
+                "This changes an automation on `server`. Only `server` knows the old others/a.".into(),
+            ),
+            (
+                "--on|server|automation|change|CI|--when|in 5 minutes|-m|others/a",
+                "This changes an automation on `server`. From then on, it starts an agent by itself. \
+                 Sepulkit can't tell whether anything asks you while it works. Only `server` knows the \
+                 old others/a."
+                    .into(),
+            ),
+            // It's the model of that session that does the work.
+            (
+                "automation|add|CI|--when|every hour|--session|FREE|x",
+                format!(
+                    "This starts an agent by itself {every_hour} $2.00 a day. You've allowed everything \
+                     there, so nothing asks you while it works."
+                ),
             ),
             (
                 "automation|change|Copilots|-m|others/a",
@@ -874,7 +924,8 @@ mod tests {
             ),
             ("automation|change|Later|x", String::new()),
         ] {
-            assert_eq!(ask(SessionId::new(), line), expected, "{line}");
+            let line = line.replace("FREE", FREE);
+            assert_eq!(ask(SessionId::new(), &line), expected, "{line}");
         }
         let line = "automation|change|Later|-m|own";
         assert_eq!(ask(names::session_id(FREE), line), "");

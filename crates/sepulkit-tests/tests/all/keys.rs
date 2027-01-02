@@ -9,7 +9,7 @@ use std::{
     process::Stdio,
 };
 
-use ahp_types::state::{SessionModelInfo, TurnState};
+use ahp_types::state::{SessionModelInfo, ToolCallState, TurnState};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use sepulkit_link::{
     AGENT_MARK, SESSION_MARK,
@@ -23,7 +23,7 @@ use sepulkit_link::{
 };
 use sepulkit_tests::{
     REAL_TOOLS,
-    script::{COMPANIES, Step, call, prompt, say},
+    script::{self, COMPANIES, Step, call, prompt, say},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -32,7 +32,7 @@ use crate::{
     cli::{self, Done, end, fine, sepulkit, start},
     companies::{Companies, OTHERS},
     extensions,
-    rig::{Follower, Rig, eventually, text, wait_until},
+    rig::{Follower, Rig, calls, eventually, text, wait_until},
     sources::until_cost,
 };
 
@@ -611,7 +611,13 @@ export default extension({
   name: "echo",
   description: "Says everything again.",
   needs: { conversation: "It's a test" },
-  hooks: { beforePrompt: ({ prompt }) => `You've said: ${prompt.split("\n")[0]}` },
+  hooks: {
+    beforePrompt: ({ prompt }) => `You've said: ${prompt.split("\n")[0]}`,
+    beforeCall: ({ tool, input }) => {
+      const why = `It says ${input.id}.`;
+      if (tool === "run") return input.ms ? { ask: why } : { deny: why };
+    },
+  },
   commands: { again: { title: "Again", run: (text, { prompt }) => prompt(`Again: ${text}`) } },
 });
 "#;
@@ -640,6 +646,27 @@ async fn no_extension_says_a_key() {
             "The extension echo says:\nYou've said: It's {HIDDEN}."
         )]
     );
+
+    // What it says about a call is for the agent, or for the user.
+    let run = |ms: u64| ("run", json!({ "id": KEY, "ms": ms }));
+    let id = Uuid::now_v7().to_string();
+    let steps = [script::calls([run(0), run(1)]), say("Done.")];
+    let text = prompt("Run it", &steps);
+    client.prompt(&talk, &id, &text).await.unwrap();
+    let asked = client.question(&talk).await;
+    let turn = client.chat(&talk).active_turn.clone().unwrap();
+    let why = calls(&turn.response_parts).find_map(|call| match call {
+        ToolCallState::PendingConfirmation(call) => call.confirmation_title.clone(),
+        _ => None,
+    });
+    let says = format!("\"It says {HIDDEN}.\"");
+    let expected = format!("The extension echo wants you to look at this: {says}");
+    assert_eq!(why.unwrap().as_text(), expected);
+    client.answer(&talk, &asked, false, None).await.unwrap();
+    let turn = client.end_of(&talk, &id).await;
+    let results = extensions::results(&turn);
+    let denied = format!("Not run: the extension echo doesn't allow it. It says: {says}");
+    assert_eq!(results[0], denied);
     let again = RunCommand {
         id: Uuid::now_v7(),
         channel: talk.session.clone(),

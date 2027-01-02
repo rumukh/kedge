@@ -4,7 +4,7 @@
 /// Whether a model understands that the effort changes within a conversation.
 pub(crate) fn can_change_effort(name: &str) -> bool {
     match name.split_once('-') {
-        Some(("claude", _)) => version(name) >= Some(first_to_keep_thoughts(name)),
+        Some(("claude", _)) => version(name) >= Some((5, 5)),
         Some(("gpt", _)) => version(name) >= Some((6, 0)),
         _ => false,
     }
@@ -19,20 +19,18 @@ pub(crate) fn has_cache_options(name: &str) -> bool {
 /// December 2026. MAI forgets it with the next prompt, and older ones of Claude and GPT probably do so, too.
 pub(crate) fn keeps_thoughts(name: &str) -> bool {
     match name.split_once('-') {
-        Some(("claude", _)) => version(name) >= Some(first_to_keep_thoughts(name)),
+        Some(("claude", _)) => version(name) >= Some((5, 5)),
         Some(("gpt", _)) => version(name) >= Some((5, 6)),
         Some(("grok", _)) => version(name) >= Some((4, 7)),
         _ => false,
     }
 }
 
-/// Since this version, a Claude keeps its thoughts, and can change its effort. Fable and Mythos have numbers of
-/// their own.
-fn first_to_keep_thoughts(name: &str) -> (u32, u32) {
-    match name.contains("-fable-") || name.contains("-mythos-") {
-        true => (5, 1),
-        false => (5, 5),
-    }
+/// Fable and Mythos have numbers of their own: by Anthropic's documentation, they can do since 5.1 what all others
+/// can since 5.5, and keep their thoughts. At Copilot, nobody has tried that.
+pub(crate) fn is_ahead(name: &str) -> bool {
+    let is_one = name.starts_with("claude-fable-") || name.starts_with("claude-mythos-");
+    is_one && version(name) >= Some((5, 1))
 }
 
 /// Whether Copilot's model with this name can hear. Tried with each one in January 2027: only GPT-6.3 Astra
@@ -61,9 +59,7 @@ mod tests {
             ("claude-sonnet-5", false, false, false, false),
             ("claude-haiku-4.5", false, false, false, false),
             ("claude-opus-6-fast", true, false, true, false),
-            ("claude-fable-5.1", true, false, true, false),
-            ("claude-fable-5", false, false, false, false),
-            ("claude-mythos-5.2", true, false, true, false),
+            ("claude-fable-5.2", false, false, false, false),
             ("gpt-6-luna", true, true, true, false),
             ("gpt-6.2-astra", true, true, true, false),
             ("gpt-6.3-astra", true, true, true, true),
@@ -83,5 +79,12 @@ mod tests {
             );
             assert_eq!(can, (effort, cache, thoughts, sound), "{name}");
         }
+        let names = [
+            "claude-fable-5",
+            "claude-fable-5.1",
+            "claude-mythos-5.2",
+            "claude-opus-5.1",
+        ];
+        assert_eq!(names.map(is_ahead), [false, true, true, false]);
     }
 }

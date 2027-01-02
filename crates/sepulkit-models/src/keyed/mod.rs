@@ -34,7 +34,7 @@ use crate::{
     api::Api,
     company::{Company, Key},
     error::error,
-    family::{can_change_effort, has_cache_options, keeps_thoughts, version},
+    family::{can_change_effort, has_cache_options, is_ahead, keeps_thoughts, version},
     http::{NO_NETWORK, connection, listen, presentable},
     prices::{Prices, of_forgetting},
 };
@@ -286,8 +286,9 @@ impl Offer {
         let Listed { prices, step } = self.listed;
         let of_token = |price: Option<f64>| price.map(Cost::dollars);
         let cache_prices = prices.of_cache(|price| Some(Cost::dollars(price)));
-        // At Copilot, nobody has tried it with that one.
-        let can_change_effort = can_change_effort(family) || family == "claude-opus-5";
+        let is_ahead = is_ahead(family);
+        // At Copilot, nobody has tried it with Opus 5 either.
+        let can_change_effort = can_change_effort(family) || is_ahead || family == "claude-opus-5";
         let forgets = !self.efforts.is_empty() && !can_change_effort;
         let has_cache_options = has_cache_options(family);
         let cache_minutes = match api {
@@ -313,7 +314,7 @@ impl Offer {
             adaptive_thinking: self.adaptive_thinking,
             can_change_effort,
             has_cache_options,
-            keeps_thoughts: keeps_thoughts(family),
+            keeps_thoughts: keeps_thoughts(family) || is_ahead,
             input_price: of_token(prices.input),
             output_price: of_token(prices.output),
             short_cache_price: of_token(prices.written).filter(|_| is_claude),

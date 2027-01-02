@@ -66,6 +66,39 @@ impl Company {
     }
 }
 
+/// The automation that a model is for.
+pub enum Automated<'a> {
+    New,
+    Known(&'a AutomationEntry),
+    /// Only the host there knows which ones it has. The device is in marks, and `None` if nobody knows its name.
+    Elsewhere {
+        device: Option<String>,
+        is_new: bool,
+    },
+}
+
+/// Whose model takes the money for something.
+pub enum Payer<'a> {
+    /// The one that's called like this.
+    Model(&'a str),
+    /// The one of the session that's called like this.
+    Session(&'a str),
+    /// The one of the agent itself.
+    Agent,
+}
+
+/// Whether a name says that the model isn't one of Copilot's. Who that is can be somebody else on each device: where
+/// there's only OpenRouter, it's also the one for `anthropic/opus`.
+fn is_from_others(name: &str) -> bool {
+    origin(name).is_some()
+}
+
+/// Only the host there knows which models it has.
+fn unclear(device: Option<String>) -> Chosen {
+    let device = device.unwrap_or_else(|| "that computer".into());
+    Chosen::Unclear(format!("Only {device} knows"))
+}
+
 /// Only what Sepulkit says itself has no marks.
 pub fn quote(text: &str) -> String {
     format!("`{}`", text.replace('`', "'"))
@@ -122,56 +155,48 @@ impl Host {
         Models { on, whose, names }: &Models,
         is_asked: bool,
     ) -> Option<String> {
-        let mut names = names.iter();
-        if on.is_some() || call.is_remote {
-            let others = names.find_map(|name| self.why_ask_elsewhere(call.session, name));
-            if others.is_some() || is_asked {
-                return others;
-            }
-            let device = on.as_deref().map(quote);
-            let device = device.unwrap_or_else(|| "that computer".into());
-            let chosen = Chosen::Unclear(format!("Only {device} knows"));
-            return self.why_ask_for(&chosen, &self.of_agent(call.session));
-        }
-        if !self.sources.has_others() {
+        let is_elsewhere = on.is_some() || call.is_remote;
+        // Whoever reads the other question already knows that nobody here can tell what happens there. But it's worth a
+        // word of its own if the name says that it isn't one of Copilot's.
+        let is_clear = is_asked && !names.iter().any(|name| is_from_others(name));
+        if is_elsewhere && is_clear || !is_elsewhere && !self.sources.has_others() {
             return None;
         }
-        let before = self.before(call.session, whose);
+        let before = self.before(call.session, whose, is_elsewhere);
+        if is_elsewhere {
+            return self.why_ask_for(&unclear(on.as_deref().map(quote)), &before);
+        }
+        let mut names = names.iter();
         names.find_map(|name| self.why_ask_for(&self.find_chosen(name)?, &before))
     }
 
-    /// Why they have to agree that an automation works with this model. `known` if it's there already. Blocks.
+    /// Why they have to agree that an automation works with this model. Blocks.
     pub fn why_ask_for_model(
         self: &Arc<Self>,
         session: Option<SessionId>,
         name: &str,
-        known: Option<&AutomationEntry>,
-        is_elsewhere: bool,
+        automation: &Automated,
     ) -> Option<String> {
-        if is_elsewhere {
-            return self.why_ask_elsewhere(session, name);
-        }
-        let chosen = self.find_chosen(name)?;
-        let before = match known {
-            Some(known) => Before {
-                whose: "the model that it has now".into(),
-                reads: "this",
-                company: Company::Of(source_of_runs(known)),
-            },
-            None => self.of_agent(session),
+        let now = |company| Before {
+            whose: "the model that it has now".into(),
+            reads: "this",
+            company,
         };
-        self.why_ask_for(&chosen, &before)
-    }
-
-    /// Only the host there knows which models it has. But a name can say that it's from somewhere else.
-    fn why_ask_elsewhere(
-        self: &Arc<Self>,
-        session: Option<SessionId>,
-        name: &str,
-    ) -> Option<String> {
-        let source = origin(name).filter(|source| !source.contains(UNKNOWN))?;
-        let chosen = Chosen::This(quote(name), Some(source.into()));
-        self.why_ask_for(&chosen, &self.of_agent(session))
+        match automation {
+            Automated::New => self.why_ask_for(&self.find_chosen(name)?, &self.of_agent(session)),
+            Automated::Known(it) => {
+                let before = now(Company::Of(source_of_runs(it)));
+                self.why_ask_for(&self.find_chosen(name)?, &before)
+            }
+            Automated::Elsewhere { .. } if !is_from_others(name) => None,
+            Automated::Elsewhere { device, is_new } => {
+                let before = match is_new {
+                    true => self.of_agent(session),
+                    false => now(Company::Unclear),
+                };
+                self.why_ask_for(&unclear(device.clone()), &before)
+            }
+        }
     }
 
     fn why_ask_for(&self, chosen: &Chosen, before: &Before) -> Option<String> {
@@ -179,17 +204,27 @@ impl Host {
     }
 
     /// The model that they would get if the command didn't choose any.
-    fn before(self: &Arc<Self>, session: Option<SessionId>, whose: &Whose) -> Before {
+    fn before(
+        self: &Arc<Self>,
+        session: Option<SessionId>,
+        whose: &Whose,
+        is_elsewhere: bool,
+    ) -> Before {
         let called = match whose {
+            Whose::Agent(Whom::Of(_)) if is_elsewhere => Some(Called::default()),
             Whose::Agent(Whom::Of(name)) => Some(self.find_called(name)),
             // If only running the command tells its ID, it's hardly one that's there already.
-            Whose::Agent(Whom::New(Some(id))) => self.find_exactly(id),
-            Whose::Agent(Whom::New(None)) | Whose::Question => None,
+            Whose::Agent(Whom::New(Some(id))) if !is_elsewhere => self.find_exactly(id),
+            Whose::Agent(Whom::New(_)) | Whose::Question => None,
             Whose::Usual => {
+                let (whose, company) = match is_elsewhere {
+                    true => ("the usual model there", Company::Unclear),
+                    false => ("your usual model", Company::of(self.usual_model())),
+                };
                 return Before {
-                    whose: "your usual model".into(),
+                    whose: whose.into(),
                     reads: "all new sessions",
-                    company: Company::of(self.usual_model()),
+                    company,
                 };
             }
         };
@@ -219,20 +254,24 @@ impl Host {
         }
     }
 
-    /// Whether the model with this name takes dollars, and not credits of Copilot. Without a name, it's about what
-    /// somebody in this session would start. Blocks.
-    pub fn is_in_dollars(self: &Arc<Self>, session: Option<SessionId>, name: Option<&str>) -> bool {
-        match name {
-            _ if !self.sources.has_others() => false,
-            Some(name) => {
-                let chosen = self.find_chosen(name);
-                matches!(chosen, Some(Chosen::This(_, Some(_))))
+    /// Whether that takes dollars, and not credits of Copilot, for somebody in this session. Blocks.
+    pub fn is_in_dollars(self: &Arc<Self>, session: Option<SessionId>, payer: &Payer) -> bool {
+        let model = match payer {
+            Payer::Model(name) => {
+                return match self.find_chosen(name) {
+                    Some(Chosen::This(_, source)) => source.is_some(),
+                    // It may be there on another device.
+                    _ => is_from_others(name),
+                };
             }
-            None => {
-                let own = self.model_of_agent(session);
-                own.is_some_and(|own| origin(&own).is_some())
+            _ if !self.sources.has_others() => return false,
+            Payer::Session(name) => {
+                let id = self.find_called(name).id;
+                id.and_then(|id| self.model_of(id))
             }
-        }
+            Payer::Agent => self.model_of_agent(session),
+        };
+        model.is_some_and(|model| origin(&model).is_some())
     }
 
     /// `None` if there's no such model, or if there's only one source. Then it doesn't matter.

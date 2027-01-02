@@ -577,6 +577,24 @@ async fn prices_are_kept_for_the_time_when_nobody_answers() {
     assert_eq!(keys.server.requests().len(), 9);
 }
 
+/// If nobody says what the models cost, it's no use to ask that again each time. A refused key makes the list old, so
+/// that one is there again after this.
+#[tokio::test]
+async fn who_has_just_failed_is_not_asked_again_at_once() {
+    let broken = Answer::new(503, "text/plain", "no");
+    let refused = Answer::new(401, "text/plain", "no");
+    let done = hi_from_claude(json!({ "input_tokens": 1_000, "output_tokens": 0 }));
+    let keys = Keys::new([claudes(), broken, refused, claudes(), done]).await;
+    let provider = keys.provider(&ANTHROPIC);
+    let hello = || hello_to("anthropic/claude-opus-5.6");
+    provider.models().await.unwrap();
+    ask(&provider, hello()).await.unwrap_err();
+    provider.models().await.unwrap();
+    let reply = ask(&provider, hello()).await.unwrap();
+    assert_eq!(in_dollars(reply.usage), Some((0.004, true)));
+    assert_eq!(keys.server.requests().len(), 5);
+}
+
 /// An agent can ask hundreds of questions in a row, and a list can have a megabyte.
 #[tokio::test]
 async fn a_list_is_good_for_some_minutes() {
