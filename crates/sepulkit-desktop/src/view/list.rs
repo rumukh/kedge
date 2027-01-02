@@ -202,19 +202,7 @@ impl List {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Find a session or what was said"));
         let subscriptions = [
-            cx.subscribe(&hosts, |this, hosts, changed: &Changed, cx| {
-                if let News::List | News::Device | News::Connection = changed.news {
-                    this.is_old = true;
-                    cx.notify();
-                }
-                if let News::Automations | News::Device = changed.news {
-                    this.automations = automations::count(hosts.read(cx).iter());
-                    cx.notify();
-                }
-                if let News::Connection = changed.news {
-                    Self::look_again_later(cx);
-                }
-            }),
+            cx.subscribe_in(&hosts, window, Self::hear),
             cx.subscribe_in(
                 &search,
                 window,
@@ -267,6 +255,35 @@ impl List {
             scroll: UniformListScrollHandle::new(),
             _clock: clock,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// Something is different in a host.
+    fn hear(
+        &mut self,
+        hosts: &Entity<Hosts>,
+        changed: &Changed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let News::List | News::Device | News::Connection = changed.news {
+            self.is_old = true;
+            cx.notify();
+        }
+        if let News::Automations | News::Device = changed.news {
+            self.automations = automations::count(hosts.read(cx).iter());
+            cx.notify();
+        }
+        if let News::Connection = changed.news {
+            Self::look_again_later(cx);
+        }
+        if let News::Device | News::Connection = changed.news {
+            let is_known = hosts.read(cx).iter().any(|host| host.id == changed.host);
+            if !is_known {
+                self.mentions.forget(&changed.host);
+            }
+            // If there's somebody to ask who wasn't there before, that doesn't wait for another word.
+            self.ask(window, cx);
         }
     }
 
@@ -339,10 +356,10 @@ impl List {
         self.is_old = true;
     }
 
-    /// Asks the host what was said about that, unless it has said so already.
+    /// Asks all hosts what was said about that, unless they have said so already.
     fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
-        let step = self.mentions.step(&[HostId::here()], now);
+        let step = self.mentions.step(self.hosts.read(cx).iter(), now);
         for (host, text) in step.questions {
             let link = self.hosts.read(cx).get(&host).link.clone();
             let task = cx.spawn_in(window, async move |this, cx| {
@@ -355,9 +372,6 @@ impl List {
                     }
                     this.mentions.take(&host, &text, found, Instant::now());
                     this.ask(window, cx);
-                    if this.is_eager {
-                        this.open_chosen(window, cx);
-                    }
                 });
             });
             task.detach();
@@ -372,6 +386,9 @@ impl List {
                 let _ = this.update_in(cx, |this, window, cx| this.ask(window, cx));
             })
         });
+        if self.is_eager {
+            self.open_chosen(window, cx);
+        }
     }
 
     /// Shows all sessions again.
@@ -516,6 +533,8 @@ impl List {
         self.rows = arrange(hosts.entries(), &self.wish, &now);
         let find = |key: &SessionKey| hosts.entry(key);
         self.mentions.add_to(&mut self.rows, &self.wish, find);
+        let gaps = self.mentions.gaps(hosts.iter(), Instant::now());
+        self.rows.extend(gaps.into_iter().map(Row::Note));
         let shown = self.rows.iter().flat_map(Row::sessions);
         let shown = shown.filter(|key| find(key).is_some_and(|it| self.wish.shows(it)));
         self.wanted = shown.cloned().collect();
@@ -885,14 +904,7 @@ impl List {
                 self.said(index, key, place, cx).into_any_element()
             }
             Row::Said(head) => self.note(index, (*head).to_owned(), true, cx),
-            Row::Missing { rest, left } => {
-                let text = match left {
-                    0 => format!("{rest} more. Another word makes it fewer."),
-                    1 => "Still reading one conversation…".to_owned(),
-                    left => format!("Still reading {left} conversations…"),
-                };
-                self.note(index, text, false, cx)
-            }
+            Row::Note(text) => self.note(index, text.clone(), false, cx),
             Row::More { key, count } => {
                 let (key, text) = (key.clone(), format!("{count} more"));
                 self.line(cx)
@@ -937,18 +949,23 @@ impl List {
         lines.collect()
     }
 
-    /// A row that only says something.
+    /// A row that only says something. If it isn't above others, it can have two lines.
     fn note(&self, index: usize, text: String, is_head: bool, cx: &App) -> AnyElement {
+        let says = text.clone();
+        let words = div().min_w_0();
+        let words = match is_head {
+            true => words.truncate().font_weight(FontWeight::SEMIBOLD),
+            false => words.line_clamp(2).line_height(cx.space(SMALL_LINE)),
+        };
         self.line(cx)
             .id(("note", index))
             .test_support()
             .role(Role::Label)
-            .aria_label(text.clone())
-            .pt(cx.space(0.3))
+            .aria_label(says)
+            .when(is_head, |line| line.pt(cx.space(0.3)))
             .text_size(cx.smaller())
             .text_color(cx.quiet())
-            .when(is_head, |line| line.font_weight(FontWeight::SEMIBOLD))
-            .child(div().truncate().child(text))
+            .child(words.child(text))
             .into_any_element()
     }
 
@@ -1757,15 +1774,15 @@ impl List {
     }
 
     fn empty(&self, cx: &App) -> Option<Div> {
-        if !self.rows.is_empty() || !self.unsent.is_empty() {
+        let mut rows = self.rows.iter();
+        let has_sessions = rows.any(|row| !matches!(row, Row::Note(_)));
+        // Mostly, that's over in a moment. If not, the list says what it waits for.
+        let is_coming = !self.mentions.is_known();
+        if has_sessions || is_coming || !self.unsent.is_empty() {
             return None;
         }
         let is_known = self.hosts.read(cx).here().sessions.is_complete;
-        let text = if !self.mentions.is_known() {
-            // Usually, that's over before anybody could read it.
-            let is_slow = self.mentions.is_slow(Instant::now());
-            is_slow.then_some("Looking…")?
-        } else if self.is_searching() {
+        let text = if self.is_searching() {
             "Nothing found."
         } else if self.wish.only.is_some() {
             "Nothing at the moment."

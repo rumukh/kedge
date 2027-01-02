@@ -508,22 +508,11 @@ fn search(
             }
             (Row::More { key, count }, Some(last)) => (last.key, last.more) = (key, count),
             (Row::More { count, .. }, None) => list.more = count,
-            (
-                Row::Missing {
-                    rest: rest @ 1.., ..
-                },
-                _,
-            ) => {
-                list.gaps
-                    .push(format!("{rest} more. Another word makes it fewer."));
-            }
+            (Row::Note(text), _) => list.gaps.push(text),
             _ => {}
         }
     }
-    list.gaps.extend(hosts.iter().filter_map(|host| {
-        let name = host.place().unwrap_or_default();
-        mentions.gap(&host.id, Some(name), host.is_there(now), now)
-    }));
+    list.gaps.extend(mentions.gaps(hosts.iter(), now));
     list
 }
 

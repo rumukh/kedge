@@ -441,9 +441,7 @@ impl Core {
         if !self.is_visible {
             return None;
         }
-        let hosts = self.hosts.iter().filter(|host| host.is_connected());
-        let hosts: Vec<HostId> = hosts.map(|host| host.id.clone()).collect();
-        let step = self.mentions.step(&hosts, now);
+        let step = self.mentions.step(self.hosts.iter(), now);
         for (host, text) in step.questions {
             let Some(link) = self.host(&host).map(|host| host.link.clone()) else {
                 continue;
