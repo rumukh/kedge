@@ -207,7 +207,9 @@ jobs:
         run: |
           cargo build -p sepulkit-contain --example as_user --locked
           if ($LASTEXITCODE) { exit 1 }
-          cargo test -p sepulkit-tools --lib --no-run --locked --message-format=json-render-diagnostics > tests.json
+          cargo test -p sepulkit-tools --lib --no-run --locked --message-format=json-render-diagnostics > tools.json
+          if ($LASTEXITCODE) { exit 1 }
+          cargo test -p sepulkit-tests --test all --no-run --locked --message-format=json-render-diagnostics > host.json
           exit $LASTEXITCODE
       # Such as a USB stick.
       - name: Make a drive that knows no permissions
@@ -217,6 +219,20 @@ jobs:
           "create vdisk file=$disk maximum=100 type=expandable", "select vdisk file=$disk", 'attach vdisk',
             'create partition primary', 'format fs=exfat quick', 'assign letter=X' | Set-Content disk.txt
           diskpart /s disk.txt
+          exit $LASTEXITCODE
+      # For Windows, most networks at home are public, too. And with IPv6, everybody in there has an address in the
+      # internet.
+      - name: Make the network public, and share a folder
+        shell: pwsh
+        run: |
+          $network = Get-NetConnectionProfile
+          $network | Set-NetConnectionProfile -NetworkCategory Public
+          New-NetIPAddress -InterfaceIndex @($network)[0].InterfaceIndex -IPAddress 2001:db8:77::5 -PrefixLength 64 | Out-Null
+          mkdir D:\share | Out-Null
+          Set-Content D:\share\a.txt text
+          icacls D:\share /grant '*S-1-1-0:(OI)(CI)M' | Out-Null
+          New-SmbShare -Name made-up -Path D:\share -FullAccess Everyone | Out-Null
+          net use Y: \\localhost\made-up
           exit $LASTEXITCODE
       # There are hundreds here. For its own, PowerShell 7 has a list already. Without one, each Windows PowerShell
       # looks through all of them, which takes 20 seconds. It saves what it has found a while later.
@@ -229,10 +245,20 @@ jobs:
         env:
           SEPULKIT_LOCKS: 'yes'
           SEPULKIT_OPEN_DRIVE: 'X:\'
+          SEPULKIT_SHARED: '\\localhost\made-up,Y:'
+          # It tells each machine in the cloud about itself.
+          SEPULKIT_NEARBY: 169.254.169.254
         run: |
-          $tests = Get-Content tests.json | ConvertFrom-Json | Where-Object executable
-          target\debug\examples\as_user.exe $tests.executable --ignored --nocapture process::windows::lock shell::locked
-          exit $LASTEXITCODE
+          function Find-Tests($built) {
+            (Get-Content $built | ConvertFrom-Json | Where-Object { $_.executable -and $_.profile.test }).executable
+          }
+          function Start-Tests($built, [string[]]$names) {
+            target\debug\examples\as_user.exe (Find-Tests $built) --ignored --nocapture @names
+            if ($LASTEXITCODE) { $script:failed = $true }
+          }
+          Start-Tests tools.json process::windows::lock, shell::locked
+          Start-Tests host.json locks::
+          exit [int]$failed
 
   checks:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository

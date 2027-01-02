@@ -29,6 +29,8 @@ mod leaks;
 #[path = "../../../sepulkit-supervisor/tests/support/lists.rs"]
 mod lists;
 mod lockout;
+#[cfg(windows)]
+mod locks;
 #[cfg(target_os = "linux")]
 mod network;
 mod notices;
