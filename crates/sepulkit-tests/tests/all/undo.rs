@@ -22,6 +22,10 @@ const TEXT: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n";
 /// What the agent makes of it. These two changes are so far apart that each of them can go alone.
 const WRITTEN: &str = "1\ntwo\n3\n4\n5\n6\n7\n8\n9\n10\n11\ntwelve\n13\n14\n";
 
+/// Otherwise, people would think that they have everything again.
+const MORE: &str =
+    " Something else there is still taken back, and `--redo` puts that back as well.";
+
 /// A project with a commit, which the user trusts.
 struct Project(Real);
 
@@ -138,8 +142,9 @@ fn what_an_agent_has_done_goes_away_and_comes_back() {
     );
 
     // All of it comes back, and the user's line is still there.
-    let said = "Put back what was taken back in `text.txt`.";
-    assert_eq!(it.redo("one", "text.txt"), fine(said));
+    let said = format!("Put back one change in `text.txt`.{MORE}");
+    assert_eq!(it.redo("one", "text.txt"), fine(&said));
+    let said = "Put back one change in `text.txt`.";
     assert_eq!(it.redo("one", "text.txt"), fine(said));
     assert_eq!(it.redo("one", "new.txt"), fine("`new.txt` is back."));
     assert_eq!(it.read("text.txt").unwrap(), WRITTEN.replace('5', "five"));
@@ -170,6 +175,57 @@ fn what_an_agent_has_done_goes_away_and_comes_back() {
         2,
         "{saved}"
     );
+}
+
+/// The same line brings a change back that has taken it away. But what went together only comes back together.
+#[test]
+fn a_single_change_comes_back() {
+    let it = Project::new();
+    let lines = |written: &[usize]| -> String {
+        let line = |line| match written.contains(&line) {
+            true => format!("new {line}\n"),
+            false => format!("{line}\n"),
+        };
+        (1..=40).map(line).collect()
+    };
+    it.0.rig.file("text.txt", &lines(&[]));
+    // In the middle of a turn, its list doesn't have such a change any more.
+    let steps = [
+        write("text.txt", &lines(&[2, 20, 38])),
+        shell("sepulkit changes --undo text.txt:20"),
+        shell("sepulkit changes --redo text.txt:20"),
+        say("Done."),
+    ];
+    it.0.fine(&["new", "--id", "one", &prompt("Write", &steps)]);
+    let expected = [
+        "Took back one change in `text.txt`. `--redo` puts it back.\nExit code: 0",
+        "Put back one change in `text.txt`.\nExit code: 0",
+    ];
+    assert_eq!(it.0.results()[1..3], expected);
+    assert_eq!(it.read("text.txt").unwrap(), lines(&[2, 20, 38]));
+
+    for file in ["text.txt:2", "text.txt"] {
+        assert_eq!(it.undo("one", file).0, 0);
+    }
+    let together = "This change was taken back together with others, so it only comes back with them: \
+                    `--redo text.txt`.";
+    assert_eq!(it.redo("one", "text.txt:38"), (1, together.into()));
+    let said = format!("Put back one change in `text.txt`.{MORE}");
+    assert_eq!(it.redo("one", "text.txt:2"), fine(&said));
+    assert_eq!(it.read("text.txt").unwrap(), lines(&[2]));
+    let nothing = "Nothing is taken back at line 2 of `text.txt`.";
+    assert_eq!(it.redo("one", "text.txt:2"), (1, nothing.into()));
+    let said = "Put back what was taken back in `text.txt` the last time.";
+    assert_eq!(it.redo("one", "text.txt"), fine(said));
+    assert_eq!(it.read("text.txt").unwrap(), lines(&[2, 20, 38]));
+
+    // It also works with what an earlier turn has done. What the agent has only tried itself isn't worth a word.
+    assert_eq!(it.undo("one", "text.txt:38").0, 0);
+    let steps = [write("other.txt", "other\n"), say("Done.")];
+    it.0.fine(&["prompt", "one", &prompt("Go on", &steps)]);
+    let said = "Put back one change in `text.txt`.";
+    assert_eq!(it.redo("one", "text.txt:38"), fine(said));
+    assert_eq!(it.read("text.txt").unwrap(), lines(&[2, 20, 38]));
 }
 
 /// Then there's no commit that has the file as it was before, so the turn itself has to remember that.
@@ -249,7 +305,7 @@ fn an_agent_takes_back_its_own_work() {
         "Took back one change in `text.txt`. `--redo` puts it back.\nExit code: 0",
         "Took back what the agent had changed in `text.txt` the last time. `--redo` puts it back.\nExit code: 0",
         "That's done already.\nExit code: 1",
-        "Put back what was taken back in `text.txt`.\nExit code: 0",
+        &format!("Put back one change in `text.txt`.{MORE}\nExit code: 0"),
     ];
     assert_eq!(results[1..5], expected);
     let list = "1 file changed +1 −1 · no check seen\n  text.txt +1 −1\n";

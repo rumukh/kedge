@@ -26,6 +26,7 @@ pub struct Fake {
     stash: Vec<BTreeMap<Name, Option<String>>>,
     /// Git writes `\r\n` to the disk.
     on_windows: bool,
+    copies_keep_time: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -54,7 +55,14 @@ impl Fake {
             head: None,
             stash: Vec::new(),
             on_windows,
+            copies_keep_time: true,
         }
+    }
+
+    /// As everywhere else.
+    pub fn with_own_times(mut self) -> Self {
+        self.copies_keep_time = false;
+        self
     }
 
     /// From an archive that was made in another time zone.
@@ -193,6 +201,18 @@ impl World for Fake {
         };
         self.files.insert(name.into(), file);
         self.touch_folder(name);
+    }
+
+    fn copy(&mut self, from: &str, to: &str) {
+        let original = self.files[from].clone();
+        self.write(to, &original.text);
+        if self.copies_keep_time {
+            self.files.get_mut(to).unwrap().written = original.written;
+        }
+    }
+
+    fn copies_keep_time(&self) -> bool {
+        self.copies_keep_time
     }
 
     fn delete(&mut self, name: &str) {

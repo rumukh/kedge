@@ -111,7 +111,7 @@ impl<'a> Contents<'a> {
         let Some(file) = state else {
             return Some(&NOTHING);
         };
-        let mut hashes = file.hash.iter().chain(&file.on_windows);
+        let mut hashes = file.hashes();
         hashes.find_map(|hash| self.known.get(hash))
     }
 
@@ -130,7 +130,7 @@ impl<'a> Contents<'a> {
         }
         let file = to.as_ref()?;
         let text = text.exactly(file)?;
-        let hashes = file.hash.iter().chain(&file.on_windows);
+        let hashes = file.hashes();
         Some(hashes.map(|hash| (hash.clone(), text.clone())).collect())
     }
 }

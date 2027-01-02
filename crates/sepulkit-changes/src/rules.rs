@@ -4,7 +4,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
 };
 
 use sepulkit_core::{id::PromptId, time::Timestamp};
@@ -14,15 +14,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     back::without_sections,
-    look::{BLUR, Change, Commit, Look, Looks, Name},
+    look::{BLUR, Commit, Look, Looks, Name},
     net::steps,
-    state::{Hash, State, is_same},
+    state::{File, Hash, State, is_same},
     undo::out,
 };
 
 /// If a file has changed later than this after the look before, and nothing of the agent ran in between, it's likely
 /// enough that it was somebody else. In milliseconds.
 const LONGEST_GAP: u64 = 60_000;
+
+/// Nobody else is so quick that they copy what a command has made within this time after it. In milliseconds.
+const QUICKEST: u64 = 1_000;
 
 /// An edit, with what it has found and left behind. Of this agent, or of another one on the same host.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -35,8 +38,9 @@ pub struct Edit {
     pub has_worked: bool,
     pub before: State,
     pub after: State,
-    /// When somebody had changed the file the last time before that.
+    /// When somebody had changed the file the last time before that, and when it was made.
     pub found_at: Option<Timestamp>,
+    pub found_born: Option<Timestamp>,
     /// What's different, for a file that nobody else knows.
     pub difference: Option<Difference>,
     /// The name of the other agent's session. If it isn't from this agent and there's none, somebody has taken back what
@@ -148,6 +152,8 @@ impl Place {
 pub struct Seen {
     /// Somebody has set the clock back, so the times of files say nothing. All others are still in order.
     pub clock_was_set_back: bool,
+    /// See [`Begun::copies_keep_time`](crate::log::Begun::copies_keep_time).
+    pub copies_keep_time: bool,
     /// From when until when Sepulkit wasn't there after a crash. What it knew right before that may be missing, too.
     pub absences: Vec<(Timestamp, Timestamp)>,
     /// Empty if nobody could look.
@@ -504,9 +510,21 @@ impl Command {
     fn ended_after(&self, at: Timestamp) -> bool {
         self.ended.is_none_or(|ended| ended > at)
     }
+
+    /// As far as its text says it.
+    fn copies(&self) -> bool {
+        let text = self.text.to_lowercase();
+        let mut words = text.split(|it: char| !it.is_alphanumeric());
+        words.any(|it| it.starts_with("copy") || ["cp", "cpi", "robocopy", "xcopy"].contains(&it))
+    }
 }
 
 impl Edit {
+    /// When the file has become what this edit has found, see [`Change::since`].
+    fn found_since(&self, is_new: bool) -> Option<Timestamp> {
+        self.found_at.max(self.found_born.filter(|_| is_new))
+    }
+
     fn has_changed(&self) -> bool {
         self.has_worked && !is_same(&self.before, &self.after)
     }
@@ -522,8 +540,9 @@ pub fn evidence(seen: &Seen) -> Evidence {
     let between = seen.between.clone();
     let mut between = between.or_else(|| is_old.then(BTreeMap::new));
     let mut single: BTreeMap<&Name, Vec<Piece>> = BTreeMap::new();
+    let originals = &Originals::of(seen);
     for name in names {
-        let (before, pieces) = seen.pieces(name);
+        let (before, pieces) = seen.pieces(name, originals);
         if let (Some(last), Some(between)) = (before, &mut between) {
             match between.get_mut(name) {
                 Some(known) => (known.after, known.at) = (last.after, last.at),
@@ -552,7 +571,7 @@ pub fn evidence(seen: &Seen) -> Evidence {
     }
     let mut known = BTreeSet::new();
     let checks = runs.into_iter().rev().map(|(command, check)| {
-        let mut since = seen.since(command, check);
+        let mut since = seen.since(command, check, originals);
         if !known.insert((&check.name, &check.place)) {
             shorten(&mut since);
         }
@@ -962,7 +981,7 @@ fn leads_through(piece: &Piece, undone: &[&Undone]) -> bool {
 impl Seen {
     /// All that has happened to a file, one after the other. Edits are certain. Everything else is seen by looking. Also
     /// says what somebody had changed just before this turn.
-    fn pieces(&self, name: &str) -> (Option<Piece>, Vec<Piece>) {
+    fn pieces(&self, name: &str, originals: &Originals) -> (Option<Piece>, Vec<Piece>) {
         let looks = Looks(&self.looks);
         let edits = self.edits.iter().filter(|it| &*it.name == name);
         // Also those that have changed nothing. They know what they have found, and the file has another time now.
@@ -1007,7 +1026,8 @@ impl Seen {
         if !known.as_ref().is_some_and(Option::is_some)
             && !self.clock_was_set_back
             && let Some(edit) = found
-            && edit.found_at.is_some_and(|at| at.0 + BLUR < first.begun.0)
+            && let Some(at) = edit.found_since(true)
+            && at.0 + BLUR < first.begun.0
         {
             // It was there, and nobody has touched it since. So either Git ignores it, or nothing was different.
             known = Some(edit.before.clone());
@@ -1020,10 +1040,13 @@ impl Seen {
         for (time, event) in events {
             let mut born = None;
             let (state, at, until) = match &event {
-                Event::Edit(edit) => (&edit.before, edit.found_at, edit.begun),
+                Event::Edit(edit) => {
+                    let at = edit.found_since(known.is_none());
+                    (&edit.before, at, edit.begun)
+                }
                 Event::Look(index, look) => {
                     let change = look.changes.get(name);
-                    let at = change.and_then(|change: &Change| change.at);
+                    let at = change.and_then(|change| change.since(known.is_none()));
                     born = change.and_then(|change| change.born);
                     match looks.state(*index, name) {
                         Some(state) => (state, at, look.ended),
@@ -1034,10 +1057,8 @@ impl Seen {
             };
             if !is_same(state, &known) {
                 let is_look = matches!(event, Event::Look(..));
-                let mut at = at.filter(|_| !self.clock_was_set_back);
-                if is_look && state.is_none() && at.is_some_and(|at| at.0 + BLUR < since.0) {
-                    at = None;
-                }
+                // It was still another one then, so that's the time of something else, see [`Change::at`].
+                let at = at.filter(|at| !self.clock_was_set_back && *at >= since);
                 let piece = |who| Piece {
                     who,
                     before: known.clone(),
@@ -1047,7 +1068,11 @@ impl Seen {
                 };
                 // What has happened before this turn isn't a part of it. If somebody has looked since then, it can't be that
                 // old. It only seems so if the disk is behind the clock.
-                let is_before = |at: Timestamp| at.0 + BLUR < self.begun.0;
+                let is_before = |at: Timestamp| {
+                    let states = (&known, state);
+                    at.0 + BLUR < self.begun.0
+                        && !self.may_be_copy(name, states, at, until, originals)
+                };
                 if (is_old || !is_look) && at.is_some_and(is_before) {
                     before = Some(piece(Who::Between));
                 } else {
@@ -1057,7 +1082,8 @@ impl Seen {
                         is_old,
                         born,
                     };
-                    pieces.push(piece(self.who(name, &known, state, at, &window)));
+                    let who = self.who(name, &known, state, at, &window, originals);
+                    pieces.push(piece(who));
                 }
             }
             known = state.clone();
@@ -1078,6 +1104,7 @@ impl Seen {
         after: &State,
         at: Option<Timestamp>,
         window: &Window,
+        originals: &Originals,
     ) -> Who {
         let is_it = |it: &&Edit| {
             it.has_worked
@@ -1093,18 +1120,53 @@ impl Seen {
                 None => Who::Undone,
             };
         }
-        let Some(at) = at else {
-            return Who::Unknown;
-        };
-        // What the agent has done then, or right before that, may be missing here.
-        let was_absent = self.was_absent(window.since, Timestamp(at.0 + BLUR));
         let is_gone = after.is_none();
+        if at.is_none() && (is_gone || self.clock_was_set_back) {
+            return Who::Unknown;
+        }
         let (background, calls): (Vec<&Command>, Vec<&Command>) =
             self.commands.iter().partition(|it| it.goes_on);
+        let changing = |it: &&Command| !it.changes_nothing;
+        let in_window = |it: &&Command| it.begun <= window.until && it.ended_after(window.since);
+        let mut ran = calls.iter().copied().filter(changing).filter(in_window);
+        let newest = ran.next_back();
+        let copies = |it: &Command| self.copies_keep_time && it.copies();
+        let edited = |it: &Edit, at: Timestamp| {
+            it.has_worked && it.begun.0 <= at.0 + BLUR && at.0 <= it.ended.0 + BLUR
+        };
+        // Without a time, somebody has put a copy there. That's also so if it has the time of an edit that has made the same
+        // in another file.
+        let is_from_edit = |at| {
+            let mut edits = self.edits.iter().chain(&self.other_edits);
+            edits.any(|it| *it.name != *file && edited(it, at) && is_same(&it.after, after))
+        };
+        let is_surely_copy =
+            at.is_none_or(|at| self.copies_keep_time && before.is_some() && is_from_edit(at));
+        let states = (before, after);
+        let may_be_copy = |at| self.may_be_copy(file, states, at, window.until, originals);
+        let may_be_copy = at.is_none_or(may_be_copy);
+        // If it was made while the last command ran, it is from that, also if that has copied it. Otherwise, it can be from
+        // any of them, or from somebody else.
+        let is_from_then = at.is_some_and(|at| {
+            let is_quick = self.idle(&calls, at, window.until) <= QUICKEST;
+            is_quick && newest.is_some_and(|it| it.ran_at(at))
+        });
+        let is_copy = may_be_copy && !is_from_then;
+        let at = at.filter(|_| !is_copy).unwrap_or_else(|| {
+            let ended = newest.and_then(|it| it.ended);
+            ended.map_or(window.until, |ended| ended.min(window.until))
+        });
+        // What the agent has done meanwhile may be missing here.
+        let was_absent = self.was_absent(window.since, window.until);
         let ran: Vec<&Command> = calls.iter().copied().filter(|it| it.ran_at(at)).collect();
         // All since the look before, up to then. Nobody has looked in between, so nobody knows what each of them has done.
+        // And if one of them copies something after that, nobody can see it. So then, it's up to that one.
+        let copying = calls
+            .iter()
+            .filter(|it| copies(it) && it.begun <= window.until);
+        let latest = copying.map(|it| it.begun).fold(at, Timestamp::max);
         let until_then = calls.iter().copied().filter(|it| {
-            let is_earlier = it.begun <= at || it.ran_at(at);
+            let is_earlier = it.begun <= latest || it.ran_at(at);
             is_earlier && it.ended_after(window.since)
         });
         let until_then: Vec<&Command> = until_then.collect();
@@ -1123,7 +1185,6 @@ impl Seen {
                 (None, None) => Who::Other,
             };
         };
-        let changing = |it: &&Command| !it.changes_nothing;
         let can_be: Vec<&Command> = until_then.iter().copied().filter(changing).collect();
         let Some(last) = ran.iter().copied().rfind(changing) else {
             return Who::Maybe(first.name.clone());
@@ -1136,22 +1197,30 @@ impl Seen {
         // The next one may have begun just before that, as far as the disk can tell. But something else ran then.
         let is_early = at < last.begun && first.begun < last.begun && first.changes_nothing;
         let (_, short) = file.rsplit_once('/').unwrap_or(("", file));
-        let names_it = || can_be.iter().any(|it| it.brings || it.text.contains(short));
-        if is_gone && !names_it() {
-            // Somebody else can have deleted it just before that.
+        let names_it = |it: &&Command| it.brings || it.text.contains(short);
+        // Most commands don't copy anything, and somebody else can have done it at the same time.
+        let has_copied = |it: &&Command| {
+            let is_over = it.ended.is_some_and(|ended| ended <= window.until);
+            copies(it) && names_it(it) && is_over
+        };
+        let is_clear = match is_copy {
+            // Otherwise, its time can be true, and then it's only the original that the command names.
+            true => is_surely_copy && can_be.iter().any(has_copied),
+            false => !is_gone || can_be.iter().any(names_it),
+        };
+        if !is_clear {
             return Who::Maybe(name);
         }
-        let edited = |it: &Edit| {
-            let is_then = it.begun.0 <= at.0 + BLUR && at.0 <= it.ended.0 + BLUR;
-            it.has_worked && *it.name == *file && is_then
-        };
         let others = || {
             let mut commands = self.other_commands.iter().filter(|it| !it.goes_on);
-            commands.any(|it| it.ran_at(at)) || self.other_edits.iter().any(edited)
+            let copied = |it: &Command| at < it.begun && it.begun <= window.until && copies(it);
+            let mut edits = self.other_edits.iter().filter(|it| *it.name == *file);
+            commands.any(|it| it.ran_at(at) || copied(it)) || edits.any(|it| edited(it, at))
         };
         // Since the last look, somebody else can have changed it, too. But not if it only exists since then.
         let is_from_then = |born| before.is_none() && can_be.iter().any(|it| it.ran_at(born));
-        let has_gap = window.is_old || self.idle(&calls, window.since, at) > LONGEST_GAP;
+        let until = if is_copy { window.until } else { at };
+        let has_gap = window.is_old || self.idle(&calls, window.since, until) > LONGEST_GAP;
         let has_gap = has_gap && !window.born.is_some_and(is_from_then);
         if others() || was_absent || is_early || has_gap {
             return Who::Maybe(name);
@@ -1160,6 +1229,29 @@ impl Seen {
             true => Who::Git(name),
             false => Who::Command(name),
         }
+    }
+
+    /// Whether somebody may have copied another file over this one after that time. On Windows, a copy has the time of the
+    /// last change of its original. So that one says nothing then.
+    fn may_be_copy(
+        &self,
+        file: &str,
+        (before, after): (&State, &State),
+        at: Timestamp,
+        until: Timestamp,
+        originals: &Originals,
+    ) -> bool {
+        if !self.copies_keep_time {
+            return false;
+        }
+        let (_, short) = file.rsplit_once('/').unwrap_or(("", file));
+        let mut commands = self.commands.iter().chain(&self.other_commands);
+        let is_named = commands.any(|it| {
+            let is_later = at < it.begun && it.begun <= until;
+            is_later && it.copies() && it.text.contains(short)
+        });
+        // A new one also has the time when it was made, and that one is always right.
+        is_named || before.is_some() && originals.have(file, after, at)
     }
 
     /// Whether there was a crash between these two. The next host is there from the last moment of it on.
@@ -1181,7 +1273,7 @@ impl Seen {
     ///
     /// What counts is the first look after it, also if others have begun in between, because a look makes way for the
     /// next call.
-    fn since(&self, command: &Command, check: &Check) -> Since {
+    fn since(&self, command: &Command, check: &Check, originals: &Originals) -> Since {
         if self.clock_was_set_back {
             return None;
         }
@@ -1221,11 +1313,18 @@ impl Seen {
         let mut own = BTreeSet::new();
         let between = self.looks[before.map_or(0, |before| before + 1)..=after].iter();
         for (name, change) in between.flat_map(|look| &look.changes) {
+            let was_edited = edits().any(|it| {
+                it.name == *name && is_before(it.ended) && is_same(&it.after, &change.after)
+            });
+            let states = (&change.before, &change.after);
+            let may_be_copy = |at| self.may_be_copy(name, states, at, last.ended, originals);
+            let at = change.since(change.before.is_none());
+            let at = at.filter(|at| was_edited || !may_be_copy(*at));
             // Whatever is as new as the check may have come too late for it.
-            if change.at.is_some_and(is_before) {
+            if at.is_some_and(is_before) {
                 continue;
             }
-            let was_in_time = change.at.is_some_and(|at| at <= check.ended);
+            let was_in_time = at.is_some_and(|at| at <= check.ended);
             let born_before = change.born.map(is_before);
             if !has_gap && was_in_time && born_before == Some(false) {
                 own.insert(name);
@@ -1236,7 +1335,7 @@ impl Seen {
                 // Whether it was there when the check began is only certain if it was made before that.
                 true => born_before == Some(true),
                 // If a file is gone, only the latest possible time is known.
-                false => change.after.is_some() && change.at.is_some(),
+                false => change.after.is_some() && at.is_some(),
             };
             *since.entry(name.clone()).or_default() |= is_certain;
         }
@@ -1304,6 +1403,32 @@ impl Seen {
             since.insert(name.clone(), true);
         }
         Some(since)
+    }
+}
+
+/// Which files have had which content, and when each of them has changed the last time.
+#[derive(Default)]
+struct Originals<'a>(HashMap<&'a Hash, Vec<(&'a Name, Option<Timestamp>)>>);
+
+impl<'a> Originals<'a> {
+    fn of(seen: &'a Seen) -> Self {
+        let changes = seen.looks.iter().flat_map(|look| &look.changes);
+        let changes = changes.map(|(name, it)| (name, &it.after, it.at));
+        let edits = seen.edits.iter().chain(&seen.other_edits);
+        let edits = edits.map(|it| (&it.name, &it.after, Some(it.ended)));
+        let mut all = Self::default();
+        for (name, state, last) in changes.chain(edits) {
+            let hashes = state.iter().flat_map(File::hashes);
+            hashes.for_each(|hash| all.0.entry(hash).or_default().push((name, last)));
+        }
+        all
+    }
+
+    /// Whether another file can be the original of this one. On Windows, no copy is newer than that.
+    fn have(&self, file: &str, state: &State, at: Timestamp) -> bool {
+        let hashes = state.iter().flat_map(File::hashes);
+        let mut all = hashes.filter_map(|hash| self.0.get(hash)).flatten();
+        all.any(|(name, last)| ***name != *file && last.is_none_or(|last| at <= last))
     }
 }
 

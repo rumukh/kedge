@@ -130,6 +130,7 @@ impl Span {
             seen: Seen {
                 begun: begun.at,
                 blind: begun.blind,
+                copies_keep_time: begun.copies_keep_time,
                 ..Seen::default()
             },
             begun,

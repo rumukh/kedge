@@ -80,7 +80,7 @@ pub async fn add_differences(link: &mut Link, list: &mut Changes) -> Result<()> 
 pub fn about(wish: &Undo, file: &str) -> Result<Undo> {
     let (file, line) = match file.rsplit_once(':') {
         // `C:\a.txt` has one, too.
-        Some((name, line)) if !wish.puts_back && !line.contains(['/', '\\']) => {
+        Some((name, line)) if !line.contains(['/', '\\']) => {
             let number = line.parse();
             let problem = |_| format!("\"{line}\" isn't the number of a line.");
             (name, Some(number.map_err(problem)?))

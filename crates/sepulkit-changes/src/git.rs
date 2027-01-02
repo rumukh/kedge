@@ -432,11 +432,7 @@ impl Project for Checkout {
                 born: None,
             };
         }
-        let about = fs::symlink_metadata(&path).ok();
-        Times {
-            changed: system::changed(&path),
-            born: about.and_then(|about| about.created().ok()).map(Into::into),
-        }
+        system::times(&path)
     }
 
     fn written_since(&mut self, since: Timestamp) -> Result<Written, Problem> {

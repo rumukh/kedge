@@ -284,7 +284,7 @@ pub struct Undo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub part: Option<Part>,
     /// The same for somebody who has only read the list: the part with this line of the file, as the newest difference
-    /// counts them.
+    /// counts them. It can only be put back alone if it was also taken back alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<u64>,
     /// Puts back what was taken back.

@@ -577,6 +577,159 @@ pub fn tell<W: World>(new: &(dyn Fn(bool) -> W + Sync), with_restarts: bool) -> 
         },
         "1 file changed · no check seen",
     );
+
+    // On Windows, a copy has the time of the last change of its original. Elsewhere, people hear more.
+    let copies_keep_time = new(false).world.copies_keep_time();
+    let here = |on_windows: &'static str, elsewhere| match copies_keep_time {
+        true => on_windows,
+        false => elsewhere,
+    };
+    told.with(
+        "A command copies a file to a new one and over another one",
+        move || {
+            start()
+                .run(
+                    "cp src/parse.rs src/lib.rs; cp src/parse.rs new.rs",
+                    |run| {
+                        run.does(|s| s.world.copy(PARSE, LIB));
+                        run.does(|s| s.world.copy(PARSE, "new.rs"));
+                    },
+                )
+                .test(TEST, 0)
+                .end()
+        },
+        "2 files changed +40 −20 · then `cargo test` passed",
+        &["new.rs +20  (new, while", "src/lib.rs +20 −20  (while"],
+        &["somebody else"],
+    );
+    told.with(
+        "A command copies what an edit has just changed",
+        move || {
+            start()
+                .edit(PARSE, &["a"])
+                .run("cp src/parse.rs src/lib.rs", |run| {
+                    run.does(|s| s.world.copy(PARSE, LIB));
+                })
+                .test(TEST, 0)
+                .end()
+        },
+        "2 files changed +22 −20 · then `cargo test` passed",
+        &[],
+        &["somebody else"],
+    );
+    told.with(
+        "A command copies what somebody else has just changed",
+        move || {
+            start()
+                .user(|s| s.add(PARSE, "u"))
+                .run("cp src/parse.rs src/lib.rs", |run| {
+                    run.does(|s| s.world.copy(PARSE, LIB));
+                })
+                .test(TEST, 0)
+                .end()
+        },
+        here(
+            "2 files changed, maybe by this turn · then `cargo test` passed",
+            "1 file changed +21 −20 · then `cargo test` passed",
+        ),
+        &["by somebody else"],
+        &[],
+    );
+    told.with(
+        "A script copies what it has just changed",
+        move || {
+            start()
+                .run("python make.py", |run| {
+                    run.does(|s| s.world.write(PARSE, "a\n"));
+                    run.does(|s| s.world.copy(PARSE, LIB));
+                })
+                .test(TEST, 0)
+                .end()
+        },
+        "2 files changed +2 −40 · then `cargo test` passed",
+        &[],
+        &["somebody else"],
+    );
+    told.story(
+        "A test passes, and the same command copies a file over another one",
+        move || {
+            start()
+                .run("cargo test; cp src/parse.rs src/lib.rs", |run| {
+                    run.check(TEST, Some(0));
+                    run.does(|s| s.world.copy(PARSE, LIB));
+                })
+                .end()
+        },
+        here(
+            "1 file changed +20 −20 · `cargo test` passed, but `lib.rs` may have changed since",
+            "1 file changed +20 −20 · `cargo test` passed, but `lib.rs` has changed since",
+        ),
+    );
+    for (name, command) in [
+        (
+            "Somebody copies a file while a script runs",
+            "python make.py",
+        ),
+        (
+            "Somebody copies a file while a command runs that names it",
+            "rustfmt src/lib.rs",
+        ),
+    ] {
+        told.with(
+            name,
+            move || {
+                start()
+                    .run(command, |run| {
+                        run.does(|s| s.world.copy(PARSE, LIB));
+                    })
+                    .end()
+            },
+            here(
+                "1 file changed, maybe by this turn",
+                "1 file changed +20 −20 · no check seen",
+            ),
+            &[],
+            &["by somebody else after"],
+        );
+    }
+    told.with(
+        "Somebody copies what an edit has just changed",
+        move || {
+            start()
+                .edit_at_once(PARSE, &["a"])
+                .user(|s| s.world.copy(PARSE, LIB))
+                .test(TEST, 0)
+                .end()
+        },
+        here(
+            "1 file changed +1 −0, maybe 1 more · `cargo test` passed, but `lib.rs` may have changed since",
+            "1 file changed +1 −0 · then `cargo test` passed",
+        ),
+        &["by somebody else"],
+        &[],
+    );
+    told.with(
+        "Somebody copies what a script has just changed",
+        move || {
+            start()
+                .run_without_a_look("python make.py", |run| {
+                    run.does(|s| s.world.write(PARSE, "a\n"));
+                })
+                .user(|s| {
+                    // Nobody is quicker than that.
+                    s.world.wait(1_001);
+                    s.world.copy(PARSE, LIB);
+                })
+                .test(TEST, 0)
+                .end()
+        },
+        here(
+            "2 files changed, maybe by this turn · `cargo test` passed, but 2 files may have changed since",
+            "1 file changed +1 −20, maybe 1 more · then `cargo test` passed",
+        ),
+        &["by somebody else"],
+        &[],
+    );
     told.story(
         "A project without a commit",
         move || {

@@ -32,7 +32,7 @@ use crate::{
     clock::Clock,
     git::{Checkout, Git, Problem, Stop},
     log::{self, Begun},
-    look::{Look, Observer, name_of},
+    look::{Look, Observer, Times, name_of},
     others::{Did, Neighbour, Others},
     report::Report,
     rules::{Blind, Check, Command, Difference, Edit, Place, Undone},
@@ -494,19 +494,18 @@ struct Ended {
 /// What somebody has seen of a file right before an edit, or right after it. The next command may change it at once, and then
 /// nobody could say any more what each of them has done.
 struct Known {
-    /// When it had changed the last time.
-    at: Option<Timestamp>,
+    times: Times,
     file: File,
 }
 
 impl Known {
     fn of(path: &Path) -> Option<Self> {
-        let at = system::changed(path);
+        let times = system::times(path);
         let about = fs::metadata(path).ok()?;
         let is_small = about.is_file() && about.len() <= LARGEST_TEXT as u64;
         let bytes = is_small.then(|| fs::read(path).ok()).flatten();
         let file = bytes.map(|bytes| File::on_disk(&bytes)).unwrap_or_default();
-        Some(Self { at, file })
+        Some(Self { times, file })
     }
 
     fn all(paths: impl Iterator<Item = PathBuf>) -> BTreeMap<PathBuf, Self> {
@@ -729,6 +728,7 @@ impl Desk {
             blind,
             after_gap: false,
             came_late,
+            copies_keep_time: cfg!(windows),
         };
         self.neighbour.forget();
         let log = shared.around.place();
@@ -996,7 +996,8 @@ fn edits_of(details: &Value, ended: &Ended, base: &Path, scratch: &Scratch) -> V
         let (before, after) = (ended.before.get(&file.path), ended.after.get(&file.path));
         Edit {
             has_worked: true,
-            found_at: before.and_then(|known| known.at),
+            found_at: before.and_then(|known| known.times.changed),
+            found_born: before.and_then(|known| known.times.born),
             before: file.before.map(|hash| file_with(hash, before)),
             after: Some(file_with(file.after, after)),
             difference: counts.map(|(added, removed)| Difference {

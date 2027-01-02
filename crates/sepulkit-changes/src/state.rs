@@ -73,6 +73,11 @@ impl File {
         }
     }
 
+    /// All that it can have.
+    pub fn hashes(&self) -> impl Iterator<Item = &Hash> {
+        self.hash.iter().chain(&self.on_windows)
+    }
+
     /// Only this is known about it.
     pub fn with_hash(hash: Hash) -> Self {
         Self {

@@ -248,7 +248,7 @@ fn changed_tests<'a>(own: &[(&'a Name, &'a Vec<Piece>)]) -> BTreeSet<&'a Name> {
             return false;
         };
         let is_gone = pieces.last().is_some_and(|piece| piece.after.is_none());
-        let mut known = before.hash.iter().chain(&before.on_windows);
+        let mut known = before.hashes();
         if is_gone && known.any(|hash| new.contains(hash)) {
             // It only has another name or another folder now.
             return false;
@@ -422,7 +422,8 @@ pub fn list(evidence: &Evidence, around: &Surroundings) -> Changes {
             add("an edit failed");
             file.tone = Tone::Failed;
         }
-        file.can_undo = around.can_undo && is_own && back != Back::Everything && !is_lost(pieces);
+        let is_lost = has_key(evidence, name) && needs_lines(pieces);
+        file.can_undo = around.can_undo && is_own && back != Back::Everything && !is_lost;
         for it in file.differences.iter_mut().filter(|_| !around.can_undo) {
             it.can_undo = false;
         }
@@ -525,15 +526,22 @@ fn part(spot: &Spot) -> changes::Part {
 pub fn done(evidence: &Evidence, undone: &Undone, is_last: bool) -> String {
     let file = code(Names::of(evidence).short(&undone.name));
     let is_there = |state: &State| state.is_some();
+    let is_one = || {
+        let mut all = evidence.undone.iter();
+        let original = all.find(|it| Some(&it.id) == undone.puts_back.as_ref());
+        original.is_some_and(|it| it.spots.len() == 1)
+    };
     match (is_there(&undone.before), is_there(&undone.after)) {
         (true, false) if undone.puts_back.is_none() => {
             format!("Took back {file}. It was new, so it's gone now.")
         }
         (true, false) => format!("{file} is gone again."),
         (false, _) => format!("{file} is back."),
-        _ if undone.puts_back.is_some() => {
-            format!("Put back what was taken back in {file}.")
-        }
+        _ if undone.puts_back.is_some() => match is_last {
+            true if is_one() => format!("Put back one change in {file}."),
+            true => format!("Put back what was taken back in {file} the last time."),
+            false => format!("Put back what was taken back in {file}."),
+        },
         _ if back(evidence, &undone.name) == Back::Everything => match is_last {
             true => format!("Took back what the agent had changed in {file} the last time."),
             false => format!("Took back everything that this turn had changed in {file}."),
@@ -599,28 +607,27 @@ pub fn note(evidence: &Evidence, undone: &Undone, file: &str) -> String {
     }
 }
 
-/// Whether a key is in what has changed there. Then the list doesn't say exactly what was in the file.
-fn has_key(pieces: &[Piece]) -> bool {
-    let mut all = pieces.iter().flat_map(|it| &it.differences);
+/// Whether a key is in what has changed there, or in what was taken back. Then the list doesn't say exactly what was in
+/// the file.
+fn has_key(evidence: &Evidence, name: &str) -> bool {
+    let pieces = evidence.files.get(name).into_iter().flatten();
+    let undone = undone(&evidence.undone, name).flat_map(|it| &it.difference);
+    let mut all = pieces.flat_map(|it| &it.differences).chain(undone);
     all.any(Difference::hides_key)
 }
 
-/// Whether nobody can take back anything in a file because of that. But if only the agent was there, a new file just has to
-/// go, and if it's gone, the safety net mostly has it as a whole.
-fn is_lost(pieces: &[Piece]) -> bool {
+/// Whether nobody can take back anything without the lines that have changed. If only the agent was there, a new file just
+/// has to go, and if it's gone, the safety net mostly has it as a whole.
+fn needs_lines(pieces: &[Piece]) -> bool {
     let was_there = pieces.first().is_some_and(|it| it.before.is_some());
     let is_there = pieces.last().is_some_and(|it| it.after.is_some());
     let is_alone = pieces.iter().all(|it| it.who.is_own());
-    has_key(pieces) && (was_there && is_there || !is_alone)
+    was_there && is_there || !is_alone
 }
 
 /// Why nobody has taken anything back in this file.
 pub fn why_not(evidence: &Evidence, name: &str, why: &No) -> String {
     let file = code(Names::of(evidence).short(name));
-    let is_because_of_key = || {
-        let mut undone = undone(&evidence.undone, name).flat_map(|it| &it.difference);
-        evidence.files.get(name).is_some_and(|it| has_key(it)) || undone.any(Difference::hides_key)
-    };
     let lines = |lines: &Range<usize>| match lines.len() {
         0 if lines.start == 0 => "at its beginning".into(),
         0 => format!("after line {}", number(lines.start as u64)),
@@ -660,7 +667,7 @@ pub fn why_not(evidence: &Evidence, name: &str, why: &No) -> String {
         No::IsLink => format!(
             "{file} is a link, or it's in a folder that is one. So Sepulkit doesn't change it."
         ),
-        No::NotText | No::Unknown if is_because_of_key() => format!(
+        No::NotText | No::Unknown if has_key(evidence, name) => format!(
             "Sepulkit can't bring this back, because there's a key in these lines of {file}, and it never saves keys."
         ),
         No::NotText => format!(
@@ -800,7 +807,8 @@ fn changed_file(name: String, pieces: &[Piece], is_own: bool) -> ChangedFile {
         _ => who,
     };
     let counts = !pieces.is_empty() && sum.unknown == 0;
-    let has_key = has_key(pieces);
+    let mut all = pieces.iter().flat_map(|it| &it.differences);
+    let has_key = all.any(Difference::hides_key);
     let differences = seen(pieces).into_iter().map(|it| {
         let mut who: Vec<String> = Vec::new();
         for piece in &pieces[it.pieces.clone()] {

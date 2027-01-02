@@ -182,7 +182,7 @@ pub fn add_ends(ends: &mut Ends, evidence: &Evidence) {
 /// All that somebody has read, by its hash.
 fn texts(seen: &Seen) -> HashMap<&Hash, &File> {
     fn hashes(file: &File) -> impl Iterator<Item = (&Hash, &File)> {
-        let hashes = file.hash.iter().chain(&file.on_windows);
+        let hashes = file.hashes();
         hashes.map(move |hash| (hash, file))
     }
     let looks = seen.looks.iter();

@@ -23,6 +23,15 @@ use real::Real;
 use world::World;
 use worlds::{Random, Tally};
 
+/// In a third of all worlds, a copy has a time of its own.
+fn fake(seed: u64) -> Fake {
+    let world = Fake::new(false);
+    match seed.is_multiple_of(3) {
+        true => world.with_own_times(),
+        false => world,
+    }
+}
+
 fn number(name: &str) -> Option<u64> {
     let number = env::var(name).ok()?;
     Some(number.parse().unwrap())
@@ -32,6 +41,7 @@ fn number(name: &str) -> Option<u64> {
 fn each_story_has_the_right_line() {
     let count = stories::tell(&Fake::new, false);
     assert!(count >= 61, "{count}");
+    stories::tell(&|on_windows| Fake::new(on_windows).with_own_times(), false);
 }
 
 #[test]
@@ -55,7 +65,7 @@ fn it_has_the_same_line_with_the_real_git() {
 #[test]
 fn what_is_claimed_has_happened() {
     let runs = number("SEPULKIT_RUNS").unwrap_or(2_000);
-    let tally = play(runs, 1, false, &|| Fake::new(false));
+    let tally = play(runs, 1, false, &fake);
     let sum = |start: &str| -> usize {
         let all = tally.iter().filter(|(what, _)| what.starts_with(start));
         all.map(|(_, count)| count).sum()
@@ -64,7 +74,9 @@ fn what_is_claimed_has_happened() {
     let (pieces, checks) = (sum("pieces"), sum("checks"));
     for (what, most) in [
         ("pieces: two at the same file", pieces / 40),
+        ("pieces: a command, but", pieces / 150),
         ("pieces: somebody has taken back", pieces / 5_000 + 1),
+        ("pieces: a copy looks older", pieces / 20_000 + 1),
         ("checks: one is missing", checks / 400 + 1),
         ("checks: nothing since, and", checks / 6_000 + 1),
         // Whoever says that they don't know it is never wrong, but it also says nothing.
@@ -86,18 +98,23 @@ fn what_is_claimed_has_happened() {
 #[test]
 fn what_is_claimed_after_a_crash_has_happened() {
     let runs = number("SEPULKIT_RUNS").unwrap_or(400);
-    play(runs, 2, true, &|| Fake::new(false));
+    play(runs, 2, true, &fake);
 }
 
 /// A few of them with the real Git and on a real disk. `SEPULKIT_REAL_RUNS` can be another number.
 #[test]
 fn what_is_claimed_has_happened_with_the_real_git() {
     let runs = number("SEPULKIT_REAL_RUNS").unwrap_or(8);
-    play(runs, 4, false, &|| Real::new(false));
+    play(runs, 4, false, &|_| Real::new(false));
 }
 
 /// Plays so many worlds side by side. Returns how often something has come out in some way.
-fn play<W: World>(runs: u64, threads: usize, crashes: bool, new: &(dyn Fn() -> W + Sync)) -> Tally {
+fn play<W: World>(
+    runs: u64,
+    threads: usize,
+    crashes: bool,
+    new: &(dyn Fn(u64) -> W + Sync),
+) -> Tally {
     let seed = number("SEPULKIT_SEED");
     let (next, last) = match seed {
         Some(seed) => (AtomicU64::new(seed), seed),
@@ -111,7 +128,7 @@ fn play<W: World>(runs: u64, threads: usize, crashes: bool, new: &(dyn Fn() -> W
                 return;
             }
             let mut tally = Tally::new();
-            let wrong = Random::new(seed, new(), crashes).play(&mut tally);
+            let wrong = Random::new(seed, new(seed), crashes).play(&mut tally);
             let mut all = all.lock().unwrap();
             for (what, count) in tally {
                 *all.0.entry(what).or_default() += count;
