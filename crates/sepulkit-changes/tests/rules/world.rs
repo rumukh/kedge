@@ -30,6 +30,8 @@ pub trait World: Project<Error: Debug> {
     /// Puts another file in its place.
     fn replace(&mut self, name: &str, text: &str);
     fn delete(&mut self, name: &str);
+    /// With everything that's in there.
+    fn delete_folder(&mut self, name: &str);
     fn git(&mut self, what: Git);
     /// Fills an empty one. The next one with the same name may get a copy of it.
     fn prepare(&mut self, _name: &'static str, fill: &dyn Fn(&mut Self)) {
@@ -125,7 +127,14 @@ impl<W: World> Story<W> {
     pub fn with_commits(mut self) -> Self {
         let end_of_line = self.end_of_line;
         self.world.prepare(end_of_line, &|world| {
-            for name in ["src/lib.rs", "src/parse.rs", "src/store.rs", "README.md"] {
+            for name in [
+                "src/lib.rs",
+                "src/parse.rs",
+                "src/store.rs",
+                "tests/parse.rs",
+                "tests/store.rs",
+                "README.md",
+            ] {
                 let lines = (1..=20).map(|n| format!("{name} {n}{end_of_line}"));
                 world.write(name, &lines.collect::<String>());
             }

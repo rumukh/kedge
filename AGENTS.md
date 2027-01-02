@@ -12,6 +12,7 @@ Read [docs/design.md](docs/design.md) first. [docs/gates.md](docs/gates.md) list
 - `crates/sepulkit-builder` is a workspace of its own. After a change to it or to `crates/sepulkit-extensions/api`, run all of these there, too.
 - The app for Android: [docs/android.md](docs/android.md)
 - Use it: `sepulkit handover`. The Sepulkit that you may be running in changes to this code. Read the skill `change-sepulkit` before that.
+- Publish it for everybody: read the skill `release-sepulkit`. It has scripts for the rehearsal, for waiting for GitHub, and for what has failed there.
 
 If `cargo` isn't found on Windows, prepend `$env:USERPROFILE\.cargo\bin` to `PATH` in the same command.
 

@@ -5,7 +5,9 @@ name: release
 on:
   push:
     tags: ["v*"]
-    branches: ["**"]
+    # That takes three computers for half an hour, and four more after that. Nearly every branch gets another
+    # version number now and then, and nobody needs a release of it. So only those do it that say so in their name.
+    branches: ["**release**", "**installer**"]
     paths:
       - .github/workflows/release.yml
       - Cargo.toml

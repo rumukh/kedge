@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::{
     checks::{Checks, Client},
-    disk::{Disk, SavedSession, knows_it_late, what_has_changed},
+    disk::{Disk, SavedSession, knows_it_late, times_kept, what_has_changed},
     fakes::{self, Kinds, Model, Rng, Slow},
 };
 
@@ -85,6 +85,8 @@ pub struct World<D: Disk> {
     seen: usize,
     pub checks: Checks,
     calm: bool,
+    /// Somebody looks after the session until everything is done. One is enough, and it's over sooner.
+    is_nursed: bool,
     pub trace: Option<Vec<String>>,
     /// Also compares the inside of an agent before and after a restart.
     pub looks_inside: bool,
@@ -160,6 +162,10 @@ enum Happening {
     CalmsDown,
     /// Someone looks after the session until everything is done.
     Nurse,
+    /// That was hours ago, and now the user asks something again.
+    ComesBack,
+    /// The computer is restarted while nobody is there.
+    Restarts,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -268,6 +274,7 @@ impl<D: Disk> World<D> {
             seen: 0,
             checks,
             calm: false,
+            is_nursed: false,
             trace: None,
             looks_inside: true,
         };
@@ -410,6 +417,10 @@ impl<D: Disk> World<D> {
         assert_eq!(agent.status(), Status::Idle);
         assert!(agent.is_at_rest() && !agent.is_unfinished());
         self.checks.end();
+        let times = times_kept(&self.disk.log(0));
+        assert_eq!(self.disk.times_kept(), times);
+        let has_come_back = times.iter().filter(|it| it.next.is_some());
+        self.checks.counts.came_back += has_come_back.count();
         let turns = std::mem::take(&mut self.client.turns);
         for turn in &turns {
             self.compare(turn);
@@ -520,9 +531,22 @@ impl<D: Disk> World<D> {
                     }
                 }
                 // The real limit of the server stays, but nothing is close to it any more.
-                self.schedule(0, Happening::Nurse);
+                self.call_nurse();
+                for _ in 0..self.rng.below(4) {
+                    let time = self.rng.below(6 * 3_600_000);
+                    self.schedule(time, Happening::ComesBack);
+                }
             }
             Happening::Nurse => self.nurse(),
+            Happening::ComesBack => {
+                self.note(|| "the user comes back".into());
+                self.wish(1_000, WishKind::Prompt(Delivery::Queue));
+                self.call_nurse();
+            }
+            Happening::Restarts => {
+                self.kill_host();
+                self.call_nurse();
+            }
         }
     }
 
@@ -619,8 +643,10 @@ impl<D: Disk> World<D> {
             .cloned()
             .collect();
         self.client.background = agent.background().to_vec();
+        let log = self.disk.log(0);
+        assert_eq!(self.disk.times_kept(), times_kept(&log));
         let mut turns: Vec<PromptId> = Vec::new();
-        for entry in self.disk.log(0) {
+        for entry in log {
             if let Record::TurnStarted { turn, .. } = entry.record {
                 turns.push(turn);
             }
@@ -990,6 +1016,9 @@ impl<D: Disk> World<D> {
                     result,
                 };
                 self.report(time, life, input);
+                if self.calm && self.rng.percent(10) {
+                    self.schedule(time / 2, Happening::Restarts);
+                }
             }
             // The rest of the stream still arrives now and then. Nobody may care.
             Action::Abort { id } => {
@@ -1519,6 +1548,12 @@ impl<D: Disk> World<D> {
         })
     }
 
+    fn call_nurse(&mut self) {
+        if !std::mem::replace(&mut self.is_nursed, true) {
+            self.schedule(0, Happening::Nurse);
+        }
+    }
+
     fn nurse(&mut self) {
         let Some(host) = &self.host else {
             return self.schedule(500, Happening::Nurse);
@@ -1554,6 +1589,7 @@ impl<D: Disk> World<D> {
                 self.deliver(Input::StopBackground { call, why });
             }
         } else if status == Status::Idle && !is_unfinished && !is_open {
+            self.is_nursed = false;
             return;
         }
         self.schedule(500, Happening::Nurse);

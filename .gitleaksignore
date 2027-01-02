@@ -1,2 +1,4 @@
 # What a phone with 0.6.1 had saved, for a test. That's the public key of a made-up computer.
 crates/sepulkit-tests/tests/phones/0.6.1/remote-hosts.json:generic-api-key:4
+# The fingerprint of the certificate that the app for phones is signed with. Everybody can read it in there.
+f936ef8db57e49adeded9b90ec53ad6c2c891ab3:.agents/skills/release-sepulkit/check-release.ps1:generic-api-key:11

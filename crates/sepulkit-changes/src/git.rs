@@ -9,20 +9,22 @@ use std::{
     fs::{self, File as RealFile, Metadata},
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdout, Command, Stdio},
+    process::{ChildStdout, Command, Stdio},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, SystemTime},
 };
 
+use sepulkit_contain::{Family, Priority};
 use sepulkit_core::time::Timestamp;
 use sepulkit_paths::{self as paths, git};
 
 use crate::{
+    caches::{has_just_come, is_compiled, without_caches},
     look::{Commit, Name, OnDisk, Project, Status, Times, Written, path_of},
     rules::Blind,
     state::{File, LARGEST_TEXT, State},
-    system::{self, Family},
+    system,
 };
 
 /// Larger files aren't read. Their size and their time have to do.
@@ -63,22 +65,7 @@ pub struct Stop(Arc<Mutex<Looking>>);
 #[derive(Default)]
 struct Looking {
     has_to_stop: bool,
-    git: Option<Running>,
-}
-
-struct Running {
-    child: Child,
-    family: Option<Family>,
-}
-
-impl Running {
-    /// It may just have ended.
-    fn end(&mut self) {
-        match &self.family {
-            Some(family) => family.end(),
-            None => _ = self.child.kill(),
-        }
-    }
+    git: Option<Family>,
 }
 
 impl Stop {
@@ -145,7 +132,7 @@ impl Checkout {
         };
         // Its settings may have changed since the last time.
         let git = git::reading((self.git)(), &self.top);
-        let mut git = git.ok_or_else(|| failed(&"its repository has strange settings"))?;
+        let (mut git, _held) = git.ok_or_else(|| failed(&"its repository has strange settings"))?;
         let stdin = if input.is_empty() {
             Stdio::null()
         } else {
@@ -153,18 +140,13 @@ impl Checkout {
         };
         git.args(arguments).stdin(stdin);
         git.stdout(Stdio::piped()).stderr(Stdio::piped());
-        system::stay_in_background(&mut git);
         let (given, output, complaints) = {
             let mut looking = self.stop.looking();
             if looking.has_to_stop {
                 return Err(Problem::Stopped);
             }
-            let mut child = git.spawn().map_err(|problem| failed(&problem))?;
-            let family = Family::of(&child);
-            system::take_it_easy(&child);
-            let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-            looking.git = Some(Running { child, family });
-            pipes
+            let git = Family::spawn(git, Priority::Low).map_err(|problem| failed(&problem))?;
+            looking.git.insert(git).pipes()
         };
         let (has_read, why) = thread::scope(|scope| {
             if let Some(mut given) = given {
@@ -176,8 +158,8 @@ impl Checkout {
             let has_read = output.map_or(Ok(()), |mut output| read(&mut output));
             (has_read, why.join().unwrap_or_default())
         });
-        let running = self.stop.looking().git.take();
-        let ended = running.map(|mut running| running.child.wait());
+        let git = self.stop.looking().git.take();
+        let ended = git.map(|mut git| git.wait());
         self.stop.check()?;
         match (has_read, ended) {
             (Err(problem), _) | (_, Some(Err(problem))) => Err(failed(&problem)),
@@ -243,7 +225,8 @@ impl Checkout {
     /// All files that Git knows.
     fn known_files(&self) -> Result<Vec<String>, Problem> {
         let answer = self.ask_for_names(&["ls-files", "-z"])?;
-        Ok(names(&answer).map(str::to_owned).collect())
+        let names = names(&answer).filter(|name| !is_compiled(name));
+        Ok(names.map(str::to_owned).collect())
     }
 }
 
@@ -307,6 +290,7 @@ impl Project for Checkout {
             "--ignore-submodules=all",
         ])?;
         let mut status = Status::default();
+        let mut new = Vec::new();
         for line in names(&answer) {
             if let Some(commit) = line.strip_prefix("# branch.oid ") {
                 status.commit = Some(commit).filter(|it| *it != "(initial)").map(Into::into);
@@ -322,9 +306,16 @@ impl Project for Checkout {
             let is_submodule = !line.starts_with('?')
                 && line.split(' ').nth(2).is_some_and(|it| it.starts_with('S'));
             // With `/` at its end, it's another repository.
-            let name = name.filter(|name| !is_submodule && !name.ends_with('/'));
-            status.files.extend(name.map(Name::from));
+            let is_file = |name: &&str| !is_submodule && !name.ends_with('/');
+            let Some(name) = name.filter(|name| is_file(name) && !is_compiled(name)) else {
+                continue;
+            };
+            match line.starts_with('?') {
+                true => new.push(name.into()),
+                false => status.files.push(name.into()),
+            }
         }
+        status.files.extend(without_caches(new, &self.top));
         Ok(status)
     }
 
@@ -367,7 +358,10 @@ impl Project for Checkout {
             (None, None) => return Ok(Vec::new()),
         };
         match answer {
-            Ok(answer) => Ok(names(&answer).map(Name::from).collect()),
+            Ok(answer) => {
+                let names = names(&answer).filter(|name| !is_compiled(name));
+                Ok(names.map(Name::from).collect())
+            }
             Err(Problem::Stopped) => Err(Problem::Stopped),
             // The old one may be gone for good.
             Err(Problem::Failed(problem)) => {
@@ -422,7 +416,8 @@ impl Project for Checkout {
             self.stop.check()?;
             let path = self.path(folder);
             let about = fs::metadata(&path).ok();
-            if let Some(at) = about.as_ref().and_then(written).filter(is_later) {
+            let at = about.as_ref().and_then(written).filter(is_later);
+            if let Some(at) = at.filter(|at| !has_just_come(&path, *at)) {
                 found.folders.insert(folder.into(), at);
             }
             let in_folder = system::written_in(&path, &files);

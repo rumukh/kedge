@@ -13,7 +13,7 @@ use std::{
 
 use sepulkit_core::{
     agent::ModelChoice,
-    message::Cost,
+    message::{Cost, Usage},
     model::{CachePrices, ModelInfo, PriceStep},
 };
 use sepulkit_link::{choices::What, files::real_path, place::SETTINGS, remote::address::Address};
@@ -312,6 +312,11 @@ impl Remembered {
     /// See [`ModelInfo::cost_of_new_effort`].
     pub fn cost_of_new_effort(&self, model: &str, tokens: u64) -> Option<Cost> {
         self.lock().find_model(model)?.cost_of_new_effort(tokens)
+    }
+
+    /// See [`ModelInfo::saved_by_cache`].
+    pub fn saved_by_cache(&self, model: &str, used: &Usage) -> Option<Cost> {
+        self.lock().find_model(model)?.saved_by_cache(used)
     }
 
     /// Whether the user trusts this folder or one above it. It has to be written like the ones

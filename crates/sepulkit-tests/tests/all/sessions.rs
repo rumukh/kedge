@@ -16,7 +16,7 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use sepulkit_core::model::THIS_SESSION;
 use sepulkit_link::{
     client::{Event, Failure},
-    extension::{self, ImageExtra, ImageInText, SessionExtra, UsageExtra},
+    extension::{self, Cost, ImageExtra, ImageInText, SessionExtra, UsageExtra, UseOfKeeping},
 };
 use sepulkit_tests::{
     KEEP_CONTENT, LINGER, REAL_TOOLS,
@@ -202,6 +202,7 @@ async fn a_long_conversation_stays_in_the_cache_while_nobody_asks() {
         })
         .await;
     assert_eq!(refreshed(&rig), ["Long"; 4]);
+    assert_eq!(client.extra(&talk).use_of_keeping, None, "nobody knows yet");
     let is_in_chat = |event: &&Event| match event {
         Event::Changed(change) => change.channel == talk.chat,
         _ => false,
@@ -226,6 +227,14 @@ async fn a_long_conversation_stays_in_the_cache_while_nobody_asks() {
     }
     assert_eq!(refreshed(&rig), ["Long"; 4]);
     assert_eq!(spent(&client).unwrap().1, 80_000_000);
+    // They've come back so soon that its server would still have known it.
+    let expected = UseOfKeeping {
+        in_vain: 1,
+        cost_in_vain: Some(Cost::credits(80_000_000)),
+        ..UseOfKeeping::default()
+    };
+    let is_it = |it: &Follower| (it.extra(&talk).use_of_keeping? == expected).then_some(());
+    client.until("what has come of it", is_it).await;
 }
 
 /// Sessions are closed when nobody looks at them any more. But then nobody would be there to keep

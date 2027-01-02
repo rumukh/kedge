@@ -31,6 +31,10 @@ mod process;
 mod read;
 mod recording;
 mod shell;
+// Nothing but tests uses it yet.
+#[cfg(windows)]
+#[cfg_attr(not(test), expect(dead_code))]
+mod stranger;
 #[cfg(test)]
 mod testing;
 mod text;
@@ -44,7 +48,7 @@ pub use edit::{file_at, paths_in};
 use files::{Journal, Permit};
 pub use hidden::Hidden;
 use keeping::Keeping;
-pub use process::{Origin, Server, Thing, ThingRef};
+pub use process::{Lock, NoLock, Origin, Rights, Server, Thing, ThingRef};
 use read::Read;
 pub use shell::{
     Commands, Held, Look, Offered, Ongoing, folder as shell_folder, keep_limits_up_to,

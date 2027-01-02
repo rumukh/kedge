@@ -162,6 +162,71 @@ fn another_version_may_know_more() {
     assert_eq!(evidence.gaps, [Gap::Other]);
 }
 
+#[test]
+fn what_programs_leave_behind_for_themselves_does_not_count() {
+    let folder = TempDir::new().unwrap();
+    let top = sepulkit_paths::real(folder.path()).unwrap();
+    run(&top, &["init", "-q", "--template="]);
+    let write = |name: &str, text: &str| {
+        let path = top.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("node_modules/known/index.js", "1");
+    write("src/__pycache__/main.pyc", "1");
+    write("src/main.py", "1");
+    run(&top, &["add", "-A"]);
+    let about = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+    run(&top, &[&about[..], &["commit", "-q", "-m", "x"]].concat());
+    // Git has this one, so it's a part of the project.
+    write("node_modules/known/index.js", "2");
+    write("src/__pycache__/main.pyc", "2");
+
+    const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55";
+    write("web/node_modules/new/lib/index.js", "1");
+    write("web/index.js", "1");
+    write("web/node_modules.md", "1");
+    write("made/CACHEDIR.TAG", TAG);
+    write("made/debug/deps/a.o", "1");
+    write("notes/CACHEDIR.TAG", "I only write about these.");
+    write("env/pyvenv.cfg", "1");
+    write("env/Lib/site-packages/a.py", "1");
+    write("odd/pyvenv.cfg", "1");
+    write("odd/mine.py", "1");
+
+    let git = crate::real::git();
+    let mut checkout = Checkout::of(&top, git, Stop::default()).unwrap();
+    let mut files = checkout.status().unwrap().files;
+    files.sort();
+    let files: Vec<&str> = files.iter().map(|name| &**name).collect();
+    let expected = [
+        "node_modules/known/index.js",
+        "notes/CACHEDIR.TAG",
+        "odd/mine.py",
+        "odd/pyvenv.cfg",
+        "web/index.js",
+        "web/node_modules.md",
+    ];
+    assert_eq!(files, expected);
+
+    // The folders of `src` and the top only have another time because of these.
+    let since = checkout.now();
+    thread::sleep(Duration::from_millis(300));
+    fs::remove_dir_all(top.join("src/__pycache__")).unwrap();
+    write("src/__pycache__/main.pyc", "3");
+    write(".pytest_cache/CACHEDIR.TAG", TAG);
+    let folders = |checkout: &mut Checkout| {
+        let written = checkout.written_since(since).unwrap();
+        let folders = written.folders.into_keys().map(String::from);
+        folders.collect::<Vec<_>>()
+    };
+    assert_eq!(folders(&mut checkout), [""; 0]);
+    thread::sleep(Duration::from_millis(300));
+    write("src/try.py", "1");
+    fs::remove_file(top.join("src/try.py")).unwrap();
+    assert_eq!(folders(&mut checkout), ["src"]);
+}
+
 /// A program that has started another one and waits for it, as the `git` in the `PATH` does on Windows. It never ends.
 fn stuck() -> Command {
     #[cfg(windows)]
