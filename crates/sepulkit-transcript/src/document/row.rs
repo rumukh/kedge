@@ -74,6 +74,12 @@ impl Key {
         matches!(self.place, Place::Working | Place::Footer)
     }
 
+    /// Whether both are in the same prompt, or in the same part of an answer.
+    pub fn is_in_part_of(&self, other: &Self) -> bool {
+        let part = |key: &Self| (key.turn, key.part, key.is_end_of_turn());
+        part(self) == part(other)
+    }
+
     /// The number of the block in its text.
     pub(super) fn block(&self) -> Option<u32> {
         match self.place {

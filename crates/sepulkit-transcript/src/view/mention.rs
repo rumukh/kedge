@@ -5,10 +5,10 @@ use sepulkit_text::find::Words;
 
 use super::{
     Target, Transcript,
-    find::{Marks, Ranges, share_above},
+    find::{Marks, Ranges},
 };
 use crate::{
-    document::{Content, Key, Mention, Row},
+    document::{Key, Mention, Row},
     find::{self, Hit},
 };
 
@@ -28,8 +28,7 @@ pub(super) struct Mentioned {
 impl Mentioned {
     /// What has to be marked in a row.
     pub fn marks(&self, row: &Row) -> Ranges {
-        let part = |key: &Key| (key.turn(), key.part(), key.is_end_of_turn());
-        match part(&row.key) == part(&self.hit.key) {
+        match row.key.is_in_part_of(&self.hit.key) {
             true => self.marks.of(row, || {
                 let texts = find::texts(&row.content).into_iter();
                 let places = texts.flat_map(|(start, text)| {
@@ -60,22 +59,17 @@ impl Transcript {
     pub(super) fn show_mention(
         &mut self,
         mention: &Mention,
-        (hit, text): (Hit, String),
+        found: (Hit, String),
         cx: &mut Context<Self>,
     ) {
-        let is_it = |content: &Content| find::text_at(content, &hit.at) == Some(&*text);
         let mut opened = Vec::new();
-        while let Some(changes) = self.document.uncover(hit.key, &mut opened, is_it) {
+        while let Some(changes) = self.document.uncover_mention(&found, &mut opened) {
             self.apply(&changes, cx);
         }
-        let rows = self.document.rows();
-        let row = self.document.find(hit.key).map(|row| &rows[row].content);
-        if let Some(content) = row.filter(|content| is_it(content)) {
-            let share = share_above(content, hit.at.start);
-            self.scroll.show(hit.key, share);
-        } else if let Some(nearest) = self.document.nearest(hit.key) {
-            self.scroll.show(rows[nearest].key, 0.0);
+        if let Some((key, share)) = self.document.place_of_mention(&found) {
+            self.scroll.show(key, share);
         }
+        let (hit, text) = found;
         self.mentioned = Some(Box::new(Mentioned {
             words: mention.words.clone(),
             hit,

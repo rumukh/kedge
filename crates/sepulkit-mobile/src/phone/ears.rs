@@ -400,7 +400,7 @@ impl Core {
             return;
         }
         let open = self.talks.iter();
-        let open = open.filter(|talk| talk.is_open && !talk.stays_new);
+        let open = open.filter(|talk| talk.is_open && talk.is_main() && !talk.stays_new);
         let open = open.map(|talk| (talk.key.clone(), talk.trouble.is_some()));
         let open: Vec<(SessionKey, bool)> = open.collect();
         for (key, is_unshowable) in open {
@@ -457,7 +457,8 @@ impl Core {
     fn ring(&mut self, id: &HostId) {
         let now = Instant::now();
         let is_attentive = self.is_attentive(now);
-        let open = self.talks.iter().filter(|talk| talk.is_open);
+        let open = self.talks.iter();
+        let open = open.filter(|talk| talk.is_open && talk.is_main());
         let open: Vec<&SessionKey> = open.map(|talk| &talk.key).collect();
         let Some(ear) = self.ears.iter_mut().find(|ear| ear.host == *id) else {
             return;
