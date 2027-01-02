@@ -296,12 +296,16 @@ fn keys_cant_be_read_without_asking() {
         &r#"
         Get-Content ~\.sepulkit\source-keys.json                  ## KEYS
         gc "$HOME\.sepulkit\source-keys.json" -Raw | ConvertFrom-Json ## KEYS
-        cd ~\.sepulkit; type .\Source-Keys.json                   ## KEYS
+        cd ~\.sepulkit; type .\source-keys.json                   ## KEYS
         Select-String -Path:~\.sepulkit\*.json key                ## KEYS
         Copy-Item -LiteralPath ~/.sepulkit/source-keys.json x     ## KEYS
         "#
         .replace("KEYS", KEYS),
     );
+    if cfg!(windows) {
+        let other_case = format!(r"type ~\.sepulkit\Source-Keys.json ## {KEYS}");
+        must_ask(Language::PowerShell, &other_case);
+    }
     must_not_ask(
         Language::Bash,
         "
