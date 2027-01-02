@@ -4,8 +4,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use sepulkit_core::{
     agent::{
-        Action, Agent, Changed, Entry, Event, Input, Output, Record, Refusal, Setup, Step, Taken,
-        Turn, TurnEnd,
+        Action, Agent, Changed, Entry, Event, Input, Kept, Output, Record, Refusal, Setup, Step,
+        Taken, Turn, TurnEnd,
     },
     id::{GrantId, PromptId},
     time::Timestamp,
@@ -13,8 +13,8 @@ use sepulkit_core::{
 use serde_json::Value;
 
 use crate::{
-    Care, SessionInfo, Store, StoreError,
-    file::{SessionFile, read_turn},
+    Care, SessionInfo, Spent, Store, StoreError,
+    file::{SessionFile, read_cost, read_times_kept, read_turn},
     store::Ticket,
 };
 
@@ -277,6 +277,18 @@ impl Session {
         self.store.update_index(&self.info, is_unfinished);
         self.listed = self.info.changed;
         self.marked &= is_unfinished;
+    }
+
+    /// The same as [`Reader::cost`](crate::Reader::cost), but it doesn't have to open the file for that. On Windows, a
+    /// virus scanner looks at a file again when somebody opens it after a change, and that takes much longer than the
+    /// rest.
+    pub fn cost(&self) -> Result<Option<Spent>, StoreError> {
+        read_cost(self.file.db())
+    }
+
+    /// The same as [`Reader::times_kept`](crate::Reader::times_kept).
+    pub fn times_kept(&self) -> Result<Vec<Kept>, StoreError> {
+        read_times_kept(self.file.db())
     }
 
     /// The running turn, including the reply that's still being written. Large outputs are left

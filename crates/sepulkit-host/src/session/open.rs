@@ -1489,14 +1489,6 @@ impl Open {
         self.sync_background();
         self.sync_chat();
         self.sync_questions();
-        self.look_at_gauges();
-        let meta = self.meta();
-        // The agent already works with a model that may not be saved yet.
-        if self.unsaved.is_none() && self.state.meta != meta {
-            self.tell_session(StateAction::SessionMetaChanged(SessionMetaChangedAction {
-                meta,
-            }));
-        }
         if self.state.activity != activity {
             let action = SessionActivityChangedAction { activity };
             self.tell_session(StateAction::SessionActivityChanged(action));
@@ -1521,6 +1513,16 @@ impl Open {
             self.summary = summary;
         }
         self.sync_need();
+
+        // This comes last, because it reads on the disk what the session has cost, and nothing above needs that.
+        self.look_at_gauges();
+        let meta = self.meta();
+        // The agent already works with a model that may not be saved yet.
+        if self.unsaved.is_none() && self.state.meta != meta {
+            self.tell_session(StateAction::SessionMetaChanged(SessionMetaChangedAction {
+                meta,
+            }));
+        }
     }
 
     fn sync_need(&mut self) {
@@ -1649,10 +1651,9 @@ impl Open {
             // The agent may only learn it with the next prompt.
             limit: context.limit.min(self.current_model().context_limit()),
         });
-        let spent = self.host.store.read(self.id).and_then(|reader| {
-            let spent = reader.cost()?;
+        let spent = self.agent.cost().and_then(|spent| {
             let is_kept = spent.is_some_and(|spent| spent.kept.is_some());
-            let times = is_kept.then(|| reader.times_kept()).transpose()?;
+            let times = is_kept.then(|| self.agent.times_kept()).transpose()?;
             Ok((spent, times.unwrap_or_default()))
         });
         match spent {

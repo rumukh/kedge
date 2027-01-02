@@ -554,6 +554,7 @@ Only if a small model takes over, some have to go. In another replay, that model
 
 - **A session is a log** of everything that has happened: prompts, replies, calls and results. A running agent and one that comes back after a crash get their state from the same records, so the model gets the same bytes.
 - **Large sessions open quickly,** because each fresh stretch saves everything the agent needs. What's older is only read to show it, one turn at a time and without large outputs.
+- **A step doesn't open its session's file again.** On Windows, the virus scanner looks at a file whenever somebody opens it after a change, and that takes 8 ms, whatever its size. So what the host wants to know after each step, like the costs, comes from the connection that's there already.
 - **The list of sessions** is a file of its own and can be rebuilt. A session is marked there before its file changes. So after a crash, the host knows which sessions may have unfinished work without opening all of them.
 - **The format only grows.** An older version skips what it doesn't know. A new kind of record must therefore never change what the model gets, what's waiting or what's running.
 - **If saving fails,** for example because the disk is full, nothing is confirmed, shown or run until it works again.
@@ -1117,7 +1118,7 @@ The user works with the sessions on another device as if they were here: in the 
 
 If the laptop sleeps for 5 to 100 seconds, the first request after that takes 0.01 to 0.22 s, even if the network has forgotten the connection. Here, sleeping means that its process is stopped. While a long chat needs two minutes for a line with 64 kbit/s, a client on the server itself gets its answers after 2 ms, 2.5 ms at p95.
 
-Without a network in between, on a Windows PC and with release builds, connecting takes 15 ms, 23 ms at p95. A prompt is on its way to the model after 3 ms, 7 ms at p95. When a host starts again, it takes 0.55 s until its first answer is there, 0.83 s at p95. See `sepulkit-tests/tests/all/speed.rs`.
+Without a network in between, on a Windows PC and with release builds, connecting takes 15 ms, 23 ms at p95. A prompt is on its way to the model after 3 ms, 7 ms at p95, also if it's sent at the very moment when the last turn ends. The list says that a turn is over at the same time as the conversation. When a host starts again, it takes 0.55 s until its first answer is there, 0.83 s at p95. See `sepulkit-tests/tests/all/speed.rs`.
 
 **A phone in a pocket** can't follow everything, because each message wakes it up. So it has a second connection that only says what needs the user: a question of an agent, a failure, or an answer that nobody has seen yet.
 
