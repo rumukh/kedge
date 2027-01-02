@@ -103,8 +103,17 @@ impl Arguments {
                     | Command::Uninstall(_)
             )
         );
+        let is_everywhere = matches!(
+            arguments.command,
+            Some(Command::Find {
+                everywhere: true,
+                ..
+            })
+        );
         let problem = if arguments.on.is_some() && is_only_here {
             "Run this on the other device itself."
+        } else if arguments.on.is_some() && is_everywhere {
+            "`--everywhere` asks all devices, so leave out `--on`."
         } else if arguments.json && needs_person {
             "`--json` is for scripts, and this command needs a person."
         } else if allows_all && !has_place_for_that {
@@ -166,6 +175,7 @@ Look up how something was done or decided before. This finds it in all sessions 
 those of GitHub Copilot:
   sepulkit find 'release notes'     lists where somebody has said both words in the same prompt or
                                     answer, with the command that shows more there
+  sepulkit find --everywhere 'release notes'   also looks on the other devices of the user
 
 Get back what a command has deleted or replaced. If it says that Sepulkit has saved something, you can
 have that for 14 days, also in later sessions:
@@ -335,6 +345,10 @@ pub enum Command {
         limit: usize,
         #[arg(long = "in", value_name = "SESSION", help = session_help!("Show all places in this one. "))]
         within: Option<String>,
+        /// Look on this device and on all others that you can work with from here. `sepulkit devices` lists
+        /// them.
+        #[arg(short, long, conflicts_with = "within")]
+        everywhere: bool,
     },
     /// List what else is in an imported session: the chats of its sub-agents, and what you've left
     /// behind by going back to an earlier prompt. `sepulkit show --agent` shows one of them.
@@ -1391,6 +1405,7 @@ mod tests {
                 "image",
                 "said",
                 "said",
+                "find",
                 "find",
                 "saved",
                 "saved",

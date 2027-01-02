@@ -46,8 +46,15 @@ fun ShareScreen(
     val search = rememberTextFieldState()
     LaunchedEffect(phone) {
         snapshotFlow {
-                val words = search.text.toString().trim()
-                Order.List(words, MOST, isArchive = false, openRuns = emptyList(), open = emptyList())
+                Order.List(
+                    search.text.toString().trim(),
+                    MOST,
+                    isArchive = false,
+                    openRuns = emptyList(),
+                    open = emptyList(),
+                    hasMentions = false,
+                    full = emptyList(),
+                )
             }
             .collect(phone::order)
     }

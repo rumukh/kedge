@@ -494,7 +494,16 @@ mod tests {
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut child, 0x0800_0000);
         let mut child = child.spawn().unwrap();
-        let origin = Origin::of(child.id());
+        // On Linux, `spawn` can be done a moment before the new program has its variables.
+        let end = SystemTime::now() + Duration::from_secs(10);
+        let origin = loop {
+            let origin = Origin::of(child.id());
+            let has_it = |it: &Origin| it.variable(crate::CALL_MARK).is_some();
+            if origin.as_ref().is_some_and(has_it) || SystemTime::now() > end {
+                break origin;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
         child.kill().unwrap();
         child.wait().unwrap();
 

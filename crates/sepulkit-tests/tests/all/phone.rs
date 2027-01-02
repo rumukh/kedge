@@ -24,7 +24,7 @@ use sepulkit_mobile::{
     },
     parts::Node,
     phone::{Phone, Start},
-    rows::{Content, Row},
+    rows::{Content, Row, looks},
 };
 use sepulkit_tests::{
     REAL_TOOLS,
@@ -36,7 +36,9 @@ use uuid::Uuid;
 
 use crate::{
     allow_all::{allow, as_agent, risky},
+    copilot::Copilot,
     extensions::{ext, publish, start_on},
+    imports::{ONLY_WHEN_OPENED, ask_an_agent, new_log, talk_of},
     pair::{self, Line, Weather},
     remote::{self, fine},
     rig::{Follower, PATIENCE, Rig, Talk, text, wait_until},
@@ -432,6 +434,7 @@ impl App {
         self.order(Order::Open {
             session: self.key(talk),
             folder: None,
+            chat: None,
         });
         self.until("the conversation", |screen| {
             let talk = screen.talks.get(&talk.session)?;
@@ -1284,6 +1287,7 @@ async fn nothing_comes_back_to_a_phone_that_was_locked_out() {
     app.order(Order::Open {
         session: app.key(&talk),
         folder: None,
+        chat: None,
     });
     app.until("the way out of there", |screen| {
         (screen.forgotten == 1).then_some(())
@@ -1447,6 +1451,7 @@ async fn what_was_left_without_a_connection_isnt_followed() {
         app.order(Order::Open {
             session: session.clone(),
             folder: None,
+            chat: None,
         });
         app.order(Order::Close { session });
     }
@@ -1534,6 +1539,8 @@ async fn only_what_was_on_the_screen_counts_as_seen() {
         most: 1,
         is_archive: false,
         open_runs: Vec::new(),
+        has_mentions: false,
+        full: Vec::new(),
         open: Vec::new(),
     });
     line.set(Weather::Fine);
@@ -1898,6 +1905,7 @@ async fn what_counts_for_all_sessions_counts_on_the_phone() {
     app.order(Order::Open {
         session,
         folder: Some(folder),
+        chat: None,
     });
     let note = app.until("the question whether it's trusted", |screen| {
         let about = &screen.talks.get(&new.session)?.about;
@@ -2533,6 +2541,7 @@ async fn a_prompt_without_a_connection_arrives_once() {
     app.order(Order::Open {
         session: app.key(&talk),
         folder: None,
+        chat: None,
     });
     app.until("the prompts after a restart", |screen| {
         let talk = screen.talks.get(&talk.session)?;
@@ -2649,6 +2658,7 @@ async fn a_later_version_finds_everything_that_an_earlier_one_has_saved() {
         app.order(Order::Open {
             session: app.key(&cache),
             folder: None,
+            chat: None,
         });
         let picture = app.until("the draft with its picture", |screen| {
             let talk = screen.talks.get(&cache.session)?;
@@ -2684,6 +2694,7 @@ async fn a_later_version_finds_everything_that_an_earlier_one_has_saved() {
         app.order(Order::Open {
             session: app.key(&log),
             folder: None,
+            chat: None,
         });
         app.until("the draft behind it", |screen| {
             let talk = screen.talks.get(&log.session)?;
@@ -2730,6 +2741,7 @@ async fn a_computer_can_be_paired_again() {
                 app.order(Order::Open {
                     session: session.clone(),
                     folder: None,
+                    chat: None,
                 });
                 app.order(Order::Close { session });
             }
@@ -2796,6 +2808,7 @@ async fn a_session_can_start_on_the_phone() {
     app.order(Order::Open {
         session: session.clone(),
         folder: Some(folder),
+        chat: None,
     });
     app.until("the question whether it's trusted", |screen| {
         let about = &screen.talks.get(&talk.session)?.about;
@@ -2897,6 +2910,7 @@ async fn a_new_session_without_a_connection_starts_once() {
     let open = Order::Open {
         session: session.clone(),
         folder: Some(folder),
+        chat: None,
     };
     app.order(open.clone());
     app.order(Order::Write {
@@ -2989,6 +3003,7 @@ async fn a_new_session_can_be_thrown_away() {
     app.order(Order::Open {
         session: session.clone(),
         folder: Some(folder),
+        chat: None,
     });
     app.order(Order::Send {
         session: session.clone(),
@@ -3168,6 +3183,8 @@ async fn the_list_can_be_tidied_up_from_the_phone() {
         most: 50,
         is_archive,
         open_runs: Vec::new(),
+        has_mentions: false,
+        full: Vec::new(),
         open: Vec::new(),
     };
     app.order(archive(true));
@@ -3227,6 +3244,8 @@ async fn the_runs_of_an_automation_are_one_row_on_the_phone() {
             most: 50,
             is_archive,
             open_runs: runs.iter().map(|runs| runs.key.clone()).collect(),
+            has_mentions: false,
+            full: Vec::new(),
             open: Vec::new(),
         });
     };
@@ -3868,4 +3887,227 @@ async fn commands_of_extensions_work_on_the_phone() {
     let unknown = prompt("/kit.gone", &[say("I don't know that.")]);
     app.send(&talk, &unknown, When::Now);
     app.wait_for_words(&talk, "I don't know that.");
+}
+
+impl App {
+    /// The user pairs another computer with their phone.
+    async fn pair_with(&mut self, server: &Rig, line: &Line, rights: Rights) {
+        self.screen.pairing = None;
+        self.order(Order::Pair {
+            address: line.address.to_string(),
+            code: show_code(server, rights).await,
+        });
+        let count = self.screen.hosts.len() + 1;
+        self.until("another computer", |screen| {
+            let there = screen.hosts.iter();
+            let there = there.filter(|host| host.connection == Connection::There);
+            (there.count() == count).then_some(())
+        });
+    }
+
+    fn look_for(&self, words: &str) {
+        self.order(Order::List {
+            open: Vec::new(),
+            search: words.into(),
+            most: 50,
+            is_archive: false,
+            open_runs: Vec::new(),
+            has_mentions: true,
+            full: Vec::new(),
+        });
+    }
+
+    /// Waits until the list has these: the titles of sessions, and the title of each part of what was said
+    /// with what's in there.
+    fn until_found(&mut self, titles: &[&str], expected: &[(&str, &[&str])]) {
+        self.until(&format!("{titles:?} {expected:?}"), |screen| {
+            let list = &screen.list;
+            let found = list.sessions.iter().map(|session| &*session.title);
+            let is_it = |(part, (title, texts)): (&message::Mentions, &(&str, &[&str]))| {
+                let found = part.all.iter().map(|it| it.text.text.as_str());
+                part.title == *title && found.eq(texts.iter().copied())
+            };
+            let mut parts = list.mentions.iter().zip(expected);
+            let is_right = list.mentions.len() == expected.len() && parts.all(is_it);
+            (found.eq(titles.iter().copied()) && is_right).then_some(())
+        });
+    }
+
+    /// Taps on what somebody has said.
+    fn go_to(&mut self, part: usize, number: usize) -> message::Mention {
+        let found = self.screen.list.mentions[part].all[number].clone();
+        let session = found.session.clone();
+        self.order(Order::GoTo {
+            session: session.clone(),
+            spot: found.spot.clone(),
+        });
+        self.order(Order::Open {
+            session,
+            folder: None,
+            chat: found.spot.chat.clone(),
+        });
+        found
+    }
+
+    /// Waits until the conversation is at the place of something that was found. Returns what's there, and what's
+    /// marked in it.
+    fn until_found_in(&mut self, session: &str) -> (String, Vec<String>) {
+        self.until("the place", |screen| {
+            let talk = screen.talks.get(session)?;
+            let place = talk.place.filter(|place| place.is_found)?;
+            let row = talk.rows.iter().find(|row| row.id == place.row)?;
+            let (Content::Prompt { text, .. } | Content::Text { text, .. }) = &row.content else {
+                panic!("{row:?}");
+            };
+            let (styles, _) = text.styles.as_chunks::<3>();
+            let marks = styles.iter().filter(|[.., look]| *look == looks::FOUND);
+            let units: Vec<u16> = text.text.encode_utf16().collect();
+            let marks = marks.map(|[start, end, _]| {
+                String::from_utf16(&units[*start as usize..*end as usize]).unwrap()
+            });
+            Some((text.text.clone(), marks.collect()))
+        })
+    }
+}
+
+/// The user looks for something that was said, and doesn't know on which computer.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_said_is_found_on_all_computers() {
+    let (one, line) = server().await;
+    let (two, second_line) = server().await;
+    let mut there = one.client().await;
+    let long = there.new_session(&one).await;
+    there.ask(&long, "Oysters").await;
+    there.ask(&long, "🎉 Where's the pearl?").await;
+    // More than the phone gets at first, and more than comes at once after that.
+    for number in 0..40 {
+        there.ask(&long, &format!("Go on with {number}")).await;
+    }
+    let titled = there.new_session(&one).await;
+    there.ask(&titled, "Sell the pearl").await;
+    let mut there = two.client().await;
+    let other = there.new_session(&two).await;
+    there.ask(&other, "Clams").await;
+    // Only the model can read this. Otherwise, the user would have said it, too.
+    let answer = prompt("Open them", &[say("One has a pearl.")]);
+    let answer = answer.replace("pearl", "\\u0070earl");
+    there.ask(&other, &answer).await;
+
+    let mut app = App::paired(&one, &line, Rights::Full).await;
+    app.pair_with(&two, &second_line, Rights::ViewOnly).await;
+    app.look_for("pearl");
+    let prompts = ("In your prompts", &["🎉 Where's the pearl?"][..]);
+    app.until_found(
+        &["Sell the pearl"],
+        &[prompts, ("In answers", &["One has a pearl."])],
+    );
+    let names: Vec<_> = app
+        .screen
+        .hosts
+        .iter()
+        .map(|host| host.name.clone())
+        .collect();
+    let places = app.screen.list.mentions.iter().map(|part| &part.all[0]);
+    let places: Vec<_> = places.map(|it| (&*it.title, it.place.clone())).collect();
+    assert_eq!(
+        places,
+        [("Oysters", names[0].clone()), ("Clams", names[1].clone())]
+    );
+    assert_eq!(app.screen.list.gaps, [""; 0]);
+
+    // It's far above what the conversation shows at first.
+    let found = app.go_to(0, 0);
+    assert_eq!((&found.session, &found.spot.chat), (&app.key(&long), &None));
+    let (text, marks) = app.until_found_in(&long.session);
+    assert!(text.starts_with("🎉 Where's the pearl?"), "{text}");
+    assert_eq!(marks, ["pearl"]);
+    app.go_to(1, 0);
+    let (text, marks) = app.until_found_in(&other.session);
+    assert_eq!(
+        (&*text, &marks[..]),
+        ("One has a pearl.", &["pearl".to_owned()][..])
+    );
+
+    // One of them doesn't answer, and nobody waits for it. What it has comes below the rest.
+    second_line.set(Weather::Gone);
+    app.look_for("the pearl");
+    app.until_found(&["Sell the pearl"], &[prompts]);
+    let gap = format!("Still looking on {}…", names[1]);
+    app.until("a word about it", |screen| {
+        (screen.list.gaps == [gap.as_str()]).then_some(())
+    });
+    // Each word can be a part of a longer one.
+    app.look_for("one pearl");
+    app.until_found(&[], &[]);
+    second_line.set(Weather::Fine);
+    app.until_found(&[], &[("In answers", &["One has a pearl."])]);
+    app.until("everything", |screen| {
+        screen.list.gaps.is_empty().then_some(())
+    });
+
+    // The phone still knows the titles of one that's away, but not what was said there.
+    line.set(Weather::Gone);
+    line.forget();
+    app.until("that it's away", |screen| {
+        (screen.hosts[0].connection != Connection::There).then_some(())
+    });
+    app.look_for("pearl");
+    app.until_found(
+        &["Sell the pearl"],
+        &[("In answers", &["One has a pearl."])],
+    );
+    let gap = format!(
+        "What was said on {} is missing, because there's no connection to it.",
+        names[0]
+    );
+    app.until("whose words are missing", |screen| {
+        (screen.list.gaps == [gap.as_str()]).then_some(())
+    });
+    line.set(Weather::Fine);
+    app.until_found(
+        &["Sell the pearl"],
+        &[prompts, ("In answers", &["One has a pearl."])],
+    );
+    app.look_for("");
+    app.until("the usual list", |screen| {
+        let list = &screen.list;
+        (list.mentions.is_empty() && list.gaps.is_empty() && list.sessions.len() == 3).then_some(())
+    });
+    app.until_it_rests("nobody looks for anything");
+}
+
+/// Nobody has opened this session before, so it also gets imported for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_sub_agent_has_said_can_be_read_on_the_phone() {
+    let copilot = Copilot::new();
+    let server = Rig::with_copilot(copilot.home());
+    let line = pair::only_way_to(&server, json!({ ONLY_WHEN_OPENED: false })).await;
+    let mut log = new_log(&copilot, &server, 1);
+    ask_an_agent(&mut log);
+    let talk = talk_of(&log);
+    server.start_host();
+
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    app.look_for("I'll look");
+    let said = "Sub-agent: I'll look.";
+    app.until_found(&[], &[("In answers", &[said])]);
+    app.go_to(0, 0);
+    let (text, marks) = app.until_found_in(&talk.session);
+    assert_eq!(text, "I'll look.");
+    assert_eq!(marks, ["I'll", "look"]);
+    let branch = |screen: &Screen| screen.talks[&talk.session].about.branch.clone();
+    app.until("what it is", |screen| {
+        (branch(screen)? == "A sub-agent has done this: The one who looks").then_some(())
+    });
+
+    // From there, it goes to the conversation that it belongs to, and back to the same place.
+    app.open(&talk);
+    app.wait_for_words(&talk, "They see.");
+    app.until("the conversation with the agent", |screen| {
+        branch(screen).is_none().then_some(())
+    });
+    assert!(!app.words(&talk).contains("I'll look."));
+    app.go_to(0, 0);
+    app.until("the sub-agent again", |screen| branch(screen));
+    assert_eq!(app.screen.problems, [""; 0]);
 }

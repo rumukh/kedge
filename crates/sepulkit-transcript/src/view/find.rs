@@ -23,8 +23,8 @@ use super::Transcript;
 use crate::{
     contents::Read,
     document::{Content, Key, Position, Row},
-    find::{Found, Hit, Index, Query, Search},
-    select::{Place, Selected, Selection, Unit, length, texts},
+    find::{Found, Hit, Index, Query, Search, share_above},
+    select::{Place, Selected, Selection, Unit, texts},
     want::Want,
 };
 
@@ -728,19 +728,4 @@ impl Transcript {
             });
         }
     }
-}
-
-/// About how much of a row is above a place in its text, from 0 to 1.
-pub(super) fn share_above(content: &Content, at: usize) -> f32 {
-    let share = |part: usize, all: usize| part as f32 / all.max(1) as f32;
-    // Lines of code usually have the same height.
-    if let [(_, text)] = &texts(content)[..] {
-        let ends = |text: &str| text.bytes().filter(|byte| *byte == b'\n').count();
-        let text = text.text();
-        let all = ends(text);
-        if all > 0 {
-            return share(ends(text.get(..at).unwrap_or(text)), all + 1);
-        }
-    }
-    share(at, length(content)).min(1.0)
 }

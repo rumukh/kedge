@@ -27,8 +27,9 @@ use std::{
 };
 
 use ahp_types::{
+    common::Uri,
     errors::ahp_error_codes::{NOT_FOUND, SESSION_NOT_FOUND},
-    state::{ChatState, ModelSelection, PendingMessageKind},
+    state::{ChatOrigin, ChatState, ModelSelection, PendingMessageKind},
 };
 use jiff::Timestamp;
 use sepulkit_desktop::{
@@ -37,10 +38,12 @@ use sepulkit_desktop::{
     key::{HostId, SessionKey},
     link::{Connector, Engine, Update},
     memory::Notebook,
+    mentions::Mentions,
     message as prompts,
     note::Note,
     notice::{self, Notice as Hurdle},
     outbox::{self, Destination, Ended, NewSession, Outcome},
+    sessions::Wish,
     store::{self, Start as NewStart, State, Store},
     waiting::{usual, waits_for},
     words,
@@ -57,7 +60,8 @@ use sepulkit_link::{
         reach::Way,
     },
 };
-use sepulkit_transcript::want::Want;
+use sepulkit_text::find::Words;
+use sepulkit_transcript::{document::Mention, want::Want};
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -75,7 +79,7 @@ use self::{
 use crate::{
     desk::{Desk, files_in},
     list::{self, Wanted},
-    message::{self, Alerts, AllowsAll, Connection, Notice, Order, Pairing, Scope, Show},
+    message::{self, Alerts, AllowsAll, Connection, Notice, Order, Pairing, Scope, Show, Spot},
     pace::Pace,
     panel::Panel,
     talk::{Talk, Trouble},
@@ -92,6 +96,13 @@ const KEPT: usize = 3;
 
 const HOSTS_PAUSE: Duration = Duration::from_millis(100);
 const LIST_PAUSE: Duration = Duration::from_millis(250);
+
+/// The same while the user looks for something, because then they wait for it.
+const SEARCH_PAUSE: Duration = Duration::from_millis(80);
+
+/// So many conversations with the same words are enough for a phone. Each answer has to get here, often over a
+/// mobile network.
+const MOST_MENTIONS: u32 = 50;
 
 /// A prompt goes out after this, even if it isn't on the disk yet. If that's full, waiting doesn't
 /// help.
@@ -171,6 +182,8 @@ impl Phone {
             locked_out: HashSet::new(),
             panels: Vec::new(),
             wanted: Wanted::default(),
+            mentions: Mentions::default(),
+            going_to: None,
             notices: HashMap::new(),
             hosts_news: Pace::new(HOSTS_PAUSE),
             list_news: Pace::new(LIST_PAUSE),
@@ -283,6 +296,10 @@ struct Core {
     /// The panels that were open lately. The last one comes first.
     panels: Vec<Panel>,
     wanted: Wanted,
+    /// What was said about what the user looks for.
+    mentions: Mentions,
+    /// A place that the user wants to see as soon as they open this conversation.
+    going_to: Option<(SessionKey, Spot)>,
     /// The notifications that are there, as Kotlin knows them.
     notices: HashMap<SessionKey, Notice>,
     hosts_news: Pace,
@@ -374,6 +391,7 @@ impl Core {
 
     /// Shows everything that's new and due. Returns when something is due the next time.
     fn show_news(&mut self, now: Instant) -> Option<Instant> {
+        let next_answer = self.search(now);
         if self.hosts_news.take(now) {
             let hosts = self.hosts.iter().map(|host| {
                 let is_locked_out = self.locked_out.contains(&host.id);
@@ -394,7 +412,8 @@ impl Core {
             let desks = self.desks.iter();
             let desks = desks.filter(|desk| !self.locked_out.contains(&desk.session.host));
             let desks: Vec<&Desk> = desks.collect();
-            let list = list::arrange(&self.hosts, &desks, &self.wanted, &old, now);
+            let (wanted, mentions) = (&self.wanted, &self.mentions);
+            let list = list::arrange(&self.hosts, &desks, wanted, mentions, &old, now);
             if self.told_list.as_ref() != Some(&list) {
                 self.told_list = Some(list.clone());
                 self.tell(Show::List { list });
@@ -406,6 +425,7 @@ impl Core {
         let mut due = [&self.hosts_news, &self.list_news, &self.state_news]
             .iter()
             .filter_map(|news| news.due(now))
+            .chain(next_answer)
             .min();
         for index in 0..self.talks.len() {
             let next = self.show_talk(index, now);
@@ -413,6 +433,29 @@ impl Core {
         }
         let next = self.show_panels(now);
         [due, next].into_iter().flatten().min()
+    }
+
+    /// Asks all devices that are there what was said about what the user looks for. Returns when to look at it
+    /// again, if nothing happens until then.
+    fn search(&mut self, now: Instant) -> Option<Instant> {
+        if !self.is_visible {
+            return None;
+        }
+        let step = self.mentions.step(self.hosts.iter(), now);
+        for (host, text) in step.questions {
+            let Some(link) = self.host(&host).map(|host| host.link.clone()) else {
+                continue;
+            };
+            let asked = text.clone();
+            let work = async move { link.find_text(&asked, MOST_MENTIONS).await };
+            self.spawn(work, move |core, found| {
+                core.mentions.take(&host, &text, found, Instant::now());
+            });
+        }
+        if step.has_news {
+            self.list_news.note();
+        }
+        step.due
     }
 
     fn show_talk(&mut self, index: usize, now: Instant) -> Option<Instant> {
@@ -518,13 +561,24 @@ impl Core {
                 most,
                 is_archive,
                 open_runs,
+                has_mentions,
+                full,
                 open,
             } => {
+                let text = if has_mentions { &*search } else { "" };
+                // Kotlin knows which parts the user wants to see all of.
+                self.mentions.look_for(text, &mut Wish::default());
+                let is_searching = !search.trim().is_empty();
+                self.list_news.set_pause(match is_searching {
+                    true => SEARCH_PAUSE,
+                    false => LIST_PAUSE,
+                });
                 self.wanted = Wanted {
                     search,
                     most,
                     is_archive,
                     open_runs,
+                    full,
                     open: open.into_iter().collect(),
                 };
                 self.list_news.note();
@@ -535,12 +589,18 @@ impl Core {
                 folder,
                 session,
             } => self.work_in(host, &folder, session),
-            Order::Open { session, folder } => {
+            Order::Open {
+                session,
+                folder,
+                chat,
+            } => {
                 if let Some(folder) = folder {
                     self.start_again(&session, folder);
                 }
-                self.open(session);
+                let chat = chat.unwrap_or_else(|| session.chat());
+                self.open(session, chat);
             }
+            Order::GoTo { session, spot } => self.going_to = Some((session, spot)),
             Order::Close { session } => {
                 if let Some(talk) = self.talk(&session) {
                     talk.is_open = false;
@@ -1051,16 +1111,24 @@ impl Core {
 
     // Conversations.
 
-    fn open(&mut self, session: SessionKey) {
+    fn open(&mut self, session: SessionKey, chat: Uri) {
         if self.locked_out.contains(&session.host) {
             // Android has brought somebody back to where they were before that.
             return self.tell(Show::Forgotten { host: session.host });
         }
+        self.leave_other_chat(&session, &chat);
+        let spot = self.going_to.take().filter(|(to, _)| *to == session);
+        let mention = spot.and_then(|(_, spot)| {
+            Some(Mention {
+                words: Words::new(&spot.words)?,
+                turn: spot.turn,
+                part: spot.part,
+            })
+        });
         let index = self.talks.iter().position(|talk| talk.key == session);
         let talk = match index {
             Some(index) => self.talks.remove(index),
             None => {
-                let chat = session.chat();
                 let place = self.state.place_in(&session, &chat);
                 Talk::new(session.clone(), chat, place)
             }
@@ -1077,11 +1145,14 @@ impl Core {
         talk.told = None;
         talk.about.note();
         talk.show_from_start();
+        if let Some(mention) = mention {
+            talk.go_to(mention);
+        }
         self.tell_draft(&session);
         self.tell_attached(&session, None);
         self.follow_extensions(&session.host);
         self.follow(&session);
-        if index.is_none() {
+        if index.is_none() && self.talks[0].is_main() {
             self.remember(&session);
         }
         self.has_seen();
@@ -1089,6 +1160,19 @@ impl Core {
             self.tell(Show::NoticeOver { session });
         }
         self.tidy_up();
+    }
+
+    /// Only one chat of a session is here at a time, and now it's this one.
+    fn leave_other_chat(&mut self, session: &SessionKey, chat: &str) {
+        let is_other = |talk: &Talk| talk.key == *session && talk.chat != chat;
+        let Some(other) = self.talks.iter().position(is_other) else {
+            return;
+        };
+        self.keep(session);
+        let other = self.talks.remove(other);
+        if let Some(host) = self.host_mut(&session.host) {
+            host.close(&other.chat);
+        }
     }
 
     /// Says what the user was writing there the last time.
@@ -1137,17 +1221,21 @@ impl Core {
         set_around(talk, host);
         let (link, chat) = (host.link.clone(), talk.chat.clone());
         let channel = session.session.clone();
-        let session = session.clone();
+        let (session, wanted) = (session.clone(), chat.clone());
         let work = async move {
             link.subscribe(&channel, None).await?;
             link.subscribe(&chat, Some(TURNS)).await
         };
         self.spawn(work, move |core, done: Result<(), Failure>| {
-            let Some(talk) = core.talk(&session) else {
+            let talk = core.talk(&session);
+            let is_open = talk.is_some();
+            let Some(talk) = talk.filter(|talk| talk.chat == wanted) else {
                 // It was let go in the meantime. Without a connection, that can take long.
                 if let Some(host) = core.host_mut(&session.host) {
-                    host.close(&session.chat());
-                    host.close(&session.session);
+                    host.close(&wanted);
+                    if !is_open {
+                        host.close(&session.session);
+                    }
                 }
                 return;
             };
@@ -1484,7 +1572,8 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 fn set_around(talk: &mut Talk, host: &Host) {
     let models = host.models.iter();
     let models = models.map(|model| (model.id.clone(), model.name.clone()));
-    let (is_view_only, offers_all) = (!host.can_change(), host.can_allow_all());
+    let is_view_only = !host.can_change() || !talk.is_main();
+    let offers_all = host.can_allow_all();
     talk.set_around(host.place(), is_view_only, offers_all, models.collect());
     talk.set_scope(start::scope(host, &talk.key.session));
 }
@@ -1584,6 +1673,23 @@ fn about(
     let title = title.or_else(|| Some(&talk.told.as_ref()?.title));
     let folder = entry.and_then(|entry| entry.folder.as_ref());
     let project = entry.map(|entry| entry.project.name.clone());
+    if !talk.is_main() {
+        // Everything else is about the agent.
+        return message::Talk {
+            title: title.cloned().unwrap_or_default(),
+            project: project.filter(|name| !name.is_empty()),
+            place: host.place().unwrap_or_default().to_owned(),
+            folder: folder.map(|folder| host.paths.show(folder)),
+            branch: Some(describe_branch(chat)),
+            is_archived: entry.is_some_and(|entry| entry.is_archived),
+            is_there: host.is_there(now),
+            only_watched: host.only_watched(),
+            trouble,
+            is_gone,
+            is_coming: !talk.is_there(),
+            ..message::Talk::default()
+        };
+    }
     let turn = chat.and_then(|chat| Some(chat.active_turn.as_ref()?.id.clone()));
     let can_change = host.can_change();
     // This one can be different from all others, so before it's there, nobody knows.
@@ -1607,6 +1713,7 @@ fn about(
         allows_all,
         scope: start::scope(host, session),
         is_new: false,
+        branch: None,
         is_archived: entry.is_some_and(|entry| entry.is_archived),
         has_below: host.sessions.has_below(session),
         model: choice.map(|choice| describe(choice, host)),
@@ -1625,6 +1732,18 @@ fn about(
         notes: notes.collect(),
         background: background::show(&extra, chat, talk),
         waiting: waiting(chat, &extra, desk),
+    }
+}
+
+/// What the user sees there instead of the conversation with the agent.
+fn describe_branch(chat: Option<&ChatState>) -> String {
+    let title = chat.map(|chat| &*chat.title).unwrap_or_default();
+    match chat.and_then(|chat| chat.origin.as_ref()) {
+        Some(ChatOrigin::Fork { .. }) => {
+            "This is from before you went back to an earlier prompt.".into()
+        }
+        Some(ChatOrigin::Tool { .. }) => format!("A sub-agent has done this: {title}"),
+        _ => "This isn't your conversation with the agent.".into(),
     }
 }
 
