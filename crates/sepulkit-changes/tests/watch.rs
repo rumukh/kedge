@@ -886,6 +886,40 @@ fn a_call_doesnt_wait_for_whoever_looks() {
     assert_eq!(line, "1 file changed +3 −1 · no check seen");
 }
 
+/// The next host looks at the files itself. So nobody begins to do that any more when a host ends, and it has time for what
+/// the next one has to know.
+#[test]
+fn a_host_that_ends_doesnt_wait_for_looks() {
+    let world = World::new(true);
+    // On a busy computer, it can take too long until a Git is gone.
+    let names = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"];
+    let knows_all = |name: &&'static str| {
+        let is_stuck = Arc::new(AtomicBool::new(false));
+        let theirs = is_stuck.clone();
+        let maybe_stuck: Git = Arc::new(move || match theirs.load(Ordering::Relaxed) {
+            true => stuck(),
+            false => git(),
+        });
+        let mut session = world.session_with(name, maybe_stuck);
+        let turn = session.turn(false);
+        session.write("main.rs", &format!("fn {name}() {{}}\n"));
+        is_stuck.store(true, Ordering::Relaxed);
+        session.watcher.finish(turn);
+        // This would look again, and wait for the next Git.
+        session.watcher.finish(turn);
+        thread::sleep(Duration::from_secs(1));
+        session.watcher.close();
+        (session.watcher, session.found) = world.watcher(name, Arc::new(git));
+        session.watcher.go_on(Left {
+            turn: Some(session.as_turn(turn, true)),
+            ..Left::default()
+        });
+        let (_, _, list) = session.finish(turn);
+        !list.contains("Sepulkit has ended in the middle of this")
+    };
+    assert!(names.iter().any(knows_all));
+}
+
 /// This is instead of Git, and never ends. It doesn't care what it's asked.
 fn stuck() -> process::Command {
     #[cfg(windows)]
