@@ -20,9 +20,10 @@ pub const ALL: &[Test] = &[
     ("a_key_only_goes_to_its_company", || {
         let companies = Companies::new(&[KEY, NEXT_KEY]);
         let rig = Rig::new();
-        rig.start_host_with(&[(COMPANIES, companies.address.as_str())]);
-        let log_all = ("SEPULKIT_LOG", OsStr::new("trace"));
-        let part = Part::start_with(&rig, "keys/enter", &[log_all]);
+        // Their logs get everything that anybody can ask for.
+        let (log, all) = ("SEPULKIT_LOG", "trace");
+        rig.start_host_with(&[(COMPANIES, companies.address.as_str()), (log, all)]);
+        let part = Part::start_with(&rig, "keys/enter", &[(log, OsStr::new(all))]);
         rig.wait_for_file("used");
         companies.refuse(KEY);
         rig.tell("refused");

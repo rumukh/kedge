@@ -28,6 +28,8 @@ use crate::{
         Companies, KEY, NEXT_KEY, OTHERS, ROUTER_KEY, assert_has_no_key, assert_no_file_has_a_key,
     },
     extensions,
+    pair::free_port,
+    raw::Web,
     rig::{Follower, Rig, calls, eventually, text, wait_until},
     sources::until_cost,
 };
@@ -43,8 +45,13 @@ fn start_with(companies: &Companies, more: &[(&str, &str)]) -> Rig {
     rig
 }
 
+/// The log gets everything that anybody can ask for, and not even that has a key.
 fn go_on_with(rig: &Rig, companies: &Companies, more: &[(&str, &str)]) {
-    rig.start_host_with(&[&[(COMPANIES, companies.address.as_str())], more].concat());
+    let own = [
+        (COMPANIES, companies.address.as_str()),
+        ("SEPULKIT_LOG", "trace"),
+    ];
+    rig.start_host_with(&[&own, more].concat());
 }
 
 /// Runs a command that reads a key.
@@ -448,6 +455,20 @@ async fn nobody_gets_a_key_back() {
         .await
         .unwrap();
     assert!(all.len() > 8);
+    assert_no_file_has_a_key(&rig.place.folder);
+}
+
+/// Programs that aren't from Sepulkit come this way. The library for it writes down each message that it traces.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_over_the_websocket_is_in_no_log() {
+    let companies = Companies::new(&[KEY]);
+    let (rig, port) = (Rig::new(), free_port());
+    rig.set(&json!({ "websocket_port": port }));
+    go_on_with(&rig, &companies, &[]);
+    let mut web = Web::connect(&rig, port).await;
+    let new = json!({ "channel": HOST, "source": "anthropic", "key": KEY });
+    web.request(ADD_SOURCE, new).await;
+    assert!(key_file(&rig).exists(), "{}", web.text());
     assert_no_file_has_a_key(&rig.place.folder);
 }
 

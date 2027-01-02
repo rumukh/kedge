@@ -17,7 +17,10 @@ use std::{
 };
 
 use sepulkit_contain::be_silent_if_ending;
-use tracing_subscriber::EnvFilter;
+use sepulkit_link::logs::is_discreet;
+use tracing_subscriber::{
+    EnvFilter, filter::filter_fn, layer::SubscriberExt as _, util::SubscriberInitExt as _,
+};
 
 /// In bytes. A full file is kept until the next one is full, too.
 const LARGEST: u64 = 10 * 1024 * 1024;
@@ -72,6 +75,8 @@ impl Log {
             .with_ansi(false)
             .with_target(false)
             .with_writer(move || writer.clone())
+            .finish()
+            .with(filter_fn(is_discreet))
             .try_init()
             .map_err(io::Error::other)?;
         let before = panic::take_hook();
