@@ -10,6 +10,7 @@ use std::{
 
 use ahp_types::state::{MessageAttachment, ResponsePart, Turn, TurnState};
 use sepulkit_link::{
+    changes::{Undid, Undo},
     client::Event,
     devices::Rights,
     extension,
@@ -49,6 +50,7 @@ pub const NO_KEYRING: &str = "This computer has no keyring for the token. Sepulk
                               as plain text, in a file that nobody but you can read.";
 
 pub const DONE: u8 = 0;
+pub const NOT_DONE: u8 = 1;
 pub const NEEDS_APPROVAL: u8 = 3;
 pub const FAILED: u8 = 4;
 pub const STOPPED: u8 = 5;
@@ -235,7 +237,40 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 }
             }
         }
-        Command::Changes { session, all, diff } => {
+        Command::Changes {
+            session,
+            undo,
+            redo,
+            sure,
+            ..
+        } if !undo.is_empty() || !redo.is_empty() => {
+            let own = work::own_talk(link).await?;
+            let talk = match (session, &own) {
+                (None, Some(own)) => own.clone(),
+                (session, _) => work::find_session(link, &session.unwrap_or_default()).await?,
+            };
+            let is_own = own.is_some_and(|own| own == talk);
+            if work::is_agent() && !is_own {
+                return Err(
+                    "That's the work of another agent. Only that one can take it back, or the user."
+                        .into(),
+                );
+            }
+            let call = work::own_call().filter(|_| is_own);
+            let puts_back = !redo.is_empty();
+            let wish = Undo {
+                channel: talk.session,
+                puts_back,
+                is_sure: sure,
+                call: call.map(|call| call.to_string()),
+                ..Undo::default()
+            };
+            let files = if puts_back { redo } else { undo };
+            return take_back(link, &wish, &files, json).await;
+        }
+        Command::Changes {
+            session, all, diff, ..
+        } => {
             let own = work::own_session().filter(|_| link.there().is_none());
             let (talk, call) = match (session, own) {
                 // Otherwise, everybody would wait for the end of this call.
@@ -731,6 +766,51 @@ async fn extension_command(
         | ExtensionCommand::Remove { .. } => {}
     }
     Ok(DONE)
+}
+
+/// Takes back what the agent has done in these files, one after the other, or puts it back again.
+async fn take_back(link: &mut Link, wish: &Undo, files: &[String], json: bool) -> Result<u8> {
+    let (mut all, mut code) = (Vec::new(), DONE);
+    for file in files {
+        let mut wish = changes::about(wish, file)?;
+        let mut done = changes::undo(link, &wish).await?;
+        if let Undid::Asks { text } = &done
+            && !json
+            && has_user()
+        {
+            screen::note(text);
+            if !confirm("Take it back all the same? y or n:").await? {
+                code = code.max(NOT_DONE);
+                continue;
+            }
+            wish.is_sure = true;
+            done = changes::undo(link, &wish).await?;
+        }
+        code = code.max(match &done {
+            Undid::Done { .. } => DONE,
+            Undid::Asks { .. } => NEEDS_APPROVAL,
+            Undid::Stopped { .. } => NOT_DONE,
+        });
+        if json {
+            all.push(json!({ "file": file, "result": done }));
+            continue;
+        }
+        match &done {
+            Undid::Done { text, .. } if wish.puts_back => line(text),
+            Undid::Done { text, .. } => line(&format!("{text} `--redo` puts it back.")),
+            Undid::Asks { text } if work::is_agent() => screen::note(&format!(
+                "{text} Only the user can say whether that's fine. With `--sure`, this asks them."
+            )),
+            Undid::Asks { text } => {
+                screen::note(&format!("{text} `--sure` takes it back all the same."))
+            }
+            Undid::Stopped { text, .. } => screen::note(text),
+        }
+    }
+    if json {
+        print_json(&all);
+    }
+    Ok(code)
 }
 
 /// Asks the user, if there's one. Otherwise it says how a script can say yes.

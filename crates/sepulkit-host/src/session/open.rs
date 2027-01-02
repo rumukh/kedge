@@ -52,6 +52,7 @@ use sepulkit_link::{
 };
 use sepulkit_store::{Care, Session, StoreError};
 use sepulkit_tools::{INTERNET, had_internet, knows_lock};
+use serde_json::Value;
 
 use super::{
     Answer, Job,
@@ -658,7 +659,7 @@ impl Open {
                 });
             }
             Action::Check(work) => {
-                let place = self.place(&work);
+                let place = self.place(work.request, work.state.clone());
                 if place.trusted {
                     self.trusted_calls.insert(work.call);
                 }
@@ -667,7 +668,7 @@ impl Open {
             Action::Run(work) => {
                 let call = work.call;
                 self.remember_yes(&work);
-                let place = self.place(&work);
+                let place = self.place(work.request, work.state.clone());
                 let was_trusted = self.trusted_calls.remove(&call);
                 let scratch = match self.scratch() {
                     // It was about to run when the user took the trust back.
@@ -735,7 +736,8 @@ impl Open {
         known.is_empty() || knows_lock(known)
     }
 
-    fn place(&self, work: &Work) -> Workplace {
+    /// `state` is the one of the tool.
+    pub fn place(&self, request: RequestId, state: Option<Value>) -> Workplace {
         let shell = self.agent.agent().tool_state("shell");
         let (host, is_trusted) = (&self.host, self.is_trusted());
         // Otherwise, it may have read something private before, where nobody was asked.
@@ -753,7 +755,7 @@ impl Open {
         };
         Workplace {
             session: self.id,
-            request: work.request,
+            request,
             folder: self.agent.info().folder.clone(),
             scratch: self.host.store.scratch_path(self.id),
             trusted: is_trusted,
@@ -764,7 +766,7 @@ impl Open {
             time_zone: self.marks.zone.clone(),
             work: self.agent.agent().work_of_turn().flatten(),
             trusted_folder: self.host.trusted_folder(&self.folder),
-            state: work.state.clone(),
+            state,
             shell_folder: shell.and_then(sepulkit_tools::shell_folder),
             temporary: sepulkit_tools::temporary_folder(shell),
         }
@@ -1300,7 +1302,7 @@ impl Open {
                     self.note_who_waits(message, extra, *work);
                 }
                 Event::TurnResumed { turn } => {
-                    self.watch_turn(*turn, now(), None, &serde_json::Value::Null);
+                    self.watch_turn(*turn, now(), None, &Value::Null);
                 }
                 Event::Summarising { .. } => self.has_old_instructions = true,
                 Event::ModelChosen(_) => has_new_model = true,

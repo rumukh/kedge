@@ -811,6 +811,14 @@ const GROUPS: &[Group] = &[
         rules: &[("sepulkit", "delete | rm")],
     },
     Group {
+        // Without that, `sepulkit` only says that it isn't certain who it was. And the host knows whether the user has
+        // agreed.
+        does: "can also take back what somebody else has written",
+        is_remote: false,
+        is_guess: false,
+        rules: &[("sepulkit", "changes --sure")],
+    },
+    Group {
         does: "deletes an extension with everything that it has saved",
         is_remote: false,
         is_guess: false,

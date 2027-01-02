@@ -4,6 +4,10 @@
 //! says the same for programs that don't know this. [`Changes`] is everything behind it. That can be long, so a client
 //! only reads it when somebody wants to see it: with AHP's `resourceRead`, from the address in [`Summary::list`].
 //!
+//! With [`Undo`], somebody takes back what an agent has done in a file, or puts it back again. Apart from the answer, no
+//! client hears of that by itself, because a turn that has ended never changes in AHP. But whoever reads the list again
+//! gets the new one, with the new [`Changes::summary`].
+//!
 //! The host makes all sentences, so everybody says the same. Names of files and programs in there are in `` ` ``.
 //!
 //! [`NoteExtra::Changes`]: crate::extension::NoteExtra::Changes
@@ -86,8 +90,8 @@ pub fn latest(session: &str, is_whole: bool, call: Option<&str>) -> Uri {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Changes {
-    /// It's only another one than in the turn if that one [was still looking](Summary::is_looking), or if this is about
-    /// the whole session.
+    /// It's only another one than in the turn if that one [was still looking](Summary::is_looking), if somebody has
+    /// [taken back](Undo) something since, or if this is about the whole session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<Summary>,
     /// What the agent has changed, or tried to change.
@@ -126,6 +130,35 @@ pub struct ChangedFile {
     /// What's different. If several have changed the file, each of them can have one of its own.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub differences: Vec<Difference>,
+    /// Somebody can [take back](Undo) what the agent has done in it. Whether that works depends on what has changed
+    /// since, and nobody knows that before.
+    #[serde(skip_serializing_if = "is_false")]
+    pub can_undo: bool,
+    /// What somebody has taken back in it and not put back again, the latest last.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub undone: Vec<Undone>,
+}
+
+/// What somebody has taken back in a file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Undone {
+    /// With this, it can be put back, see [`Undo::undone`].
+    pub id: String,
+    /// Empty if nobody can compare the file, or if the agent has gone on since with what it had been about. Then, this
+    /// isn't in any of its differences any more.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Part>,
+}
+
+/// A single change in a file, with the lines around it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Part {
+    /// In which one of the [differences](ChangedFile::differences) it is. The first one is 0.
+    pub difference: usize,
+    /// The line in there that starts with `@@`, where it begins.
+    pub head: String,
 }
 
 /// What's different in a file, in the usual form: with a line that starts with `@@` before each place.
@@ -141,6 +174,9 @@ pub struct Difference {
     pub diff: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<ContentRef>,
+    /// Somebody can take back each part of it. That's only missing if it isn't from the agent for certain.
+    #[serde(skip_serializing_if = "is_false")]
+    pub can_undo: bool,
 }
 
 /// A test, a lint or a build, as it has run the last time.
@@ -172,6 +208,75 @@ pub struct WholeSession {
     pub removed: u64,
     /// Where its [`Changes`] are, as JSON.
     pub list: Uri,
+}
+
+/// Takes back what the agent has done in a file, or puts it back again. What was there before its turn stays, and so does
+/// everything that others have changed meanwhile or since. If that isn't possible, nothing happens. The answer is an
+/// [`Undid`].
+///
+/// A client should only send this if it's connected right now: nobody wants it to happen hours later.
+pub const UNDO: &str = "x-sepulkit/undo";
+
+/// The parameters of [`UNDO`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Undo {
+    /// Of the session.
+    pub channel: Uri,
+    /// The turn that it's about. Without it, that's the last one in which the agent has changed this file, or the one in
+    /// which something was taken back there the last time. As long as the agent is still at work on it, only the agent
+    /// itself can do that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    /// As in the list.
+    pub file: String,
+    /// Only this part. Without it, it's everything in the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<Part>,
+    /// The same for somebody who has only read the list: the part with this line of the file, as the newest difference
+    /// counts them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+    /// Puts back what was taken back.
+    #[serde(skip_serializing_if = "is_false")]
+    pub puts_back: bool,
+    /// Which one of them it is, see [`Undone::id`]. Without it, that's the last one in this file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undone: Option<String>,
+    /// The answer was [`Undid::Asks`] before, and the user wants it all the same.
+    #[serde(skip_serializing_if = "is_false")]
+    pub is_sure: bool,
+    /// The call of the agent in this session that wants it. Then the agent knows it already, and nobody has to tell it.
+    /// But it can only be [sure](Self::is_sure) if the user has agreed to this call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
+}
+
+/// What has come of an [`Undo`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "outcome",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Undid {
+    Done {
+        /// Such as ``Took back one change in `lib.rs`.``
+        text: String,
+        /// The new [`Changes`] of that turn. It's missing if the turn is still running.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        list: Option<Uri>,
+    },
+    /// Nothing has happened yet. It isn't certain that all of it was the agent, so only somebody who has seen the
+    /// difference can decide that. If they want it, the same request has to come once more with [`Undo::is_sure`].
+    Asks { text: String },
+    /// Nothing has happened, and this says why.
+    Stopped {
+        text: String,
+        /// The first and the last line that are in the way, as the file is now. They're counted from 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lines: Option<[u64; 2]>,
+    },
 }
 
 impl Changes {

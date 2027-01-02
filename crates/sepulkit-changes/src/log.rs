@@ -22,7 +22,7 @@ use serde_json::value::RawValue;
 
 use crate::{
     look::{Learned, Look},
-    rules::{Blind, Command, Edit},
+    rules::{Blind, Command, Edit, Undone},
     state::{Hash, State},
 };
 
@@ -45,6 +45,8 @@ pub enum Entry {
     OtherEdit(Edit),
     /// Like one of this agent, it can come more than once.
     OtherCommand(Command),
+    /// Something of this turn was taken back, or put back again. What that has done to the file is an edit, too.
+    Undone(Undone),
     /// Since then, the times of files say nothing any more.
     ClockWasSetBack,
     /// There's Git by now, and this is the top of its project.
@@ -78,6 +80,7 @@ impl Entry {
             }
             Self::Edits { edits, .. } => edits.iter_mut().flat_map(of_edit).collect(),
             Self::OtherEdit(edit) => of_edit(edit).into(),
+            Self::Undone(undone) => vec![&mut undone.at],
             Self::Look(look, _) => vec![&mut look.begun, &mut look.ended],
             Self::Opened { at, since, .. } => vec![at, since],
             Self::Closed(at) => vec![at],

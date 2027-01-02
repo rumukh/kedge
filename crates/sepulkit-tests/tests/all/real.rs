@@ -149,14 +149,18 @@ fn answer(stream: &mut TcpStream, kind: &str, text: &str) {
     stream.write_all((head + text).as_bytes()).unwrap();
 }
 
-/// The step of the last prompt's script that's next.
-fn next_step(request: &Value) -> Step {
-    let messages = request["messages"].as_array().unwrap();
-    let text = |message: &Value| match &message["content"] {
+/// What's in a message of a request.
+fn text(message: &Value) -> String {
+    match &message["content"] {
         Value::String(text) => text.clone(),
         Value::Array(parts) => parts.iter().filter_map(|it| it["text"].as_str()).collect(),
         _ => String::new(),
-    };
+    }
+}
+
+/// The step of the last prompt's script that's next.
+fn next_step(request: &Value) -> Step {
+    let messages = request["messages"].as_array().unwrap();
     let is_prompt = |it: &Value| it["role"] == "user" && !text(it).starts_with("<note");
     let at = messages.iter().rposition(is_prompt).unwrap();
     let replies = messages[at..].iter().filter(|it| it["role"] == "assistant");
@@ -325,6 +329,19 @@ impl Real {
             parts => parts[0]["text"].as_str().unwrap().to_owned(),
         });
         results.collect()
+    }
+
+    /// The notes from Sepulkit that are in the last request, without what all of them say.
+    pub fn notes(&self) -> Vec<String> {
+        let requests = self.requests.lock().unwrap().clone();
+        let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+        let said = messages.iter().filter(|it| it["role"] == "user").map(text);
+        let notes = said.filter_map(|said| {
+            let said = said.strip_prefix("<note from=\"Sepulkit\">\n")?;
+            let (_, note) = said.strip_suffix("\n</note>")?.split_once("\n\n")?;
+            Some(note.to_owned())
+        });
+        notes.collect()
     }
 }
 
