@@ -233,7 +233,7 @@ impl Open {
         let id = info.id;
         let mut marks = Marks::of(info);
         let source = Source::of(info);
-        // It's from an older version, or the host has died right after creating it.
+        // It's from an older version.
         let is_chat = host.chats.find(&info.folder).is_some();
         let has_no_project = marks.project.is_none() && source.is_none() && !is_chat;
         if has_no_project {

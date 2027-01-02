@@ -1,6 +1,6 @@
 //! The store on a real disk.
 
-use std::{fs, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, fs, path::Path, sync::Arc, time::Duration};
 
 use sepulkit_core::{
     agent::{
@@ -678,6 +678,26 @@ fn what_the_list_hasnt_heard_of_is_found_at_the_next_start() {
     drop(reopen(&store, 1));
     assert_eq!(store.list().unwrap()[0].info.extra["read"], true);
     assert!(store.unfinished().unwrap().is_empty());
+}
+
+/// Nothing else has to be saved after that, and if a power cut undoes what the list knows, the session is still there.
+#[test]
+fn a_new_session_is_complete_at_once() {
+    let folder = temporary_folder();
+    drop(open(folder.path()));
+    let list = folder.path().join("index.db");
+    let before = fs::read(&list).unwrap();
+    let store = open(folder.path());
+    let extra = BTreeMap::from([("name".to_owned(), json!("my-task"))]);
+    let session = store.create_with(new_session(1), setup(), NOW, extra.clone());
+    drop(session.unwrap());
+    assert_eq!(store.list().unwrap()[0].info.extra, extra);
+    drop(store);
+
+    fs::write(&list, before).unwrap();
+    let store = open(folder.path());
+    let listed = store.list().unwrap();
+    assert_eq!((listed.len(), &listed[0].info.extra), (1, &extra));
 }
 
 /// The host has to find them without opening every session, also if it died right after they came.

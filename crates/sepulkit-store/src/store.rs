@@ -1,7 +1,7 @@
 //! The folder with all sessions.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     sync::{
@@ -18,6 +18,7 @@ use sepulkit_core::{
     id::{ExecutionId, SessionId},
     time::Timestamp,
 };
+use serde_json::Value;
 
 use crate::{
     Care, Listed, NewSession, Reader, Session, SessionInfo, StoreError,
@@ -123,6 +124,17 @@ impl Store {
         setup: Setup,
         now: Timestamp,
     ) -> Result<Session, StoreError> {
+        self.create_with(new, setup, now, BTreeMap::new())
+    }
+
+    /// The same with the [host's own values](SessionInfo::extra). It has them from the beginning, whatever happens.
+    pub fn create_with(
+        &self,
+        new: NewSession,
+        setup: Setup,
+        now: Timestamp,
+        extra: BTreeMap<String, Value>,
+    ) -> Result<Session, StoreError> {
         let ticket = self.reserve(new.id)?;
         let path = self.path(new.id);
         if path.exists() {
@@ -140,9 +152,10 @@ impl Store {
             changed: now,
             status: Status::Idle,
             grants: Vec::new(),
-            extra: Default::default(),
+            extra,
         };
-        self.index().mark(new.id, Care::Sync)?;
+        // If a power cut undoes this, the next start finds the file all the same.
+        self.index().mark(new.id, Care::Quick)?;
         let (agent, step) = Agent::new(new.id, new.model, setup, self.seed(), now);
         let file = SessionFile::create(&path, &info, &step.records, self.0.safety)?;
         sync_folder(&self.0.folder.join("sessions"))?;

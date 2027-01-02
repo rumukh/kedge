@@ -940,21 +940,14 @@ async fn a_session_that_crashes_is_opened_again() {
     assert_eq!(client.chat(&talk).turns.len(), 2);
 }
 
+/// The host dies right after it has said yes, and the client can't know whether that has worked.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_new_session_gets_its_name_after_all() {
+async fn a_new_session_keeps_its_name() {
     let rig = Rig::with_host();
     let mut client = rig.client().await;
     let talk = Talk::named("my-task");
     client.create(&talk, &rig.project()).await.unwrap();
     rig.kill_host();
-    // As if the host had died between the session and its name.
-    let files = fs::read_dir(rig.place.folder.join("sessions")).unwrap();
-    let mut files = files.map(|file| file.unwrap().path());
-    let file = files.find(|it| it.extension().is_some_and(|it| it == "db"));
-    let file = rusqlite::Connection::open(file.unwrap()).unwrap();
-    let removed = file.execute("DELETE FROM info WHERE key = 'extra:host'", ());
-    assert_eq!(removed.unwrap(), 1);
-    drop(file);
     rig.start_host();
 
     let again = client.create(&talk, &rig.project()).await;
