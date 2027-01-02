@@ -60,7 +60,7 @@ pub fn reply(parts: Vec<AssistantPart>) -> Arc<Message> {
     reply_of("gone", parts)
 }
 
-fn reply_of(model: &str, parts: Vec<AssistantPart>) -> Arc<Message> {
+pub fn reply_of(model: &str, parts: Vec<AssistantPart>) -> Arc<Message> {
     Arc::new(Message::Assistant(AssistantMessage {
         model: model.into(),
         parts,

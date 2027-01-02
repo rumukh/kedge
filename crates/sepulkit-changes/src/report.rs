@@ -1,8 +1,9 @@
 //! What came of a turn, as it's saved with the session.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use sepulkit_core::id::PromptId;
+use sepulkit_tools::Hidden;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -25,15 +26,27 @@ pub struct Report {
 
 impl Report {
     /// This takes some time if many files have changed.
-    pub fn of(span: &Span) -> Self {
+    ///
+    /// The lines around a change can have a key of the user, and all of this is saved and shown. So nobody sees what's
+    /// `hidden`. Those who compare the files do, or they'd miss that a key has changed.
+    pub fn of(span: &Span, hidden: &Hidden) -> Self {
         let (folder, top) = (&span.begun.folder, span.begun.base());
+        let mut evidence = span.evidence();
+        let pieces = evidence.files.values_mut().flatten();
+        for difference in pieces.flat_map(|piece| &mut piece.differences) {
+            if let Some(text) = &mut difference.text
+                && let Cow::Owned(without) = hidden.hide(text)
+            {
+                *text = without.into();
+            }
+        }
         Self {
             top: name_of(top, top).into(),
             folder: match folder == top {
                 true => String::new(),
                 false => name_of(folder, top).into(),
             },
-            evidence: span.evidence(),
+            evidence,
         }
     }
 

@@ -16,6 +16,7 @@ use std::{
 };
 
 use sepulkit_core::{id::PromptId, time::Timestamp};
+use sepulkit_tools::Hidden;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -124,8 +125,15 @@ struct Text {
     size: usize,
 }
 
+/// Where it is, and what mustn't be in there.
+#[derive(Clone, Debug, Default)]
+pub struct Place {
+    pub path: PathBuf,
+    pub hidden: Hidden,
+}
+
 pub struct Log {
-    path: PathBuf,
+    place: Place,
     file: File,
     /// What's in there already.
     texts: HashSet<Hash>,
@@ -134,13 +142,14 @@ pub struct Log {
 
 impl Log {
     /// Starts a new one. What was there before is gone.
-    pub fn new(path: &Path) -> io::Result<Self> {
+    pub fn new(place: &Place) -> io::Result<Self> {
+        let path = &place.path;
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder)?;
         }
         drop(File::create(path)?);
         Ok(Self {
-            path: path.into(),
+            place: place.clone(),
             file: OpenOptions::new().append(true).open(path)?,
             texts: HashSet::new(),
             size: 0,
@@ -148,7 +157,8 @@ impl Log {
     }
 
     /// Goes on with one. Returns what's in there, and whether the end is missing.
-    pub fn open(path: &Path) -> io::Result<(Self, Vec<Entry>, bool)> {
+    pub fn open(place: &Place) -> io::Result<(Self, Vec<Entry>, bool)> {
+        let path = &place.path;
         let bytes = fs::read(path)?;
         let Read {
             entries,
@@ -160,7 +170,7 @@ impl Log {
         file.set_len(size as u64)?;
         drop(file);
         let log = Self {
-            path: path.into(),
+            place: place.clone(),
             file: OpenOptions::new().append(true).open(path)?,
             texts: texts.into_keys().collect(),
             size: size as u64,
@@ -175,7 +185,12 @@ impl Log {
                 continue;
             };
             let is_small = self.size + ((all.len() + text.len()) as u64) < LARGEST;
-            if is_small && self.texts.insert(hash.clone()) {
+            if !is_small || self.texts.contains(hash) {
+                continue;
+            }
+            // With a key, it's like a file that's too large: after a restart, nobody knows any more what was in there.
+            if !self.place.hidden.is_in(&**text) {
+                self.texts.insert(hash.clone());
                 let about = Text {
                     text: hash.clone(),
                     size: text.len(),
@@ -199,8 +214,8 @@ impl Log {
         self.file.sync_data()
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn place(&self) -> &Place {
+        &self.place
     }
 }
 

@@ -8,23 +8,25 @@ use std::{
 };
 
 use async_trait::async_trait;
-use sepulkit_core::{agent::Limits, model::ModelErrorKind};
+use sepulkit_core::{agent::Limits, blob::Blobs, model::ModelErrorKind};
+use sepulkit_extensions::{KEY_FILES, SECRET_FILES};
 use sepulkit_instructions::UserFolders;
 use sepulkit_link::{
-    place::{CHANGES, CHATS, DATA, Own, PROGRAMS, Place, STRANGERS},
+    place::{CHANGES, CHATS, DATA, Own, PRICES, PROGRAMS, Place, STRANGERS},
+    sources::KeyPage,
     web::{Found, FoundPage},
 };
 use sepulkit_models::{
-    Provider,
+    ANTHROPIC, Company, Key, Keyed, KeyedOptions, OPENROUTER, Provider,
     copilot::{self, Copilot, DeviceCode, Options, SignInSource},
 };
 use sepulkit_store::Store;
 use sepulkit_supervisor::run::own_folder;
-use sepulkit_tools::Tools;
+use sepulkit_tools::{Hidden, Tools};
 
 use crate::{
-    Account, FORGET, KEEP_CONTENT, LINGER, LOOK_AT_CLOCK, OVERTIME, PATIENCE, Parts, Programs,
-    SILENCE, Search, SignedIn, User, settings::for_strangers, start,
+    Account, FORGET, KEEP_CONTENT, LINGER, LOOK_AT_CLOCK, OVERTIME, Offer, PATIENCE, Parts,
+    Programs, SILENCE, Search, SignedIn, User, settings::for_strangers, start,
 };
 
 pub fn main() -> ExitCode {
@@ -33,10 +35,10 @@ pub fn main() -> ExitCode {
 
 /// Whatever else is broken, an agent can repair it if it can run commands and change files.
 fn check(_: &Place) -> Result<(), String> {
-    Tools::with_programs(Vec::new(), &own_programs(), None, None)?.try_out()
+    Tools::with_programs(Vec::new(), &own_programs(), None, None, Hidden::default())?.try_out()
 }
 
-fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
+fn parts(place: &Place, store: &Store, hidden: &Hidden) -> Result<Parts, String> {
     let mut options = Options::new(place.folder.join("copilot"));
     options.runtime = env::var_os("SEPULKIT_COPILOT_RUNTIME").map(Into::into);
     let copilot = Copilot::with_options(options);
@@ -48,7 +50,9 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     let user_folders = UserFolders::of_current_user(place.folder.clone());
     let own_settings = protected(user_folders.files());
     let (saved, strangers) = (Some(place.saved()), Some(for_strangers(place)));
-    let tools = Tools::with_programs(own_settings, &own_programs(), saved, strangers)?;
+    let hides = hidden.clone();
+    let tools = Tools::with_programs(own_settings, &own_programs(), saved, strangers, hides)?;
+    tools.guard_keys(key_files(place));
     // Before any session opens. The store is open, so there's no other host.
     for note in tools.finish_changes(place.folder.join(CHANGES)) {
         tracing::warn!("the last host died while it changed files: {note}");
@@ -62,6 +66,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         look_at_clock: LOOK_AT_CLOCK,
         models: Arc::new(models.map_err(|error| error.message)?),
         sources: Vec::new(),
+        offers: offers(place, &store.blobs(), None),
         account: Arc::new(CopilotAccount(copilot)),
         search: Arc::new(CopilotSearch(search.map_err(|error| error.message)?)),
         first_use: FIRST_USE,
@@ -88,6 +93,45 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         overtime: OVERTIME,
         keep_content: KEEP_CONTENT,
     })
+}
+
+/// Whose models the user can have with a key. Tests have a server of their own, which gets everything.
+pub fn offers(place: &Place, blobs: &Arc<dyn Blobs>, server: Option<&str>) -> Vec<Offer> {
+    let offer = |(company, about): (&'static Company, &str)| {
+        let (prices, blobs) = (place.folder.join(PRICES), blobs.clone());
+        let server = server.map(ToOwned::to_owned);
+        Offer {
+            id: company.id.into(),
+            name: company.name.into(),
+            about: about.into(),
+            keys: KeyPage {
+                address: company.keys.into(),
+                advice: company.advice.into(),
+            },
+            server: server.clone().unwrap_or_else(|| company.address.into()),
+            open: Box::new(move |key| {
+                let options = KeyedOptions {
+                    prices: prices.clone(),
+                    server: server.clone(),
+                };
+                let models = Keyed::new(company, Key::new(key, company)?, options);
+                let models = models.and_then(|access| Provider::new(access, blobs.clone()));
+                Ok(Arc::new(models.map_err(|error| error.message)?))
+            }),
+        }
+    };
+    [
+        (&ANTHROPIC, "Claude"),
+        (&OPENROUTER, "nearly all models, from many companies"),
+    ]
+    .map(offer)
+    .into()
+}
+
+/// The files with keys and passwords of the user. No agent reads one of them without a question.
+pub fn key_files(place: &Place) -> Vec<PathBuf> {
+    let names = [SECRET_FILES, KEY_FILES].into_iter().flatten();
+    names.map(|name| place.folder.join(name)).collect()
 }
 
 /// Everything in the folder, except the logs and where agents may write.
@@ -207,8 +251,6 @@ impl copilot::SignIn for Person<'_> {
 mod tests {
     use std::{fs, time::Duration};
 
-    use sepulkit_extensions::SECRET_FILES;
-
     use super::*;
 
     /// Otherwise an extension that may read the home folder could read what's new in a database.
@@ -227,7 +269,7 @@ mod tests {
         for database in ["extensions.db-wal", "index.db-wal", "said.db-wal"] {
             assert!(files.contains(&folder.path().join(database)), "{database}");
         }
-        for name in SECRET_FILES {
+        for name in [SECRET_FILES, KEY_FILES].into_iter().flatten() {
             assert!(own.contains(&folder.path().join(name)), "{name}");
         }
     }

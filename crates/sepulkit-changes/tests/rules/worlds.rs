@@ -10,7 +10,7 @@ use std::{
 use sepulkit_changes::{
     back::sections,
     clock::Clock,
-    log::Begun,
+    log::{Begun, Place},
     look::{BLUR, Commit, Look, Name, Observer, OnDisk, Project, Status, Times, Written},
     rules::{
         Blind, Check, Command, Difference, Edit, Evidence, Known, Piece, Seen, Spot, Undone, Who,
@@ -33,6 +33,12 @@ use crate::{
 mod undo;
 use undo::{list, touches};
 
+fn log_in(folder: &TempDir) -> Place {
+    Place {
+        path: folder.path().join("log"),
+        ..Place::default()
+    }
+}
 /// SplitMix64. The same seed always gives the same world.
 pub struct Dice(u64);
 
@@ -142,7 +148,7 @@ impl<W: World> Random<W> {
     /// `crashes`: Sepulkit ends now and then, and not always in an orderly way.
     pub fn new(seed: u64, world: W, crashes: bool) -> Self {
         let remembered = crashes.then(|| TempDir::new().unwrap());
-        let log = remembered.as_ref().map(|folder| folder.path().join("log"));
+        let log = remembered.as_ref().map(log_in);
         let begun = Begun {
             turn: PromptId::new(),
             at: world.now(),
@@ -159,7 +165,7 @@ impl<W: World> Random<W> {
             dice: Dice::new(seed),
             log: Vec::new(),
             seen: Seen::default(),
-            span: Span::new(begun, Observer::default(), Vec::new(), log.as_deref()),
+            span: Span::new(begun, Observer::default(), Vec::new(), log.as_ref()),
             remembered,
             safe: 0,
             restarts: 0,
@@ -216,7 +222,8 @@ impl<W: World> Random<W> {
         let Some(folder) = self.remembered.as_ref().filter(|_| self.dice.chance(8)) else {
             return;
         };
-        let log = folder.path().join("log");
+        let place = log_in(folder);
+        let log = &place.path;
         if !log.exists() {
             return;
         }
@@ -227,16 +234,16 @@ impl<W: World> Random<W> {
         }
         if kind == 2 {
             // The power was cut, and the last entries never got to the disk. At the end, there can be half of one.
-            let bytes = fs::read(&log).unwrap();
+            let bytes = fs::read(log).unwrap();
             let first = bytes.iter().position(|byte| *byte == b'\n').unwrap() + 1;
             let most = bytes.len() - first.max(self.safe);
             let some = bytes.len() - self.dice.below(3_000).min(most);
-            fs::write(&log, &bytes[..some]).unwrap();
+            fs::write(log, &bytes[..some]).unwrap();
         }
         self.wait();
         let now = self.now();
-        self.span = Span::restore(&log, &|_| false, now).unwrap();
-        self.safe = fs::metadata(&log).unwrap().len() as usize;
+        self.span = Span::restore(&place, &|_| false, now).unwrap();
+        self.safe = fs::metadata(&place.path).unwrap().len() as usize;
         self.restarts += 1;
     }
 

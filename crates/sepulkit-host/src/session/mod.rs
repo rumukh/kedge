@@ -130,7 +130,12 @@ pub enum Job {
         zone: Option<Arc<str>>,
         answer: Answer,
     },
-    UseModel(ModelSelection, Reply),
+    /// See [`USE_MODEL`](extension::USE_MODEL).
+    UseModel {
+        model: ModelSelection,
+        by_agent: bool,
+        reply: Reply,
+    },
     /// From now on, the agent works in this folder. See [`Open::move_to`].
     MoveTo(Option<PathBuf>, Reply),
     /// See [`Open::allow_all`].
@@ -170,23 +175,16 @@ pub enum Job {
     /// Others work for what the user has said here. That's no reason to import a session.
     HearOfOthers(OfOthers),
     /// The user has done something in an extension that sends this.
-    Prompt {
-        prompt: Prompt,
-        answer: Answer,
-    },
+    Prompt { prompt: Prompt, answer: Answer },
     /// From an automation.
     Run(Box<RunJob>),
     /// An automation wants to know this, or this call of the agent that sets one up.
     About(Option<ExecutionId>, oneshot::Sender<Result<About, Fault>>),
     /// An automation goes on in this session from now on.
-    Keep {
-        repeats: bool,
-    },
+    Keep { repeats: bool },
     /// The next run of the automation has begun that had made this session. Or this one had only said why it can't
     /// begin, and that `is_outdated`.
-    TidyUp {
-        is_outdated: bool,
-    },
+    TidyUp { is_outdated: bool },
     /// The automation doesn't know anything of this session any more, and there was nothing to report.
     /// The text is the name of the session.
     Forget(String),
@@ -258,9 +256,7 @@ pub enum Job {
         answer: mpsc::Sender<bool>,
     },
     /// The agent may have something left to do. Counts how often that didn't work.
-    GoOn {
-        failures: u32,
-    },
+    GoOn { failures: u32 },
     /// The host ends. The agent goes on when it starts again.
     Stop,
 }
@@ -283,7 +279,7 @@ impl Job {
             Self::By(_, job) => job.needs_session(),
             Self::Subscribe { .. }
             | Self::Act { .. }
-            | Self::UseModel(..)
+            | Self::UseModel { .. }
             | Self::MoveTo(..)
             | Self::AllowAll { .. }
             | Self::AddFile(..)
@@ -395,8 +391,7 @@ struct Create {
     client: Option<(SessionActiveClient, ConnectionId)>,
     /// Empty if the first prompt says what it's about.
     title: String,
-    /// `None` means the one that was chosen last.
-    model: Option<ModelChoice>,
+    model: Which,
     run: Option<RunOf>,
     /// See [`Marks::zone`].
     zone: Option<String>,
@@ -411,6 +406,17 @@ struct Create {
     may_lack_folder: bool,
 }
 
+/// The model for a new session.
+#[derive(Default)]
+enum Which {
+    /// The one that the user has chosen last.
+    #[default]
+    Last,
+    /// The one that they've chosen last from this source, see [`Host::usual_model_of`]. `None` is Copilot.
+    LastOf(Option<String>),
+    This(ModelChoice),
+}
+
 impl Create {
     fn new(name: String, folder: Option<PathBuf>) -> Self {
         Self {
@@ -418,7 +424,7 @@ impl Create {
             folder,
             client: None,
             title: String::new(),
-            model: None,
+            model: Which::default(),
             run: None,
             zone: None,
             started_by: None,
@@ -704,15 +710,16 @@ impl Actor {
                 from,
                 reply,
             } => {
-                let (started_by, chain) = from.map(|it| (it.starter, it.chain)).unzip();
-                let session = started_by.as_ref().and_then(|it| it.session.as_deref());
-                let created = self.create(Create {
+                let mut new = Create {
                     client,
-                    like: self.host.like_in(session, by),
-                    started_by,
-                    chain,
                     ..Create::new(name, folder)
-                });
+                };
+                if let Some(from) = from {
+                    new.like = self.host.like_in(from.starter.session.as_deref(), by);
+                    new.model = Which::LastOf(from.source);
+                    (new.started_by, new.chain) = (Some(from.starter), Some(from.chain));
+                }
+                let created = self.create(new);
                 reply.send(created.map(|()| Value::Null));
             }
             Job::Delete {
@@ -753,9 +760,13 @@ impl Actor {
                 };
                 self.answer(answer, done);
             }
-            Job::UseModel(model, reply) => {
+            Job::UseModel {
+                model,
+                by_agent,
+                reply,
+            } => {
                 let done = match self.open() {
-                    Ok(open) => open.use_model(&model),
+                    Ok(open) => open.use_model(&model, by_agent),
                     Err(fault) => Err(fault.into()),
                 };
                 self.answer(Answer::Reply(reply), done);
@@ -1096,7 +1107,11 @@ impl Actor {
             return Err(Fault::internal("The host is about to end."));
         }
         // For the first list of models, that can take long.
-        let model = model.map_or_else(|| host.default_model(), Ok)?;
+        let model = match model {
+            Which::Last => host.default_model()?,
+            Which::LastOf(source) => host.usual_model_of(source.as_deref())?,
+            Which::This(model) => model,
+        };
         let chat = match &folder {
             None => Some(host.new_chat_folder()?),
             Some(_) => None,

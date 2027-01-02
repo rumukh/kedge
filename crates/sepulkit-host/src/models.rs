@@ -92,7 +92,7 @@ pub fn agent<'a>(
     }
 }
 
-fn show(info: &ModelInfo, long_context: Option<bool>) -> SessionModelInfo {
+pub fn show(info: &ModelInfo, long_context: Option<bool>) -> SessionModelInfo {
     let mut settings = HashMap::new();
     if !info.efforts.is_empty() {
         let about = "How hard the model thinks before it answers.";

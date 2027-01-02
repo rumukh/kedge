@@ -216,7 +216,11 @@ impl Link {
     /// sessions.
     pub async fn use_model(&self, channel: &str, model: ModelSelection) -> Done {
         let channel = channel.to_owned();
-        let params = UseModel { channel, model };
+        let params = UseModel {
+            channel,
+            model,
+            by_agent: false,
+        };
         let done = self.request::<Value>(extension::USE_MODEL, params).await;
         done.map(drop)
     }

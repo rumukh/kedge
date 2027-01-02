@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Command, Interpreter, LANGUAGE, OwnPrograms, Shell, Trouble, Went, meaning, output};
 use crate::{
-    Automations, KnownAutomations,
+    Automations, Hidden, KnownAutomations,
     access::FireOnDrop,
     process::{End, Limit, Stop, Watch},
 };
@@ -26,6 +26,7 @@ pub struct Commands {
     interpreter: Arc<Interpreter>,
     own_programs: OwnPrograms,
     automations: KnownAutomations,
+    hidden: Hidden,
 }
 
 impl Commands {
@@ -34,6 +35,7 @@ impl Commands {
             interpreter: shell.interpreter.clone(),
             own_programs: shell.own_programs.clone(),
             automations: shell.automations.clone(),
+            hidden: shell.ongoing.hidden().clone(),
         }
     }
 
@@ -52,7 +54,7 @@ impl Commands {
         program
     }
 
-    /// Runs a command and returns all that it has printed, without colours and the like. The error
+    /// Runs a command and returns all that it has printed, without colours, keys of the user and the like. The error
     /// says why that's worth nothing: it has ended with an error, it has printed far too much, or it
     /// hasn't come to an end.
     pub async fn run(
@@ -121,7 +123,7 @@ impl Commands {
             stays: None,
         };
         let ran = self.interpreter.run(&command, watch, &|| {});
-        let printed = output::plain(&bytes);
+        let printed = self.hidden.hide(&output::plain(&bytes)).into_owned();
         if is_too_long {
             let most = LARGEST / 1024;
             return Err(format!("It printed more than {most} KB."));

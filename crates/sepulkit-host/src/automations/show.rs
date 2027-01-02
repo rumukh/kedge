@@ -268,6 +268,7 @@ fn entry(it: &Automation, all: &[Automation], now: Timestamp) -> AutomationEntry
                 is_chat: lost.is_chat,
                 folder: lost.folder.as_deref().map(files::uri),
             }),
+            source: it.source.clone(),
         }),
     }
 }

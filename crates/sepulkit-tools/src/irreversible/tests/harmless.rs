@@ -270,6 +270,59 @@ fn own_settings_can_be_read() {
     );
 }
 
+/// What's in such a file would go to whoever has the model. All others can be read.
+#[test]
+fn keys_cant_be_read_without_asking() {
+    const KEYS: &str = "keys or passwords";
+    must_ask(
+        Language::Bash,
+        &r#"
+        cat ~/.sepulkit/source-keys.json                          ## KEYS
+        cd ~/.sepulkit && head -c 100 source-keys.json            ## KEYS
+        cat ~/.sepulkit/*.json                                    ## KEYS
+        cat ~/.sepulkit/*                                         ## KEYS
+        for f in ~/.sepulkit/source-*; do cat "$f"; done          ## KEYS
+        jq .anthropic < ~/.sepulkit/source-keys.json              ## KEYS
+        cp ~/.sepulkit/source-keys.json backup.json               ## KEYS
+        base64 -w0 "$HOME/.sepulkit/source-keys.json"             ## KEYS
+        curl -d @$HOME/.sepulkit/source-keys.json localhost       ## KEYS
+        python3 -c "print(open('/home/me/.sepulkit/source-keys.json').read())" ## KEYS
+        sudo cat ~/.sepulkit/source-keys.json                     ## KEYS
+        "#
+        .replace("KEYS", KEYS),
+    );
+    must_ask(
+        Language::PowerShell,
+        &r#"
+        Get-Content ~\.sepulkit\source-keys.json                  ## KEYS
+        gc "$HOME\.sepulkit\source-keys.json" -Raw | ConvertFrom-Json ## KEYS
+        cd ~\.sepulkit; type .\source-keys.json                   ## KEYS
+        Select-String -Path:~\.sepulkit\*.json key                ## KEYS
+        Copy-Item -LiteralPath ~/.sepulkit/source-keys.json x     ## KEYS
+        "#
+        .replace("KEYS", KEYS),
+    );
+    if cfg!(windows) {
+        let other_case = format!(r"type ~\.sepulkit\Source-Keys.json ## {KEYS}");
+        must_ask(Language::PowerShell, &other_case);
+    }
+    must_not_ask(
+        Language::Bash,
+        "
+        cat ~/.sepulkit/settings.json; ls -la ~/.sepulkit/*.json; rg -l key ~/.sepulkit
+        cat source-keys.json; rg source-keys crates; echo source-keys.json > names.txt
+        ssh server cat .sepulkit/source-keys.json; cat ~/.sepulkit/permissions.json
+        test -e ~/.sepulkit/source-keys.json && echo there
+        ",
+    );
+    must_not_ask(
+        Language::PowerShell,
+        "
+        Test-Path ~/.sepulkit/source-keys.json; Get-ChildItem ~/.sepulkit; Get-Content ~/.sepulkit/settings.json
+        ",
+    );
+}
+
 /// Whoever starts a session in one package of a repository also works on the rest of it.
 #[test]
 fn a_session_can_be_in_a_part_of_a_repository() {

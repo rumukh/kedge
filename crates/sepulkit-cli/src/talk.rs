@@ -777,7 +777,7 @@ impl Chatting {
                     work::use_model(link, Some(talk), rest).await?;
                 }
                 let current = work::current_model(link, Some(talk));
-                let models = work::describe_models(link, current.as_ref());
+                let models = work::describe_models(link, link.models(), current.as_ref());
                 let is_shown = |it: &&String| rest.is_empty() || it.starts_with('*');
                 self.note_all(models.iter().filter(is_shown).map(String::as_str));
             }

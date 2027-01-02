@@ -13,14 +13,16 @@ use std::{
 
 use sepulkit_tests::{
     Flavour, REAL_TOOLS,
-    script::{Step, call, prompt, say},
+    script::{COMPANIES, Step, call, prompt, say},
 };
 use serde_json::{Value, json};
 
 use crate::{
     cli::{fine, json, new_session, sepulkit},
+    companies::Companies,
+    keys::{HIDDEN, KEY, add, assert_has_no_key, assert_no_file_has_a_key},
     real::Real,
-    rig::{Rig, wait_until},
+    rig::{Rig, Talk, wait_until},
 };
 
 /// A command that says where it runs.
@@ -396,6 +398,84 @@ async fn a_command_stays_locked_in_when_the_version_changes() {
     assert!(output.contains("[hidden by Sepulkit]"), "{output}");
     assert!(!output.contains(value), "{output}");
     forget_for_user(name);
+}
+
+/// Nobody in there can read the file with keys, whatever the user has agreed to. And if a key is somewhere else, it's
+/// hidden like [everywhere](crate::keys), also while the next version takes over.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "makes locks, see above"]
+async fn nobody_in_a_lock_gets_or_shows_a_key_of_the_user() {
+    let companies = Companies::new(&[KEY]);
+    let variables = [(COMPANIES, companies.address.as_str())];
+    let lock = json!({ "lock": true });
+    let Some(world) = World::of(Rig::supervised(), &lock, &variables) else {
+        return;
+    };
+    let rig = &world.0;
+    add(rig, "anthropic", KEY);
+    let session = new_session(rig);
+    let talk = Talk::named(&session);
+    let mut client = rig.client().await;
+    client.until("the host", |it| it.mirror.host.clone()).await;
+    client.open(&talk, None).await;
+
+    let keys = rig.place.folder.join("source-keys.json");
+    let look = format!("Get-Content -LiteralPath '{}'; 'looked'", keys.display());
+    let is_closed = || {
+        let said = world.says(&session, &look);
+        assert!(
+            said.contains("looked") && !said.contains("anthropic"),
+            "{said}"
+        );
+    };
+    is_closed();
+    world.asks(&session, online(), ONLINE);
+    assert!(world.answer(&session, true).contains(LOCKED));
+    is_closed();
+    world.asks(&session, outside(), "leave the lock");
+    assert!(world.answer(&session, true).contains(FREE));
+    is_closed();
+    // That's the lock: it's there, and a yes for this very command opens it. Windows has encrypted what's in it.
+    let outside = json!({ "command": look, "outside": "I want to see it" });
+    let asked = world.call(&session, outside).unwrap_err();
+    assert!(asked.contains("keys or passwords"), "{asked}");
+    let said = world.answer(&session, true);
+    assert!(said.contains("anthropic"), "{said}");
+    assert_has_no_key("the file with keys", &said);
+
+    rig.file(".env", &format!("ANTHROPIC_API_KEY={KEY}\n"));
+    let said = world.says(
+        &session,
+        "Get-Content .env; $env:COPY = Get-Content .env; 'looked'",
+    );
+    assert!(
+        said.contains(HIDDEN) && said.contains("`COPY` has a key of the user"),
+        "{said}"
+    );
+    let said = world.says(&session, "\"copy: $env:COPY.\"");
+    assert!(said.contains("copy: ."), "{said}");
+    let again = "while ($true) { Get-Content .env; Add-Content beats.txt x; Start-Sleep -Milliseconds 300 }";
+    let again = json!({ "command": again, "background": "server" });
+    world.call(&session, again).unwrap();
+    world.goes_on();
+    rig.add_version("second", Flavour::Good);
+    let id = client.want("second", None).await;
+    assert_eq!(client.end(id).await.problem, None);
+    client.settles("second").await;
+    world.goes_on();
+    let running = fine(rig, &["running"]);
+    fine(rig, &["running", "--stop", "all"]);
+    let (_, output) = running.split_once("Its output: ").unwrap();
+    let output = fs::read_to_string(output.trim()).unwrap();
+    assert!(output.matches(HIDDEN).count() > 4, "{output}");
+    assert_has_no_key("its output", &output);
+
+    let events = format!("{:?}", client.events);
+    assert!(events.contains(HIDDEN));
+    assert_has_no_key("an event", &events);
+    let shown = fine(rig, &["show", &session, "--json"]);
+    assert_has_no_key("the session", &shown);
+    assert_no_file_has_a_key(&rig.place.folder);
 }
 
 /// Neither the programs in there nor what Windows keeps for them, whether the host crashes or just ends.

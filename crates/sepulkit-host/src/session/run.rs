@@ -34,7 +34,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    Actor, Create, Ending,
+    Actor, Create, Ending, Which,
     allow_all::SetUpIn,
     carry_out::Trouble,
     open::Open,
@@ -112,6 +112,8 @@ pub struct NewSession {
     pub title: String,
     pub folder: Option<PathBuf>,
     pub model: Option<ModelSelection>,
+    /// See [`Automation::source`](crate::automations::Automation::source).
+    pub source: Option<String>,
     pub automation: String,
     pub run: Uuid,
     pub set_up_in: SetUpIn,
@@ -186,6 +188,8 @@ pub struct About {
     pub by: Option<GrantId>,
     /// Nobody is asked before its calls.
     pub allows_all: bool,
+    /// The ID of its model.
+    pub model: String,
 }
 
 impl Actor {
@@ -279,9 +283,9 @@ impl Actor {
             let model = new.model.as_ref();
             let model = model.map(|model| self.host.choose_model(model, None));
             let model = match model.transpose() {
-                Ok(model) => model,
+                Ok(model) => model.map_or(Which::LastOf(new.source), Which::This),
                 // The session says so. If somebody lets it go on there all the same, that's with another one.
-                Err(_) if prompt.missing.is_some() => None,
+                Err(_) if prompt.missing.is_some() => Which::Last,
                 Err(fault) => return vec![refused(&fault)],
             };
             let created = self.create(Create {
@@ -395,6 +399,7 @@ impl Open {
             zone: self.marks.zone.clone(),
             by: self.right_of_agent(call),
             allows_all: self.allowed.is_some(),
+            model: self.agent.agent().model().model.clone(),
         }
     }
 

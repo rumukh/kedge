@@ -313,7 +313,7 @@ fn model(api: Api, id: &str, efforts: &[Option<&str>]) -> Model {
             accepts_audio: false,
             price_step: None,
             cache_minutes: None,
-            cache_minutes_from_start: None,
+            cache_minutes_from_start: Some(12 * 60),
             cache_renews: false,
             short_cache_minutes: None,
             new_effort_price: None,
@@ -321,6 +321,7 @@ fn model(api: Api, id: &str, efforts: &[Option<&str>]) -> Model {
         },
         name_there: id.into(),
         origin: None,
+        company: None,
         endpoint: Endpoint::new(api, "http://localhost", [], vec![]).unwrap(),
         system_role: "developer",
         adaptive_thinking: true,
@@ -361,6 +362,7 @@ impl Sent {
             files: &Files::default(),
             strict: false,
             plain: false,
+            cant_drop: false,
         });
         let body: Value = serde_json::from_slice(&prepared.unwrap().body).unwrap();
         let mut sent = Self {

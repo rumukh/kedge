@@ -36,6 +36,7 @@ use sepulkit_link::{
         pairing::{self, own_name},
         reach::{Way, knock},
     },
+    sources::{ADD_SOURCE, FIND_MODELS, REMOVE_SOURCE, TRY_SOURCE},
     versions, web,
 };
 use sepulkit_tests::script::{Step, call, prompt, say};
@@ -401,7 +402,7 @@ async fn many_commands_in_a_row_all_get_through() {
 }
 
 /// Everything that somebody can ask a host for, except for what those who only watch may do.
-const FORBIDDEN: [&str; 40] = [
+const FORBIDDEN: [&str; 44] = [
     "createSession",
     "disposeSession",
     "resolveSessionConfig",
@@ -422,6 +423,10 @@ const FORBIDDEN: [&str; 40] = [
     STOP_PAIRING,
     CHANGE_DEVICE,
     REMOVE_DEVICE,
+    ADD_SOURCE,
+    FIND_MODELS,
+    REMOVE_SOURCE,
+    TRY_SOURCE,
     changes::UNDO,
     extensions::CHANGE_EXTENSION,
     extensions::EXTENSION_LOG,

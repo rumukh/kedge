@@ -237,10 +237,14 @@ impl Open {
 
     /// What one of them has printed lately. It may have ended, and its agent doesn't know that yet.
     pub fn read_background(&self, call: ExecutionId) -> Result<BackgroundOutput, Fault> {
+        // The user may have entered a key after it was printed, or it's from an earlier version, which didn't look.
+        let hide = |text: String| self.host.hidden.hide(&text).into_owned();
         let running = self.host.extensions.all.running(self.id);
         if let Some(it) = running.iter().find(|it| it.id == call) {
-            let (text, note) = (it.recent(), None);
-            return Ok(BackgroundOutput { text, note });
+            return Ok(BackgroundOutput {
+                text: hide(it.recent()),
+                note: None,
+            });
         }
         let agent = self.agent.agent();
         let is_running = agent.background().iter().any(|it| it.call == call);
@@ -256,7 +260,10 @@ impl Open {
         // The first line only says what it was.
         let output = ended.map(|text| text.split_once('\n').map_or("", |(_, output)| output));
         match look.map(|look| look.output).or(output.map(Into::into)) {
-            Some(text) => Ok(BackgroundOutput { text, note: words }),
+            Some(text) => Ok(BackgroundOutput {
+                text: hide(text),
+                note: words.map(hide),
+            }),
             None => Err(Fault::invalid("This isn't running any more.")),
         }
     }
@@ -290,14 +297,16 @@ impl Open {
         let is_silent = |quiet: &mut Quiet, look: &Look, pause| quiet.look(look, pause, false);
         let silent = &mut self.watch.silent;
         for call in silent.find(&host.ongoing, &awaited, host.silence, is_silent) {
-            if let Some(parts) = host.ongoing.silence_of(call) {
+            if let Some(mut parts) = host.ongoing.silence_of(call) {
+                host.hidden.hide_in_parts(&mut parts);
                 self.report(Input::BackgroundSilent { call, parts });
             }
         }
         let is_late = |quiet: &mut Quiet, look: &Look, _| quiet.is_late(look);
         let late = &mut self.watch.late;
         for call in late.find(&host.ongoing, &awaited, host.overtime, is_late) {
-            if let Some(parts) = host.ongoing.overtime_of(call) {
+            if let Some(mut parts) = host.ongoing.overtime_of(call) {
+                host.hidden.hide_in_parts(&mut parts);
                 self.report(Input::BackgroundSilent { call, parts });
             }
         }

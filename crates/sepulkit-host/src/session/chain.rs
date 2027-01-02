@@ -23,7 +23,7 @@ use sepulkit_link::extension::{self, Chain, FromAgent, Starter};
 use serde_json::Value;
 
 use super::{Actor, Job, open::Open};
-use crate::{prompts, rpc::Fault};
+use crate::{prompts, rpc::Fault, sources::origin};
 
 /// The user's agent can start others, and those can have their work checked. Nobody needs more.
 const MOST_LEVELS: u32 = 2;
@@ -131,11 +131,11 @@ impl Actor {
             // Nobody here knows how far it has gone, so this is where it ends.
             Err(fault) if fault.code == ahp::SESSION_NOT_FOUND => {
                 let from = FromAgent {
-                    starter: Starter::default(),
                     chain: Chain {
                         level: MOST_LEVELS,
                         ..Chain::default()
                     },
+                    ..FromAgent::default()
                 };
                 return Ok(Giver { from, by: None });
             }
@@ -157,6 +157,7 @@ impl Actor {
                 level: own.level + u32::from(starts_agent),
                 asked_in: Some(asked_in).filter(|it| root != Some(*it)),
             },
+            source: origin(&open.agent.agent().model().model).map(str::to_owned),
         };
         let by = open.right_of_agent(wish.call);
         Ok(Giver { from, by })

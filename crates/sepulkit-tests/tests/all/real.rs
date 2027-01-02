@@ -24,7 +24,7 @@ use sepulkit_tests::{
 use serde_json::{Value, json};
 
 use crate::{
-    rig::{CLI, PATIENCE, Rig, Talk, output_within, wait_until},
+    rig::{PATIENCE, Rig, Talk, output_within, wait_until},
     versions::Code,
 };
 
@@ -268,15 +268,9 @@ impl Real {
         }
     }
 
-    /// For users, `sepulkit` is next to the host, so agents find it. Cargo doesn't put it there.
+    /// See [`Rig::path_with_sepulkit`].
     pub fn and_sepulkit(mut self) -> Self {
-        let folder = self.rig.project().with_file_name("bin");
-        fs::create_dir(&folder).unwrap();
-        let program = format!("sepulkit{}", env::consts::EXE_SUFFIX);
-        fs::copy(CLI, folder.join(program)).unwrap();
-        let path = env::var_os("PATH").unwrap_or_default();
-        let folders = [folder].into_iter().chain(env::split_paths(&path));
-        let path = env::join_paths(folders).unwrap();
+        let path = self.rig.path_with_sepulkit();
         self.variables.push(("PATH", path));
         self
     }

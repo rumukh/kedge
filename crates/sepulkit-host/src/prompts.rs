@@ -3,6 +3,8 @@
 //! The model gets the text and what the attachments say. Everything else that a client has sent
 //! with a prompt is kept in [`Prompt::extra`], so that all clients see it exactly as it was.
 
+use std::borrow::Cow;
+
 use ahp_types::{
     common::Uri,
     state::{
@@ -22,7 +24,7 @@ use sepulkit_link::{
     extension::{self, LARGEST_ATTACHMENT, MessageExtra, Timing},
     files,
 };
-use sepulkit_tools::media;
+use sepulkit_tools::{Hidden, media};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -242,6 +244,35 @@ pub fn work_of(message: &Message) -> Option<PromptId> {
     let sender: MessageExtra = extension::from_meta(message.meta.as_ref())?;
     let is_agent = message.origin.kind == MessageKind::Agent;
     sender.work.filter(|_| is_agent).map(PromptId)
+}
+
+/// What the message of an agent says, without any key of the user. An agent attaches a file or sends on what a command
+/// has printed without looking at all of it, and both may be for a model of another company. What the user says
+/// themselves stays as it is.
+pub fn without_keys<'a>(message: &'a Message, hidden: &Hidden) -> Cow<'a, Message> {
+    if message.origin.kind == MessageKind::User || hidden.is_empty() {
+        return Cow::Borrowed(message);
+    }
+    let mut message = message.clone();
+    message.text = hidden.hide(&message.text).into_owned();
+    for attachment in message.attachments.iter_mut().flatten() {
+        match attachment {
+            MessageAttachment::EmbeddedResource(file) => {
+                let bytes = BASE64_STANDARD.decode(&file.data).unwrap_or_default();
+                if let Ok(text) = str::from_utf8(&bytes)
+                    && let Cow::Owned(text) = hidden.hide(text)
+                {
+                    file.data = BASE64_STANDARD.encode(text);
+                }
+            }
+            MessageAttachment::Simple(simple) => {
+                let text = simple.model_representation.iter_mut();
+                text.for_each(|text| *text = hidden.hide(text).into_owned());
+            }
+            _ => {}
+        }
+    }
+    Cow::Owned(message)
 }
 
 /// Turns the message of a client into a prompt. `model` is the one that the client has chosen for
@@ -791,6 +822,50 @@ mod tests {
         let mut sent = message;
         sent["_meta"] = json!(extension::to_meta(&timing));
         assert_eq!(read_json(id, sent).unwrap(), prompt);
+    }
+
+    #[test]
+    fn what_an_agent_sends_on_has_no_key() {
+        const KEY: &str = "sk-test-Zm9vYmFyYmF6cXV4MTIz";
+        let (hidden, blobs) = (Hidden::default(), FakeBlobs::default());
+        let file = |label: &str, content: &[u8]| {
+            let data = BASE64_STANDARD.encode(content);
+            json!({ "type": "embeddedResource", "label": label, "data": data, "contentType": "a/b" })
+        };
+        let image = [b"\x89PNG and then ", KEY.as_bytes()].concat();
+        let sent = |kind: &str| {
+            let message = json!({
+                "text": format!("It says {KEY}."),
+                "origin": { "kind": kind },
+                "attachments": [
+                    file(".env", format!("KEY={KEY}\nPORT=1").as_bytes()),
+                    file("a.png", &image),
+                    { "type": "simple", "label": "a note", "modelRepresentation": KEY },
+                ],
+            });
+            serde_json::from_value::<Message>(message).unwrap()
+        };
+        // Without any key, nothing is copied.
+        let message = sent("agent");
+        assert!(matches!(without_keys(&message, &hidden), Cow::Borrowed(_)));
+        hidden.add(KEY);
+        for (kind, is_hidden) in [("agent", true), ("tool", true), ("user", false)] {
+            let message = without_keys(&sent(kind), &hidden).into_owned();
+            let prompt = read("a", &message, Delivery::Queue, None, &blobs).unwrap();
+            let texts: Vec<_> = prompt.message.parts.iter().filter_map(as_text).collect();
+            let text = texts.join("\n");
+            let count = [KEY, "<key hidden by Sepulkit>"].map(|it| text.matches(it).count());
+            assert_eq!(count, if is_hidden { [0, 3] } else { [3, 0] }, "{text}");
+            assert!(text.contains("\nPORT=1"), "{text}");
+            // The same goes for what clients see, and nobody has touched the image.
+            let [told, sent] = [shown(&prompt), json!(message)];
+            assert_eq!(told["attachments"][0], sent["attachments"][0]);
+            assert_eq!(hidden.is_in(told.to_string()), !is_hidden);
+            let kept = blobs.0.lock().unwrap();
+            let mut kept = kept.values();
+            assert_eq!(kept.next().unwrap(), &image);
+            assert_eq!(kept.next(), None);
+        }
     }
 
     #[test]

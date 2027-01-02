@@ -4,6 +4,7 @@
 mod copilot;
 mod failures;
 mod hearing;
+mod keyed;
 #[path = "../shared/logs.rs"]
 mod logs;
 mod replies;
@@ -35,7 +36,7 @@ use sepulkit_core::{
     },
     tool::ToolSpec,
 };
-use sepulkit_models::{Access, Api, Endpoint, Model, Provider};
+use sepulkit_models::{Access, Api, Company, Endpoint, Model, Provider};
 use serde_json::json;
 
 const APIS: [Api; 3] = [Api::Messages, Api::Responses, Api::ChatCompletions];
@@ -53,6 +54,7 @@ struct TestAccess {
     max_request_bytes: Option<u64>,
     /// Where the models are from if that's not Copilot.
     origin: Option<&'static str>,
+    company: Option<&'static Company>,
 }
 
 impl TestAccess {
@@ -73,6 +75,7 @@ impl TestAccess {
             price_step: None,
             max_request_bytes: None,
             origin: None,
+            company: None,
         }
     }
 
@@ -123,7 +126,8 @@ impl Access for TestAccess {
                     accepts_audio: true,
                     price_step: self.price_step,
                     cache_minutes: None,
-                    cache_minutes_from_start: None,
+                    // Copilot keeps it for that long without taking more.
+                    cache_minutes_from_start: self.company.is_none().then_some(12 * 60),
                     cache_renews: false,
                     short_cache_minutes: None,
                     new_effort_price: None,
@@ -134,6 +138,7 @@ impl Access for TestAccess {
                 },
                 name_there: model_id(api).into(),
                 origin: self.origin.map(str::to_owned),
+                company: self.company,
                 endpoint: Endpoint::new(api, &self.url, headers, vec![token.into()]).unwrap(),
                 system_role: self.origin.map_or("developer", |_| "system"),
                 adaptive_thinking: true,
@@ -141,7 +146,7 @@ impl Access for TestAccess {
                 can_change_effort: !self.is_old,
                 has_cache_options: api == Api::Responses && !self.is_old,
                 keeps_thoughts: !self.is_old,
-                input_price: None,
+                input_price: self.has_prices.then_some(credits(10)),
                 output_price: self.has_prices.then_some(credits(50)),
                 short_cache_price: self.has_prices.then_some(credits(12)),
             })
@@ -239,7 +244,7 @@ async fn read(mut stream: ReplyStream) -> (Vec<ReplyEvent>, Result<AssistantMess
 }
 
 async fn ask(
-    provider: &Provider<TestAccess>,
+    provider: &Provider<impl Access>,
     request: ModelRequest,
 ) -> Result<AssistantMessage, ModelError> {
     read(provider.reply(request, MakeWay::default()).await?)

@@ -25,7 +25,7 @@ use sepulkit_link::{
         RunExtra, RunWish, Standing, Waits, describe_when, going_on_in, has_new_sessions, in_order,
         is_over, only_time, repeats, standing,
     },
-    extension::to_meta,
+    extension::{Cost, to_meta},
     mirror::Mirror,
     when,
 };
@@ -40,7 +40,7 @@ use crate::{
     once::{DONE, FAILED, STOPPED, follow as follow_turn, line, print_json, read_prompt},
     screen::Script,
     transcript::Progress,
-    work::{self, ago, is_agent, own_call, own_session, own_work, short_id},
+    work::{self, COPILOT, ago, is_agent, own_call, own_session, own_work, short_id, source_of},
 };
 
 /// How long to wait for the list of all automations if somebody wants something else. If the host can't read them,
@@ -437,7 +437,7 @@ async fn set_place(
             return Err("In a session that's there already, its own model counts.".into());
         }
         work::wait_for_models(link, &mut Script).await?;
-        definition.session.model = Some(work::read_model(link, model)?);
+        definition.session.model = Some(work::read_model(link, model).await?);
     }
     extra.put_into(definition);
     Ok(())
@@ -546,7 +546,7 @@ fn say(link: &Link, changed: &ChangedAutomation, is_here: Option<bool>, json: bo
             show(&describe_change(link, entry, printed, &now_of_user()));
             match is_here {
                 Some(true) => line("  Goes on in this session"),
-                Some(false) => line(&describe_place(link, &entry.definition)),
+                Some(false) => line(&describe_place(link, entry)),
                 None => {}
             }
         }
@@ -778,7 +778,8 @@ fn short_name(session: &str) -> String {
 }
 
 /// Where its runs are.
-fn describe_place(link: &Link, definition: &AutomationDefinition) -> String {
+fn describe_place(link: &Link, entry: &AutomationEntry) -> String {
+    let definition = &entry.definition;
     if let Some(session) = DefinitionExtra::of(definition).session {
         return format!("  Goes on in the session {}", short_name(&session));
     }
@@ -786,6 +787,15 @@ fn describe_place(link: &Link, definition: &AutomationDefinition) -> String {
     let folder = folders.map(|uri| link.path(uri)).next();
     let model = definition.session.model.as_ref();
     let model = model.map(|model| format!(", with {}", model.id));
+    let sources = &link.host().sources;
+    let any_model = || {
+        let from = match EntryExtra::of(entry).source {
+            _ if sources.is_empty() => return None,
+            None => COPILOT,
+            Some(id) => &sources.iter().find(|source| source.id == id)?.name,
+        };
+        Some(format!(", with a model from {from}"))
+    };
     let each_time = match repeats(definition) {
         true => " each time",
         false => "",
@@ -794,7 +804,8 @@ fn describe_place(link: &Link, definition: &AutomationDefinition) -> String {
         Some(folder) => format!("session{each_time}, in {folder}"),
         None => format!("chat{each_time}, without a project"),
     };
-    format!("  A new {what}{}", model.unwrap_or_default())
+    let model = model.or_else(any_model).unwrap_or_default();
+    format!("  A new {what}{model}")
 }
 
 /// Everything about one.
@@ -811,20 +822,28 @@ fn describe_one(
     let mut lines = describe_short(link, entry, allowed, now);
     lines.retain(|line| !line.starts_with("  Last run"));
     if extra.lost_session.is_none() {
-        lines.push(describe_place(link, definition));
+        lines.push(describe_place(link, entry));
     }
     let cost = |cost: &Option<_>| {
-        let cost: Option<&sepulkit_link::extension::Cost> = cost.as_ref();
-        cost.map_or_else(|| "nothing".into(), sepulkit_link::extension::Cost::words)
+        let cost: Option<&Cost> = cost.as_ref();
+        cost.map_or_else(|| "nothing".into(), Cost::words)
     };
     // For a single run, a day's worth says nothing.
     let matters = repeats(definition) || extra.has_used_up(about.limit);
-    let month = extra.cost_of_month.clone();
-    let month = month.unwrap_or_else(|| sepulkit_link::extension::Cost::credits(0));
     let limit = match (&extra.paid_by, about.limit) {
         (Some(name), _) => format!(", and it shares the limit of \"{name}\""),
         (None, Some(_)) if !matters => String::new(),
-        (None, Some(limit)) => format!(", at most {} a day", month.as_limit(limit)),
+        (None, Some(limit)) => {
+            let source = match &definition.session.model {
+                Some(model) => source_of(&link.host().sources, &model.id),
+                None => extra.source.as_deref(),
+            };
+            let limit = match &extra.cost_of_month {
+                Some(month) => month.as_limit(limit),
+                None => Cost::limit(limit, source.is_some()),
+            };
+            format!(", at most {limit} a day")
+        }
         (None, None) => ", without a limit".into(),
     };
     lines.push(format!(

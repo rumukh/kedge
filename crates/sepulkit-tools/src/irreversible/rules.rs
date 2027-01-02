@@ -37,6 +37,8 @@ pub const LATER: &str = "makes this computer do something by itself later, where
 // knows that from a variable.
 const RIGHTS: &str = "lets agents do more without asking";
 const ACCOUNT: &str = "changes the account that all agents use";
+const SOURCES: &str =
+    "changes whose models agents use, and with that who reads along and what it costs";
 const SESSIONS: &str = "deletes sessions with everything in them";
 const DEVICES: &str = "changes which other devices can use the agents";
 const COSTS: &str = "changes what Sepulkit does by itself, and that can cost you something";
@@ -779,6 +781,15 @@ const GROUPS: &[Group] = &[
         rules: &[("sepulkit", "sign-in | sign-out")],
     },
     Group {
+        does: SOURCES,
+        is_remote: false,
+        is_guess: false,
+        rules: &[
+            ("sepulkit", "source add | source remove | source rm"),
+            ("sepulkit", "sources add | sources remove | sources rm"),
+        ],
+    },
+    Group {
         does: DEVICES,
         is_remote: false,
         is_guess: false,
@@ -1246,14 +1257,21 @@ pub fn is_about_automations(arguments: &[String]) -> bool {
     names.any(|name| words.first() == Some(&name))
 }
 
-/// Whether `sepulkit` may give work to an agent. Who gets it, and what the user has allowed there, only the
-/// host can say.
+/// Whether `sepulkit` may give work to an agent, or choose a model. Who gets it, what the user has allowed there,
+/// and where the model is from, only the host can say.
 pub fn may_give_work(arguments: &[String], input: &[String]) -> bool {
     let words = words("sepulkit", arguments);
+    // `-m`, `--model` or `-sm`. Whoever reads it exactly finds out if it's something else.
+    let may_choose = || {
+        let mut options = arguments.iter().filter(|it| it.starts_with('-'));
+        options.any(|option| option.contains('m'))
+    };
     match words.first() {
+        // It can begin with another model, also if nobody says anything yet.
+        Some(&"chat") if may_choose() => true,
         // It gets its prompts through the pipe.
         _ if is_talk(&words) => !input.is_empty(),
-        Some(word) => ["new", "chat", "prompt"].contains(word),
+        Some(word) => ["new", "chat", "prompt", "ask", "model", "models"].contains(word),
         None => false,
     }
 }

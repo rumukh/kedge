@@ -16,10 +16,11 @@ use sepulkit_link::{
     extension::{self, CallEnding, CallExtra, HOST, SignIn},
     extensions::{self as link, CommandDone, RunCommand},
     remote::key::DeviceId,
+    sources::ADD_SOURCE,
 };
 use sepulkit_tests::{
     BLOCKS, CODE_WAITS, Flavour, LINGER,
-    script::{call, calls, prompt, say},
+    script::{COMPANIES, call, calls, prompt, say},
 };
 use serde_json::{Value, json};
 use tokio::time::sleep;
@@ -27,6 +28,7 @@ use uuid::Uuid;
 
 use crate::{
     cli::{end, start},
+    companies::Companies,
     copilot::Copilot,
     extensions::publish,
     imports::{ONLY_WHEN_OPENED, new_log, talk_of, write_a_lot},
@@ -605,6 +607,42 @@ async fn a_lost_device_doesnt_sign_the_host_in() {
     ask(&scene.owner).await;
     let is_in = |it: &Follower| matches!(sign_in(it)?, SignIn::SignedIn { .. }).then_some(());
     scene.owner.until("the owner's own sign-in", is_in).await;
+}
+
+/// The host asks the company first whether the key is right, and until then, a lot can happen. Whoever answers as the
+/// model decides what runs here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_device_adds_no_source_of_models() {
+    let key = "sk-ant-api03-q7Zr_0mXw4TbN9cLhV2sYdKe8uJfGa1PoRi5";
+    let companies = Companies::new(&[key]);
+    for loss in [Loss::LockedOut, Loss::OnlyWatches] {
+        let scene = Scene::with(&[(COMPANIES, &companies.address)]).await;
+        companies.be_silent(true);
+        let before = companies.asked().len();
+        let laptop = scene.from_laptop.client.clone();
+        let adding = tokio::spawn(async move {
+            let params = json!({ "channel": HOST, "source": "anthropic", "key": key });
+            laptop.request::<Value>(ADD_SOURCE, params).await
+        });
+        eventually("the question", || async {
+            (companies.asked().len() > before).then_some(())
+        })
+        .await;
+        scene.lose(loss);
+        companies.be_silent(false);
+        // Whoever is locked out hears nothing more at all.
+        if loss == Loss::OnlyWatches {
+            let refused = adding.await.unwrap().unwrap_err().to_string();
+            assert!(refused.contains("may only watch"), "{refused}");
+        }
+        // If the host added it all the same, it would have done so by then.
+        sleep(Duration::from_secs(1)).await;
+        scene.owner.list().await;
+        let host = scene.owner.mirror.host.clone().unwrap();
+        assert_eq!(host.sources, [], "{loss:?}");
+        let folder = &scene.pair.server.place.folder;
+        assert!(!folder.join("source-keys.json").exists(), "{loss:?}");
+    }
 }
 
 /// It would only change when somebody else's command has ended. Nobody knows what's in that version,

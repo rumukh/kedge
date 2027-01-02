@@ -225,7 +225,7 @@ declare module "sepulkit" {
     /** When the agent began, as in `new Date(time)`. */
     time: number;
     model: string;
-    /** AI credits of GitHub Copilot. */
+    /** AI credits. What was paid in dollars counts, too: a dollar is a hundred credits. */
     credits: number;
     /**
      * Whether `credits` is partly an estimate. If the user writes something while the model is
@@ -237,6 +237,11 @@ declare module "sepulkit" {
      * conversation in the model's cache, so that it costs less to go on. Mostly 0.
      */
     cacheCredits: number;
+    /**
+     * How much of both was paid in dollars, because the model isn't from GitHub Copilot. So for those,
+     * show this, and not the credits. Mostly 0.
+     */
+    dollars: number;
     /** The folder of the project. */
     project: string;
     /** The ID of the session. */
@@ -698,9 +703,9 @@ declare module "sepulkit" {
        * it writes before it ends.
        */
       start(command: string, answer: string | ((text: string) => string | void)): void;
-      /** What `costs` has to choose from. Without `cacheCredits`, that's 0, and `isEstimate` is false. */
-      costs?: (Omit<Cost, "cacheCredits" | "isEstimate"> &
-        Partial<Pick<Cost, "cacheCredits" | "isEstimate">>)[];
+      /** What `costs` has to choose from. What's missing in `cacheCredits`, `dollars` and `isEstimate` is 0 or false. */
+      costs?: (Omit<Cost, "cacheCredits" | "dollars" | "isEstimate"> &
+        Partial<Pick<Cost, "cacheCredits" | "dollars" | "isEstimate">>)[];
       /** What the extension has sent with `prompt`. */
       readonly prompts: readonly string[];
     };

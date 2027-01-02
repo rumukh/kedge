@@ -73,6 +73,7 @@ async fn answer(host: &Arc<Host>, wanted: Ask) -> Result<Answered, Fault> {
             if message.attachments.is_some() {
                 host.store.leave_content_behind();
             }
+            let message = prompts::without_keys(&message, &host.hidden);
             prompts::question(&message, &*host.store.blobs())
         });
         parts.await?

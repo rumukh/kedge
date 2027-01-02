@@ -23,7 +23,7 @@ use sepulkit_core::{
     tool::{Background, ToolOutcome, Workplace},
 };
 use sepulkit_paths as paths;
-use sepulkit_tools::{checks::Run, file_at, paths_in};
+use sepulkit_tools::{Hidden, checks::Run, file_at, paths_in};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -64,11 +64,20 @@ pub struct Around {
     /// What's in this folder is only for the agent, and has nothing to do with the project.
     pub scratch: PathBuf,
     pub others: Others,
+    /// What mustn't be in there, and not in what this tells either, see [`Report::of`].
+    pub hidden: Hidden,
     /// Hears what has come of a turn.
     pub tell: Arc<dyn Fn(Found) + Send + Sync>,
 }
 
 impl Around {
+    fn place(&self) -> log::Place {
+        log::Place {
+            path: self.log.clone(),
+            hidden: self.hidden.clone(),
+        }
+    }
+
     fn scratch(&self) -> Scratch {
         let name = self.scratch.clone();
         let real = paths::scratch(&name);
@@ -88,7 +97,6 @@ impl Scratch {
         names.any(|name| paths::is_in(path, name))
     }
 }
-
 /// What has come of a turn.
 #[derive(Clone, Debug)]
 pub struct Found {
@@ -672,7 +680,7 @@ impl Desk {
                 self.look(shared, by);
                 answer(self.span.as_ref().map(|span| UntilNow {
                     from: span.begun.turn,
-                    report: Report::of(span),
+                    report: Report::of(span, &shared.around.hidden),
                 }));
             }
             Job::GoOn { left, at } => self.go_on(shared, left, at),
@@ -723,21 +731,21 @@ impl Desk {
             came_late,
         };
         self.neighbour.forget();
-        let log = Some(&*shared.around.log);
+        let log = shared.around.place();
         self.span = Some(match self.span.take() {
-            Some(before) => before.next(begun, log),
-            None => Span::new(begun, Observer::default(), Vec::new(), log),
+            Some(before) => before.next(begun, Some(&log)),
+            None => Span::new(begun, Observer::default(), Vec::new(), Some(&log)),
         });
         (self.has_news, self.is_urgent) = (true, true);
     }
 
     fn go_on(&mut self, shared: &Shared, left: Left, at: Timestamp) {
-        let log = &shared.around.log;
+        let log = shared.around.place();
         let alive: BTreeSet<String> = left.alive.iter().map(ToString::to_string).collect();
-        if log.exists() {
-            self.span = Span::restore(log, &|call| alive.contains(call), at);
+        if log.path.exists() {
+            self.span = Span::restore(&log, &|call| alive.contains(call), at);
             if self.span.is_none() {
-                log::remove(log);
+                log::remove(&log.path);
             }
         }
         if let Some(turn) = left.turn {
@@ -846,7 +854,9 @@ impl Desk {
 
     /// See [`Found`].
     fn say(&mut self, shared: &Shared, turn: PromptId) {
-        let report = self.span.as_ref().map(Report::of).unwrap_or_default();
+        let hidden = &shared.around.hidden;
+        let report = self.span.as_ref().map(|span| Report::of(span, hidden));
+        let report = report.unwrap_or_default();
         if let Some(span) = &mut self.span {
             span.is_reported(&report.evidence);
         }

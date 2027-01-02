@@ -6,6 +6,8 @@ use reqwest::header::HeaderMap;
 use sepulkit_core::model::{ModelError, ModelErrorKind};
 use serde_json::Value;
 
+use crate::company::Company;
+
 pub(crate) fn error(kind: ModelErrorKind, message: impl Into<String>) -> ModelError {
     ModelError {
         kind,
@@ -17,7 +19,9 @@ pub(crate) fn error(kind: ModelErrorKind, message: impl Into<String>) -> ModelEr
 /// What a server said about a failure, in an answer or inside a stream.
 #[derive(Debug, Default)]
 pub(crate) struct Complaint {
-    /// The HTTP status. There's none inside a stream.
+    /// Whose server that is. `None` if it's Copilot's.
+    company: Option<&'static Company>,
+    /// The HTTP status. Inside a stream, only some say what it would have been.
     status: Option<u16>,
     /// What the server calls the failure: every `type` and `code` it gave.
     names: Vec<String>,
@@ -26,10 +30,11 @@ pub(crate) struct Complaint {
 
 impl Complaint {
     /// Reads the body of an answer, whether it's JSON or plain text.
-    pub fn from_answer(status: u16, body: &str) -> Self {
+    pub fn from_answer(company: Option<&'static Company>, status: u16, body: &str) -> Self {
         let complaint = match serde_json::from_str(body) {
-            Ok(json) => Self::from_stream(&json),
+            Ok(json) => Self::from_stream(company, &json),
             Err(_) => Self {
+                company,
                 message: body.to_owned(),
                 ..Self::default()
             },
@@ -41,21 +46,39 @@ impl Complaint {
     }
 
     /// Reads an error object. Some have the details in an `error` field, others at the top.
-    pub fn from_stream(json: &Value) -> Self {
+    pub fn from_stream(company: Option<&'static Company>, json: &Value) -> Self {
         let inner = json.get("error").filter(|inner| !inner.is_null());
         let details = inner.unwrap_or(json);
-        let names = [
-            &json["type"],
-            &json["code"],
-            &details["type"],
-            &details["code"],
+        let metadata = &details["metadata"];
+        // OpenRouter has a name of its own for everything. The ones that the API has can say something else then.
+        let exact = [
+            &json["error_type"],
+            &details["error_type"],
+            &metadata["error_type"],
         ];
+        let exact = exact.into_iter().find(|name| name.is_string());
+        let names = match exact.filter(|_| company.is_some()) {
+            Some(exact) => vec![exact],
+            None => vec![
+                &json["type"],
+                &json["code"],
+                &details["type"],
+                &details["code"],
+                &details["details"]["error_code"],
+            ],
+        };
+        // And these say which limit it was.
+        let limits = [&metadata["limit_source"], &metadata["reason"]];
+        let limits = limits.into_iter().filter(|_| company.is_some());
         let message = [details, &details["message"], &json["message"]];
+        let status = details["code"].as_u64().filter(|_| company.is_some());
+        let status = status.and_then(|status| u16::try_from(status).ok());
         Self {
-            status: None,
+            company,
+            status: status.filter(|status| (400..600).contains(status)),
             names: names
                 .into_iter()
-                .chain([&details["details"]["error_code"]])
+                .chain(limits)
                 .filter_map(Value::as_str)
                 .filter(|name| *name != "error")
                 .map(str::to_lowercase)
@@ -78,8 +101,12 @@ impl Complaint {
     ///
     /// GitHub answers 401 to a token it doesn't accept, 400 to one it can't read, and 421 if the
     /// user's plan has moved to another address. A 403 with a name is about something else, such
-    /// as a policy.
+    /// as a policy. With all others, a 401 is the only sign: OpenRouter says 403 without a name if a model
+    /// isn't there for the user's country.
     pub fn is_about_credentials(&self) -> bool {
+        if self.company.is_some() {
+            return self.status == Some(401);
+        }
         match self.status {
             Some(401 | 421) => true,
             Some(403) => self.names.is_empty(),
@@ -103,7 +130,15 @@ impl Complaint {
     /// Whether the model can't hear. Copilot says that recordings aren't supported by it, or that they
     /// aren't available.
     pub fn is_about_hearing(&self) -> bool {
-        self.status == Some(400) && self.message.to_lowercase().contains("audio input is not")
+        let message = self.message.to_lowercase();
+        match self.company {
+            None => self.status == Some(400) && message.contains("audio input is not"),
+            Some(_) => {
+                matches!(self.status, Some(400 | 404))
+                    && message.contains("audio")
+                    && message.contains("support")
+            }
+        }
     }
 
     fn is_about_quota(&self) -> bool {
@@ -115,7 +150,35 @@ impl Complaint {
             "usage_limit",
             "overage",
         ];
-        self.status == Some(402) || self.is_named(&NAMES)
+        // OpenRouter's. The user can set a limit for each key, and a company for all of them.
+        const ALSO: [&str; 3] = ["payment", "key_limit", "budget"];
+        // Anthropic gives no name to these. The second one is a limit that the user has set.
+        const WORDS: [&str; 2] = ["credit balance is too low", "api usage limits"];
+        let message = self.message.to_lowercase();
+        let is_said = || WORDS.iter().any(|words| message.contains(words));
+        !self.is_about_waiting()
+            && (self.status == Some(402)
+                || self.is_named(&NAMES)
+                || self.company.is_some()
+                    && (self.is_named(&ALSO) || self.status == Some(400) && is_said()))
+    }
+
+    /// OpenRouter keeps back what the running requests may cost at most. If there isn't enough credit for all of
+    /// them, the next one has to wait.
+    fn is_about_waiting(&self) -> bool {
+        self.company.is_some() && self.is_named(&["in_flight_budget"])
+    }
+
+    /// OpenRouter knows nobody for this model who promises not to keep what they get, see `routing` in
+    /// [the APIs](crate::api).
+    fn is_about_privacy(&self) -> bool {
+        self.company.is_some() && self.message.to_lowercase().contains("data policy")
+    }
+
+    /// The key is for a whole organization at Anthropic. So each request would have to say for which of its
+    /// workspaces it is, and nobody here knows that.
+    fn is_about_workspace(&self) -> bool {
+        self.company.is_some() && self.message.contains("anthropic-workspace-id")
     }
 
     /// Copilot's own servers say this before a model gets the request, and they mean the bytes. If it has
@@ -151,7 +214,17 @@ impl Complaint {
         ];
         const NOT_ALLOWED: [&str; 2] = ["policy", "permission"];
         const REFUSED: [&str; 2] = ["invalid", "not_found"];
-        if self.is_about_quota() || self.is_named(&NOT_ALLOWED) {
+        // OpenRouter's.
+        const ALSO_REFUSED: [&str; 3] = ["refusal", "unprocessable", "image"];
+        let is_refused =
+            || self.is_named(&REFUSED) || self.company.is_some() && self.is_named(&ALSO_REFUSED);
+        if self.is_about_waiting() {
+            ModelErrorKind::RateLimited
+        } else if self.is_about_quota()
+            || self.is_about_privacy()
+            || self.is_about_workspace()
+            || self.is_named(&NOT_ALLOWED)
+        {
             ModelErrorKind::NotAllowed
         } else if self.is_named(&["model_not"]) {
             ModelErrorKind::NoModel
@@ -170,7 +243,7 @@ impl Complaint {
                 Some(404) => ModelErrorKind::NoModel,
                 Some(408 | 500..) => ModelErrorKind::Unavailable,
                 Some(_) => ModelErrorKind::Rejected,
-                None if self.is_named(&REFUSED) => ModelErrorKind::Rejected,
+                None if is_refused() => ModelErrorKind::Rejected,
                 // The server had accepted the request, so it's probably the server's problem.
                 None => ModelErrorKind::Unavailable,
             }
@@ -182,27 +255,50 @@ impl Complaint {
         let kind = self.kind();
         // What a server says about limits can contain how much the user has used.
         let private = kind == ModelErrorKind::RateLimited || self.is_about_quota();
-        let summary = match kind {
-            ModelErrorKind::RateLimited if self.is_named(&["weekly"]) => {
-                "You've reached the weekly limit"
+        let who = self.company.map_or("The model's server", |it| it.name);
+        let summary = match (kind, self.company) {
+            (ModelErrorKind::RateLimited, Some(_)) if self.is_about_waiting() => {
+                format!("The credit at {who} isn't enough for everything at once")
             }
-            ModelErrorKind::RateLimited if self.is_named(&["user_model"]) => {
-                "You've reached the limit of this model. Another one may still work"
+            (ModelErrorKind::RateLimited, _) if self.is_named(&["weekly"]) => {
+                "You've reached the weekly limit".into()
             }
-            ModelErrorKind::RateLimited => "The model's server gets too many requests",
-            ModelErrorKind::SignInNeeded => {
-                "The model's server doesn't accept the sign-in any more"
+            (ModelErrorKind::RateLimited, _) if self.is_named(&["user_model"]) => {
+                "You've reached the limit of this model. Another one may still work".into()
             }
-            ModelErrorKind::InputTooLong => "The conversation is too long for this model",
-            ModelErrorKind::TooManyBytes => "The request has too many bytes for the model's server",
-            ModelErrorKind::Unavailable => "The model's server has a problem",
-            _ if private => "Your allowance for models is used up",
-            _ => "The model's server refused the request",
+            (ModelErrorKind::RateLimited, _) => format!("{who} gets too many requests"),
+            (ModelErrorKind::SignInNeeded, None) => {
+                "The model's server doesn't accept the sign-in any more".into()
+            }
+            (ModelErrorKind::SignInNeeded, Some(_)) => format!("{who} doesn't accept the key"),
+            (ModelErrorKind::InputTooLong, _) => {
+                "The conversation is too long for this model".into()
+            }
+            (ModelErrorKind::TooManyBytes, _) => {
+                "The request has too many bytes for the model's server".into()
+            }
+            (ModelErrorKind::Unavailable, _) => format!("{who} has a problem"),
+            (_, None) if private => "Your allowance for models is used up".into(),
+            (_, Some(company)) if private => format!(
+                "There's no credit left at {who}, or a limit there is reached ({})",
+                company.credit
+            ),
+            (_, Some(company)) if self.is_about_workspace() => format!(
+                "This key is for a whole organization at {who}, and Sepulkit needs one for a single workspace. \
+                 Make a new one at {}, and choose the workspace under \"Scope\"",
+                company.keys
+            ),
+            _ if self.is_about_privacy() => format!(
+                "{who} knows nobody with this model who promises not to keep what they get, and \
+                 Sepulkit sends nothing to others"
+            ),
+            _ => format!("{who} refused the request"),
         };
         let said = self.message.trim();
+        let is_all = private || self.is_about_privacy() || self.is_about_workspace();
         error(
             kind,
-            if private || said.is_empty() {
+            if is_all || said.is_empty() {
                 format!("{summary}.")
             } else {
                 format!("{summary}: {said}")
@@ -239,6 +335,7 @@ mod tests {
     use reqwest::header::HeaderValue;
 
     use super::*;
+    use crate::company::{ANTHROPIC, OPENROUTER};
 
     /// Answers as the servers behind Copilot really give them, or as their documentation says.
     #[test]
@@ -272,6 +369,8 @@ mod tests {
             (408, String::new(), Unavailable),
             (429, String::new(), RateLimited),
             (429, github("user_weekly_rate_limited", "x"), RateLimited),
+            // What this means at OpenRouter doesn't count here.
+            (429, github("budget_exceeded", "x"), RateLimited),
             (429, github("quota_exceeded", "x"), NotAllowed),
             (429, r#"{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted"}}"#.into(), NotAllowed),
             (429, r#"{"type":"error","error":{"type":"rate_limit_error","message":"","details":{"error_code":"enforced_spend_limit_reached"}}}"#.into(), NotAllowed),
@@ -279,8 +378,298 @@ mod tests {
             (502, "<html>Bad gateway</html>".into(), Unavailable),
             (529, claude("overloaded_error", "Overloaded"), Unavailable),
         ] {
-            let error = Complaint::from_answer(status, &body).into_error();
+            let error = Complaint::from_answer(None, status, &body).into_error();
             assert_eq!(error.kind, kind, "{status} {body}");
+        }
+    }
+
+    /// Everything here is from their documentation.
+    #[test]
+    fn companies_have_words_of_their_own() {
+        let claude = |kind: &str, message: &str| {
+            format!(r#"{{"type":"error","error":{{"type":"{kind}","message":"{message}"}}}}"#)
+        };
+        let spent = r#"{"type":"error","error":{"type":"rate_limit_error","message":"You have reached your API usage limits: your organization has crossed its monthly API usage threshold.","details":{"error_code":"enforced_spend_limit_reached"}}}"#;
+        let router = |code: u16, message: &str, more: &str| {
+            format!(r#"{{"error":{{"code":{code},"message":"{message}"{more}}}}}"#)
+        };
+        let source = |name: &str| format!(r#","metadata":{{"limit_source":"{name}"}}"#);
+        let no_credit = "There's no credit left at";
+        for (company, status, body, kind, said) in [
+            (
+                &ANTHROPIC,
+                401,
+                claude("authentication_error", "x"),
+                SignInNeeded,
+                "Anthropic doesn't accept the key: x",
+            ),
+            (
+                &ANTHROPIC,
+                400,
+                claude(
+                    "invalid_request_error",
+                    "Your credit balance is too low to access the Anthropic API.",
+                ),
+                NotAllowed,
+                no_credit,
+            ),
+            (
+                &ANTHROPIC,
+                400,
+                claude(
+                    "invalid_request_error",
+                    "You have reached your specified API usage limits. You will regain access on 2027-02-01.",
+                ),
+                NotAllowed,
+                no_credit,
+            ),
+            (
+                &ANTHROPIC,
+                400,
+                claude(
+                    "invalid_request_error",
+                    "You have reached your specified workspace API usage limits.",
+                ),
+                NotAllowed,
+                no_credit,
+            ),
+            (
+                &ANTHROPIC,
+                402,
+                claude("billing_error", "x"),
+                NotAllowed,
+                no_credit,
+            ),
+            (&ANTHROPIC, 429, spent.into(), NotAllowed, no_credit),
+            (
+                &ANTHROPIC,
+                429,
+                claude("rate_limit_error", "x"),
+                RateLimited,
+                "Anthropic gets too many requests.",
+            ),
+            (
+                &ANTHROPIC,
+                400,
+                claude("invalid_request_error", "messages: unexpected"),
+                Rejected,
+                "Anthropic refused the request: messages: unexpected",
+            ),
+            (
+                &ANTHROPIC,
+                400,
+                claude(
+                    "invalid_request_error",
+                    "This API key is not scoped to a workspace, so this request must include the \
+                     anthropic-workspace-id header with the ID of the workspace to use.",
+                ),
+                NotAllowed,
+                "This key is for a whole organization at Anthropic, and Sepulkit needs one for a single workspace.",
+            ),
+            (
+                &ANTHROPIC,
+                403,
+                claude(
+                    "permission_error",
+                    "The account linked to this API key does not have permission for this endpoint.",
+                ),
+                NotAllowed,
+                "Anthropic refused the request: The account linked to this API key does not have permission",
+            ),
+            (
+                &ANTHROPIC,
+                400,
+                claude(
+                    "invalid_request_error",
+                    "prompt is too long: 9 tokens > 8 maximum",
+                ),
+                InputTooLong,
+                "The conversation is too long",
+            ),
+            (
+                &ANTHROPIC,
+                413,
+                claude("request_too_large", "x"),
+                TooManyBytes,
+                "The request has too many bytes",
+            ),
+            (
+                &ANTHROPIC,
+                404,
+                claude("not_found_error", "model: x"),
+                NoModel,
+                "Anthropic refused the request: model: x",
+            ),
+            (
+                &ANTHROPIC,
+                529,
+                claude("overloaded_error", "Overloaded"),
+                Unavailable,
+                "Anthropic has a problem: Overloaded",
+            ),
+            (
+                &OPENROUTER,
+                401,
+                router(401, "API key expired", ""),
+                SignInNeeded,
+                "OpenRouter doesn't accept the key: API key expired",
+            ),
+            (
+                &OPENROUTER,
+                402,
+                router(402, "Insufficient credits", ""),
+                NotAllowed,
+                no_credit,
+            ),
+            (
+                &OPENROUTER,
+                402,
+                router(402, "x", &source("openrouter_credits")),
+                NotAllowed,
+                no_credit,
+            ),
+            (
+                &OPENROUTER,
+                403,
+                router(
+                    403,
+                    "Budget limit exceeded",
+                    &source("openrouter_key_limit"),
+                ),
+                NotAllowed,
+                no_credit,
+            ),
+            (
+                &OPENROUTER,
+                403,
+                router(403, "x", &source("openrouter_guardrail_budget")),
+                NotAllowed,
+                no_credit,
+            ),
+            // This one only has to wait until others are finished.
+            (
+                &OPENROUTER,
+                402,
+                router(
+                    402,
+                    "x",
+                    r#","metadata":{"reason":"in_flight_budget_exhausted","limit_source":"openrouter_in_flight_budget"}"#,
+                ),
+                RateLimited,
+                "The credit at OpenRouter isn't enough for everything at once.",
+            ),
+            (
+                &OPENROUTER,
+                429,
+                router(429, "x", &source("openrouter_guardrail_rate_limit")),
+                RateLimited,
+                "OpenRouter gets too many requests.",
+            ),
+            (
+                &OPENROUTER,
+                403,
+                router(403, "This model is not available in your region.", ""),
+                Rejected,
+                "OpenRouter refused the request: This model",
+            ),
+            (
+                &OPENROUTER,
+                404,
+                router(404, "No endpoints found matching your data policy.", ""),
+                NotAllowed,
+                "OpenRouter knows nobody with this model who promises not to keep",
+            ),
+            (
+                &OPENROUTER,
+                400,
+                router(
+                    400,
+                    "x",
+                    r#","metadata":{"error_type":"context_length_exceeded"}"#,
+                ),
+                InputTooLong,
+                "The conversation is too long",
+            ),
+            (
+                &OPENROUTER,
+                413,
+                router(413, "x", ""),
+                TooManyBytes,
+                "The request has too many bytes",
+            ),
+            (
+                &OPENROUTER,
+                502,
+                router(
+                    502,
+                    "x",
+                    r#","metadata":{"error_type":"provider_unavailable"}"#,
+                ),
+                Unavailable,
+                "OpenRouter has a problem: x",
+            ),
+        ] {
+            let complaint = Complaint::from_answer(Some(company), status, &body);
+            assert_eq!(complaint.is_about_credentials(), status == 401, "{body}");
+            let error = complaint.into_error();
+            assert_eq!(error.kind, kind, "{status} {body}");
+            assert!(error.message.starts_with(said), "{}", error.message);
+        }
+
+        // In the middle of a stream. The status was 200, and one of them is an error for the API that isn't one for
+        // whoever has the key.
+        let failed = |code: &str, kind: &str| {
+            format!(r#"{{"error":{{"code":"{code}","message":"x"}},"error_type":"{kind}"}}"#)
+        };
+        for (body, kind) in [
+            (failed("server_error", "payment_required"), NotAllowed),
+            (failed("server_error", "provider_overloaded"), Unavailable),
+            (failed("server_error", "authentication"), Unavailable),
+            (failed("invalid_prompt", "context_length_exceeded"), InputTooLong),
+            (failed("invalid_prompt", "refusal"), Rejected),
+            (failed("server_error", "unprocessable"), Rejected),
+            (r#"{"type":"error","error":{"type":"invalid_request_error","message":"x","error_type":"refusal"}}"#.into(), Rejected),
+            (r#"{"type":"error","error":{"type":"overloaded_error","message":"x","error_type":"timeout"}}"#.into(), Unavailable),
+            (r#"{"error":{"code":402,"message":"x"}}"#.into(), NotAllowed),
+        ] {
+            let json = serde_json::from_str(&body).unwrap();
+            let error = Complaint::from_stream(Some(&OPENROUTER), &json).into_error();
+            assert_eq!(error.kind, kind, "{body}");
+        }
+    }
+
+    #[test]
+    fn whoever_cannot_hear_says_so_in_different_words() {
+        for (company, status, message, expected) in [
+            (
+                None,
+                400,
+                "Audio input is not supported by this model.",
+                true,
+            ),
+            (
+                None,
+                404,
+                "No endpoints found that support input audio",
+                false,
+            ),
+            (
+                Some(&OPENROUTER),
+                404,
+                "No endpoints found that support input audio",
+                true,
+            ),
+            (Some(&OPENROUTER), 400, "The audio is broken", false),
+            (
+                Some(&OPENROUTER),
+                404,
+                "No endpoints found that support tool use",
+                false,
+            ),
+        ] {
+            let body = format!(r#"{{"error":{{"code":{status},"message":"{message}"}}}}"#);
+            let complaint = Complaint::from_answer(company, status, &body);
+            assert_eq!(complaint.is_about_hearing(), expected, "{message}");
         }
     }
 
@@ -311,7 +700,8 @@ mod tests {
             (r#"{"error":{"message":"x","code":500}}"#, Unavailable),
             ("null", Unavailable),
         ] {
-            let error = Complaint::from_stream(&serde_json::from_str(json).unwrap()).into_error();
+            let error =
+                Complaint::from_stream(None, &serde_json::from_str(json).unwrap()).into_error();
             assert_eq!(error.kind, kind, "{json}");
         }
     }
@@ -329,6 +719,11 @@ mod tests {
             (403, "forbidden", true),
             (
                 403,
+                r#"{"error":{"message":"No.","metadata":{"reason":"x"}}}"#,
+                true,
+            ),
+            (
+                403,
                 r#"{"error":{"code":"cyber_policy","message":"No."}}"#,
                 false,
             ),
@@ -339,7 +734,7 @@ mod tests {
             ),
             (429, "", false),
         ] {
-            let complaint = Complaint::from_answer(status, body);
+            let complaint = Complaint::from_answer(None, status, body);
             assert_eq!(
                 complaint.is_about_credentials(),
                 expected,
@@ -382,7 +777,7 @@ mod tests {
             ),
             (404, "not found", false),
         ] {
-            let complaint = Complaint::from_answer(status, body);
+            let complaint = Complaint::from_answer(None, status, body);
             assert_eq!(complaint.is_about_format(), expected, "{status} {body}");
         }
     }
@@ -391,7 +786,7 @@ mod tests {
     fn how_much_the_user_has_used_stays_private() {
         for (status, code) in [(429, "rate_limited"), (402, "quota_exceeded")] {
             let body = format!(r#"{{"error":{{"code":"{code}","message":"1499 of 1500 used"}}}}"#);
-            let error = Complaint::from_answer(status, &body).into_error();
+            let error = Complaint::from_answer(None, status, &body).into_error();
             assert!(!error.message.contains("1500"), "{}", error.message);
         }
     }

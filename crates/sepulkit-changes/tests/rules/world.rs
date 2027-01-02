@@ -1,12 +1,12 @@
 //! What happens in a project, and what Sepulkit would know about it.
 
-use std::{collections::BTreeSet, fmt::Debug, path::PathBuf};
+use std::{collections::BTreeSet, fmt::Debug};
 
 use sepulkit_changes::{
     clock::Clock,
     contents::Contents,
     disk::{Problem, Wish},
-    log::Begun,
+    log::{self, Begun},
     look::{Commit, Look, Name, Observer, Project},
     rules::{Blind, Check, Command, Edit, Evidence, Place, Undone},
     span::{Span, Wanted},
@@ -165,12 +165,15 @@ impl<W: World> Story<W> {
         self.span.as_mut().unwrap()
     }
 
-    fn log(&self) -> Option<PathBuf> {
-        self.log.as_ref().map(|folder| folder.path().join("log"))
+    fn log(&self) -> Option<log::Place> {
+        self.log.as_ref().map(|folder| log::Place {
+            path: folder.path().join("log"),
+            ..log::Place::default()
+        })
     }
 
     fn restart(&mut self) {
-        if let Some(log) = self.log().filter(|log| log.exists()) {
+        if let Some(log) = self.log().filter(|log| log.path.exists()) {
             let now = self.now();
             self.span.take().unwrap().close(now);
             self.clock = Clock::default();
@@ -191,8 +194,8 @@ impl<W: World> Story<W> {
         };
         let log = self.log();
         self.span = Some(match self.span.take() {
-            Some(before) => before.next(begun, log.as_deref()),
-            None => Span::new(begun, Observer::default(), Vec::new(), log.as_deref()),
+            Some(before) => before.next(begun, log.as_ref()),
+            None => Span::new(begun, Observer::default(), Vec::new(), log.as_ref()),
         });
         self.clock = Clock::default();
         self.restart();

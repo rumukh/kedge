@@ -15,7 +15,7 @@ use sepulkit_link::{
 };
 use sepulkit_tests::{
     REAL_TOOLS,
-    script::{SHORT_CACHE, Step, call, prompt, say},
+    script::{OTHER_SOURCE, SHORT_CACHE, Step, call, prompt, say},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -562,6 +562,7 @@ async fn an_extension_knows_what_agents_have_cost() {
     assert_eq!(first.len(), 1);
     assert_eq!(first[0]["credits"], 0.02);
     assert_eq!(first[0]["cacheCredits"], 0.0);
+    assert_eq!(first[0]["dollars"], 0.0);
     let project = rig.project();
     assert_eq!(first[0]["project"], json!(project.to_str().unwrap()));
     let id = talk.session.strip_prefix("ahp-session:/").unwrap();
@@ -578,6 +579,21 @@ async fn an_extension_knows_what_agents_have_cost() {
     assert_eq!(all[2], first[0]);
     let sum: f64 = all.iter().filter_map(|cost| cost["credits"].as_f64()).sum();
     assert!((sum - 0.06).abs() < 1e-9, "{sum}");
+
+    // Another company wants dollars. Each of them is a hundred credits.
+    rig.kill_host();
+    rig.start_host_with(&[(OTHER_SOURCE, "1")]);
+    let mut client = rig.client().await;
+    client.open(&talk, None).await;
+    let model = json!({ "id": "other/scripted-large" });
+    client.use_model(&talk.chat, model).await.unwrap();
+    client.ask(&talk, &prompt("Four", &[say("Four.")])).await;
+    let last = costs(&client, &talk).await.swap_remove(0);
+    assert_eq!(last["model"], "other/scripted-large");
+    assert_eq!(
+        (&last["credits"], &last["dollars"]),
+        (&json!(0.02), &json!(0.0002))
+    );
 }
 
 /// While the user is away, a conversation gets more expensive although nobody does anything in it.

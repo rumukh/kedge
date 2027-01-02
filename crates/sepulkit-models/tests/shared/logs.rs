@@ -34,7 +34,7 @@ struct Watch;
 impl io::Write for Watch {
     fn write(&mut self, line: &[u8]) -> io::Result<usize> {
         let text = String::from_utf8_lossy(line);
-        for secret in ["gho_", "ghu_", "github_pat_", "Bearer"] {
+        for secret in ["gho_", "ghu_", "github_pat_", "sk-ant-", "sk-or-", "Bearer"] {
             assert!(!text.contains(secret), "{secret} was logged");
         }
         LINES.fetch_add(1, Ordering::Relaxed);

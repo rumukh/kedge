@@ -3,16 +3,13 @@
 //! A span begins with a prompt and goes on until the next one. So it can have several turns, because a message can steer
 //! the agent, and something in the background can wake it up.
 
-use std::{
-    collections::BTreeSet,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeSet, path::PathBuf};
 
 use sepulkit_core::{id::PromptId, time::Timestamp};
 
 use crate::{
     compare::{Ends, add_ends, compare},
-    log::{self, Begun, Entry, Log},
+    log::{self, Begun, Entry, Log, Place},
     look::{Learned, Look, Name, Observer, name_of, path_of},
     rules::{Blind, Command, Edit, Evidence, Gap, Piece, Seen, Undone, Who, evidence},
     state::{File, State},
@@ -34,10 +31,10 @@ pub struct Span {
 /// What a restart would know.
 enum Remembered {
     /// Nothing, because everything is saved with the session.
-    Nothing(PathBuf),
+    Nothing(Place),
     /// Only when it has begun. The rest follows as soon as the agent does something, because before that, there's nothing
     /// to say.
-    Begin(PathBuf),
+    Begin(Place),
     All(Log),
     /// It couldn't be written.
     Never,
@@ -54,7 +51,7 @@ pub struct Wanted {
 
 impl Span {
     /// The next prompt has come. What's known about the project comes along, and so do commands that still run.
-    pub fn next(mut self, begun: Begun, log: Option<&Path>) -> Self {
+    pub fn next(mut self, begun: Begun, log: Option<&Place>) -> Self {
         let mut running = self.running();
         for command in &mut running {
             // If somebody has set the clock back since, it only looks later.
@@ -89,10 +86,10 @@ impl Span {
         begun: Begun,
         observer: Observer,
         running: Vec<Command>,
-        log: Option<&Path>,
+        log: Option<&Place>,
     ) -> Self {
         let mut span = Self::blank(begun);
-        span.remembered = log.map_or(Remembered::Never, |it| Remembered::Nothing(it.into()));
+        span.remembered = log.map_or(Remembered::Never, |it| Remembered::Nothing(it.clone()));
         span.leave_a_mark();
         if let Some(last) = observer.last_look() {
             // Until there's a newer one.
@@ -114,7 +111,7 @@ impl Span {
 
     /// Without this, the next host would think that an earlier version was at work when the turn began.
     fn leave_a_mark(&mut self) {
-        let Remembered::Nothing(path) = &self.remembered else {
+        let Remembered::Nothing(place) = &self.remembered else {
             return;
         };
         // As long as that's all there is, nobody would know what has happened in the turns before this one.
@@ -122,9 +119,9 @@ impl Span {
             turn: self.last,
             ..self.begun.clone()
         });
-        let left = Log::new(path).and_then(|mut log| log.write(&begun));
+        let left = Log::new(place).and_then(|mut log| log.write(&begun));
         left.unwrap_or_else(|problem| complain(&problem));
-        self.remembered = Remembered::Begin(path.clone());
+        self.remembered = Remembered::Begin(place.clone());
     }
 
     fn blank(begun: Begun) -> Self {
@@ -145,9 +142,9 @@ impl Span {
 
     /// The same as before a restart. Commands that nobody looks after any more have ended by now. `None` if nobody knows
     /// anything.
-    pub fn restore(log: &Path, lives: &dyn Fn(&str) -> bool, now: Timestamp) -> Option<Self> {
-        let path = log;
-        let (mut log, mut entries, is_cut) = Log::open(path).ok()?;
+    pub fn restore(log: &Place, lives: &dyn Fn(&str) -> bool, now: Timestamp) -> Option<Self> {
+        let place = log;
+        let (mut log, mut entries, is_cut) = Log::open(place).ok()?;
         let is_closed = matches!(entries.last(), Some(Entry::Closed(_)));
         let latest = *entries.iter_mut().flat_map(Entry::times).max()?;
         if latest > now {
@@ -155,7 +152,7 @@ impl Span {
             let times = entries.iter_mut().flat_map(Entry::times);
             times.for_each(|at| at.0 = at.0.saturating_sub(latest.0 - now.0));
             entries.push(Entry::ClockWasSetBack);
-            log = Log::new(path).ok()?;
+            log = Log::new(place).ok()?;
             entries.iter().try_for_each(|it| log.write(it)).ok()?;
         }
         let since = latest.min(now);
@@ -226,10 +223,10 @@ impl Span {
 
     /// A place for everything that somebody has seen until now.
     fn remember(&mut self) {
-        let (Remembered::Nothing(path) | Remembered::Begin(path)) = &self.remembered else {
+        let (Remembered::Nothing(place) | Remembered::Begin(place)) = &self.remembered else {
             return;
         };
-        let new = Log::new(path);
+        let new = Log::new(place);
         self.remembered = match new.inspect_err(complain) {
             Ok(log) => Remembered::All(log),
             Err(_) => Remembered::Never,
@@ -486,13 +483,14 @@ impl Span {
     /// Nobody will need it after a restart, because all of it is saved with the session. If the agent goes on with it after
     /// all, it comes back.
     pub fn forget(&mut self) {
-        let path = match &self.remembered {
-            Remembered::Begin(path) => path.clone(),
-            Remembered::All(log) => log.path().to_owned(),
+        let place = match &self.remembered {
+            Remembered::Begin(place) => place,
+            Remembered::All(log) => log.place(),
             Remembered::Nothing(_) | Remembered::Never => return,
         };
-        self.remembered = Remembered::Nothing(path.clone());
-        log::remove(&path);
+        let place = place.clone();
+        log::remove(&place.path);
+        self.remembered = Remembered::Nothing(place);
     }
 
     /// For tests.
