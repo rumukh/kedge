@@ -342,6 +342,47 @@ async fn the_end_of_a_turn_is_news_again() {
         .await;
 }
 
+/// The user has looked at it while it was at work, so its end is news again. At the very moment when a client hears of
+/// the end, the host dies: in the conversation, or a bit later in the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_end_stays_news_if_the_host_dies_right_after_it() {
+    let rig = Rig::with_host();
+    let talk = rig.client().await.new_session(&rig).await;
+    for round in 0..8 {
+        let mut client = rig.client().await;
+        client.open(&talk, None).await;
+        let (turn, command) = (format!("turn-{round}"), format!("command-{round}"));
+        let script = [
+            call("run", json!({ "id": command, "ask": true })),
+            say("done"),
+        ];
+        let slow = prompt("Slow", &script);
+        client.prompt(&talk, &turn, &slow).await.unwrap();
+        let question = client.question(&talk).await;
+        let seen = StateAction::SessionIsReadChanged(SessionIsReadChangedAction { is_read: true });
+        client.client.dispatch(&talk.session, &seen).await.unwrap();
+        let before = client.events.len();
+        client.answer(&talk, &question, true, None).await.unwrap();
+        let is_end = |event: &Event| match event {
+            Event::Changed(change) if round % 2 == 0 => {
+                matches!(change.action, StateAction::ChatTurnComplete(_))
+            }
+            Event::SessionChanged { session, changes } if *session == talk.session => {
+                let status = changes.status.map(SessionStatus);
+                round % 2 == 1 && status.is_some_and(|it| !it.contains(SessionStatus::InProgress))
+            }
+            _ => false,
+        };
+        let end = |it: &Follower| it.events[before..].iter().any(is_end).then_some(());
+        client.until("the end", end).await;
+        rig.kill_host();
+
+        rig.start_host();
+        let list = rig.client().await.list().await;
+        assert_eq!(list[0].status, SessionStatus::Idle.0, "round {round}");
+    }
+}
+
 /// The user wants to come back to it, and counts on finding it there. The host dies right after it has said yes.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_marked_as_new_stays_new() {

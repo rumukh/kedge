@@ -34,7 +34,7 @@ use sepulkit_core::{
     time::Timestamp,
     tool::{Background, CallCheck, ToolOutcome, ToolSpec},
 };
-use sepulkit_store::{AllChanged, NewSession, Session, Store};
+use sepulkit_store::{AllChanged, Care, NewSession, Session, Store};
 use serde_json::{json, value::RawValue};
 use uuid::Uuid;
 
@@ -379,7 +379,9 @@ fn write_everything(folder: &Path) -> Vec<String> {
     };
     let mut session = store.create(new, setup(), now).unwrap();
     session.keeps_cache(true);
-    session.set_extra("read", Some(json!(false))).unwrap();
+    session
+        .set_extra("read", Some(json!(false)), Care::Sync)
+        .unwrap();
     let mut player = Player {
         session,
         now,

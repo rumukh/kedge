@@ -557,6 +557,7 @@ Only if a small model takes over, some have to go. In another replay, that model
 - **The list of sessions** is a file of its own and can be rebuilt. A session is marked there before its file changes. So after a crash, the host knows which sessions may have unfinished work without opening all of them.
 - **The format only grows.** An older version skips what it doesn't know. A new kind of record must therefore never change what the model gets, what's waiting or what's running.
 - **If saving fails,** for example because the disk is full, nothing is confirmed, shown or run until it works again.
+- **Not everything waits for the disk.** What an agent does and what the user decides is on the disk before anybody hears of it, so not even a power cut undoes it. What only follows from that is saved before anybody hears of it, too, for example that nobody has seen the end of a turn yet. So it's still true if the host dies right then. But nobody waits until it's on the disk, because a busy hard disk needs about 0.1 seconds for that. It gets there a moment later, when nobody wants anything from the session.
 - **A session can have branches.** Each is a conversation of its own, in a file of the same kind, and can only be read. So far, only [imported sessions](#importing-copilot-sessions) have them.
 - **Images go a day after the last session that had them.** Sessions share them, so the host asks every session which ones it has. If one of them can't be read, all images stay.
 
