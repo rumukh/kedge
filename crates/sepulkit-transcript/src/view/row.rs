@@ -1026,6 +1026,8 @@ impl RowView {
                 .map(|done| self.label(done, Class::Small)),
         };
         let is_asked = matches!(offer.state, undo::State::Asks(_));
+        // Without the button, maybe there's nothing in the first line.
+        let has_line = says.is_some() || edge.is_some_and(|edge| edge.has_gap);
         let button = offer.button.clone().filter(|_| !is_asked).map(|label| {
             let button = Button::new("undo").label(label).tooltip(offer.hint);
             let button = button.accessibility_label(offer.name().unwrap_or_default());
@@ -1071,7 +1073,7 @@ impl RowView {
             .flex()
             .flex_col()
             .gap(palette.space(0.3))
-            .when(!is_asked || edge.is_some(), |row| row.child(line))
+            .when(!is_asked || has_line, |row| row.child(line))
             .children(problem)
             .children(buttons)
             .when(is_asked, |row| row.pb(palette.space(0.4)))

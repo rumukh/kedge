@@ -8,12 +8,13 @@
 use std::{error::Error, fs, path::Path};
 
 use sepulkit_desktop::key::{HostId, SessionKey};
-use sepulkit_link::extension::NOT_FOUND;
+use sepulkit_link::{changes::Undid, extension::NOT_FOUND};
 use sepulkit_mobile::{
     message::{Change, Show, Talk},
     rows,
 };
 use sepulkit_transcript::{
+    call::Detail,
     document::{Content, Document, Key},
     drawings::{self, Painter, Painters, Subject},
 };
@@ -34,7 +35,7 @@ struct Scene {
     open: &'static [&'static str],
 }
 
-const SCENES: [Scene; 10] = [
+const SCENES: [Scene; 11] = [
     Scene {
         name: "reply",
         title: "Why the cache is slow",
@@ -58,6 +59,12 @@ const SCENES: [Scene; 10] = [
         title: "Drafts survive a crash",
         fill: outcome::drafts,
         open: &["4 files changed", "store.rs"],
+    },
+    Scene {
+        name: "taken-back",
+        title: "Drafts survive a crash",
+        fill: outcome::taken_back,
+        open: &["4 files changed", "store.rs", "Cargo.lock"],
     },
     Scene {
         name: "outcomes",
@@ -142,6 +149,9 @@ fn draw(scene: &Scene) -> [Show; 2] {
             }
         }
     }
+    if scene.name == "taken-back" {
+        ask(&mut document);
+    }
     let host: HostId = serde_json::from_value(json!("3k9q-example")).unwrap();
     let rows = document.rows().iter().enumerate();
     let rows = rows.map(|(index, row)| rows::row(row, index as u32, &host));
@@ -175,6 +185,18 @@ fn draw(scene: &Scene) -> [Show; 2] {
             opened: None,
         },
     ]
+}
+
+/// Somebody has pressed the last button that takes something back, and the host isn't certain that it was the agent.
+fn ask(document: &mut Document) {
+    let rows = document.rows().iter();
+    let offers = rows.filter(|row| matches!(&*row.content, Content::Detail(Detail::Undo(_))));
+    let last = offers.last().expect("something can be taken back").key;
+    let (order, _) = document.undo(last, false);
+    let text = "`Cargo.lock` has changed while `cargo update -p image` ran, or just before that. So some of this can \
+                be from somebody else, and that would be taken back, too.";
+    let answer = Undid::Asks { text: text.into() };
+    document.undone(&order.expect("its button counts"), Ok(answer));
 }
 
 /// The rows that can be opened and have this in their titles.

@@ -395,6 +395,14 @@ const SCENES: &[Scene] = &[
         keys: &["f6", "end", "shift-tab", "enter", "tab", "enter"],
     },
     Scene {
+        name: "outcome-taken-back",
+        updates: || changed("Drafts survive a crash", outcome::taken_back),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["f6", "end", "shift-tab", "enter", "tab", "enter"],
+    },
+    Scene {
         name: "outcome-check",
         updates: || changed("Drafts survive a crash", outcome::drafts),
         there: nothing,

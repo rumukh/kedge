@@ -5,7 +5,7 @@ use ahp_types::{
     state::ContentRef,
 };
 use sepulkit_link::changes::{
-    ChangedFile, Changes, Check, Difference, Summary, Tone, WholeSession,
+    ChangedFile, Changes, Check, Difference, Part, Summary, Tone, Undone, WholeSession,
 };
 use serde_json::json;
 
@@ -13,6 +13,8 @@ use super::Chat;
 
 /// The list of the last turn in [`drafts`], and the one of its session.
 const LIST: &str = "example:/changes";
+/// The same after somebody has taken something back.
+const UNDONE: &str = "example:/changes?1";
 const SESSION: &str = "example:/changes-of-session";
 const OUTPUT: &str = "example:/output-of-test";
 
@@ -30,6 +32,33 @@ pub fn summary(title: &str, note: &str) -> Summary {
 
 /// Two turns have changed something, and the second one a bit more after the last test.
 pub fn drafts(chat: &mut Chat) {
+    two_turns(chat, &last());
+}
+
+/// The same after somebody has taken something back from the second one.
+pub fn taken_back(chat: &mut Chat) {
+    two_turns(chat, &after_undo());
+}
+
+fn last() -> Summary {
+    summary(
+        "4 files changed +95 −12",
+        "`cargo test -p desktop` passed, but `crates/desktop/src/store.rs` has changed since",
+    )
+}
+
+fn after_undo() -> Summary {
+    Summary {
+        list: UNDONE.into(),
+        ..summary(
+            "4 files changed +95 −12",
+            "a part of `crates/desktop/src/store.rs` was taken back · `cargo test -p desktop` passed, but \
+             `crates/desktop/src/store.rs` has changed since",
+        )
+    }
+}
+
+fn two_turns(chat: &mut Chat, last: &Summary) {
     let diff = "@@ -1 +1 @@\n-a\n+b\n";
     chat.prompt(
         "When the app is killed while I'm typing, the last words are gone. Please repair that.",
@@ -68,10 +97,7 @@ pub fn drafts(chat: &mut Chat) {
     );
     chat.edit("crates/desktop/src/store.rs", diff);
     chat.say("It didn't, and now it does. A picture is saved before the draft that mentions it.");
-    chat.outcome(&summary(
-        "4 files changed +93 −11",
-        "`cargo test -p desktop` passed, but `crates/desktop/src/store.rs` has changed since",
-    ));
+    chat.outcome(last);
     chat.usage(1_700_000_000);
     chat.end(312_000);
 }
@@ -132,14 +158,19 @@ fn far(address: &str, size: usize) -> Option<ContentRef> {
     serde_json::from_value(json!({ "uri": address, "sizeHint": size })).unwrap()
 }
 
+/// The places that are different in `store.rs`.
+const PLACES: [&str; 2] = ["@@ -42,3 +42,4 @@", "@@ -96,3 +97,4 @@"];
+
 fn file(name: &str, added: u64, removed: Option<u64>, note: &str) -> ChangedFile {
+    let [first, other] = PLACES;
     let diff = match name.ends_with("store.rs") {
-        true => {
-            "@@ -42,3 +42,4 @@\n pub fn save_soon(&self, draft: Draft) {\n+    \
-             self.pictures.save_all(draft.pictures());\n     self.next.lock().replace(draft);\n     \
-             self.wake.notify_one();\n"
-        }
-        false => "@@ -7,2 +7,2 @@\n-old\n+new\n the same\n",
+        true => format!(
+            "{first}\n pub fn save_soon(&self, draft: Draft) {{\n+    self.pictures.save_all(draft.pictures());\n     \
+             self.next.lock().replace(draft);\n     self.wake.notify_one();\n{other}\n fn write(&self, draft: &Draft) \
+             {{\n-    let text = draft.text();\n+    let text = draft.to_text();\n+    self.count.add(1);\n     \
+             self.disk.write(&text);\n"
+        ),
+        false => "@@ -7,2 +7,2 @@\n-old\n+new\n the same\n".into(),
     };
     ChangedFile {
         name: name.into(),
@@ -148,10 +179,22 @@ fn file(name: &str, added: u64, removed: Option<u64>, note: &str) -> ChangedFile
         note: note.into(),
         tone: Tone::Quiet,
         differences: vec![Difference {
-            diff: Some(diff.into()),
+            diff: Some(diff),
             ..Difference::default()
         }],
         ..ChangedFile::default()
+    }
+}
+
+/// The same for what the agent has changed for certain, or while a command ran.
+fn own(name: &str, added: u64, removed: Option<u64>, note: &str) -> ChangedFile {
+    let mut file = file(name, added, removed, note);
+    for difference in &mut file.differences {
+        difference.can_undo = true;
+    }
+    ChangedFile {
+        can_undo: true,
+        ..file
     }
 }
 
@@ -166,10 +209,10 @@ fn list() -> Changes {
     };
     Changes {
         files: vec![
-            file("crates/desktop/src/store.rs", 1, Some(0), ""),
-            file("crates/desktop/src/pictures.rs", 61, None, "new"),
-            file("crates/desktop/tests/drafts.rs", 29, Some(2), ""),
-            file(
+            own("crates/desktop/src/store.rs", 3, Some(1), ""),
+            own("crates/desktop/src/pictures.rs", 61, None, "new"),
+            own("crates/desktop/tests/drafts.rs", 29, Some(2), ""),
+            own(
                 "Cargo.lock",
                 2,
                 Some(9),
@@ -193,6 +236,24 @@ fn list() -> Changes {
         }),
         ..Changes::default()
     }
+}
+
+/// The same after somebody has taken back the first change in `store.rs`.
+fn undone() -> Changes {
+    let mut list = Changes {
+        summary: Some(after_undo()),
+        ..list()
+    };
+    let store = &mut list.files[0];
+    store.note = "a part was taken back".into();
+    store.undone.push(Undone {
+        id: "1".into(),
+        parts: vec![Part {
+            difference: 0,
+            head: PLACES[0].into(),
+        }],
+    });
+    list
 }
 
 /// A large change, for which nobody has looked at each file.
@@ -219,6 +280,7 @@ pub fn content(address: &str) -> Option<ResourceReadResult> {
     let json = |changes: Changes| serde_json::to_string(&changes).unwrap();
     let text = match address {
         LIST => json(list()),
+        UNDONE => json(undone()),
         SESSION => json(Changes {
             session: None,
             ..many()
@@ -241,7 +303,7 @@ pub fn content(address: &str) -> Option<ResourceReadResult> {
 }
 
 /// All addresses that [`content`] knows.
-pub const ALL: [&str; 3] = [LIST, SESSION, OUTPUT];
+pub const ALL: [&str; 4] = [LIST, UNDONE, SESSION, OUTPUT];
 
 /// The same turn, if it has changed a hundred files.
 pub fn large(chat: &mut Chat) {
