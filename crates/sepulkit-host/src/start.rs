@@ -24,7 +24,7 @@ use sepulkit_supervisor::{
     run::own_folder,
     version::Versions,
 };
-use sepulkit_tools::Ongoing;
+use sepulkit_tools::{Hidden, Ongoing};
 use tokio::{
     runtime::{Builder, Handle, Runtime},
     sync::mpsc::{UnboundedReceiver, unbounded_channel},
@@ -41,7 +41,7 @@ use crate::{
     handover::{self, Handover},
     heir,
     host::{Found, Host},
-    imports,
+    imports, keys,
     log::Log,
     network,
     session::Job,
@@ -100,15 +100,17 @@ Environment:
                 a `copilot-runtime` to use, instead of downloading the official one";
 
 /// The whole program with these parts.
-pub fn main_with(parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>) -> ExitCode {
+pub fn main_with(parts: impl FnOnce(&Place, &Store, &Hidden) -> Result<Parts, String>) -> ExitCode {
     main_with_check(|_| Ok(()), parts)
 }
 
 /// `check` finds out whether a new version works here, before anything depends on it. It mustn't
 /// touch what the last host still uses. The error is for the user.
+///
+/// Whatever a tool of `parts` returns, what's hidden mustn't be in there.
 pub fn main_with_check(
     check: impl FnOnce(&Place) -> Result<(), String>,
-    parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>,
+    parts: impl FnOnce(&Place, &Store, &Hidden) -> Result<Parts, String>,
 ) -> ExitCode {
     let mut is_new = false;
     match std::env::args().nth(1).as_deref() {
@@ -164,14 +166,16 @@ pub fn main_with_check(
         tracing::warn!("other users may be able to open {folder}, with all sessions in it");
     }
     let ran = || {
-        let supervised = instance.map(|instance| Supervised::start(&place, instance, is_new));
+        let hidden = Hidden::default();
+        let start = |instance| Supervised::start(&place, instance, is_new, &hidden);
+        let supervised = instance.map(start);
         let supervised = supervised
             .transpose()
             .map_err(|error| Problem::Other(format!("Can't talk to the supervisor: {error}.")))?;
         if is_new {
             check(&place).map_err(Problem::Other)?;
         }
-        run(&place, parts, supervised)
+        run(&place, parts, supervised, hidden)
     };
     let code = |code: i32| u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from);
     let code = match ran() {
@@ -212,7 +216,7 @@ struct Supervised {
 
 impl Supervised {
     /// `is_new` if this host takes over from another one that's still there.
-    fn start(place: &Place, instance: Uuid, is_new: bool) -> io::Result<Self> {
+    fn start(place: &Place, instance: Uuid, is_new: bool, hidden: &Hidden) -> io::Result<Self> {
         let (to, messages) = unbounded_channel();
         let front = Arc::new(OnceLock::<Handle>::new());
         let own_link = Arc::new(OnceLock::<Link>::new());
@@ -232,7 +236,7 @@ impl Supervised {
         };
         // Any other host starts because the last one is gone. If that's in the middle of a change, the
         // next one is already listening there.
-        let waiting = is_new.then(|| heir::Waiting::start(place, instance));
+        let waiting = is_new.then(|| heir::Waiting::start(place, instance, hidden));
         let waiting = waiting.transpose().unwrap_or_else(|error| {
             tracing::warn!(%error, "this host can't take over any commands");
             None
@@ -297,8 +301,9 @@ async fn follow(
 /// Runs a host until somebody wants it to end.
 fn run(
     place: &Place,
-    parts: impl FnOnce(&Place, &Store) -> Result<Parts, String>,
+    parts: impl FnOnce(&Place, &Store, &Hidden) -> Result<Parts, String>,
     mut supervised: Option<Supervised>,
+    hidden: Hidden,
 ) -> Result<(), Problem> {
     let start = Instant::now();
     let settings = Settings::read(&place.folder).unwrap_or_else(|problem| {
@@ -345,7 +350,8 @@ fn run(
         problem => problem,
     })?;
     begin("getting ready");
-    let parts = parts(place, &store).map_err(Problem::Other)?;
+    keys::hide_all(&place.folder, &hidden);
+    let parts = parts(place, &store, &hidden).map_err(Problem::Other)?;
     parts.ongoing.join(&ongoing);
     // Before anybody can start another command.
     let remove_left = parts.ongoing.give_folders(place.folder.join("temp"));
@@ -366,6 +372,7 @@ fn run(
         remembered,
         devices,
         handover,
+        hidden,
     };
     let host = Arc::new(Host::new(&place.folder, found, parts, ends)?);
     host.extensions.connect(&host);

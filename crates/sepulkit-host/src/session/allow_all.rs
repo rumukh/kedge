@@ -25,7 +25,7 @@ use std::mem;
 use jiff::{Timestamp, ToSpan};
 use sepulkit_core::{
     agent::{Input, Refusal},
-    id::{ExecutionId, GrantId},
+    id::{ExecutionId, GrantId, SessionId},
 };
 use sepulkit_link::{extension::SessionExtra, work::UNKNOWN};
 use sepulkit_store::{SessionInfo, StoreError};
@@ -251,8 +251,9 @@ impl There {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Called {
     pub there: There,
-    /// `None` if it may be any of several, or if nobody can read it.
+    /// `None` if it may be any of several, or if nobody can read it. The same goes for its ID.
     pub title: Option<String>,
+    pub id: Option<SessionId>,
 }
 
 impl Called {
@@ -265,7 +266,7 @@ impl Called {
         let is_same = all.iter().all(|it| it.there == first);
         Self {
             there: if is_same { first } else { There::Unclear },
-            title: None,
+            ..Self::default()
         }
     }
 }
@@ -375,6 +376,7 @@ impl Host {
                 false => self.there(words.said),
             },
             title: Some(summary::title(info)),
+            id: Some(info.id),
         }
     }
 
@@ -422,7 +424,7 @@ impl Host {
         // It may be one of another program that isn't here yet.
         let new = (fitting.is_empty() || is_unknown).then(|| Called {
             there: self.in_new(),
-            title: None,
+            ..Called::default()
         });
         let fitting = fitting.iter().map(|info| self.called(info));
         Called::any_of(fitting.chain(new).collect())
@@ -764,13 +766,16 @@ mod tests {
             (&[Asks, AllowsAll], Unclear, false),
             (&[Asks, Unclear, Asks], Unclear, false),
         ] {
+            let id = SessionId::new();
             let called = all.iter().map(|there| Called {
                 there: *there,
                 title: Some("A".into()),
+                id: Some(id),
             });
             let expected = Called {
                 there,
                 title: has_title.then(|| "A".into()),
+                id: has_title.then_some(id),
             };
             assert_eq!(Called::any_of(called.collect()), expected, "{all:?}");
         }

@@ -36,6 +36,8 @@ pub struct Provider<A> {
 struct Lacks {
     /// See [`Input::plain`].
     news: bool,
+    /// See [`Input::cant_drop`].
+    dropping: bool,
     /// See [`ModelInfo::accepts_audio`].
     hearing: bool,
 }
@@ -89,7 +91,7 @@ impl<A: Access> Provider<A> {
                 return Err(Failure::Hearing(problem));
             }
             let prepared = self.prepare(model, request, lacks).await?;
-            let is_plain = prepared.plain;
+            let (has_news, drops_thoughts) = (prepared.has_news, prepared.drops_thoughts);
             let thoughts = Thoughts::new(request.clone(), self.strict, self.lost.clone());
             let reader = reader(model, &request.tools, thoughts);
             let (way, expected) = (way.clone(), request.expected);
@@ -102,16 +104,27 @@ impl<A: Access> Provider<A> {
                 }
                 // Maybe this server doesn't know everything we have used. Then no conversation could
                 // ever go on.
-                Err(Failure::Format(reason)) if !is_plain => {
-                    lacks.news = true;
-                    doubtful = Some(reason);
+                Err(Failure::Format(reason)) if has_news || drops_thoughts => {
+                    let is_about_thoughts = !has_news || reason.message.contains("binding");
+                    match drops_thoughts && is_about_thoughts {
+                        true => lacks.dropping = true,
+                        false => lacks.news = true,
+                    }
+                    doubtful.get_or_insert(reason);
                 }
                 Ok(reply) => {
                     if let Some(reason) = doubtful {
                         tracing::warn!(model = id, %reason, "the model knows less than expected");
-                        self.note(id, |known| known.news = true);
+                        self.note(id, |known| {
+                            known.news |= lacks.news;
+                            known.dropping |= lacks.dropping;
+                        });
                     }
                     return Ok(reply);
+                }
+                // So it's about something else, and the first answer says that best.
+                Err(Failure::Format(reason)) => {
+                    return Err(Failure::Format(doubtful.unwrap_or(reason)));
                 }
                 refused => return refused,
             }
@@ -155,6 +168,7 @@ impl<A: Access> Provider<A> {
                     files: &files,
                     strict,
                     plain: lacks.news,
+                    cant_drop: lacks.dropping,
                 })
             }
         });

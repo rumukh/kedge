@@ -27,7 +27,8 @@ pub use manager::{
 pub use news::News;
 pub use publish::{Look, Prepared, Published, Unfit};
 pub use runner::{Rows, Trouble};
-pub use secrets::{ARE_PLAIN as HAS_PLAIN_SECRETS, FILES as SECRET_FILES};
+pub use secrets::{ARE_PLAIN as HAS_PLAIN_SECRETS, FILES as SECRET_FILES, KEY_FILES, Secrets};
+pub use sepulkit_extension_messages::SecretNeed;
 pub use tool::{Ext, called_tool, plain_title};
 
 /// What an extension can import from `sepulkit`, for authors and for the type checker.

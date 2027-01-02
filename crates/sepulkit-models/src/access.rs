@@ -12,7 +12,7 @@ use sepulkit_core::{
     model::{ModelError, ModelErrorKind, ModelInfo},
 };
 
-use crate::{api::Api, error::error};
+use crate::{api::Api, company::Company, error::error};
 
 /// Where models and the credentials for them come from.
 #[async_trait]
@@ -39,6 +39,9 @@ pub struct Model {
     ///
     /// It's stored with every reply, so for the same model, it must never change.
     pub origin: Option<String>,
+    /// Who takes money for it, with a key that the user has there. `None` if it's part of something else, such
+    /// as the user's plan at GitHub.
+    pub company: Option<&'static Company>,
     pub endpoint: Endpoint,
     /// In which role it gets the system prompt over [`Api::Responses`]. OpenAI wants `developer`. Some others
     /// don't know that one, and the model never sees what it says.
@@ -76,6 +79,17 @@ impl Model {
             Some(origin) => format!("{api}@{origin}"),
         }
     }
+
+    /// Whether its server refuses a thought if anything in front of it has changed, and with that, the whole
+    /// request. That's so with Claude's newest models. Copilot's server leaves out such a thought by itself.
+    pub(crate) fn binds_thoughts(&self) -> bool {
+        self.company.is_some() && self.keeps_thoughts && self.endpoint.api == Api::Messages
+    }
+
+    /// See [`Company::sends_on`].
+    pub(crate) fn is_sent_on(&self) -> bool {
+        self.company.is_some_and(|company| company.sends_on)
+    }
 }
 
 /// Where a model is and what has to be sent with every request, including the credential.
@@ -87,15 +101,29 @@ pub struct Endpoint {
     pub(crate) url: Url,
     /// All marked as sensitive, so that their values are never printed.
     pub(crate) headers: HeaderMap,
-    secrets: Vec<Secret>,
+    pub(crate) secrets: Secrets,
 }
 
+/// Credentials. Printing them shows nothing.
 #[derive(Clone)]
-struct Secret(Arc<str>);
+pub(crate) struct Secrets(Vec<Arc<str>>);
 
-impl std::fmt::Debug for Secret {
+impl std::fmt::Debug for Secrets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("<hidden>")
+    }
+}
+
+impl Secrets {
+    pub fn new(all: impl IntoIterator<Item = String>) -> Self {
+        let all = all.into_iter().filter(|secret| !secret.is_empty());
+        Self(all.map(Arc::from).collect())
+    }
+
+    /// Removes them from a text.
+    pub fn hide(&self, text: &str) -> String {
+        let hide = |text: String, secret: &Arc<str>| text.replace(&**secret, "<hidden>");
+        self.0.iter().fold(text.to_owned(), hide)
     }
 }
 
@@ -138,25 +166,12 @@ impl Endpoint {
             api,
             url,
             headers: map,
-            secrets: secrets
-                .into_iter()
-                .filter(|secret| !secret.is_empty())
-                .map(|secret| Secret(secret.into()))
-                .collect(),
+            secrets: Secrets::new(secrets),
         })
     }
 
     pub fn api(&self) -> Api {
         self.api
-    }
-
-    /// Removes the credentials from a text.
-    pub(crate) fn hide(&self, text: &str) -> String {
-        self.secrets
-            .iter()
-            .fold(text.to_owned(), |text, Secret(secret)| {
-                text.replace(&**secret, "<hidden>")
-            })
     }
 }
 
@@ -183,7 +198,7 @@ mod tests {
         );
         assert!(!format!("{endpoint:?}").contains("madeup"));
         assert_eq!(
-            endpoint.hide("401: gho_madeup isn't valid"),
+            endpoint.secrets.hide("401: gho_madeup isn't valid"),
             "401: <hidden> isn't valid"
         );
     }

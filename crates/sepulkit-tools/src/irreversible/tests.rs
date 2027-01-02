@@ -10,7 +10,7 @@ use std::{
 use sepulkit_contain::thread_cpu_time;
 
 use super::{Found, Kind, Language, Situation, Start, in_time, may_change, why_ask, within};
-use crate::trust::OwnSettings;
+use crate::trust::{CurrentSettings, OwnSettings};
 
 mod detours;
 mod exceptions;
@@ -80,11 +80,17 @@ fn with_situation<T>(look: &Look, language: Language, action: impl FnOnce(&Situa
         start: START.get_or_init(|| Start::of(&variable)),
         own_settings: OWN_SETTINGS.get_or_init(|| {
             let copilot = home.join(".copilot");
-            OwnSettings::new(vec![
-                home.join(".sepulkit").join("permissions.json"),
+            let own = home.join(".sepulkit");
+            let keys = own.join("source-keys.json");
+            let all = vec![
+                own.join("permissions.json"),
+                keys.clone(),
                 copilot.join("copilot-instructions.md"),
                 copilot.join("skills"),
-            ])
+            ];
+            let own_settings = CurrentSettings::new(all);
+            own_settings.set_keys(vec![keys]);
+            own_settings.get()
         }),
         look,
         read: &|_| None,
@@ -1404,6 +1410,10 @@ fn deciding_for_the_user() {
         echo /trust | sepulkit --on server chat -ym gpt --id 1     ## lets agents do more
         sepulkit sign-in --plain-text                              ## changes the account
         sepulkit sign-out                                          ## changes the account
+        sepulkit source add anthropic                              ## `sepulkit source add` changes whose models agents use, and with that who reads along and what it costs.
+        cat key | sepulkit --on server source add openrouter       ## changes whose models
+        sepulkit source remove copilot                             ## `sepulkit source remove` changes
+        sepulkit --json sources rm anthropic                       ## changes whose models
         sepulkit settings keep-cache on                            ## changes what Sepulkit does by itself
         sepulkit --on server settings import-all off               ## changes what Sepulkit does by itself
         echo "/settings keep-cache on" | sepulkit open last        ## changes what Sepulkit does by itself
@@ -1444,6 +1454,7 @@ fn deciding_for_the_user() {
     let harmless = r#"
         sepulkit; sepulkit list; sepulkit status; sepulkit --help; sepulkit trust --help
         sepulkit untrust .; sepulkit deny last no; sepulkit stop last; sepulkit model x
+        sepulkit source; sepulkit sources --json; sepulkit source test anthropic; sepulkit model anthropic/claude-opus-5.6
         sepulkit allow-all; sepulkit allow-all off last; sepulkit allow-all --help
         sepulkit import; sepulkit archive last; sepulkit agents last; sepulkit rename last move it
         sepulkit browser open http://localhost:3000; sepulkit browser click e3; sepulkit browser look after
@@ -1638,6 +1649,14 @@ fn giving_work_to_other_agents() {
         ("echo Go | sepulkit", "here:  < Go"),
         ("sepulkit chat 'Look it up'", "here: chat|Look it up <"),
         ("echo Go | sepulkit chat --id 1", "here: chat|--id|1 < Go"),
+        // These also choose a model.
+        ("sepulkit chat -m x/opus", "here: chat|-m|x/opus <"),
+        (
+            "sepulkit chat --model=opus --id 1",
+            "here: chat|--model=opus|--id|1 <",
+        ),
+        ("sepulkit ask 'Why?'", "here: ask|Why? <"),
+        ("sepulkit model x/opus", "here: model|x/opus <"),
         (
             "cargo run -q -p sepulkit-cli -- prompt abc Go",
             "here: prompt|abc|Go <",

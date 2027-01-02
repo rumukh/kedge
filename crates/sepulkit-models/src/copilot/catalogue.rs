@@ -2,7 +2,7 @@
 
 use sepulkit_core::{
     message::Cost,
-    model::{CachePrices, ModelError, ModelErrorKind, ModelInfo, PriceStep},
+    model::{ModelError, ModelErrorKind, ModelInfo, PriceStep},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -12,6 +12,8 @@ use crate::{
     access::{Endpoint, Model},
     api::Api,
     error::error,
+    family::{can_change_effort, has_cache_options, hears, keeps_thoughts},
+    prices::{Prices, of_forgetting},
 };
 
 /// An entry of the list, as far as Sepulkit needs it.
@@ -62,13 +64,13 @@ struct Policy {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Billing {
-    token_prices: Option<Prices>,
+    token_prices: Option<TokenPrices>,
 }
 
 /// What the tokens of a request cost if it has up to `max_prompt_tokens`.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct Prices {
+struct TokenPrices {
     input_price: Option<f64>,
     output_price: Option<f64>,
     cache_read_price: Option<f64>,
@@ -78,43 +80,23 @@ struct Prices {
     /// The prices are for this many tokens.
     batch_size: Option<f64>,
     /// For longer ones. Many models have the same prices there.
-    long_context: Option<Box<Prices>>,
+    long_context: Option<Box<TokenPrices>>,
 }
 
-impl Prices {
-    fn step(&self) -> Option<PriceStep> {
-        type Price = fn(&Prices) -> Option<f64>;
-        const INPUT: [Price; 4] = [
-            |prices| prices.input_price,
-            |prices| prices.cache_read_price,
-            |prices| prices.cache_write_price,
-            |prices| prices.cache_write_1h_price,
-        ];
-        let long = self.long_context.as_deref()?;
-        let times = |price: Price| {
-            let normal = price(self).filter(|normal| *normal > 0.0)?;
-            Some(price(long)? / normal)
-        };
-        let input = INPUT.into_iter().filter_map(times).fold(1.0, f64::max);
-        let output = times(|prices| prices.output_price).unwrap_or(1.0);
-        let step = PriceStep {
-            tokens: self.max_prompt_tokens?,
-            input,
-            output,
-        };
-        (input > 1.0 || output > 1.0).then_some(step)
+impl TokenPrices {
+    fn prices(&self) -> Prices {
+        Prices {
+            input: self.input_price,
+            output: self.output_price,
+            cached: self.cache_read_price,
+            written: self.cache_write_price,
+            written_for_an_hour: self.cache_write_1h_price,
+        }
     }
 
-    /// If a server doesn't find something in its cache, our requests put it there again. With many
-    /// models, that costs more than only reading it.
-    fn of_cache(&self) -> Option<CachePrices> {
-        let writes = [self.cache_write_price, self.cache_write_1h_price];
-        let new = writes
-            .into_iter()
-            .flatten()
-            .fold(self.input_price?, f64::max);
-        let (found, forgotten) = (self.of_token(self.cache_read_price?)?, self.of_token(new)?);
-        (forgotten.nanos > found.nanos).then_some(CachePrices { found, forgotten })
+    fn step(&self) -> Option<PriceStep> {
+        let above = self.long_context.as_deref()?.prices();
+        self.prices().step(self.max_prompt_tokens?, &above)
     }
 
     fn of_token(&self, price: f64) -> Option<Cost> {
@@ -123,17 +105,11 @@ impl Prices {
     }
 }
 
-/// How much more a token costs that the server doesn't find in its cache.
-fn of_forgetting(prices: CachePrices) -> Cost {
-    prices.forgotten.saturating_sub(prices.found)
-}
-
-fn prices(model: &str, billing: Value) -> Option<Prices> {
+fn token_prices(model: &str, billing: Value) -> Option<TokenPrices> {
     let billing = Option::<Billing>::deserialize(billing)
         .inspect_err(|reason| tracing::warn!(model, %reason, "a model has unreadable prices"));
     billing.ok()??.token_prices
 }
-
 /// A model that may be usable, if there's an endpoint for it.
 pub(super) struct Candidate {
     pub info: ModelInfo,
@@ -144,46 +120,6 @@ pub(super) struct Candidate {
     input_price: Option<Cost>,
     output_price: Option<Cost>,
     short_cache_price: Option<Cost>,
-}
-
-/// The list doesn't say it, so this is what Anthropic and OpenAI promise. If a model refuses it
-/// after all, [`Provider`](crate::Provider) does without it.
-fn can_change_effort(id: &str) -> bool {
-    match id.split_once('-') {
-        Some(("claude", _)) => version(id) >= Some((5, 5)),
-        Some(("gpt", _)) => version(id) >= Some((6, 0)),
-        _ => false,
-    }
-}
-
-/// The list doesn't say this either.
-fn has_cache_options(id: &str) -> bool {
-    id.starts_with("gpt-") && version(id) >= Some((5, 6))
-}
-
-/// Nor this. Tried with one model of each family in December 2026. MAI forgets what it has thought with
-/// the next prompt, and older ones of Claude and GPT probably do so, too.
-fn keeps_thoughts(id: &str) -> bool {
-    match id.split_once('-') {
-        Some(("claude", _)) => version(id) >= Some((5, 5)),
-        Some(("gpt", _)) => version(id) >= Some((5, 6)),
-        Some(("grok", _)) => version(id) >= Some((4, 7)),
-        _ => false,
-    }
-}
-
-/// Nor this, not even in Copilot's own list. Tried with each model in January 2027: only GPT-6.3 Astra can
-/// hear. If a newer one can't after all, its server says so, and [`Provider`](crate::Provider) remembers it.
-fn hears(id: &str) -> bool {
-    id.starts_with("gpt-") && version(id) >= Some((6, 3))
-}
-
-/// The first number in an ID such as `gpt-6-luna` or `claude-opus-5.6`.
-fn version(id: &str) -> Option<(u32, u32)> {
-    id.split('-').find_map(|part| {
-        let (major, minor) = part.split_once('.').unwrap_or((part, "0"));
-        Some((major.parse().ok()?, minor.parse().ok()?))
-    })
 }
 
 /// Reads the list and leaves out what an agent can't use: models that are turned off, that can't
@@ -213,10 +149,10 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
             let window = limits.max_context_window_tokens?;
             Some(window.saturating_sub(max_output_tokens))
         })?;
-        let prices = prices(&entry.id, entry.billing).unwrap_or_default();
+        let prices = token_prices(&entry.id, entry.billing).unwrap_or_default();
         let efforts = entry.supported_reasoning_efforts.unwrap_or_default();
         let forgets = !efforts.is_empty() && !can_change_effort(&entry.id);
-        let cache_prices = prices.of_cache();
+        let cache_prices = prices.prices().of_cache(|price| prices.of_token(price));
         Some(Candidate {
             adaptive_thinking: supports.adaptive_thinking,
             default_effort: entry.default_reasoning_effort,
@@ -291,6 +227,7 @@ impl Candidate {
         Ok(Model {
             name_there: self.info.id.clone(),
             origin: None,
+            company: None,
             endpoint: Endpoint::new(api, &endpoint.base_url, headers, secrets)?,
             system_role: "developer",
             adaptive_thinking: adaptive_thinking.is_some_and(|support| support != "unsupported"),
@@ -323,35 +260,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-
-    #[test]
-    fn newer_models_can_do_more() {
-        for (id, effort, cache, thoughts, sound) in [
-            ("claude-opus-5.6", true, false, true, false),
-            ("claude-haiku-5.5", true, false, true, false),
-            ("claude-sonnet-5", false, false, false, false),
-            ("claude-haiku-4.5", false, false, false, false),
-            ("claude-opus-6-fast", true, false, true, false),
-            ("gpt-6-luna", true, true, true, false),
-            ("gpt-6.2-astra", true, true, true, false),
-            ("gpt-6.3-astra", true, true, true, true),
-            ("gpt-10.1-sol", true, true, true, true),
-            ("gpt-5.6-sol-fast", false, true, true, false),
-            ("gpt-5.3-codex", false, false, false, false),
-            ("gpt-next", false, false, false, false),
-            ("grok-6.4", false, false, true, false),
-            ("mai-code-2-flash", false, false, false, false),
-            ("gemini-4-neon", false, false, false, false),
-        ] {
-            let can = (
-                can_change_effort(id),
-                has_cache_options(id),
-                keeps_thoughts(id),
-                hears(id),
-            );
-            assert_eq!(can, (effort, cache, thoughts, sound), "{id}");
-        }
-    }
 
     /// Copilot has charged just that for the first two when the effort changed: 1.5352 credits for
     /// 4,040 tokens, and 0.1152 for about 5,000.

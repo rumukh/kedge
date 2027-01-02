@@ -9,7 +9,7 @@ use reqwest::{
     redirect::Policy,
 };
 use sepulkit_core::{
-    message::AssistantMessage,
+    message::{AssistantMessage, Usage},
     model::{Expected, MakeWay, ModelError, ModelErrorKind, ReplyEvent, ReplyStream},
 };
 use tokio::{
@@ -18,8 +18,9 @@ use tokio::{
 };
 
 use crate::{
-    access::{Endpoint, Model},
+    access::{Model, Secrets},
     api::{Api, Prepared, Progress, ReadReply},
+    company::Company,
     error::{Complaint, error, retry_after, shorten},
     estimate,
     sse::Decoder,
@@ -84,7 +85,7 @@ pub(crate) enum Failure {
 }
 
 /// On Linux, this only happens without the certificates of the system, such as in a small container.
-const NO_NETWORK: &str = match cfg!(target_os = "linux") {
+pub(crate) const NO_NETWORK: &str = match cfg!(target_os = "linux") {
     true => "Can't use the network. Maybe the package `ca-certificates` is missing",
     false => "Can't use the network",
 };
@@ -124,12 +125,16 @@ impl Http {
         if endpoint.api == Api::Messages {
             request = request.header(VERSION.0, VERSION.1);
             let betas = [
-                prepared.strict.then_some(STRICT),
+                (prepared.strict || prepared.drops_thoughts).then_some(STRICT),
                 prepared.changes_effort.then_some(CHANGED_EFFORT),
             ];
             let betas: Vec<_> = betas.into_iter().flatten().collect();
             if !betas.is_empty() {
-                request = request.header("anthropic-beta", betas.join(","));
+                let name = match model.is_sent_on() {
+                    true => "x-anthropic-beta",
+                    false => "anthropic-beta",
+                };
+                request = request.header(name, betas.join(","));
             }
         }
         let first_byte = Instant::now() + self.limits.first_byte;
@@ -142,7 +147,7 @@ impl Http {
         let status = response.status().as_u16();
         tracing::debug!(status, api = ?endpoint.api, "answer");
         if status >= 400 {
-            return Err(refusal(response, endpoint, first_byte).await);
+            return Err(refusal(response, model, first_byte).await);
         }
         let kind = response.headers().get(CONTENT_TYPE);
         let kind = kind.and_then(|kind| kind.to_str().ok()).unwrap_or_default();
@@ -178,7 +183,7 @@ const VERSION: (HeaderName, HeaderValue) = (
     HeaderValue::from_static("2023-06-01"),
 );
 
-/// Claude then says which earlier thoughts were lost, and why.
+/// Claude then says which earlier thoughts were lost, and why. And it does as the request says with those.
 const STRICT: &str = "thinking-binding-controls-2026-08-01";
 
 /// Claude then accepts a new effort within the conversation.
@@ -240,8 +245,8 @@ impl Reading {
             }
             // Whatever happens after the end of a reply, it has been paid for.
             _ if reader.progress() != Progress::Writing => {
-                let reply = Box::new(reader.finish(&mut self.held));
-                Ok(ReplyEvent::Finished(reply))
+                let reply = reader.finish(&mut self.held);
+                Ok(ReplyEvent::Finished(Box::new(self.with_cost(reply))))
             }
             // The same goes for everything that's finished.
             _ if can_end => {
@@ -252,10 +257,22 @@ impl Reading {
                 let reason = "The reply broke off before it was complete.";
                 Err(error(ModelErrorKind::Connection, reason))
             }
-            Err(reason) => Err(presentable(reason, &self.model.endpoint)),
+            Err(reason) => Err(presentable(reason, &self.model.endpoint.secrets)),
         };
         self.show_held();
         self.ready.push_back(end);
+    }
+
+    /// Anthropic only says how many tokens there were.
+    fn with_cost(&self, reply: AssistantMessage) -> AssistantMessage {
+        let usage = reply.usage.map(|usage| match usage.cost {
+            None if self.model.company.is_some() => Usage {
+                cost: estimate::by_list(&usage, &self.model, self.short_cache),
+                ..usage
+            },
+            _ => usage,
+        });
+        AssistantMessage { usage, ..reply }
     }
 
     fn make_way(&self, reader: Box<dyn ReadReply>) -> AssistantMessage {
@@ -353,13 +370,30 @@ async fn until(time: Option<Instant>) {
 
 /// Makes a message fit for the user. The credential goes first, because a part of it could remain
 /// if the message was cut before.
-fn presentable(mut reason: ModelError, endpoint: &Endpoint) -> ModelError {
-    reason.message = shorten(&endpoint.hide(&reason.message));
+pub(crate) fn presentable(mut reason: ModelError, secrets: &Secrets) -> ModelError {
+    reason.message = shorten(&secrets.hide(&reason.message));
     reason
 }
 
-/// What the server says about a request that it refused.
-async fn refusal(mut response: Response, endpoint: &Endpoint, until: Instant) -> Failure {
+async fn refusal(response: Response, model: &Model, until: Instant) -> Failure {
+    let (complaint, wait) = listen(response, model.company, until).await;
+    let failure = match &complaint {
+        it if it.is_about_credentials() => Failure::Credential,
+        it if it.is_about_hearing() => Failure::Hearing,
+        it if it.is_about_format() => Failure::Format,
+        _ => Failure::Other,
+    };
+    let mut error = presentable(complaint.into_error(), &model.endpoint.secrets);
+    error.retry_after = wait;
+    failure(error)
+}
+
+/// What a server says about a request that it refused, and how long to wait before the next one.
+pub(crate) async fn listen(
+    mut response: Response,
+    company: Option<&'static Company>,
+    until: Instant,
+) -> (Complaint, Option<Duration>) {
     const LONGEST: usize = 64 * 1024;
     let status = response.status().as_u16();
     let wait = retry_after(response.headers());
@@ -370,16 +404,8 @@ async fn refusal(mut response: Response, endpoint: &Endpoint, until: Instant) ->
     {
         body.extend_from_slice(&chunk);
     }
-    let complaint = Complaint::from_answer(status, &String::from_utf8_lossy(&body));
-    let failure = match &complaint {
-        it if it.is_about_credentials() => Failure::Credential,
-        it if it.is_about_hearing() => Failure::Hearing,
-        it if it.is_about_format() => Failure::Format,
-        _ => Failure::Other,
-    };
-    let mut error = presentable(complaint.into_error(), endpoint);
-    error.retry_after = wait;
-    failure(error)
+    let complaint = Complaint::from_answer(company, status, &String::from_utf8_lossy(&body));
+    (complaint, wait)
 }
 
 fn silent(what: &str, limit: Duration) -> ModelError {

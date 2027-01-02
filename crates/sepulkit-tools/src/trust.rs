@@ -22,7 +22,11 @@ pub struct ForStrangers {
 /// The files and folders that decide what an agent may do and what it's told. It may only change
 /// them with approval, wherever they are.
 #[derive(Clone, Default)]
-pub struct OwnSettings(Arc<[PathBuf]>);
+pub struct OwnSettings {
+    all: Arc<[PathBuf]>,
+    /// Those of them with keys and passwords of the user. An agent may only read them with approval, too.
+    keys: Arc<[PathBuf]>,
+}
 
 /// Those that count right now. All tools share them, and they can be replaced at any time.
 #[derive(Default)]
@@ -42,7 +46,16 @@ impl CurrentSettings {
     pub fn replace(&self, paths: Vec<PathBuf>) {
         // This looks at the disk, so nobody should have to wait for it.
         let new = OwnSettings::new(paths);
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = new;
+        self.change(|now| now.all = new.all);
+    }
+
+    /// From now on, these are those with keys.
+    pub fn set_keys(&self, files: Vec<PathBuf>) {
+        self.change(|now| now.keys = files.into());
+    }
+
+    fn change(&self, change: impl FnOnce(&mut OwnSettings)) {
+        change(&mut self.0.write().unwrap_or_else(PoisonError::into_inner));
     }
 }
 
@@ -52,30 +65,44 @@ impl OwnSettings {
         let real = paths.iter().filter_map(|path| paths::target(path).ok());
         let real: Vec<_> = real.filter(|path| !paths.contains(path)).collect();
         paths.extend(real);
-        Self(paths.into())
+        Self {
+            all: paths.into(),
+            keys: Arc::default(),
+        }
+    }
+
+    /// The files with keys and passwords.
+    pub fn keys(&self) -> &[PathBuf] {
+        &self.keys
+    }
+
+    /// Whether a path leads to one of those.
+    pub fn has_key(&self, path: &Path) -> bool {
+        let is_it = |target: PathBuf| self.keys.iter().any(|key| paths::is_in(&target, key));
+        !self.keys.is_empty() && paths::target(path).is_ok_and(is_it)
     }
 
     /// Whether a path is one of them, or in one of them.
     pub fn contain(&self, target: &Path) -> bool {
-        self.0.iter().any(|own| paths::is_in(target, own))
+        self.all.iter().any(|own| paths::is_in(target, own))
     }
 
     /// Whether a folder has one of them in it.
     pub fn are_in(&self, folder: &Path) -> bool {
-        self.0.iter().any(|own| paths::is_in(own, folder))
+        self.all.iter().any(|own| paths::is_in(own, folder))
     }
 
     /// Whether a folder is the one that some of them are in, such as `~/.copilot`. Whatever is put there
     /// can be one of them.
     pub fn are_right_in(&self, folder: &Path) -> bool {
         let is_it = |parent: &Path| paths::is_in(folder, parent) && paths::is_in(parent, folder);
-        self.0.iter().any(|own| own.parent().is_some_and(is_it))
+        self.all.iter().any(|own| own.parent().is_some_and(is_it))
     }
 
     /// Whether it's worth finding out where a path leads. That takes much longer than this.
     pub fn may_contain(&self, path: &str) -> bool {
         let path = path.to_lowercase();
-        let names = self.0.iter().flat_map(|own| [own.parent(), Some(own)]);
+        let names = self.all.iter().flat_map(|own| [own.parent(), Some(own)]);
         let mut names = names.filter_map(|path| path?.file_name());
         names.any(|name| path.contains(&name.to_string_lossy().to_lowercase()))
     }
@@ -117,6 +144,10 @@ pub fn away(name: &str, is_trusted: bool) -> String {
 pub const MOVED_AWAY: &str = "this leads to another computer now, and the user has to agree to that \
                               first. Call it again.";
 
+/// The same for a file with keys.
+pub const MOVED_TO_KEYS: &str = "this leads to a file with keys of the user now, and the user has to agree to \
+                                 that first. Call it again.";
+
 /// The same for another place on this computer.
 pub const MOVED: &str = "this leads somewhere else than a moment ago, and the user has to agree to that first. Call it again.";
 
@@ -133,3 +164,4 @@ pub const INTERNET: &str = "May commands in this folder use the internet? They c
                             of Windows.";
 
 pub const OWN: &str = "This changes Sepulkit's own settings or instructions.";
+pub const KEYS: &str = "This reads keys or passwords that you've given to Sepulkit.";

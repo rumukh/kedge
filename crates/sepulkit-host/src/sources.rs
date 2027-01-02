@@ -8,22 +8,32 @@
 //! Sepulkit never goes from one source to another by itself. That's another company with another price, and it
 //! gets to read the whole conversation. So that's always up to the user.
 
-use std::{
-    iter,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
+use ahp_types::state::AutomationEntry;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use sepulkit_core::model::{
     MakeWay, ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, ReplyStream,
 };
-use sepulkit_link::extension::ModelSource;
-use tokio::sync::Notify;
+use sepulkit_link::{automations::EntryExtra, extension::ModelSource, sources::KeyPage};
+use sepulkit_models::refused_key;
+use tokio::sync::{self, Notify};
+use tokio_util::sync::CancellationToken;
+
+use crate::settings::Memory;
 
 /// What the ID of a model says about where it's from. Copilot's don't say anything.
 pub fn origin(model: &str) -> Option<&str> {
     model.split_once('/').map(|(origin, _)| origin)
+}
+
+/// The source of the model that the next new session of this automation gets. `None` is Copilot.
+pub fn source_of_runs(automation: &AutomationEntry) -> Option<String> {
+    match &automation.definition.session.model {
+        Some(model) => origin(&model.id).map(str::to_owned),
+        None => EntryExtra::of(automation).source,
+    }
 }
 
 /// See [the module](self).
@@ -32,9 +42,13 @@ pub struct Source {
     pub id: Option<String>,
     /// For people.
     pub name: String,
+    /// Where its keys are from, if the user has one.
+    pub keys: Option<KeyPage>,
     pub models: Arc<dyn ModelProvider>,
     /// Fires when its list may not be true any more.
-    pub ask: Notify,
+    pub ask: Arc<Notify>,
+    /// Fires when the user has removed it, or given it another key.
+    pub end: CancellationToken,
     wanted: Mutex<Wanted>,
 }
 
@@ -65,12 +79,33 @@ impl Default for Wanted {
 impl Source {
     /// One beside Copilot. The IDs of all its models have to start with `id` and a slash.
     pub fn new(id: &str, name: &str, models: Arc<dyn ModelProvider>) -> Self {
+        let ask = Arc::<Notify>::default();
         Self {
             id: Some(id.into()),
             name: name.into(),
-            models: Arc::new(Beside(models)),
-            ask: Notify::new(),
+            keys: None,
+            models: Arc::new(Beside {
+                models,
+                refused: None,
+                ask: ask.clone(),
+            }),
+            ask,
+            end: CancellationToken::new(),
             wanted: Mutex::default(),
+        }
+    }
+
+    /// The same for one that knows the user by a key. `keys` is where they get another one.
+    pub fn with_key(id: &str, name: &str, keys: &KeyPage, models: Arc<dyn ModelProvider>) -> Self {
+        let source = Self::new(id, name, models.clone());
+        Self {
+            keys: Some(keys.clone()),
+            models: Arc::new(Beside {
+                models,
+                refused: Some(refused_key(id, name)),
+                ask: source.ask.clone(),
+            }),
+            ..source
         }
     }
 
@@ -78,8 +113,10 @@ impl Source {
         Self {
             id: None,
             name: "GitHub Copilot".into(),
+            keys: None,
             models,
-            ask: Notify::new(),
+            ask: Arc::default(),
+            end: CancellationToken::new(),
             wanted: Mutex::default(),
         }
     }
@@ -131,15 +168,23 @@ impl Source {
 /// All of them.
 pub struct Sources {
     copilot: Arc<Source>,
-    others: Vec<Arc<Source>>,
+    others: RwLock<Vec<Arc<Source>>>,
+    /// Whoever adds one or removes one holds this.
+    pub changing: sync::Mutex<()>,
 }
 
 impl Sources {
     pub fn new(copilot: Arc<dyn ModelProvider>, others: Vec<Source>) -> Self {
         Self {
             copilot: Arc::new(Source::copilot(copilot)),
-            others: others.into_iter().map(Arc::new).collect(),
+            others: RwLock::new(others.into_iter().map(Arc::new).collect()),
+            changing: sync::Mutex::default(),
         }
+    }
+
+    fn others(&self) -> Vec<Arc<Source>> {
+        let others = self.others.read().unwrap_or_else(PoisonError::into_inner);
+        others.clone()
     }
 
     pub fn copilot(&self) -> &Arc<Source> {
@@ -147,39 +192,70 @@ impl Sources {
     }
 
     /// Copilot is the first one.
-    pub fn all(&self) -> impl Iterator<Item = &Arc<Source>> {
-        iter::once(&self.copilot).chain(&self.others)
+    pub fn all(&self) -> Vec<Arc<Source>> {
+        let mut all = self.others();
+        all.insert(0, self.copilot.clone());
+        all
     }
 
     /// The one that a model is from. If that isn't there any more, it's Copilot, which doesn't know this model.
     /// So whoever wants to ask something should take [`Host::provider_of`](crate::host::Host::provider_of).
-    pub fn of(&self, model: &str) -> &Arc<Source> {
-        let is_from = |it: &&Arc<Source>| it.id.as_deref() == origin(model);
-        self.others.iter().find(is_from).unwrap_or(&self.copilot)
+    pub fn of(&self, model: &str) -> Arc<Source> {
+        let is_from = |it: &Arc<Source>| it.id.as_deref() == origin(model);
+        let found = self.others().into_iter().find(is_from);
+        found.unwrap_or_else(|| self.copilot.clone())
     }
 
     pub fn has_others(&self) -> bool {
-        !self.others.is_empty()
+        !self.others().is_empty()
     }
 
     /// Without Copilot, which has none.
     pub fn ids(&self) -> Vec<String> {
-        self.others.iter().filter_map(|it| it.id.clone()).collect()
+        self.others()
+            .iter()
+            .filter_map(|it| it.id.clone())
+            .collect()
     }
 
-    /// What clients see of those beside Copilot.
-    pub fn show(&self) -> Vec<ModelSource> {
-        let others = self.others.iter().filter_map(|it| {
+    /// Takes the place of the one with the same ID, if there is one.
+    pub fn put(&self, source: Source) -> Arc<Source> {
+        let source = Arc::new(source);
+        let mut others = self.others.write().unwrap_or_else(PoisonError::into_inner);
+        match others.iter_mut().find(|it| it.id == source.id) {
+            Some(old) => std::mem::replace(old, source.clone()).end.cancel(),
+            None => others.push(source.clone()),
+        }
+        source
+    }
+
+    pub fn take(&self, id: &str) {
+        let mut others = self.others.write().unwrap_or_else(PoisonError::into_inner);
+        others.retain(|source| {
+            let stays = source.id.as_deref() != Some(id);
+            if !stays {
+                source.end.cancel();
+            }
+            stays
+        });
+    }
+
+    /// What clients see of those beside Copilot. `memory` has their models.
+    pub fn show(&self, memory: &Memory) -> Vec<ModelSource> {
+        let others = self.others();
+        let others = others.iter().filter_map(|it| {
+            let models = memory.models_of(it.id.as_deref()).len();
             Some(ModelSource {
                 id: it.id.clone()?,
                 name: it.name.clone(),
                 problem: it.wanted().problem.clone(),
+                models: u32::try_from(models).unwrap_or(u32::MAX),
+                keys: it.keys.clone(),
             })
         });
         others.collect()
     }
 }
-
 /// Stands for a source that nobody should ask, and only says why.
 pub struct Nobody(ModelError);
 
@@ -189,6 +265,12 @@ impl Nobody {
     pub fn without_sign_in() -> Self {
         let message = "This model is from GitHub Copilot, and you aren't signed in there.";
         Self::new(ModelErrorKind::SignInNeeded, message)
+    }
+
+    /// One that the user has added, if its key isn't of any use.
+    pub fn without_key(name: &str, problem: &str) -> Self {
+        let message = format!("{name} needs its key again: {problem}.");
+        Self::new(ModelErrorKind::NotAllowed, message)
     }
 
     /// One that isn't there any more.
@@ -219,7 +301,13 @@ impl ModelProvider for Nobody {
 
 /// For Sepulkit, signing in means GitHub. So if somebody else doesn't accept the user's key, that's another
 /// kind of error, and nobody has to sign in because of that.
-struct Beside(Arc<dyn ModelProvider>);
+struct Beside {
+    models: Arc<dyn ModelProvider>,
+    /// What to say if that's how it is with the list. `None` if the user has no key there.
+    refused: Option<String>,
+    /// See [`Source::ask`].
+    ask: Arc<Notify>,
+}
 
 fn not_github(error: ModelError) -> ModelError {
     match error.kind {
@@ -234,11 +322,25 @@ fn not_github(error: ModelError) -> ModelError {
 #[async_trait]
 impl ModelProvider for Beside {
     async fn models(&self) -> Result<Vec<ModelInfo>, ModelError> {
-        self.0.models().await.map_err(not_github)
+        let models = self.models.models().await;
+        models.map_err(|error| match &self.refused {
+            Some(refused) if error.kind == ModelErrorKind::SignInNeeded => ModelError {
+                message: refused.clone(),
+                ..not_github(error)
+            },
+            _ => not_github(error),
+        })
     }
 
     async fn reply(&self, request: ModelRequest, way: MakeWay) -> Result<ReplyStream, ModelError> {
-        let reply = self.0.reply(request, way).await.map_err(not_github)?;
+        let reply = self.models.reply(request, way).await;
+        let reply = reply.map_err(|error| {
+            if error.kind == ModelErrorKind::SignInNeeded {
+                // Others should hear of it before they ask for something as well.
+                self.ask.notify_one();
+            }
+            not_github(error)
+        })?;
         Ok(reply.map(|event| event.map_err(not_github)).boxed())
     }
 }

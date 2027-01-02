@@ -58,7 +58,8 @@ pub struct TimesKept {
 
 impl TimesKept {
     pub fn see(&mut self, Entry { at, record }: &Entry) {
-        let (sent, model, usage) = match record {
+        // A whole reply says at its end what it has used.
+        let (sent, model, usage, is_whole) = match record {
             // If it was for a turn, it's a part of that.
             Record::Refreshed {
                 request,
@@ -75,24 +76,26 @@ impl TimesKept {
             }
             Record::Replied { request, reply, .. } | Record::CutShort { request, reply, .. } => {
                 let model = Some(reply.model.clone());
-                (sent_at(*request, *at), model, reply.usage)
+                let is_cut = matches!(record, Record::CutShort { .. }) || reply.stop.is_made_way();
+                (sent_at(*request, *at), model, reply.usage, !is_cut)
             }
             // That's a request as well. Without a summary, there was none for this.
             Record::StretchStarted(stretch) if stretch.summary.is_some() => {
                 let model = stretch.carried.model.model.clone();
-                (*at, Some(model), stretch.summary)
+                (*at, Some(model), stretch.summary, true)
             }
             // Without that, it may not even have reached the server.
             Record::RequestFailed {
                 usage: Some(usage), ..
-            } => (*at, None, Some(*usage)),
+            } => (*at, None, Some(*usage), false),
             _ => return,
         };
-        // What a reply has used that had to make way is an estimate. Only the server that has kept the
-        // conversation says at the start of a reply how much of it was still there.
+        // What any other one has used is an estimate. Only the server that has kept the conversation says at the
+        // start of a reply how much of it was still there. If the cost is an estimate, that says nothing: not every
+        // server says what it takes.
         let is_said = |usage: &Usage| {
             let is_estimate = usage.cost.is_some_and(|cost| cost.is_estimate);
-            usage.input > 0 && !(is_estimate && self.is_other)
+            usage.input > 0 && (is_whole || !(is_estimate && self.is_other))
         };
         let next = NextRequest {
             sent,
@@ -198,6 +201,14 @@ mod tests {
         Entry { at, record }
     }
 
+    fn made_way(minutes: u64, usage: Option<Usage>) -> Entry {
+        let mut entry = replied(minutes, usage);
+        if let Record::Replied { reply, .. } = &mut entry.record {
+            reply.stop = StopReason::made_way();
+        }
+        entry
+    }
+
     fn asked(model: &str) -> Entry {
         let (model, effort) = (model.into(), None);
         Entry {
@@ -268,9 +279,11 @@ mod tests {
             (vec![failed(None), replied(91, all)], Some(true)),
             (vec![failed(nothing), replied(91, all)], Some(false)),
             // It had to make way, but this server has said it at the start.
-            (vec![replied(91, estimate)], Some(true)),
-            (vec![asked("gpt"), replied(91, estimate)], None),
+            (vec![made_way(91, estimate)], Some(true)),
+            (vec![asked("gpt"), made_way(91, estimate)], None),
             (vec![asked("gpt"), replied(91, nothing)], Some(false)),
+            // This one only doesn't say what it takes for all of that.
+            (vec![asked("claude"), replied(91, estimate)], Some(true)),
         ] {
             let entries = [vec![kept(57)], next].concat();
             assert_eq!(times(&entries), [(60, has_helped)], "{entries:?}");

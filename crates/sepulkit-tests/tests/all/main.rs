@@ -15,6 +15,7 @@ mod chats;
 mod choices;
 mod cli;
 mod cli_automations;
+mod companies;
 mod connections;
 #[allow(dead_code)]
 #[path = "../../../sepulkit-import/tests/import/copilot.rs"]
@@ -24,6 +25,7 @@ mod extension_kills;
 mod extensions;
 mod find;
 mod imports;
+mod keys;
 mod kills;
 mod leaks;
 #[cfg(windows)]

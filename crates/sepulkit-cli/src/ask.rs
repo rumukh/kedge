@@ -37,7 +37,7 @@ pub async fn run(
     }
     if let Some(model) = model {
         work::wait_for_models(&mut link, &mut Silent).await?;
-        message["model"] = json!(work::read_model(&link, model)?);
+        message["model"] = json!(work::read_model(&mut link, model).await?);
     }
     // Another device doesn't know any session from here.
     let from = own_session()

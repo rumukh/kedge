@@ -135,6 +135,10 @@ pub const OTHER_SOURCE: &str = "SEPULKIT_TEST_OTHER_SOURCE";
 /// What the IDs of its models start with, and its name.
 pub const OTHER: (&str, &str) = ("other", "Another company");
 
+/// With this variable, the user can add the companies that really exist. Its value is the address of a server that
+/// stands for all of them.
+pub const COMPANIES: &str = "SEPULKIT_TEST_COMPANIES";
+
 /// As long as there's a file with this name, that source only says what's in there. If that's about a key, it
 /// doesn't accept the user's.
 pub const OTHER_FAILS: &str = "other-fails";

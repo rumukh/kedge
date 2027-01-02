@@ -57,7 +57,7 @@ impl World {
             },
             edit: Edit::new(limits.clone(), Arc::default(), Arc::default()),
             write: Write::new(limits, Arc::default()),
-            read: Read::new(locks.clone()),
+            read: Read::new(Arc::default(), locks.clone()),
             locks,
             root,
         }

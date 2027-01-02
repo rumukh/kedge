@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use futures_util::{future::join_all, stream};
 use sepulkit_core::message::{AssistantPart, StopReason, Usage};
-use sepulkit_models::Limits;
+use sepulkit_models::{Limits, OPENROUTER};
 use serde_json::{Value, json};
 use tokio::{sync::mpsc::UnboundedSender, time::timeout};
 
@@ -423,7 +423,7 @@ async fn what_it_has_cost_is_an_estimate() {
     };
     for (api, events, (input, cached, written), output) in [
         (Api::Messages, claude, (5_000, 4_000, 996), 1_000),
-        (Api::Responses, gpt, (9_000, 8_000, 0), 1_000),
+        (Api::Responses, gpt.clone(), (9_000, 8_000, 0), 1_000),
         (Api::ChatCompletions, gemini, (9_000, 8_000, 0), 1_055),
     ] {
         for (is_large, short_cache) in [(false, false), (true, false), (false, true)] {
@@ -465,6 +465,24 @@ async fn what_it_has_cost_is_an_estimate() {
         }
     }
 
+    // If OpenRouter doesn't hear what was in the cache, it takes the normal price for all of it.
+    let request = ModelRequest {
+        model: "openrouter/gpt".into(),
+        expected,
+        ..hello(Api::Responses)
+    };
+    let live = Live::with(request, MORE, |access| {
+        access.has_prices = true;
+        (access.origin, access.company) = (Some("openrouter"), Some(&OPENROUTER));
+    });
+    let live = live.await;
+    live.way.set(true);
+    live.send(&[&format!("data: {}\n\n", gpt[0])]);
+    let usage = live.ends().await.1.usage.unwrap();
+    assert_eq!((usage.input, usage.cache_read), (9_000, 0));
+    let cost = usage.cost.unwrap();
+    assert_eq!(cost.nanos, credits(10 * 9_000 + 50 * 1_000).nanos);
+
     // By its server's count, the recorded one had 112 tokens. Limits have to hold, so more is better than less.
     let (events, places) = events("claude-tools");
     let live = Live::start(Api::Messages).await;
@@ -473,6 +491,7 @@ async fn what_it_has_cost_is_an_estimate() {
     let output = live.ends().await.1.usage.unwrap().output;
     assert!((112..=150).contains(&output), "{output} tokens");
 }
+
 /// The next request has everything that was finished, exactly as it came, also a thought alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_was_finished_goes_back_to_the_server() {

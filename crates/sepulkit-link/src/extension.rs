@@ -42,6 +42,7 @@
 //! | Everything in [`changes`](crate::changes) | What a turn has changed, and what was checked since then. AHP's changesets only know files |
 //! | Everything in [`devices`](crate::devices) | Pairing other devices, and what they may do |
 //! | Everything in [`extensions`](crate::extensions) | Programs that add tools, panels, commands and themes while Sepulkit runs |
+//! | Everything in [`sources`](crate::sources) | Models from somebody else, for whoever has a key there |
 //! | Everything in [`versions`](crate::versions) | Changing Sepulkit itself while it runs |
 //! | Everything in [`web`](crate::web) | Looking something up on the web. Only the host has the sign-in for the search |
 
@@ -66,6 +67,7 @@ use crate::{
     extensions::Question,
     files,
     remote::address::Address,
+    sources::{KeyPage, SourceOffer},
     versions::{ChangeEnd, RunningVersion, VersionChange},
 };
 
@@ -228,6 +230,10 @@ pub const USE_MODEL: &str = "x-sepulkit/useModel";
 pub struct UseModel {
     pub channel: Uri,
     pub model: ModelSelection,
+    /// An agent wants this. New sessions also get what the user has chosen last for a chat, but not what an agent
+    /// has.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_agent: bool,
 }
 
 /// A request to [`HOST`] with [`FindFiles`], answered with [`FoundFiles`]. It's for `@` in a prompt.
@@ -687,6 +693,11 @@ pub struct FromAgent {
     #[serde(flatten)]
     pub starter: Starter,
     pub chain: Chain,
+    /// The ID of the [source](ModelSource) that its model is from. Missing if that's Copilot. If nobody says which
+    /// model a new session gets, it stays with that one: another source is another company, and only the user
+    /// goes there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// The agent that has started a session.
@@ -780,6 +791,10 @@ pub struct HostState {
     /// signed in. Missing if there isn't, or if the host is from before that.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<ModelSource>,
+    /// Who else has models for whoever has a key there, without those that are among the sources. See
+    /// [`ADD_SOURCE`](crate::sources::ADD_SOURCE).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offers: Vec<SourceOffer>,
     /// The agent works in these and everything below them without asking, except for commands
     /// that can't be undone.
     pub trusted_folders: Vec<String>,
@@ -864,6 +879,13 @@ pub struct ModelSource {
     /// are still in the list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// How many models it has. The list that every client gets may have fewer, see
+    /// [`FIND_MODELS`](crate::sources::FIND_MODELS).
+    #[serde(default)]
+    pub models: u32,
+    /// Where the user gets another key. Missing if it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<KeyPage>,
 }
 
 /// Whether the host can use the models of GitHub Copilot.
@@ -1621,8 +1643,12 @@ impl Cost {
     /// `1.3 credits`, `$0.42` or `1.3 credits and $0.42`, and with an `about` before that if it's an
     /// estimate.
     pub fn words(&self) -> String {
-        let amount = self.amount();
-        match self.is_estimate {
+        self.about(self.amount())
+    }
+
+    /// What's less than something is vague enough.
+    fn about(&self, amount: String) -> String {
+        match self.is_estimate && !amount.starts_with("less than") {
             true => format!("about {amount}"),
             false => amount,
         }
@@ -1631,22 +1657,31 @@ impl Cost {
     /// Compared with a limit in credits: `6 of 200 credits`, `$0.42 of $2.00`, or `44 of 200 credits, with
     /// $0.42` if it's both.
     pub fn words_of(&self, limit: u32) -> String {
-        let about = if self.is_estimate { "about " } else { "" };
         let most = self.as_limit(limit);
-        match (self.nanos.saturating_sub(self.in_dollars), self.in_dollars) {
-            (_, 0) => format!("{about}{} of {most}", self.number(self.nanos)),
-            (0, in_dollars) => format!("{about}{} of {most}", dollars(in_dollars)),
-            (_, in_dollars) => {
-                let (number, in_dollars) = (self.number(self.nanos), dollars(in_dollars));
-                format!("{about}{number} of {most}, with {in_dollars}")
-            }
-        }
+        self.about(
+            match (self.nanos.saturating_sub(self.in_dollars), self.in_dollars) {
+                (_, 0) => format!("{} of {most}", self.number(self.nanos)),
+                (0, in_dollars) => format!("{} of {most}", dollars(in_dollars)),
+                (_, in_dollars) => {
+                    let (number, in_dollars) = (self.number(self.nanos), dollars(in_dollars));
+                    format!("{number} of {most}, with {in_dollars}")
+                }
+            },
+        )
     }
 
     /// A limit in credits for something that has cost this: `200 credits`, or `$2.00` if all of it was paid in
     /// dollars.
     pub fn as_limit(&self, credits: u32) -> String {
-        match self.in_dollars > 0 && self.in_dollars >= self.nanos {
+        Self::limit(
+            credits,
+            self.in_dollars > 0 && self.in_dollars >= self.nanos,
+        )
+    }
+
+    /// The same for something that hasn't cost anything yet.
+    pub fn limit(credits: u32, in_dollars: bool) -> String {
+        match in_dollars {
             true => dollars(u64::from(credits) * 1_000_000_000),
             false => counted(credits as usize, "credit", "credits"),
         }
@@ -1790,6 +1825,7 @@ mod tests {
                 Cost {
                     nanos: 500_000_000,
                     in_dollars: 500_000_000,
+                    is_estimate: true,
                     ..cost(0, 0)
                 },
                 "less than $0.01",
@@ -1891,6 +1927,10 @@ mod tests {
 
     #[test]
     fn the_host_state_travels_in_an_ordinary_action() {
+        let page = |address: &str| KeyPage {
+            address: address.into(),
+            advice: "Set a limit.".into(),
+        };
         let state = HostState {
             identity: Identity {
                 instance: Uuid::now_v7(),
@@ -1905,6 +1945,15 @@ mod tests {
                 id: "anthropic".into(),
                 name: "Anthropic".into(),
                 problem: Some("It's closed.".into()),
+                models: 9,
+                keys: Some(page("https://example.com/keys")),
+            }],
+            offers: vec![SourceOffer {
+                id: "openrouter".into(),
+                name: "OpenRouter".into(),
+                about: "Nearly all models".into(),
+                keys: page("https://example.com/more-keys"),
+                is_plain: true,
             }],
             trusted_folders: vec!["/work".into()],
             model: None,

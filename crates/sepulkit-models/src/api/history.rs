@@ -22,8 +22,8 @@ pub(super) enum Entry<'a> {
     User(Vec<Piece<'a>>),
     /// A reply with the same [mark](crate::Model::mark). It goes back exactly as it came.
     Original(&'a RawValue),
-    /// A reply with another one, or whose original is gone. Its thinking is left out, because only the
-    /// original can carry it.
+    /// A reply with another one, or whose original is gone, or whose thoughts the server [would
+    /// refuse](crate::Model::binds_thoughts). Its thinking is left out, because only the original can carry it.
     Rebuilt {
         text: String,
         calls: Vec<Call<'a>>,
@@ -63,6 +63,11 @@ pub(super) enum Piece<'a> {
 pub(super) fn entries<'a>(input: &Input<'a>, efforts: &Efforts<'a>) -> Vec<Entry<'a>> {
     let (history, files) = (&input.request.history, input.files);
     let mark = input.model.mark();
+    // What's in front of the older ones has changed since then.
+    let readable_from = match input.model.binds_thoughts() {
+        true => input.request.started_with,
+        false => 0,
+    };
     let mut entries = Vec::with_capacity(history.len());
     let mut open = Open::default();
     let mut changes = efforts.changes.iter().copied().peekable();
@@ -87,7 +92,10 @@ pub(super) fn entries<'a>(input: &Input<'a>, efforts: &Efforts<'a>) -> Vec<Entry
                     entries.append(&mut open.waiting);
                 }
             }
-            Message::Assistant(reply) => entries.extend(open.reply(reply, &mark)),
+            Message::Assistant(reply) => {
+                let mark = (index >= readable_from).then_some(&*mark);
+                entries.extend(open.reply(reply, mark));
+            }
             Message::ToolResult(result) => open.result(result, files, &mut entries),
         }
     }
@@ -106,8 +114,10 @@ struct Open<'a> {
 }
 
 impl<'a> Open<'a> {
-    fn reply(&mut self, reply: &'a AssistantMessage, mark: &str) -> Option<Entry<'a>> {
-        let original = reply.native.as_ref().filter(|native| native.api == mark);
+    /// An original needs this mark.
+    fn reply(&mut self, reply: &'a AssistantMessage, mark: Option<&str>) -> Option<Entry<'a>> {
+        let original = reply.native.as_ref();
+        let original = original.filter(|native| Some(&*native.api) == mark);
         let mut texts = Vec::new();
         let mut calls = Vec::new();
         for part in &reply.parts {

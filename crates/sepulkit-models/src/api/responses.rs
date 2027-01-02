@@ -11,12 +11,12 @@ use sepulkit_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{
-    Value,
+    Value, json,
     value::{RawValue, to_raw_value},
 };
 
 use super::{
-    Bill, Input, Progress, ReadReply, Sorted,
+    Bill, Charge, Input, Progress, ReadReply, Routing, Sorted,
     effort::Efforts,
     half_known,
     history::{Entry, FileUrl, Piece, entries, note},
@@ -25,7 +25,7 @@ use super::{
     sealed_tokens,
     thoughts::{Thoughts, Transformation},
 };
-use crate::{access::Model, error::Complaint};
+use crate::{access::Model, company::Company, error::Complaint};
 
 #[derive(Serialize)]
 struct Body<'a> {
@@ -45,6 +45,10 @@ struct Body<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<Tool<'a>>,
     input: Vec<Item<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<Routing>,
 }
 
 #[derive(Serialize)]
@@ -53,8 +57,8 @@ struct CacheOptions {
     /// there. With `explicit` and no mark anywhere, it keeps nothing.
     mode: &'static str,
     /// Without it, the server may forget the conversation after half an hour. People often need
-    /// longer for their next prompt. OpenAI takes twice as much for writing then, but Copilot
-    /// doesn't, and reading costs the same.
+    /// longer for their next prompt. OpenAI takes twice as much for writing then, so only Copilot
+    /// gets this. There, it costs the same.
     #[serde(skip_serializing_if = "Option::is_none")]
     ttl: Option<&'static str>,
 }
@@ -87,7 +91,7 @@ enum Item<'a> {
 enum Built<'a> {
     Message {
         role: &'static str,
-        content: Vec<Content<'a>>,
+        content: Words<'a>,
     },
     FunctionCall {
         call_id: Cow<'a, str>,
@@ -101,6 +105,14 @@ enum Built<'a> {
     ConfigurationUpdate {
         reasoning: NewEffort<'a>,
     },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Words<'a> {
+    Pieces(Vec<Content<'a>>),
+    /// What another model has said. OpenRouter wants an ID for pieces of a model, and there's none.
+    Said(String),
 }
 
 #[derive(Serialize)]
@@ -191,7 +203,8 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
     let request = input.request;
     let (mut items, mut marks) = (Vec::new(), 0);
     let say = |role, content: Vec<_>| {
-        (!content.is_empty()).then_some(Item::Built(Built::Message { role, content }))
+        let content = (!content.is_empty()).then_some(Words::Pieces(content))?;
+        Some(Item::Built(Built::Message { role, content }))
     };
     let (shared, own) = request.system_parts();
     for part in [shared, own] {
@@ -243,7 +256,12 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
             }
             Entry::Rebuilt { text, calls } => {
                 if !text.is_empty() {
-                    items.extend(say("assistant", vec![Content::OutputText { text }]));
+                    let content = match input.model.is_sent_on() {
+                        true => Words::Said(text),
+                        false => Words::Pieces(vec![Content::OutputText { text }]),
+                    };
+                    let role = "assistant";
+                    items.push(Item::Built(Built::Message { role, content }));
                 }
                 items.extend(calls.into_iter().map(|call| {
                     Item::Built(Built::FunctionCall {
@@ -276,7 +294,7 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
         prompt_cache_options: input.has_cache_options().then_some(match request.once {
             false => CacheOptions {
                 mode: "implicit",
-                ttl: Some("12h"),
+                ttl: input.model.info.cache_minutes_from_start.map(|_| "12h"),
             },
             true => CacheOptions {
                 mode: "explicit",
@@ -290,12 +308,17 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
         }),
         tools: tools.collect(),
         input: items,
+        session_id: input.session(),
+        provider: input.routing(),
     })
 }
 
 fn mark(item: Option<&mut Item>) {
     let content = match item {
-        Some(Item::Built(Built::Message { content, .. })) => content,
+        Some(Item::Built(Built::Message {
+            content: Words::Pieces(content),
+            ..
+        })) => content,
         Some(Item::Built(Built::FunctionCallOutput { output, .. })) => {
             // Only a list can have a mark. For the model, it's the same.
             if let Output::Text(text) = output {
@@ -345,6 +368,8 @@ struct Response {
     status: Option<String>,
     incomplete_details: Option<IncompleteDetails>,
     error: Option<Value>,
+    /// Only OpenRouter has it, and it says more than the code of the error.
+    error_type: Option<Value>,
     #[serde(default, deserialize_with = "lenient")]
     usage: Option<Counters>,
     #[serde(default, deserialize_with = "lenient")]
@@ -363,6 +388,8 @@ struct Counters {
     input_tokens: u64,
     input_tokens_details: Option<InputDetails>,
     output_tokens: u64,
+    #[serde(flatten)]
+    charge: Charge,
 }
 
 #[derive(Default, Deserialize)]
@@ -398,6 +425,7 @@ struct Sealed<'a> {
 
 pub(super) struct Reader {
     model: String,
+    company: Option<&'static Company>,
     /// See [`Model::mark`].
     mark: String,
     thoughts: Thoughts,
@@ -424,6 +452,7 @@ impl Reader {
     pub fn new(model: &Model, thoughts: Thoughts) -> Self {
         Self {
             model: model.info.id.clone(),
+            company: model.company,
             mark: model.mark(),
             thoughts,
             keeps_thoughts: model.keeps_thoughts,
@@ -519,6 +548,9 @@ impl Reader {
         self.thoughts.check(&response.input_transformations)?;
         self.cost = response.copilot_usage.map(|bill| bill.cost()).or(self.cost);
         self.usage = response.usage;
+        if let (Some(usage), Some(_)) = (&self.usage, self.company) {
+            self.cost = usage.charge.cost();
+        }
         let reason = response
             .incomplete_details
             .and_then(|details| details.reason);
@@ -577,10 +609,14 @@ impl ReadReply for Reader {
                 }
             }
             "response.failed" => {
-                let reason = event.response.and_then(|response| response.error);
-                return Err(Complaint::from_stream(&reason.unwrap_or_default()).into_error());
+                let reason = event.response.map_or(Value::Null, |response| {
+                    json!({ "error": response.error, "error_type": response.error_type })
+                });
+                return Err(Complaint::from_stream(self.company, &reason).into_error());
             }
-            "error" => return Err(Complaint::from_stream(&parse(data)?).into_error()),
+            "error" => {
+                return Err(Complaint::from_stream(self.company, &parse(data)?).into_error());
+            }
             "response.created"
             | "response.in_progress"
             | "response.queued"

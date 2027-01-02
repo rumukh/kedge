@@ -284,6 +284,7 @@ impl World {
             work: None,
             chain: None,
             sent_from: None,
+            source: None,
             needs_trust: false,
             printed: extra.look.is_some().then(|| self.prints.clone().unwrap()),
             pauses: false,
@@ -362,6 +363,7 @@ impl World {
             work: None,
             chain: None,
             sent_from: None,
+            source: None,
             needs_trust: false,
             printed: is_new.then(|| self.prints.clone().unwrap()),
         }

@@ -39,6 +39,7 @@ use crate::{
     running,
     said::{self, Turns},
     screen::{self, Page, Script, Silent, has_user, print},
+    sources,
     transcript::{Input, Progress, Question, Screen, gap, question, show_turn},
     versions::{describe_end, describe_running},
     work::{self, Answer, End, Prompt},
@@ -375,7 +376,12 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 false => work::describe_waiting(chat).iter().for_each(|it| line(it)),
             }
         }
-        Command::Model { model, session } => {
+        Command::Source { what } => return sources::run(link, what, json).await,
+        Command::Model {
+            model,
+            session,
+            all,
+        } => {
             let talk = match session {
                 Some(session) => Some(open(link, &session).await?),
                 None => None,
@@ -385,14 +391,18 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 work::use_model(link, talk.as_ref(), &model).await?;
             }
             let current = work::current_model(link, talk.as_ref());
+            let models = match all {
+                true => work::all_models(link, "").await?,
+                false => link.models().to_vec(),
+            };
             match json {
                 true => print_json(&json!({
                     "current": current.as_ref().map(|current| &current.id),
                     "config": current.as_ref().and_then(|current| current.config.as_ref()),
-                    "models": link.models(),
+                    "models": models,
                 })),
                 false => {
-                    let models = work::describe_models(link, current.as_ref());
+                    let models = work::describe_models(link, &models, current.as_ref());
                     models.iter().for_each(|it| line(it));
                 }
             }
@@ -791,7 +801,7 @@ async fn add_extension(
 }
 
 /// The user enters it without anyone seeing it.
-async fn read_secret(name: &str) -> Result<String> {
+pub async fn read_secret(name: &str) -> Result<String> {
     let prompt = format!("{name} (it isn't shown): ");
     let read = spawn_blocking(move || match has_user() {
         true => screen::read_hidden(&prompt).map(Option::unwrap_or_default),
@@ -1643,6 +1653,10 @@ async fn status(link: &mut Link, json: bool) -> Result<()> {
         line("From here, you can only watch.");
     }
     line(&work::describe_sign_in(link));
+    for source in &host.sources {
+        let problem = source.problem.iter();
+        problem.for_each(|problem| line(&format!("! {}: {problem}", source.name)));
+    }
     if host.allows_all == Some(true) {
         let command = format!("{} allow-all", link.program());
         line(&allow_all::describe_all(link, &command)?);

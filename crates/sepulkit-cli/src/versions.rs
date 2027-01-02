@@ -335,6 +335,7 @@ mod tests {
             },
             sign_in: SignIn::Unknown,
             sources: Vec::new(),
+            offers: Vec::new(),
             trusted_folders: Vec::new(),
             model: None,
             preparing: None,

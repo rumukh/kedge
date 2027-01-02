@@ -515,6 +515,18 @@ pub enum Command {
         model: Option<String>,
         #[arg(short, long, help = session_help!("For this session. Otherwise it's for new ones. "))]
         session: Option<String>,
+        /// Also show those of a long list that you've never used, for example those of OpenRouter.
+        #[arg(short, long)]
+        all: bool,
+    },
+    /// Show where models come from, or add a company that knows you by a key.
+    ///
+    /// GitHub Copilot isn't added here: `sepulkit sign-in` is enough for that. All others want money for what you
+    /// use. An agent can't change any of this.
+    #[command(visible_alias = "sources")]
+    Source {
+        #[command(subcommand)]
+        what: Option<SourceCommand>,
     },
     /// Give a session another title.
     Rename {
@@ -1101,15 +1113,43 @@ pub struct AutomationHow {
     #[arg(long, conflicts_with_all = ["here", "session", "folder"])]
     pub chat: bool,
     /// The model for new sessions, for example `name` or `name:high`. Otherwise it's the one that you've
-    /// chosen last.
+    /// chosen last. But if you go to another company later, this doesn't.
     #[arg(short, long)]
     pub model: Option<String>,
-    /// How many credits it may use in a day: a number, or `none`. 200 if nobody says anything else.
+    /// How many credits it may use in a day: a number, or `none`. 200 if nobody says anything else. A dollar
+    /// counts as 100 credits.
     #[arg(long, value_name = "CREDITS")]
     pub limit: Option<String>,
     /// The time zone of `--when`, such as `Europe/Berlin`. Otherwise it's the one of the user.
     #[arg(long, requires = "when")]
     pub zone: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SourceCommand {
+    /// Add a company, or give it another key.
+    ///
+    /// `sepulkit` asks for the key and doesn't show it. A script can write it to the standard input. It never goes
+    /// into the command itself: others on this computer could read it there, and it would stay in the history
+    /// of your terminal.
+    Add {
+        /// Which one, such as `anthropic`. Without it, you can choose.
+        source: Option<String>,
+        // Somebody may write the key here.
+        #[arg(hide = true)]
+        more: Vec<String>,
+    },
+    /// Find out whether one works. That takes some seconds and costs less than a cent.
+    Test {
+        /// Which one. You can leave it out if there's only one.
+        source: Option<String>,
+    },
+    /// Remove one, and delete its key here.
+    #[command(visible_alias = "rm")]
+    Remove {
+        /// Which one, such as `anthropic`.
+        source: String,
+    },
 }
 
 /// What a command gets to name an extension.
@@ -1252,8 +1292,8 @@ pub struct PanelAction {
 }
 
 /// How to send a prompt. `sepulkit_link::work` reads the same for the check of commands, so whatever is added here, to
-/// `new`, `chat`, `prompt` or `open`, has to be there, too. The rules in `sepulkit-tools` have to know which options have
-/// a value.
+/// `new`, `chat`, `prompt`, `ask`, `model` or `open`, has to be there, too. The rules in `sepulkit-tools` have to know
+/// which options have a value.
 #[derive(Clone, Debug, Default, clap::Args)]
 pub struct How {
     /// Use this model from now on, for example `name` or `name:high`. `sepulkit model --help` says
@@ -1281,13 +1321,48 @@ pub struct How {
 #[cfg(test)]
 mod tests {
     use clap::error::ErrorKind;
-    use sepulkit_link::work::{Whom, Work};
+    use sepulkit_link::work::{Models, Whom, Whose, Work};
 
     use super::*;
 
     #[test]
     fn the_arguments_make_sense() {
         Arguments::command().debug_assert();
+    }
+
+    /// Many ways to put four of these `parts` around one of these `names`, with what `sepulkit` itself makes of them:
+    /// `None` if it only shows help. What it refuses isn't among them.
+    fn try_ways(
+        names: &[&[&str]],
+        parts: &[&[&str]],
+        mut check: impl FnMut(&[String], Option<Arguments>),
+    ) {
+        let mut command = Arguments::command();
+        // Every so-and-so-many-th one.
+        for way in (0..names.len() * parts.len().pow(4)).step_by(127) {
+            let mut rest = way;
+            let mut choose = |count: usize| {
+                let chosen = rest % count;
+                rest /= count;
+                chosen
+            };
+            let name = names[choose(names.len())];
+            let [before, first, second, third] = [(); 4].map(|()| parts[choose(parts.len())]);
+            let line = [before, name, first, second, third].concat();
+            let line: Vec<String> = line.into_iter().map(str::to_owned).collect();
+            let program = ["sepulkit".to_owned()].into_iter();
+            match command.try_get_matches_from_mut(program.chain(line.clone())) {
+                Ok(given) => check(&line, Some(Arguments::from_arg_matches(&given).unwrap())),
+                Err(help)
+                    if [ErrorKind::DisplayHelp, ErrorKind::DisplayVersion]
+                        .contains(&help.kind()) =>
+                {
+                    check(&line, None);
+                }
+                // Then it does nothing.
+                Err(_) => {}
+            }
+        }
     }
 
     /// The check of an agent's commands reads by itself who would get a prompt. If it understood that differently, an
@@ -1337,32 +1412,10 @@ mod tests {
         ];
         crate::with_large_stack(|| {
             let mut counts = [0; 6];
-            let mut command = Arguments::command();
-            // Every so-and-so-many-th way to put four of these around a command.
-            for way in (0..NAMES.len() * PARTS.len().pow(4)).step_by(127) {
-                let mut rest = way;
-                let mut choose = |count: usize| {
-                    let chosen = rest % count;
-                    rest /= count;
-                    chosen
-                };
-                let name = NAMES[choose(NAMES.len())];
-                let [before, first, second, third] = [(); 4].map(|()| PARTS[choose(PARTS.len())]);
-                let line = [before, name, first, second, third].concat();
-                let line: Vec<String> = line.into_iter().map(str::to_owned).collect();
-                let read = Work::read(&line, &["Go".to_owned()]);
-                let program = ["sepulkit".to_owned()].into_iter();
-                let given = match command.try_get_matches_from_mut(program.chain(line.clone())) {
-                    Ok(given) => Arguments::from_arg_matches(&given).unwrap(),
-                    Err(help)
-                        if [ErrorKind::DisplayHelp, ErrorKind::DisplayVersion]
-                            .contains(&help.kind()) =>
-                    {
-                        assert_eq!(read, None, "{line:?}");
-                        continue;
-                    }
-                    // Then `sepulkit` does nothing.
-                    Err(_) => continue,
+            try_ways(&NAMES, &PARTS, |line, given| {
+                let read = Work::read(line, &["Go".to_owned()]);
+                let Some(given) = given else {
+                    return assert_eq!(read, None, "{line:?}");
                 };
                 let (kind, whom) = match given.command {
                     Some(Command::New { how, prompt, .. }) if !prompt.is_empty() => {
@@ -1377,8 +1430,93 @@ mod tests {
                 counts[kind] += 1;
                 let expected = whom.map(|whom| Work { on: given.on, whom });
                 assert_eq!(read, expected, "{line:?}");
-            }
+            });
             assert!(counts.iter().all(|count| *count > 20), "{counts:?}");
+        });
+    }
+
+    /// The same for the models that it would choose. Another company could get to read what the agent knows.
+    #[test]
+    fn the_check_of_commands_finds_the_same_models() {
+        const NAMES: [&[&str]; 9] = [
+            &["new"],
+            &["chat"],
+            &["prompt", "abc"],
+            &["ask"],
+            &["model"],
+            &["models"],
+            &["open"],
+            &["list"],
+            &[],
+        ];
+        const PARTS: [&[&str]; 27] = [
+            &[],
+            &[],
+            &[],
+            &[],
+            &["abc"],
+            &["Go", "on"],
+            &["--"],
+            &["--on", "server"],
+            &["--on=server"],
+            &["-m", "x/opus:high"],
+            &["-mx/opus"],
+            &["-m=opus"],
+            &["--model=opus"],
+            &["--model", "opus"],
+            &["--id", "7"],
+            &["-sm", "opus"],
+            &["-sm=opus"],
+            &["-s"],
+            &["-s", "def"],
+            &["-sdef"],
+            &["--session=def"],
+            &["-a"],
+            &["-as", "def"],
+            &["--all"],
+            &["--attach", "b.ogg"],
+            &["--json"],
+            &["--help"],
+        ];
+        crate::with_large_stack(|| {
+            let mut counts = [0; 8];
+            try_ways(&NAMES, &PARTS, |line, given| {
+                let read = Models::read(line, &["/model opus".to_owned()]);
+                let Some(given) = given else {
+                    return assert_eq!(read, None, "{line:?}");
+                };
+                let of = |session: String| Whose::Agent(Whom::Of(session));
+                let new = |how: &How| Whose::Agent(Whom::New(how.id.clone()));
+                // In a talk, somebody chooses this one.
+                let opus = || Some("opus".to_owned());
+                let (kind, whose, model, and_then) = match given.command {
+                    Some(Command::New { how, .. }) => (0, new(&how), how.model, None),
+                    Some(Command::Prompt { session, how, .. }) => (1, of(session), how.model, None),
+                    Some(Command::Ask { model, .. }) => (2, Whose::Question, model, None),
+                    Some(Command::Model { model, session, .. }) => match session {
+                        Some(session) => (3, of(session), model, None),
+                        None => (4, Whose::Usual, model, None),
+                    },
+                    Some(Command::Open { session }) => (5, of(session), opus(), None),
+                    None => (6, of("last".into()), opus(), None),
+                    Some(Command::Chat { how, prompt }) => {
+                        let and_then = opus().filter(|_| prompt.is_empty());
+                        (7, new(&how), how.model, and_then)
+                    }
+                    Some(_) => return assert_eq!(read, None, "{line:?}"),
+                };
+                let names: Vec<String> = model.into_iter().chain(and_then).collect();
+                counts[kind] += usize::from(!names.is_empty());
+                // Without a word about it, another device may take any for a question.
+                let matters = !names.is_empty() || whose == Whose::Question;
+                let expected = matters.then_some(Models {
+                    on: given.on,
+                    whose,
+                    names,
+                });
+                assert_eq!(read, expected, "{line:?}");
+            });
+            assert!(counts.iter().all(|count| *count > 10), "{counts:?}");
         });
     }
 

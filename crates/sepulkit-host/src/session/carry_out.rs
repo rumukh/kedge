@@ -318,7 +318,8 @@ impl Open {
             self.need_model()?;
         }
         let blobs = self.host.store.blobs();
-        let mut prompt = prompts::read(name, message, delivery, model, &*blobs)?;
+        let message = prompts::without_keys(message, &self.host.hidden);
+        let mut prompt = prompts::read(name, &message, delivery, model, &*blobs)?;
         // Earlier versions haven't told the model. If one of them has accepted this, it's still the same prompt.
         if prompt.from_agent && !self.agent.agent().knows(prompt.id, &prompt.message) {
             prompts::say_who(&mut prompt, self.marks.started_by.is_some());
@@ -381,14 +382,18 @@ impl Open {
         self.host.choose_model(model, long_context)
     }
 
-    pub fn use_model(&mut self, model: &ModelSelection) -> Result<Accepted, Trouble> {
+    pub fn use_model(
+        &mut self,
+        model: &ModelSelection,
+        by_agent: bool,
+    ) -> Result<Accepted, Trouble> {
         let choice = self.choose(model)?;
-        let accepted = self.pass_on(Input::UseModel(choice.clone()))?;
-        if accepted == Accepted::Already {
-            // Without an event, nobody else does this.
+        let accepted = self.pass_on(Input::UseModel(choice.clone()));
+        // If it isn't saved yet, the agent has it all the same, and nobody comes here again.
+        if !by_agent && !matches!(accepted, Err(Trouble::Refused(_))) {
             self.prefer(choice);
         }
-        Ok(accepted)
+        accepted
     }
 
     // The folder.

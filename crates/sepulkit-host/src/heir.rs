@@ -43,7 +43,7 @@ use sepulkit_supervisor::{
     message::Heir,
     version::{self, Versions},
 };
-use sepulkit_tools::{Held, Ongoing};
+use sepulkit_tools::{Held, Hidden, Ongoing};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     runtime::Builder,
@@ -53,7 +53,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{host::Host, session::Job};
+use crate::{host::Host, keys, session::Job};
 
 /// How a command is packed, see [`Ongoing::take`]. If that changes so much that others can't read it any
 /// more, it gets another number.
@@ -123,15 +123,16 @@ pub struct Waiting {
 
 impl Waiting {
     /// Listens on a thread of its own, because this one waits for the supervisor.
-    pub fn start(place: &Place, instance: Uuid) -> io::Result<Self> {
+    pub fn start(place: &Place, instance: Uuid, hidden: &Hidden) -> io::Result<Self> {
         let mut pipe = place.pipe.clone().into_os_string();
         // In the folder of a socket, only known names can be cleaned up.
         pipe.push("-next");
         let pipe = PathBuf::from(pipe);
         let runtime = Builder::new_current_thread().enable_all().build()?;
         let mut listener = runtime.block_on(Listener::bind(&pipe))?;
-        let ongoing = Ongoing::default();
+        let ongoing = Ongoing::new(hidden.clone());
         let taken = ongoing.clone();
+        let (folder, hidden) = (place.folder.clone(), hidden.clone());
         let (end, ended) = oneshot::channel();
         let run = move || {
             runtime.block_on(async {
@@ -140,6 +141,8 @@ impl Waiting {
                     loop {
                         match listener.accept().await {
                             Ok(taker) => {
+                                // The user may have added one since this host is waiting.
+                                keys::hide_all(&folder, &hidden);
                                 visitors.spawn(take(taker, instance, taken.clone()));
                             }
                             Err(error) => {
@@ -379,7 +382,7 @@ mod tests {
         let place = Place::new(&folder.path().join("data")).unwrap();
         std::fs::create_dir_all(&place.folder).unwrap();
         let instance = Uuid::from_u128(7);
-        let waiting = Waiting::start(&place, instance).unwrap();
+        let waiting = Waiting::start(&place, instance, &Hidden::default()).unwrap();
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         let connect = || runtime.block_on(Giver::connect(&waiting.pipe));
         let mut giver = connect().unwrap();

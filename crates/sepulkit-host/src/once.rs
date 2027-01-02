@@ -23,6 +23,7 @@ use sepulkit_link::{
         USE_MODEL,
     },
     remote::key::DeviceId,
+    sources::REMOVE_SOURCE,
     versions::UPDATE,
 };
 use serde_json::value::RawValue;
@@ -30,7 +31,7 @@ use serde_json::value::RawValue;
 use crate::{hub::Reply, rpc::Fault};
 
 /// Only Sepulkit's own clients send these, and they never use the ID of a request for another one.
-const ONCE: [&str; 13] = [
+const ONCE: [&str; 14] = [
     ALLOW_ALL,
     CHANGE_AUTOMATION,
     CHANGE_DEVICE,
@@ -38,6 +39,7 @@ const ONCE: [&str; 13] = [
     IMPORT,
     MOVE_SESSION,
     REMOVE_DEVICE,
+    REMOVE_SOURCE,
     SIGN_IN,
     SIGN_OUT,
     STOP_HOST,

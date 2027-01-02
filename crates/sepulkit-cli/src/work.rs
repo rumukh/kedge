@@ -29,6 +29,7 @@ use sepulkit_link::{
     files,
     mirror::Mirror,
     names::id_of,
+    sources::{self, FIND_MODELS, FindModels, FoundModels},
 };
 use sepulkit_text::safe;
 use serde_json::{Value, json};
@@ -116,6 +117,7 @@ pub async fn giver(link: &mut Link, is_new: bool) -> Result<Option<FromAgent>> {
             level: from.chain.level,
             ..Chain::default()
         },
+        source: from.source,
     }))
 }
 
@@ -656,7 +658,7 @@ pub async fn send(link: &mut Link, talk: &Talk, prompt: &Prompt) -> Result<Optio
     }
     if let Some(model) = &prompt.model {
         wait_for_models(link, &mut Silent).await?;
-        message["model"] = json!(read_model(link, model)?);
+        message["model"] = json!(read_model(link, model).await?);
     }
     // This counts, so it comes last.
     if let Some(from) = giver(link, false).await? {
@@ -1090,47 +1092,68 @@ pub async fn wait_for_models(link: &mut Link, screen: &mut dyn Screen) -> Result
 /// How people call the two values of [`CONTEXT_TIER`].
 const CONTEXTS: [(&str, &str); 2] = [("normal", DEFAULT_CONTEXT), ("long", LONG_CONTEXT)];
 
-/// Finds a model by its name or a unique part of it. In front of that, there can be the source that it's from,
-/// such as `anthropic/opus`. Without one, it's a model of Copilot if that has one with this name. So whoever adds
-/// another source still gets the same models as before.
+/// What people call the source that's always there.
+pub const COPILOT: &str = "GitHub Copilot";
+
+/// The source that a model is from, by its ID. `None` if that's Copilot.
+pub fn source_of<'a>(sources: &[ModelSource], model: &'a str) -> Option<&'a str> {
+    let (source, _) = model.split_once('/')?;
+    sources.iter().any(|it| it.id == source).then_some(source)
+}
+
+/// All models with these words in their ID or their name, also those that not every client gets because there are
+/// so many.
+pub async fn all_models(link: &mut Link, words: &str) -> Result<Vec<SessionModelInfo>> {
+    let sources = &link.host().sources;
+    let has_more = |source: &ModelSource| {
+        let models = link.models().iter();
+        let known = models.filter(|it| source_of(sources, &it.id) == Some(&source.id));
+        known.count() < source.models as usize
+    };
+    if !sources.iter().any(has_more) {
+        return Ok(link.models().to_vec());
+    }
+    let params = FindModels {
+        channel: HOST.into(),
+        text: words.into(),
+        most: u32::MAX,
+    };
+    let found: FoundModels = link.request(FIND_MODELS, params).await?;
+    Ok(found.models)
+}
+
+/// See [`fitting`](sources::fitting).
+fn fitting_models<'a>(
+    models: &'a [SessionModelInfo],
+    sources: &[ModelSource],
+    name: &str,
+) -> Vec<&'a SessionModelInfo> {
+    let sources: Vec<_> = sources.iter().map(|it| it.id.as_str()).collect();
+    sources::fitting(models, |it| (&it.id, &it.name), &sources, name)
+}
+
+/// The same if it's only one.
 fn find_model<'a>(
     models: &'a [SessionModelInfo],
     sources: &[ModelSource],
     name: &str,
 ) -> Option<&'a SessionModelInfo> {
-    let exact = models.iter().find(|it| it.id == name);
-    if exact.is_some() {
-        return exact;
+    match fitting_models(models, sources, name)[..] {
+        [only] => Some(only),
+        _ => None,
     }
-    // Copilot isn't among them.
-    let split = |name: &str| {
-        let (source, rest) = name.split_once('/')?;
-        let source = sources.iter().position(|it| it.id == source)?;
-        Some((source, rest.to_lowercase()))
-    };
-    let (source, part) = match split(name) {
-        Some((source, part)) => (Some(source), part),
-        None => (None, name.to_lowercase()),
-    };
-    let only = |is_from: &dyn Fn(Option<usize>) -> bool| {
-        let mut found = models.iter().filter(|it| {
-            let from = split(&it.id);
-            let id = from
-                .as_ref()
-                .map_or(it.id.to_lowercase(), |(_, rest)| rest.clone());
-            is_from(from.map(|(source, _)| source))
-                && (id.contains(&part) || it.name.to_lowercase().contains(&part))
-        });
-        found.next().filter(|_| found.next().is_none())
-    };
-    let found = only(&|from| from == source);
-    found.or_else(|| only(&|_| source.is_none()))
 }
 
 /// Finds the model with this name, see [`find_model`]. What comes after a colon is how hard it thinks, or how long
 /// the conversation may get.
-pub fn read_model(link: &Link, text: &str) -> Result<ModelSelection> {
-    let find = |name: &str| find_model(link.models(), &link.host().sources, name);
+pub async fn read_model(link: &mut Link, text: &str) -> Result<ModelSelection> {
+    /// So many of those that fit are in an error.
+    const MOST: usize = 10;
+    // A name can have a colon itself, but not at its start.
+    let start = text.split(':').next().unwrap_or_default();
+    let models = all_models(link, &start.replacen('/', "/ ", 1)).await?;
+    let sources = &link.host().sources;
+    let find = |name: &str| find_model(&models, sources, name);
     let (mut name, mut level, mut context) = (text, None, None);
     loop {
         if let Some(model) = find(name) {
@@ -1151,24 +1174,79 @@ pub fn read_model(link: &Link, text: &str) -> Result<ModelSelection> {
         }
     }
     let program = link.program();
-    Err(format!(
-        "\"{text}\" fits no model, or several. `{program} model` shows all."
-    ))
+    let fitting = fitting_models(&models, sources, start);
+    let others = fitting.len().saturating_sub(MOST);
+    Err(match fitting.len() {
+        // One model fits, but what comes after its name doesn't.
+        0 | 1 => format!("\"{text}\" fits no model. `{program} model` shows them."),
+        _ => {
+            let shown = fitting.iter().take(MOST);
+            let shown: Vec<_> = shown.map(|it| it.id.as_str()).collect();
+            let more = match others {
+                0 => String::new(),
+                _ => format!(" and {others} others"),
+            };
+            format!(
+                "\"{text}\" fits several models: {}{more}.",
+                shown.join(", ")
+            )
+        }
+    })
 }
 
 /// From the next question to the model on. Without a session, it's for all new ones.
 pub async fn use_model(link: &mut Link, talk: Option<&Talk>, text: &str) -> Result<()> {
     let params = UseModel {
         channel: talk.map_or(HOST, |talk| &talk.chat).into(),
-        model: read_model(link, text)?,
+        model: read_model(link, text).await?,
+        by_agent: is_agent(),
     };
     let used = link.request::<Value>(extension::USE_MODEL, params).await;
     used.map(drop)
 }
 
 /// A star marks what's chosen. Most models can see but not hear, so this only says which ones are different.
-pub fn describe_models(link: &Link, current: Option<&ModelSelection>) -> Vec<String> {
-    let models = link.models().iter();
+///
+/// If there are several sources, each has a title. `models` can have all of theirs, or only those that every client
+/// gets.
+pub fn describe_models(
+    link: &Link,
+    models: &[SessionModelInfo],
+    current: Option<&ModelSelection>,
+) -> Vec<String> {
+    let sources = &link.host().sources;
+    if sources.is_empty() {
+        return lines_of(models.iter(), current);
+    }
+    let of = |source: Option<&str>| {
+        let its = |it: &&SessionModelInfo| source_of(sources, &it.id) == source;
+        models.iter().filter(its).collect::<Vec<_>>()
+    };
+    let own = of(None);
+    let mut lines = Vec::new();
+    if !own.is_empty() {
+        lines.push(COPILOT.into());
+        lines.extend(lines_of(own.into_iter(), current));
+    }
+    for source in sources {
+        let models = of(Some(&source.id));
+        let others = (source.models as usize).saturating_sub(models.len());
+        lines.push(source.name.clone());
+        lines.extend(lines_of(models.into_iter(), current));
+        if others > 0 {
+            let program = link.program();
+            lines.push(format!(
+                "  and {others} others. `{program} models --all` shows them."
+            ));
+        }
+    }
+    lines
+}
+
+fn lines_of<'a>(
+    models: impl Iterator<Item = &'a SessionModelInfo>,
+    current: Option<&ModelSelection>,
+) -> Vec<String> {
     models
         .map(|model| {
             let current = current.filter(|current| current.id == model.id);
@@ -1399,6 +1477,13 @@ pub fn describe_sign_in(link: &Link) -> String {
             let others = others.join(" and ");
             format!("You work with models from {others}, and you aren't signed in to GitHub.")
         }
+        _ => describe_account(link),
+    }
+}
+
+/// The same only for GitHub.
+pub fn describe_account(link: &Link) -> String {
+    match &link.host().sign_in {
         SignIn::Unknown => "The host is still finding out whether you're signed in.".into(),
         SignIn::SignedOut { problem: None } => {
             let program = link.program();
@@ -1519,6 +1604,8 @@ mod tests {
             id: id.into(),
             name: id.into(),
             problem: None,
+            models: 0,
+            keys: None,
         };
         let sources = [source("one"), source("two")];
         let own = ["claude-opus", "gpt", "gpt-luna"].map(model);

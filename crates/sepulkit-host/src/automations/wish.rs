@@ -15,7 +15,7 @@ use ahp_types::{
     commands::{RunAutomationParams, RunAutomationResult},
     common::Uri,
     errors::ahp_error_codes::NOT_FOUND,
-    state::{AutomationDefinition, AutomationDefinitionPatch},
+    state::{AutomationDefinition, AutomationDefinitionPatch, Message},
 };
 use sepulkit_contain::be_silent_if_ending;
 use sepulkit_core::id::{ExecutionId, GrantId, PromptId};
@@ -39,6 +39,7 @@ use crate::{
     names,
     rpc::Fault,
     session::{Job, chain::Wish, run::About, sent::SentFrom},
+    sources::origin,
 };
 
 const IN_ARCHIVE: &str = "Its session is archived. Take it out of the archive first.";
@@ -244,7 +245,7 @@ impl Who {
     ) -> Result<ChangedAutomation, Fault> {
         let id = automation_id(&new.resource)?;
         let mut definition = new.definition.clone();
-        definition.message = message(&definition.message.text);
+        definition.message = self.message(host, &definition.message.text);
         self.add_zone(&mut definition);
         name_session(host, &mut definition).await?;
         let plan = Plan::read(&definition).map_err(Fault::invalid)?;
@@ -280,6 +281,7 @@ impl Who {
             from_runs_of,
             allow_all,
             sent_from,
+            source: self.source(host),
             needs_trust,
             printed: printed.clone(),
             pauses: false,
@@ -305,6 +307,9 @@ impl Who {
             let base = known.definition.clone();
             let mut definition = base.clone();
             apply(&mut definition, &update.changes);
+            if let Some(new) = &update.changes.message {
+                definition.message = self.message(host, &new.text);
+            }
             self.add_zone(&mut definition);
             if self.payer(&definition).is_some() {
                 // Its times may be from anywhere, but its limit still goes by the same day.
@@ -369,6 +374,7 @@ impl Who {
                 from_runs_of: None,
                 allow_all: None,
                 sent_from,
+                source: None,
                 needs_trust,
                 printed: printed.clone(),
                 pauses: update.changes.enabled == Some(false),
@@ -410,6 +416,15 @@ impl Who {
         self.work.filter(|_| !is_asked || !repeats(definition))
     }
 
+    /// What each run gets. If an agent has sent on a whole file, a key may be in there, see
+    /// [`without_keys`](crate::prompts::without_keys).
+    fn message(&self, host: &Host, text: &str) -> Message {
+        match self.about {
+            Some(_) => message(&host.hidden.hide(text)),
+            None => message(text),
+        }
+    }
+
     /// A day of the limit goes by the clock of whoever has set it up.
     fn add_zone(&self, definition: &mut AutomationDefinition) {
         let mut extra = DefinitionExtra::of(definition);
@@ -430,6 +445,15 @@ impl Who {
         let (host, folder) = (host.clone(), folder.to_owned());
         let found = spawn_blocking(move || host.sent_from(Some(&agent), &folder));
         found.await.unwrap_or_else(|_| Some(SentFrom::default()))
+    }
+
+    /// See [`Automation::source`].
+    fn source(&self, host: &Host) -> Option<String> {
+        let model = match &self.about {
+            Some(about) => about.model.clone(),
+            None => host.remembered.get().next_model()?.model,
+        };
+        origin(&model).map(str::to_owned)
     }
 
     /// Whether what the automation needs is there now. Returns the folder in which it works.

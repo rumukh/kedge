@@ -505,7 +505,7 @@ fn is_same_name(one: &str, other: &str) -> bool {
 
 /// Whether a pattern such as `.g*` stands for this name. If a part of it isn't known, nobody can say
 /// that, so it doesn't.
-fn fits(pattern: &str, name: &str) -> bool {
+pub fn fits(pattern: &str, name: &str) -> bool {
     if pattern.contains(UNKNOWN) {
         return false;
     }

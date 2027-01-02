@@ -294,6 +294,14 @@ pub fn adds(name: &str) -> bool {
     ["tee", "tee-object", "add-content", "out-file"].contains(&name)
 }
 
+/// Whether a program doesn't look into the files that it gets, but only says something about them.
+pub fn only_names(name: &str) -> bool {
+    const KNOWN: &str = "ls dir stat test [ echo printf cd pushd find git basename dirname realpath readlink \
+                         get-childitem get-item test-path resolve-path split-path join-path write-output \
+                         write-host set-location push-location";
+    KNOWN.split(' ').any(|it| it == name)
+}
+
 /// Whether the arguments of a program can be variables that get another value.
 pub fn changes_variables(name: &str) -> bool {
     [

@@ -6,7 +6,7 @@ use std::{
     io::Write,
     net::IpAddr,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -29,6 +29,13 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
 use crate::{handover::Wish, session::allow_all::AllowAll, sources::origin};
+
+/// Clients get all models of a source if it has up to so many. Of all others, they only get those that somebody has
+/// used, because the list goes to every window and to every phone.
+const SHORT_LIST: usize = 20;
+
+/// So many of those are remembered.
+const MOST_USED: usize = 30;
 
 /// A virus scanner or a backup may keep a file busy for a moment.
 const LONGEST_BUSY: Duration = Duration::from_secs(5);
@@ -137,8 +144,11 @@ pub struct Memory {
     /// The folders that they don't trust, but where commands may use the internet.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub online_folders: Vec<Online>,
-    /// The model for new sessions.
+    /// The model for new sessions. [`Self::prefer`] changes it.
     pub model: Option<ModelChoice>,
+    /// The last one that the user has chosen from each of the other sources, see [`Self::next_model_of`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    models_before: Vec<ModelChoice>,
     /// Whether the user wanted a [long context](ModelChoice::long_context) the last time that there
     /// was a choice. Counts for new sessions and for those that don't know.
     pub long_context: Option<bool>,
@@ -155,6 +165,12 @@ pub struct Memory {
     /// file.
     #[serde(skip)]
     pub sources: Vec<String>,
+    /// Those of them for which the user has given a key.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub added_sources: Vec<AddedSource>,
+    /// Which models somebody has used from a source that has [many](SHORT_LIST). The last one comes last.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    used_models: Vec<String>,
     /// Whether the host has found somebody signed in to GitHub, also with another program, and they haven't
     /// signed out here since then. Only matters if there are other sources, because then, not everybody wants
     /// Copilot.
@@ -187,9 +203,19 @@ pub struct Online {
     asked: Vec<SessionId>,
 }
 
+/// Somebody asks for the whole memory all the time, and there can be hundreds of them.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
-struct Models(#[serde(with = "models")] Vec<ModelInfo>);
+struct Models(#[serde(with = "models")] Arc<[ModelInfo]>);
+
+/// Its key is [somewhere else](crate::keys).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AddedSource {
+    pub id: String,
+    /// What only a newer version knows.
+    #[serde(flatten)]
+    more: Map<String, Value>,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -378,8 +404,65 @@ impl Memory {
     pub fn set_models(&mut self, source: Option<&str>, models: Vec<ModelInfo>) {
         match source {
             None => self.models = models,
-            Some(source) => drop(self.more_models.insert(source.into(), Models(models))),
+            Some(source) => drop(
+                self.more_models
+                    .insert(source.into(), Models(models.into())),
+            ),
         }
+    }
+
+    /// The user has given a key for this one.
+    pub fn add_source(&mut self, id: &str) {
+        if !self.added_sources.iter().any(|it| it.id == id) {
+            self.added_sources.push(AddedSource {
+                id: id.into(),
+                more: Map::new(),
+            });
+        }
+        if !self.sources.iter().any(|it| it == id) {
+            self.sources.push(id.into());
+        }
+    }
+
+    /// Together with everything that's known about it. If new sessions had one of its models, they get another one:
+    /// whoever removes it doesn't want to go there any more.
+    pub fn remove_source(&mut self, id: &str) {
+        let is_its = |model: &str| origin(model) == Some(id);
+        self.added_sources.retain(|it| it.id != id);
+        self.sources.retain(|it| it != id);
+        self.used_models.retain(|model| !is_its(model));
+        self.more_models.remove(id);
+        self.models_before.retain(|choice| !is_its(&choice.model));
+        if self.model.take_if(|choice| is_its(&choice.model)).is_some() {
+            self.model = self.models_before.pop();
+        }
+    }
+
+    /// From now on, new sessions get this one.
+    pub fn prefer(&mut self, model: ModelChoice) {
+        // An older version may have changed the last one without knowing of the others.
+        for choice in self.model.take().into_iter().chain([model]) {
+            let is_beside = |it: &ModelChoice| origin(&it.model) == origin(&choice.model);
+            self.models_before.retain(|before| !is_beside(before));
+            self.models_before.push(choice);
+        }
+        self.model = self.models_before.pop();
+    }
+
+    /// Somebody has chosen this one. Returns whether clients haven't had it in their list.
+    pub fn use_model(&mut self, id: &str) -> bool {
+        // They always have all of Copilot's.
+        if origin(id).is_none() || self.models_beside(id).len() <= SHORT_LIST {
+            return false;
+        }
+        let is_known = self.shown_models().any(|info| info.id == id);
+        if self.used_models.last().is_none_or(|last| last != id) {
+            self.used_models.retain(|used| used != id);
+            self.used_models.push(id.into());
+            let old = self.used_models.len().saturating_sub(MOST_USED);
+            self.used_models.drain(..old);
+        }
+        !is_known
     }
 
     /// Those from the same source as this one.
@@ -410,6 +493,21 @@ impl Memory {
         self.models.iter().chain(others)
     }
 
+    /// The ones that clients get. If nobody has used any of a long list, it's at least the first one.
+    pub fn shown_models(&self) -> impl Iterator<Item = &ModelInfo> {
+        let others = self.sources.iter().flat_map(|source| {
+            let all = self.models_of(Some(source));
+            let is_used = |info: &&ModelInfo| self.used_models.contains(&info.id);
+            let is_short = all.len() <= SHORT_LIST;
+            let has_used = !is_short && all.iter().any(|info| is_used(&info));
+            let all = all.iter().enumerate();
+            let shown = all
+                .filter(move |(index, info)| is_short || is_used(info) || !has_used && *index == 0);
+            shown.map(|(_, info)| info)
+        });
+        self.models.iter().chain(others)
+    }
+
     /// The same choice with what's known about the model now. `None` if there's no such model.
     pub fn choose_again(&self, choice: &ModelChoice) -> Option<ModelChoice> {
         let info = self.find_model(&choice.model)?;
@@ -430,10 +528,7 @@ impl Memory {
         let Some(last) = &self.model else {
             return self.all_models().next().and_then(again);
         };
-        let last = ModelChoice {
-            long_context: None,
-            ..last.clone()
-        };
+        let last = with_usual_context(last);
         match self.models_beside(&last.model).first() {
             Some(first) if !self.has_lost_source_of(&last.model) => {
                 self.choose_again(&last).or_else(|| again(first))
@@ -441,6 +536,16 @@ impl Memory {
             // Nobody knows yet whether it still exists, or it doesn't.
             _ => Some(last),
         }
+    }
+
+    /// The same for what an agent or an automation starts that began with this source, because only the user goes from
+    /// one to another: the last one that they've chosen there. `None` if it has no models any more.
+    pub fn next_model_of(&self, source: Option<&str>) -> Option<ModelChoice> {
+        let first = self.models_of(source).first()?;
+        let mut chosen = self.model.iter().chain(&self.models_before);
+        let last = chosen.find(|it| origin(&it.model) == source);
+        let last = last.and_then(|last| self.choose_again(&with_usual_context(last)));
+        last.or_else(|| self.choose_again(&ModelChoice::new(first, None, None)))
     }
 
     /// The folder because of which the user trusts this one. If there are several, the topmost.
@@ -481,6 +586,14 @@ pub fn for_strangers(place: &Place) -> ForStrangers {
         projects: place.folder.join(STRANGERS),
         powershell: place.folder.join(POWERSHELL),
         are_wanted: settings.lock,
+    }
+}
+
+/// How long a conversation may get is the same for all new ones, whatever it was there.
+fn with_usual_context(choice: &ModelChoice) -> ModelChoice {
+    ModelChoice {
+        long_context: None,
+        ..choice.clone()
     }
 }
 
@@ -576,7 +689,11 @@ mod models {
         to.collect_seq(models.iter().cloned().map(Saved))
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<ModelInfo>, D::Error> {
+    pub fn deserialize<'de, D, T>(from: D) -> Result<T, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: FromIterator<ModelInfo>,
+    {
         let models = Vec::<Saved>::deserialize(from)?;
         Ok(models.into_iter().map(|Saved(info)| info).collect())
     }
@@ -793,7 +910,7 @@ mod tests {
         let next = |it: &Remembered| it.get().next_model().map(|next| next.model);
         let choose = |it: &Remembered, id: &str| {
             let choice = ModelChoice::unknown(id);
-            it.change(|memory| memory.model = Some(choice)).unwrap();
+            it.change(|memory| memory.prefer(choice)).unwrap();
             next(it)
         };
         let remembered = open(&["one", "two"]);
@@ -836,9 +953,93 @@ mod tests {
             again.cost_of_new_effort("one/a", 100),
             Some(Cost::dollars(1.0))
         );
-        // An earlier version only finds what it knows, and keeps the rest.
+        // Of a long list, clients only get what somebody has used.
+        let shown = |it: &Remembered| -> Vec<String> {
+            let memory = it.get();
+            memory.shown_models().map(|it| it.id.clone()).collect()
+        };
+        let use_model = |id: &str| {
+            let mut is_new = false;
+            let change = |memory: &mut Memory| is_new = memory.use_model(id);
+            again.change(change).unwrap();
+            is_new
+        };
+        assert!(
+            !use_model("one/b") && !use_model("gpt"),
+            "all of these are there"
+        );
+        let many: Vec<_> = (0..50)
+            .map(|number| info(&format!("two/{number}")))
+            .collect();
+        let change = |memory: &mut Memory| memory.set_models(Some("two"), many);
+        again.change(change).unwrap();
+        assert_eq!(shown(&again), ["gpt", "one/a", "one/b", "two/0"]);
+        assert_eq!(again.get().all_models().count(), 53);
+        assert!(!use_model("two/0"), "it's the one that everybody has");
+        assert!(use_model("two/7") && use_model("two/3") && !use_model("two/7"));
+        assert_eq!(
+            shown(&again),
+            ["gpt", "one/a", "one/b", "two/0", "two/3", "two/7"]
+        );
+        (10..50).for_each(|number| _ = use_model(&format!("two/{number}")));
+        assert_eq!(shown(&again).len(), 3 + MOST_USED);
+        assert_eq!(shown(&open(&["one", "two"])), shown(&again));
+        let many = (0..50).map(|number| info(&format!("gpt-{number}")));
+        let change = |memory: &mut Memory| memory.set_models(None, many.collect());
+        again.change(change).unwrap();
+        (0..50).for_each(|number| assert!(!use_model(&format!("gpt-{number}"))));
+        assert_eq!(shown(&again).len(), 52 + MOST_USED);
+
+        // What doesn't go to another source by itself gets the last one that the user has chosen there.
+        let next_of = |it: &Remembered, source: Option<&str>| {
+            let next = it.get().next_model_of(source);
+            next.map(|next| next.model)
+        };
+        let of_each = |it: &Remembered| {
+            let sources = [None, Some("one"), Some("two"), Some("three")];
+            sources.map(|source| next_of(it, source).unwrap_or_default())
+        };
+        let models = ["gpt", "opus"].map(info).to_vec();
+        let change = |memory: &mut Memory| memory.set_models(None, models);
+        again.change(change).unwrap();
+        for id in ["opus", "one/a", "two/3", "one/b", "two/7"] {
+            choose(&again, id);
+        }
+        assert_eq!(of_each(&again), ["opus", "one/b", "two/7", ""]);
+        assert_eq!(of_each(&open(&["one", "two"])), of_each(&again));
+        choose(&again, "gone");
+        assert_eq!(of_each(&again), ["gpt", "one/b", "two/7", ""]);
+        // An older version doesn't know of the others, so it only changes this.
+        let change = |memory: &mut Memory| memory.model = Some(ModelChoice::unknown("opus"));
+        for id in ["gpt", "two/3"] {
+            choose(&again, id);
+        }
+        again.change(change).unwrap();
+        choose(&again, "one/b");
+        assert_eq!(of_each(&again), ["opus", "one/b", "two/0", ""]);
+        for id in ["gpt", "two/3"] {
+            choose(&again, id);
+        }
+
+        // Somebody has removed a source. Nothing of it stays, and new sessions don't go there any more.
+        let change = |memory: &mut Memory| {
+            memory.add_source("one");
+            memory.add_source("two");
+            memory.remove_source("two");
+        };
+        again.change(change).unwrap();
+        assert_eq!(next(&again).as_deref(), Some("gpt"));
+        assert_eq!(of_each(&again), ["gpt", "one/b", "", ""]);
+        let change = |memory: &mut Memory| memory.set_models(None, vec![info("gpt")]);
+        again.change(change).unwrap();
+        assert_eq!(ids(&again), ["gpt", "one/a", "one/b"]);
         let path = folder.path().join("host.json");
-        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("two"), "{saved}");
+        let saved: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved["added_sources"], serde_json::json!([{ "id": "one" }]));
+
+        // An earlier version only finds what it knows, and keeps the rest.
         assert_eq!(saved["models"].as_array().unwrap().len(), 1);
         assert_eq!(ids(&open(&["two"])), ["gpt"]);
     }
