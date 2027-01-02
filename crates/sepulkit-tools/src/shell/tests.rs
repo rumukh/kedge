@@ -1272,18 +1272,19 @@ async fn until_stopped(
     panic!("it never comes to rest");
 }
 
-/// The same for one in the background: whether its limit has stopped it. If not, the next one gets more time, too.
-async fn is_stopped_at(limit: u32, ongoing: &Ongoing, call: ExecutionId) -> bool {
+/// The same for one in the background: what it says once its limit has stopped it. If it still goes on, the next one
+/// gets more time, too.
+async fn end_at(limit: u32, ongoing: &Ongoing, call: ExecutionId) -> Option<String> {
     let longest = Duration::from_secs(u64::from(limit) + 10);
     let Ok(end) = tokio::time::timeout(longest, ongoing.end_of(call)).await else {
         ongoing.stop(call);
         ongoing.end_of(call).await;
-        return false;
+        return None;
     };
     let end = text(&end.expect("nobody knows it"));
     let expected = format!("This was stopped after its limit of {limit} s: ");
     assert!(end.starts_with(&expected), "{end}");
-    true
+    Some(end)
 }
 
 async fn end_of(shell: &Shell, call: ExecutionId) -> ToolOutcome {
@@ -1562,7 +1563,7 @@ async fn a_call_can_be_told_to_let_go() {
         loop {
             let limit = limits.next().expect("it never comes to rest");
             let call = lets_go(command, Some(limit)).await;
-            if is_stopped_at(limit, shell.ongoing(), call).await {
+            if end_at(limit, shell.ongoing(), call).await.is_some() {
                 break;
             }
         }
@@ -1711,7 +1712,7 @@ async fn a_limit_moves_with_its_command() {
             let next = Ongoing::default();
             move_over(shell.ongoing(), &next, call).await;
             let moved = Instant::now();
-            if is_stopped_at(limit, &next, call).await {
+            if end_at(limit, &next, call).await.is_some() {
                 break (limit, moved.elapsed());
             }
         };
