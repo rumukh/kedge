@@ -154,6 +154,7 @@ async fn models_that_cannot_be_called_are_left_out() {
                 found: credits(20),
                 forgotten: credits(800),
             }),
+            token_prices: None,
         }
     );
     let sizes = models[1..].iter().map(|model| model.info.max_request_bytes);

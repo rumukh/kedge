@@ -9,8 +9,8 @@ use sepulkit_link::{
     extension::{HOST, ModelSource, SignIn},
     extensions::PLAIN_SECRETS,
     sources::{
-        ADD_SOURCE, AddSource, KeyPage, NameSource, REMOVE_SOURCE, SourceOffer, TRY_SOURCE,
-        TriedSource,
+        ADD_SOURCE, AddSource, COPILOT, KeyPage, NameSource, REMOVE_SOURCE, SourceOffer,
+        TRY_SOURCE, TriedSource,
     },
 };
 use serde_json::{Value, json};
@@ -22,7 +22,7 @@ use crate::{
     link::{Link, Result},
     once::{DONE, FAILED, line, print_json, read_secret},
     screen::{has_user, note},
-    work::{self, COPILOT, only_for_users},
+    work::{self, only_for_users},
 };
 
 pub async fn run(link: &mut Link, what: Option<SourceCommand>, json: bool) -> Result<u8> {
@@ -41,7 +41,7 @@ pub async fn run(link: &mut Link, what: Option<SourceCommand>, json: bool) -> Re
             let tried = try_out(link, &source).await?;
             match json {
                 true => print_json(&tried),
-                false => line(&in_words(&tried)),
+                false => line(&tried.words()),
             }
         }
         Some(SourceCommand::Remove { source }) => {
@@ -104,8 +104,7 @@ fn describe(link: &Link) -> Vec<String> {
             count(source.models),
             example.unwrap_or_default()
         ));
-        let problem = source.problem.iter();
-        lines.extend(problem.map(|problem| format!("  ! {problem}")));
+        lines.extend(problem_of(source, &program).map(|problem| format!("  ! {problem}")));
     }
     lines.extend(host.offers.iter().map(|offer| {
         let SourceOffer {
@@ -114,6 +113,18 @@ fn describe(link: &Link) -> Vec<String> {
         format!("`{program} source add {id}` adds {name}: {about}.")
     }));
     lines
+}
+
+/// Why a source can't be used now, and what to do about it here.
+pub fn problem_of(source: &ModelSource, program: &str) -> Option<String> {
+    let problem = source.problem.as_ref()?;
+    Some(match source.needs_key {
+        true => format!(
+            "{problem} `{program} source add {}` takes a new one.",
+            source.id
+        ),
+        false => problem.clone(),
+    })
 }
 
 /// A source that the user has added, by its ID or its name.
@@ -230,7 +241,7 @@ async fn add(link: &mut Link, source: Option<&str>, more: &[String], json: bool)
     match tried {
         Ok(_) if json => {}
         Ok(tried) => {
-            line(&in_words(&tried));
+            line(&tried.words());
             let first = link.models().iter();
             let mut first =
                 first.filter(|it| work::source_of(&link.host().sources, &it.id) == Some(&added.id));
@@ -350,22 +361,6 @@ fn in_words_of(link: &Link, failure: &Failure) -> String {
         Some(METHOD_NOT_FOUND) => link.too_old(),
         _ => failure.to_string(),
     }
-}
-
-fn in_words(tried: &TriedSource) -> String {
-    let TriedSource {
-        model,
-        millis,
-        cost,
-    } = tried;
-    let seconds = f64::from(*millis) / 1000.0;
-    let cost = match cost {
-        Some(cost) => format!(" and cost {}", cost.words()),
-        None => String::new(),
-    };
-    format!(
-        "It works: {model} has called a tool and understood what came back. That took {seconds:.1} s{cost}."
-    )
 }
 
 #[cfg(test)]

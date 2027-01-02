@@ -1,5 +1,5 @@
-//! All commands and their keys in one list. Whoever forgets a key finds it here, and whoever
-//! doesn't like keys can do without them.
+//! All commands and their shortcuts in one list. Whoever forgets one finds it here, and whoever
+//! doesn't like them can do without.
 
 use gpui_kit::{App, Context, SharedString, Window, component::ActiveTheme as _};
 use sepulkit_panels::{

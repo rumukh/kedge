@@ -246,6 +246,45 @@ val models =
         Model("plain", "Example Plain", "64k tokens", emptyList(), emptyList()),
     )
 
+/** The user also has keys for two companies, and looks at a model of the second one. */
+val modelsOfCompanies =
+    listOf("claude-opus-5.6" to "Claude Opus 5.6", "gpt-6.2-sol" to "GPT-6.2 Sol")
+        .map { (id, name) -> Model(id, name, "200k tokens", listOf("low", "medium", "high"), emptyList()) } +
+        Model(
+            "anthropic/claude-opus-5.6",
+            "Claude Opus 5.6 · Anthropic",
+            "936k tokens",
+            listOf("low", "medium", "high"),
+            emptyList(),
+            "A million tokens cost $5 in and $25 out.",
+            "anthropic",
+        ) +
+        Model(
+            "openrouter/deepseek/deepseek-v4",
+            "DeepSeek V4 · OpenRouter",
+            "256k tokens",
+            listOf("low", "medium", "high"),
+            emptyList(),
+            "A million tokens cost $0.28 in and $0.42 out.",
+            "openrouter",
+        )
+
+/** A conversation with a model of Copilot, which would cost something to read again. */
+val aboutCompanies =
+    About(
+        title = "Drafts survive a crash",
+        place = "server",
+        model = "Claude Opus 5.6 · high",
+        choice = Choice("claude-opus-5.6", "high", null),
+        moves =
+            listOf(
+                Move(null, "This model would have to read everything first, too."),
+                Move("anthropic", "This conversation would go to Anthropic, which reads all of it first."),
+                Move("openrouter", "This conversation would go to OpenRouter, which reads all of it first."),
+            ),
+        isThere = true,
+    )
+
 private const val MINUTE = 60_000L
 private const val HOUR = 60 * MINUTE
 

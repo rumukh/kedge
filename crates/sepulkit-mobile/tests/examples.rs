@@ -17,7 +17,7 @@ use sepulkit_mobile::{
     message::{
         About, Alerts, AllowsAll, Answer, Attached, Before, Below, Change, Choice, Command,
         CommandName, Connection, Context, Did, Field, Folder, Folders, Host, InBackground, InRuns,
-        List, Mention, Mentions, Model, Need, Note, Notice, NoticeKind, Opened, Order, Page,
+        List, Mention, Mentions, Model, Move, Need, Note, Notice, NoticeKind, Opened, Order, Page,
         Pairing, Panel, PanelKey, PanelName, Picture, Piece, Place, Question, Ready, Runs, Scope,
         Section, Seen, Session, Show, Spot, State, Strip, Talk, Waiting, Way, WayOut,
     },
@@ -675,6 +675,10 @@ fn shows() -> Vec<Show> {
         model: some("Example Large, high"),
         choice: Some(choice()),
         price: some("Another level costs about 2 credits."),
+        moves: vec![Move {
+            source: some("example"),
+            about: "This conversation would go to Example.".into(),
+        }],
         turn: some("turn-1"),
         is_asking: true,
         is_stopping: false,
@@ -828,6 +832,8 @@ fn shows() -> Vec<Show> {
                     about: "Up to 1M tokens. It costs twice as much.".into(),
                     is_default: true,
                 }],
+                price: some("A million tokens cost $3 in and $15 out."),
+                source: some("example"),
             }],
         },
         Show::Folders {

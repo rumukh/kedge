@@ -21,7 +21,7 @@ use reqwest::{
 };
 use sepulkit_core::{
     message::Cost,
-    model::{ModelError, ModelErrorKind, ModelInfo, PriceStep},
+    model::{ModelError, ModelErrorKind, ModelInfo, PriceStep, TokenPrices},
 };
 use serde_json::Value;
 use tokio::{
@@ -129,7 +129,11 @@ impl Keyed {
 
     fn refused(&self) -> ModelError {
         let Company { id, name, .. } = self.company;
-        error(ModelErrorKind::SignInNeeded, refused_key(id, name))
+        let way = format!("`sepulkit source add {id}` takes a new one.");
+        error(
+            ModelErrorKind::SignInNeeded,
+            format!("{} {way}", refused_key(name)),
+        )
     }
 }
 
@@ -329,6 +333,9 @@ impl Offer {
                 short_cache_minutes: is_claude.then_some(5),
                 new_effort_price: cache_prices.filter(|_| forgets).map(of_forgetting),
                 cache_prices,
+                token_prices: of_token(prices.input)
+                    .zip(of_token(prices.output))
+                    .map(|(input, output)| TokenPrices { input, output }),
                 efforts: self.efforts,
                 id: format!("{}/{}", company.id, self.id),
                 name: self.name,

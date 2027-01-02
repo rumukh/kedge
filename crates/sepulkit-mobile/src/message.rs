@@ -919,6 +919,8 @@ pub struct Talk {
     pub choice: Option<Choice>,
     /// What it costs if it thinks harder or less hard from now on, in a sentence.
     pub price: Option<String>,
+    /// What's different with another model.
+    pub moves: Vec<Move>,
     /// The turn that the agent is working on.
     pub turn: Option<String>,
     pub is_asking: bool,
@@ -1038,6 +1040,19 @@ pub struct Model {
     pub levels: Vec<String>,
     /// How long a conversation can get, if that makes a difference for its price.
     pub contexts: Vec<Context>,
+    /// What its tokens cost, if the user gets a bill for that.
+    pub price: Option<String>,
+    /// Whose it is. `None` if that's GitHub Copilot.
+    pub source: Option<String>,
+}
+
+/// What the user should know before a conversation goes on with another model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Move {
+    /// That of the other model, see [`Model::source`].
+    pub source: Option<String>,
+    pub about: String,
 }
 
 /// The same as [`sepulkit_desktop::host::Context`].

@@ -125,6 +125,7 @@ mod tests {
                 found: Cost::credits(50),
                 forgotten: Cost::credits(1_000),
             }),
+            token_prices: None,
         };
         let look = |entries: &[Entry]| {
             let mut times = TimesKept::default();

@@ -14,7 +14,7 @@ use sepulkit_link::{client::NOT_WELCOME, versions::Decision};
 use sepulkit_panels::Extensions;
 use sepulkit_transcript::safe;
 
-use super::{commands, files::open_address, icon::Icon, look::Look as _};
+use super::{commands, files::open_address, icon::Icon, look::Look as _, sources::EnterKey};
 use crate::{
     host::Host,
     link::Link,
@@ -164,6 +164,13 @@ impl Bar {
         }
         let ways = notice.ways(host).into_iter();
         let mut buttons: Vec<Button> = ways.map(|way| button(way, &host.link)).collect();
+        let has_offers = host.about.as_ref().is_some_and(|it| !it.offers.is_empty());
+        if matches!(notice, Notice::SignedOut(_)) && has_offers && host.can_change() {
+            let (host, source) = (host.id.clone(), None);
+            let key = Button::new("key").small().outline();
+            let key = key.label("Use models of another company…");
+            buttons.insert(0, key.on_click(commands::run(EnterKey { host, source })));
+        }
         if let (Notice::EnterCode { address, code }, true) = (notice, host.can_change()) {
             let copy = code.clone();
             let copy = Button::new("copy")
@@ -232,6 +239,10 @@ mod tests {
 
     /// Another device where nobody is signed in, or where somebody is about to.
     fn there(sign_in: &serde_json::Value) -> Host {
+        there_with(sign_in, &json!([]))
+    }
+
+    fn there_with(sign_in: &serde_json::Value, offers: &serde_json::Value) -> Host {
         let device = Device {
             name: "server".into(),
             rights: Rights::Full,
@@ -245,7 +256,7 @@ mod tests {
         }));
         let about = json!({
             "instance": "018f0000-0000-7000-8000-000000000000", "version": "1", "process": 1,
-            "signIn": sign_in, "trustedFolders": [],
+            "signIn": sign_in, "trustedFolders": [], "offers": offers,
         });
         host.take(Update::About(serde_json::from_value(about).unwrap()));
         host
@@ -274,6 +285,14 @@ mod tests {
             there(&json!({ "state": "waiting", "address": "https://x", "code": "AB" }));
         watched.device.as_mut().unwrap().rights = Rights::ViewOnly;
         assert_eq!(buttons(&watched), 0);
+        let offers = json!([{
+            "id": "one", "name": "One", "about": "models",
+            "keys": { "address": "https://example.com", "advice": "Set a limit." },
+        }]);
+        let mut other = there_with(&json!({ "state": "signedOut", "problem": null }), &offers);
+        assert_eq!(buttons(&other), 2);
+        other.device.as_mut().unwrap().rights = Rights::ViewOnly;
+        assert_eq!(buttons(&other), 0);
         // These two lead to the page about devices.
         host.take(Update::Connection(Connection::NoHost(NOT_WELCOME.into())));
         assert_eq!(buttons(&host), 1);

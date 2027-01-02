@@ -15,7 +15,7 @@ use sepulkit_core::{
     agent::ModelChoice,
     id::SessionId,
     message::{Cost, Usage},
-    model::{CachePrices, ModelInfo, PriceStep},
+    model::{CachePrices, ModelInfo, PriceStep, TokenPrices},
     time::Timestamp,
 };
 use sepulkit_link::{
@@ -679,6 +679,8 @@ mod models {
         new_effort_price: Option<Cost>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_prices: Option<CachePrices>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_prices: Option<TokenPrices>,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -731,6 +733,10 @@ mod tests {
             cache_prices: Some(CachePrices {
                 found: price,
                 forgotten: price,
+            }),
+            token_prices: Some(TokenPrices {
+                input: price,
+                output: price,
             }),
         };
         let remembered = Remembered::open(folder.path()).unwrap();
@@ -833,6 +839,7 @@ mod tests {
             short_cache_minutes: None,
             new_effort_price: None,
             cache_prices: None,
+            token_prices: None,
         };
         let step = PriceStep {
             tokens: 272_000,
@@ -900,6 +907,7 @@ mod tests {
             short_cache_minutes: None,
             new_effort_price: Some(Cost::dollars(0.01)),
             cache_prices: None,
+            token_prices: None,
         };
         let folder = tempfile::tempdir().unwrap();
         let open = |sources: &[&str]| {

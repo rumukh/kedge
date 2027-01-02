@@ -515,7 +515,8 @@ impl About {
         let looked = looked.filter(|at| !has_found(*at));
         let model = definition.session.model.as_ref();
         let model = model.map(|model| host::describe(model, host));
-        let costs = costs(&extra, about.limit, repeats(definition));
+        let in_dollars = pays_in_dollars(entry, host);
+        let costs = costs(&extra, about.limit, repeats(definition), in_dollars);
         let costs = model.into_iter().chain(costs).collect::<Vec<_>>();
         let next = next.filter(|_| state != State::Asks && !is_single(definition));
         let next = next.map(|it| when::moment(it, now));
@@ -824,18 +825,34 @@ fn describe_left_out(left_out: &LeftOut) -> String {
     format!("It was due {times} {why}. That was left out.")
 }
 
+/// Whether its next run has a model of a company that sends the user a bill, and not one of GitHub Copilot.
+pub fn pays_in_dollars(entry: &AutomationEntry, host: &Host) -> bool {
+    match &entry.definition.session.model {
+        Some(model) => host.source_of(&model.id).is_some(),
+        None => EntryExtra::of(entry).source.is_some(),
+    }
+}
+
 /// What it has cost, and what it may cost. If it only runs once, a day's worth says nothing about that, unless
-/// it has reached its limit.
-fn costs(extra: &EntryExtra, limit: Option<u32>, repeats: bool) -> Option<String> {
+/// it has reached its limit. `in_dollars` counts as long as it hasn't cost anything.
+fn costs(
+    extra: &EntryExtra,
+    limit: Option<u32>,
+    repeats: bool,
+    in_dollars: bool,
+) -> Option<String> {
     let (day, month) = (extra.cost_of_day.as_ref(), extra.cost_of_month.as_ref());
     let payer = extra.paid_by.as_ref();
     if payer.is_none() && !repeats && !extra.has_used_up(limit) {
         return Some(format!("{} so far", month.or(day)?.words()));
     }
-    let today = day.cloned().unwrap_or_else(|| Cost::credits(0));
-    let today = match limit.filter(|_| payer.is_none()) {
-        Some(limit) => today.words_of(limit),
-        None => today.words(),
+    let in_dollars = month.or(day).map_or(in_dollars, Cost::is_in_dollars);
+    let today = match (day, limit.filter(|_| payer.is_none())) {
+        (Some(today), Some(limit)) => today.words_of(limit),
+        (Some(today), None) => today.words(),
+        (None, Some(limit)) => Cost::nothing_of(limit, in_dollars),
+        (None, None) if in_dollars => "$0".into(),
+        (None, None) => Cost::credits(0).words(),
     };
     let month = month.filter(|month| Some(*month) != day);
     let month = month.map(|month| match month.words().rsplit_once(' ') {
@@ -1030,7 +1047,7 @@ mod tests {
     use ahp_types::{notifications::PartialSessionSummary, state::AutomationState};
     use sepulkit_link::{
         automations::{AUTOMATIONS, define},
-        extension::to_meta,
+        extension::{select_model, to_meta},
     };
     use serde_json::{Value, json};
 
@@ -1299,6 +1316,48 @@ mod tests {
             ),
         ] {
             assert_eq!(costs(day, month, limit, payer.clone()), expected);
+        }
+    }
+
+    /// From the first day on, and not only once there's a bill.
+    #[test]
+    fn what_a_company_gets_is_in_dollars() {
+        let about = json!({
+            "instance": "018f0000-0000-7000-8000-000000000000", "version": "1", "process": 1,
+            "signIn": { "state": "unknown" }, "trustedFolders": [],
+            "sources": [{ "id": "one", "name": "One" }],
+        });
+        let mut host = host(&[]);
+        host.take(Update::About(serde_json::from_value(about).unwrap()));
+        let dollars = |cents: u64| {
+            let nanos = cents * 1_000_000_000;
+            json!({ "nanos": nanos, "inDollars": nanos, "unit": "copilot_ai_credit" })
+        };
+        for (model, own, expected) in [
+            (Some("one/opus"), json!({}), "$0 of $2.00 today"),
+            (None, json!({ "source": "one" }), "$0 of $2.00 today"),
+            (
+                Some("opus"),
+                json!({ "source": "one" }),
+                "0 of 200 credits today",
+            ),
+            (
+                Some("one/opus"),
+                json!({ "costOfDay": dollars(6), "costOfMonth": dollars(94) }),
+                "$0.06 of $2.00 today · $0.94 in 30 days",
+            ),
+            // It has just got another model.
+            (
+                Some("one/opus"),
+                json!({ "costOfMonth": credits(94.0) }),
+                "0 of 200 credits today · 94 in 30 days",
+            ),
+        ] {
+            let mut entry = entry("every hour", &[], &own);
+            entry.definition.session.model = model.map(|id| select_model(id, None));
+            // In front of that, there's the model if it has one of its own.
+            let costs = About::new(&entry, &host, &now()).costs;
+            assert!(costs.ends_with(expected), "{costs}");
         }
     }
 

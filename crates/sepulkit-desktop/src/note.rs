@@ -15,8 +15,14 @@ pub enum Note {
     /// It couldn't be imported, or not all of it.
     NotImported(String),
     Incomplete(String),
-    /// This model doesn't exist any more.
+    /// This model doesn't exist any more, or the user has removed the source that it was from.
     NoModel(String),
+    /// Nobody accepts the key for its model, for this reason.
+    NeedsKey {
+        /// The ID of the source.
+        source: String,
+        problem: String,
+    },
     /// This folder doesn't exist any more.
     NoFolder(Folder),
     /// The user has never said whether this folder is trusted.
@@ -64,12 +70,23 @@ impl Note {
         if extra.model_missing {
             let model = extra.model.map(|model| model.id);
             notes.push(Self::NoModel(model.unwrap_or_default()));
+        } else if let Some(model) = extra.model {
+            notes.extend(Self::about_key(host, &model.id));
         }
         let problems = host::instruction_problems(state);
         if !problems.is_empty() {
             notes.push(Self::Instructions(problems.join(" ")));
         }
         notes
+    }
+
+    /// What's wrong with the key that this model needs, if it is.
+    pub fn about_key(host: &Host, model: &str) -> Option<Self> {
+        let source = host.source_of(model).filter(|source| source.needs_key)?;
+        Some(Self::NeedsKey {
+            source: source.id.clone(),
+            problem: source.problem.clone().unwrap_or_default(),
+        })
     }
 
     /// For a session that isn't there yet.
@@ -108,7 +125,7 @@ impl Note {
     pub fn is_a_question(&self) -> bool {
         matches!(
             self,
-            Self::NoModel(_) | Self::NoFolder(_) | Self::Untrusted { .. }
+            Self::NoModel(_) | Self::NeedsKey { .. } | Self::NoFolder(_) | Self::Untrusted { .. }
         )
     }
 
@@ -132,11 +149,11 @@ impl Note {
             }
             Self::Incomplete(problem) => format!("Something of this session is missing. {problem}"),
             Self::NoModel(model) if model.is_empty() => {
-                "The model of this session doesn't exist any more. Choose another one to go on."
+                "The model of this session isn't there any more. Choose another one to go on."
                     .into()
             }
             Self::NoModel(model) => format!(
-                "This session used {model}, which doesn't exist any more. Choose another model to \
+                "This session used {model}, which isn't there any more. Choose another model to \
                  go on."
             ),
             Self::NoFolder(folder) => format!(
@@ -159,7 +176,9 @@ impl Note {
                     folder.name()
                 )
             }
-            Self::Instructions(problem) | Self::Failed(problem) => problem.clone(),
+            Self::Instructions(problem)
+            | Self::Failed(problem)
+            | Self::NeedsKey { problem, .. } => problem.clone(),
         }
     }
 
@@ -202,7 +221,10 @@ mod tests {
     const CHAT: &str = "ahp-chat:/a";
 
     fn notes(extra: &Value) -> Vec<Note> {
-        let mut host = Host::new(HostId::here(), Link::to_nowhere());
+        notes_with(Host::new(HostId::here(), Link::to_nowhere()), extra)
+    }
+
+    fn notes_with(mut host: Host, extra: &Value) -> Vec<Note> {
         let folder = sepulkit_link::files::uri(&std::env::temp_dir());
         let summary = json!({
             "resource": SESSION, "title": "A", "status": 1, "provider": "sepulkit",
@@ -223,6 +245,36 @@ mod tests {
             state: serde_json::from_value(state).unwrap(),
         });
         Note::all(&host, SESSION, CHAT)
+    }
+
+    #[test]
+    fn a_refused_key_only_concerns_those_who_need_it() {
+        let about = json!({
+            "instance": "018f0000-0000-7000-8000-000000000000", "version": "1", "process": 1,
+            "signIn": { "state": "unknown" }, "trustedFolders": [],
+            "sources": [
+                { "id": "one", "name": "One", "problem": "It has expired.", "needsKey": true },
+                // That gets better by itself.
+                { "id": "two", "name": "Two", "problem": "Nobody answers." },
+            ],
+        });
+        let note = Note::NeedsKey {
+            source: "one".into(),
+            problem: "It has expired.".into(),
+        };
+        assert_eq!(note.text(None), "It has expired.");
+        for (model, expected) in [
+            ("one/opus", vec![note]),
+            ("two/opus", vec![]),
+            ("opus", vec![]),
+        ] {
+            let mut host = Host::new(HostId::here(), Link::to_nowhere());
+            host.take(Update::About(
+                serde_json::from_value(about.clone()).unwrap(),
+            ));
+            let extra = json!({ "model": { "id": model } });
+            assert_eq!(notes_with(host, &extra), expected, "{model}");
+        }
     }
 
     fn import(more: &Value) -> Value {

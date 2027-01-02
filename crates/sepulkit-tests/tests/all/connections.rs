@@ -6,15 +6,12 @@ use ahp_types::{actions::StateAction, state::TurnState};
 use sepulkit_link::client::{Event, Options, Patience};
 use sepulkit_tests::script::{Step, call, prompt, say};
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    time::sleep,
-};
+use tokio::{io::AsyncReadExt, time::sleep};
 
 use crate::{
     cli,
     pair::free_port,
+    raw::Web,
     rig::{
         Follower, Proxy, Rig, Talk, calls, chat_with_old_notes, end_of, eventually, in_time,
         is_complete, text, turn_started,
@@ -418,54 +415,17 @@ async fn clients_of_the_websocket_get_the_last_answer() {
     let (rig, port) = (Rig::new(), free_port());
     rig.set(&json!({ "websocket_port": port }));
     rig.start_host();
-    let connect = || async { TcpStream::connect(("127.0.0.1", port)).await.ok() };
-    let mut stream = eventually("the WebSocket", connect).await;
-    let key = std::fs::read_to_string(rig.place.folder.join("websocket-key")).unwrap();
-    let number = format!("{}==", "A".repeat(22));
-    let knock = format!(
-        "GET /?key={key} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\n\
-         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {number}\r\n\r\n"
-    );
-    let ask = |id: &str, method: &str, params: Value| {
-        let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        // This kind of length is for longer ones, and a mask of zeros changes nothing.
-        let text = format!("{:<200}", message.to_string());
-        let length = u16::try_from(text.len()).unwrap().to_be_bytes();
-        [&[0x81, 0x80 | 126], &length[..], &[0; 4], text.as_bytes()].concat()
-    };
-    let has = |bytes: &[u8], id: &str| {
-        String::from_utf8_lossy(bytes).contains(&format!(r#""id":"{id}""#))
-    };
-    let mut heard = Vec::new();
-    stream.write_all(knock.as_bytes()).await.unwrap();
-    // Before that, nobody may say anything.
-    while !heard.ends_with(b"\r\n\r\n") {
-        let more = in_time("the way in", stream.read_buf(&mut heard)).await;
-        assert_ne!(more.unwrap(), 0, "{}", String::from_utf8_lossy(&heard));
-    }
-    let hello = json!({
-        "channel": "ahp-root://",
-        "protocolVersions": ["1.1.0"],
-        "clientId": "a test",
-    });
-    let hello = ask("first", "initialize", hello);
-    stream.write_all(&hello).await.unwrap();
-    while !has(&heard, "first") {
-        let more = in_time("the first answer", stream.read_buf(&mut heard)).await;
-        assert_ne!(more.unwrap(), 0, "{}", String::from_utf8_lossy(&heard));
-    }
-
-    let stop = json!({ "channel": "x-sepulkit-host://" });
-    let stop = ask("last", "x-sepulkit/stopHost", stop);
-    stream.write_all(&stop).await.unwrap();
+    let mut web = Web::connect(&rig, port).await;
+    let stop = "x-sepulkit/stopHost";
+    let params = json!({ "channel": "x-sepulkit-host://" });
+    web.send(stop, params).await.unwrap();
     // This computer is busy.
     sleep(Duration::from_millis(200)).await;
-    let ping = ask("ping", "ping", json!({ "channel": "ahp-root://" }));
-    let _ = stream.write_all(&ping).await;
+    let _ = web.send("ping", json!({ "channel": "ahp-root://" })).await;
     sleep(Duration::from_millis(200)).await;
-    heard.clear();
-    let _ = in_time("the end", stream.read_to_end(&mut heard)).await;
-    assert!(has(&heard, "last"), "{}", String::from_utf8_lossy(&heard));
+    web.heard.clear();
+    let _ = in_time("the end", web.stream.read_to_end(&mut web.heard)).await;
+    assert!(web.has_answer(stop), "{}", web.text());
 }
 
 #[tokio::test(flavor = "multi_thread")]

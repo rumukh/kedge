@@ -371,6 +371,7 @@ mod tests {
             short_cache_minutes: None,
             new_effort_price: None,
             cache_prices: None,
+            token_prices: None,
         }
     }
 

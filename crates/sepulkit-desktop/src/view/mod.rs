@@ -33,6 +33,7 @@ pub mod preferences;
 #[cfg(windows)]
 mod rest;
 pub mod sound;
+pub mod sources;
 mod squares;
 pub mod start;
 #[cfg(not(windows))]

@@ -1,19 +1,22 @@
 //! The page with the settings. There are only a few, see [`Settings`]. The rest is about the host:
-//! the folders that the user trusts, and the account.
+//! the folders that the user trusts, the account, and companies with a key of the user.
+
+use std::time::Instant;
 
 use gpui_kit::{
-    Action as _, App, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    Action as _, AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     component::{
         ActiveTheme as _, Selectable as _, Sizable as _, WindowExt as _,
-        button::{Button, ButtonGroup, ButtonVariants as _},
+        button::{Button, ButtonGroup, ButtonVariant, ButtonVariants as _},
         notification::Notification,
     },
     div,
 };
 use sepulkit_link::{
     choices::What,
-    extension::{HOST, SignIn},
+    extension::{HOST, ModelSource, SignIn},
+    sources::SourceOffer,
 };
 use sepulkit_panels::{Extensions, manage};
 use sepulkit_supervisor::by_hand::{self, Listed};
@@ -27,8 +30,9 @@ use super::{
     hosts::{Changed, Hosts},
     icon::Icon,
     latest,
-    look::Look as _,
+    look::{Look as _, small_button},
     next::Here,
+    sources::{self, EnterKey},
 };
 use crate::{
     folder::Folder,
@@ -156,6 +160,15 @@ fn row(
             .text_color(cx.quiet())
             .child(about)
     });
+    row_with(title, about, control, cx)
+}
+
+fn row_with(
+    title: impl Into<SharedString>,
+    about: Option<Div>,
+    control: impl IntoElement,
+    cx: &App,
+) -> Div {
     div()
         .w_full()
         .py(cx.space(0.7))
@@ -547,6 +560,147 @@ impl Preferences {
         )
     }
 
+    /// Companies that know the user by a key: those on this computer, and on others where the user may change that.
+    fn sources(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let now = Instant::now();
+        let hosts = self.hosts.read(cx).places();
+        let hosts = hosts.filter(|host| host.can_change() && host.is_there(now));
+        let hosts: Vec<_> = hosts
+            .filter_map(|host| {
+                let about = host.about.as_ref()?;
+                let (sources, offers) = (about.sources.clone(), about.offers.clone());
+                Some((host.id.clone(), host.on(), sources, offers))
+            })
+            .collect();
+        let mut rows = Vec::new();
+        for (host, on, sources, offers) in hosts {
+            let sources = sources.iter();
+            rows.extend(sources.map(|source| self.source(&host, &on, source, cx)));
+            if !offers.is_empty() {
+                rows.push(self.offers(host, &on, &offers, cx));
+            }
+        }
+        rows
+    }
+
+    fn offers(
+        &self,
+        host: HostId,
+        on: &str,
+        offers: &[SourceOffer],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let names: Vec<_> = offers.iter().map(|it| safe::title(&it.name)).collect();
+        let text = format!(
+            "With a key of your own, agents can use the models of {}.",
+            names.join(" or ")
+        );
+        let (hosts, source) = (self.hosts.clone(), None);
+        let wanted = EnterKey { host, source };
+        let add = small_button(
+            format!("add-source{on}"),
+            "Add one…",
+            move |_, window, cx| sources::enter(&hosts, &wanted, window, cx),
+        );
+        row(format!("Other companies{on}"), Some(text.into()), add, cx).into_any_element()
+    }
+
+    fn source(
+        &self,
+        host: &HostId,
+        on: &str,
+        source: &ModelSource,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let buttons = self.source_buttons(host, on, source, cx);
+        let (text, is_wrong) = match (&source.problem, source.models) {
+            (Some(problem), _) => (safe::message(problem).into_owned(), true),
+            (None, 0) => ("Asking which models it has for you …".to_owned(), false),
+            (None, 1) => ("One model, with your key.".to_owned(), false),
+            (None, models) => (format!("{models} models, with your key."), false),
+        };
+        let color = match is_wrong {
+            true => cx.theme().danger,
+            false => cx.quiet(),
+        };
+        let about = div().text_size(cx.small()).text_color(color).child(text);
+        let title = format!("{}{on}", safe::title(&source.name));
+        row_with(title, Some(about), buttons, cx).into_any_element()
+    }
+
+    fn source_buttons(
+        &self,
+        host: &HostId,
+        on: &str,
+        source: &ModelSource,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = |what: &str| format!("{what}-{}{on}", source.id);
+        let test = {
+            let (hosts, host, id) = (self.hosts.clone(), host.clone(), source.id.clone());
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                sources::try_out(&hosts, &host, &id, window, cx);
+            }
+        };
+        let (hosts, wanted) = (
+            self.hosts.clone(),
+            EnterKey {
+                host: host.clone(),
+                source: Some(source.id.clone()),
+            },
+        );
+        let key = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            sources::enter(&hosts, &wanted, window, cx);
+        };
+        let remove = {
+            let (host, source) = (host.clone(), source.clone());
+            cx.listener(move |this, _, window, cx| this.ask_to_remove(&host, &source, window, cx))
+        };
+        div()
+            .flex()
+            .gap(cx.space(0.4))
+            .child(small_button(id("test"), "Test", test))
+            .children(
+                source
+                    .keys
+                    .is_some()
+                    .then(|| small_button(id("new-key"), "New key…", key)),
+            )
+            .child(small_button(id("remove"), "Remove…", remove))
+    }
+
+    fn ask_to_remove(
+        &self,
+        host: &HostId,
+        source: &ModelSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let on = self.hosts.read(cx).get(host).on();
+        let (this, host, id) = (cx.weak_entity(), host.clone(), source.id.clone());
+        let name = safe::title(&source.name);
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (this, host, id) = (this.clone(), host.clone(), id.clone());
+            dialog
+                .title(format!("Remove {name}{on}?"))
+                .description(format!(
+                    "Sepulkit deletes the key, and conversations with these models need another one to go on. {name} \
+                     still accepts the key until you delete it there, too."
+                ))
+                .show_cancel(true)
+                .ok_text("Remove it")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        let link = this.hosts.read(cx).get(&host).link.clone();
+                        let id = id.clone();
+                        this.try_to(async move { link.remove_source(&id).await }, cx);
+                    });
+                    true
+                })
+        });
+    }
+
     fn devices(&self, cx: &mut Context<Self>) -> Div {
         let hosts = self.hosts.read(cx).iter();
         let names: Vec<&str> = hosts.filter_map(Host::place).collect();
@@ -650,6 +804,7 @@ impl Render for Preferences {
             .child(Self::automations(cx))
             .child(line())
             .child(self.account(cx))
+            .children(self.sources(cx))
             .children(self.choices(cx))
             .child(line())
             .child(self.devices(cx))

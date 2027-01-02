@@ -26,6 +26,8 @@ const VISIBLE: usize = 12;
 /// A row, as a multiple of the font's size.
 const ROW: f32 = 2.2;
 
+const NOTHING: &str = "Nothing found.";
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Choice {
     pub label: SharedString,
@@ -65,6 +67,10 @@ pub struct Choices {
     scroll: UniformListScrollHandle,
     /// Whether it had the keys in the last picture.
     had_focus: bool,
+    /// What it says if there's nothing to choose from.
+    empty: SharedString,
+    /// Whether a search also shows which group each of them is in.
+    names_groups: bool,
     _heard: Subscription,
 }
 
@@ -78,7 +84,7 @@ impl Focusable for Choices {
 
 impl Choices {
     pub fn new(
-        placeholder: &'static str,
+        placeholder: impl Into<SharedString>,
         all: Vec<Choice>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -99,10 +105,29 @@ impl Choices {
             search,
             scroll: UniformListScrollHandle::new(),
             had_focus: false,
+            empty: NOTHING.into(),
+            names_groups: false,
             _heard: heard,
         };
         choices.find(cx);
         choices
+    }
+
+    /// Two in different groups can have the same name. So whoever finds them with a search also sees the group.
+    pub fn naming_groups(mut self) -> Self {
+        self.names_groups = true;
+        self
+    }
+
+    /// What the user is looking for.
+    pub fn text(&self, cx: &App) -> String {
+        self.search.read(cx).value().trim().to_owned()
+    }
+
+    /// Somebody else is still looking, so nobody can say yet that there's nothing.
+    pub fn set_looking(&mut self, is_looking: bool, cx: &mut Context<Self>) {
+        self.empty = if is_looking { "Looking …" } else { NOTHING }.into();
+        cx.notify();
     }
 
     /// There are other ones to choose from now.
@@ -198,11 +223,16 @@ impl Choices {
         };
         let Choice {
             label,
-            detail,
+            mut detail,
             note,
+            group,
             is_current,
             ..
         } = self.all[choice].clone();
+        let has_heads = matches!(self.rows.first(), Some(Row::Head(_)));
+        if self.names_groups && !has_heads && detail.is_empty() {
+            detail = group;
+        }
         line.id(("choice", choice))
             .test_support()
             .rounded(theme.radius)
@@ -315,7 +345,7 @@ impl Render for Choices {
                                 .py(cx.space(0.4))
                                 .text_size(cx.small())
                                 .text_color(cx.quiet())
-                                .child("Nothing found."),
+                                .child(self.empty.clone()),
                         )
                     })
                     .child(rows.size_full().track_scroll(&self.scroll))

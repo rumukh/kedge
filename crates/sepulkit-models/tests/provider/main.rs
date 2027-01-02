@@ -135,6 +135,7 @@ impl Access for TestAccess {
                         found: credits(1),
                         forgotten: credits(20),
                     }),
+                    token_prices: None,
                 },
                 name_there: model_id(api).into(),
                 origin: self.origin.map(str::to_owned),

@@ -59,6 +59,8 @@ This builds everything and makes the first version of Sepulkit from it, in the s
    sepulkit source add anthropic
    ```
 
+   Once your PC is in, you can also do that there, in the settings of the desktop app.
+
 3. **Let your PC in:**
 
    ```sh

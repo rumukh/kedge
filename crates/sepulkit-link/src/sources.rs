@@ -12,7 +12,7 @@ use std::fmt;
 use ahp_types::{common::Uri, state::SessionModelInfo};
 use serde::{Deserialize, Serialize};
 
-use crate::extension::Cost;
+use crate::extension::{Cost, ModelSource};
 
 /// A request to [`HOST`](crate::extension::HOST) with [`AddSource`], answered with
 /// [`ModelSource`](crate::extension::ModelSource). If the source is there already, it gets this key instead of the one
@@ -92,6 +92,30 @@ pub struct TriedSource {
     /// Missing if nobody knows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
+}
+
+impl TriedSource {
+    pub fn words(&self) -> String {
+        let seconds = f64::from(self.millis) / 1000.0;
+        let cost = self
+            .cost
+            .as_ref()
+            .map(|cost| format!(" and cost {}", cost.words()));
+        format!(
+            "It works: {} has called a tool and understood what came back. That took {seconds:.1} s{}.",
+            self.model,
+            cost.unwrap_or_default()
+        )
+    }
+}
+
+/// What people call the source that's always there. It isn't in any list.
+pub const COPILOT: &str = "GitHub Copilot";
+
+/// The source that a model is from, by its ID. `None` if that's [Copilot](COPILOT).
+pub fn source_of<'a>(sources: &'a [ModelSource], model: &str) -> Option<&'a ModelSource> {
+    let (source, _) = model.split_once('/')?;
+    sources.iter().find(|it| it.id == source)
 }
 
 /// A request to [`HOST`](crate::extension::HOST) with [`FindModels`], answered with [`FoundModels`].

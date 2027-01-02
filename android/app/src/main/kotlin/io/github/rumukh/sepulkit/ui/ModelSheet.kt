@@ -138,6 +138,10 @@ private fun Details(model: Model, choice: Choice, about: About, change: (Choice)
         }
         if (context != null) Text(context.about, style = look.small)
     }
+    val isOther = about.choice != null && about.choice.model != model.id
+    val move = about.moves.find { isOther && it.source == model.source }
+    val costs = listOfNotNull(move?.about, model.price)
+    if (costs.isNotEmpty()) Text(costs.joinToString(" "), style = look.small)
 }
 
 @Composable

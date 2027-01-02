@@ -120,6 +120,14 @@ class PicturesTest(private val name: String, private val screen: Screen) {
     }
 
     companion object {
+        private fun lookAtAnotherCompany(compose: ComposeContentTestRule) {
+            compose.onNodeWithText("DeepSeek V4 · OpenRouter").performClick()
+            val costs =
+                "This conversation would go to OpenRouter, which reads all of it first. " +
+                    "A million tokens cost $0.28 in and $0.42 out."
+            compose.onNodeWithText(costs).assertExists()
+        }
+
         /** The user is about to send two of them, and a third one isn't ready yet. */
         private fun phoneWithPictures(): Phone {
             val pictures =
@@ -453,6 +461,8 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                         },
                     "viewer" to Screen({ phone() }) { ViewerContent(viewed(), it.pictures) {} },
                     "models" to Screen({ phone() }) { Models(models, newSession.talk) {} },
+                    "models-of-companies" to
+                        Screen({ phone() }, ::lookAtAnotherCompany) { Models(modelsOfCompanies, aboutCompanies) {} },
                     "pair" to Screen({ phone() }) { PairScreen(it, {}, {}) },
                     "scanner" to Screen({ phone() }) { Scanner({}, {}) },
                     "news" to

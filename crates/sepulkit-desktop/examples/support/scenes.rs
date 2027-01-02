@@ -21,7 +21,14 @@ use sepulkit_desktop::{
     settings::{Appearance, Settings},
     store::Loaded,
     view::{
-        self, automations::Change, commands, frame::Frame, hosts::Hosts, look::Fonts, next::Here,
+        self,
+        automations::Change,
+        commands,
+        frame::Frame,
+        hosts::Hosts,
+        look::Fonts,
+        next::Here,
+        sources::{self, EnterKey},
     },
 };
 use sepulkit_link::{
@@ -127,6 +134,30 @@ fn finished_with(details: Value) -> Vec<Update> {
             world::chat(&world::conversation()),
         ],
     )
+}
+
+const REFUSED: &str = "Anthropic doesn't accept the key any more. Maybe it has expired.";
+
+/// The user has keys of two companies, and works with a model of the first one.
+fn with_keys(problem: Option<&str>) -> Vec<Update> {
+    with(
+        finished_with(world::details_with_key()),
+        [world::about_with_keys(problem), world::models_with_keys()],
+    )
+}
+
+fn enter_key(
+    source: Option<&str>,
+    frame: &mut Frame,
+    window: &mut Window,
+    cx: &mut Context<Frame>,
+) {
+    open(frame, window, cx);
+    let wanted = EnterKey {
+        host: HostId::here(),
+        source: source.map(str::to_owned),
+    };
+    sources::enter(frame.hosts(), &wanted, window, cx);
 }
 
 fn families() -> Vec<Update> {
@@ -841,6 +872,165 @@ const SCENES: &[Scene] = &[
         then: open,
         typed: "",
         keys: &["ctrl-,"],
+    },
+    Scene {
+        name: "keys-sign-in",
+        updates: || {
+            let signed_out = json!({ "state": "signedOut", "problem": null });
+            let about = world::about_with_offers(signed_out, false);
+            vec![world::connected(), about, Update::Sessions(Vec::new())]
+        },
+        there: nothing,
+        then: |_, _, _| {},
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "keys-settings",
+        updates: || with_keys(Some(REFUSED)),
+        there: || {
+            let offers = world::about_with_offers(world::signed_in(), true);
+            with(server("full", 1 | 32), [offers])
+        },
+        then: open,
+        typed: "",
+        keys: &["ctrl-,"],
+    },
+    Scene {
+        name: "keys-settings-first",
+        updates: || {
+            with(
+                finished(),
+                [world::about_with_offers(world::signed_in(), false)],
+            )
+        },
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["ctrl-,"],
+    },
+    Scene {
+        name: "keys-which",
+        updates: || {
+            with(
+                finished(),
+                [world::about_with_offers(world::signed_in(), false)],
+            )
+        },
+        there: nothing,
+        then: |frame, window, cx| enter_key(None, frame, window, cx),
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "keys-enter",
+        updates: || {
+            with(
+                finished(),
+                [world::about_with_offers(world::signed_in(), false)],
+            )
+        },
+        there: nothing,
+        then: |frame, window, cx| enter_key(Some("anthropic"), frame, window, cx),
+        typed: "",
+        keys: &["s", "k", "-", "m", "a", "d", "e", "-", "u", "p"],
+    },
+    Scene {
+        name: "keys-enter-plain",
+        updates: || {
+            with(
+                finished(),
+                [world::about_with_offers(world::signed_in(), true)],
+            )
+        },
+        there: nothing,
+        then: |frame, window, cx| enter_key(Some("openrouter"), frame, window, cx),
+        typed: "",
+        keys: &["enter"],
+    },
+    Scene {
+        name: "keys-asking",
+        updates: || {
+            with(
+                finished(),
+                [world::about_with_offers(world::signed_in(), false)],
+            )
+        },
+        there: nothing,
+        then: |frame, window, cx| enter_key(Some("anthropic"), frame, window, cx),
+        typed: "",
+        keys: &["s", "k", "enter"],
+    },
+    Scene {
+        name: "keys-refused",
+        updates: || with_keys(Some(REFUSED)),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "keys-refused-new",
+        updates: || {
+            let mut updates = with_keys(Some(REFUSED));
+            for update in &mut updates {
+                if let Update::About(about) = update {
+                    about.model =
+                        serde_json::from_value(json!({ "id": "anthropic/claude-opus-5.6" })).ok();
+                }
+            }
+            updates
+        },
+        there: nothing,
+        then: |frame, window, cx| {
+            let folder = Workplace::Folder(Folder::new(r"C:\work\recipes"));
+            frame.start(&HostId::here(), Some(folder), window, cx);
+        },
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "keys-models",
+        updates: || with_keys(None),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["ctrl-m", "down", "down", "down"],
+    },
+    Scene {
+        name: "keys-models-elsewhere",
+        updates: || with_keys(None),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["ctrl-m", "o", "p", "u", "s"],
+    },
+    Scene {
+        name: "keys-models-new",
+        updates: || with_keys(None),
+        there: nothing,
+        then: |frame, window, cx| {
+            let folder = Workplace::Folder(Folder::new(r"C:\work\recipes"));
+            frame.start(&HostId::here(), Some(folder), window, cx);
+        },
+        typed: "",
+        keys: &["ctrl-m", "s", "o", "n", "n", "e", "t", "down"],
+    },
+    Scene {
+        name: "keys-models-nothing",
+        updates: finished,
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["ctrl-m", "g", "l", "m"],
+    },
+    Scene {
+        name: "keys-models-looking",
+        updates: || with_keys(None),
+        there: nothing,
+        then: open,
+        typed: "",
+        keys: &["ctrl-m", "g", "l", "m"],
     },
     Scene {
         name: "devices",

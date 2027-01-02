@@ -7,11 +7,12 @@ use ahp_types::state::{
 };
 use sepulkit_core::{
     agent::ModelChoice,
-    model::{ModelInfo, PriceStep},
+    message::Cost,
+    model::{ModelInfo, PriceStep, TokenPrices},
 };
 use sepulkit_link::extension::{
-    self, CONTEXT_TIER, DEFAULT_CONTEXT, LONG_CONTEXT, ModelExtra, THINKING_LEVEL, select_model,
-    with_context,
+    self, CONTEXT_TIER, DEFAULT_CONTEXT, LONG_CONTEXT, ModelExtra, ModelPrices, THINKING_LEVEL,
+    select_model, with_context,
 };
 use serde_json::Value;
 
@@ -110,6 +111,7 @@ pub fn show(info: &ModelInfo, long_context: Option<bool>) -> SessionModelInfo {
     let count = |tokens: u64| i64::try_from(tokens).ok();
     let extra = ModelExtra {
         supports_audio: info.accepts_audio,
+        prices: info.token_prices.and_then(in_dollars),
     };
     SessionModelInfo {
         id: info.id.clone(),
@@ -130,6 +132,19 @@ pub fn show(info: &ModelInfo, long_context: Option<bool>) -> SessionModelInfo {
             .flatten(),
         vendor: Some(info.vendor.clone()),
     }
+}
+
+/// For a million of them.
+fn in_dollars(prices: TokenPrices) -> Option<ModelPrices> {
+    // A dollar counts as a hundred credits.
+    let of_a_million = |cost: Cost| {
+        let is_known = cost.in_dollars == cost.nanos;
+        is_known.then_some(cost.in_dollars as f64 / 1e5)
+    };
+    Some(ModelPrices {
+        input: of_a_million(prices.input)?,
+        output: of_a_million(prices.output)?,
+    })
 }
 
 /// `None` if there's nothing to choose, because long requests don't cost more.
@@ -231,6 +246,7 @@ mod tests {
             short_cache_minutes: None,
             new_effort_price: None,
             cache_prices: None,
+            token_prices: None,
         }
     }
 
@@ -259,6 +275,30 @@ mod tests {
             let extra: Option<ModelExtra> = extension::from_meta(show(&info, None).meta.as_ref());
             assert_eq!(extra.unwrap_or_default().supports_audio, hears);
         }
+    }
+
+    #[test]
+    fn clients_hear_what_a_million_tokens_cost() {
+        let free = Cost::dollars(0.0);
+        for (input, output, expected) in [
+            (
+                Cost::dollars(0.000_003),
+                Cost::dollars(0.000_015),
+                Some((3.0, 15.0)),
+            ),
+            (Cost::dollars(0.000_000_075), free, Some((0.075, 0.0))),
+            (free, free, Some((0.0, 0.0))),
+            // That would look as if it cost nothing.
+            (Cost::credits(300_000), Cost::credits(1_500_000), None),
+        ] {
+            let info = ModelInfo {
+                token_prices: Some(TokenPrices { input, output }),
+                ..info()
+            };
+            let prices = ModelExtra::of(&show(&info, None)).prices;
+            assert_eq!(prices.map(|it| (it.input, it.output)), expected);
+        }
+        assert_eq!(ModelExtra::of(&show(&info(), None)).prices, None);
     }
 
     #[test]

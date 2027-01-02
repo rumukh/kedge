@@ -283,6 +283,11 @@ async fn claude_comes_from_anthropic_and_its_price_from_elsewhere() {
     let prices = opus.cache_prices.unwrap();
     assert_eq!(prices.found, Cost::dollars(0.0000002));
     assert_eq!(prices.forgotten, Cost::dollars(0.000008));
+    let prices = opus.token_prices.unwrap();
+    assert_eq!(
+        (prices.input, prices.output),
+        (Cost::dollars(0.000004), Cost::dollars(0.00002))
+    );
     let step = haiku.price_step.unwrap();
     assert_eq!(
         (step.tokens, step.input.round(), step.output.round()),
@@ -760,6 +765,11 @@ async fn what_an_agent_cannot_use_is_not_offered() {
         (0, None, None)
     );
     assert_eq!(free.price_step, None);
+    let costs = |it: &ModelInfo| it.token_prices.map(|it| (it.input.nanos, it.output.nanos));
+    assert_eq!(
+        (costs(good), costs(free)),
+        (Some((100_000, 200_000)), Some((0, 0)))
+    );
     // The first step comes so early that its prices are the normal ones.
     let step = steps.price_step.unwrap();
     assert_eq!((step.tokens, step.input, step.output), (128_000, 3.0, 1.0));

@@ -29,7 +29,7 @@ use sepulkit_link::{
     files,
     mirror::Mirror,
     names::id_of,
-    sources::{self, FIND_MODELS, FindModels, FoundModels},
+    sources::{self, COPILOT, FIND_MODELS, FindModels, FoundModels},
 };
 use sepulkit_text::safe;
 use serde_json::{Value, json};
@@ -1092,13 +1092,9 @@ pub async fn wait_for_models(link: &mut Link, screen: &mut dyn Screen) -> Result
 /// How people call the two values of [`CONTEXT_TIER`].
 const CONTEXTS: [(&str, &str); 2] = [("normal", DEFAULT_CONTEXT), ("long", LONG_CONTEXT)];
 
-/// What people call the source that's always there.
-pub const COPILOT: &str = "GitHub Copilot";
-
-/// The source that a model is from, by its ID. `None` if that's Copilot.
-pub fn source_of<'a>(sources: &[ModelSource], model: &'a str) -> Option<&'a str> {
-    let (source, _) = model.split_once('/')?;
-    sources.iter().any(|it| it.id == source).then_some(source)
+/// The ID of the source that a model is from. `None` if that's Copilot.
+pub fn source_of<'a>(sources: &'a [ModelSource], model: &str) -> Option<&'a str> {
+    sources::source_of(sources, model).map(|it| &*it.id)
 }
 
 /// All models with these words in their ID or their name, also those that not every client gets because there are
@@ -1231,7 +1227,11 @@ pub fn describe_models(
     for source in sources {
         let models = of(Some(&source.id));
         let others = (source.models as usize).saturating_sub(models.len());
-        lines.push(source.name.clone());
+        let has_prices = models.iter().any(|it| ModelExtra::of(it).prices.is_some());
+        lines.push(match has_prices {
+            true => format!("{}, with the prices of a million tokens", source.name),
+            false => source.name.clone(),
+        });
         lines.extend(lines_of(models.into_iter(), current));
         if others > 0 {
             let program = link.program();
@@ -1265,17 +1265,19 @@ fn lines_of<'a>(
             });
             let mark = if current.is_some() { '*' } else { ' ' };
             let settings: String = settings.into_iter().flatten().collect();
-            let extra: Option<ModelExtra> = extension::from_meta(model.meta.as_ref());
-            let hears = match extra.unwrap_or_default().supports_audio {
+            let extra = ModelExtra::of(model);
+            let hears = match extra.supports_audio {
                 true => "  can hear recordings",
                 false => "",
             };
+            let price = extra.prices.map(|prices| format!("  {}", prices.short()));
+            let price = price.unwrap_or_default();
             let sees = match model.supports_vision {
                 Some(false) => "  can't see images",
                 _ => "",
             };
             format!(
-                "{mark} {:<28} {}{settings}{hears}{sees}",
+                "{mark} {:<28} {}{price}{settings}{hears}{sees}",
                 model.id, model.name
             )
         })
@@ -1385,7 +1387,7 @@ pub fn describe_missing(link: &Link, talk: &Talk, model: &str, folder: &str) -> 
     let meta = link.session(talk).ok().and_then(|it| it.meta.as_ref());
     let extra: SessionExtra = extension::from_meta(meta).unwrap_or_default();
     let name = extra.model.map(|model| model.id).unwrap_or_default();
-    let model = format!("! Its model {name} doesn't exist any more. {model} chooses another one.");
+    let model = format!("! Its model {name} isn't there any more. {model} chooses another one.");
     let folder = format!("! Its folder doesn't exist any more. {folder} chooses another one.");
     let lines = [(extra.model_missing, model), (extra.folder_missing, folder)];
     let lines = lines.into_iter().filter(|(is_missing, _)| *is_missing);
@@ -1595,6 +1597,21 @@ mod tests {
     }
 
     #[test]
+    fn the_list_says_what_a_model_costs() {
+        let models = [json!({ "input": 0.28, "output": 1.1 }), Value::Null].map(|prices| {
+            let model = json!({
+                "id": "one/a", "provider": "sepulkit", "name": "A",
+                "_meta": { "sepulkit": { "prices": prices } },
+            });
+            serde_json::from_value::<SessionModelInfo>(model).unwrap()
+        });
+        let lines = lines_of(models.iter(), None);
+        let lines: Vec<_> = lines.iter().map(|line| line.trim()).collect();
+        let id = "one/a                        A";
+        assert_eq!(lines, [&format!("{id}  $0.28 in, $1.10 out"), id]);
+    }
+
+    #[test]
     fn another_source_changes_no_names() {
         let model = |id: &str| -> SessionModelInfo {
             let model = json!({ "id": id, "provider": "sepulkit", "name": id.to_uppercase() });
@@ -1604,6 +1621,7 @@ mod tests {
             id: id.into(),
             name: id.into(),
             problem: None,
+            needs_key: false,
             models: 0,
             keys: None,
         };

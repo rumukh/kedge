@@ -52,7 +52,7 @@ use ahp_types::{
     actions::StateAction,
     commands::PathStyle,
     common::Uri,
-    state::{ContentRef, ModelSelection},
+    state::{ContentRef, ModelSelection, SessionModelInfo},
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -879,6 +879,9 @@ pub struct ModelSource {
     /// are still in the list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// Whether the key is the problem, so it stays until the user enters another one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub needs_key: bool,
     /// How many models it has. The list that every client gets may have fewer, see
     /// [`FIND_MODELS`](crate::sources::FIND_MODELS).
     #[serde(default)]
@@ -1306,12 +1309,67 @@ impl MessageExtra {
 }
 
 /// Under [`META`] in a model.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelExtra {
     /// Whether it can hear recordings.
     #[serde(default, skip_serializing_if = "is_false")]
     pub supports_audio: bool,
+    /// Missing if nobody knows that, or if the user doesn't get a bill for each token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prices: Option<ModelPrices>,
+}
+
+impl ModelExtra {
+    pub fn of(model: &SessionModelInfo) -> Self {
+        from_meta(model.meta.as_ref()).unwrap_or_default()
+    }
+}
+
+/// What a million tokens cost, in dollars. What the model finds in its cache costs less, and it's most of what it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPrices {
+    /// Those that it reads.
+    pub input: f64,
+    /// Those that it writes.
+    pub output: f64,
+}
+
+impl ModelPrices {
+    /// `A million tokens cost $3 in and $15 out.`
+    pub fn words(&self) -> String {
+        match self.is_free() {
+            true => "This model costs nothing.".into(),
+            false => {
+                let (input, output) = (price(self.input), price(self.output));
+                format!("A million tokens cost {input} in and {output} out.")
+            }
+        }
+    }
+
+    /// `$3 in, $15 out`, for a place that says how many tokens that is.
+    pub fn short(&self) -> String {
+        match self.is_free() {
+            true => "free".into(),
+            false => format!("{} in, {} out", price(self.input), price(self.output)),
+        }
+    }
+
+    fn is_free(&self) -> bool {
+        self.input <= 0.0 && self.output <= 0.0
+    }
+}
+
+/// `$3`, `$2.50` or `$0.075`. With small models, a fraction of a cent makes a difference.
+fn price(dollars: f64) -> String {
+    let exact = format!("{dollars:.4}");
+    let short = exact.trim_end_matches('0');
+    match short.split_once('.') {
+        Some((whole, "")) => format!("${whole}"),
+        Some((_, part)) if part.len() == 1 => format!("${short}0"),
+        _ => format!("${short}"),
+    }
 }
 
 /// Under [`META`] in the message of a `chat/pendingMessageSet`: what the client knows about when the agent
@@ -1673,13 +1731,21 @@ impl Cost {
     /// A limit in credits for something that has cost this: `200 credits`, or `$2.00` if all of it was paid in
     /// dollars.
     pub fn as_limit(&self, credits: u32) -> String {
-        Self::limit(
-            credits,
-            self.in_dollars > 0 && self.in_dollars >= self.nanos,
-        )
+        Self::limit(credits, self.is_in_dollars())
     }
 
-    /// The same for something that hasn't cost anything yet.
+    /// Whether all of it was paid in dollars.
+    pub fn is_in_dollars(&self) -> bool {
+        self.in_dollars > 0 && self.in_dollars >= self.nanos
+    }
+
+    /// What [`words_of`](Self::words_of) would say about something that hasn't cost anything yet.
+    pub fn nothing_of(limit: u32, in_dollars: bool) -> String {
+        let nothing = if in_dollars { "$0" } else { "0" };
+        format!("{nothing} of {}", Self::limit(limit, in_dollars))
+    }
+
+    /// The same as [`as_limit`](Self::as_limit) for something like that.
     pub fn limit(credits: u32, in_dollars: bool) -> String {
         match in_dollars {
             true => dollars(u64::from(credits) * 1_000_000_000),
@@ -1799,6 +1865,40 @@ mod tests {
             in_dollars,
             ..Cost::credits(credits * 10_000_000 + in_dollars)
         }
+    }
+
+    /// Cheap models differ by fractions of a cent.
+    #[test]
+    fn a_price_is_as_exact_as_it_has_to_be() {
+        for (input, output, words, short) in [
+            (
+                3.0,
+                15.0,
+                "A million tokens cost $3 in and $15 out.",
+                "$3 in, $15 out",
+            ),
+            (
+                0.075,
+                0.3,
+                "A million tokens cost $0.075 in and $0.30 out.",
+                "$0.075 in, $0.30 out",
+            ),
+            (
+                0.0,
+                1.25,
+                "A million tokens cost $0 in and $1.25 out.",
+                "$0 in, $1.25 out",
+            ),
+            (0.0, 0.0, "This model costs nothing.", "free"),
+        ] {
+            let prices = ModelPrices { input, output };
+            assert_eq!(
+                (prices.words(), prices.short()),
+                (words.into(), short.into())
+            );
+        }
+        assert_eq!(Cost::nothing_of(200, true), "$0 of $2.00");
+        assert_eq!(Cost::nothing_of(1, false), "0 of 1 credit");
     }
 
     #[test]
@@ -1945,6 +2045,7 @@ mod tests {
                 id: "anthropic".into(),
                 name: "Anthropic".into(),
                 problem: Some("It's closed.".into()),
+                needs_key: true,
                 models: 9,
                 keys: Some(page("https://example.com/keys")),
             }],

@@ -348,7 +348,7 @@ impl Open {
             return Err(Fault::invalid(match model.as_str() {
                 "" => "This session has no model yet. Choose one first.".into(),
                 model => format!(
-                    "The model of this session, \"{model}\", doesn't exist any more. Choose \
+                    "The model of this session, \"{model}\", isn't there any more. Choose \
                      another one first."
                 ),
             }));

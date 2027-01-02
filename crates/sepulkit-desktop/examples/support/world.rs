@@ -96,6 +96,123 @@ fn about_all(sign_in: Value, change: Value, choices: Value) -> Update {
     })))
 }
 
+const KEYS_OF_ANTHROPIC: &str = "https://platform.claude.com/keys/api-keys";
+const KEYS_OF_OPENROUTER: &str = "https://openrouter.ai/keys";
+
+fn page_of_anthropic() -> Value {
+    json!({
+        "address": KEYS_OF_ANTHROPIC,
+        "advice": "Under \"Scope\", choose one workspace and not the organization, because Sepulkit can't use a key \
+                   for all of it. If you give that workspace a limit of its own, a lost key can't cost more than that.",
+    })
+}
+
+fn page_of_openrouter() -> Value {
+    json!({
+        "address": KEYS_OF_OPENROUTER,
+        "advice": "Also say there how much it may cost at most. Then a lost key can't cost more than that.",
+    })
+}
+
+/// The user could have models of these companies.
+pub fn about_with_offers(sign_in: Value, is_plain: bool) -> Update {
+    let offers = json!([
+        {
+            "id": "anthropic", "name": "Anthropic", "about": "Claude", "keys": page_of_anthropic(),
+            "isPlain": is_plain,
+        },
+        {
+            "id": "openrouter", "name": "OpenRouter", "about": "nearly all models, from many companies",
+            "keys": page_of_openrouter(), "isPlain": is_plain,
+        },
+    ]);
+    with_sources(about(sign_in), json!([]), offers)
+}
+
+/// The user has keys of both. `problem` is what's wrong with the first one.
+pub fn about_with_keys(problem: Option<&str>) -> Update {
+    let sources = json!([
+        {
+            "id": "anthropic", "name": "Anthropic", "models": 9, "keys": page_of_anthropic(),
+            "problem": problem, "needsKey": problem.is_some(),
+        },
+        { "id": "openrouter", "name": "OpenRouter", "models": 316, "keys": page_of_openrouter() },
+    ]);
+    with_sources(about(signed_in()), sources, json!([]))
+}
+
+fn with_sources(mut update: Update, sources: Value, offers: Value) -> Update {
+    if let Update::About(about) = &mut update {
+        (about.sources, about.offers) = (from(sources), from(offers));
+    }
+    update
+}
+
+/// Those of Copilot, and those of both companies.
+pub fn models_with_keys() -> Update {
+    let mut update = models();
+    if let Update::Models(all) = &mut update {
+        let more = [
+            (
+                "anthropic/claude-opus-5.6",
+                "Claude Opus 5.6",
+                936_000,
+                (5.0, 25.0),
+            ),
+            (
+                "anthropic/claude-sonnet-5.6",
+                "Claude Sonnet 5.6",
+                936_000,
+                (3.0, 15.0),
+            ),
+            (
+                "anthropic/claude-haiku-5.5",
+                "Claude Haiku 5.5",
+                168_000,
+                (1.0, 5.0),
+            ),
+            (
+                "openrouter/deepseek/deepseek-v4",
+                "DeepSeek V4",
+                256_000,
+                (0.28, 0.42),
+            ),
+            (
+                "openrouter/qwen/qwen3.8-max",
+                "Qwen3.8 Max",
+                256_000,
+                (0.0, 0.0),
+            ),
+        ];
+        all.extend(more.map(|(id, name, tokens, (input, output))| {
+            let levels = ["low", "medium", "high"];
+            let level = json!({ "type": "string", "title": "Thinking", "enum": levels });
+            from(json!({
+                "id": id, "provider": "sepulkit", "name": name, "maxPromptTokens": tokens,
+                "configSchema": { "type": "object", "properties": { "thinkingLevel": level } },
+                "_meta": { "sepulkit": { "prices": { "input": input, "output": output } } },
+            }))
+        }));
+    }
+    update
+}
+
+fn dollars(cents: u64) -> Value {
+    let nanos = cents * 1_000_000_000;
+    json!({ "nanos": nanos, "inDollars": nanos, "unit": "copilot_ai_credit" })
+}
+
+/// Somebody else answers for this model, and isn't free.
+pub fn details_with_key() -> Value {
+    json!({
+        "trusted": true,
+        "model": { "id": "anthropic/claude-opus-5.6", "config": { "thinkingLevel": "high" } },
+        "context": { "used": 82_400, "limit": 936_000 },
+        "cost": dollars(231),
+        "costOfNewLevel": dollars(41),
+    })
+}
+
 pub const VERSION: &str = "20261228-0412-3f0c2b7";
 pub const NEWS: &str = "The list of sessions shows how long each agent has been working.";
 

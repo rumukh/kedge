@@ -168,6 +168,7 @@ fn model(api: Api, company: Option<&'static Company>, dice: &mut Dice) -> Model 
             short_cache_minutes: None,
             new_effort_price: None,
             cache_prices: None,
+            token_prices: None,
         },
         name_there: "a".into(),
         origin: company.map(|company| company.id.into()),

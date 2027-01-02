@@ -10,10 +10,11 @@ use std::path::Path;
 use std::rc::Rc;
 
 use gpui_kit::{
-    AnyView, App, Hsla, ParentElement as _, Pixels, SharedString, Styled as _, Window,
-    WindowAppearance,
+    AnyElement, AnyView, App, ClickEvent, Hsla, IntoElement as _, ParentElement as _, Pixels,
+    SharedString, Styled as _, Window, WindowAppearance,
     component::{
-        ActiveTheme as _, Theme, ThemeConfig, ThemeMode, input::CursorBlink, tooltip::Tooltip,
+        ActiveTheme as _, Sizable as _, Theme, ThemeConfig, ThemeMode, button::Button,
+        input::CursorBlink, tooltip::Tooltip,
     },
     div, px,
 };
@@ -349,6 +350,17 @@ pub fn explain(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) 
         };
         Tooltip::element(words).build(window, cx)
     }
+}
+
+/// One of several things that the user can do. A [`Button`] takes so much of the stack that a few of them in an iterator
+/// can be too much for the first thread of Windows, so this is already an element.
+pub fn small_button(
+    id: impl Into<SharedString>,
+    label: &'static str,
+    run: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let button = Button::new(id.into()).label(label);
+    button.outline().small().on_click(run).into_any_element()
 }
 
 /// Sizes and colours that only the window itself needs.

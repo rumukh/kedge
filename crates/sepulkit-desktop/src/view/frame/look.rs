@@ -233,8 +233,8 @@ impl Frame {
                     .ghost()
                     .xsmall()
                     .tab_stop(false)
-                    .label("Keys")
-                    .tooltip(tip("All commands and keys", &commands::ShowCommands))
+                    .label("Shortcuts")
+                    .tooltip(tip("All commands and shortcuts", &commands::ShowCommands))
                     .on_click(commands::run(commands::ShowCommands)),
             )
             .child(

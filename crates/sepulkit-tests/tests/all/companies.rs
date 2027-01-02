@@ -3,17 +3,26 @@
 
 use std::{
     collections::BTreeSet,
+    fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
+    path::Path,
     sync::{Arc, Condvar, Mutex},
     thread,
     time::Duration,
 };
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use sepulkit_tests::script::{Step, call, say};
 use serde_json::{Value, json};
 
 use crate::rig::PATIENCE;
+
+// Made up, and as long as real ones.
+pub const KEY: &str = "sk-ant-api03-q7Zr_0mXw4TbN9cLhV2sYdKe8uJfGa1PoRi5-EnBtQxWzCk3MvHy6DlUgIjSAA";
+pub const NEXT_KEY: &str =
+    "sk-ant-api03-Lw8Kp_2nRt5VxCz7BmQj4HgFd9SaYe3UiOo6-TyNrMkEbWqDlXhGv1JcZuPfIsAA";
+pub const ROUTER_KEY: &str = "sk-or-v1-5f0d93c1a7e24b86d8f31c09e5b7a2466cd1f08e3a9b7452";
 
 /// What somebody has asked.
 #[derive(Clone, Debug)]
@@ -424,4 +433,53 @@ fn of_others(step: &Step, count: usize) -> Vec<Value> {
         "response": { "status": "completed", "usage": usage },
     }));
     events
+}
+
+/// Something that no key has apart from these.
+fn parts_of(key: &str) -> Vec<String> {
+    let encoded = BASE64_STANDARD.encode(key);
+    let parts = [key, &encoded].map(|text| {
+        let text = text.trim_end_matches('=').as_bytes().windows(16);
+        text.map(|part| String::from_utf8(part.to_vec()).unwrap())
+            .collect::<Vec<_>>()
+    });
+    parts.concat()
+}
+
+#[track_caller]
+pub fn assert_has_no_key(what: &str, text: &str) {
+    for key in [KEY, NEXT_KEY, ROUTER_KEY] {
+        let found = parts_of(key).into_iter().find_map(|part| text.find(&part));
+        if let Some(at) = found {
+            let start = text.floor_char_boundary(at.saturating_sub(300));
+            let before: String = text[start..at]
+                .chars()
+                .filter(|it| !it.is_control())
+                .collect();
+            panic!("{what} has a part of a key, behind this: {before}");
+        }
+    }
+}
+
+/// Every file in there, except for the one that's made for keys.
+#[track_caller]
+pub fn assert_no_file_has_a_key(folder: &Path) {
+    let mut open = vec![folder.to_owned()];
+    let mut count = 0;
+    while let Some(path) = open.pop() {
+        if path.is_dir() {
+            open.extend(fs::read_dir(path).unwrap().map(|it| it.unwrap().path()));
+        } else if !path.ends_with("source-keys.json") {
+            // Somebody may have it only for themselves, or it's gone by now.
+            let Ok(content) = fs::read(&path) else {
+                continue;
+            };
+            assert_has_no_key(
+                &path.display().to_string(),
+                &String::from_utf8_lossy(&content),
+            );
+            count += 1;
+        }
+    }
+    assert!(count > 3, "only {count} files");
 }

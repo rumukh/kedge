@@ -10,14 +10,16 @@ use std::{
     sync::Arc,
 };
 
-use sepulkit_link::{extensions::pictures::DRAW, memory, place::Place};
+use sepulkit_link::{extensions::pictures::DRAW, logs::is_discreet, memory, place::Place};
 use sepulkit_supervisor::{
     launch::{self, IN_THE_WAY, LAUNCHED, PROBLEM},
     platform::no_error_dialogs,
     run::{CHECK, own_folder},
     start::host_program,
 };
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{
+    EnvFilter, filter::filter_fn, layer::SubscriberExt as _, util::SubscriberInitExt as _,
+};
 
 use crate::{
     change::{NEXT, Versioned, WITHOUT},
@@ -210,6 +212,8 @@ pub fn start_log(folder: &Path) {
         .with_env_filter(filter)
         .with_ansi(false)
         .with_writer(std::sync::Mutex::new(log))
+        .finish()
+        .with(filter_fn(is_discreet))
         .init();
     std::panic::set_hook(Box::new(|panic| {
         let place = std::backtrace::Backtrace::force_capture();

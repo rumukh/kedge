@@ -41,6 +41,7 @@ use sepulkit_link::{
     },
     files,
     remote::key::DeviceId,
+    sources::{FIND_MODELS, FindModels, FoundModels, NameSource, REMOVE_SOURCE},
     versions::{
         DECIDE_CHANGE, DecideChange, Decision, LOOK_FOR_UPDATE, LatestRelease, UPDATE,
         UpdateSepulkit, Updated, WINDOW_WORKS, WindowWorks,
@@ -519,6 +520,16 @@ impl Link {
         self.request_now(extension::FIND_TEXT, params).await
     }
 
+    /// Models with this in their name, also those that aren't in the list that everybody has.
+    pub async fn find_models(&self, text: &str, most: u32) -> Result<FoundModels, Failure> {
+        let params = FindModels {
+            channel: HOST.into(),
+            text: text.to_owned(),
+            most,
+        };
+        self.request_now(FIND_MODELS, params).await
+    }
+
     /// The names of the folders in a folder of the host.
     pub async fn folders_in(&self, folder: &str) -> Result<Vec<String>, NoFolder> {
         let params = json!({ "channel": HOST, "uri": folder });
@@ -669,6 +680,17 @@ impl Link {
 
     pub async fn sign_out(&self) -> Done {
         self.ask_host(extension::SIGN_OUT).await
+    }
+
+    /// Deletes its key. Conversations with its models need another one then.
+    pub async fn remove_source(&self, source: &str) -> Done {
+        let params = NameSource {
+            channel: HOST.into(),
+            source: source.to_owned(),
+        };
+        // By the time the host is back, the user may have entered another key.
+        let done = self.request_now::<Value>(REMOVE_SOURCE, params).await;
+        done.map(drop)
     }
 
     /// Agents go on when a host starts again.

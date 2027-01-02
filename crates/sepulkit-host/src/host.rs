@@ -63,7 +63,7 @@ use crate::{
     settings::{Memory, Remembered, Settings},
     shared::{About, Root},
     sign_in::{Account, SignedIn, User},
-    sources::{Nobody, Source, Sources},
+    sources::{Nobody, Problem, Source, Sources},
     tools::Tools,
     updates::Updates,
     web::{MOST_PAGES, Search},
@@ -683,12 +683,14 @@ impl Host {
                         }
                         // That's up to the user, too.
                         ModelErrorKind::NotAllowed if !source.is_copilot() => {
-                            (Some(error.message), MODELS_EVERY)
+                            let needs_key = source.keys.is_some();
+                            let text = error.message;
+                            (Some(Problem { text, needs_key }), MODELS_EVERY)
                         }
                         _ => {
                             let pause = retry;
                             retry = (retry * 2).min(LONGEST_RETRY);
-                            (Some(error.message), pause)
+                            (Some((&*error.message).into()), pause)
                         }
                     }
                 }

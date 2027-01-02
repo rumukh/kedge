@@ -212,8 +212,9 @@ pub const COMMANDS: &[Command] = commands! {
     ],
     // These have nothing to do with a session. A few of them also work in dialogs.
     "Sepulkit": [
-        "All commands and keys" ShowCommands ["f1", "ctrl-shift-p"],
-        "Settings" OpenSettings ["ctrl-,"],
+        "All commands and shortcuts" ["keys keyboard"] ShowCommands ["f1", "ctrl-shift-p"],
+        "Settings" ["options preferences api key models anthropic openrouter company provider"]
+            OpenSettings ["ctrl-,"],
         "Extensions" ShowExtensions ["ctrl-shift-e"],
         "Automations" ["scheduled repeated recurring reminders timer every day cron"]
             ShowAutomations ["ctrl-shift-r"],
