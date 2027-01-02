@@ -68,13 +68,22 @@ pub struct Look {
 pub struct Change {
     pub before: State,
     pub after: State,
-    /// When something about it has changed the last time. Programs can't choose this time. For a file that's gone, it's
-    /// the latest possible one. `None` if nobody knows.
+    /// When something about it has changed the last time. For a file that's gone, it's the latest possible time. `None` if
+    /// nobody knows. That's so if somebody has copied another file there on Windows, because then, it has the time of that
+    /// one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<Timestamp>,
     /// When it was made, if it's new.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub born: Option<Timestamp>,
+}
+
+impl Change {
+    /// When the file has become what it is now. `is_new`: it wasn't there before. Then it can't have been what it is before
+    /// it was made. Otherwise, that says nothing, because many programs put a new file in the place of the old one.
+    pub fn since(&self, is_new: bool) -> Option<Timestamp> {
+        self.at.max(self.born.filter(|_| is_new))
+    }
 }
 
 /// What files were at the time of each look.
@@ -319,10 +328,12 @@ impl Observer {
                 }
                 // Right now, because the next one may change it at once.
                 let times = project.times(name, now.state.is_none());
+                // The look before has seen that it was still another one then.
+                let is_possible = |at: &Timestamp| *at >= before.begun;
                 let change = Change {
                     before: was.clone(),
                     after: now.state.clone(),
-                    at: times.changed,
+                    at: times.changed.filter(is_possible),
                     born: times.born.filter(|_| was.is_none()),
                 };
                 look.changes.insert(name.clone(), change);

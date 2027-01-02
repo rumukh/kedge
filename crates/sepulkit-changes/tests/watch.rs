@@ -419,6 +419,31 @@ fn what_is_only_for_the_agent_never_counts() {
     assert_eq!(line, "1 file changed +3 −1 · no check seen", "{list}");
 }
 
+/// On Windows, a copy has the time of the last change of its original, and that one is older than the turn here.
+#[test]
+fn what_an_agent_copies_is_its_own_work() {
+    let world = World::new(true);
+    let template = "fn main() {\n    run();\n}\n";
+    fs::write(world.project.join("template.rs"), template).unwrap();
+    world.commit();
+    let session = world.session("A");
+    let turn = session.turn(false);
+    session.shell("cp template.rs new.rs");
+    session.shell(&format!("{CHECK}; cp template.rs main.rs"));
+    let (_, line, list) = session.finish(turn);
+    // Elsewhere, a copy has a time of its own, but the shell only says how the last one has ended.
+    let what = match cfg!(windows) {
+        true => "passed, but `main.rs` may have changed since",
+        false => "ran, but how it ended isn't known, but `main.rs` has changed since",
+    };
+    assert_eq!(
+        line,
+        format!("2 files changed +6 −1 · `{CHECK}` {what}"),
+        "{list}"
+    );
+    assert!(!list.contains("somebody else"), "{list}");
+}
+
 /// The lines around a change are saved and shown, and one of them can have a key of the user.
 #[test]
 fn nobody_sees_a_key_beside_a_change() {

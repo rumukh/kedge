@@ -109,6 +109,9 @@ pub struct Begun {
     /// The turn has begun before that, and nobody has watched it then, because an earlier version was at work.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub came_late: bool,
+    /// On Windows, a copy has the time of the last change of its original.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copies_keep_time: bool,
 }
 
 impl Begun {

@@ -5,6 +5,8 @@ use std::{collections::BTreeSet, fs, path::Path};
 
 use sepulkit_core::time::Timestamp;
 
+use crate::look::Times;
+
 /// Whether what's in this folder is really on another computer.
 #[cfg(windows)]
 pub fn is_remote(folder: &Path) -> bool {
@@ -65,9 +67,19 @@ pub fn quietly<T>(work: impl FnOnce() -> T) -> T {
     work()
 }
 
-/// When anything about a file has changed the last time. Programs can choose when it was written, but not this.
+/// When anything about a file has changed the last time, and when it was made.
+pub fn times(path: &Path) -> Times {
+    let about = fs::symlink_metadata(path).ok();
+    Times {
+        changed: changed(path),
+        born: about.and_then(|about| about.created().ok()).map(Into::into),
+    }
+}
+
+/// Programs can choose when a file was written, but not this, with one exception: on Windows, a copy has this time from its
+/// original.
 #[cfg(windows)]
-pub fn changed(path: &Path) -> Option<Timestamp> {
+fn changed(path: &Path) -> Option<Timestamp> {
     use std::{
         fs::OpenOptions,
         mem::size_of,
@@ -106,7 +118,7 @@ fn from_windows(time: i64) -> Option<Timestamp> {
 }
 
 #[cfg(unix)]
-pub fn changed(path: &Path) -> Option<Timestamp> {
+fn changed(path: &Path) -> Option<Timestamp> {
     use std::os::unix::fs::MetadataExt;
 
     let about = fs::symlink_metadata(path).ok()?;

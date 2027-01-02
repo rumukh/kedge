@@ -168,6 +168,21 @@ impl World for Real {
         fs::rename(self.path(&format!("{name}~")), self.path(name)).unwrap();
     }
 
+    fn copy(&mut self, from: &str, to: &str) {
+        let text = self.text(from).unwrap();
+        if self.text(to).is_some_and(|it| it.len() == text.len()) {
+            // Git only compares whole seconds and the size. So if both are the same, it doesn't see a copy.
+            return self.write(to, &text);
+        }
+        let path = self.path(to);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(self.path(from), path).unwrap();
+    }
+
+    fn copies_keep_time(&self) -> bool {
+        cfg!(windows)
+    }
+
     fn delete(&mut self, name: &str) {
         let _ = fs::remove_file(self.path(name));
     }

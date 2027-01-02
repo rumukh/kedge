@@ -33,6 +33,10 @@ pub trait World: Project<Error: Debug> {
     fn write(&mut self, name: &str, text: &str);
     /// Puts another file in its place.
     fn replace(&mut self, name: &str, text: &str);
+    /// As programs do it.
+    fn copy(&mut self, from: &str, to: &str);
+    /// On Windows, a copy has the time of the last change of its original.
+    fn copies_keep_time(&self) -> bool;
     fn delete(&mut self, name: &str);
     /// With everything that's in there.
     fn delete_folder(&mut self, name: &str);
@@ -192,6 +196,7 @@ impl<W: World> Story<W> {
             blind: Blind::NoRepository,
             after_gap: false,
             came_late: false,
+            copies_keep_time: self.world.copies_keep_time(),
         };
         let log = self.log();
         self.span = Some(match self.span.take() {
@@ -366,9 +371,8 @@ impl<W: World> Story<W> {
             File::on_disk(text.as_bytes()).hash.map(File::with_hash)
         };
         let before = state(self);
-        let found_at = before
-            .as_ref()
-            .and_then(|_| self.world.times(name, false).changed);
+        let times = before.as_ref().map(|_| self.world.times(name, false));
+        let times = times.unwrap_or_default();
         let old = self.world.text(name).unwrap_or_default();
         change(self);
         let new = self.world.text(name).unwrap_or_default();
@@ -380,7 +384,8 @@ impl<W: World> Story<W> {
             has_worked: true,
             before,
             after: state(self),
-            found_at,
+            found_at: times.changed,
+            found_born: times.born,
             difference: Some(sepulkit_changes::rules::Difference {
                 added: diff.added as u64,
                 removed: diff.removed as u64,

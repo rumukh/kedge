@@ -18,7 +18,7 @@ use sepulkit_changes::{
         evidence, together,
     },
     span::{Span, Wanted},
-    state::{File, State},
+    state::{File, State, is_same},
     undo::{Back, No, What, back},
 };
 use sepulkit_core::{id::PromptId, time::Timestamp};
@@ -109,6 +109,8 @@ pub struct Random<W> {
     dice: Dice,
     /// [`KEYS`], if this world has them.
     hidden: Hidden,
+    /// What was copied, and where.
+    copied: BTreeSet<(Name, String)>,
     log: Vec<Happened>,
     /// What agents have really done.
     seen: Seen,
@@ -170,6 +172,7 @@ impl<W: World> Random<W> {
             blind: Blind::NoRepository,
             after_gap: false,
             came_late: false,
+            copies_keep_time: world.copies_keep_time(),
         };
         let mut this = Self {
             world,
@@ -177,6 +180,7 @@ impl<W: World> Random<W> {
             may_be_set: !crashes,
             dice: Dice::new(seed),
             hidden,
+            copied: BTreeSet::new(),
             log: Vec::new(),
             seen: Seen::default(),
             span: Span::new(begun, Observer::default(), Vec::new(), log.as_ref()),
@@ -215,7 +219,7 @@ impl<W: World> Random<W> {
             let (name, text) = (this.any(30), this.lines(5));
             this.world.write(&name, &text);
         }
-        this.world.wait(STEP);
+        this.world.wait(2 * STEP);
         this.starts_late = !crashes && this.dice.chance(10);
         while !this.starts_late && this.span.seen().looks.is_empty() {
             this.look_while(5);
@@ -338,6 +342,22 @@ impl<W: World> Random<W> {
         }
     }
 
+    /// Two files, and the second one may be new.
+    fn pair(&mut self) -> (Name, Name) {
+        (self.any(0), self.any(30))
+    }
+
+    fn copy(&mut self, who: Actor, (from, to): &(Name, Name)) {
+        let Some(text) = self.world.text(from).filter(|_| from != to) else {
+            return;
+        };
+        if self.world.text(to).is_some_and(|it| it == text) {
+            self.saved_again.insert((who, to.clone()));
+        }
+        self.world.copy(from, to);
+        self.copied.insert((to.clone(), text));
+    }
+
     /// A text with some other lines in it.
     fn changed(&mut self, name: &str) -> String {
         let text = self.world.text(name).unwrap_or_default();
@@ -382,7 +402,7 @@ impl<W: World> Random<W> {
         }
         self.wait();
         if self.may_be_set && self.dice.chance(2) {
-            let millis = [3_000, 60_000, 3_600_000][self.dice.below(3)];
+            let millis = [10_000, 60_000, 3_600_000][self.dice.below(3)];
             self.world.set_back(millis);
         }
         match self.dice.below(100) {
@@ -398,7 +418,13 @@ impl<W: World> Random<W> {
                 self.note(Actor::User, |it| it.put(Actor::User, &name, None, false));
             }
             65..70 => self.world.git(Git::Commit),
-            70..88 => self.edit(Actor::Other),
+            70..75 => {
+                // Nobody is quicker than that.
+                self.world.wait(1_001);
+                let names = self.pair();
+                self.note(Actor::User, |it| it.copy(Actor::User, &names));
+            }
+            75..88 => self.edit(Actor::Other),
             _ => self.command(Actor::Other),
         }
         self.wait();
@@ -427,8 +453,10 @@ impl<W: World> Random<W> {
                 }
             };
             edit.before = state(self);
-            let found_at = |it: &mut Self| it.world.times(&name, false).changed;
-            edit.found_at = edit.before.is_some().then(|| found_at(self)).flatten();
+            if edit.before.is_some() {
+                let times = self.world.times(&name, false);
+                (edit.found_at, edit.found_born) = (times.changed, times.born);
+            }
             let (old, text) = (self.world.text(&name), self.changed(&name));
             self.note(who, |it| it.put(who, &name, Some(&text), true));
             edit.after = state(self);
@@ -480,12 +508,22 @@ impl<W: World> Random<W> {
             ..Command::default()
         };
         let is_own = who == Actor::Agent;
+        let copied = self.dice.chance(25).then(|| self.pair());
+        if let Some((from, to)) = &copied {
+            // It doesn't always say what it copies.
+            let text = match self.dice.chance(70) {
+                true => format!("cp {from} {to}"),
+                false => "cp -r".into(),
+            };
+            (command.name, command.text) = (text.clone().into(), text.into());
+        }
         if is_own {
             self.begins(&mut command);
             self.meddle(12);
         }
         self.step();
         self.note(who, |it| {
+            copied.iter().for_each(|names| it.copy(who, names));
             for _ in 0..it.dice.below(4) {
                 let name = it.any(20);
                 let (text, whole) = (it.changed(&name), it.dice.chance(30));
@@ -822,12 +860,22 @@ impl<W: World> Random<W> {
             .into_iter()
             .filter(|name| has_start && !is_during(name));
         for name in names {
-            // What has only changed between two turns has nothing to do with the agent.
+            // What has only changed between two turns has nothing to do with the agent. And in one turn, it can take back
+            // what it has done in another one.
             let mut turns = self.turns.iter().map(|turn| &turn.evidence);
+            let is_undone = |piece: &Piece| {
+                let mut undone = self.turns.iter().flat_map(|it| &it.evidence.undone);
+                undone.any(|it| {
+                    let is_it =
+                        is_same(&it.before, &piece.before) && is_same(&it.after, &piece.after);
+                    it.name == *name && is_it
+                })
+            };
             let is_in_one = turns.any(|turn| {
                 let is_gone = back(turn, name) == Back::Everything;
-                let mut pieces = turn.files.get(name).into_iter().flatten();
-                pieces.any(|it| it.who != Who::Undone && !(it.who.is_own() && is_gone))
+                let pieces = turn.files.get(name).into_iter().flatten();
+                let mut pieces = pieces.filter(|it| it.who != Who::Undone && !is_undone(it));
+                pieces.any(|it| !(it.who.is_own() && is_gone))
             });
             let was_between = !which.is_empty() && !is_in_one;
             match (
@@ -935,7 +983,13 @@ impl<W: World> Random<W> {
                     }
                 } else if matches!(piece.who, Who::Command(_) | Who::Git(_)) {
                     // The last one gets all of it. But all commands of the agent that it can be are named.
-                    count("pieces: two at the same file between two looks".into());
+                    let has_own =
+                        |span: &&[&&Happened]| span.iter().any(|it| it.who < Actor::Other);
+                    count(match spans.iter().any(has_own) {
+                        true => "pieces: two at the same file between two looks".into(),
+                        // Such as `git stash`, which writes again what the user has written before.
+                        false => "pieces: a command, but it only came after somebody else".into(),
+                    });
                     let has_all = |span: &&[&&Happened]| {
                         self.names_all(&piece.who, span)
                             || self.names_all(&piece.who, &without_detours(span))
@@ -947,6 +1001,9 @@ impl<W: World> Random<W> {
                 } else if matches!(piece.who, Who::Edit | Who::OtherAfter(_)) {
                     // Then it's right, and only nobody can see why: the file was the same again in between.
                     count("pieces: somebody has taken back something in between".into());
+                } else if mine.iter().any(|it| self.was_copied(it)) {
+                    // Nobody can see that if the time could be true, and if the original has changed again.
+                    count("pieces: a copy looks older than it is".into());
                 } else {
                     let (who, story) = (&piece.who, self.tell(name));
                     never(format!("{who:?} is wrong: {name}\n{story}"));
@@ -1006,6 +1063,11 @@ impl<W: World> Random<W> {
             }
         }
         wrong
+    }
+
+    fn was_copied(&self, it: &Happened) -> bool {
+        let after = it.after.clone();
+        after.is_some_and(|text| self.copied.contains(&(it.name.clone(), text)))
     }
 
     /// Whether all commands of the agent that have changed something in this time are in the name.
