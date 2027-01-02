@@ -41,8 +41,8 @@ impl Listener {
     }
 }
 
-/// Fails with `NotFound` or `ConnectionRefused` if there's no host, also if it dies in this moment, and on Windows with
-/// `TimedOut` if it's there but lets nobody in.
+/// Fails with `NotFound` or `ConnectionRefused` if there's no host, also if it dies in this moment, and on Windows and
+/// Linux with `TimedOut` if it's there but lets nobody in.
 pub async fn connect(pipe: &Path) -> io::Result<Stream> {
     system::connect(pipe).await
 }
@@ -546,7 +546,7 @@ pub(crate) mod system {
 
     use tokio::{
         net::{UnixListener, UnixStream},
-        time::{Duration, timeout},
+        time::{Duration, Instant, sleep, timeout},
     };
 
     use super::Stream;
@@ -603,8 +603,20 @@ pub(crate) mod system {
     }
 
     pub async fn connect_raw(path: &Path) -> io::Result<UnixStream> {
-        let connected = timeout(LONGEST_CONNECT, UnixStream::connect(path)).await;
-        let connected = connected.unwrap_or_else(|_| Err(io::ErrorKind::ConnectionReset.into()));
+        let start = Instant::now();
+        let connected = loop {
+            match timeout(LONGEST_CONNECT, UnixStream::connect(path)).await {
+                // Too many others wait already. Linux says so at once, and lets nobody wait behind them.
+                Ok(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if start.elapsed() > LONGEST_CONNECT {
+                        break Err(io::ErrorKind::TimedOut.into());
+                    }
+                    sleep(Duration::from_millis(1)).await;
+                }
+                Ok(connected) => break connected,
+                Err(_) => break Err(io::ErrorKind::ConnectionReset.into()),
+            }
+        };
         let checked = connected.and_then(|stream| {
             check(&stream, "the Sepulkit host")?;
             Ok(stream)
@@ -631,8 +643,6 @@ pub(crate) mod system {
 
     #[cfg(test)]
     mod tests {
-        use tokio::time::Instant;
-
         use super::*;
 
         #[tokio::test]
@@ -649,6 +659,31 @@ pub(crate) mod system {
             drop(connect(&path).await.unwrap());
             let (accepted, connected) = tokio::join!(listener.accept(), connect(&path));
             assert!(accepted.is_ok() && connected.is_ok());
+        }
+
+        /// A host can be so busy for a moment that too many wait for it. Nobody gives up because of that.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn whoever_comes_after_too_many_others_waits_as_well() {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("host.sock");
+            let mut listener = Listener::bind(&path).await.unwrap();
+            // They still wait there when they've gone.
+            let full = loop {
+                if let Err(error) = UnixStream::connect(&path).await {
+                    break error;
+                }
+            };
+            assert_eq!(full.kind(), io::ErrorKind::WouldBlock);
+            let later = async {
+                sleep(LONGEST_CONNECT / 10).await;
+                listener.accept_raw().await
+            };
+            let (connected, accepted) = tokio::join!(connect(&path), later);
+            assert!(connected.is_ok() && accepted.is_ok());
+
+            let nobody = connect(&path).await.err().unwrap();
+            assert_eq!(nobody.kind(), io::ErrorKind::TimedOut);
         }
 
         /// Without [`LONGEST_CONNECT`], somebody hangs within milliseconds on macOS.
