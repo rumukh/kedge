@@ -419,7 +419,7 @@ impl Mentions {
                 Some(Reply {
                     problem: Some(problem),
                     ..
-                }) => gaps.push(format!("This is without what was said{on}. {problem}")),
+                }) => gaps.push(format!("What was said{on} is missing. {problem}")),
                 Some(Reply {
                     left: left @ 1.., ..
                 }) => {
@@ -439,7 +439,7 @@ impl Mentions {
         if !away.is_empty() {
             let them = if away.len() == 1 { "it" } else { "them" };
             gaps.push(format!(
-                "This is without what was said on {}, because there's no connection to {them}.",
+                "What was said on {} is missing, because there's no connection to {them}.",
                 together(&away)
             ));
         }
@@ -825,7 +825,8 @@ mod tests {
         assert_eq!(questions, [(id("here"), "pearl".into())]);
         search.take("here", "pearl", found(&[1], &[], 0, 0));
         assert!(search.mentions.is_known());
-        let away = "This is without what was said on server and laptop, because there's no connection to them.";
+        let away =
+            "What was said on server and laptop is missing, because there's no connection to them.";
         assert_eq!(search.gaps(), away);
 
         // As soon as there's a connection, it's asked as well, and if that breaks, once more.
@@ -841,7 +842,7 @@ mod tests {
         search.connect("server", true);
         assert_eq!(search.after(500).questions, question);
         search.take("server", "pearl", found(&[], &[], 0, 2));
-        let away = "This is without what was said on laptop, because there's no connection to it.";
+        let away = "What was said on laptop is missing, because there's no connection to it.";
         let reading = "Still reading 2 conversations on server…";
         assert_eq!(search.gaps(), format!("{reading} {away}"));
         search.after(500);
@@ -851,7 +852,7 @@ mod tests {
             data: None,
         };
         search.fail("server", "pearl", Failure::Refused(refused));
-        let old = "This is without what was said on server. That needs a newer Sepulkit.";
+        let old = "What was said on server is missing. That needs a newer Sepulkit.";
         assert_eq!(search.gaps(), format!("{old} {away}"));
         assert!(search.mentions.is_known() && search.after(5_000).questions.is_empty());
 

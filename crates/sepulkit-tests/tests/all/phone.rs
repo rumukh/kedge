@@ -4057,7 +4057,7 @@ async fn what_was_said_is_found_on_all_computers() {
         &[("In answers", &["One has a pearl."])],
     );
     let gap = format!(
-        "This is without what was said on {}, because there's no connection to it.",
+        "What was said on {} is missing, because there's no connection to it.",
         names[0]
     );
     app.until("whose words are missing", |screen| {

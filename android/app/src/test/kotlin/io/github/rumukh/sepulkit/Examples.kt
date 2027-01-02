@@ -301,7 +301,7 @@ fun found(): Sessions {
                 Mentions("In your prompts", prompts, more = 0, key = ""),
                 Mentions("In answers", answers, more = 7, key = "answers"),
             ),
-        gaps = listOf("This is without what was said on laptop, because there's no connection to it."),
+        gaps = listOf("What was said on laptop is missing, because there's no connection to it."),
     )
 }
 

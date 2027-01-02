@@ -270,7 +270,7 @@ async fn find_it_everywhere(app: &mut Driver) {
     tell_the_rig("opened");
     app.press("ctrl-k");
     app.type_at_once("pear");
-    let missing = "This is without what was said on server, because there's no connection to it.";
+    let missing = "What was said on server is missing, because there's no connection to it.";
     until_said(app, &[expected[0], expected[1], missing]).await;
     app.picture("alone");
     // There are no others, and that's not the whole truth.
