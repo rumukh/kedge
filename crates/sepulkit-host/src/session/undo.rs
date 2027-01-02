@@ -132,6 +132,7 @@ fn undo_now(
     let disk = Disk {
         git: host.git.clone(),
         net: &host.saved,
+        hidden: &host.hidden,
     };
     let done = disk.undo(&Wish {
         reports: &reports,

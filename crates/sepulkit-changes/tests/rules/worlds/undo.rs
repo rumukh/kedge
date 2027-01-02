@@ -101,7 +101,7 @@ impl<W: World> Random<W> {
         let mut turns: Vec<Evidence> = self.turns.iter().map(|it| it.evidence.clone()).collect();
         let index = at.unwrap_or(turns.len());
         if at.is_none() {
-            turns.push(self.span.evidence());
+            turns.push(self.known());
         }
         let evidence = turns[index].clone();
         let has_own = |pieces: &[Piece]| pieces.iter().any(|piece| piece.who.is_own());
@@ -146,8 +146,13 @@ impl<W: World> Random<W> {
                 command: "undo".into(),
             };
             let (id, at) = (it.call(), it.now());
-            let real = it.world.undo(&wish);
-            done = Some(real.unwrap_or_else(|| undo(&mut it.world, &wish, &it.kept, &id, at)));
+            let real = it.world.undo(&wish, &it.hidden);
+            done = Some(real.unwrap_or_else(|| {
+                let mut done = undo(&mut it.world, &wish, &it.kept, &id, at);
+                let differences = done.iter_mut().flat_map(|it| &mut it.difference);
+                differences.for_each(|difference| difference.hide(&it.hidden));
+                done
+            }));
         });
         let after = self.world.text(&name);
         let does = match again {
@@ -159,18 +164,29 @@ impl<W: World> Random<W> {
         let undone = match done? {
             Ok(undone) => undone,
             Err(why) => {
-                count(reason(&why));
+                let is_key = is_because_of_key(&evidence, &name, &why);
+                count(if is_key { "stops: a key" } else { reason(&why) });
                 let wrong = match why {
-                    Problem::Failed(why) => Some(format!("{does} {name}: {why}")),
-                    Problem::No(_) if before != after => {
-                        Some(format!("{does} {name}: it has changed"))
+                    Problem::Failed(why) => Some(why),
+                    Problem::No(_) if before != after => Some("it has changed".into()),
+                    Problem::No(_) if is_key && is_offered(&evidence, &name, &what, &before) => {
+                        Some("people could choose it, although a key is in there".into())
                     }
                     Problem::No(_) => None,
                 };
-                return wrong.map(|wrong| panic!("{wrong}"));
+                let story = || self.tell(&name);
+                let pieces = &evidence.files.get(&name);
+                return wrong.map(|wrong| {
+                    panic!("{does} {name}: {wrong}\n{what:?}\n{pieces:?}\n{}", story())
+                });
             }
         };
         count("done");
+        let has_what_stands_for_it = after.as_ref().is_some_and(|text| text.contains(INSTEAD));
+        assert!(!has_what_stands_for_it, "{does} {name}: {after:?}");
+        if let Some(wrong) = self.find_key(&undone) {
+            panic!("{does} {name}: {wrong}");
+        }
         let wrong = match again {
             Some(undone) => self.judge_put_back(undone, &before, &after),
             None => {
@@ -324,6 +340,26 @@ pub fn list(evidence: &Evidence) -> Changes {
         can_undo: true,
     };
     words::list(evidence, &around)
+}
+
+/// Whether that's what people hear.
+fn is_because_of_key(evidence: &Evidence, name: &str, why: &Problem) -> bool {
+    let Problem::No(why) = why else { return false };
+    words::why_not(evidence, name, why).contains("because there's a key")
+}
+
+/// Whether the list offers that, and it would have to work, because nobody has changed the file since. If it's gone, that
+/// depends on the safety net.
+fn is_offered(evidence: &Evidence, name: &Name, what: &What, now: &Content) -> bool {
+    let list = list(evidence);
+    let file = list.files.iter().find(|file| *file.name == **name);
+    let can_undo = file.is_some_and(|file| match what {
+        What::File => file.can_undo,
+        What::Spot(spot) => file.differences[spot.difference].can_undo,
+        What::Undone(_) => false,
+    });
+    let last = evidence.files.get(name).and_then(|it| it.last());
+    can_undo && now.is_some() && last.is_some_and(|it| is_it(&it.after, now.as_ref()))
 }
 
 fn lines(text: &Content) -> BTreeSet<&str> {

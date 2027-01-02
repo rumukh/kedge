@@ -14,6 +14,7 @@ use sepulkit_changes::{
     undo::{Goal, No, decide},
 };
 use sepulkit_core::{id::PromptId, time::Timestamp};
+use sepulkit_tools::Hidden;
 use tempfile::TempDir;
 
 /// Long enough for every clock.
@@ -41,7 +42,7 @@ pub trait World: Project<Error: Debug> {
         "/project".into()
     }
     /// Takes something back on the disk, if there's a real one.
-    fn undo(&mut self, _wish: &Wish) -> Option<Result<Undone, Problem>> {
+    fn undo(&mut self, _wish: &Wish, _hidden: &Hidden) -> Option<Result<Undone, Problem>> {
         None
     }
     /// Fills an empty one. The next one with the same name may get a copy of it.

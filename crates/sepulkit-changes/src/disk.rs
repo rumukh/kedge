@@ -20,9 +20,13 @@ use std::{
 use sepulkit_core::id::ExecutionId;
 use sepulkit_paths as paths;
 use sepulkit_saved::{About, Entry, Store};
-use sepulkit_tools::files::{self, Permit, Trouble, explain};
+use sepulkit_tools::{
+    Hidden,
+    files::{self, Permit, Trouble, explain},
+};
 
 use crate::{
+    back::Text,
     contents::Contents,
     git::{Checkout, Git, Kind, Stop},
     look::{Project, name_of, path_of},
@@ -39,6 +43,8 @@ pub struct Disk<'a> {
     pub git: Git,
     /// The safety net.
     pub net: &'a Store,
+    /// What mustn't be in what this returns, because that's saved and shown.
+    pub hidden: &'a Hidden,
 }
 
 /// What somebody wants.
@@ -146,7 +152,10 @@ impl Disk<'_> {
                 }
             };
             let contents = [before.as_deref(), after.as_deref()];
-            return Ok(plan.done(&id, wish.name, SystemTime::now().into(), contents));
+            let mut undone = plan.done(&id, wish.name, SystemTime::now().into(), contents);
+            let differences = undone.difference.iter_mut();
+            differences.for_each(|it| it.hide(self.hidden));
+            return Ok(undone);
         }
         let why = "something else keeps changing it";
         Err(Problem::Failed(format!("{}: {why}", wish.name)))
@@ -217,7 +226,12 @@ impl Disk<'_> {
             let mut commits = past.commits.iter().copied();
             commits.find_map(|commit| {
                 let is_it = is_same(&past.in_commit(commit), &wanted);
-                let bytes = is_it.then(|| past.as_written(commit)).flatten()?;
+                let mut bytes = is_it.then(|| past.as_written(commit)).flatten()?;
+                if file.in_commit {
+                    // Its lines may have ended in another way than Git would write them.
+                    let text = Text::new(&bytes)?.with_any_ends();
+                    bytes = text.exactly(file)?.bytes();
+                }
                 Some((bytes, past.permissions(commit)))
             })
         })
@@ -230,7 +244,8 @@ struct Past<'a> {
     /// The one that it's about, and then all others that know this file by the same name.
     report: &'a Report,
     others: Vec<&'a Report>,
-    /// Those that had the file when a turn began, as far as anybody knows. The one of this turn is the first.
+    /// Those that had the file when a turn began, as far as anybody knows. The one of this turn is the first, or if nobody
+    /// knows whether it had the file, the last.
     commits: Vec<&'a str>,
     checkout: RefCell<Option<Checkout>>,
     known: RefCell<HashMap<&'a str, State>>,
@@ -252,6 +267,9 @@ impl<'a> Past<'a> {
             let commit = it.evidence.commit.as_deref().filter(|_| has_it);
             commits.extend(commit.filter(|commit| !commits.contains(commit)));
         }
+        // If the agent was faster than the first look, nobody could say that. So this is worth a try.
+        let commit = report.evidence.commit.as_deref();
+        commits.extend(commit.filter(|commit| !commits.contains(commit)));
         Self {
             name,
             report,
@@ -324,8 +342,8 @@ fn first<'a>(report: &'a Report, name: &str) -> Option<&'a Piece> {
     report.evidence.files.get(name)?.first()
 }
 
-/// Whether nobody had seen it on the disk, because it was the same as in the last commit.
+/// Whether it was the same as in the last commit.
 fn is_from_git(state: &State) -> bool {
     let file = state.as_ref();
-    file.is_some_and(|it| it.on_windows.is_some() || it.hash.is_none())
+    file.is_some_and(|it| it.in_commit || it.on_windows.is_some() || it.hash.is_none())
 }

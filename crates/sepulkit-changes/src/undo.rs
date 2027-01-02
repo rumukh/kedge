@@ -362,16 +362,22 @@ fn take_out_of(
         let mut text = contents.of(&piece.before).ok_or(No::Unknown)?;
         let mut from = add(&text);
         let mut next = at + 1;
-        for (index, it) in all
-            .iter()
-            .enumerate()
-            .filter(|(_, it)| it.pieces.start == at)
-        {
+        let here = all.iter().enumerate();
+        let mut here = here.filter(|(_, it)| it.pieces.start == at).peekable();
+        while let Some((index, it)) = here.next() {
             starts.insert(index, from);
             let difference = it.difference.text.as_deref().ok_or(No::NotText)?;
-            text = text.after(difference, false).ok_or(No::Unknown)?;
-            from = add(&text);
             next = it.pieces.end;
+            text = match it.difference.hides_key() {
+                false => text.after(difference, false),
+                // What stands for the key isn't in the file. But maybe somebody has all of it.
+                true if here.peek().is_none() && can_compare(piece) => {
+                    contents.of(&pieces[next - 1].after)
+                }
+                true => None,
+            }
+            .ok_or(No::Unknown)?;
+            from = add(&text);
         }
         if !can_compare(piece) {
             add(&contents.of(&piece.after).ok_or(No::Unknown)?);

@@ -2,11 +2,14 @@
 //!
 //! There's no disk, no clock and no window in here. Everything follows from what's given.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use sepulkit_core::{id::PromptId, time::Timestamp};
 use sepulkit_saved::are_named_in;
-use sepulkit_tools::checks::About;
+use sepulkit_tools::{Hidden, INSTEAD, checks::About};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -49,6 +52,23 @@ pub struct Difference {
     /// In the usual form, with a line that starts with `@@` before each place. `None` if it's too large.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<Box<str>>,
+}
+
+impl Difference {
+    /// One of the lines can have a key of the user, and all of this is saved and shown. Nobody should see what's `hidden`.
+    pub fn hide(&mut self, hidden: &Hidden) {
+        if let Some(text) = &mut self.text
+            && let Cow::Owned(without) = hidden.hide(text)
+        {
+            *text = without.into();
+        }
+    }
+
+    /// Something in there only stands for a key. So it doesn't say what was in the file.
+    pub fn hides_key(&self) -> bool {
+        let text = self.text.as_deref();
+        text.is_some_and(|text| text.contains(INSTEAD))
+    }
 }
 
 /// Anything else that can change files.

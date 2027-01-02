@@ -18,6 +18,7 @@ use sepulkit_changes::{
 };
 use sepulkit_core::time::Timestamp;
 use sepulkit_saved::Store;
+use sepulkit_tools::Hidden;
 use tempfile::TempDir;
 
 use crate::world::{Git, World};
@@ -179,11 +180,12 @@ impl World for Real {
         name_of(&self.top, &self.top).into()
     }
 
-    fn undo(&mut self, wish: &Wish) -> Option<Result<Undone, disk::Problem>> {
+    fn undo(&mut self, wish: &Wish, hidden: &Hidden) -> Option<Result<Undone, disk::Problem>> {
         let (path, before) = (self.path(wish.name), self.text(wish.name));
         let disk = Disk {
             git: git(),
             net: &self.net,
+            hidden,
         };
         let done = disk.undo(wish);
         // It can only be saved if it was there.

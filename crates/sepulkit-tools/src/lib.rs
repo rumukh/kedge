@@ -44,7 +44,7 @@ pub use automations::{AutomationCall, AutomationEffect, Automations, WorkCall};
 use edit::{Edit, Limits, Write};
 pub use edit::{file_at, paths_in};
 use files::{Journal, Permit};
-pub use hidden::Hidden;
+pub use hidden::{Hidden, INSTEAD};
 use keeping::Keeping;
 pub use process::{Origin, Server, Thing, ThingRef};
 use read::Read;

@@ -37,6 +37,9 @@ pub struct File {
     /// Its size, and when it was written. That has to do for a file that nobody has read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<(u64, Timestamp)>,
+    /// Somebody has read it on the disk right before an edit, and the last commit when the turn began has the same.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_commit: bool,
     /// It's a link. What's in it is where it leads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_link: bool,

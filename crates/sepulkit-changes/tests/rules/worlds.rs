@@ -12,6 +12,7 @@ use sepulkit_changes::{
     clock::Clock,
     log::{Begun, Place},
     look::{BLUR, Commit, Look, Name, Observer, OnDisk, Project, Status, Times, Written},
+    report::Report,
     rules::{
         Blind, Check, Command, Difference, Edit, Evidence, Known, Piece, Seen, Spot, Undone, Who,
         evidence, together,
@@ -22,7 +23,8 @@ use sepulkit_changes::{
 };
 use sepulkit_core::{id::PromptId, time::Timestamp};
 use sepulkit_link::changes::ChangedFile;
-use sepulkit_tools::diff::Diff;
+use sepulkit_tools::{Hidden, INSTEAD, diff::Diff};
+use serde::Serialize;
 use tempfile::TempDir;
 
 use crate::{
@@ -33,10 +35,16 @@ use crate::{
 mod undo;
 use undo::{list, touches};
 
-fn log_in(folder: &TempDir) -> Place {
+/// In some worlds, the files have these keys of the user in them.
+const KEYS: [&str; 2] = [
+    "sk-ant-api03-q7Zr_0mXw4TbN9cLhV2sYdKe8uJfGa1PoRi5-EnBtQxWz",
+    "sk-or-v1-5f0d93c1a7e24b86d8f31c09e5b7a2466cd1f08e3a9b7452",
+];
+
+fn log_in(folder: &TempDir, hidden: &Hidden) -> Place {
     Place {
         path: folder.path().join("log"),
-        ..Place::default()
+        hidden: hidden.clone(),
     }
 }
 /// SplitMix64. The same seed always gives the same world.
@@ -99,6 +107,8 @@ pub struct Random<W> {
     /// Somebody may set the one of the computer.
     may_be_set: bool,
     dice: Dice,
+    /// [`KEYS`], if this world has them.
+    hidden: Hidden,
     log: Vec<Happened>,
     /// What agents have really done.
     seen: Seen,
@@ -147,8 +157,11 @@ const NAMES: [&str; 6] = [
 impl<W: World> Random<W> {
     /// `crashes`: Sepulkit ends now and then, and not always in an orderly way.
     pub fn new(seed: u64, world: W, crashes: bool) -> Self {
+        let hidden = Hidden::default();
+        let keys = KEYS.iter().filter(|_| seed.is_multiple_of(4));
+        keys.for_each(|key| hidden.add(key));
         let remembered = crashes.then(|| TempDir::new().unwrap());
-        let log = remembered.as_ref().map(log_in);
+        let log = remembered.as_ref().map(|it| log_in(it, &hidden));
         let begun = Begun {
             turn: PromptId::new(),
             at: world.now(),
@@ -163,6 +176,7 @@ impl<W: World> Random<W> {
             clock: Clock::default(),
             may_be_set: !crashes,
             dice: Dice::new(seed),
+            hidden,
             log: Vec::new(),
             seen: Seen::default(),
             span: Span::new(begun, Observer::default(), Vec::new(), log.as_ref()),
@@ -222,11 +236,12 @@ impl<W: World> Random<W> {
         let Some(folder) = self.remembered.as_ref().filter(|_| self.dice.chance(8)) else {
             return;
         };
-        let place = log_in(folder);
+        let place = log_in(folder, &self.hidden);
         let log = &place.path;
         if !log.exists() {
             return;
         }
+        assert!(!self.hidden.is_in(fs::read(log).unwrap()), "a key in there");
         let (now, kind) = (self.now(), self.dice.below(3));
         let before = self.take_span();
         if kind == 0 {
@@ -278,8 +293,15 @@ impl<W: World> Random<W> {
         self.count += 1;
         let number = self.count;
         // No line is there twice. So everybody can say whose it is.
-        let lines = (0..count).map(|line| format!("{number} {line}\n"));
+        let lines = (0..count).map(|line| format!("{number} {line}{}\n", self.key()));
         lines.collect()
+    }
+
+    /// For the end of a new line.
+    fn key(&mut self) -> String {
+        let has_key = !self.hidden.is_empty() && self.dice.chance(15);
+        let key = has_key.then(|| KEYS[self.dice.below(KEYS.len())]);
+        key.map(|key| format!(" {key}")).unwrap_or_default()
     }
 
     /// The name of a file, in some cases of a new one.
@@ -323,10 +345,12 @@ impl<W: World> Random<W> {
         for _ in 0..1 + self.dice.below(3) {
             let at = self.dice.below(lines.len() + 1);
             self.count += 1;
-            match self.dice.chance(30) && at < lines.len() {
-                true => drop(lines.remove(at)),
-                false => lines.insert(at, format!("line {}\n", self.count)),
+            if self.dice.chance(30) && at < lines.len() {
+                lines.remove(at);
+                continue;
             }
+            let key = self.key();
+            lines.insert(at, format!("line {}{key}\n", self.count));
         }
         lines.concat()
     }
@@ -410,11 +434,14 @@ impl<W: World> Random<W> {
             edit.after = state(self);
             let old = old.unwrap_or_default();
             let diff = Diff::new(old.as_bytes(), text.as_bytes());
-            edit.difference = Some(Difference {
+            let mut difference = Difference {
                 added: diff.added as u64,
                 removed: diff.removed as u64,
                 text: diff.text.map(Into::into),
-            });
+            };
+            // Nobody hears more than that from a tool.
+            difference.hide(&self.hidden);
+            edit.difference = Some(difference);
             (edit.ended, edit.has_worked) = (self.now(), true);
         }
         match who {
@@ -594,6 +621,18 @@ impl<W: World> Random<W> {
         }
     }
 
+    /// What's saved about the turn as it is now.
+    fn known(&self) -> Evidence {
+        Report::of(&self.span, &self.hidden).evidence
+    }
+
+    /// Nothing of a key may be in what's saved and shown.
+    fn find_key(&self, saved: &impl Serialize) -> Option<String> {
+        let saved = serde_json::to_string(saved).unwrap();
+        let found = self.hidden.is_in(&saved);
+        found.then(|| format!("a key is in there: {saved}"))
+    }
+
     /// What happens after the last one isn't a part of the turn any more.
     fn end_turn(&mut self, tally: &mut Tally) -> Vec<String> {
         self.look_while(0);
@@ -615,9 +654,10 @@ impl<W: World> Random<W> {
         let between = evidence(self.span.seen()).between;
         let evidence = Evidence {
             between,
-            ..self.span.evidence()
+            ..self.known()
         };
-        let wrong = self.judge(tally, "", &evidence, self.first_look, has_start);
+        let mut wrong = self.judge(tally, "", &evidence, self.first_look, has_start);
+        wrong.extend(self.find_key(&evidence));
         self.span.is_reported(&evidence);
         let ended = self.now();
         self.times.push([self.ended, self.first_look.1, ended]);

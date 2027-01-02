@@ -1,6 +1,6 @@
 //! What came of a turn, as it's saved with the session.
 
-use std::{borrow::Cow, collections::BTreeMap};
+use std::collections::BTreeMap;
 
 use sepulkit_core::id::PromptId;
 use sepulkit_tools::Hidden;
@@ -32,14 +32,15 @@ impl Report {
     pub fn of(span: &Span, hidden: &Hidden) -> Self {
         let (folder, top) = (&span.begun.folder, span.begun.base());
         let mut evidence = span.evidence();
+        let between = evidence.between.iter_mut();
         let pieces = evidence.files.values_mut().flatten();
-        for difference in pieces.flat_map(|piece| &mut piece.differences) {
-            if let Some(text) = &mut difference.text
-                && let Cow::Owned(without) = hidden.hide(text)
-            {
-                *text = without.into();
-            }
-        }
+        let pieces = pieces.chain(between.flat_map(BTreeMap::values_mut));
+        let differences = pieces.flat_map(|piece| &mut piece.differences);
+        let undone = evidence.undone.iter_mut();
+        let differences = differences.chain(undone.flat_map(|it| &mut it.difference));
+        differences.for_each(|it| it.hide(hidden));
+        // They're only there to be in a file again, and without the key, that would be another one.
+        evidence.texts.retain(|_, text| !hidden.is_in(&**text));
         Self {
             top: name_of(top, top).into(),
             folder: match folder == top {

@@ -129,20 +129,27 @@ fn add_text(from: &State, to: &mut State, differences: &[Difference], goes_back:
 /// so that isn't kept.
 fn keep_texts(evidence: &mut Evidence, seen: &Seen, ends: &Ends) {
     let (looks, mut size) = (Looks(&seen.looks), 0);
-    for (name, pieces) in &evidence.files {
-        let before = pieces.first().and_then(|piece| piece.before.as_ref());
+    for (name, pieces) in &mut evidence.files {
+        let is_own = pieces.iter().any(|piece| piece.who.is_own());
+        let Some(Piece { before, .. }) = pieces.first_mut().filter(|_| is_own) else {
+            continue;
+        };
+        // Without Git, nobody has looked.
+        let at_first = seen.looks.first().and_then(|_| looks.state(0, name));
+        let in_commit = at_first.is_some_and(|it| is_from_git(it) && is_same(it, before));
         let Some(File {
             hash: Some(hash),
             on_windows: None,
             text: Some(text),
+            in_commit: is_noted,
             ..
         }) = before
         else {
             continue;
         };
-        let is_own = pieces.iter().any(|piece| piece.who.is_own());
-        let is_known = ends.get(name) == Some(hash) || !looks.knows(name);
-        if is_own && !is_known && text.len() <= LARGEST_TEXT && size + text.len() <= LARGEST_TEXTS {
+        *is_noted = in_commit;
+        let is_known = in_commit || ends.get(name) == Some(hash) || !looks.knows(name);
+        if !is_known && text.len() <= LARGEST_TEXT && size + text.len() <= LARGEST_TEXTS {
             size += text.len();
             evidence.texts.insert(hash.clone(), (&**text).into());
         }
@@ -154,13 +161,14 @@ pub fn add_ends(ends: &mut Ends, evidence: &Evidence) {
     for (name, pieces) in &evidence.files {
         let can_follow = |piece: &Piece| {
             let mut all = piece.differences.iter();
-            !piece.differences.is_empty() && all.all(|it| it.text.is_some())
+            !piece.differences.is_empty() && all.all(|it| it.text.is_some() && !it.hides_key())
         };
         let begins = pieces.first().and_then(|piece| piece.before.as_ref());
         let is_known = begins.is_none_or(|file| {
             let has =
                 |hash: &Hash| evidence.texts.contains_key(hash) || ends.get(name) == Some(hash);
-            file.on_windows.is_some() || file.hash.as_ref().is_some_and(has)
+            let is_in_git = file.in_commit || file.on_windows.is_some();
+            is_in_git || file.hash.as_ref().is_some_and(has)
         });
         let end = pieces.last().and_then(|piece| piece.after.as_ref());
         let end = end.and_then(|file| file.hash.clone());

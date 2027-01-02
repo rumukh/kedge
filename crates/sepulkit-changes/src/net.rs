@@ -79,7 +79,8 @@ fn net(pieces: &[Piece]) -> Option<Difference> {
         return None;
     }
     let all: Vec<&Difference> = pieces.iter().flat_map(|piece| &piece.differences).collect();
-    if all.len() < 2 {
+    // Every key looks the same in there. So nobody would see that one has become another.
+    if all.len() < 2 || all.iter().any(|it| it.hides_key()) {
         return None;
     }
     let all: Option<Vec<&str>> = all.iter().map(|it| it.text.as_deref()).collect();

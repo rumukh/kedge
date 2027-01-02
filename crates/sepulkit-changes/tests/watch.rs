@@ -15,11 +15,11 @@ use std::{
 
 use bytes::Bytes;
 use sepulkit_changes::{
-    disk::{Disk, Wish},
+    disk::{Disk, Problem, Wish},
     git::Git,
     others::Others,
     report::Report,
-    rules::Undone,
+    rules::{Spot, Undone},
     undo::{What, undone},
     watch::{Around, Found, Left, Turn, Watcher},
     words::{self, Surroundings},
@@ -31,6 +31,7 @@ use sepulkit_core::{
     time::Timestamp,
     tool::{Background, Tool, ToolContext, ToolOutcome, Workplace},
 };
+use sepulkit_link::changes::Changes;
 use sepulkit_saved::Store;
 use sepulkit_tools::{Hidden, Tools};
 use serde_json::{Value, json};
@@ -83,18 +84,7 @@ impl World {
         let project = root.join("project");
         fs::create_dir(&project).unwrap();
         fs::write(project.join("main.rs"), "fn main() {}\n").unwrap();
-        if has_git {
-            let run = |arguments: &[&str]| {
-                let mut git = git();
-                git.args(["-c", "user.name=a", "-c", "user.email=a@example.com"]);
-                let done = git.args(arguments).current_dir(&project).status();
-                assert!(done.unwrap().success(), "{arguments:?}");
-            };
-            run(&["init", "-q", "--template="]);
-            run(&["add", "-A"]);
-            run(&["commit", "-q", "-m", "x"]);
-        }
-        Self {
+        let world = Self {
             tools: Tools::new(Vec::new()).unwrap(),
             runtime: Runtime::new().unwrap(),
             others: Others::default(),
@@ -103,7 +93,25 @@ impl World {
             root,
             project,
             _temporary: temporary,
+        };
+        if has_git {
+            world.git(&["init", "-q", "--template="]);
+            world.commit();
         }
+        world
+    }
+
+    fn git(&self, arguments: &[&str]) {
+        let mut git = git();
+        git.args(["-c", "user.name=a", "-c", "user.email=a@example.com"]);
+        let done = git.args(arguments).current_dir(&self.project).status();
+        assert!(done.unwrap().success(), "{arguments:?}");
+    }
+
+    /// Everything that's there.
+    fn commit(&self) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", "x"]);
     }
 
     fn session(&self, name: &'static str) -> Session<'_> {
@@ -180,6 +188,16 @@ impl Session<'_> {
         id
     }
 
+    /// The host has crashed in this turn, and the next one goes on with it.
+    fn crash(&mut self, turn: PromptId, goes_on: bool) {
+        (self.watcher, self.found) = self.world.watcher(self.name, Arc::new(git));
+        self.watcher.go_on(Left {
+            turn: Some(self.as_turn(turn, goes_on)),
+            ..Left::default()
+        });
+        self.think();
+    }
+
     /// The model usually takes longer than a look.
     fn think(&self) {
         let start = Instant::now();
@@ -237,7 +255,9 @@ impl Session<'_> {
             if let Some(watched) = &mut watched {
                 watched.begins(&work, &self.place).await;
             }
-            let outcome = tool.run(arguments, context).await;
+            let mut outcome = tool.run(arguments, context).await;
+            // Nobody hears more than that from a tool.
+            self.world.hidden.hide_in_outcome(&mut outcome);
             if let Some(watched) = watched {
                 watched.ends(&outcome).await;
             }
@@ -271,7 +291,25 @@ impl Session<'_> {
         found.unwrap().report
     }
 
-    /// Takes something back on the disk, or puts it back again. `first` is the first turn that the report is about.
+    /// Takes something back on the disk, or puts it back again.
+    fn try_undo(&self, report: &Report, name: &str, what: What) -> Result<Undone, Problem> {
+        let disk = Disk {
+            git: Arc::new(git),
+            net: &Store::new(self.world.root.join("saved")),
+            hidden: &self.world.hidden,
+        };
+        disk.undo(&Wish {
+            reports: std::slice::from_ref(report),
+            at: 0,
+            name,
+            what,
+            is_sure: true,
+            session: String::new(),
+            command: String::new(),
+        })
+    }
+
+    /// The same, and whoever watches hears of it. `first` is the first turn that the report is about.
     fn undo(
         &self,
         report: &Report,
@@ -280,22 +318,9 @@ impl Session<'_> {
         what: What,
         by_agent: bool,
     ) -> Undone {
-        let disk = Disk {
-            git: Arc::new(git),
-            net: &Store::new(self.world.root.join("saved")),
-        };
-        let done = disk.undo(&Wish {
-            reports: std::slice::from_ref(report),
-            at: 0,
-            name,
-            what,
-            is_sure: false,
-            session: String::new(),
-            command: String::new(),
-        });
         let done = Undone {
             by_agent,
-            ..done.unwrap()
+            ..self.try_undo(report, name, what).unwrap()
         };
         let (project, by) = (&self.world.project, by_agent.then_some(self.name));
         self.watcher
@@ -317,14 +342,18 @@ impl Session<'_> {
     }
 }
 
-fn as_text(report: &Report) -> String {
+fn list(report: &Report) -> Changes {
     let around = Surroundings {
         top: &report.top,
         folder: &report.folder,
         output: &|_| None,
         can_undo: true,
     };
-    words::list(&report.evidence, &around).to_text(false)
+    words::list(&report.evidence, &around)
+}
+
+fn as_text(report: &Report) -> String {
+    list(report).to_text(false)
 }
 
 const CHECK: &str = "rustfmt --check main.rs";
@@ -351,6 +380,8 @@ fn a_turn_says_what_has_come_of_it() {
     assert!(list.contains("while `rustfmt ugly.rs` ran"), "{list}");
     assert!(list.contains("with the files as they are now"), "{list}");
     assert_eq!(found.from, None);
+    // The commit has what was in there before.
+    assert!(!found.report.contains("\"texts\""), "{}", found.report);
 
     // The next one has nothing to do with that, and somebody else has done something in between.
     fs::write(world.project.join("other.txt"), "a\n").unwrap();
@@ -413,6 +444,93 @@ fn nobody_sees_a_key_beside_a_change() {
         let changed =
             r"-KEY=<key hidden by Sepulkit>\n-PORT=1\n+KEY=<key hidden by Sepulkit>\n+PORT=2\n";
         assert!(report.contains(changed), "{report}");
+    }
+}
+/// What's saved of a turn has no key in it, only something that stands for it. That must never get into a file. So if no
+/// commit has the file, nobody can take back what was changed next to a key.
+#[test]
+fn a_key_stays_a_key_if_something_is_taken_back() {
+    const KEY: &str = "sk-ant-api03-q7Zr_0mXw4TbN9cLhV2sYdKe8uJf";
+    let text = |port: u8, debug: u8| {
+        let more: String = (0..9).map(|it| format!("MORE_{it}=0\n")).collect();
+        format!("KEY={KEY}\nPORT={port}\n{more}DEBUG={debug}\n")
+    };
+    let all = [(false, false), (true, false), (true, true)];
+    let all = all.map(|it| [(it, false), (it, true)]);
+    for ((has_git, is_known), crashes) in all.into_iter().flatten() {
+        let world = World::new(has_git);
+        world.hidden.add(KEY);
+        let file = |name: &str| world.project.join(name);
+        let read = |name: &str| fs::read_to_string(file(name)).unwrap_or_default();
+        fs::write(file(".env"), text(1, 1)).unwrap();
+        fs::write(file("old.env"), text(1, 1)).unwrap();
+        if is_known {
+            world.commit();
+        }
+        let mut session = world.session("A");
+        let turn = session.turn(false);
+        session.write(".env", &text(2, 2));
+        session.write("new.env", &text(3, 3));
+        let log = fs::read_to_string(world.root.join("A.log")).unwrap();
+        if crashes {
+            session.crash(turn, false);
+        }
+        session.shell("rm old.env");
+        let (found, ..) = session.finish(turn);
+        for saved in [&*log, &*found.report] {
+            assert!(!world.hidden.is_in(saved), "{saved}");
+        }
+
+        let mut report: Report = serde_json::from_str(&found.report).unwrap();
+        let offered = list(&report).files;
+        let mut parts = offered.iter().flat_map(|it| &it.differences);
+        assert!(!parts.any(|it| it.can_undo), "{offered:?}");
+        let offered: Vec<_> = offered.iter().map(|it| (&*it.name, it.can_undo)).collect();
+        let expected = [(".env", false), ("new.env", true), ("old.env", true)];
+        // Without Git, nobody knows what a command has done.
+        let expected = &expected[..if has_git { 3 } else { 2 }];
+        assert_eq!(offered, expected);
+
+        let debug = What::Spot(Spot {
+            difference: 0,
+            head: "@@ -9,4 +9,4 @@".into(),
+        });
+        let mut undone: Vec<(Undone, String)> = Vec::new();
+        for (name, what, is_possible, after) in [
+            (".env", debug, is_known, text(2, 1)),
+            (".env", What::File, is_known, text(1, 1)),
+            ("new.env", What::File, true, String::new()),
+            // A host would also have it in the safety net.
+            ("old.env", What::File, is_known, text(1, 1)),
+        ]
+        .into_iter()
+        .take(expected.len() + 1)
+        {
+            let before = read(name);
+            match session.try_undo(&report, name, what) {
+                Ok(done) if is_possible => {
+                    assert_eq!(read(name), after);
+                    report.evidence.undone.push(done.clone());
+                    undone.push((done, before));
+                }
+                Err(Problem::No(why)) if !is_possible => {
+                    let expected = format!(
+                        "Sepulkit can't bring this back, because there's a key in these lines of `{name}`, and it never \
+                         saves keys."
+                    );
+                    assert_eq!(words::why_not(&report.evidence, name, &why), expected);
+                    assert_eq!(read(name), before);
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+        for (done, before) in undone.iter().rev() {
+            let what = What::Undone(done.id.clone());
+            let again = session.try_undo(&report, &done.name, what).unwrap();
+            assert_eq!(read(&done.name), *before);
+            let saved = serde_json::to_string(&[done, &again]).unwrap();
+            assert!(!world.hidden.is_in(&saved), "{saved}");
+        }
     }
 }
 #[test]
@@ -643,12 +761,7 @@ fn a_turn_remembers_what_was_taken_back_in_it() {
     session.undo(&report, first, "new.rs", What::File, false);
     let last = session.turn(true);
     session.write("last.rs", "fn last() {}\n");
-    (session.watcher, session.found) = world.watcher("A", Arc::new(git));
-    session.watcher.go_on(Left {
-        turn: Some(session.as_turn(last, true)),
-        ..Left::default()
-    });
-    session.think();
+    session.crash(last, true);
     let (found, line, list) = session.finish(last);
     assert_eq!(found.from, Some(first));
     assert_eq!(
@@ -679,12 +792,7 @@ fn what_is_saved_already_stays_after_a_crash() {
     session.finish(first);
     session.watcher.is_saved(first, false);
     let last = session.turn(true);
-    (session.watcher, session.found) = world.watcher("A", Arc::new(git));
-    session.watcher.go_on(Left {
-        turn: Some(session.as_turn(last, true)),
-        ..Left::default()
-    });
-    session.think();
+    session.crash(last, true);
     let (found, line, _) = session.finish(last);
     // Otherwise, it would take the place of what was saved.
     assert_eq!((found.from, &*line), (None, ""));

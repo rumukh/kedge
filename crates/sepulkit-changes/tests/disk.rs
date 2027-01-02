@@ -19,6 +19,7 @@ use sepulkit_changes::{
     undo::{No, What},
 };
 use sepulkit_saved::Store;
+use sepulkit_tools::Hidden;
 use tempfile::TempDir;
 
 /// A project with Git, and the safety net next to it.
@@ -114,6 +115,7 @@ impl Project {
         let disk = Disk {
             git: git(),
             net: &self.net,
+            hidden: &Hidden::default(),
         };
         let done: Undone = disk.undo(&Wish {
             reports: std::slice::from_ref(report),
