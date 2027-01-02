@@ -1649,6 +1649,7 @@ impl Open {
             allows_all: self.marks.allow_all.map(|said| said.on),
             for_all_runs: false,
             only_run: self.is_only_for_run(),
+            run_result: self.marks.result_of_run(),
             context: self.gauges.context,
             cost: self.gauges.cost.clone(),
             cost_of_keeping: self.gauges.cost_of_keeping.clone(),

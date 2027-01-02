@@ -57,6 +57,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::{
+    automations::RunResult,
     changes::Summary,
     choices::Choices,
     devices::Rights,
@@ -1014,6 +1015,11 @@ pub struct SessionExtra {
     /// there's nothing in it but what has come of that run.
     #[serde(default, skip_serializing_if = "is_false")]
     pub only_run: bool,
+    /// What has come of that run. The automation says it, too, but only as long as it's there, and what runs a
+    /// single time is gone right after that. Missing as long as the run isn't over, and after an outage, because
+    /// mostly, it goes on by itself then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_result: Option<RunResult>,
     /// How full the model's memory is. Missing in lists, and before the first question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Context>,

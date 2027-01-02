@@ -203,6 +203,7 @@ async fn a_run_without_its_folder_says_so_like_any_other_failure() {
     let session = summary_of(&client, &talk).await;
     assert_eq!(session.working_directories, Some(vec![files::uri(&folder)]));
     assert!(!is(&session, SessionStatus::IsRead));
+    has_result(&client, &talk, Some((RunEnd::Failed, &problem))).await;
     assert_eq!(rig.requests().len(), 0);
 
     fs::create_dir(&folder).unwrap();
