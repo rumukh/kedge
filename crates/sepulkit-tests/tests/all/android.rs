@@ -336,7 +336,10 @@ impl Phone {
         let start = Instant::now();
         loop {
             let nodes = self.nodes();
-            if let Some(found) = look(&nodes) {
+            if let Some((message, button)) = too_slow(&nodes) {
+                note(&*message.text);
+                self.tap_at(button.middle);
+            } else if let Some(found) = look(&nodes) {
                 return found;
             }
             let texts: Vec<_> = nodes.iter().map(|node| &node.text).collect();
@@ -518,6 +521,17 @@ const SCREEN: [&str; 4] = ["exec-out", "uiautomator", "dump", "/dev/tty"];
 /// What the answer to [`SCREEN`] has in it.
 fn nodes_in(screen: &str) -> Vec<Node> {
     screen.split("<node ").skip(1).filter_map(read).collect()
+}
+
+/// On a busy computer, something of Android's own can be too slow. The message about that covers everything until
+/// somebody taps on "Wait", even if it works again by then. This returns both. If it's our app that doesn't respond,
+/// the message has to stay, because then the tour has found something.
+fn too_slow(nodes: &[Node]) -> Option<(&Node, &Node)> {
+    let is_message = |node: &&Node| {
+        node.text.ends_with(" isn't responding") && !node.text.starts_with("Sepulkit")
+    };
+    let message = nodes.iter().find(is_message)?;
+    Some((message, nodes.iter().find(|node| node.text == "Wait")?))
 }
 
 /// Reads one node from the XML of `uiautomator`. `None` if it has no words.
@@ -954,6 +968,22 @@ fn a_notification_can_be_read() {
             android.bigText=String (Needs you (now) and more)
         }";
     assert_eq!(texts_of(all, "our.app"), ["Needs you (now)"]);
+}
+
+#[test]
+fn only_android_itself_may_be_too_slow() {
+    let message = |name: &str| {
+        let texts = [&format!("{name} isn't responding"), "Close app", "Wait"];
+        texts.map(|text| Node {
+            text: text.to_owned(),
+            middle: (text.len() as i32, 0),
+            is_enabled: true,
+        })
+    };
+    let nodes = message("System UI");
+    let (_, button) = too_slow(&nodes).unwrap();
+    assert_eq!(button.middle, (4, 0));
+    assert!(too_slow(&message("Sepulkit")).is_none());
 }
 
 #[test]
