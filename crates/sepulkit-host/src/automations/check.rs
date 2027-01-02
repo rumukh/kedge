@@ -27,9 +27,8 @@ use crate::{
     session::{
         Job,
         allow_all::There,
-        giving::{Automated, Payer, quote},
+        giving::{Automated, Which, quote},
     },
-    sources::source_of_runs,
 };
 
 pub struct Check(Weak<Host>);
@@ -64,10 +63,10 @@ impl Automations for Check {
                 }
                 Place::Device => There::Unclear,
             },
-            why_ask_for_model: &|name, automation| {
-                host.why_ask_for_model(call.session, name, automation)
+            why_ask_for_model: &|which, automation| {
+                host.why_ask_for_model(call.session, which, automation)
             },
-            is_in_dollars: &|payer| host.is_in_dollars(call.session, payer),
+            is_in_dollars: &|which| host.is_in_dollars(call.session, which),
         };
         world.effect(call)
     }
@@ -97,9 +96,9 @@ struct World<'a> {
     is_trusted: &'a dyn Fn(&Path) -> bool,
     /// Whether anything asks the user there.
     counts: &'a dyn Fn(&Place) -> There,
-    /// Why they have to agree that this one works with the model with this name.
-    why_ask_for_model: &'a dyn Fn(&str, &Automated) -> Option<String>,
-    is_in_dollars: &'a dyn Fn(&Payer) -> bool,
+    /// Why they have to agree that this one works with that model from then on.
+    why_ask_for_model: &'a dyn Fn(&Which, &Automated) -> Option<String>,
+    is_in_dollars: &'a dyn Fn(&Which) -> bool,
 }
 
 /// Where an agent works.
@@ -148,6 +147,22 @@ fn is_own(call: &AutomationCall, session: &str) -> bool {
     call.session == Some(names::session_id(name))
 }
 
+/// The model that does the work from then on. `known` is how it was before, if it's there already.
+fn which<'a>(
+    place: Option<&'a Place>,
+    definition: &'a AutomationDefinition,
+    known: Option<&AutomationEntry>,
+) -> Which<'a> {
+    match (place, &definition.session.model, known) {
+        (Some(Place::Session(name)), ..) => Which::OfSession(name),
+        // What's there already only has no place if that's the session of the agent.
+        (None, _, Some(_)) => Which::OfAgent,
+        (_, Some(model), _) => Which::Named(&model.id),
+        (_, None, Some(known)) => Which::From(EntryExtra::of(known).source),
+        (_, None, None) => Which::OfAgent,
+    }
+}
+
 impl World<'_> {
     fn effect(&self, call: &AutomationCall) -> AutomationEffect {
         let Arguments { on, wish } = match Arguments::read(call.arguments) {
@@ -175,12 +190,10 @@ impl World<'_> {
             }
             // What it has now may go on for ever.
             (Wish::Change(_, details), Some(there)) if details.when.is_none() => {
-                let about_model = self.about_model(&details, &elsewhere(false));
-                let about_model = about_model.map(|text| format!(" {text}"));
-                let about_model = about_model.unwrap_or_default();
-                ask(format!(
-                    "This changes an automation on {there}.{about_model}"
-                ))
+                let model = details.model.as_deref().map(Which::Named);
+                let why = model.and_then(|it| (self.why_ask_for_model)(&it, &elsewhere(false)));
+                let what = Some(format!("This changes an automation on {there}."));
+                ask(what.into_iter().chain(why).collect::<Vec<_>>().join(" "))
             }
             (Wish::Change(_, details), Some(there)) => {
                 let start = format!(
@@ -287,10 +300,6 @@ impl World<'_> {
             .map_or_else(AutomationEffect::default, effect)
     }
 
-    fn about_model(&self, details: &Details, automation: &Automated) -> Option<String> {
-        (self.why_ask_for_model)(details.model.as_deref()?, automation)
-    }
-
     fn of_new(
         &self,
         call: &AutomationCall,
@@ -314,7 +323,6 @@ impl World<'_> {
             Some(Elsewhere::Device(_)) => Some(Place::Device),
             _ => self.place(call, details, known),
         };
-        let about_model = self.about_model(details, automation);
         let entry = known;
         let known = known.map(|it| &it.definition);
         let zone = details.zone.as_deref().map(when::zone);
@@ -330,11 +338,15 @@ impl World<'_> {
         if let Some(model) = &details.model {
             new.session.model = Some(select_model(model, None));
         }
+        let has_place = details.here || details.session.is_some() || details.folder.is_some();
+        let about_model = match has_place || details.model.is_some() {
+            true => (self.why_ask_for_model)(&which(place.as_ref(), &new, entry), automation),
+            false => None,
+        };
         let effect = match automations::repeats(&new) {
             true => self.of_repeating(start, &new, entry, place, about_model),
             false => self.of_single(call, start, place, about_model),
         };
-        let has_place = details.here || details.session.is_some() || details.folder.is_some();
         if known.is_some() && details.look.is_none() && !has_place && !goes_on {
             // The command that looks first was checked before.
             return effect;
@@ -412,17 +424,10 @@ impl World<'_> {
             Some(_) => " It only does so if the command that looks first prints something new.",
             None => "",
         };
-        let in_dollars = || {
-            (self.is_in_dollars)(&match (&place, &definition.session.model, known) {
-                (Some(Place::Session(name)), ..) => Payer::Session(name),
-                (_, Some(model), _) => Payer::Model(&model.id),
-                (Some(Place::Runs(_)), _, Some(known)) => return source_of_runs(known).is_some(),
-                _ => Payer::Agent,
-            })
-        };
         let limit = match extra.limit {
             Some(limit) => {
-                let limit = Cost::limit(limit, in_dollars());
+                let which = which(place.as_ref(), definition, known);
+                let limit = Cost::limit(limit, (self.is_in_dollars)(&which));
                 format!("It can use up to {limit} a day.")
             }
             None => "There's no limit for what that costs.".into(),
@@ -498,7 +503,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::sources::origin;
+    use crate::sources::{origin, source_of_runs};
 
     const PROJECT: &str = if cfg!(windows) {
         "C:/project"
@@ -508,6 +513,19 @@ mod tests {
 
     /// Nothing asks in the session with this ID.
     const FREE: &str = "0198c2de-0000-7000-8000-000000000001";
+
+    /// This one has a model from elsewhere.
+    const PAID: &str = "0198c2de-0000-7000-8000-000000000002";
+
+    /// This agent works with a model of Copilot.
+    fn source_of(which: &Which) -> Option<String> {
+        match which {
+            Which::Named(name) => origin(name).map(str::to_owned),
+            Which::OfSession(name) => name.ends_with(PAID).then(|| "others".into()),
+            Which::OfAgent => None,
+            Which::From(source) => source.clone(),
+        }
+    }
 
     /// What the user would be asked, and `|` with the folder and the command that's checked as well. If
     /// there are several commands, that's about the last one.
@@ -534,24 +552,26 @@ mod tests {
                     false => There::Asks,
                 }
             },
-            why_ask_for_model: &|name, automation| {
-                let before = match automation {
-                    Automated::New => None,
-                    Automated::Known(it) => source_of_runs(it),
-                    Automated::Elsewhere { device, is_new } => {
+            why_ask_for_model: &|which, automation| {
+                let before = match (automation, which) {
+                    (Automated::New, Which::Named(_)) => None,
+                    (Automated::Known(it), _) => {
+                        match DefinitionExtra::of(&it.definition).session {
+                            Some(session) => source_of(&Which::OfSession(&session)),
+                            None => source_of_runs(it),
+                        }
+                    }
+                    (Automated::Elsewhere { device, is_new }, Which::Named(name)) => {
                         let (device, is) = (device.as_ref()?, if *is_new { "new" } else { "old" });
                         return Some(format!("Only {device} knows the {is} {name}."));
                     }
+                    _ => return None,
                 };
                 let [new, old] =
-                    [origin(name), before.as_deref()].map(|it| it.unwrap_or("Copilot"));
+                    [source_of(which), before].map(|it| it.unwrap_or("Copilot".into()));
                 (new != old).then(|| format!("It's from {new} and not from {old}."))
             },
-            is_in_dollars: &|payer| match payer {
-                Payer::Model(name) => origin(name).is_some(),
-                Payer::Session(name) => name.ends_with(FREE),
-                Payer::Agent => false,
-            },
+            is_in_dollars: &|which| source_of(which).is_some(),
         };
         let AutomationEffect { why_ask, look } = world.effect(&AutomationCall {
             session: Some(session),
@@ -832,11 +852,17 @@ mod tests {
             let meta = json!({ "sepulkit": { "source": "others" } });
             entry.meta = serde_json::from_value(meta).unwrap();
         };
+        let in_session = |entry: &mut AutomationEntry| {
+            let mut extra = DefinitionExtra::of(&entry.definition);
+            extra.session = Some(names::session_uri(PAID));
+            extra.put_into(&mut entry.definition);
+        };
         let known = [
             entry("News", "every hour", has_others),
             entry("Later", "tomorrow at 9:00", has_others),
             entry("Any", "every hour", has_any_of_others),
             entry("Copilots", "tomorrow at 9:00", |_| {}),
+            entry("There", "tomorrow at 9:00", in_session),
         ];
         let ask = |session: SessionId, line: &str| effect(session, &known, line);
         let every_hour = "every hour, until somebody ends it. It can use up to";
@@ -877,12 +903,10 @@ mod tests {
             ),
             // It's the model of that session that does the work.
             (
-                "automation|add|CI|--when|every hour|--session|FREE|x",
-                format!(
-                    "This starts an agent by itself {every_hour} $2.00 a day. You've allowed everything \
-                     there, so nothing asks you while it works."
-                ),
+                "automation|add|CI|--when|every hour|--session|PAID|x",
+                format!("This starts an agent by itself {every_hour} $2.00 a day."),
             ),
+            ("automation|add|CI|--when|in 5 minutes|--session|PAID|x", String::new()),
             (
                 "automation|change|Copilots|-m|others/a",
                 "This changes the automation `Copilots`. From then on, it starts an agent by itself. \
@@ -897,6 +921,27 @@ mod tests {
                     .into(),
             ),
             ("automation|change|Later|-m|others/a", String::new()),
+            // Another place has another model.
+            (
+                "automation|change|Later|--here",
+                "This changes the automation `Later`. From then on, it starts an agent by itself. It's \
+                 from Copilot and not from others."
+                    .into(),
+            ),
+            (
+                "automation|change|News|--here",
+                format!(
+                    "{changed} {every_hour} 200 credits a day. It's from Copilot and not from others."
+                ),
+            ),
+            (
+                "automation|change|There|--folder|x",
+                "This changes the automation `There`. From then on, it starts an agent by itself. It's \
+                 from Copilot and not from others."
+                    .into(),
+            ),
+            ("automation|change|There|--folder|x|-m|others/a", String::new()),
+            ("automation|change|Copilots|--here", String::new()),
             // The user has already agreed to this one, but the limit still says what it costs.
             (
                 "automation|change|News|x",
@@ -924,7 +969,7 @@ mod tests {
             ),
             ("automation|change|Later|x", String::new()),
         ] {
-            let line = line.replace("FREE", FREE);
+            let line = line.replace("PAID", PAID);
             assert_eq!(ask(SessionId::new(), &line), expected, "{line}");
         }
         let line = "automation|change|Later|-m|own";

@@ -552,6 +552,15 @@ async fn an_agent_stays_with_its_company() {
             "It can use up to $2.00 a day.".into(),
         ),
         // Here, nobody knows what another device has.
+        // It would go on with the model of this agent.
+        (
+            "other/small",
+            "sepulkit automation change Later --here".into(),
+            format!(
+                "This uses the model of this agent from {}",
+                to_others("the model that it has now", "this")
+            ),
+        ),
         ("small", go("--on server ask"), to_server()),
         ("small", go("--on server new -m x/small"), to_server()),
         (

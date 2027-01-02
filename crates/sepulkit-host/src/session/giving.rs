@@ -18,6 +18,7 @@ use std::sync::Arc;
 use ahp_types::state::AutomationEntry;
 use sepulkit_core::id::SessionId;
 use sepulkit_link::{
+    automations::DefinitionExtra,
     sources::fitting,
     work::{Models, UNKNOWN, Whom, Whose, Work},
 };
@@ -51,6 +52,16 @@ struct Before {
     company: Company,
 }
 
+impl Before {
+    /// If something else goes there.
+    fn chosen(self) -> Chosen {
+        match self.company {
+            Company::Of(source) => Chosen::This(self.whose, source),
+            Company::Unclear => only_running_tells(),
+        }
+    }
+}
+
 /// Where a model is from.
 enum Company {
     /// The ID of its source. `None` is Copilot.
@@ -77,14 +88,16 @@ pub enum Automated<'a> {
     },
 }
 
-/// Whose model takes the money for something.
-pub enum Payer<'a> {
+/// The model with which an automation works.
+pub enum Which<'a> {
     /// The one that's called like this.
-    Model(&'a str),
+    Named(&'a str),
     /// The one of the session that's called like this.
-    Session(&'a str),
-    /// The one of the agent itself.
-    Agent,
+    OfSession(&'a str),
+    /// The one of the agent that sets it up or changes it.
+    OfAgent,
+    /// Any one from this source. `None` is Copilot.
+    From(Option<String>),
 }
 
 /// Whether a name says that the model isn't one of Copilot's. Who that is can be somebody else on each device: where
@@ -97,6 +110,10 @@ fn is_from_others(name: &str) -> bool {
 fn unclear(device: Option<String>) -> Chosen {
     let device = device.unwrap_or_else(|| "that computer".into());
     Chosen::Unclear(format!("Only {device} knows"))
+}
+
+fn only_running_tells() -> Chosen {
+    Chosen::Unclear("Only running this tells".into())
 }
 
 /// Only what Sepulkit says itself has no marks.
@@ -155,48 +172,62 @@ impl Host {
         Models { on, whose, names }: &Models,
         is_asked: bool,
     ) -> Option<String> {
-        let is_elsewhere = on.is_some() || call.is_remote;
-        // Whoever reads the other question already knows that nobody here can tell what happens there. But it's worth a
-        // word of its own if the name says that it isn't one of Copilot's.
-        let is_clear = is_asked && !names.iter().any(|name| is_from_others(name));
-        if is_elsewhere && is_clear || !is_elsewhere && !self.sources.has_others() {
-            return None;
-        }
-        let before = self.before(call.session, whose, is_elsewhere);
-        if is_elsewhere {
+        if on.is_some() || call.is_remote {
+            // Whoever reads the other question already knows that nobody here can tell what happens there. But it's worth
+            // a word of its own if the name says that it isn't one of Copilot's.
+            if is_asked && !names.iter().any(|name| is_from_others(name)) {
+                return None;
+            }
+            let before = self.before(call.session, whose, true);
             return self.why_ask_for(&unclear(on.as_deref().map(quote)), &before);
         }
+        if !self.sources.has_others() {
+            return None;
+        }
+        let before = self.before(call.session, whose, false);
         let mut names = names.iter();
         names.find_map(|name| self.why_ask_for(&self.find_chosen(name)?, &before))
     }
 
-    /// Why they have to agree that an automation works with this model. Blocks.
+    /// Why they have to agree that an automation works with this model from then on. Blocks.
     pub fn why_ask_for_model(
         self: &Arc<Self>,
         session: Option<SessionId>,
-        name: &str,
+        which: &Which,
         automation: &Automated,
     ) -> Option<String> {
+        let chosen = match (which, automation) {
+            (Which::Named(name), Automated::Elsewhere { device, .. }) if is_from_others(name) => {
+                unclear(device.clone())
+            }
+            (_, Automated::Elsewhere { .. }) => return None,
+            _ if !self.sources.has_others() => return None,
+            (Which::Named(name), _) => self.find_chosen(name)?,
+            // A new one is like a prompt for that session.
+            (_, Automated::New) => return None,
+            (Which::OfSession(name), _) => self.of_called(self.find_called(name)).chosen(),
+            (Which::OfAgent, _) => self.of_agent(session).chosen(),
+            (Which::From(source), _) => Chosen::This("a model".into(), source.clone()),
+        };
         let now = |company| Before {
             whose: "the model that it has now".into(),
             reads: "this",
             company,
         };
-        match automation {
-            Automated::New => self.why_ask_for(&self.find_chosen(name)?, &self.of_agent(session)),
+        let before = match automation {
             Automated::Known(it) => {
-                let before = now(Company::Of(source_of_runs(it)));
-                self.why_ask_for(&self.find_chosen(name)?, &before)
+                let session = DefinitionExtra::of(&it.definition).session;
+                let model = session.and_then(|name| self.model_of(self.find_called(&name).id?));
+                now(match model {
+                    Some(model) => Company::of(Some(model)),
+                    // That's also the best guess if its session is gone.
+                    None => Company::Of(source_of_runs(it)),
+                })
             }
-            Automated::Elsewhere { .. } if !is_from_others(name) => None,
-            Automated::Elsewhere { device, is_new } => {
-                let before = match is_new {
-                    true => self.of_agent(session),
-                    false => now(Company::Unclear),
-                };
-                self.why_ask_for(&unclear(device.clone()), &before)
-            }
-        }
+            Automated::Elsewhere { is_new: false, .. } => now(Company::Unclear),
+            Automated::New | Automated::Elsewhere { .. } => self.of_agent(session),
+        };
+        self.why_ask_for(&chosen, &before)
     }
 
     fn why_ask_for(&self, chosen: &Chosen, before: &Before) -> Option<String> {
@@ -228,9 +259,13 @@ impl Host {
                 };
             }
         };
-        let Some(Called { id, title, .. }) = called else {
-            return self.of_agent(session);
-        };
+        match called {
+            Some(called) => self.of_called(called),
+            None => self.of_agent(session),
+        }
+    }
+
+    fn of_called(self: &Arc<Self>, Called { id, title, .. }: Called) -> Before {
         Before {
             whose: match title {
                 Some(title) => format!("the model of the session {}", quote(&title)),
@@ -255,21 +290,23 @@ impl Host {
     }
 
     /// Whether that takes dollars, and not credits of Copilot, for somebody in this session. Blocks.
-    pub fn is_in_dollars(self: &Arc<Self>, session: Option<SessionId>, payer: &Payer) -> bool {
-        let model = match payer {
-            Payer::Model(name) => {
+    pub fn is_in_dollars(self: &Arc<Self>, session: Option<SessionId>, which: &Which) -> bool {
+        let model = match which {
+            Which::Named(name) => {
                 return match self.find_chosen(name) {
                     Some(Chosen::This(_, source)) => source.is_some(),
                     // It may be there on another device.
                     _ => is_from_others(name),
                 };
             }
+            Which::From(source) => return source.is_some(),
             _ if !self.sources.has_others() => return false,
-            Payer::Session(name) => {
+            Which::OfSession(name) => {
                 let id = self.find_called(name).id;
-                id.and_then(|id| self.model_of(id))
+                let model = id.and_then(|id| self.model_of(id));
+                model.or_else(|| self.model_of_agent(session))
             }
-            Payer::Agent => self.model_of_agent(session),
+            Which::OfAgent => self.model_of_agent(session),
         };
         model.is_some_and(|model| origin(&model).is_some())
     }
@@ -280,7 +317,7 @@ impl Host {
             return None;
         }
         if name.contains(UNKNOWN) {
-            return Some(Chosen::Unclear("Only running this tells".into()));
+            return Some(only_running_tells());
         }
         let memory = self.remembered.get();
         let all: Vec<_> = memory.all_models().collect();
