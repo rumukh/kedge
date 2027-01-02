@@ -4,16 +4,23 @@
 //! An agent can start many others, for example one for each test. Nobody wants to delete those one by one, and nobody
 //! wants to find out later what went along.
 
-use std::collections::HashSet;
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Duration,
+};
 
+use ahp_types::common::Uri;
+use futures_util::future::join_all;
 use jiff::Timestamp;
 use sepulkit_transcript::{safe, words::count};
 use serde::{Deserialize, Serialize};
+use tokio::time::timeout;
 
 use crate::{
     automations::lost_with,
     host::Host,
     key::{HostId, SessionKey},
+    link::Link,
     sessions::{Entry, Row, State},
 };
 
@@ -124,6 +131,125 @@ pub enum Fate {
     TakeBack,
 }
 
+/// What else goes with them: what's in the folders of chats.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Files {
+    /// The latest come first. Some may be missing.
+    names: Vec<String>,
+    count: usize,
+    /// Their folders, and the devices that they're on. If the user says yes, these go.
+    folders: Vec<(HostId, Uri)>,
+    /// A device hasn't said it in time.
+    is_unsure: bool,
+}
+
+/// How long the user waits for the question at most because of that.
+const PATIENCE: Duration = Duration::from_secs(1);
+
+impl Files {
+    /// Asks the hosts of these sessions. If there's nobody to ask, the result is already there.
+    pub fn find(all: &[Known]) -> Result<Self, impl Future<Output = Self> + Send + use<>> {
+        struct Asked {
+            link: Link,
+            sessions: Vec<Uri>,
+            /// The folders that the list knows.
+            folders: Vec<Uri>,
+        }
+        let mut hosts: BTreeMap<HostId, Asked> = BTreeMap::new();
+        for (host, entry) in all {
+            let asked = hosts.entry(host.id.clone()).or_insert_with(|| Asked {
+                link: host.link.clone(),
+                sessions: Vec::new(),
+                folders: Vec::new(),
+            });
+            asked.sessions.push(entry.key.session.clone());
+            asked.folders.extend(entry.chat_folder.clone());
+        }
+        hosts.retain(|_, asked| !asked.folders.is_empty());
+        if hosts.is_empty() {
+            return Ok(Self::default());
+        }
+        Err(async move {
+            let answers = hosts.into_iter().map(|(id, asked)| async move {
+                let Asked { link, sessions, .. } = asked;
+                let along = async { timeout(PATIENCE, link.goes_along(sessions)).await };
+                (id, asked.folders, link.with_tokio(along).await)
+            });
+            let mut files = Self::default();
+            for (id, known, answer) in join_all(answers).await {
+                let folders = match answer {
+                    Ok(Ok(along)) => {
+                        files.names.extend(along.names);
+                        files.count += along.count;
+                        along.folders
+                    }
+                    // Then the user hears that all of them go.
+                    _ => {
+                        files.is_unsure = true;
+                        known
+                    }
+                };
+                let folders = folders.into_iter().map(|folder| (id.clone(), folder));
+                files.folders.extend(folders);
+            }
+            files
+        })
+    }
+
+    /// Their folder, if it's only one.
+    pub fn only_folder(&self) -> Option<&Uri> {
+        match &self.folders[..] {
+            [(_, folder)] => Some(folder),
+            _ => None,
+        }
+    }
+
+    /// The folders on this device.
+    pub fn folders_on(&self, host: &HostId) -> Vec<Uri> {
+        let folders = self.folders.iter().filter(|(id, _)| id == host);
+        folders.map(|(_, folder)| folder.clone()).collect()
+    }
+
+    /// Such as `a.txt, b.png and 3 more`. `None` if there's nothing.
+    fn words(&self) -> Option<String> {
+        /// So that it's still a sentence.
+        const MOST: usize = 3;
+        let named = self.names.iter().take(MOST);
+        let named: Vec<_> = named.map(|name| safe::short(name, LONGEST_NAME)).collect();
+        let more = self.count.saturating_sub(named.len());
+        Some(match (&named[..], more) {
+            ([], 0) => return None,
+            ([], more) => count(more, "file", "files"),
+            ([one], 0) => one.to_string(),
+            ([first @ .., last], 0) => format!("{} and {last}", first.join(", ")),
+            (all, more) => format!("{} and {more} more", all.join(", ")),
+        })
+    }
+
+    /// The same as a sentence, if they aren't all about one chat.
+    fn describe(&self, is_single: bool) -> Option<String> {
+        let words = self.words();
+        Some(match (words, is_single) {
+            (None, _) if !self.is_unsure => return None,
+            (None, true) => "Its folder goes with it, and everything in there.".to_owned(),
+            (None, false) => {
+                "The folders of chats go with them, and everything in there.".to_owned()
+            }
+            (Some(words), true) => format!("What's in its folder goes with it: {words}."),
+            (Some(words), false) => {
+                let others = match self.is_unsure {
+                    true => " So does everything in those on a device that hasn't answered.",
+                    false => "",
+                };
+                format!("What's in the folders of chats goes with them: {words}.{others}")
+            }
+        })
+    }
+}
+
+/// How much of the name of a file is in a question, in characters.
+const LONGEST_NAME: usize = 40;
+
 /// What the user should know before that, and what they can choose.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Question {
@@ -198,8 +324,14 @@ pub fn has_below(host: &Host, session: &str, fate: Fate) -> bool {
 
 impl Question {
     /// `all` are the sessions that are [meant], and there has to be one. If `chosen` is the first one, the others are
-    /// below it.
-    pub fn new(fate: Fate, all: &[Known], chosen: &[SessionKey], now: Timestamp) -> Self {
+    /// below it. `files` are for [`Fate::Delete`].
+    pub fn new(
+        fate: Fate,
+        all: &[Known],
+        chosen: &[SessionKey],
+        files: &Files,
+        now: Timestamp,
+    ) -> Self {
         let (host, first) = all[0];
         let is_family = matches!(chosen, [only] if *only == first.key);
         let is_together = all.iter().all(|(other, _)| other.id == host.id);
@@ -243,7 +375,7 @@ impl Question {
         Self {
             title: format!("{verb} {what}{on}{from}?"),
             text: match fate {
-                Fate::Delete => before_deleting(all, now),
+                Fate::Delete => before_deleting(all, files, now),
                 Fate::Archive => before_archiving(all),
                 Fate::TakeBack if all.len() == 1 => "It'll be in the list again.".to_owned(),
                 Fate::TakeBack => "They'll be in the list again.".to_owned(),
@@ -278,36 +410,39 @@ fn so_many(number: usize, all: usize, one: &str, many: &str) -> String {
     }
 }
 
-fn before_deleting(all: &[Known], now: Timestamp) -> String {
+fn before_deleting(all: &[Known], files: &Files, now: Timestamp) -> String {
     let number = |is_so: fn(&Entry) -> bool| all.iter().filter(|(_, it)| is_so(it)).count();
     let mut text = Vec::new();
     // What's only there because another program has recorded it isn't gone.
     let copies = number(|entry| entry.import.as_ref().is_some_and(|it| !it.continued));
     let is_mixed = copies > 0 && copies < all.len();
+    let has_folders = number(|entry| entry.chat_folder.is_some()) > 0;
+    let others = match (all.len(), has_folders) {
+        // A chat has nothing else that anybody would worry about.
+        _ if number(Entry::is_chat) == all.len() => "",
+        (1, false) => " Files that the agent has changed stay as they are.",
+        (_, false) => " Files that the agents have changed stay as they are.",
+        // It was a chat before.
+        (1, true) => " Files in the project stay as they are.",
+        (_, true) => " Files in projects stay as they are.",
+    };
     let gone = match (all.len() - copies, all.len()) {
         (0, _) => None,
-        (_, 1) if all[0].1.import.is_some() => Some(
-            "What came from GitHub Copilot stays there. Everything since then will be gone for good. \
-             Files that the agent has changed stay as they are."
-                .to_owned(),
-        ),
-        (_, 1) => Some(
-            "The conversation will be gone for good. Files that the agent has changed stay as they \
-             are."
-                .to_owned(),
-        ),
+        (_, 1) if all[0].1.import.is_some() => Some(format!(
+            "What came from GitHub Copilot stays there. Everything since then will be gone for good.{others}"
+        )),
+        (_, 1) => Some(format!("The conversation will be gone for good.{others}")),
         (gone, _) => {
             let whose = match gone {
                 _ if !is_mixed => "Their conversations".to_owned(),
                 1 => "One of their conversations".to_owned(),
                 gone => format!("{gone} of their conversations"),
             };
-            Some(format!(
-                "{whose} will be gone for good. Files that the agents have changed stay as they are."
-            ))
+            Some(format!("{whose} will be gone for good.{others}"))
         }
     };
     text.extend(gone);
+    text.extend(files.describe(all.len() == 1));
     let copies = match (copies, all.len()) {
         (0, _) => None,
         (_, 1) => Some(("It's", "stays", "it")),
@@ -479,11 +614,16 @@ mod tests {
             "resource": format!("ahp-session:/{id}"), "title": id.to_uppercase(), "status": status,
             "provider": "sepulkit", "createdAt": "2027-01-01T08:00:00Z",
             "modifiedAt": "2027-01-01T08:04:00Z", "_meta": { "sepulkit": own },
+            "project": { "uri": "file:///project", "displayName": "project" },
         })
     }
 
     /// What it says before something happens to all sessions of these hosts.
     fn question(fate: Fate, hosts: &[Host], is_family: bool) -> Question {
+        question_with(&Files::default(), fate, hosts, is_family)
+    }
+
+    fn question_with(files: &Files, fate: Fate, hosts: &[Host], is_family: bool) -> Question {
         let all = hosts.iter().flat_map(|host| {
             let mut all: Vec<&Entry> = host.sessions.iter().collect();
             all.sort_by_key(|entry| entry.key.clone());
@@ -493,7 +633,7 @@ mod tests {
         let chosen: Vec<_> = all.iter().map(|(_, entry)| entry.key.clone()).collect();
         let chosen = if is_family { &chosen[..1] } else { &chosen };
         let now = "2027-01-02T08:00:00Z".parse().unwrap();
-        Question::new(fate, &all, chosen, now)
+        Question::new(fate, &all, chosen, files, now)
     }
 
     fn with(mut host: Host, sessions: &[Value]) -> Host {
@@ -551,6 +691,53 @@ mod tests {
         assert!(!question(Fate::Archive, &[here(&all)], true).is_harmless);
         let titles: Vec<&str> = on_both.all.iter().map(|it| &*it.title).collect();
         assert_eq!(titles, ["A", "B (server)", "C (server)"]);
+    }
+
+    /// Nobody sees that folder, so they have to hear what's in there.
+    #[test]
+    fn the_user_knows_which_files_go_with_a_chat() {
+        let (own, folder) = (json!({}), "file:///chats/1");
+        let chat = json!({ "isChat": true, "chatFolder": folder });
+        let moved = json!({ "chatFolder": folder });
+        let files = |names: &[&str], count| Files {
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            count,
+            ..Files::default()
+        };
+        let say = |files: &Files, all: &[&Value]| {
+            let all = all.iter().zip(["a", "b"]);
+            let all = all.map(|(own, id)| session(id, QUIET, own));
+            let hosts = [here(&all.collect::<Vec<_>>())];
+            question_with(files, Fate::Delete, &hosts, false).text
+        };
+        let gone = "The conversation will be gone for good.";
+        assert_eq!(say(&files(&[], 0), &[&chat]), gone);
+        let goes = |what: &str| format!("{gone}\n\nWhat's in its folder goes with it: {what}.");
+        assert_eq!(say(&files(&["a.txt"], 1), &[&chat]), goes("a.txt"));
+        let some = files(&["a.txt", "b", "c", "d"], 9);
+        assert_eq!(say(&some, &[&chat]), goes("a.txt, b, c and 6 more"));
+        let stay = "Files in the project stay as they are.";
+        assert_eq!(
+            say(&files(&["a", "b"], 2), &[&moved]),
+            goes("a and b").replacen("good.", &format!("good. {stay}"), 1)
+        );
+        let unsure = Files {
+            is_unsure: true,
+            ..Files::default()
+        };
+        let all = "Its folder goes with it, and everything in there.";
+        assert_eq!(say(&unsure, &[&chat]), format!("{gone}\n\n{all}"));
+        let both = "Their conversations will be gone for good. Files in projects stay as they are.\n\n\
+                    What's in the folders of chats goes with them: a.";
+        let known = files(&["a"], 1);
+        assert_eq!(say(&known, &[&chat, &own]), both);
+        // Whoever says yes to that agrees to all of it.
+        let half = Files {
+            is_unsure: true,
+            ..known
+        };
+        let more = "So does everything in those on a device that hasn't answered.";
+        assert_eq!(say(&half, &[&chat, &moved]), format!("{both} {more}"));
     }
 
     #[test]

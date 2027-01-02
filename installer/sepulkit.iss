@@ -350,7 +350,8 @@ var
 begin
   if not UninstallSilent then
   begin
-    Result := MsgBox('Your sessions, drafts and settings stay in' + #13#10 + SepulkitFolder('') + #13#10#13#10 +
+    Result := MsgBox('Your sessions, what agents have made in chats, drafts and settings stay in' + #13#10 +
+      SepulkitFolder('') + #13#10#13#10 +
       'They''re there again if you ever install Sepulkit once more. Do you want to delete them instead? ' +
       'Nobody can bring them back.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
     Exit;

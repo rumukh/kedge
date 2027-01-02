@@ -2,6 +2,7 @@ package io.github.rumukh.sepulkit
 
 import android.app.Application
 import android.app.Notification
+import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import org.junit.Assert.assertEquals
@@ -20,8 +21,12 @@ class NoticesTest {
     private val context = RuntimeEnvironment.getApplication()
     private val notices = Notices(context)
 
-    private fun shown(): List<Notification> =
+    private fun all(): List<Notification> =
         context.getSystemService(NotificationManager::class.java).activeNotifications.map { it.notification }
+
+    private fun isBundle(notification: Notification) = notification.flags and Notification.FLAG_GROUP_SUMMARY != 0
+
+    private fun shown() = all().filterNot(::isBundle)
 
     private fun notice(name: String, kind: NoticeKind, text: String) =
         Notice(SessionKey("3k9q-example", "ahp-session:/$name"), kind, "Fix $name", "server", text, 0, true)
@@ -50,6 +55,37 @@ class NoticesTest {
         assertEquals(2, shown().size)
         notices.remove(both[1])
         assertEquals("done", shown().single().channelId)
+    }
+
+    @Test
+    fun `several of them are in a bundle that leads to the list`() {
+        val both = listOf(notice("one", NoticeKind.Asks, "Run it?"), notice("two", NoticeKind.Done, "Done."))
+        both.forEach(notices::show)
+        val bundle = { all().single(::isBundle) }
+        assertEquals(setOf(bundle().group), shown().map { it.group }.toSet())
+        assertEquals(Notices.ALL, intent(bundle().contentIntent).action)
+        // Nobody has seen them yet, only because of a tap.
+        assertTrue(all().none { it.flags and Notification.FLAG_AUTO_CANCEL != 0 })
+        // A locked phone may only show this. It's about the one that matters most.
+        val words = { bundle().publicVersion.extras.getCharSequence(Notification.EXTRA_TITLE).toString() }
+        assertEquals("An agent needs your answer", words())
+        // Android ends the app, and starts it again.
+        val after = Notices(context)
+        after.remove(both[0].session)
+        assertEquals("An agent is done", words())
+        assertEquals(1, shown().size)
+        after.remove(both[1].session)
+        assertEquals(0, all().size)
+    }
+
+    @Test
+    fun `without a kind that the user has switched off, there is no empty bundle`() {
+        val off = NotificationChannel(NoticeKind.Done.channel, "Off", NotificationManager.IMPORTANCE_NONE)
+        context.getSystemService(NotificationManager::class.java).createNotificationChannel(off)
+        notices.show(notice("one", NoticeKind.Done, "Done."))
+        assertEquals(0, all().size)
+        notices.show(notice("two", NoticeKind.Asks, "Run it?"))
+        assertEquals(setOf(NoticeKind.Asks.channel), all().map { it.channelId }.toSet())
     }
 
     @Test

@@ -84,6 +84,7 @@ fn about_all(sign_in: Value, change: Value, choices: Value) -> Update {
         "process": 1,
         "signIn": sign_in,
         "trustedFolders": [r"C:\work\sepulkit", r"C:\work\recipes"],
+        "hasChats": true,
         "model": { "id": "claude-opus-5.6", "config": { "thinkingLevel": "high" } },
         "running": {
             "name": VERSION,
@@ -365,6 +366,7 @@ pub fn families() -> Update {
         chat["project"] = Value::Null;
         let folder = format!("file:///C:/Users/ada/AppData/Local/Sepulkit/chats/{id}");
         chat["workingDirectories"] = json!([folder]);
+        chat["_meta"] = json!({ "sepulkit": { "isChat": true, "chatFolder": folder } });
         chat
     });
     let own = [

@@ -25,6 +25,13 @@ pub fn show_in_folder(path: &Path, cx: &App) {
     }
 }
 
+/// What's in this folder, in the same program.
+pub fn open_folder(path: &Path, cx: &App) {
+    if !cx.global::<IsTest>().0 {
+        cx.open_with_system(path);
+    }
+}
+
 /// How many dialogs of the system are open. They'd be gone with the window of the app.
 #[derive(Default)]
 struct Choosing(Rc<Cell<usize>>);

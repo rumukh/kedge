@@ -40,11 +40,11 @@ use super::{
 };
 use crate::{
     automations,
-    folder::Folder,
+    folder::Workplace,
     host::{Host, News, PATIENCE},
     key::{HostId, SessionKey},
     link::Connection,
-    mentions::{self, Mentions, Place},
+    mentions::{MOST, Mentions, Place},
     sessions::{
         Background, Below, By, Counts, Entry, Lost, Member, Only, Row, Runs, State, Wish, arrange,
     },
@@ -99,7 +99,7 @@ pub enum Wanted {
     /// The user has found something in this chat of a session.
     OpenAt(SessionKey, Uri, Mention),
     /// A new session on this host, maybe in this folder.
-    Start(HostId, Option<Folder>),
+    Start(HostId, Option<Workplace>),
     /// The user is done with the search.
     Leave,
     Rename(SessionKey),
@@ -175,9 +175,8 @@ pub struct List {
     chosen: usize,
     /// What was said about that.
     mentions: Mentions,
-    /// Asks the host for it, or waits until it's time for that.
-    asking: Option<Task<()>>,
-    is_pausing: bool,
+    /// The next step of it, if nothing else happens until then.
+    next_step: Option<Task<()>>,
     /// The user has pressed Enter before there was anything to open.
     is_eager: bool,
     /// The row below the mouse, if it's about a conversation. Two rows belong together there.
@@ -203,19 +202,7 @@ impl List {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Find a session or what was said"));
         let subscriptions = [
-            cx.subscribe(&hosts, |this, hosts, changed: &Changed, cx| {
-                if let News::List | News::Device | News::Connection = changed.news {
-                    this.is_old = true;
-                    cx.notify();
-                }
-                if let News::Automations | News::Device = changed.news {
-                    this.automations = automations::count(hosts.read(cx).iter());
-                    cx.notify();
-                }
-                if let News::Connection = changed.news {
-                    Self::look_again_later(cx);
-                }
-            }),
+            cx.subscribe_in(&hosts, window, Self::hear),
             cx.subscribe_in(
                 &search,
                 window,
@@ -260,8 +247,7 @@ impl List {
             must_reveal: false,
             chosen: 0,
             mentions: Mentions::default(),
-            asking: None,
-            is_pausing: false,
+            next_step: None,
             is_eager: false,
             hovered: None,
             menu: None,
@@ -269,6 +255,35 @@ impl List {
             scroll: UniformListScrollHandle::new(),
             _clock: clock,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// Something is different in a host.
+    fn hear(
+        &mut self,
+        hosts: &Entity<Hosts>,
+        changed: &Changed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let News::List | News::Device | News::Connection = changed.news {
+            self.is_old = true;
+            cx.notify();
+        }
+        if let News::Automations | News::Device = changed.news {
+            self.automations = automations::count(hosts.read(cx).iter());
+            cx.notify();
+        }
+        if let News::Connection = changed.news {
+            Self::look_again_later(cx);
+        }
+        if let News::Device | News::Connection = changed.news {
+            let is_known = hosts.read(cx).iter().any(|host| host.id == changed.host);
+            if !is_known {
+                self.mentions.forget(&changed.host);
+            }
+            // If there's somebody to ask who wasn't there before, that doesn't wait for another word.
+            self.ask(window, cx);
         }
     }
 
@@ -341,53 +356,39 @@ impl List {
         self.is_old = true;
     }
 
-    /// Asks the host what was said about that. If it's already at it, that comes later, because then it's about
-    /// what's in the field by then.
+    /// Asks all hosts what was said about that, unless they have said so already.
     fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mentions.question().is_none() || self.asking.is_some() && !self.is_pausing {
-            return;
-        }
-        let pause = self.mentions.pause();
-        self.is_pausing = !pause.is_zero();
-        let link = self.hosts.read(cx).here().link.clone();
-        self.asking = Some(cx.spawn_in(window, async move |this, cx| {
-            if !pause.is_zero() {
-                cx.background_executor().timer(pause).await;
-            }
-            let question = this.update(cx, |this, _| {
-                this.is_pausing = false;
-                this.mentions.question().map(str::to_owned)
-            });
-            let found = match question {
-                Ok(Some(text)) => {
-                    let asked = text.clone();
-                    let found = cx.background_spawn(async move { link.find_text(&asked).await });
-                    Some((text, found.await))
-                }
-                _ => None,
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.asking = None;
-                if let Some((text, found)) = found {
+        let now = Instant::now();
+        let step = self.mentions.step(self.hosts.read(cx).iter(), now);
+        for (host, text) in step.questions {
+            let link = self.hosts.read(cx).get(&host).link.clone();
+            let task = cx.spawn_in(window, async move |this, cx| {
+                let asked = text.clone();
+                let found = cx.background_spawn(async move { link.find_text(&asked, MOST).await });
+                let found = found.await;
+                let _ = this.update_in(cx, |this, window, cx| {
                     if let Err(problem) = &found {
                         tracing::info!("can't look through the conversations: {problem}");
                     }
-                    this.mentions.take(text, found.ok());
-                    this.is_old = true;
-                    cx.notify();
-                }
-                this.ask(window, cx);
-                if this.is_eager {
-                    this.open_chosen(window, cx);
-                }
+                    this.mentions.take(&host, &text, found, Instant::now());
+                    this.ask(window, cx);
+                });
             });
-        }));
-        // If it takes longer than that, the list says so.
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(mentions::PATIENCE).await;
-            let _ = this.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+            task.detach();
+        }
+        if step.has_news {
+            self.is_old = true;
+            cx.notify();
+        }
+        self.next_step = step.due.map(|due| {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(due - now).await;
+                let _ = this.update_in(cx, |this, window, cx| this.ask(window, cx));
+            })
+        });
+        if self.is_eager {
+            self.open_chosen(window, cx);
+        }
     }
 
     /// Shows all sessions again.
@@ -406,7 +407,7 @@ impl List {
         let is_outdated = self.mentions.is_outdated();
         let chosen = chosen.filter(|row| !is_outdated || !matches!(row, Row::Place(..)));
         // It counts as soon as there's something to open.
-        self.is_eager = chosen.is_none() && self.asking.is_some();
+        self.is_eager = chosen.is_none() && !self.mentions.is_known();
         match chosen {
             // Maybe it's the wrong one, and then the next one is only two keys away.
             Some(Row::Place(key, place)) => self.open_place(key, place, cx),
@@ -532,6 +533,8 @@ impl List {
         self.rows = arrange(hosts.entries(), &self.wish, &now);
         let find = |key: &SessionKey| hosts.entry(key);
         self.mentions.add_to(&mut self.rows, &self.wish, find);
+        let gaps = self.mentions.gaps(hosts.iter(), Instant::now());
+        self.rows.extend(gaps.into_iter().map(Row::Note));
         let shown = self.rows.iter().flat_map(Row::sessions);
         let shown = shown.filter(|key| find(key).is_some_and(|it| self.wish.shows(it)));
         self.wanted = shown.cloned().collect();
@@ -901,14 +904,7 @@ impl List {
                 self.said(index, key, place, cx).into_any_element()
             }
             Row::Said(head) => self.note(index, (*head).to_owned(), true, cx),
-            Row::Missing { rest, left } => {
-                let text = match left {
-                    0 => format!("{rest} more. Another word makes it fewer."),
-                    1 => "Still reading one conversation…".to_owned(),
-                    left => format!("Still reading {left} conversations…"),
-                };
-                self.note(index, text, false, cx)
-            }
+            Row::Note(text) => self.note(index, text.clone(), false, cx),
             Row::More { key, count } => {
                 let (key, text) = (key.clone(), format!("{count} more"));
                 self.line(cx)
@@ -953,18 +949,23 @@ impl List {
         lines.collect()
     }
 
-    /// A row that only says something.
+    /// A row that only says something. If it isn't above others, it can have two lines.
     fn note(&self, index: usize, text: String, is_head: bool, cx: &App) -> AnyElement {
+        let says = text.clone();
+        let words = div().min_w_0();
+        let words = match is_head {
+            true => words.truncate().font_weight(FontWeight::SEMIBOLD),
+            false => words.line_clamp(2).line_height(cx.space(SMALL_LINE)),
+        };
         self.line(cx)
             .id(("note", index))
             .test_support()
             .role(Role::Label)
-            .aria_label(text.clone())
-            .pt(cx.space(0.3))
+            .aria_label(says)
+            .when(is_head, |line| line.pt(cx.space(0.3)))
             .text_size(cx.smaller())
             .text_color(cx.quiet())
-            .when(is_head, |line| line.font_weight(FontWeight::SEMIBOLD))
-            .child(div().truncate().child(text))
+            .child(words.child(text))
             .into_any_element()
     }
 
@@ -974,7 +975,7 @@ impl List {
             key,
             name,
             is_open,
-            folder,
+            place: new,
             host,
             ..
         } = row
@@ -991,11 +992,17 @@ impl List {
             Some(place(host.place()?, cx).font_weight(FontWeight::NORMAL))
         });
         let hosts = self.hosts.read(cx);
-        let new = folder
-            .clone()
-            .filter(|(host, _)| hosts.get(host).can_change());
-        let new = new.map(|(host, folder)| {
-            let tooltip = format!("New session in {name}{}", hosts.get(&host).on());
+        let new = new.clone().filter(|(host, place)| {
+            let host = hosts.get(host);
+            host.can_change() && (*place != Workplace::Chat || host.has_chats() != Some(false))
+        });
+        let new = new.map(|(host, place)| {
+            let on = hosts.get(&host).on();
+            let tooltip = match place {
+                Workplace::Chat if host.is_here() => tip("New chat", &commands::NewChat),
+                Workplace::Chat => format!("New chat{on}").into(),
+                Workplace::Folder(_) => format!("New session in {name}{on}").into(),
+            };
             Button::new(("new-in", index))
                 .icon(Icon::New.in_button())
                 .xsmall()
@@ -1004,7 +1011,7 @@ impl List {
                 .tooltip(tooltip)
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
-                    cx.emit(Wanted::Start(host.clone(), Some(folder.clone())));
+                    cx.emit(Wanted::Start(host.clone(), Some(place.clone())));
                 }))
         });
         let head = self
@@ -1390,7 +1397,7 @@ impl List {
                 .truncate()
                 .font_weight(FontWeight::NORMAL)
                 .text_color(cx.quiet())
-                .child(entry.project.name.clone())
+                .child(entry.about().to_owned())
         });
         div()
             .flex_1()
@@ -1773,14 +1780,15 @@ impl List {
     }
 
     fn empty(&self, cx: &App) -> Option<Div> {
-        if !self.rows.is_empty() || !self.unsent.is_empty() {
+        let mut rows = self.rows.iter();
+        let has_sessions = rows.any(|row| !matches!(row, Row::Note(_)));
+        // Mostly, that's over in a moment. If not, the list says what it waits for.
+        let is_coming = !self.mentions.is_known();
+        if has_sessions || is_coming || !self.unsent.is_empty() {
             return None;
         }
         let is_known = self.hosts.read(cx).here().sessions.is_complete;
-        let text = if self.mentions.question().is_some() {
-            // Usually, that's over before anybody could read it.
-            self.mentions.is_slow().then_some("Looking…")?
-        } else if self.is_searching() {
+        let text = if self.is_searching() {
             "Nothing found."
         } else if self.wish.only.is_some() {
             "Nothing at the moment."

@@ -42,6 +42,8 @@ pub struct Memory {
     pub paths: Option<Paths>,
     /// The folders that the user trusts there. The host still has the last word.
     pub trusted: Vec<String>,
+    /// Whether a session can go without a folder there.
+    pub has_chats: bool,
     /// As the host has sent them.
     sessions: BTreeMap<Uri, Value>,
 }
@@ -67,7 +69,8 @@ impl Memory {
                 is_new
             }
             Update::About(about) => {
-                let is_new = self.trusted != about.trusted_folders;
+                let has_chats = std::mem::replace(&mut self.has_chats, about.has_chats);
+                let is_new = self.trusted != about.trusted_folders || has_chats != about.has_chats;
                 self.trusted.clone_from(&about.trusted_folders);
                 is_new
             }

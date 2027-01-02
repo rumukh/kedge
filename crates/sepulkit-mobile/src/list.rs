@@ -21,14 +21,23 @@ use sepulkit_desktop::{
     automations,
     host::Host,
     key::{HostId, SessionKey},
-    sessions::{self, Background, Entry, Family, Row, Shared, Wish, families, shared_starts},
+    mentions::{Mentions, Place},
+    sessions::{self, Background, CHAT, Entry, Family, Row, Shared, Wish, families, shared_starts},
     several::LEFT_OVER,
 };
+use sepulkit_link::extension::SaidBy;
+use sepulkit_text::find::excerpt;
 
 use crate::{
     desk::Desk,
-    message::{Below, InBackground, InRuns, List, Runs, Section, Session, State},
+    message::{
+        self, Below, InBackground, InRuns, List, Mention, Runs, Section, Session, Spot, State,
+    },
+    rows::Text,
 };
+
+/// How many letters of what somebody has said the list shows. On most phones, that's two or three lines.
+const EXCERPT: usize = 110;
 
 /// What the user wants to see.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +51,8 @@ pub struct Wanted {
     pub open_runs: Vec<String>,
     /// The sessions of which they want to see what's below them.
     pub open: HashSet<SessionKey>,
+    /// See [`Order::List`](message::Order::List).
+    pub full: Vec<String>,
 }
 
 impl Default for Wanted {
@@ -52,6 +63,7 @@ impl Default for Wanted {
             is_archive: false,
             open_runs: Vec::new(),
             open: HashSet::new(),
+            full: Vec::new(),
         }
     }
 }
@@ -96,7 +108,6 @@ impl From<sessions::State> for State {
 
 /// A row that's alone.
 fn show(entry: &Entry, host: &Host, desks: &[&Desk], now: Instant) -> Session {
-    let project = Some(&entry.project.name).filter(|name| !name.is_empty());
     Session {
         key: entry.key.clone(),
         title: entry.title.clone(),
@@ -106,7 +117,7 @@ fn show(entry: &Entry, host: &Host, desks: &[&Desk], now: Instant) -> Session {
         below: None,
         section: section(entry),
         state: entry.state.into(),
-        project: project.cloned(),
+        project: Some(entry.about().to_owned()),
         place: host.place().unwrap_or_default().to_owned(),
         is_there: host.is_there(now),
         activity: entry.activity.clone(),
@@ -353,7 +364,9 @@ fn show_unsent(desk: &Desk, host: &Host, is_forgotten: bool, now: Instant) -> Op
     if desk.is_empty() || desk.start.is_none() && !is_missing() {
         return None;
     }
-    let folder = desk.start.as_ref().and_then(|start| start.folder.as_ref());
+    let start = desk.start.as_ref();
+    let folder = start.and_then(|start| start.folder.as_ref());
+    let chat = start.filter(|start| start.is_chat).map(|_| CHAT.to_owned());
     Some(Session {
         key: desk.session.clone(),
         title: desk.line(),
@@ -366,7 +379,7 @@ fn show_unsent(desk: &Desk, host: &Host, is_forgotten: bool, now: Instant) -> Op
             true => State::Draft,
             false => State::Waits,
         },
-        project: folder.map(|folder| folder.name().to_owned()),
+        project: folder.map(|folder| folder.name().to_owned()).or(chat),
         place: host.place().unwrap_or_default().to_owned(),
         is_there: host.is_there(now),
         activity: None,
@@ -385,73 +398,160 @@ fn show_unsent(desk: &Desk, host: &Host, is_forgotten: bool, now: Instant) -> Op
 }
 
 /// Puts the sessions of all hosts into one list, with those that are only on this phone so far. The phone
-/// doesn't keep what's on the `forgotten` ones, see [`Host::is_forgotten`](crate::message::Host).
+/// doesn't keep what's on the `forgotten` ones, see [`Host::is_forgotten`](crate::message::Host). If the user
+/// looks for something, `mentions` knows what was said about that.
 pub fn arrange(
     hosts: &[Host],
     desks: &[&Desk],
     wanted: &Wanted,
+    mentions: &Mentions,
     forgotten: &[&HostId],
     now: Instant,
 ) -> List {
     let is_searching = !wanted.search.trim().is_empty();
-    let mut sessions: Vec<Session> = if is_searching {
-        let found = find(hosts, &wanted.search).into_iter();
-        let found = found.filter_map(|key| {
-            let host = hosts.iter().find(|host| host.id == key.host)?;
-            Some(show(host.sessions.get(&key.session)?, host, desks, now))
-        });
-        found.collect()
-    } else {
-        let is_wanted = |entry: &Entry| match wanted.is_archive {
-            true => entry.is_archived,
-            false => !entry.is_archived || entry.is_busy(),
-        };
-        let all = hosts.iter().flat_map(|host| lines(host, is_wanted, desks));
-        let all = all.map(|line| (line.place(desks), line));
-        let mut all: Vec<_> = all.collect();
-        all.sort_by_cached_key(|((part, at), line)| {
-            (*part, Reverse(*at), Reverse(line.first().key.clone()))
-        });
-        let new = desks.iter().filter(|_| !wanted.is_archive);
-        let new = new.filter_map(|desk| {
-            let host = hosts.iter().find(|host| host.id == desk.session.host)?;
-            show_unsent(desk, host, forgotten.contains(&&host.id), now)
-        });
-        let shown = all.iter();
-        let shown = shown.flat_map(|((part, _), line)| line.show(*part, wanted, desks, now));
-        new.chain(shown).collect()
+    let mut list = match is_searching {
+        true => search(hosts, desks, wanted, mentions, now),
+        false => List {
+            sessions: browse(hosts, desks, wanted, forgotten, now),
+            ..List::default()
+        },
     };
     let urgent = match is_searching {
         true => 0,
-        false => sessions.partition_point(|it| it.section != Section::Rest),
+        false => {
+            let sessions = &list.sessions;
+            sessions.partition_point(|it| it.section != Section::Rest)
+        }
     };
-    let more = sessions.len().saturating_sub(urgent + wanted.most);
-    sessions.truncate(urgent + wanted.most);
+    list.more += list.sessions.len().saturating_sub(urgent + wanted.most);
+    list.sessions.truncate(urgent + wanted.most);
     let all = hosts.iter().flat_map(|host| host.sessions.iter());
     List {
-        sessions,
-        more,
         archived: all.filter(|entry| entry.is_archived).count(),
         // From a device that isn't there, nothing comes at the moment.
         is_coming: hosts
             .iter()
             .any(|host| !host.sessions.is_complete && host.is_there(now)),
+        ..list
     }
 }
 
-/// The sessions with all of these words, the latest first. The desktop app decides that.
-fn find(hosts: &[Host], search: &str) -> Vec<SessionKey> {
+/// What's there while the user doesn't look for anything.
+fn browse(
+    hosts: &[Host],
+    desks: &[&Desk],
+    wanted: &Wanted,
+    forgotten: &[&HostId],
+    now: Instant,
+) -> Vec<Session> {
+    let is_wanted = |entry: &Entry| match wanted.is_archive {
+        true => entry.is_archived,
+        false => !entry.is_archived || entry.is_busy(),
+    };
+    let all = hosts.iter().flat_map(|host| lines(host, is_wanted, desks));
+    let all = all.map(|line| (line.place(desks), line));
+    let mut all: Vec<_> = all.collect();
+    all.sort_by_cached_key(|((part, at), line)| {
+        (*part, Reverse(*at), Reverse(line.first().key.clone()))
+    });
+    let new = desks.iter().filter(|_| !wanted.is_archive);
+    let new = new.filter_map(|desk| {
+        let host = hosts.iter().find(|host| host.id == desk.session.host)?;
+        show_unsent(desk, host, forgotten.contains(&&host.id), now)
+    });
+    let shown = all.iter();
+    let shown = shown.flat_map(|((part, _), line)| line.show(*part, wanted, desks, now));
+    new.chain(shown).collect()
+}
+
+/// The sessions with all of these words in their title, the latest first, and then those in which somebody has
+/// said them. The desktop app decides that.
+fn search(
+    hosts: &[Host],
+    desks: &[&Desk],
+    wanted: &Wanted,
+    mentions: &Mentions,
+    now: Instant,
+) -> List {
     let wish = Wish {
-        search: search.to_owned(),
+        search: wanted.search.clone(),
+        full: wanted.full.iter().cloned().collect(),
         ..Wish::default()
     };
+    let find = |key: &SessionKey| {
+        let host = hosts.iter().find(|host| host.id == key.host)?;
+        Some((host.sessions.get(&key.session)?, host))
+    };
     let entries = hosts.iter().flat_map(|host| host.sessions.iter());
-    let rows = sessions::arrange(entries, &wish, &Zoned::now()).into_iter();
-    let keys = rows.filter_map(|row| match row {
-        Row::Session(member) | Row::Run(member) => Some(member.key),
-        _ => None,
-    });
-    keys.collect()
+    let mut rows = sessions::arrange(entries, &wish, &Zoned::now());
+    mentions.add_to(&mut rows, &wish, |key| Some(find(key)?.0));
+    let mut list = List {
+        is_looking: !mentions.is_known(),
+        ..List::default()
+    };
+    for row in rows {
+        let last = list.mentions.last_mut();
+        match (row, last) {
+            (Row::Session(member) | Row::Run(member), _) => {
+                let found = find(&member.key);
+                let found = found.map(|(entry, host)| show(entry, host, desks, now));
+                list.sessions.extend(found);
+            }
+            (Row::Said(title), _) => list.mentions.push(message::Mentions {
+                title: title.into(),
+                ..message::Mentions::default()
+            }),
+            (Row::Place(key, place), Some(last)) => {
+                let found = find(&key);
+                let found = found
+                    .and_then(|(entry, host)| show_mention(entry, host, &place, mentions, now));
+                last.all.extend(found);
+            }
+            (Row::More { key, count }, Some(last)) => (last.key, last.more) = (key, count),
+            (Row::More { count, .. }, None) => list.more = count,
+            (Row::Note(text), _) => list.gaps.push(text),
+            _ => {}
+        }
+    }
+    list.gaps.extend(mentions.gaps(hosts.iter(), now));
+    list
+}
+
+fn show_mention(
+    entry: &Entry,
+    host: &Host,
+    place: &Place,
+    mentions: &Mentions,
+    now: Instant,
+) -> Option<Mention> {
+    // The part of the list says whether it's from the user.
+    let label = match (place.by, place.is_from_sub_agent) {
+        (SaidBy::User | SaidBy::Agent, false) | (SaidBy::User, true) => "",
+        (SaidBy::Other, false) => "Prompt: ",
+        (SaidBy::Other | SaidBy::Agent, true) => "Sub-agent: ",
+    };
+    let shown = excerpt(&place.text, mentions.words()?, EXCERPT);
+    let hits = shown.hits.iter();
+    let hits: Vec<_> = hits
+        .map(|hit| hit.start + label.len()..hit.end + label.len())
+        .collect();
+    Some(Mention {
+        session: entry.key.clone(),
+        title: entry.title.clone(),
+        project: Some(entry.about().to_owned()),
+        place: host.place().unwrap_or_default().to_owned(),
+        is_there: host.is_there(now),
+        is_archived: entry.is_archived,
+        at: place.at.as_millisecond(),
+        is_own: place.by == SaidBy::User,
+        text: Text::with_hits(format!("{label}{}", shown.text), &hits),
+        spot: Spot {
+            chat: Some(place.chat.clone()).filter(|chat| *chat != entry.key.chat()),
+            turn: place.turn.clone(),
+            part: place.part.clone(),
+            words: mentions.text()?.to_owned(),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -512,7 +612,14 @@ mod tests {
     /// rows of single runs begin with a line. Those below another one begin with dots. That one has `>2` if they're
     /// closed, and otherwise `v2`, with what the user needs most in there.
     fn rows(hosts: &[Host], wanted: &Wanted) -> Vec<String> {
-        let list = arrange(hosts, &[], wanted, &[], Instant::now());
+        let list = arrange(
+            hosts,
+            &[],
+            wanted,
+            &Mentions::default(),
+            &[],
+            Instant::now(),
+        );
         let rows = list.sessions.iter().map(|it| {
             let id = |uri: &str| uri.trim_start_matches("ahp-session:/").to_owned();
             let level = ". ".repeat(it.level);
@@ -543,15 +650,15 @@ mod tests {
         let mut host = host(
             HostId::here(),
             vec![
-                run("a1", IDLE | READ, 1, "a"),
-                run("a2", FAILED, 2, "a"),
-                run("a3", IDLE, 3, "a"),
+                run("a1", IDLE | READ, 1, "nightly"),
+                run("a2", FAILED, 2, "nightly"),
+                run("a3", IDLE, 3, "nightly"),
                 session("mine", IDLE, 4),
-                run("a5", IDLE, 5, "a"),
+                run("a5", IDLE, 5, "nightly"),
                 run("b", IDLE, 6, "b"),
-                run("a7", WORKS, 7, "a"),
-                run("a8", ASKS, 8, "a"),
-                run("a9", IDLE | READ | ARCHIVED, 9, "a"),
+                run("a7", WORKS, 7, "nightly"),
+                run("a8", ASKS, 8, "nightly"),
+                run("a9", IDLE | READ | ARCHIVED, 9, "nightly"),
             ],
         );
         let all = Wanted::default();
@@ -582,7 +689,7 @@ mod tests {
 
         // Whoever looks for something wants to find each of them.
         let search = Wanted {
-            search: "a".into(),
+            search: "nightly".into(),
             ..Wanted::default()
         };
         assert_eq!(
@@ -604,7 +711,14 @@ mod tests {
         let mut hosts = [runs(HostId::here()), runs(HostId::nobody())];
         let closed = "NeedsYou a1 (a3 a2 a1; 2 new)";
         assert_eq!(rows(&hosts, &Wanted::default()), [closed, closed]);
-        let list = arrange(&hosts, &[], &Wanted::default(), &[], Instant::now());
+        let list = arrange(
+            &hosts,
+            &[],
+            &Wanted::default(),
+            &Mentions::default(),
+            &[],
+            Instant::now(),
+        );
         let open = Wanted {
             open_runs: vec![list.sessions[0].runs.clone().unwrap().key],
             ..Wanted::default()
@@ -623,7 +737,7 @@ mod tests {
         let few = Wanted { most: 3, ..open };
         let closed = "Rest a3 (a3 a2 a1; 0 new)";
         assert_eq!(rows(&hosts, &few), [closed, "- . Rest a3", "- . Rest a2"]);
-        let list = arrange(&hosts, &[], &few, &[], Instant::now());
+        let list = arrange(&hosts, &[], &few, &Mentions::default(), &[], Instant::now());
         assert_eq!(list.more, 2);
     }
 
@@ -674,7 +788,14 @@ mod tests {
             open_runs: vec![format!("{} ahp-automation:/a", HostId::here().name())],
             ..Wanted::default()
         };
-        let list = arrange(&[host], &[], &open, &[], Instant::now());
+        let list = arrange(
+            &[host],
+            &[],
+            &open,
+            &Mentions::default(),
+            &[],
+            Instant::now(),
+        );
         let said = list.sessions.iter().map(|it| {
             let result = it.result.as_deref().unwrap_or_default();
             (&*it.title, result, it.in_runs, it.background)
@@ -751,7 +872,14 @@ mod tests {
         let wanted = Wanted::default();
         let row = "New bell (drum bell; 1 new)";
         assert_eq!(rows(&hosts, &wanted), ["Working horn from gone", row]);
-        let list = arrange(&hosts, &[], &wanted, &[], Instant::now());
+        let list = arrange(
+            &hosts,
+            &[],
+            &wanted,
+            &Mentions::default(),
+            &[],
+            Instant::now(),
+        );
         let runs = list.sessions[1].runs.clone().unwrap();
         assert_eq!(list.sessions[1].title, "Left over from deleted sessions");
         assert!(runs.are_left_over);
@@ -761,7 +889,14 @@ mod tests {
             ..Wanted::default()
         };
         let each = [". New drum from gone", ". New bell from gone >1"];
-        let list = arrange(&hosts, &[], &open, &[], Instant::now());
+        let list = arrange(
+            &hosts,
+            &[],
+            &open,
+            &Mentions::default(),
+            &[],
+            Instant::now(),
+        );
         assert_eq!(rows(&hosts, &open)[2..], each);
         let short: Vec<_> = list.sessions[2..]
             .iter()

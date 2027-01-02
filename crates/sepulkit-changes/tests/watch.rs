@@ -172,6 +172,7 @@ impl Session<'_> {
             id,
             at: SystemTime::now().into(),
             folder: self.place.folder.clone(),
+            is_chat: false,
             goes_on,
         }
     }
@@ -365,6 +366,24 @@ fn without_git_it_says_what_it_knows() {
         )
     );
     assert!(list.contains("This folder has no Git"), "{list}");
+
+    // In a chat, nobody expects any of that.
+    let in_a_chat = |file: &str, command: Option<&str>| {
+        let turn = PromptId::new();
+        session.watcher.turn_begins(Turn {
+            is_chat: true,
+            ..session.as_turn(turn, false)
+        });
+        session.think();
+        session.write(file, "Once\n");
+        command.map(|it| session.shell(it));
+        session.finish(turn)
+    };
+    let (_, line, list) = in_a_chat("poem.txt", None);
+    assert_eq!(line, "1 file edited +1 −0");
+    assert!(!list.contains("Git"), "{list}");
+    let (_, line, _) = in_a_chat("song.txt", Some(CHECK));
+    assert_eq!(line, format!("1 file edited +1 −0 · then `{CHECK}` passed"));
 
     // From then on, it sees everything.
     let turn = session.turn(false);

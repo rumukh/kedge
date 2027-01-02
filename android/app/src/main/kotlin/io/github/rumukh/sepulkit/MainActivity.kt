@@ -12,13 +12,15 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
 import io.github.rumukh.sepulkit.ui.LocalGate
 import io.github.rumukh.sepulkit.ui.Main
+import io.github.rumukh.sepulkit.ui.Screen
 import io.github.rumukh.sepulkit.ui.Theme
 
 class MainActivity : ComponentActivity() {
     /** The user has tapped on a notification, so they want to see this. */
-    private var wanted: SessionKey? by mutableStateOf(null)
+    private var wanted: Screen? by mutableStateOf(null)
 
     /** They've shared this from another app. */
     private var shared: Shared? by mutableStateOf(null)
@@ -65,13 +67,44 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun take(intent: Intent) {
-        wanted = sessionOf(intent)
+        val session = sessionOf(intent)
+        wanted =
+            when {
+                session != null -> Screen.Conversation(session)
+                intent.action == Notices.ALL -> Screen.Sessions
+                else -> null
+            }
         shared = sharedIn(intent)
+        // What's still on the screen from the last time is gone in a moment, so they don't see it.
+        if (wanted != null || shared != null) order(Order.At(emptyList(), session))
     }
+
+    private fun order(order: Order) = (application as App).core.order(order)
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         lock.isCovered = event.flags and COVERED != 0
         return super.dispatchTouchEvent(event)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // It can still have that from before.
+        if (hasWindowFocus()) order(Order.Front(true))
+    }
+
+    /**
+     * If another app ends while the phone is locked, Android can start and resume this one for a moment. But its
+     * window only gets the focus if somebody sees it.
+     */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && lifecycle.currentState == Lifecycle.State.RESUMED) order(Order.Front(true))
+    }
+
+    /** This comes at once when they leave. Until [onStop], it can take seconds. */
+    override fun onPause() {
+        super.onPause()
+        order(Order.Front(false))
     }
 
     override fun onStop() {
@@ -84,7 +117,7 @@ class MainActivity : ComponentActivity() {
         val now = SystemClock.uptimeMillis()
         if (now - touched > OFTEN) {
             touched = now
-            (application as App).core.order(Order.Touched)
+            order(Order.Touched)
         }
     }
 

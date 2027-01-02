@@ -13,6 +13,8 @@ actions!(
     sepulkit,
     [
         NewSession,
+        /// One without a project.
+        NewChat,
         NewSessionThere,
         FindSession,
         /// In the conversation.
@@ -35,6 +37,8 @@ actions!(
         MarkUnread,
         CopyId,
         OpenFolder,
+        /// The agent works somewhere else from then on.
+        MoveSession,
         ChooseModel,
         AddFiles,
         /// The opposite of what Enter does. That's mostly later.
@@ -170,6 +174,7 @@ macro_rules! commands {
 pub const COMMANDS: &[Command] = commands! {
     "Sessions": [
         "New session" NewSession ["ctrl-n"],
+        "New chat, without a folder" ["question ask talk project"] NewChat ["ctrl-t"],
         "New session on another device" NewSessionThere ["ctrl-shift-n"],
         "Find a session" FindSession ["ctrl-k"],
         "Go to the next one that needs you" NextUrgent ["f8"],
@@ -201,6 +206,7 @@ pub const COMMANDS: &[Command] = commands! {
         "Archive, or take back from there" Archive ["ctrl-shift-a"],
         "Mark as new" MarkUnread ["ctrl-shift-u"],
         "Open the folder" OpenFolder [],
+        "Work in another folder" ["move project chat change"] MoveSession [],
         "Copy the ID" CopyId [],
         "Delete" Delete [],
     ],

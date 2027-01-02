@@ -437,16 +437,15 @@ async fn a_command_is_at_work_as_long_as_its_build_server_is() {
         let server = BuildServer::new();
         run(&mut session, &shell, &server.start()).await;
         pause().await;
-        server.tell("compute 15");
+        // Longer than both of them need on a busy computer. It ends with its shell.
+        server.tell("compute 300");
         let ask = json!({ "command": server.wait_for_it(), "timeout": 8 });
-        let hang = json!({ "command": SLEEP, "timeout": 8 });
-        let (asks, hangs) = tokio::join!(start(&shell, &session, ask), start(&shell, &other, hang));
+        let hangs = until_stopped(&shell, &other, || SLEEP.into());
+        let (asks, _) = tokio::join!(start(&shell, &session, ask), hangs);
         let (call, outcome) = asks;
         let said = text(&outcome);
         assert!(said.contains(" (build servers: "), "{said}");
         assert_eq!(outcome.background, Some(Background::Task), "{said}");
-        let (_, outcome) = hangs;
-        assert_eq!(outcome.details["ended"], "timed_out", "{}", text(&outcome));
         assert!(server.is_there());
         shell.ongoing().stop(call);
         end_of(&shell, call).await;

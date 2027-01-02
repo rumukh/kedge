@@ -1,11 +1,16 @@
 package io.github.rumukh.sepulkit
 
 import android.app.Application
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.longClick
@@ -15,7 +20,10 @@ import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import io.github.rumukh.sepulkit.ui.SessionsScreen
@@ -64,6 +72,50 @@ class SessionsTest {
         compose.runOnIdle { assertEquals(emptyList<String>(), openRuns()) }
     }
 
+    /** The phone has to ring for everything else. */
+    @Test
+    fun `somebody has only seen what the rows on the screen say`() {
+        val example = phone.sessions!!.sessions.last().copy(runs = null, below = null)
+        fun row(name: String, state: State, section: Section) =
+            example.copy(key = example.key.copy(session = name), state = state, section = section)
+        val asks = row("asks", State.Asks, Section.NeedsYou)
+        val works = row("works", State.Works, Section.Working)
+        val quiet = List(40) { row("quiet $it", State.Quiet, Section.Rest) }
+        // One of those below it is new, and the other one has a row of its own at the top.
+        val above = row("above", State.Quiet, Section.Rest).copy(below = Below(listOf("new", "asks"), State.New))
+        phone.take(Show.List(Sessions(listOf(asks, works) + quiet + above)))
+        var seen = emptyList<SessionKey>()
+        var toTop by mutableStateOf(false)
+        compose.setContent {
+            Theme {
+                SessionsScreen(
+                    phone,
+                    {},
+                    {},
+                    {},
+                    {},
+                    {},
+                    see = { seen = it },
+                    toTop = toTop,
+                    isAtTop = { toTop = false },
+                )
+            }
+        }
+        val check = { expected: String ->
+            compose.mainClock.advanceTimeBy(1_000)
+            compose.runOnIdle { assertEquals(listOf(expected), seen.map { it.session }) }
+        }
+        check("asks")
+        compose.onNode(hasScrollToIndexAction()).performScrollToIndex(45)
+        check("new")
+        compose.onNode(hasScrollToIndexAction()).performScrollToIndex(0)
+        compose.onNode(hasSetTextAction()).performTextInput("quiet")
+        // They come from a notification.
+        compose.runOnIdle { toTop = true }
+        check("asks")
+        assertEquals("", orders.filterIsInstance<Order.List>().last().search)
+    }
+
     @Test
     fun `all runs can be read or put away at once`() {
         show()
@@ -96,6 +148,41 @@ class SessionsTest {
         phone.words.single().act()
         val archived = orders.filterIsInstance<Order.Archive>().map { it.session.session to it.isArchived }
         assertEquals(listOf(all[0] to true, all[1] to true, all[1] to false), archived)
+    }
+
+    @Test
+    fun `what was said leads to its place, and there can be more of it`() {
+        phone.take(Show.List(found()))
+        show()
+        val last = { orders.filterIsInstance<Order.List>().last() }
+        compose.onNode(hasSetTextAction()).performTextInput("cache")
+        compose.runOnIdle { assertEquals("cache" to emptyList<String>(), last().run { search to full }) }
+        compose.onNodeWithText("7 more").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(listOf("answers"), last().full) }
+        val mention = found().mentions[1].all.first()
+        compose.onNodeWithText(mention.title).performScrollTo().performClick()
+        val (place, other) = orders.filterIsInstance<Order.GoTo>().single()
+        assertEquals(Triple(mention.session, mention.spot, mention.session), Triple(place, other, opened.single()))
+        // These are other words, so it starts again. And without any, it's the usual list.
+        compose.onNode(hasSetTextAction()).performScrollTo().performTextInput("s")
+        compose.runOnIdle { assertEquals("caches" to emptyList<String>(), last().run { search to full }) }
+        compose.onNodeWithContentDescription("Clear").performClick()
+        compose.runOnIdle { assertEquals("", last().search) }
+    }
+
+    /** Whoever looks for something may want to tidy up what comes. */
+    @Test
+    fun `where something was said, its session can be selected`() {
+        phone.take(Show.List(found()))
+        show()
+        hold("Why the cache is slow")
+        tapOn("Select")
+        tapOn("Update the dependencies")
+        compose.onNodeWithText("2 selected").assertExists()
+        compose.onNodeWithContentDescription("Archive").performClick()
+        val all = listOf(found().sessions.first { it.title == "Why the cache is slow" }.key, session("said-1"))
+        compose.runOnIdle { assertEquals(Order.Ask(Fate.Archive, all), orders.last()) }
+        assertEquals(emptyList<SessionKey>(), opened)
     }
 
     /** They're about to tap on one of the others. */

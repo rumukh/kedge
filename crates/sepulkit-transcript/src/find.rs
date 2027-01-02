@@ -81,6 +81,21 @@ pub(crate) fn texts(content: &Content) -> Vec<(usize, &Rich)> {
     }
 }
 
+/// About how much of a row is above a place in its text, from 0 to 1.
+pub(crate) fn share_above(content: &Content, at: usize) -> f32 {
+    let share = |part: usize, all: usize| part as f32 / all.max(1) as f32;
+    // Lines of code usually have the same height.
+    if let [(_, text)] = &select::texts(content)[..] {
+        let ends = |text: &str| text.bytes().filter(|byte| *byte == b'\n').count();
+        let text = text.text();
+        let all = ends(text);
+        if all > 0 {
+            return share(ends(text.get(..at).unwrap_or(text)), all + 1);
+        }
+    }
+    share(at, select::length(content)).min(1.0)
+}
+
 /// A place where something was found, in the text of a row. The row may only be there when what it's in
 /// is open, see [`Document::uncover`](crate::document::Document::uncover).
 #[derive(Clone, Debug, PartialEq, Eq)]

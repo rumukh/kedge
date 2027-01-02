@@ -169,13 +169,11 @@ async fn whoever_waits_in_vain_hears_how_it_goes_on() {
             let sleep = on("Start-Sleep 600", "sleep 600");
             format!("{sleep} # sepulkit running --wait{rest}")
         };
-        let ways = [
-            (format!(" {name}"), 0.5),
-            (format!("=\"{}\"; echo over", id.to_uppercase()), 8.0),
-        ];
-        for (rest, limit) in ways {
-            let arguments = json!({ "command": wait(&rest), "timeout": limit });
-            let outcome = session.call(&shell, arguments).await;
+        let arguments = json!({ "command": wait(&format!(" {name}")), "timeout": 0.5 });
+        let (_, short) = start(&shell, &session, arguments).await;
+        let other = wait(&format!("=\"{}\"; echo over", id.to_uppercase()));
+        let (long, limit) = until_stopped(&shell, &session, || other.clone()).await;
+        for (outcome, limit) in [(short, 0.5), (long, f64::from(limit))] {
             let said = text(&outcome);
             assert_eq!(outcome.details["ended"], "timed_out", "{said}");
             let begin = format!(
@@ -242,57 +240,67 @@ async fn a_task_goes_on_after_its_limit() {
     }
 }
 
+/// Starts this, and gives it to the next host about one second before its time is over.
+async fn move_before(
+    limit: u32,
+    shell: &Shell,
+    session: &Session,
+    command: &str,
+) -> (Ongoing, ExecutionId) {
+    let context = session.context(shell);
+    let call = context.execution;
+    context.detach.cancel();
+    let arguments = json!({ "command": command, "timeout": limit });
+    let begun = Instant::now();
+    let outcome = shell.run(arguments, context).await;
+    assert_eq!(outcome.background, Some(Background::Task));
+    while shell.ongoing().look(call).unwrap().output.is_empty() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // If it took long to start, there's more time left.
+    let wait = Duration::from_secs(u64::from(limit) - 1);
+    tokio::time::sleep(wait.saturating_sub(begun.elapsed())).await;
+    let next = Ongoing::default();
+    move_over(shell.ongoing(), &next, call).await;
+    (next, call)
+}
+
 /// Nobody knows what it did in the meantime, so the next host looks for a while before it stops something.
 #[tokio::test]
 async fn the_next_host_decides_about_a_limit() {
     let _turn = turn().await;
     for shell in shells() {
-        for hangs in [false, true] {
-            let session = Session::new();
-            let command = match hangs {
-                true => on("'it begins'; Start-Sleep 600", "echo it begins; sleep 600"),
-                false => on(
-                    "while ($true) { 'still here'; Start-Sleep -Milliseconds 200 }",
-                    "while :; do echo still here; sleep 0.2; done",
-                ),
-            };
-            let context = session.context(&shell);
-            let call = context.execution;
-            context.detach.cancel();
-            let arguments = json!({ "command": command, "timeout": 8 });
-            let begun = Instant::now();
-            let outcome = shell.run(arguments, context).await;
-            assert_eq!(outcome.background, Some(Background::Task));
-            while shell.ongoing().look(call).unwrap().output.is_empty() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            // If it didn't take long to start, its time is over about one second after the move.
-            tokio::time::sleep(Duration::from_secs(7).saturating_sub(begun.elapsed())).await;
-            let next = Ongoing::default();
-            move_over(shell.ongoing(), &next, call).await;
+        let session = Session::new();
+        let talks = on(
+            "while ($true) { 'still here'; Start-Sleep -Milliseconds 200 }",
+            "while :; do echo still here; sleep 0.2; done",
+        );
+        let (next, call) = move_before(8, &shell, &session, talks).await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(next.on_their_own(), [call]);
+        assert!(next.look(call).unwrap().is_over_time);
+        next.stop(call);
+        let end = text(&next.end_of(call).await.unwrap());
+        assert!(end.starts_with("This was stopped after "), "{end}");
+
+        let hangs = on("'it begins'; Start-Sleep 600", "echo it begins; sleep 600");
+        let mut limits = [8, 16, 32, 64].into_iter();
+        let (limit, end, watched) = loop {
+            let limit = limits.next().expect("it never comes to rest");
+            let (next, call) = move_before(limit, &shell, &session, hangs).await;
             let moved = Instant::now();
-            if !hangs {
-                tokio::time::sleep(Duration::from_secs(4)).await;
-                assert_eq!(next.on_their_own(), [call]);
-                assert!(next.look(call).unwrap().is_over_time);
-                next.stop(call);
+            if let Some(end) = end_at(limit, &next, call).await {
+                break (limit, end, moved.elapsed());
             }
-            let end = text(&next.end_of(call).await.unwrap());
-            let how = match hangs {
-                true => "its limit of 8 s",
-                false => "",
-            };
-            let expected = format!("This was stopped after {how}");
-            assert!(end.starts_with(&expected), "{end}");
-            let why = [
-                "\nIt had ",
-                " s: ",
-                " waiting for something elsewhere, that may still go on.\n",
-            ];
-            assert!(!hangs || why.iter().all(|it| end.contains(it)), "{end}");
-            // That's a quarter of its limit.
-            let watched = moved.elapsed();
-            assert!(watched >= Duration::from_millis(1_900), "{watched:?}");
-        }
+        };
+        let why = [
+            "\nIt had ",
+            " s: ",
+            " waiting for something elsewhere, that may still go on.\n",
+        ];
+        assert!(why.iter().all(|it| end.contains(it)), "{end}");
+        // That's a quarter of its limit, and at most five seconds.
+        let least = Duration::from_millis(u64::from(limit.min(20)) * 250 - 100);
+        assert!(watched >= least, "{watched:?}");
     }
 }

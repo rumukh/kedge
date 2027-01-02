@@ -12,7 +12,7 @@ use std::{
 use ahp_types::{
     actions::{SessionIsReadChangedAction, StateAction},
     commands::ListSessionsResult,
-    common::ROOT_RESOURCE_URI,
+    common::{ROOT_RESOURCE_URI, Uri},
     errors::ahp_error_codes::{CONFLICT, NOT_FOUND, SESSION_ALREADY_EXISTS, SESSION_NOT_FOUND},
     state::{ChatState, SessionModelInfo, SessionState, SessionSummary, ToolInput, Turn},
 };
@@ -20,8 +20,8 @@ use sepulkit_link::{
     client::{Client, Event, Failure, HostProgram, NOT_WELCOME, Options, Patience, Target},
     devices::{DEVICES, DevicesState},
     extension::{
-        self, Dispatched, FromAgent, HOST, HostState, ListExtra, NewSession, STOP_HOST, StopHost,
-        Welcome,
+        self, DeleteSession, Dispatched, FromAgent, HOST, HostState, ListExtra, NewSession,
+        STOP_HOST, StopHost, Welcome,
     },
     extensions::{Confirmation, confirmation},
     files,
@@ -183,11 +183,7 @@ impl Link {
         let place = Place::from_env().map_err(|error| error.to_string())?;
         if let Some(name) = on {
             let device = Known::new(&place.folder).find(name)?;
-            let way = Way {
-                folder: place.folder,
-                device: device.id(),
-            };
-            return Self::connect_to(Target::There(way), Some(device)).await;
+            return Self::connect_there(place, device).await;
         }
         let own = own_folder().map_err(|error| error.to_string())?;
         let host = host_program(&place, &own);
@@ -196,6 +192,14 @@ impl Link {
 
     pub async fn connect_here(place: Place, host: Option<HostProgram>) -> Result<Self> {
         Self::connect_to(Target::Here { place, host }, None).await
+    }
+
+    pub async fn connect_there(place: Place, device: Device) -> Result<Self> {
+        let way = Way {
+            folder: place.folder,
+            device: device.id(),
+        };
+        Self::connect_to(Target::There(way), Some(device)).await
     }
 
     async fn connect_to(to: Target, there: Option<Device>) -> Result<Self> {
@@ -632,10 +636,13 @@ impl Link {
     pub async fn create(
         &mut self,
         talk: &Talk,
-        folder: &str,
+        folder: Option<&str>,
         from: Option<FromAgent>,
     ) -> Result<bool> {
-        let mut params = json!({ "channel": talk.session, "workingDirectories": [folder] });
+        let mut params = json!({ "channel": talk.session });
+        if let Some(folder) = folder {
+            params["workingDirectories"] = json!([folder]);
+        }
         if from.is_some() {
             params["_meta"] = json!(extension::to_meta(&NewSession { from }));
         }
@@ -648,8 +655,12 @@ impl Link {
         }
     }
 
-    pub async fn delete(&mut self, talk: &Talk) -> Result<()> {
-        let params = json!({ "channel": talk.session });
+    /// `with_folders` are the ones of chats that go along with everything in them, because the user knows that.
+    pub async fn delete(&mut self, talk: &Talk, with_folders: &[Uri]) -> Result<()> {
+        let extra = DeleteSession {
+            with_folders: with_folders.to_vec(),
+        };
+        let params = json!({ "channel": talk.session, "_meta": extension::to_meta(&extra) });
         let client = self.client.clone();
         match self.hear(client.request("disposeSession", params)).await? {
             // It was there a moment ago. The connection may have broken after it was deleted.

@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use sepulkit_core::{agent::Limits, model::ModelErrorKind};
 use sepulkit_instructions::UserFolders;
 use sepulkit_link::{
-    place::{CHANGES, DATA, Own, PROGRAMS, Place},
+    place::{CHANGES, CHATS, DATA, Own, PROGRAMS, Place},
     web::{Found, FoundPage},
 };
 use sepulkit_models::{
@@ -88,10 +88,10 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     })
 }
 
-/// Everything in the folder, except the logs and `scratch`, where agents may write.
+/// Everything in the folder, except the logs and where agents may write.
 fn own_files(folder: &Path) -> Vec<PathBuf> {
     let all = PROGRAMS.iter().chain(&DATA);
-    let all = all.filter(|own| !matches!(own, Own::Folder("logs" | "scratch")));
+    let all = all.filter(|own| !matches!(own, Own::Folder("logs" | "scratch" | CHATS)));
     all.flat_map(Own::names)
         .map(|name| folder.join(name))
         .collect()

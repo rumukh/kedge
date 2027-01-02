@@ -494,6 +494,7 @@ pub fn play(part: &str) {
         finding::PANEL_PART => finding::play_beside_a_panel(),
         mentions::PART => mentions::play(),
         mentions::COPILOT_PART => mentions::play_with_copilot(),
+        mentions::SERVER_PART => mentions::play_with_server(),
         #[cfg(windows)]
         "measure" => speed::play_measure(),
         #[cfg(windows)]

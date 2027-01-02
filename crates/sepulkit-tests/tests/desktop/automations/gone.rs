@@ -216,8 +216,14 @@ async fn lose_its_folder(app: &mut Driver) {
     app.picture("no-folder");
     app.click(new);
     until_chooses(app, true).await;
-    // The first one is the folder around the one that's gone.
-    app.until_there(("found", 0_usize)).await;
+    // The first one is the folder around the one that's gone. The page behind that has a row as well.
+    app.until_drawn(
+        |window, _| match window.find_all(("found", 0_usize)).len() {
+            2 => Ok(()),
+            lists => Err(format!("{lists} lists with something in them")),
+        },
+    )
+    .await;
     app.picture("choose");
     app.press("enter");
     until_goes_on(app, "Daily").await;

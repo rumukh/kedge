@@ -663,7 +663,14 @@ impl Actor {
                 self.stop(work, Trouble::Stopped);
                 Ok(())
             }
-            Report::Answered { wish, work, answer } => self.answer(wish, work, answer).await,
+            Report::Answered { wish, work, answer } => {
+                let is_cancelled = |work: &Work| work.cancel.is_cancelled();
+                if self.works.get(&work).is_some_and(is_cancelled) {
+                    // What it wants has heard of that first. Its code would take it for an error.
+                    self.stop(work, Trouble::Stopped);
+                }
+                self.answer(wish, work, answer).await
+            }
             Report::AboutProgram { wish, work, want } => self.about_program(wish, work, want).await,
             Report::Program(program) => self.look_at_program(program).await,
             Report::Prompted { work: id, sent } => {

@@ -5,6 +5,28 @@
       "isVisible": true
     },
     {
+      "do": "front",
+      "isInFront": true
+    },
+    {
+      "do": "at",
+      "rows": [
+        {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        }
+      ],
+      "session": null
+    },
+    {
+      "do": "at",
+      "rows": [],
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      }
+    },
+    {
       "do": "touched"
     },
     {
@@ -110,6 +132,10 @@
           "host": "3k9q-example",
           "session": "ahp-session:/example"
         }
+      ],
+      "hasMentions": true,
+      "full": [
+        "titles"
       ]
     },
     {
@@ -158,12 +184,10 @@
       }
     },
     {
-      "do": "open",
-      "session": {
-        "host": "3k9q-example",
-        "session": "ahp-session:/example"
-      },
-      "folder": null
+      "do": "workIn",
+      "host": "3k9q-example",
+      "folder": "",
+      "session": null
     },
     {
       "do": "open",
@@ -171,7 +195,30 @@
         "host": "3k9q-example",
         "session": "ahp-session:/example"
       },
-      "folder": "/srv/site"
+      "folder": null,
+      "chat": "ahp-chat:/example/1"
+    },
+    {
+      "do": "open",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "folder": "/srv/site",
+      "chat": null
+    },
+    {
+      "do": "goTo",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "spot": {
+        "chat": "ahp-chat:/example/1",
+        "turn": "turn-1",
+        "part": "part-2",
+        "words": "two words"
+      }
     },
     {
       "do": "close",
@@ -729,6 +776,7 @@
           "name": "Server",
           "address": "server.example:4750",
           "canChange": true,
+          "hasChats": false,
           "connection": "connecting",
           "problem": null,
           "seen": 1798500000000,
@@ -749,6 +797,7 @@
           "name": "Server",
           "address": "server.example:4750",
           "canChange": true,
+          "hasChats": true,
           "connection": "there",
           "problem": null,
           "seen": 1798500000000,
@@ -821,6 +870,7 @@
           "name": "Server",
           "address": "server.example:4750",
           "canChange": true,
+          "hasChats": true,
           "connection": "there",
           "problem": null,
           "seen": 1798500000000,
@@ -851,6 +901,7 @@
           "name": "Server",
           "address": "server.example:4750",
           "canChange": true,
+          "hasChats": false,
           "connection": "away",
           "problem": "Nobody answers.",
           "seen": 1798500000000,
@@ -864,6 +915,7 @@
           "name": "Server",
           "address": "server.example:4750",
           "canChange": true,
+          "hasChats": false,
           "connection": "away",
           "problem": "Nobody answers.",
           "seen": 1798500000000,
@@ -877,6 +929,7 @@
           "name": "Server",
           "address": "server.example:4750",
           "canChange": true,
+          "hasChats": false,
           "connection": "lockedOut",
           "problem": null,
           "seen": 1798500000000,
@@ -1151,7 +1204,50 @@
         ],
         "more": 12,
         "archived": 3,
-        "isComing": true
+        "isComing": true,
+        "mentions": [
+          {
+            "title": "In answers",
+            "all": [
+              {
+                "session": {
+                  "host": "3k9q-example",
+                  "session": "ahp-session:/example"
+                },
+                "title": "An old one",
+                "project": "site",
+                "place": "Server",
+                "isThere": true,
+                "isArchived": true,
+                "at": 1780000000000,
+                "isOwn": true,
+                "text": {
+                  "text": "🎉 …in two words.",
+                  "styles": [
+                    7,
+                    10,
+                    65280,
+                    11,
+                    16,
+                    65280
+                  ]
+                },
+                "spot": {
+                  "chat": "ahp-chat:/example/1",
+                  "turn": "turn-1",
+                  "part": "part-2",
+                  "words": "two words"
+                }
+              }
+            ],
+            "more": 4,
+            "key": "answers"
+          }
+        ],
+        "isLooking": true,
+        "gaps": [
+          "Still looking on Laptop…"
+        ]
       }
     },
     {
@@ -1267,12 +1363,15 @@
       "talk": {
         "title": "Fix the build",
         "project": "example",
+        "isChat": true,
+        "lacksFolder": true,
         "place": "Server",
         "folder": "/home/example/code",
         "isTrusted": true,
         "allowsAll": "here",
         "scope": "allRuns",
         "isNew": true,
+        "branch": "A sub-agent has done this: Look for dead links",
         "isArchived": true,
         "hasBelow": true,
         "model": "Example Large, high",
@@ -1368,12 +1467,15 @@
       "talk": {
         "title": "",
         "project": null,
+        "isChat": false,
+        "lacksFolder": false,
         "place": "",
         "folder": null,
         "isTrusted": null,
         "allowsAll": "everywhere",
         "scope": "run",
         "isNew": false,
+        "branch": null,
         "isArchived": false,
         "hasBelow": false,
         "model": null,
@@ -1403,12 +1505,15 @@
       "talk": {
         "title": "",
         "project": null,
+        "isChat": false,
+        "lacksFolder": false,
         "place": "",
         "folder": null,
         "isTrusted": null,
         "allowsAll": "no",
         "scope": "session",
         "isNew": false,
+        "branch": null,
         "isArchived": false,
         "hasBelow": false,
         "model": null,
@@ -2416,7 +2521,8 @@
       ],
       "place": {
         "row": 3,
-        "share": 0.5
+        "share": 0.5,
+        "isFound": true
       }
     },
     {

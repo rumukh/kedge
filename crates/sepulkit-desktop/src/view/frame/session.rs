@@ -1,6 +1,6 @@
 //! What the user can do with whole sessions: give one another name, and archive or delete one or several.
 
-use std::{cmp::Reverse, collections::BTreeMap, ops::Range, rc::Rc};
+use std::{cmp::Reverse, collections::BTreeMap, ops::Range, path::Path, rc::Rc};
 
 use futures_util::future::join_all;
 use gpui_kit::{
@@ -21,10 +21,11 @@ use super::{Frame, all_of};
 use crate::{
     key::SessionKey,
     sessions::State,
-    several::{self, About, Fate, ONLY_THIS, Question},
+    several::{self, About, Fate, Files, ONLY_THIS, Question},
     store::Store,
     view::{
         commands,
+        files::open_folder,
         list::{boxed, color, indent, sign},
         look::Look as _,
         pane::Pane,
@@ -116,17 +117,52 @@ impl Frame {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.asking = None;
         let hosts = self.hosts.read(cx);
         let all = several::meant(fate, &keys, |id| Some(hosts.get(id)));
+        let files = match fate {
+            Fate::Delete => Files::find(&all),
+            Fate::Archive | Fate::TakeBack => Ok(Files::default()),
+        };
+        match files {
+            Ok(files) => self.ask_with(fate, keys, files, window, cx),
+            Err(find) => {
+                let find = cx.background_spawn(find);
+                // If they want something else in the meantime, they only see one question.
+                self.asking = Some(cx.spawn_in(window, async move |this, cx| {
+                    let files = find.await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.ask_with(fate, keys, files, window, cx);
+                    });
+                }));
+            }
+        }
+    }
+
+    fn ask_with(
+        &mut self,
+        fate: Fate,
+        keys: Vec<SessionKey>,
+        files: Files,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hosts = self.hosts.read(cx);
+        let all = several::meant(fate, &keys, |id| Some(hosts.get(id)));
+        let folder = files.only_folder().zip(all.first());
+        let folder = folder.and_then(|(uri, (host, _))| {
+            let folder = host.paths.folder(uri)?;
+            folder.here(&host.id).map(Path::to_owned)
+        });
         let (question, keys) = match all.is_empty() {
             true => (self.before_deleting_new(&keys[0], cx), keys),
             false => (
-                Question::new(fate, &all, &keys, Timestamp::now()),
+                Question::new(fate, &all, &keys, &files, Timestamp::now()),
                 all.iter().map(|(_, entry)| entry.key.clone()).collect(),
             ),
         };
         if question.is_harmless {
-            self.decide(fate, &keys, window, cx);
+            self.decide(fate, &keys, &files, window, cx);
             return self.focus_pane(window, cx);
         }
         let (title, text) = (
@@ -134,24 +170,37 @@ impl Frame {
             SharedString::from(question.text),
         );
         let (all, yes) = (Rc::new(question.all), SharedString::from(question.yes));
-        let (keys, can_spare) = (Rc::new(keys), question.can_spare);
+        let (keys, files) = (Rc::new(keys), Rc::new(files));
+        let can_spare = question.can_spare;
         let variant = match fate {
             Fate::Delete => ButtonVariant::Danger,
             Fate::Archive | Fate::TakeBack => ButtonVariant::Primary,
         };
         let (this, scroll) = (cx.weak_entity(), UniformListScrollHandle::new());
         window.open_alert_dialog(cx, move |dialog, _, cx| {
-            let (this, keys) = (this.clone(), keys.clone());
+            let (this, keys, files) = (this.clone(), keys.clone(), files.clone());
             // The first so many of them.
             let go_on = Rc::new(move |number: usize, window: &mut Window, cx: &mut App| {
                 let _ = this.update(cx, |this, cx| {
                     let keys = &keys[..number.min(keys.len())];
-                    this.decide(fate, keys, window, cx);
+                    this.decide(fate, keys, &files, window, cx);
                 });
+            });
+            // Maybe they want to keep something.
+            let look = folder.clone().map(|folder| {
+                let look = Button::new("look")
+                    .outline()
+                    .small()
+                    // The keys begin with "Cancel".
+                    .tab_index(1)
+                    .label("Open this folder");
+                let look = look.on_click(move |_, _, cx| open_folder(&folder, cx));
+                div().flex().child(look)
             });
             let dialog = dialog
                 .title(title.clone())
                 .description(text.clone())
+                .children(look)
                 .children((!all.is_empty()).then(|| list_of(all.clone(), &scroll, cx)));
             if !can_spare {
                 return dialog
@@ -208,23 +257,30 @@ impl Frame {
         }
     }
 
-    /// The user has said yes.
+    /// The user has said yes, and also that these files go along.
     fn decide(
         &mut self,
         fate: Fate,
         keys: &[SessionKey],
+        files: &Files,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match fate {
-            Fate::Delete => self.remove(keys, window, cx),
+            Fate::Delete => self.remove(keys, files, window, cx),
             Fate::Archive => self.archive_all(keys, true, window, cx),
             Fate::TakeBack => self.archive_all(keys, false, window, cx),
         }
         self.list.update(cx, |list, cx| list.end_selecting(cx));
     }
 
-    fn remove(&mut self, keys: &[SessionKey], window: &mut Window, cx: &mut Context<Self>) {
+    fn remove(
+        &mut self,
+        keys: &[SessionKey],
+        files: &Files,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let is_gone = |pane: &Pane| keys.contains(&pane.key);
         let is_shown = self.pane().is_some_and(|pane| is_gone(pane.read(cx)));
         let gone = self.panes.extract_if(.., |pane| is_gone(pane.read(cx)));
@@ -247,7 +303,9 @@ impl Frame {
         for key in keys.iter().filter(|key| !only_here.contains(key)) {
             let host = self.hosts.read(cx).get(&key.host);
             let level = Reverse(host.sessions.level(&key.session));
-            levels.entry(level).or_default().push(self.link_to(key, cx));
+            let (link, session) = self.link_to(key, cx);
+            let one = (link, session, files.folders_on(&key.host));
+            levels.entry(level).or_default().push(one);
         }
         if !levels.is_empty() {
             let delete = async move {
@@ -256,7 +314,9 @@ impl Frame {
                 let mut result = Ok(());
                 for level in levels.into_values() {
                     let level = level.into_iter();
-                    let all = level.map(|(link, key)| async move { link.delete(&key).await });
+                    let all = level.map(|(link, session, folders)| async move {
+                        link.delete(&session, folders).await
+                    });
                     result = result.and(all_of(all.collect()).await);
                 }
                 result

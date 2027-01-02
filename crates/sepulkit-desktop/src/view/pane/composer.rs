@@ -17,6 +17,7 @@ use sepulkit_link::extension::{Cost, Together, UseOfKeeping};
 use super::{Hint, Pane, When};
 use crate::{
     host,
+    sessions::Entry,
     view::{
         commands::{self, tip},
         files::choose,
@@ -47,6 +48,8 @@ impl Pane {
             format!("Alt+Y trusts the folder{on}, {no}")
         } else if wants_automation && !self.is_asking(cx) {
             NEW_AUTOMATION.into()
+        } else if self.is_new_chat(cx) {
+            format!("What do you want to know or have done{on}?")
         } else if start.is_some() {
             format!("What should the agent do{on}?")
         } else if self.turn(cx).is_none() {
@@ -285,7 +288,7 @@ impl Pane {
         cx: &mut Context<Self>,
     ) {
         if let Some(start) = &self.start
-            && start.read(cx).folder().is_none()
+            && start.read(cx).place().is_none()
             && self.key.host.is_here()
         {
             if let Some(path) = paths.first() {
@@ -303,9 +306,15 @@ impl Pane {
     pub(super) fn status_line(&self, cx: &mut Context<Self>) -> Div {
         let host = self.host(cx);
         let folder = self.folder(cx).filter(|_| self.start.is_none());
+        let entry = self.hosts.read(cx).entry(&self.key);
+        let is_chat = entry.is_some_and(Entry::is_chat);
         let folder = folder.map(|folder| {
             let whole = host.paths.show(&folder);
-            let short = words::short_path(whole.clone(), LONGEST_PATH);
+            // Nobody has chosen that one.
+            let short = match is_chat {
+                true => "Folder of this chat".to_owned(),
+                false => words::short_path(whole.clone(), LONGEST_PATH),
+            };
             // If there's little room, the path is what people miss the least.
             let short = div().min_w_0().truncate().child(short);
             if let Some(place) = host.place() {

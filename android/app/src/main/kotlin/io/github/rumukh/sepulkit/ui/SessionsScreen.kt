@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -27,9 +28,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.Button
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -52,6 +55,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -59,6 +63,8 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -69,15 +75,24 @@ import io.github.rumukh.sepulkit.Fate
 import io.github.rumukh.sepulkit.Host
 import io.github.rumukh.sepulkit.InBackground
 import io.github.rumukh.sepulkit.InRuns
+import io.github.rumukh.sepulkit.Mention
 import io.github.rumukh.sepulkit.Order
 import io.github.rumukh.sepulkit.Phone
 import io.github.rumukh.sepulkit.Section
 import io.github.rumukh.sepulkit.Session
 import io.github.rumukh.sepulkit.SessionKey
 import io.github.rumukh.sepulkit.State
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 
 /** So many sessions are in the list at first, besides those that need the user. */
 private const val STEP = 60
+
+/** What's on the screen for so long has been seen, in milliseconds. */
+private const val SEEN = 300L
+
+/** In [Order.List.full], the sessions that have what the user looks for in their title. */
+private const val TITLES = "titles"
 
 /**
  * How much further to the right a row begins that's below so many others. At first, its sign is below the name of
@@ -102,7 +117,24 @@ fun Session.standsFor(): List<SessionKey> {
     return all.map { SessionKey(key.host, it) }
 }
 
-/** The sessions of all devices. Those that need the user come first. */
+private val NEWS = setOf(State.Asks, State.Failed, State.New)
+
+/**
+ * The sessions that need the user, as far as the rows with these [keys] say so. A row speaks for what's below it,
+ * unless that has a row of its own.
+ */
+fun List<Session>.told(keys: Set<Any>): List<SessionKey> {
+    val says = { it: Session -> it.state in NEWS || it.below?.state in NEWS || (it.runs?.new ?: 0) > 0 }
+    val rows = filter { says(it) && rowKey(it) in keys }
+    if (rows.isEmpty()) return emptyList()
+    val own = mapTo(HashSet()) { it.key }
+    return rows.filter { it.state in NEWS }.map { it.key } + rows.flatMap { it.standsFor() }.filter { it !in own }
+}
+
+/**
+ * The sessions of all devices. Those that need the user come first. It says which of those they [see]. If they want
+ * all of them from the top on, it says when it [isAtTop].
+ */
 @Composable
 fun SessionsScreen(
     phone: Phone,
@@ -111,21 +143,33 @@ fun SessionsScreen(
     pair: () -> Unit,
     showSettings: () -> Unit,
     start: () -> Unit,
+    /** Gets a chat that's just been begun here. */
+    begun: (SessionKey, String) -> Unit = { _, _ -> },
+    see: (List<SessionKey>) -> Unit = {},
+    toTop: Boolean = false,
+    isAtTop: () -> Unit = {},
+    openMention: (Mention) -> Unit = { open(it.session) },
+    search: TextFieldState = rememberTextFieldState(),
     news: @Composable () -> Unit = {},
 ) {
     val openSession = open
     val hosts = phone.hosts
     val sessions = phone.sessions
-    val search = rememberTextFieldState()
     var most by rememberSaveable { mutableIntStateOf(STEP) }
     var chosen by remember { mutableStateOf<Session?>(null) }
     var isArchive by rememberSaveable { mutableStateOf(false) }
     var openRuns by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    // Of these parts, they want to see everything. With other words, it starts again.
+    var full by rememberSaveable { mutableStateOf("" to emptyList<String>()) }
     var open by rememberSaveable(stateSaver = KEYS) { mutableStateOf(emptyList()) }
     var isSelecting by rememberSaveable { mutableStateOf(false) }
     var selected by rememberSaveable(stateSaver = KEYS) { mutableStateOf(emptyList()) }
     val leaveArchive = { isArchive = false }
     BackHandler(isArchive, leaveArchive)
+    BackHandler(search.text.isNotEmpty(), search::clearText)
+    val words = { search.text.toString().trim() }
+    val fullParts = { full.second.takeIf { full.first == words() }.orEmpty() }
+    val showAll = { part: String -> full = words() to fullParts() + part }
     val endSelecting = {
         isSelecting = false
         selected = emptyList()
@@ -137,17 +181,42 @@ fun SessionsScreen(
         if (runs != null) openRuns = if (runs in openRuns) openRuns - runs else openRuns + runs
         else open = if (row.key in open) open - row.key else open + row.key
     }
-    val select = { row: Session ->
-        val all = row.standsFor()
+    val select = { all: List<SessionKey> ->
         isSelecting = true
         selected = if (selected.containsAll(all)) selected - all.toSet() else (selected + all).distinct()
     }
     LaunchedEffect(phone) {
-        snapshotFlow { Order.List(search.text.toString().trim(), most, isArchive, openRuns, open) }
+        snapshotFlow { Order.List(words(), most, isArchive, openRuns, open, hasMentions = true, fullParts()) }
             .collect(phone::order)
     }
+    val begin = beginning(phone, begun)
     // Each of them stays where it was.
     val (usual, archive) = rememberLazyListState() to rememberLazyListState()
+    LaunchedEffect(phone) {
+        snapshotFlow {
+            val rows = (if (isArchive) archive else usual).layoutInfo.visibleItemsInfo
+            phone.sessions?.sessions.orEmpty().told(rows.mapTo(HashSet()) { it.key })
+        }
+            .collectLatest {
+                // With a new list, a row can be somewhere else one frame later.
+                delay(SEEN)
+                see(it)
+            }
+    }
+    LaunchedEffect(toTop) {
+        if (!toTop) return@LaunchedEffect
+        endSelecting()
+        leaveArchive()
+        search.clearText()
+        usual.scrollToItem(0)
+        isAtTop()
+    }
+    // Whoever goes through what was found needs the room.
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(usual, archive) {
+        snapshotFlow { usual.isScrollInProgress || archive.isScrollInProgress }
+            .collect { isScrolling -> if (isScrolling) keyboard?.hide() }
+    }
     Column(Modifier.fillMaxSize().background(look.background)) {
         val connected = hosts?.takeIf { it.isNotEmpty() }?.let(::whoIsThere).orEmpty()
         val title =
@@ -171,10 +240,12 @@ fun SessionsScreen(
         if (hosts == null || sessions == null) return@Column
         if (hosts.isEmpty()) return@Column Welcome(pair)
         val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-        Box(Modifier.fillMaxSize()) {
-            val space = PaddingValues(bottom = bottom + 96.dp)
+        val isSearching = search.text.isNotBlank()
+        Box(Modifier.fillMaxSize().imePadding()) {
+            val forChats = forChats(phone)
+            val space = PaddingValues(bottom = bottom + (if (forChats == null) 96 else 152).dp)
             LazyColumn(Modifier.fillMaxSize(), if (isArchive) archive else usual, space) {
-                item("search") { SearchField(search, "Find a session") }
+                item("search") { SearchField(search, "Find a session or what was said") }
                 if (!isArchive) {
                     item("news") { news() }
                     items(hosts.filter { it.need != null }, { "need ${it.id}" }) {
@@ -185,18 +256,17 @@ fun SessionsScreen(
                 items(hosts.filter { it.connection in missing }, { "host ${it.id}" }) {
                     Missing(it, showDevices)
                 }
-                val isSearching = search.text.isNotBlank()
                 val now = System.currentTimeMillis()
                 for ((section, all) in sessions.sessions.groupBy { it.section }) {
                     // If somebody looks for something, how it fits matters more than what it does.
-                    if (!isSearching && !isArchive) item("head $section") { Head(section) }
+                    if (!isSearching && !isArchive) item("head $section") { Head(name(section)) }
                     items(all, ::rowKey) {
                         // What isn't on a computer yet can't be selected.
                         val isSelected =
                             if (!isSelecting || it.section == Section.Unsent) null else selected.share(it.standsFor())
                         val tap = {
                             when {
-                                isSelected != null -> select(it)
+                                isSelected != null -> select(it.standsFor())
                                 it.runs?.areLeftOver == true -> toggle(it)
                                 else -> openSession(it.key)
                             }
@@ -204,7 +274,8 @@ fun SessionsScreen(
                         SessionRow(it, now, tap, { chosen = it }, toggle, isSelected)
                     }
                 }
-                if (sessions.sessions.isEmpty()) {
+                val isEmpty = sessions.sessions.isEmpty() && sessions.mentions.isEmpty()
+                if (isEmpty && !(isSearching && sessions.isLooking)) {
                     val text =
                         when {
                             sessions.isComing -> "Loading…"
@@ -216,10 +287,24 @@ fun SessionsScreen(
                 }
                 if (sessions.more > 0) {
                     item("more") {
-                        TextButton({ most += STEP }, Modifier.padding(horizontal = 4.dp)) {
-                            Text("${sessions.more} more")
+                        val isShort = isSearching && TITLES !in fullParts()
+                        More(sessions.more) { if (isShort) showAll(TITLES) else most += STEP }
+                    }
+                }
+                for (part in sessions.mentions) {
+                    item("head ${part.title}") { Head(part.title) }
+                    items(part.all, { "said ${it.session.host} ${it.session.session}" }) {
+                        val key = listOf(it.session)
+                        MentionRow(it, now, if (isSelecting) selected.share(key) else null) {
+                            if (isSelecting) return@MentionRow select(key)
+                            phone.order(Order.GoTo(it.session, it.spot))
+                            openMention(it)
                         }
                     }
+                    if (part.more > 0) item("more ${part.title}") { More(part.more) { showAll(part.key) } }
+                }
+                items(sessions.gaps, { "gap $it" }) {
+                    Text(it, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = look.small)
                 }
                 // A search finds those anyway.
                 if (sessions.archived > 0 && !isArchive && !isSearching) {
@@ -230,15 +315,26 @@ fun SessionsScreen(
                     }
                 }
             }
-            if (!isArchive && !isSelecting && hosts.any { it.canChange }) {
+            if (!isArchive && !isSearching && !isSelecting && hosts.any { it.canChange }) {
                 OnFloor(Modifier.align(Alignment.BottomEnd).padding(bottom = bottom)) {
-                    FloatingActionButton(
-                        start,
+                    Column(
                         Modifier.padding(end = 16.dp, bottom = 16.dp),
-                        containerColor = look.accent,
-                        contentColor = look.onAccent,
+                        Arrangement.spacedBy(12.dp),
+                        Alignment.CenterHorizontally,
                     ) {
-                        Picture(Icon.Add, "New session", size = 26.dp, color = look.onAccent)
+                        // There's nothing to choose first, so it's only one tap.
+                        if (forChats != null) {
+                            SmallFloatingActionButton(
+                                { begin(Order.WorkIn(forChats.id, "", session = null)) },
+                                containerColor = look.surface,
+                                contentColor = look.accent,
+                            ) {
+                                Picture(Icon.Chats, "New chat", size = 22.dp, color = look.accent)
+                            }
+                        }
+                        FloatingActionButton(start, containerColor = look.accent, contentColor = look.onAccent) {
+                            Picture(Icon.Add, "New session", size = 26.dp, color = look.onAccent)
+                        }
                     }
                 }
             }
@@ -247,10 +343,10 @@ fun SessionsScreen(
     chosen?.let { session ->
         val it = chosen(session, hosts?.find { it.id == session.key.host }, isArchive)
         val close = { chosen = null }
-        val begin = { select(session) }
+        val several = { select(session.standsFor()) }
         when (val runs = session.runs) {
-            null -> SessionMenu(it, phone, leave = {}, begin, close)
-            else -> RunsMenu(it, runs, phone, { toggle(session) }, begin, close)
+            null -> SessionMenu(it, phone, leave = {}, several, close = close)
+            else -> RunsMenu(it, runs, phone, { toggle(session) }, several, close)
         }
     }
     BeforeDialog(phone, endSelecting)
@@ -392,19 +488,70 @@ private fun Missing(host: Host, showDevices: () -> Unit) {
     }
 }
 
+private fun name(section: Section) =
+    when (section) {
+        Section.Unsent -> "Not sent yet"
+        Section.NeedsYou -> "Needs you"
+        Section.Working -> "Working"
+        Section.New -> "New"
+        Section.Rest -> "Earlier"
+    }
+
 @Composable
-private fun Head(section: Section) {
-    val name =
-        when (section) {
-            Section.Unsent -> "Not sent yet"
-            Section.NeedsYou -> "Needs you"
-            Section.Working -> "Working"
-            Section.New -> "New"
-            Section.Rest -> "Earlier"
-        }
+private fun Head(name: String) {
     val padding = Modifier.padding(start = 16.dp, end = 16.dp, top = 18.dp, bottom = 4.dp)
     val style = look.small.copy(fontWeight = FontWeight.SemiBold)
     Text(name, padding.semantics { heading() }, style = style)
+}
+
+@Composable
+private fun More(count: Int, show: () -> Unit) {
+    TextButton(show, Modifier.padding(horizontal = 4.dp)) { Text("$count more") }
+}
+
+/** What somebody has said, and the session that it's in. A tap leads to that place, or [selected] changes. */
+@Composable
+private fun MentionRow(mention: Mention, now: Long, selected: ToggleableState?, open: () -> Unit) {
+    val look = look
+    val text =
+        remember(mention.text, look) {
+            buildAnnotatedString {
+                append(mention.text.text)
+                val styles = mention.text.styles
+                val word = SpanStyle(look.text, fontWeight = FontWeight.SemiBold)
+                for (index in styles.indices step 3) addStyle(word, styles[index], styles[index + 1])
+            }
+        }
+    val states = if (selected == null) Modifier else Modifier.semantics { toggleableState = selected }
+    Row(
+        Modifier.fillMaxWidth()
+            .clickable(onClick = open)
+            .then(states)
+            .padding(horizontal = 16.dp, vertical = 9.dp),
+        Arrangement.spacedBy(12.dp),
+    ) {
+        // The titles are below those of the sessions above, which have a sign here.
+        if (selected == null) Spacer(Modifier.size(18.dp)) else SelectMark(selected)
+        Column(Modifier.weight(1f)) {
+            Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp)) {
+                val style = look.line.copy(color = if (mention.isThere) look.text else look.quiet)
+                val fill = Modifier.weight(1f)
+                Text(mention.title, fill, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(age(mention.at, now), style = look.small)
+            }
+            Where(mention.project, mention.place, mention.isArchived)
+            Text(text, style = look.small.copy(color = if (mention.isOwn) look.text else look.quiet))
+        }
+    }
+}
+
+/** Where a session is, with the [news] about it in front. */
+@Composable
+private fun Where(project: String?, place: String, isArchived: Boolean, news: String? = null) {
+    // A search finds such a one, and it stays above what it has started.
+    val archived = "in the archive".takeIf { isArchived }
+    val text = listOfNotNull(news, project, place, archived).joinToString(" · ")
+    Text(text, style = look.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
 /**
@@ -475,12 +622,9 @@ fun SessionRow(
                 Text(title, fill, style = style, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (!hasMore) Age(session, now)
             }
-            // A search finds such a one, and it stays above what it has started.
-            val archived = if (session.isArchived) "in the archive" else null
             if (!isSingle) {
                 val new = session.runs?.new?.takeIf { it > 0 }?.let { "$it new" }
-                val place = listOfNotNull(new, session.project, session.place, archived).joinToString(" · ")
-                Text(place, style = look.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Where(session.project, session.place, session.isArchived, new)
             }
             val more =
                 when {

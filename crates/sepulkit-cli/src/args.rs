@@ -75,7 +75,9 @@ impl Arguments {
         let allows_all = arguments.allow_all;
         let has_place_for_that = match &mut arguments.command {
             None | Some(Command::Open { .. }) => true,
-            Some(Command::New { how, .. } | Command::Prompt { how, .. }) => {
+            Some(
+                Command::New { how, .. } | Command::Chat { how, .. } | Command::Prompt { how, .. },
+            ) => {
                 how.allow_all |= allows_all;
                 true
             }
@@ -103,8 +105,17 @@ impl Arguments {
                     | Command::Uninstall(_)
             )
         );
+        let is_everywhere = matches!(
+            arguments.command,
+            Some(Command::Find {
+                everywhere: true,
+                ..
+            })
+        );
         let problem = if arguments.on.is_some() && is_only_here {
             "Run this on the other device itself."
+        } else if arguments.on.is_some() && is_everywhere {
+            "`--everywhere` asks all devices, so leave out `--on`."
         } else if arguments.json && needs_person {
             "`--json` is for scripts, and this command needs a person."
         } else if allows_all && !has_place_for_that {
@@ -166,6 +177,7 @@ Look up how something was done or decided before. This finds it in all sessions 
 those of GitHub Copilot:
   sepulkit find 'release notes'     lists where somebody has said both words in the same prompt or
                                     answer, with the command that shows more there
+  sepulkit find --everywhere 'release notes'   also looks on the other devices of the user
 
 Get back what a command has deleted or replaced. If it says that Sepulkit has saved something, you can
 have that for 14 days, also in later sessions:
@@ -274,6 +286,18 @@ pub enum Command {
         /// The first prompt. `-` reads it from the standard input.
         prompt: Vec<String>,
     },
+    /// Ask something that isn't about a project, without choosing a folder. Prints the answer, or opens a
+    /// conversation if you leave the prompt out.
+    ///
+    /// The agent can do the same as anywhere else, but it knows nothing of your projects. What it makes is in a
+    /// folder of its own. That's deleted together with the chat. If this becomes work on a project, `sepulkit
+    /// move` takes it there.
+    Chat {
+        #[command(flatten)]
+        how: How,
+        /// The first prompt. `-` reads it from the standard input.
+        prompt: Vec<String>,
+    },
     /// Open a session and talk to its agent.
     Open {
         #[arg(help = SESSION_HELP)]
@@ -339,6 +363,10 @@ pub enum Command {
         limit: usize,
         #[arg(long = "in", value_name = "SESSION", help = session_help!("Show all places in this one. "))]
         within: Option<String>,
+        /// Look on this device and on all others that you can work with from here. `sepulkit devices` lists
+        /// them.
+        #[arg(short, long, conflicts_with = "within")]
+        everywhere: bool,
     },
     /// List what else is in an imported session: the chats of its sub-agents, and what you've left
     /// behind by going back to an earlier prompt. `sepulkit show --agent` shows one of them.
@@ -528,22 +556,26 @@ pub enum Command {
         recursive: bool,
     },
     /// Let the agent of a session work in another folder from now on. Sessions of GitHub Copilot
-    /// often need this, because their worktree is gone.
+    /// often need this, because their worktree is gone. A chat can become work on a project like that.
     Move {
         #[arg(help = SESSION_HELP)]
         session: String,
         /// The new folder. It has to exist. On another device, it starts in your home folder there.
-        folder: PathBuf,
+        #[arg(required_unless_present = "chat")]
+        folder: Option<PathBuf>,
+        /// It isn't about a project any more, so the agent gets an empty folder of its own.
+        #[arg(long, conflicts_with = "folder")]
+        chat: bool,
     },
-    /// Delete sessions with everything in them. Those of GitHub Copilot stay where they are, but
-    /// Sepulkit doesn't show them any more.
+    /// Delete sessions with everything in them, and the folders of chats. Those of GitHub Copilot stay where
+    /// they are, but Sepulkit doesn't show them any more.
     #[command(visible_alias = "rm")]
     Delete {
         #[arg(required = true, help = SESSION_HELP)]
         sessions: Vec<String>,
         #[arg(short, long, help = RECURSIVE_HELP)]
         recursive: bool,
-        /// Don't ask before that deletes more than you've named.
+        /// Don't ask before that deletes more than you've named, or files in the folder of a chat.
         #[arg(short, long)]
         yes: bool,
     },
@@ -803,7 +835,8 @@ pub struct Install {
 
 #[derive(Clone, Copy, Debug, clap::Args)]
 pub struct Uninstall {
-    /// Also delete all sessions, settings and drafts, and sign out. Nobody can bring them back.
+    /// Also delete all sessions, what's in the folders of chats, settings and drafts, and sign out. Nobody
+    /// can bring them back.
     #[arg(long)]
     pub with_data: bool,
     /// Don't ask first.
@@ -1079,6 +1112,10 @@ pub struct AutomationHow {
     /// another device, you have to say it, and it starts in your home folder there.
     #[arg(short, long)]
     pub folder: Option<PathBuf>,
+    /// Each run is a chat that isn't about a project. All of them work in one folder that's only for this
+    /// automation, and the command of `--if` runs there, too.
+    #[arg(long, conflicts_with_all = ["here", "session", "folder"])]
+    pub chat: bool,
     /// The model for new sessions, for example `name` or `name:high`. Otherwise it's the one that you've
     /// chosen last.
     #[arg(short, long)]
@@ -1231,7 +1268,8 @@ pub struct PanelAction {
 }
 
 /// How to send a prompt. `sepulkit_link::work` reads the same for the check of commands, so whatever is added here, to
-/// `new`, `prompt` or `open`, has to be there, too.
+/// `new`, `chat`, `prompt` or `open`, has to be there, too. The rules in `sepulkit-tools` have to know which options have
+/// a value.
 #[derive(Clone, Debug, Default, clap::Args)]
 pub struct How {
     /// Use this model from now on, for example `name` or `name:high`. `sepulkit model --help` says
@@ -1272,8 +1310,9 @@ mod tests {
     /// agent could get around the questions with somebody who doesn't ask any.
     #[test]
     fn the_check_of_commands_finds_the_same_agent() {
-        const NAMES: [&[&str]; 6] = [
+        const NAMES: [&[&str]; 7] = [
             &["new"],
+            &["chat"],
             &["prompt"],
             &["prompt"],
             &["open"],
@@ -1313,7 +1352,7 @@ mod tests {
             &["-V"],
         ];
         crate::with_large_stack(|| {
-            let mut counts = [0; 5];
+            let mut counts = [0; 6];
             let mut command = Arguments::command();
             // Every so-and-so-many-th way to put four of these around a command.
             for way in (0..NAMES.len() * PARTS.len().pow(4)).step_by(127) {
@@ -1345,6 +1384,7 @@ mod tests {
                     Some(Command::New { how, prompt, .. }) if !prompt.is_empty() => {
                         (0, Some(Whom::New(how.id)))
                     }
+                    Some(Command::Chat { how, .. }) => (5, Some(Whom::New(how.id))),
                     Some(Command::Prompt { session, .. }) => (1, Some(Whom::Of(session))),
                     Some(Command::Open { session }) => (2, Some(Whom::Of(session))),
                     None => (3, Some(Whom::Of("last".into()))),
@@ -1407,6 +1447,7 @@ mod tests {
                 "image",
                 "said",
                 "said",
+                "find",
                 "find",
                 "saved",
                 "saved",

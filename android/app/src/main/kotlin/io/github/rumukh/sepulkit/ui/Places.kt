@@ -12,9 +12,13 @@ import kotlinx.serialization.Serializable
 sealed interface Screen : NavKey {
     @Serializable data object Sessions : Screen
 
-    /** If it's new and there's nothing in it, only [folder] says what it is. */
+    /**
+     * If it's new and there's nothing in it, only [folder] says what it is. With a [chat], it's another one of
+     * the same session, such as what a sub-agent has done.
+     */
     @Serializable
-    data class Conversation(val session: SessionKey, val folder: String? = null) : Screen
+    data class Conversation(val session: SessionKey, val folder: String? = null, val chat: String? = null) :
+        Screen
 
     /** Another app has this for an agent. Its [number] is always the same. */
     @Serializable
@@ -90,11 +94,16 @@ class Places(private val all: MutableList<NavKey>) {
         }
     }
 
+    /** Back to the list, wherever they are. */
+    fun home() {
+        all.retainAll { it == Screen.Sessions || isWaiting(it) }
+    }
+
     /** The user wants to see this now, wherever they are. From there, it goes back to the list. */
     fun jump(next: Screen) {
         // If they share the same thing once more, it begins from the start.
         if (next is Screen.Share) given(next.shared)
-        all.retainAll { it == Screen.Sessions || isWaiting(it) }
+        home()
         // Hardly anybody ever has several long texts waiting. The oldest ones go, or all of them would.
         while (next is Screen.Share && shares.sumOf { it.shared.text.length } > LONGEST_TEXT) {
             given(shares.first().shared)
@@ -104,7 +113,8 @@ class Places(private val all: MutableList<NavKey>) {
 
     fun jump(session: SessionKey) {
         // If the session was started here, its place also has a folder.
-        if ((last as? Screen.Conversation)?.session != session) jump(Screen.Conversation(session))
+        val isThere = (last as? Screen.Conversation)?.let { it.session == session && it.chat == null }
+        if (isThere != true) jump(Screen.Conversation(session))
     }
 
     private fun isWaiting(place: NavKey) =

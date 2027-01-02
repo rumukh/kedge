@@ -73,7 +73,8 @@ private const val PAUSE = 100L
 
 /**
  * [folder] is only there for a new session. [chooseFolder] leads to where the user can change it. If the
- * session doesn't exist any more, [giveAway] finds another one for what they've written.
+ * session doesn't exist any more, [giveAway] finds another one for what they've written. With a [chat], it's
+ * another one than the conversation with the agent, and [showMain] leads to that.
  */
 @Composable
 fun ConversationScreen(
@@ -84,10 +85,12 @@ fun ConversationScreen(
     chooseFolder: () -> Unit,
     showPanel: (PanelKey) -> Unit,
     giveAway: (Shared) -> Unit,
+    chat: String? = null,
+    showMain: () -> Unit = {},
 ) {
     val conversation = phone.conversation(session)
-    DisposableEffect(session) {
-        phone.open(session, folder)
+    DisposableEffect(session, chat) {
+        phone.open(session, folder, chat)
         onDispose { phone.close(session) }
     }
     var choosesModel by rememberSaveable { mutableStateOf(false) }
@@ -99,7 +102,7 @@ fun ConversationScreen(
         val isMissing = host?.connection == Connection.Away || host?.connection == Connection.LockedOut
         Bar(about.title, whereItIs(host, about, conversation.rows.isNotEmpty()), back, isMissing) {
             // The computer doesn't know a new session yet, so there's nothing for it.
-            if (conversation.about != null && !about.isGone && !about.isNew) {
+            if (conversation.about != null && !about.isGone && !about.isNew && about.branch == null) {
                 Extensions(phone, conversation, showPanel)
             }
             if (conversation.about != null && !about.isGone) {
@@ -122,6 +125,8 @@ fun ConversationScreen(
         }
         if (about.isGone) {
             Gone(conversation, about, giveAway)
+        } else if (about.branch != null) {
+            Branch(about.branch, showMain)
         } else if (conversation.about != null) {
             val context = LocalContext.current.applicationContext
             val attaching = remember(phone) { Attaching(context, phone) }
@@ -132,9 +137,21 @@ fun ConversationScreen(
         val models = phone.models[session.host].orEmpty()
         ModelSheet(models, about, conversation::use) { choosesModel = false }
     }
-    if (isChosen) SessionMenu(chosen(session, about), phone, back) { isChosen = false }
+    if (isChosen) SessionMenu(chosen(session, about), phone, back, move = chooseFolder) { isChosen = false }
     BeforeDialog(phone, back)
     conversation.viewed?.let { Viewer(it, phone.pictures) { conversation.viewed = null } }
+}
+
+/** The user can't write here, but there's a way to where they can. */
+@Composable
+private fun Branch(what: String, showMain: () -> Unit) {
+    HorizontalDivider(color = look.border)
+    OnFloor {
+        Column(Modifier.padding(start = 16.dp, top = 10.dp, end = 8.dp)) {
+            Text(what, style = look.small)
+            TextButton(showMain, Modifier.align(Alignment.End)) { Text("Your conversation with the agent") }
+        }
+    }
 }
 
 /** Nobody can write in a session that doesn't exist any more, but what they've written isn't lost. */
@@ -235,9 +252,9 @@ private fun NewSession(
         Arrangement.spacedBy(14.dp),
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Picture(Icon.Folder, null, size = 24.dp)
+            Picture(if (about.isChat) Icon.Chats else Icon.Folder, null, size = 24.dp)
             Column(Modifier.weight(1f)) {
-                Text(about.project.orEmpty(), style = look.line.copy(fontWeight = FontWeight.SemiBold))
+                Text(about.project ?: "No folder", style = look.line.copy(fontWeight = FontWeight.SemiBold))
                 val where = listOfNotNull(about.folder, about.place).joinToString(" · ")
                 Text(where, style = look.small)
             }
@@ -377,7 +394,8 @@ private fun Follow(conversation: Conversation) {
             list.scrollToItem(index)
             // Only now, it's known how high that row is.
             val row = list.layoutInfo.visibleItemsInfo.find { it.index == index }
-            if (row != null) list.scrollToItem(index, (row.size * place.share).roundToInt())
+            val above = if (place.isFound) list.layoutInfo.viewportSize.height / 4 else 0
+            if (row != null) list.scrollToItem(index, (row.size * place.share).roundToInt() - above)
         }
         conversation.place = null
     }
