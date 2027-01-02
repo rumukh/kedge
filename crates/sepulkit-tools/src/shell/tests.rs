@@ -810,30 +810,122 @@ async fn a_command_knows_its_session_and_its_user_and_nothing_can_change_that() 
     }
 }
 
+/// Deletes the folder in which the shell is. Windows protects the one of a process, so that goes away first.
+const DELETE_OWN: &str = if cfg!(windows) {
+    "[Environment]::CurrentDirectory = '\\'; [IO.Directory]::Delete($pwd.Path, $true)"
+} else {
+    "rm -r \"$PWD\""
+};
+
+/// Deletes a folder like somebody else does it.
+fn delete(folder: &Path) {
+    // Windows says that a process has ended before it has let go of its folder.
+    #[cfg(windows)]
+    process::settle();
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// The model has written all commands of a reply for the folder that's gone. So none of them may run in another
+/// one, and its next reply knows better.
 #[tokio::test]
 async fn a_folder_that_is_gone_isnt_the_end() {
     let _turn = turn().await;
     for shell in shells() {
         let mut session = Session::new();
-        run(&mut session, &shell, "mkdir gone; cd gone").await;
-        fs::remove_dir(session.folder().join("gone")).unwrap();
-        // It was checked for that folder, so it must not run in another one.
+        let (home, gone) = (session.folder().to_owned(), session.folder().join("gone"));
         let marker = session.scratch().join("ran");
-        let command = format!("echo x > '{}'", marker.display());
-        let outcome = run(&mut session, &shell, &command).await;
-        assert!(outcome.is_error && !marker.exists());
-        let text_ = text(&outcome);
-        assert!(text_.starts_with("The command didn't run"), "{text_}");
+        let mark = json!({ "command": format!("echo x > '{}'", marker.display()) });
+        let next = format!("From now on, commands start in {}", home.display());
+        let refusal = format!("{NO_FOLDER}: {}\n{next}", gone.display());
+        let show = on("$pwd.Path", "pwd");
+        let here = format!("{}\nExit code: 0", home.display());
 
-        let outcome = run(&mut session, &shell, on("$pwd.Path", "pwd")).await;
-        assert!(text(&outcome).contains(session.folder().to_str().unwrap()));
+        // Somebody else deletes it, so only the next command finds that out.
+        run(&mut session, &shell, "mkdir gone; cd gone").await;
+        delete(&gone);
+        let first = session.call(&shell, mark.clone()).await;
+        let second = session.call_too(&shell, mark.clone()).await;
+        // That's for sure, whatever the check says.
+        let third = shell.run(mark.clone(), session.context(&shell)).await;
+        for outcome in [first, second, third] {
+            assert_eq!(text(&outcome), refusal);
+            assert!(outcome.is_error && !marker.exists());
+        }
+        assert_eq!(text(&run(&mut session, &shell, show).await), here);
+        let other = json!({ "command": show });
+        assert_eq!(text(&session.call_too(&shell, other).await), here);
 
-        // Without the session's folder, there's nowhere to go.
-        session.set_folder(&session.folder().join("never there"));
-        let outcome = run(&mut session, &shell, &command).await;
-        assert!(outcome.is_error && !marker.exists() && outcome.state.is_none());
-        let text_ = text(&outcome);
-        assert!(text_.starts_with("The command didn't run"), "{text_}");
+        // A command deletes it itself.
+        for (more, code) in [("", 0), ("; exit 3", 3)] {
+            let command = format!("mkdir gone; cd gone; {DELETE_OWN}{more}");
+            let outcome = run(&mut session, &shell, &command).await;
+            let (text_, name) = (text(&outcome), gone.display());
+            let expected = format!("The folder is gone: {name}\n{next}\nExit code: {code}");
+            assert!(text_.ends_with(&expected), "{text_}");
+            assert_eq!(outcome.details["folder"], json!(home));
+            let other = session.call_too(&shell, mark.clone()).await;
+            assert_eq!(text(&other), refusal);
+            assert!(!marker.exists());
+        }
+        assert_eq!(text(&run(&mut session, &shell, show).await), here);
+    }
+}
+
+/// Otherwise an agent couldn't clean up where it has worked.
+#[tokio::test]
+async fn a_folder_can_be_deleted_as_soon_as_a_command_has_left_it() {
+    let _turn = turn().await;
+    for shell in shells() {
+        if shell.name().starts_with("Windows PowerShell") {
+            continue;
+        }
+        let mut session = Session::new();
+        run(&mut session, &shell, "mkdir left; cd left").await;
+        let clean_up = on(
+            "cd ..; Remove-Item left; [Environment]::CurrentDirectory",
+            "cd ..; rmdir left; pwd",
+        );
+        let outcome = run(&mut session, &shell, clean_up).await;
+        let home = session.folder().display();
+        let expected = format!("{home}\nFolder: {home}\nExit code: 0");
+        assert_eq!(text(&outcome), expected);
+        assert!(!session.folder().join("left").exists());
+    }
+}
+
+#[tokio::test]
+async fn without_the_folder_of_its_session_nothing_runs() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let mut session = Session::new();
+        let (home, sub) = (session.folder().to_owned(), session.folder().join("sub"));
+        let marker = session.scratch().join("ran");
+        let mark = format!("echo x > '{}'", marker.display());
+        let gone = |folder: &Path| format!("{NO_FOLDER}: {}", folder.display());
+        let nowhere = format!(
+            "No command can run until the session's folder is there again: {}",
+            home.display()
+        );
+
+        run(&mut session, &shell, "mkdir sub; cd sub").await;
+        delete(&home);
+        for expected in [format!("{}\n{nowhere}", gone(&sub)), gone(&home)] {
+            let outcome = run(&mut session, &shell, &mark).await;
+            assert_eq!(text(&outcome), expected);
+            assert!(outcome.is_error && !marker.exists());
+        }
+
+        // The shell was somewhere else before. That doesn't count any more when it has come back.
+        fs::create_dir(&home).unwrap();
+        let elsewhere = format!("cd '{}'", session.scratch().display());
+        run(&mut session, &shell, &elsewhere).await;
+        let back = format!("cd '{}'; {DELETE_OWN}", home.display());
+        let outcome = run(&mut session, &shell, &back).await;
+        let expected = format!("The folder is gone: {}\n{nowhere}", home.display());
+        assert_eq!(text(&outcome), format!("{expected}\nExit code: 0"));
+        let outcome = run(&mut session, &shell, &mark).await;
+        assert_eq!(text(&outcome), gone(&home));
+        assert!(!marker.exists());
     }
 }
 
@@ -3114,6 +3206,8 @@ async fn nothing_can_lock_a_session_out() {
     let outcome = run(&mut session, shell, command).await;
     if !outcome.is_error {
         assert!(text(&outcome).contains("isn't UTF-8"), "{}", text(&outcome));
+        let other = session.call_too(shell, json!({ "command": "pwd" })).await;
+        assert!(text(&other).starts_with(NO_FOLDER), "{}", text(&other));
         let outcome = run(&mut session, shell, "pwd").await;
         assert!(text(&outcome).contains(session.folder().to_str().unwrap()));
     }

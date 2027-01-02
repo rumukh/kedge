@@ -8,9 +8,8 @@
 use std::{
     cell::Cell,
     collections::BTreeMap,
-    env,
-    fmt::Write,
-    io,
+    env, fs,
+    io::{self, ErrorKind},
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::Arc,
@@ -21,7 +20,7 @@ use std::{
 use async_trait::async_trait;
 use sepulkit_core::{
     blob::Blobs,
-    id::{ExecutionId, PromptId, SessionId},
+    id::{ExecutionId, PromptId, RequestId, SessionId},
     message::Part,
     tool::{
         Background, CallCheck, FindInstructions, Tool, ToolContext, ToolOutcome, ToolSpec,
@@ -130,6 +129,19 @@ struct State {
     variables: BTreeMap<String, Option<String>>,
     /// Whether the agent has heard that its commands run in the other PowerShell, and not yet that this is over.
     knows_other: bool,
+    /// The last folder, if no command can start there any more.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lost: Option<Lost>,
+}
+
+/// A folder in which no command can start any more, for example because it was deleted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Lost {
+    folder: String,
+    /// The [request](Workplace::request) of the command that has found this out. The model has written all others of
+    /// the same reply for this folder, so they don't run either. Somewhere else, an `rm -r build` would delete
+    /// something else.
+    request: RequestId,
 }
 
 struct Command<'a> {
@@ -813,6 +825,7 @@ struct Call {
     has_own_limit: bool,
     background: Option<Background>,
     session: SessionId,
+    request: RequestId,
     session_folder: PathBuf,
     time_zone: Option<String>,
     work: Option<PromptId>,
@@ -838,17 +851,24 @@ impl Call {
             Some(_) => return Err("`timeout` must be more than 0.".into()),
         };
         // If the state is from a version that did this differently, starting over is fine.
-        let state = place.state.clone().map(serde_json::from_value);
+        let state = place.state.clone().map(serde_json::from_value::<State>);
+        let state = state.and_then(Result::ok).unwrap_or_default();
+        let lost = state.lost.as_ref();
+        if let Some(Lost { folder, .. }) = lost.filter(|lost| lost.request == place.request) {
+            let next = next_folder(&place.folder);
+            return Err(format!("{NO_FOLDER}: {folder}\n{next}"));
+        }
         Ok(Self {
             command,
             limit,
             has_own_limit: timeout.is_some(),
             background,
             session: place.session,
+            request: place.request,
             session_folder: place.folder.clone(),
             time_zone: place.time_zone.clone(),
             work: place.work,
-            state: state.and_then(Result::ok).unwrap_or_default(),
+            state,
         })
     }
 
@@ -910,6 +930,7 @@ impl Call {
             false => {
                 let state = State {
                     knows_other: knows_other.get(),
+                    lost: None,
                     ..self.state.clone()
                 };
                 let mut outcome = self.outcome(own_programs, command, over, state);
@@ -954,13 +975,11 @@ impl Call {
                 if folder == self.session_folder {
                     return failure(problem);
                 }
-                state.folder = None;
+                self.lose(folder, &mut state);
+                let next = next_folder(&self.session_folder);
                 return ToolOutcome {
                     state: Some(json!(state)),
-                    ..failure(format!(
-                        "{problem}\nThe next command starts in {}",
-                        self.session_folder.display()
-                    ))
+                    ..failure(format!("{problem}\n{next}"))
                 };
             }
             Err(trouble) => {
@@ -972,20 +991,11 @@ impl Call {
             }
         };
 
-        if let Some(mut changes) = ran.changes.take() {
+        let changes = ran.changes.take();
+        let last = changes.as_ref().map_or(folder, |it| &it.folder);
+        notes += &self.ends_in(last, &mut state);
+        if let Some(mut changes) = changes {
             own_programs.remove_from_changes(&mut changes.variables);
-            let moved = changes.folder != folder;
-            if moved {
-                let _ = writeln!(notes, "Folder: {}", changes.folder.display());
-            }
-            if changes.folder.to_str().is_none() {
-                notes.push_str(
-                    "The next command won't start there, because the name isn't UTF-8.\n",
-                );
-                state.folder = None;
-            } else if moved || state.folder.is_some() {
-                state.folder = Some(changes.folder);
-            }
             if cfg!(windows) {
                 // `Foo` and `FOO` are the same variable there.
                 let changed = &changes.variables;
@@ -1011,6 +1021,59 @@ impl Call {
             state: (state != self.state).then(|| json!(state)),
             ..ToolOutcome::default()
         }
+    }
+
+    /// The next command starts where this one has ended, if it can. Returns what the agent has to know about that.
+    fn ends_in(&self, folder: &Path, state: &mut State) -> String {
+        let name = folder.display();
+        let problem = match folder.to_str() {
+            _ if is_gone(folder) => format!("The folder is gone: {name}"),
+            None => {
+                format!("Folder: {name}\nNo command can start there, because the name isn't UTF-8.")
+            }
+            Some(_) => {
+                let moved = folder != self.folder();
+                if moved || state.folder.is_some() {
+                    state.folder = Some(folder.into());
+                }
+                return match moved {
+                    true => format!("Folder: {name}\n"),
+                    false => String::new(),
+                };
+            }
+        };
+        self.lose(folder, state);
+        format!("{problem}\n{}\n", next_folder(&self.session_folder))
+    }
+
+    /// Commands start in the session's folder again.
+    fn lose(&self, folder: &Path, state: &mut State) {
+        state.folder = None;
+        // If it's that one, all others are written for it as well.
+        state.lost = (folder != self.session_folder).then(|| Lost {
+            folder: folder.to_string_lossy().into(),
+            request: self.request,
+        });
+    }
+}
+
+/// Where commands start that the model writes after it has heard that they've lost their folder.
+fn next_folder(session_folder: &Path) -> String {
+    let next = match is_gone(session_folder) {
+        true => "No command can run until the session's folder is there again:",
+        false => "From now on, commands start in",
+    };
+    format!("{next} {}", session_folder.display())
+}
+
+/// Whether there's certainly no folder there any more. If a drive just doesn't answer, nobody knows that.
+fn is_gone(folder: &Path) -> bool {
+    match fs::metadata(folder) {
+        Ok(what) => !what.is_dir(),
+        Err(problem) => matches!(
+            problem.kind(),
+            ErrorKind::NotFound | ErrorKind::NotADirectory
+        ),
     }
 }
 

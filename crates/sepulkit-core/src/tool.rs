@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     blob::Blobs,
-    id::{ExecutionId, PromptId, SessionId},
+    id::{ExecutionId, PromptId, RequestId, SessionId},
     message::Part,
 };
 
@@ -48,6 +48,9 @@ pub trait Tool: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct Workplace {
     pub session: SessionId,
+    /// The request that the model has answered with this call. It writes all calls of one reply at once, so it
+    /// didn't know yet how those before this one would end.
+    pub request: RequestId,
     /// The session's folder. Relative paths start here, unless the tool's state says otherwise.
     pub folder: PathBuf,
     /// Another one that only this session has, for files that nobody needs after it, such as the full
