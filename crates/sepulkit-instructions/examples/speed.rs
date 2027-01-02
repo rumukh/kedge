@@ -81,6 +81,7 @@ fn measure(user: &Path, folder: &Path, mut work: impl FnMut(&UserFolders, &Situa
         users_folder: Some(folder),
         is_trusted: &|_| true,
         trusted_folders: &[],
+        is_locked: false,
         shell: "bash",
         date: "2026-12-26",
         scratch: folder,

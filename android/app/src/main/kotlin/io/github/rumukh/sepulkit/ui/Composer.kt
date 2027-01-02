@@ -122,7 +122,8 @@ fun NoteView(
                     Way.Trust -> {
                         // From then on, the agent runs commands without asking.
                         TextButton({ gate.pass { conversation.trust(true) } }) { Text("Trust this folder") }
-                        val asks = conversation.about?.allowsAll == AllowsAll.No
+                        val about = conversation.about
+                        val asks = about?.allowsAll == AllowsAll.No && !about.isLocked
                         val no = if (asks) "Ask me every time" else "Don't trust it"
                         TextButton({ conversation.trust(false) }) { Text(no) }
                     }

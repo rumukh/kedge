@@ -28,7 +28,7 @@ use sepulkit_link::{
     remote::{address::PORT, pairing::own_name},
 };
 use sepulkit_store::Store;
-use sepulkit_tools::Ongoing;
+use sepulkit_tools::{Locks, Ongoing};
 use tokio::{
     runtime::Handle,
     sync::{Semaphore, watch},
@@ -106,6 +106,8 @@ pub struct Host {
     pub tools: Tools,
     /// See [`Parts::ongoing`].
     pub ongoing: Ongoing,
+    /// See [`Parts::locks`].
+    locks: Arc<Locks>,
     /// Makes the next call start faster.
     pub warm_up: WarmUp,
     /// See [`Parts::clean`].
@@ -212,6 +214,7 @@ impl Host {
                 change: None,
                 choices: Some(choices.show(&memory, None)),
                 allows_all: Some(allows_all),
+                locks_strangers: parts.locks.are_on(),
                 has_chats: true,
                 last_change: None,
             }),
@@ -238,6 +241,7 @@ impl Host {
             questions: Semaphore::new(MOST_QUESTIONS),
             tools,
             ongoing: parts.ongoing,
+            locks: parts.locks,
             warm_up: parts.warm_up,
             clean: parts.clean,
             limits: parts.limits,
@@ -287,11 +291,30 @@ impl Host {
 
     /// What an agent works with. Without a system prompt, it can't do anything yet.
     pub fn setup(&self, prompt: Option<SystemPrompt>) -> Setup {
+        let is_locked = prompt.as_ref().is_some_and(|prompt| prompt.is_locked);
         let (system, trust) = match prompt {
             Some(prompt) => (prompt.text, prompt.trust),
             None => ("".into(), Trust::new()),
         };
-        self.tools.setup(system, trust, self.limits.clone())
+        self.tools
+            .setup(system, trust, self.limits.clone(), is_locked)
+    }
+
+    /// Whether commands are locked in here if the user doesn't trust the folder, and if that's possible. Blocks for less
+    /// than a millisecond, and so does the next one.
+    pub fn locks(&self, folder: &Path, allows_all: bool) -> bool {
+        // If they're off, nobody looks at anything for that.
+        self.locks.are_on()
+            && (!allows_all || self.settings.lock_with_allow_all)
+            && !self.chats.are_in(folder)
+            && !self
+                .remembered
+                .trusts_part_of(folder, |it| self.chats.find(it).is_some())
+    }
+
+    /// Whether it's possible at the moment.
+    pub fn can_lock(&self, folder: &Path) -> bool {
+        self.locks.temporary_in(folder).is_some() && self.locks(folder, false)
     }
 
     /// What the agent of this session is told first in this folder. The folder has to be one from
@@ -302,13 +325,18 @@ impl Host {
         session: SessionId,
         folder: Option<&Path>,
         sent_from: Option<&SentFrom>,
+        allows_all: bool,
     ) -> SystemPrompt {
         let date = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
+        let may_lock = folder.is_some_and(|it| {
+            !self.is_trusted(it) && self.locks.can(it) && self.locks(it, allows_all)
+        });
         let folder = folder.unwrap_or(&self.user_folders.sepulkit);
         let scratch = self.store.scratch_path(session);
         self.in_situation(folder, sent_from, &date, |it| {
             let situation = Situation {
                 scratch: &scratch,
+                is_locked: may_lock,
                 ..*it
             };
             SystemPrompt::new(&self.user_folders, &situation)
@@ -333,6 +361,7 @@ impl Host {
             },
             is_trusted: &|folder| self.is_trusted(folder),
             trusted_folders: &self.remembered.trusted_folders(),
+            is_locked: false,
             shell: self.shell,
             date,
             scratch: Path::new(""),

@@ -20,6 +20,7 @@ clap.workspace = true
 encoding_rs.workspace = true
 flate2.workspace = true
 html5gum.workspace = true
+if-addrs.workspace = true
 jiff.workspace = true
 sepulkit-link.workspace = true
 sepulkit-saved.workspace = true

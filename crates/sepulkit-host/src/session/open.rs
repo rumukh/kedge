@@ -51,6 +51,7 @@ use sepulkit_link::{
     files,
 };
 use sepulkit_store::{Session, StoreError};
+use sepulkit_tools::{INTERNET, had_internet, knows_lock};
 
 use super::{
     Answer, Job,
@@ -73,6 +74,7 @@ use crate::{
     models, names, notices, prompts,
     rpc::Fault,
     sessions::Inbox,
+    settings::Memory,
     show::{self, Show},
 };
 
@@ -657,6 +659,7 @@ impl Open {
             }
             Action::Run(work) => {
                 let call = work.call;
+                self.remember_yes(&work);
                 let place = self.place(&work);
                 let was_trusted = self.trusted_calls.remove(&call);
                 let scratch = match self.scratch() {
@@ -706,14 +709,51 @@ impl Open {
         }
     }
 
+    /// If the user has agreed that commands in this folder use the internet, later sessions don't have to ask again.
+    fn remember_yes(&self, work: &Work) {
+        let approved = work.approved.as_deref().unwrap_or_default();
+        // Otherwise, nobody has read it.
+        if approved.starts_with(INTERNET) && self.allowed.is_none() {
+            let go_online = |memory: &mut Memory| memory.go_online(&self.folder, self.id, now());
+            if let Err(error) = self.host.remembered.change(go_online) {
+                tracing::warn!(session = %self.id, %error, "couldn't remember a yes for the internet");
+            }
+        }
+    }
+
+    /// If the conversation has begun without a lock, its agent doesn't know how to ask for more than it gets in one. So
+    /// it goes on without.
+    fn knows_lock(&self) -> bool {
+        let known = self.agent.agent().known_tools();
+        known.is_empty() || knows_lock(known)
+    }
+
     fn place(&self, work: &Work) -> Workplace {
         let shell = self.agent.agent().tool_state("shell");
+        let (host, is_trusted) = (&self.host, self.is_trusted());
+        // Otherwise, it may have read something private before, where nobody was asked.
+        let is_from_here = !self.marks.moved && self.source.is_none();
+        let begun_here = is_from_here.then(|| self.agent.info().created);
+        let is_online = || host.remembered.is_online(&self.folder, self.id, begun_here);
+        // If everything is allowed, only the session itself knows it.
+        let had_internet = || shell.is_some_and(had_internet);
+        let allows_all = self.allowed.is_some();
+        let locks = !is_trusted && host.locks(&self.folder, allows_all) && self.knows_lock();
+        let is_from_trusted = || {
+            let repository = sepulkit_paths::repository(&self.folder)?;
+            let common = files::real_path(&repository.common).ok()?;
+            Some(repository.is_worktree && host.is_trusted(&common))
+        };
         Workplace {
             session: self.id,
             request: work.request,
             folder: self.agent.info().folder.clone(),
             scratch: self.host.store.scratch_path(self.id),
-            trusted: self.is_trusted(),
+            trusted: is_trusted,
+            allows_all,
+            locks,
+            is_from_trusted: locks && is_from_trusted() == Some(true),
+            internet: locks && (is_online() || allows_all && had_internet()),
             time_zone: self.marks.zone.clone(),
             work: self.agent.agent().work_of_turn().flatten(),
             trusted_folder: self.host.trusted_folder(&self.folder),
@@ -906,9 +946,11 @@ impl Open {
         self.is_folder_missing = !self.is_far && !self.folder.is_dir();
         let folder = (!self.is_far).then_some(&*self.folder);
         let sent_from = self.marks.sent_from.as_ref();
-        let prompt = self.host.system_prompt(self.id, folder, sent_from);
+        let allows_all = self.allowed.is_some();
+        let host = &self.host;
+        let prompt = host.system_prompt(self.id, folder, sent_from, allows_all);
         let shown = customizations::show(&prompt);
-        self.agent.set_setup(self.host.setup(Some(prompt)));
+        self.agent.set_setup(host.setup(Some(prompt)));
         shown
     }
 
@@ -938,8 +980,8 @@ impl Open {
         if self.agent.agent().turn().is_some() {
             return Err(Refusal::Busy.into());
         }
-        let host = self.host.clone();
-        let prompt = host.system_prompt(self.id, Some(&folder), None);
+        let (host, allows_all) = (self.host.clone(), self.allowed.is_some());
+        let prompt = host.system_prompt(self.id, Some(&folder), None, allows_all);
         let customizations = customizations::show(&prompt);
         let setup = host.setup(Some(prompt));
         // Until others can see that this one is there.
@@ -949,6 +991,7 @@ impl Open {
         drop(kept);
         // Even if it isn't saved yet, the agent is there from now on.
         host.chats.mark(&mut self.marks, &folder, before);
+        self.marks.moved = true;
         self.marks.sent_from = None;
         self.marks_have_changed();
         self.folder = folder;
@@ -1654,6 +1697,7 @@ impl Open {
         let chat_folders = self.host.chats.of(self.agent.info());
         let mut extra = SessionExtra {
             trusted: Some(self.is_trusted()),
+            locked: !self.is_trusted() && self.knows_lock() && self.host.can_lock(&self.folder),
             model: Some(models::selection(&model)),
             damaged: None,
             model_missing: self.is_model_missing(),

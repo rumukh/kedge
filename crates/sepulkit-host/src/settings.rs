@@ -13,10 +13,18 @@ use std::{
 
 use sepulkit_core::{
     agent::ModelChoice,
+    id::SessionId,
     message::{Cost, Usage},
     model::{CachePrices, ModelInfo, PriceStep},
+    time::Timestamp,
 };
-use sepulkit_link::{choices::What, files::real_path, place::SETTINGS, remote::address::Address};
+use sepulkit_link::{
+    choices::What,
+    files::real_path,
+    place::{POWERSHELL, Place, SETTINGS, STRANGERS},
+    remote::address::Address,
+};
+use sepulkit_tools::ForStrangers;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
@@ -52,6 +60,12 @@ pub struct Settings {
     /// Whether extensions start. If not, all of them are off until somebody switches them on. That
     /// helps if one of them is in the way.
     pub extensions: bool,
+    /// Whether commands are locked in where the user doesn't trust the folder. If not, each of them asks there. It's off
+    /// until that has run on a computer with Intel or AMD.
+    pub lock: bool,
+    /// Whether they're also locked in there if the user has allowed everything. Then nobody is asked, and the agent lets
+    /// out what needs more.
+    pub lock_with_allow_all: bool,
     // `administrator` is there as well, but `Place::check` reads it before there's a log.
 }
 
@@ -66,6 +80,8 @@ impl Default for Settings {
             import_in_background: None,
             keep_cache: None,
             extensions: true,
+            lock: false,
+            lock_with_allow_all: false,
         }
     }
 }
@@ -118,6 +134,9 @@ impl Settings {
 #[serde(default)]
 pub struct Memory {
     pub trusted_folders: Vec<PathBuf>,
+    /// The folders that they don't trust, but where commands may use the internet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub online_folders: Vec<Online>,
     /// The model for new sessions.
     pub model: Option<ModelChoice>,
     /// Whether the user wanted a [long context](ModelChoice::long_context) the last time that there
@@ -156,6 +175,16 @@ pub struct Memory {
     /// What only a newer version knows.
     #[serde(flatten)]
     pub more: Map<String, Value>,
+}
+
+/// See [`Memory::online_folders`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Online {
+    folder: PathBuf,
+    /// Counts for all sessions that start after this. Those from before may have read something private by then, so each
+    /// of them has to ask itself.
+    since: Timestamp,
+    asked: Vec<SessionId>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -299,6 +328,17 @@ impl Remembered {
         self.lock().trusted_folder(folder).is_some()
     }
 
+    /// Whether the user trusts something that programs in this folder can change: a folder in it, or another worktree of
+    /// its repository. What they leave there runs without a lock later, such as a hook. Nobody has to trust a chat, but
+    /// it's the same for that.
+    pub fn trusts_part_of(&self, folder: &Path, is_chat: impl Fn(&Path) -> bool) -> bool {
+        let worktrees = sepulkit_paths::worktrees(folder);
+        let memory = self.lock();
+        let is_trusted = |it: &PathBuf| memory.trusted_folder(it).is_some() || is_chat(it);
+        let mut inside = memory.trusted_folders.iter();
+        inside.any(|it| is_within(it, folder)) || worktrees.iter().any(is_trusted)
+    }
+
     /// Those about which they've said that.
     pub fn trusted_folders(&self) -> Vec<PathBuf> {
         self.lock().trusted_folders.clone()
@@ -307,6 +347,17 @@ impl Remembered {
     /// See [`Memory::trusted_folder`].
     pub fn trusted_folder(&self, folder: &Path) -> Option<PathBuf> {
         self.lock().trusted_folder(folder).cloned()
+    }
+
+    /// Whether the user has agreed that commands in this folder use the internet, as far as this session may go by that.
+    /// `begun` is `None` if it hasn't begun there.
+    pub fn is_online(&self, folder: &Path, session: SessionId, begun: Option<Timestamp>) -> bool {
+        let memory = self.lock();
+        let mut online = memory.online_folders.iter();
+        online.any(|it| {
+            let is_later = begun.is_some_and(|begun| it.since < begun);
+            is_same(&it.folder, folder) && (is_later || it.asked.contains(&session))
+        })
     }
 }
 
@@ -399,18 +450,47 @@ impl Memory {
         trusted.min_by_key(|trusted| trusted.components().count())
     }
 
-    /// Takes the trust in exactly this folder back. Returns whether there was any.
+    /// Takes the trust in exactly this folder back, and the yes for the internet. Returns whether there was any trust.
     pub fn distrust(&mut self, folder: &Path) -> bool {
         let before = self.trusted_folders.len();
-        let is_another = |it: &PathBuf| !is_within(it, folder) || !is_within(folder, it);
-        self.trusted_folders.retain(is_another);
+        self.trusted_folders.retain(|it| !is_same(it, folder));
+        self.online_folders
+            .retain(|it| !is_same(&it.folder, folder));
         self.trusted_folders.len() < before
+    }
+
+    /// The user has just agreed in this session that commands in this folder use the internet.
+    pub fn go_online(&mut self, folder: &Path, session: SessionId, now: Timestamp) {
+        let mut known = self.online_folders.iter_mut();
+        match known.find(|it| is_same(&it.folder, folder)) {
+            Some(known) if known.asked.contains(&session) => {}
+            Some(known) => known.asked.push(session),
+            None => self.online_folders.push(Online {
+                folder: folder.into(),
+                since: now,
+                asked: vec![session],
+            }),
+        }
+    }
+}
+
+/// What it takes to lock commands in, and whether the user wants that.
+pub fn for_strangers(place: &Place) -> ForStrangers {
+    let settings = Settings::read(&place.folder).unwrap_or_default();
+    ForStrangers {
+        projects: place.folder.join(STRANGERS),
+        powershell: place.folder.join(POWERSHELL),
+        are_wanted: settings.lock,
     }
 }
 
 fn is_damage(error: &io::Error) -> bool {
     use io::ErrorKind::{InvalidData, UnexpectedEof};
     matches!(error.kind(), InvalidData | UnexpectedEof)
+}
+
+fn is_same(one: &Path, other: &Path) -> bool {
+    is_within(one, other) && is_within(other, one)
 }
 
 fn is_within(folder: &Path, parent: &Path) -> bool {
@@ -556,6 +636,64 @@ mod tests {
             let shouted = trusted.to_string_lossy().to_uppercase();
             assert!(again.is_trusted(Path::new(&shouted)));
         }
+    }
+
+    #[test]
+    fn what_a_folder_can_change_counts_as_part_of_it() {
+        let root = tempfile::tempdir().unwrap();
+        let root = real_path(root.path()).unwrap();
+        let [all, shop, tree] = ["all", "all/shop", "tree"].map(|name| root.join(name));
+        let own = shop.join(".git/worktrees/tree");
+        for folder in [&tree, &own, &root.join("settings")] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(own.join("gitdir"), tree.join(".git").to_str().unwrap()).unwrap();
+        let remembered = Remembered::open(&root.join("settings")).unwrap();
+        for (trusted, expected) in [
+            (None, [false; 3]),
+            (Some(&root.join("another")), [false; 3]),
+            (Some(&shop.join("src")), [true, true, false]),
+            (Some(&tree), [false, true, true]),
+        ] {
+            let trust = |memory: &mut Memory| {
+                memory.trusted_folders = trusted.into_iter().cloned().collect();
+            };
+            remembered.change(trust).unwrap();
+            let found = [&all, &shop, &tree].map(|it| remembered.trusts_part_of(it, |_| false));
+            assert_eq!(found, expected, "{trusted:?}");
+        }
+        remembered
+            .change(|memory| memory.trusted_folders.clear())
+            .unwrap();
+        // An agent can have made that worktree in the folder of a chat.
+        assert!(remembered.trusts_part_of(&shop, |it| it == tree));
+    }
+
+    /// A session from before could have read something private by then.
+    #[test]
+    fn a_yes_for_the_internet_counts_for_later_sessions() {
+        let (folder, other) = (Path::new("/made/up"), Path::new("/made/up/sub"));
+        let at = |time| Timestamp(time);
+        let [asking, earlier, later] = [(); 3].map(|()| SessionId::new());
+        let root = tempfile::tempdir().unwrap();
+        let remembered = Remembered::open(root.path()).unwrap();
+        let online = |session, begun| remembered.is_online(folder, session, Some(at(begun)));
+        assert!(!online(later, 30));
+        let say_yes = |session, now| {
+            let change = |memory: &mut Memory| memory.go_online(folder, session, at(now));
+            remembered.change(change).unwrap();
+        };
+        say_yes(asking, 20);
+        assert!(online(asking, 10) && online(later, 30));
+        assert!(!online(earlier, 10));
+        assert!(!remembered.is_online(other, later, Some(at(30))));
+        assert!(!remembered.is_online(folder, later, None));
+        say_yes(earlier, 40);
+        assert!(online(asking, 10) && online(later, 30) && online(earlier, 10));
+
+        let take_back = |memory: &mut Memory| _ = memory.distrust(folder);
+        remembered.change(take_back).unwrap();
+        assert!(!online(asking, 10) && !online(later, 30));
     }
 
     /// Earlier versions didn't know that some models cost more in a long conversation.

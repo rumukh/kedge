@@ -28,6 +28,11 @@ pub struct ToolSpec {
 pub trait Tool: Send + Sync {
     fn spec(&self) -> &ToolSpec;
 
+    /// The same where commands are locked in, if calls can want something else there.
+    fn spec_in_lock(&self) -> Option<&ToolSpec> {
+        None
+    }
+
     /// How earlier versions have described it, as far as all of that still holds. A session that has started with one
     /// of these keeps it. With another description, it would have to start a fresh stretch. A test in `sepulkit-host`
     /// knows what each release has said, and fails if something of it is missing here.
@@ -56,8 +61,18 @@ pub struct Workplace {
     /// Another one that only this session has, for files that nobody needs after it, such as the full
     /// output of a command. It may not exist yet.
     pub scratch: PathBuf,
-    /// Whether the user trusts this folder. If not, everything but reading needs approval.
+    /// Whether the user trusts this folder. If not, everything but reading needs approval or is locked in.
     pub trusted: bool,
+    /// Whether everything is allowed in this session. Then nobody looks at a question.
+    pub allows_all: bool,
+    /// Whether commands are locked in here, if the system can do that.
+    pub locks: bool,
+    /// Whether this is a worktree of a repository that the user trusts, although they don't trust this folder. Then its
+    /// `.git` is none of its business.
+    pub is_from_trusted: bool,
+    /// Whether commands may use the internet that are locked in. From then on, they could send away whatever gets
+    /// into this session.
+    pub internet: bool,
     /// What time it is for whoever the agent works for, such as `Europe/Berlin`. They may be somewhere
     /// else than this computer. `None` if nobody knows it.
     pub time_zone: Option<String>,

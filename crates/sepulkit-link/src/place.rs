@@ -34,6 +34,13 @@ pub const HOST_FOLDER: &str = "host";
 /// What agents have thrown away.
 const SAVED: &str = "saved";
 
+/// Has the caches and temporary files of each folder that the user doesn't trust. Only programs from there may write in
+/// it.
+pub const STRANGERS: &str = "strangers";
+
+/// Has the PowerShell for them, if there's no other one that can be locked in.
+pub const POWERSHELL: &str = "powershell";
+
 /// What's known about a version, in its folder.
 pub const ABOUT_VERSION: &str = "version.json";
 
@@ -60,7 +67,7 @@ pub enum Own {
 }
 
 /// What the programs need. If all of it is gone, the next installation brings it back.
-pub const PROGRAMS: [Own; 15] = [
+pub const PROGRAMS: [Own; 17] = [
     Own::Folder("bin"),
     Own::Folder(CHANGES),
     Own::Folder("copilot/runtime"),
@@ -72,8 +79,10 @@ pub const PROGRAMS: [Own; 15] = [
     Own::File(LOCK),
     Own::Folder("logs"),
     Own::Folder("playwright"),
+    Own::Folder(POWERSHELL),
     Own::File("room"),
     Own::File(SERVICE),
+    Own::Folder(STRANGERS),
     Own::Folder("temp"),
     Own::Folder(VERSIONS),
 ];

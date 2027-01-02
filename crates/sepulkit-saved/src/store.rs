@@ -11,7 +11,7 @@ use std::{
     collections::HashMap,
     ffi::OsStr,
     fs,
-    hash::{DefaultHasher, Hasher},
+    hash::{BuildHasher, DefaultHasher, Hasher, RandomState},
     io::{self, Read},
     iter,
     path::{Path, PathBuf},
@@ -762,13 +762,16 @@ impl Kept {
                 ));
             }
             create_folders(above)?;
+            // Otherwise, a program of a stranger could still turn it into a link.
+            #[cfg(windows)]
+            let _held = patiently(|| paths::held::hold(above))?;
             // A copy belongs to whoever may open the folder here, and a new one to whoever may open that one.
             if is_last && !self.is_copy {
                 return patiently(|| fs::rename(&self.place, &self.path));
             }
-            let new = self
-                .path
-                .with_file_name(format!(".sepulkit-{}", std::process::id()));
+            // With a name that they know, there could be a link already.
+            let name = RandomState::new().hash_one(&self.path);
+            let new = self.path.with_file_name(format!(".sepulkit-{name:x}"));
             let copied = copy(&self.place, &new, self.modified.map(time));
             copied
                 .and_then(|()| fs::rename(&new, &self.path))

@@ -6796,6 +6796,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "html5gum",
+ "if-addrs",
  "jiff 0.2.46",
  "reqwest",
  "rustix",
@@ -7166,6 +7167,7 @@ version = "0.10.0"
 dependencies = [
  "ignore",
  "tempfile",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -7283,6 +7285,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures-util",
+ "if-addrs",
  "ignore",
  "image",
  "libc",
@@ -7300,6 +7303,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "windows-registry 0.101.0",
  "windows-sys 0.101.0",
 ]
 
