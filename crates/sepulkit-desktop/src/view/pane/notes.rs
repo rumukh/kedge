@@ -158,6 +158,13 @@ impl Pane {
 
     /// The old folder may not exist any more, or the user wants to go on somewhere else.
     pub fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(start) = self.start.clone() {
+            // It's too late once the first prompt is on its way.
+            if !self.is_locked() {
+                start.update(cx, |start, cx| start.change_folder(window, cx));
+            }
+            return;
+        }
         let (hosts, host) = (self.hosts.clone(), self.key.host.clone());
         let missing = self.folder(cx).filter(|_| self.extra(cx).folder_missing);
         let chosen =

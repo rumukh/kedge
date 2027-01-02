@@ -272,7 +272,7 @@ impl Start {
         self.picker.update(cx, |picker, cx| picker.take(folder, cx));
     }
 
-    fn change_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn change_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.place = None;
         self.has_declined = false;
         self.has_trusted = false;

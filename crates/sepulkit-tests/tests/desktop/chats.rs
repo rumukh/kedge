@@ -103,16 +103,26 @@ async fn ask(app: &mut Driver) {
     until_names(app, &["Only a question"]).await;
 }
 
-/// Opens the question where the agent should work.
-async fn move_it(app: &mut Driver) {
+async fn search_command(app: &mut Driver) {
     app.press("f1");
     app.write("another folder");
     app.press("enter");
+}
+
+/// Opens the question where the agent should work.
+async fn move_it(app: &mut Driver) {
+    search_command(app).await;
     app.until_dialog(true).await;
 }
 
 async fn become_work(app: &mut Driver) {
     app.until_pane("page for the first session", |pane, _| pane.is_new())
+        .await;
+    app.press("ctrl-t");
+    app.until_editor().await;
+    // Before it has begun, the same command leads back to the folders.
+    search_command(app).await;
+    app.until_pane("no place yet", |pane, cx| !pane.is_new_chat(cx))
         .await;
     app.press("ctrl-t");
     app.until_editor().await;
