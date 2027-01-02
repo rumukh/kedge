@@ -22,7 +22,7 @@ use sepulkit_core::{
     agent::{
         Action, CallEnd, CallState, Changed, Decision, Delivery, Event, FailureKind, Input, Item,
         Limits, ModelChoice, NoteReason, Output, Prompt, Record, Setup, Stopped, Stretch,
-        StretchReason, TurnEnd, Work,
+        StretchReason, TimesKept, TurnEnd, Work,
     },
     blob::BlobId,
     id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
@@ -727,6 +727,15 @@ fn files_of_earlier_versions_open() {
 
         player.reply(vec![says("Fine.")], None);
         check_everything(folder.path(), &player);
+        drop(player);
+
+        // Many of them have only saved the end of a request that kept the conversation in the cache.
+        let store = Store::open(folder.path(), Duration::from_secs(5)).unwrap();
+        let reader = store.read(SESSION).unwrap();
+        let mut times = TimesKept::default();
+        let log = reader.log(1).unwrap();
+        log.iter().for_each(|entry| times.see(entry));
+        assert_eq!(reader.times_kept().unwrap(), times.all());
     }
     assert!(versions > 0);
 }

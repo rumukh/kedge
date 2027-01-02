@@ -19,7 +19,8 @@ use crate::names::id_of;
 pub struct Summary {
     /// What has happened to files, such as `2 files changed +31 −6, maybe 1 more`.
     pub title: String,
-    /// Everything else, such as ``then `cargo test` passed``. If it has several parts, they have ` · ` between them.
+    /// Everything else, such as ``1 of them is an existing test · then `cargo test` passed``. If it has several parts,
+    /// they have ` · ` between them.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
     /// [`Tone::Failed`] if a check or an edit has failed, and nothing has made up for that. Otherwise, it's
@@ -116,8 +117,8 @@ pub struct ChangedFile {
     pub added: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub removed: Option<u64>,
-    /// What else there's to say about it, such as `new`, ``while `cargo update` ran``, ``gone after `rm a.txt` ran`` or
-    /// `an edit failed`. It's empty if an edit has changed it, and nothing else.
+    /// What else there's to say about it, such as `new`, `existing test`, ``while `cargo update` ran``, ``gone after
+    /// `rm a.txt` ran`` or `an edit failed`. It's empty if an edit has changed it, and nothing else.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
     #[serde(skip_serializing_if = "Tone::is_quiet")]

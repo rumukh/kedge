@@ -4,7 +4,6 @@
 use super::*;
 
 /// Computes for so many seconds without a word. Who it is, it writes into a file, and says it at the end.
-#[cfg(any(windows, target_os = "linux"))]
 fn quiet_build(seconds: u32) -> String {
     let command = on(
         "Add-Content starts.txt $PID; $end = [DateTime]::UtcNow.AddSeconds(#); \
@@ -16,7 +15,6 @@ fn quiet_build(seconds: u32) -> String {
 }
 
 /// It goes on as the same process, it never starts again, and its agent hears of its end once.
-#[cfg(any(windows, target_os = "linux"))]
 #[tokio::test]
 async fn a_quiet_build_goes_on_at_its_limit() {
     let _turn = turn().await;
@@ -71,12 +69,8 @@ async fn whatever_hangs_is_stopped_at_its_limit() {
         let (outcome, limit) = until_stopped(&shell, &session, || command.into()).await;
         let said = text(&outcome);
         assert!(outcome.is_error, "{said}");
-        let why = match cfg!(any(windows, target_os = "linux")) {
-            true => {
-                " s: no output, no data read or written, and hardly any processor time. Everything"
-            }
-            false => " s. Everything",
-        };
+        let why =
+            " s: no output, no data read or written, and hardly any processor time. Everything";
         let begin =
             format!("it begins\nThe command was stopped after its limit of {limit} s. It had ");
         let (since, rest) = said.strip_prefix(&begin).unwrap().split_once(why).unwrap();
@@ -108,15 +102,12 @@ async fn there_are_other_signs_of_work() {
             on(
                 "$part = [byte[]]::new(400000); $file = [IO.File]::Create(\"$PWD/model\"); while ($true) { \
                  $file.Write($part, 0, $part.Length); $file.Flush(); Start-Sleep -Milliseconds 200 }",
-                "while :; do head -c 400000 /dev/zero >> model; sleep 0.2; done",
+                // The shell does that itself. Otherwise, macOS only knows it until each of the others has ended.
+                "while :; do printf %0400000d 0 >> model; sleep 0.2; done",
             ),
             " of processor time and has read and written ",
         );
-        let all = [
-            Some(talks),
-            (!cfg!(target_os = "macos")).then_some(downloads),
-        ];
-        for (command, sign) in all.into_iter().flatten() {
+        for (command, sign) in [talks, downloads] {
             let arguments = json!({ "command": command, "timeout": 5 });
             let (call, outcome) = start(&shell, &session, arguments).await;
             let said = text(&outcome);
@@ -299,10 +290,9 @@ async fn the_next_host_decides_about_a_limit() {
                 " waiting for something elsewhere, that may still go on.\n",
             ];
             assert!(!hangs || why.iter().all(|it| end.contains(it)), "{end}");
-            // That's a quarter of its limit. On macOS, only its silence counts, and that's known.
-            let least = Duration::from_millis(1_900);
+            // That's a quarter of its limit.
             let watched = moved.elapsed();
-            assert!(cfg!(target_os = "macos") || watched >= least, "{watched:?}");
+            assert!(watched >= Duration::from_millis(1_900), "{watched:?}");
         }
     }
 }

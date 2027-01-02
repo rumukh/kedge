@@ -246,20 +246,15 @@ impl Running {
         // When to take more output, and when to say that there's nothing new.
         let mut next_output = None;
         let mut next_silence = None;
-        #[cfg(target_os = "linux")]
         let started = Instant::now();
-        #[cfg(target_os = "linux")]
         let mut next_measure = super::next_measure(started, started);
-        #[cfg(target_os = "linux")]
-        let measure = |guardian| {
-            let overview = Overview::now();
-            effort(
-                overview.effort_below(guardian),
-                &overview.asks_below(guardian),
-            );
+        let measure = |running: &Self| {
+            if let Some(program) = running.program {
+                let place = left::place_of(running.guardian.0, program);
+                let overview = Overview::now();
+                effort(overview.effort_in(place), &overview.asks_in(place));
+            }
         };
-        #[cfg(not(target_os = "linux"))]
-        let _ = effort;
         let [mut notes_open, mut output_open] = [true, true];
 
         loop {
@@ -277,8 +272,7 @@ impl Running {
             };
             if until <= now && !has_news() {
                 if let Some(goes_on) = goes_on.filter(|_| patience.is_none()) {
-                    #[cfg(target_os = "linux")]
-                    measure(self.guardian.0);
+                    measure(&self);
                     if goes_on() {
                         continue;
                     }
@@ -291,13 +285,12 @@ impl Running {
                 patience = Some(Instant::now() + PATIENCE);
                 continue;
             }
-            #[cfg(target_os = "linux")]
             if next_measure <= now {
                 next_measure = super::next_measure(started, now);
                 // Once it has to end, most of it may be gone. Then this would say that it has done nothing and that it
                 // can't ask anybody.
                 if patience.is_none() {
-                    measure(self.guardian.0);
+                    measure(&self);
                 }
             }
             if is_due(next_output) {
@@ -318,9 +311,7 @@ impl Running {
             let is_sent = sent == message.len();
             let has_room = input.is_none_or(|input| !input.is_full());
             let next = [next_output, next_silence].into_iter().flatten();
-            #[cfg(target_os = "linux")]
-            let next = next.chain([next_measure]);
-            let next = next.fold(until, Instant::min);
+            let next = next.chain([next_measure]).fold(until, Instant::min);
             let to_program = self.message.as_ref().filter(|_| !is_sent);
             // There has to be something that goes on, and nobody else can send the rest of this.
             let can_pause = self.control.is_some()
