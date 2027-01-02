@@ -37,6 +37,9 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
     /** The folders to choose from, and the device that they're on. */
     var folders: Show.Folders? by mutableStateOf(null)
 
+    /** What the user should know before something happens to sessions. Whoever asks them takes it away. */
+    var before: Before? by mutableStateOf(null)
+
     /** A new session that's just been made. Whoever goes there takes it away. */
     var begun: Show.Begun? by mutableStateOf(null)
 
@@ -143,6 +146,22 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
         send(Order.Delete(session, isUnsent))
     }
 
+    /** The user wants this. If it's only one session, it's also about everything below it. */
+    fun ask(fate: Fate, sessions: List<SessionKey>) = send(Order.Ask(fate, sessions))
+
+    /** They know what it means. What they can take back, they can take back for a while. */
+    fun decide(before: Before, onlyFirst: Boolean) {
+        val sessions = if (onlyFirst) before.sessions.take(1) else before.sessions
+        if (before.fate == Fate.Delete) {
+            sessions.filter { it !in screens }.forEach(conversations::remove)
+        }
+        send(Order.Decide(before.fate, sessions))
+        if (before.fate == Fate.Archive) {
+            val what = if (sessions.size == 1) "1 session is" else "${sessions.size} sessions are"
+            say(Word("$what in the archive.", "Undo") { send(Order.Decide(Fate.TakeBack, sessions)) })
+        }
+    }
+
     /** What the user has written for a session that doesn't exist any more goes to another one. */
     fun moveDraft(from: SessionKey, to: SessionKey) {
         conversations.remove(from)
@@ -174,6 +193,7 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
             is Show.Forgotten -> forget(show.host)
             is Show.Pairing -> pairing = show.state
             is Show.List -> sessions = show.list
+            is Show.Before -> before = show.before
             is Show.Models -> models[show.host] = show.models
             is Show.Folders -> folders = show
             is Show.Begun -> begun = show

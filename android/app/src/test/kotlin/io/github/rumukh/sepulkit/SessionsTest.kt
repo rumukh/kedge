@@ -1,18 +1,26 @@
 package io.github.rumukh.sepulkit
 
 import android.app.Application
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.dp
 import io.github.rumukh.sepulkit.ui.SessionsScreen
 import io.github.rumukh.sepulkit.ui.ShareScreen
 import io.github.rumukh.sepulkit.ui.Theme
@@ -113,6 +121,21 @@ class SessionsTest {
         compose.runOnIdle { assertEquals("", last().search) }
     }
 
+    /** Whoever looks for something may want to tidy up what comes. */
+    @Test
+    fun `where something was said, its session can be selected`() {
+        phone.take(Show.List(found()))
+        show()
+        hold("Why the cache is slow")
+        tapOn("Select")
+        tapOn("Update the dependencies")
+        compose.onNodeWithText("2 selected").assertExists()
+        compose.onNodeWithContentDescription("Archive").performClick()
+        val all = listOf(found().sessions.first { it.title == "Why the cache is slow" }.key, session("said-1"))
+        compose.runOnIdle { assertEquals(Order.Ask(Fate.Archive, all), orders.last()) }
+        assertEquals(emptyList<SessionKey>(), opened)
+    }
+
     /** They're about to tap on one of the others. */
     @Test
     fun `nothing moves on the way to an agent when a run is over`() {
@@ -125,5 +148,100 @@ class SessionsTest {
         val before = place()
         compose.runOnIdle { phone.take(Show.List(Sessions(list.drop(1)))) }
         assertEquals(before, place())
+    }
+
+    private fun tapOn(text: String) {
+        compose.onNodeWithText(text).performClick()
+        compose.waitForIdle()
+    }
+
+    private fun scrollTo(text: String) {
+        compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(text))
+    }
+
+    private fun hold(text: String) {
+        compose.onNodeWithText(text).performTouchInput { longClick() }
+        compose.waitForIdle()
+    }
+
+    private fun session(id: String) = SessionKey(row.key.host, "ahp-session:/$id")
+
+    @Test
+    fun `what's below a session is one tap away`() {
+        phone.take(Show.List(families(isOpen = false)))
+        show()
+        val open = { orders.filterIsInstance<Order.List>().last().open }
+        // A finger that only comes near to it means the same.
+        compose.onNodeWithContentDescription("Show the 7 sessions below it").performTouchInput {
+            click(bottomCenter + Offset(0f, 8.dp.toPx()))
+        }
+        compose.runOnIdle { assertEquals(listOf(session("plan")), open()) }
+        compose.runOnIdle { phone.take(Show.List(families(isOpen = true))) }
+        // One that needs the user is in there and at the top.
+        compose.onAllNodesWithText("Measure how it scrolls").assertCountEquals(2)
+        compose.onAllNodesWithText("Measure how it scrolls").onFirst().performClick()
+        compose.onNodeWithContentDescription("Hide the 7 sessions below it").performClick()
+        compose.runOnIdle { assertEquals(emptyList<SessionKey>(), open()) }
+        assertEquals(listOf(session("scrolls")), opened)
+    }
+
+    @Test
+    fun `several sessions go after one question`() {
+        phone.take(Show.List(families(isOpen = true)))
+        show()
+        hold("Words for the release notes")
+        tapOn("Select")
+        // A closed row stands for everything below it.
+        scrollTo("Which models can hear a recording?")
+        tapOn("Which models can hear a recording?")
+        compose.onNodeWithText("14 selected").assertExists()
+        scrollTo("Words for the release notes")
+        tapOn("Words for the release notes")
+        compose.onNodeWithText("13 selected").assertExists()
+        assertEquals(emptyList<SessionKey>(), opened)
+        compose.onNodeWithContentDescription("Delete").performClick()
+        val all = listOf(session("hearing")) + (1..12).map { session("test-$it") }
+        compose.runOnIdle { assertEquals(Order.Ask(Fate.Delete, all), orders.last()) }
+
+        val question = beforeDeleting.copy(sessions = all)
+        compose.runOnIdle { phone.take(Show.Before(question)) }
+        tapOn("Cancel")
+        compose.onNodeWithText("13 selected").assertExists()
+        compose.runOnIdle { phone.take(Show.Before(question)) }
+        tapOn("Only this one")
+        assertEquals(Order.Decide(Fate.Delete, all.take(1)), orders.last { it !is Order.List })
+        compose.onNodeWithText("Sessions").assertExists()
+    }
+
+    @Test
+    fun `what the user can take back needs no question`() {
+        phone.take(Show.List(families(isOpen = false)))
+        show()
+        hold("Drafts survive a crash")
+        tapOn("Select")
+        compose.onNodeWithContentDescription("Archive").performClick()
+        val all = listOf(session("drafts"))
+        val question = beforeDeleting.copy(fate = Fate.Archive, sessions = all, isHarmless = true)
+        compose.runOnIdle { phone.take(Show.Before(question)) }
+        compose.onNodeWithText("Sessions").assertExists()
+        phone.words.single().act()
+        val decided = orders.filterIsInstance<Order.Decide>()
+        assertEquals(listOf(Order.Decide(Fate.Archive, all), Order.Decide(Fate.TakeBack, all)), decided)
+        // Whatever is below it can go with it, so that's something else.
+        hold("Plan the next version")
+        compose.onNodeWithText("Archive what's below it").assertDoesNotExist()
+        tapOn("Archive…")
+        assertEquals(Order.Ask(Fate.Archive, listOf(session("plan"))), orders.last { it !is Order.List })
+    }
+
+    /** It's only in the list because of them, and the user wants both to go. */
+    @Test
+    fun `what's below an archived session can follow it`() {
+        val all = families(isOpen = false).sessions
+        phone.take(Show.List(Sessions(all.map { if (it.title == "Plan the next version") it.copy(isArchived = true) else it })))
+        show()
+        hold("Plan the next version")
+        tapOn("Archive what's below it")
+        assertEquals(Order.Ask(Fate.Archive, listOf(session("plan"))), orders.last { it !is Order.List })
     }
 }

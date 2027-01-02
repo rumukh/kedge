@@ -24,6 +24,8 @@ enum class Icon(private val lines: String, private val isFilled: Boolean = false
             "c-.6.7-1.1 1.2-1.1 2.3"
     ),
     Group("M3 4.5h10M3 8h10M3 11.5h6"),
+    /** What an agent has started. */
+    Below("M4 3v4.6c0 1.1.9 2 2 2h6.6M9.9 6.8l2.9 2.8-2.9 2.8"),
     Closed("M6 4l4 4-4 4"),
     Open("M4 6l4 4 4-4"),
     Cross("M4.5 4.5l7 7M11.5 4.5l-7 7"),
@@ -49,6 +51,7 @@ enum class Icon(private val lines: String, private val isFilled: Boolean = false
         isFilled = true,
     ),
     Add("M8 3.2v9.6M3.2 8h9.6"),
+    Less("M3.2 8h9.6"),
     Back("M9.5 3.5L5 8l4.5 4.5"),
     Search("M3 7a4 4 0 1 0 8 0a4 4 0 1 0-8 0M10 10l3.2 3.2"),
     Device("M2.5 3.5h11v7h-11zM6 13h4M8 10.5V13"),

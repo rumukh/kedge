@@ -10,7 +10,7 @@ use std::{
 };
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
-use sepulkit_desktop::{key::SessionKey, work::When};
+use sepulkit_desktop::{key::SessionKey, several::Fate, work::When};
 use sepulkit_link::{
     devices::{DEVICES, PAIR, PairingCode, Rights, StartPairing},
     extension::HOST,
@@ -18,9 +18,9 @@ use sepulkit_link::{
 };
 use sepulkit_mobile::{
     message::{
-        self, Alerts, AllowsAll, Answer, Attached, Choice, Connection, Did, Folders, InBackground,
-        List, Model, Notice, NoticeKind, Order, Pairing, PanelKey, PanelName, Picture, Piece,
-        Ready, Scope, Section, Seen, Show, State, Way,
+        self, Alerts, AllowsAll, Answer, Attached, Before, Choice, Connection, Did, Folders,
+        InBackground, List, Model, Notice, NoticeKind, Order, Pairing, PanelKey, PanelName,
+        Picture, Piece, Ready, Scope, Section, Seen, Show, State, Way,
     },
     parts::Node,
     phone::{Phone, Start},
@@ -53,6 +53,8 @@ struct Screen {
     forgotten: usize,
     pairing: Option<Pairing>,
     list: List,
+    /// What the user should know before something happens to several sessions.
+    before: Option<Before>,
     models: Vec<Model>,
     folders: Option<Folders>,
     /// A new session, and its folder.
@@ -106,6 +108,7 @@ impl Screen {
             }
             Show::Pairing { state } => self.pairing = Some(state),
             Show::List { list } => self.list = list,
+            Show::Before { before } => self.before = Some(before),
             Show::Models { models, .. } => self.models = models,
             Show::Folders { folders, .. } => self.folders = Some(folders),
             Show::Begun { session, folder } => self.begun = Some((session, folder)),
@@ -847,6 +850,63 @@ async fn a_phone_can_do_what_matters_most() {
     assert_eq!(app.screen.problems, [""; 0]);
 }
 
+/// What its agent has started is below a session, and goes the same way after one question.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_goes_with_what_its_agent_has_started() {
+    let (server, line) = server().await;
+    let mut there = server.client().await;
+    let plan = there.new_session(&server).await;
+    there.ask(&plan, &prompt("Plan it", &[say("Done.")])).await;
+    let build = ["new", "--id", "build", &prompt("Build it", &[say("Done.")])];
+    let started = as_agent(plan.name(), &mut server.sepulkit(&build));
+    assert_eq!(started.code, 0, "{started:?}");
+    let other = there.new_session(&server).await;
+    there.ask(&other, &prompt("Other", &[say("Done.")])).await;
+
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    let until_listed = |app: &mut App, expected: &[(&str, usize)]| {
+        app.until("these sessions", |screen| {
+            let sessions = screen.list.sessions.iter();
+            let below = |it: &message::Session| it.below.as_ref().map_or(0, |it| it.all.len());
+            let listed: Vec<_> = sessions.map(|it| (&*it.title, below(it))).collect();
+            (listed == expected).then_some(())
+        });
+    };
+    let decide = |app: &mut App, fate: Fate, title: &str| {
+        let sessions = vec![app.key(&plan)];
+        app.order(Order::Ask { fate, sessions });
+        let before = app.until("the question", |screen| {
+            screen.before.clone().filter(|it| it.fate == fate)
+        });
+        let about: Vec<_> = before.all.iter().map(|it| (&*it.title, it.level)).collect();
+        assert_eq!(about, [("Plan it", 0), ("Build it", 1)]);
+        assert_eq!(before.title, title);
+        let (fate, sessions) = (before.fate, before.sessions);
+        app.order(Order::Decide { fate, sessions });
+    };
+    until_listed(&mut app, &[("Other", 0), ("Plan it", 1)]);
+    let what = "“Plan it” and the session below it";
+    let name = app.screen.hosts[0].name.clone();
+    decide(
+        &mut app,
+        Fate::Archive,
+        &format!("Archive {what} on {name}?"),
+    );
+    until_listed(&mut app, &[("Other", 0)]);
+    let back = format!("Take back {what} on {name} from the archive?");
+    decide(&mut app, Fate::TakeBack, &back);
+    until_listed(&mut app, &[("Other", 0), ("Plan it", 1)]);
+    decide(&mut app, Fate::Delete, &format!("Delete {what} on {name}?"));
+    until_listed(&mut app, &[("Other", 0)]);
+    let list = server
+        .sepulkit(&["list", "--archived", "--json"])
+        .output()
+        .unwrap();
+    let left: Vec<Value> = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
 /// A phone can only select what's on its screen, and an answer can be longer than that.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_and_its_code_can_be_copied() {
@@ -1481,6 +1541,7 @@ async fn only_what_was_on_the_screen_counts_as_seen() {
         open_runs: Vec::new(),
         has_mentions: false,
         full: Vec::new(),
+        open: Vec::new(),
     });
     line.set(Weather::Fine);
     app.until_there();
@@ -3124,6 +3185,7 @@ async fn the_list_can_be_tidied_up_from_the_phone() {
         open_runs: Vec::new(),
         has_mentions: false,
         full: Vec::new(),
+        open: Vec::new(),
     };
     app.order(archive(true));
     app.until("an empty list", |screen| {
@@ -3184,6 +3246,7 @@ async fn the_runs_of_an_automation_are_one_row_on_the_phone() {
             open_runs: runs.iter().map(|runs| runs.key.clone()).collect(),
             has_mentions: false,
             full: Vec::new(),
+            open: Vec::new(),
         });
     };
     // Two runs of an automation never go on at the same time.
@@ -3844,6 +3907,7 @@ impl App {
 
     fn look_for(&self, words: &str) {
         self.order(Order::List {
+            open: Vec::new(),
             search: words.into(),
             most: 50,
             is_archive: false,
@@ -3863,8 +3927,8 @@ impl App {
                 let found = part.all.iter().map(|it| it.text.text.as_str());
                 part.title == *title && found.eq(texts.iter().copied())
             };
-            let parts = list.mentions.iter().zip(expected);
-            let is_right = list.mentions.len() == expected.len() && parts.map(is_it).all(|it| it);
+            let mut parts = list.mentions.iter().zip(expected);
+            let is_right = list.mentions.len() == expected.len() && parts.all(is_it);
             (found.eq(titles.iter().copied()) && is_right).then_some(())
         });
     }

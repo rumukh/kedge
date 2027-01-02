@@ -477,7 +477,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::sessions::{Only, Sessions, State};
+    use crate::sessions::{Member, Only, Sessions, State};
 
     /// The list of somebody who looks for something on this computer and on another one.
     struct Search {
@@ -582,16 +582,19 @@ mod tests {
         /// computer have a `b` in front of their number.
         fn rows(&self, titles: usize) -> String {
             let key = |number| SessionKey::new(&here(), &format!("ahp-session:/{number}"));
-            let mut rows = (0..titles).map(key).map(Row::Session).collect();
+            let titles = (0..titles).map(key).map(Member::new);
+            let mut rows = titles.map(Row::Session).collect();
             self.mentions.add_to(&mut rows, &self.wish, |key| {
                 let sessions = &self.sessions[usize::from(!key.host.is_here())];
                 sessions.get(&key.session)
             });
             let rows = rows.into_iter().filter_map(|row| match row {
-                Row::Session(key) | Row::Place(key, _) => Some(match key.host.is_here() {
-                    true => key.id().to_owned(),
-                    false => format!("b{}", key.id()),
-                }),
+                Row::Session(Member { key, .. }) | Row::Place(key, _) => {
+                    Some(match key.host.is_here() {
+                        true => key.id().to_owned(),
+                        false => format!("b{}", key.id()),
+                    })
+                }
                 Row::More { count, .. } => Some(format!("+{count}")),
                 Row::Said("In your prompts") => Some("you:".into()),
                 Row::Said(_) => Some("agents:".into()),

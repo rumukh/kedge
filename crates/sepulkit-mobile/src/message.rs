@@ -9,6 +9,7 @@ use ahp_types::common::Uri;
 use sepulkit_desktop::{
     key::{HostId, SessionKey},
     notice,
+    several::Fate,
     work::When,
 };
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,17 @@ pub enum Order {
     MarkRead { session: SessionKey, is_read: bool },
     /// They've seen what's new in all of these.
     ReadAll { host: HostId, sessions: Vec<Uri> },
+    /// The user wants this to happen to these sessions. If it's only one, it's also about everything below it. What
+    /// they should know before that comes as [`Show::Before`].
+    Ask {
+        fate: Fate,
+        sessions: Vec<SessionKey>,
+    },
+    /// They know it, and it happens now.
+    Decide {
+        fate: Fate,
+        sessions: Vec<SessionKey>,
+    },
     /// The session is gone for good after this, with everything that the user has written for it. If they've
     /// only heard that this `is_unsent`, nothing else goes.
     Delete {
@@ -78,6 +90,8 @@ pub enum Order {
         is_archive: bool,
         /// The [`Runs`] of which the user wants to see each one, by their keys.
         open_runs: Vec<String>,
+        /// The sessions of which they want to see what's below them.
+        open: Vec<SessionKey>,
         /// If they look for something, it's also about what was said in the conversations.
         has_mentions: bool,
         /// The parts of a search of which they want to see everything: `titles`, and [`Mentions::key`].
@@ -337,6 +351,8 @@ pub enum Show {
     Pairing { state: Pairing },
     /// The whole list of sessions.
     List { list: List },
+    /// After an [`Order::Ask`].
+    Before { before: Before },
     /// The models that a device has.
     Models { host: HostId, models: Vec<Model> },
     /// Folders on a device to choose from.
@@ -679,11 +695,53 @@ pub struct Spot {
     pub words: String,
 }
 
+/// What the user should know before something happens to sessions. The same as
+/// [`sepulkit_desktop::several::Question`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Before {
+    pub fate: Fate,
+    /// For [`Order::Decide`]. If the user has chosen only one, that's the first, and the others are below it.
+    pub sessions: Vec<SessionKey>,
+    pub title: String,
+    pub text: String,
+    /// The sessions, unless the title says it already.
+    pub all: Vec<About>,
+    /// What the button says for all of them.
+    pub yes: String,
+    /// The user can also choose only the first one.
+    pub can_spare: bool,
+    /// Nobody has to ask this, because the user can take all of it back.
+    pub is_harmless: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct About {
+    pub state: State,
+    pub title: String,
+    /// How many of the others are above it.
+    pub level: usize,
+    /// What still goes on there.
+    pub note: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
     pub key: SessionKey,
     pub title: String,
+    /// What the row says instead, because the titles next to it begin with the same words.
+    #[serde(default)]
+    pub short: Option<String>,
+    /// What the session is called whose agent has started this one, unless a row above says it.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// How many rows it's below: the one of the session whose agent has started it, and so on.
+    #[serde(default)]
+    pub level: usize,
+    #[serde(default)]
+    pub below: Option<Below>,
     pub section: Section,
     pub state: State,
     pub project: Option<String>,
@@ -720,15 +778,34 @@ pub struct Session {
     pub in_runs: Option<InRuns>,
 }
 
+/// What's below a session: what its agent has started, what their agents have started, and so on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Below {
+    /// From top to bottom.
+    pub all: Vec<Uri>,
+    /// The one of those without a row that the user needs most, if they need any.
+    pub state: Option<State>,
+    /// Their rows come next.
+    pub is_open: bool,
+}
+
 /// Runs of an automation that are over. They'd all look the same, so several of them share a row. It looks
-/// like the one that the user needs most, and leads there.
+/// like the one that the user needs most, and leads there. What agents have started whose own sessions are gone
+/// shares one in the same way.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Runs {
     /// For [`Order::List`].
     pub key: String,
+    /// These aren't runs, but what's left over.
+    #[serde(default)]
+    pub are_left_over: bool,
     /// Their sessions, the latest first.
     pub all: Vec<Uri>,
+    /// What's below them.
+    #[serde(default)]
+    pub below: Vec<Uri>,
     /// In how many of them something is new.
     pub new: usize,
     /// In how many of them something still goes on in the background. Those don't go into the archive.
@@ -809,6 +886,8 @@ pub struct Talk {
     /// behind by going back to an earlier prompt. This says so. Nobody can write there.
     pub branch: Option<String>,
     pub is_archived: bool,
+    /// Its agent has started others.
+    pub has_below: bool,
     /// In words, with how hard it thinks.
     pub model: Option<String>,
     pub choice: Option<Choice>,

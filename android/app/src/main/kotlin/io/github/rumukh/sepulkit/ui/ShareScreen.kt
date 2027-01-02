@@ -51,6 +51,7 @@ fun ShareScreen(
                     MOST,
                     isArchive = false,
                     openRuns = emptyList(),
+                    open = emptyList(),
                     hasMentions = false,
                     full = emptyList(),
                 )
@@ -70,7 +71,13 @@ fun ShareScreen(
         LazyColumn(Modifier.fillMaxSize()) {
             if (search.text.isBlank()) item("new") { New(start) }
             val all = phone.sessions?.sessions.orEmpty()
-            val possible = all.filter { it.key.host in hosts && it.damage == null }
+            // One that needs the user has a row of its own for that long. Here, the one above it is enough.
+            val below = all.flatMap { it.standsFor().drop(1) }.toSet()
+            val possible =
+                all.filter {
+                    val isOne = it.runs?.areLeftOver != true && it.key !in below
+                    isOne && it.key.host in hosts && it.damage == null
+                }
             val now = System.currentTimeMillis()
             // Those where an agent works change all the time, and nothing should move under a finger. A run
             // gets into another row when it's over, so they come last.

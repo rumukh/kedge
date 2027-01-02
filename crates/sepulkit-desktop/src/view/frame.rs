@@ -40,6 +40,7 @@ use crate::{
     link::Link,
     sessions::Moment,
     settings::Settings,
+    several::{self, Fate},
     store::{self, Late, Loaded, Saved, State, Store},
 };
 
@@ -71,6 +72,16 @@ const LOOK_AGAIN: Duration = Duration::from_secs(10);
 
 /// So many sessions change at the same time. Their host has to open each of them for that.
 const AT_ONCE: usize = 8;
+
+/// Waits for all of them, a few at a time. One reason is enough if something doesn't work.
+async fn all_of<F: Future<Output = Result<(), Failure>>>(all: Vec<F>) -> Result<(), Failure> {
+    let mut done = stream::iter(all).buffer_unordered(AT_ONCE);
+    let mut result = Ok(());
+    while let Some(one) = done.next().await {
+        result = result.and(one);
+    }
+    result
+}
 
 /// The notice that says why something can't be done.
 struct Refused;
@@ -385,19 +396,23 @@ impl Frame {
 
     fn carry_out(&mut self, wanted: &Wanted, window: &mut Window, cx: &mut Context<Self>) {
         let changes = match wanted {
-            Wanted::Rename(key) | Wanted::Delete(key) => Some(key),
-            Wanted::Archive(keys, _) | Wanted::MarkRead(keys, _) => keys.first(),
+            Wanted::Rename(key) => std::slice::from_ref(key),
+            Wanted::Archive(keys, _) | Wanted::MarkRead(keys, _) | Wanted::Ask(_, keys) => keys,
             Wanted::Open(_)
             | Wanted::OpenAt(..)
             | Wanted::Start(..)
             | Wanted::Leave
-            | Wanted::Look => None,
+            | Wanted::Look => &[],
         };
-        if changes.is_some_and(|key| self.is_refused(key, window, cx)) {
+        if changes.iter().any(|key| self.is_refused(key, window, cx)) {
             return;
         }
         match wanted {
-            Wanted::Open(key) => self.open(key.clone(), window, cx),
+            Wanted::Open(key) => {
+                self.open(key.clone(), window, cx);
+                self.list
+                    .update(cx, |list, cx| list.take_keys_back(window, cx));
+            }
             Wanted::OpenAt(key, chat, mention) => {
                 self.open_chat(key.clone(), chat.clone(), window, cx);
                 let mention = mention.clone();
@@ -410,13 +425,7 @@ impl Frame {
                 self.open(key.clone(), window, cx);
                 self.rename(window, cx);
             }
-            Wanted::Archive(keys, is_archived) => {
-                let is_archived = *is_archived;
-                let archive = move |link: Link, session: Uri| async move {
-                    link.archive(&session, is_archived).await
-                };
-                self.try_with_each(keys, archive, window, cx);
-            }
+            Wanted::Archive(keys, is_archived) => self.archive_all(keys, *is_archived, window, cx),
             Wanted::MarkRead(keys, is_read) => {
                 let is_read = *is_read;
                 self.stays_new = keys.first().filter(|_| !is_read).cloned();
@@ -425,8 +434,21 @@ impl Frame {
                 };
                 self.try_with_each(keys, mark, window, cx);
             }
-            Wanted::Delete(key) => self.ask_to_delete(key.clone(), window, cx),
+            Wanted::Ask(fate, keys) => self.ask(*fate, keys.clone(), window, cx),
         }
+    }
+
+    fn archive_all(
+        &self,
+        keys: &[SessionKey],
+        is_archived: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let archive = move |link: Link, session: Uri| async move {
+            link.archive(&session, is_archived).await
+        };
+        self.try_with_each(keys, archive, window, cx);
     }
 
     /// Says why, if nothing can be changed about this session at the moment.
@@ -464,16 +486,7 @@ impl Frame {
             let (link, session) = self.link_to(key, cx);
             work(link, session)
         });
-        let all: Vec<F> = all.collect();
-        let done = async move {
-            let mut done = stream::iter(all).buffer_unordered(AT_ONCE);
-            let mut result = Ok(());
-            while let Some(one) = done.next().await {
-                result = result.and(one);
-            }
-            result
-        };
-        Self::try_to(done, window, cx);
+        Self::try_to(all_of(all.collect()), window, cx);
     }
 
     /// Does something with a host, and shows the reason if it doesn't work.
@@ -799,6 +812,7 @@ impl Frame {
         self.list.update(cx, |it, _| {
             it.wish.by = list.by;
             it.wish.closed = list.closed.into_iter().collect();
+            it.wish.open = list.open.into_iter().collect();
         });
     }
 
@@ -865,8 +879,16 @@ impl Frame {
         let wish = &self.list.read(cx).wish;
         let mut closed: Vec<String> = wish.closed.iter().cloned().collect();
         closed.sort();
+        let hosts = self.hosts.read(cx);
+        let may_exist = |key: &&SessionKey| {
+            let host = hosts.get(&key.host);
+            let sessions = &host.sessions;
+            host.id == key.host && (!sessions.is_complete || sessions.get(&key.session).is_some())
+        };
+        let mut open: Vec<SessionKey> = wish.open.iter().filter(may_exist).cloned().collect();
+        open.sort();
         self.state.list.by = wish.by;
-        self.state.list.closed = closed;
+        (self.state.list.closed, self.state.list.open) = (closed, open);
         let area = self.area().read(cx);
         (self.state.panels.tabs, self.state.panels.texts) = (area.tabs().clone(), area.texts(cx));
         let pane = self.pane().map(|pane| pane.read(cx));
@@ -1099,6 +1121,14 @@ impl Frame {
                 let urgent = this.list.update(cx, |list, cx| list.next_urgent(cx));
                 this.go_to(urgent, window, cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &commands::SelectSessions, window, cx| {
+                    this.state.list.is_open = true;
+                    this.list
+                        .update(cx, |list, cx| list.select_from_here(window, cx));
+                    cx.notify();
+                }),
+            )
             .on_action(cx.listener(|this, _: &commands::SendLater, _, cx| {
                 this.with_pane(cx, |pane, cx| {
                     let when = pane.when_of_enter(cx).other();
@@ -1151,12 +1181,12 @@ impl Frame {
                     && let Some(pane) = this.pane()
                 {
                     let key = pane.read(cx).key.clone();
-                    this.ask_to_delete(key, window, cx);
+                    this.ask(Fate::Delete, vec![key], window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &commands::Archive, window, cx| {
                 if this.can_change_this(window, cx) {
-                    this.archive(cx);
+                    this.archive(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &commands::MarkUnread, window, cx| {
@@ -1261,12 +1291,22 @@ impl Frame {
         }
     }
 
-    fn archive(&mut self, cx: &mut Context<Self>) {
-        let hosts = self.hosts.read(cx);
-        let entry = self.pane().and_then(|pane| hosts.entry(&pane.read(cx).key));
-        if let Some(is_archived) = entry.map(|entry| entry.is_archived) {
-            self.with_pane(cx, |pane, cx| pane.archive(!is_archived, cx));
+    fn archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.pane().map(|pane| pane.read(cx).key.clone()) else {
+            return;
+        };
+        let host = self.hosts.read(cx).get(&key.host);
+        let Some(entry) = host.sessions.get(&key.session) else {
+            return;
+        };
+        let fate = match entry.is_archived {
+            true => Fate::TakeBack,
+            false => Fate::Archive,
+        };
+        if several::has_below(host, &key.session, fate) {
+            return self.ask(fate, vec![key], window, cx);
         }
+        self.with_pane(cx, |pane, cx| pane.archive(fate == Fate::Archive, cx));
     }
 
     fn mark_unread(&mut self, cx: &mut Context<Self>) {

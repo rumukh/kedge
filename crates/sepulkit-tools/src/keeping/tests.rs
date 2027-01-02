@@ -13,7 +13,7 @@ use std::{
 };
 
 use sepulkit_core::{
-    id::{ExecutionId, SessionId},
+    id::{ExecutionId, RequestId, SessionId},
     tool::{Tool, ToolContext, ToolOutcome, Workplace},
 };
 use sepulkit_saved::{About, Back, Store};
@@ -102,6 +102,7 @@ impl World {
             keeping,
             place: Workplace {
                 session: SessionId::new(),
+                request: RequestId::new(),
                 folder: root.join("home").join("project"),
                 scratch: root.join("scratch"),
                 trusted: true,

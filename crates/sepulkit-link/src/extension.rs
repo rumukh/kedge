@@ -1093,8 +1093,9 @@ pub struct InBackground {
     /// what somebody wanted from it isn't done yet.
     #[serde(default, skip_serializing_if = "is_false")]
     pub awaited: bool,
-    /// The agent doesn't wait for it any more, because it has done hardly anything for a long time.
-    /// Maybe it hangs, or it's a server after all. If it ends one day, the agent goes on all the same.
+    /// The agent doesn't wait for it any more, because it has done hardly anything for a long time, or
+    /// because it goes on for an hour longer than it should. Maybe it hangs, or it's a server after all. If
+    /// it ends one day, the agent goes on all the same.
     #[serde(default, skip_serializing_if = "is_false")]
     pub silent: bool,
     /// Missing as long as it's running. After that, it's only here until the agent knows it.
@@ -1125,7 +1126,7 @@ pub enum BackgroundEnd {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<i32>,
     },
-    /// It has reached the limit that the agent had given it.
+    /// It has reached the limit that the agent had given it, and did nothing any more.
     TimedOut,
     /// It had done hardly anything for a long time, and nothing had happened in the session either. So
     /// the host has stopped it.

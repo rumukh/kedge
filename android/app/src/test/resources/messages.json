@@ -105,9 +105,35 @@
       "openRuns": [
         "the key of some runs"
       ],
+      "open": [
+        {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        }
+      ],
       "hasMentions": true,
       "full": [
         "titles"
+      ]
+    },
+    {
+      "do": "ask",
+      "fate": "archive",
+      "sessions": [
+        {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        }
+      ]
+    },
+    {
+      "do": "decide",
+      "fate": "takeBack",
+      "sessions": [
+        {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        }
       ]
     },
     {
@@ -898,6 +924,10 @@
               "session": "ahp-session:/example"
             },
             "title": "Fix the build",
+            "short": null,
+            "from": null,
+            "level": 0,
+            "below": null,
             "section": "unsent",
             "state": "draft",
             "project": "example",
@@ -922,6 +952,10 @@
               "session": "ahp-session:/example"
             },
             "title": "Fix the build",
+            "short": null,
+            "from": null,
+            "level": 0,
+            "below": null,
             "section": "unsent",
             "state": "waits",
             "project": "example",
@@ -946,6 +980,10 @@
               "session": "ahp-session:/example"
             },
             "title": "Fix the build",
+            "short": null,
+            "from": "Plan the release",
+            "level": 0,
+            "below": null,
             "section": "needsYou",
             "state": "asks",
             "project": "example",
@@ -970,6 +1008,16 @@
               "session": "ahp-session:/example"
             },
             "title": "Fix the build",
+            "short": null,
+            "from": null,
+            "level": 0,
+            "below": {
+              "all": [
+                "ahp-session:/3"
+              ],
+              "state": "asks",
+              "isOpen": false
+            },
             "section": "working",
             "state": "works",
             "project": "example",
@@ -994,6 +1042,16 @@
               "session": "ahp-session:/example"
             },
             "title": "Fix the build",
+            "short": null,
+            "from": null,
+            "level": 0,
+            "below": {
+              "all": [
+                "ahp-session:/3"
+              ],
+              "state": null,
+              "isOpen": true
+            },
             "section": "needsYou",
             "state": "failed",
             "project": "example",
@@ -1018,6 +1076,10 @@
               "session": "ahp-session:/example"
             },
             "title": "Fix the build",
+            "short": "… the build",
+            "from": null,
+            "level": 0,
+            "below": null,
             "section": "new",
             "state": "new",
             "project": "example",
@@ -1035,9 +1097,13 @@
             "result": "All tests pass.",
             "runs": {
               "key": "the key of some runs",
+              "areLeftOver": true,
               "all": [
                 "ahp-session:/example",
                 "ahp-session:/2"
+              ],
+              "below": [
+                "ahp-session:/3"
               ],
               "new": 1,
               "goingOn": 1,
@@ -1051,6 +1117,10 @@
               "session": "ahp-session:/example"
             },
             "title": "Fix the build",
+            "short": null,
+            "from": null,
+            "level": 1,
+            "below": null,
             "section": "rest",
             "state": "quiet",
             "project": "example",
@@ -1075,6 +1145,10 @@
               "session": "ahp-session:/example"
             },
             "title": "Fix the build",
+            "short": null,
+            "from": null,
+            "level": 0,
+            "below": null,
             "section": "rest",
             "state": "damaged",
             "project": "example",
@@ -1140,6 +1214,37 @@
         "gaps": [
           "Still looking on Laptop…"
         ]
+      }
+    },
+    {
+      "show": "before",
+      "before": {
+        "fate": "delete",
+        "sessions": [
+          {
+            "host": "3k9q-example",
+            "session": "ahp-session:/example"
+          }
+        ],
+        "title": "Delete “Fix the build” and the session below it?",
+        "text": "Their conversations will be gone for good.",
+        "all": [
+          {
+            "state": "works",
+            "title": "Fix the build",
+            "level": 0,
+            "note": "still at work"
+          },
+          {
+            "state": "quiet",
+            "title": "Look it up",
+            "level": 1,
+            "note": null
+          }
+        ],
+        "yes": "Delete both",
+        "canSpare": true,
+        "isHarmless": false
       }
     },
     {
@@ -1232,6 +1337,7 @@
         "isNew": true,
         "branch": "A sub-agent has done this: Look for dead links",
         "isArchived": true,
+        "hasBelow": true,
         "model": "Example Large, high",
         "choice": {
           "model": "example-large",
@@ -1333,6 +1439,7 @@
         "isNew": false,
         "branch": null,
         "isArchived": false,
+        "hasBelow": false,
         "model": null,
         "choice": null,
         "price": null,
@@ -1368,6 +1475,7 @@
         "isNew": false,
         "branch": null,
         "isArchived": false,
+        "hasBelow": false,
         "model": null,
         "choice": null,
         "price": null,

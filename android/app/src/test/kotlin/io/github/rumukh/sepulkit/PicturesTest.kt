@@ -15,11 +15,22 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
 import io.github.rumukh.sepulkit.ui.AboutAllAllowed
+import io.github.rumukh.sepulkit.ui.BeforeDialog
 import io.github.rumukh.sepulkit.ui.Chosen
 import io.github.rumukh.sepulkit.ui.ConversationScreen
 import io.github.rumukh.sepulkit.ui.DevicesScreen
@@ -65,7 +76,12 @@ import org.robolectric.shadows.ShadowBuild
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [36], qualifiers = "w411dp-h891dp-420dpi", application = Application::class)
 class PicturesTest(private val name: String, private val screen: Screen) {
-    class Screen(val phone: () -> Phone, val show: @Composable (Phone) -> Unit)
+    /** The user does something [then]. */
+    class Screen(
+        val phone: () -> Phone,
+        val then: (ComposeContentTestRule) -> Unit = {},
+        val show: @Composable (Phone) -> Unit,
+    )
 
     @get:Rule val compose = createComposeRule()
 
@@ -90,7 +106,12 @@ class PicturesTest(private val name: String, private val screen: Screen) {
         // A long question goes to its start.
         compose.mainClock.advanceTimeBy(1_000)
         compose.waitForIdle()
-        val picture = compose.onRoot().captureToImage().asAndroidBitmap()
+        screen.then(compose)
+        compose.waitForIdle()
+        val dialogs = compose.onAllNodes(isDialog())
+        val hasDialog = dialogs.fetchSemanticsNodes().isNotEmpty()
+        val shown = if (hasDialog) dialogs.onFirst() else compose.onRoot()
+        val picture = shown.captureToImage().asAndroidBitmap()
         start.emulateSavedInstanceStateRestore()
         val folder = File(System.getenv("SEPULKIT_PICTURES") ?: return).apply { mkdirs() }
         folder.resolve("$name-$look.png").outputStream().use {
@@ -191,6 +212,18 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                     "all in all sessions."
             val notes = listOf(Note(text, isObstacle = true, Way.Trust))
             return newSession.copy(talk = newSession.talk.copy(allowsAll = AllowsAll.Everywhere, notes = notes))
+        }
+
+        /** Two of them, one after the other. */
+        private fun selectSome(compose: ComposeContentTestRule) {
+            val row = { title: String ->
+                compose.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(title))
+                compose.onNodeWithText(title)
+            }
+            row("Words for the release notes").performTouchInput { longClick() }
+            compose.onNodeWithText("Select").performClick()
+            row("Look at it with large letters").performClick()
+            row("Which models can hear a recording?").performClick()
         }
 
         /** The computers of [phone] need this. */
@@ -430,24 +463,51 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                             val title = "Make the cache faster, and add a test for a damaged index"
                             val chosen = Chosen(key, title, "server", false, false, false, null)
                             Column(Modifier.background(look.background)) {
-                                SessionActions(chosen, {}, {}) {}
+                                SessionActions(chosen, {}, {}, null) {}
                                 val away = "laptop isn't there, so nothing about this can be changed."
-                                SessionActions(chosen.copy(refusal = away), {}, {}) {}
+                                SessionActions(chosen.copy(refusal = away), {}, {}, {}) {}
+                                SessionActions(chosen.copy(hasBelow = true, news = listOf("1")), {}, {}, {}) {}
                             }
                         },
                     "runs" to
                         Screen({ phone(listOf(Show.List(runs(isOpen = true)))) }) {
                             SessionsScreen(it, {}, {}, {}, {}, {})
                         },
+                    "families" to
+                        Screen({ phone(listOf(Show.List(families(isOpen = false)))) }) {
+                            SessionsScreen(it, {}, {}, {}, {}, {})
+                        },
+                    "families-open" to
+                        Screen({ phone(listOf(Show.List(families(isOpen = true)))) }) {
+                            SessionsScreen(it, {}, {}, {}, {}, {})
+                        },
+                    "families-select" to
+                        Screen({ phone(listOf(Show.List(families(isOpen = true)))) }, ::selectSome) {
+                            SessionsScreen(it, {}, {}, {}, {}, {})
+                        },
+                    "families-delete" to
+                        Screen({ phone(listOf(Show.Before(beforeDeleting))) }) { BeforeDialog(it) {} },
                     "runs-menu" to
                         Screen({ phone() }) {
                             val chosen = Chosen(SessionKey("server", "1"), "Nightly build", "server", false, false, false, null)
                             val runs = Runs("nightly", List(24) { "$it" }, new = 23, goingOn = 1, isOpen = false)
                             Column(Modifier.background(look.background)) {
-                                RunsActions(chosen, runs, {}) {}
-                                RunsActions(chosen.copy(isArchived = true), runs.copy(new = 0, isOpen = true), {}) {}
+                                RunsActions(chosen, runs, {}, {}, {}) {}
+                                val read = runs.copy(new = 0, isOpen = true)
+                                RunsActions(chosen.copy(isArchived = true), read, {}, {}, {}) {}
                                 val away = "server isn't there, so nothing about this can be changed."
-                                RunsActions(chosen.copy(refusal = away), runs, {}) {}
+                                RunsActions(chosen.copy(refusal = away), runs, {}, {}, {}) {}
+                            }
+                        },
+                    "left-over-menu" to
+                        Screen({ phone() }) {
+                            val name = "Left over from deleted sessions"
+                            val chosen = Chosen(SessionKey("server", "1"), name, "server", false, false, false, null)
+                            val runs = Runs("left", List(3) { "$it" }, 1, 0, isOpen = false, areLeftOver = true)
+                            Column(Modifier.background(look.background)) {
+                                RunsActions(chosen, runs, {}, {}, {}) {}
+                                val read = runs.copy(new = 0, isOpen = true)
+                                RunsActions(chosen.copy(isArchived = true), read, {}, {}, {}) {}
                             }
                         },
                     "share" to

@@ -43,6 +43,8 @@ mod driver;
 mod endurance;
 #[path = "desktop/extensions.rs"]
 mod extensions;
+#[path = "desktop/families.rs"]
+mod families;
 #[path = "desktop/finding.rs"]
 mod finding;
 #[cfg(windows)]
@@ -111,6 +113,7 @@ fn main() {
             Some("allow") => allow::play(&part),
             Some("automations") => automations::play(&part),
             Some("devices") => devices::play(&part),
+            Some("families") => families::play(&part),
             Some("recordings") => recordings::play(&part),
             Some("runs") => runs::play(&part),
             _ => tests::play(&part),
@@ -126,6 +129,7 @@ fn main() {
         automations::ALL,
         automations::allowed::ALL,
         automations::gone::ALL,
+        families::ALL,
         runs::ALL,
         recordings::ALL,
     ];

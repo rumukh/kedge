@@ -31,6 +31,7 @@ pub mod outbox;
 pub mod program;
 pub mod sessions;
 pub mod settings;
+pub mod several;
 #[cfg(feature = "view")]
 pub mod single;
 #[cfg(feature = "view")]

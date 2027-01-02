@@ -35,6 +35,8 @@ pub enum Icon {
     Warning,
     Person,
     Chats,
+    /// What an agent has started.
+    Below,
     Start,
     Pause,
     Clock,
@@ -113,6 +115,7 @@ impl Icon {
                 "<path d='M2.6 9.4V4.2c0-.6.4-1 1-1h6c.6 0 1 .4 1 1v3.4c0 .6-.4 1-1 1H5.4zM12 \
                  6.4h.4c.6 0 1 .4 1 1v5.4l-2.6-1.8H7.6c-.5 0-.9-.3-1-.7'/>"
             }
+            Self::Below => "<path d='M4 3v4.6c0 1.1.9 2 2 2h6.6M9.9 6.8l2.9 2.8-2.9 2.8'/>",
             Self::Start => "<path d='M5.4 3.6v8.8L12.2 8z'/>",
             Self::Pause => "<path d='M6 4.2v7.6M10 4.2v7.6'/>",
             Self::Clock => "<circle cx='8' cy='8' r='5.4'/><path d='M8 5v3.2l2.1 1.3'/>",
