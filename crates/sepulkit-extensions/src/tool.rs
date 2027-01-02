@@ -67,6 +67,7 @@ const LOADING: Duration = Duration::from_secs(10);
 
 pub struct Ext {
     spec: ToolSpec,
+    earlier: [ToolSpec; 1],
     extensions: Extensions,
 }
 
@@ -201,33 +202,44 @@ static OWN_TOOLS: LazyLock<Vec<(Own, ExtensionTool)>> = LazyLock::new(|| {
 
 impl Ext {
     pub fn new(extensions: Extensions) -> Self {
-        Self {
-            spec: ToolSpec {
-                name: "ext".into(),
-                // In a trial, small models said that they can't change Sepulkit until this told them.
-                description:
-                    "Extends Sepulkit, the program that you run in and that the user sees. \
-                              If they want something new there, such as a panel, a command, a \
-                              theme, an MCP server or a tool for you, call `sepulkit.guide` and write it. It's \
-                              live at once, while everything keeps running. This is also how you \
-                              use the tools that extensions have added. They can come and go at \
-                              any time. Without `tool`, this lists all of them with their \
-                              arguments."
-                        .into(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "tool": { "type": "string" },
-                        "arguments": {
-                            // Not an object, because some servers refuse one whose properties
-                            // aren't known.
-                            "type": "string",
-                            "description": "A JSON object with the tool's arguments.",
-                        },
+        let spec = ToolSpec {
+            name: "ext".into(),
+            // In a trial, small models said that they can't change Sepulkit until this told them.
+            description: "Extends Sepulkit, the program that you run in and that the user sees. If \
+                          they want something new there, such as a panel, a command, a theme, an MCP \
+                          server or a tool for you, call `sepulkit.guide` and write it. It's live at \
+                          once, while everything keeps running. This is also how you use the tools \
+                          that extensions have added. They can come and go at any time. Without \
+                          `tool`, this lists all of them with their arguments."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "tool": { "type": "string" },
+                    "arguments": {
+                        // Not an object, because some servers refuse one whose properties
+                        // aren't known.
+                        "type": "string",
+                        "description": "A JSON object with the tool's arguments.",
                     },
-                    "additionalProperties": false,
-                }),
-            },
+                },
+                "additionalProperties": false,
+            }),
+        };
+        // Until 0.8.
+        let before_servers = ToolSpec {
+            description: "Extends Sepulkit, the program that you run in and that the user sees. If \
+                          they want something new there, such as a panel, a command, a theme or a \
+                          tool for you, call `sepulkit.guide` and write it. It's live at once, while \
+                          everything keeps running. This is also how you use the tools that \
+                          extensions have added. They can come and go at any time. Without `tool`, \
+                          this lists all of them with their arguments."
+                .into(),
+            ..spec.clone()
+        };
+        Self {
+            spec,
+            earlier: [before_servers],
             extensions,
         }
     }
@@ -396,6 +408,10 @@ const CHANGED: &str = "What this call would do has changed since it was checked,
 impl Tool for Ext {
     fn spec(&self) -> &ToolSpec {
         &self.spec
+    }
+
+    fn earlier(&self) -> &[ToolSpec] {
+        &self.earlier
     }
 
     fn check(&self, arguments: &Value, workplace: &Workplace) -> Result<CallCheck, String> {

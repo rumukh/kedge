@@ -1,7 +1,7 @@
 //! Everything that the parts of the host share.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -18,9 +18,8 @@ use sepulkit_core::{
     agent::{Limits, ModelChoice, Setup, Trust},
     id::{GrantId, SessionId},
     model::{ModelErrorKind, ModelProvider},
-    tool::{Instructions, Tool, ToolSpec},
+    tool::Instructions,
 };
-use sepulkit_extensions::Ext;
 use sepulkit_instructions::{Situation, SystemPrompt, UserFolders, on_the_way_to};
 use sepulkit_link::{
     extension::{AboutDevice, HostState, Identity, SignIn, StillTrusted, Welcome},
@@ -58,6 +57,7 @@ use crate::{
     settings::{Memory, Remembered, Settings},
     shared::{About, Root},
     sign_in::{Account, SignedIn, User},
+    tools::Tools,
     updates::Updates,
     web::{MOST_PAGES, Search},
 };
@@ -193,8 +193,7 @@ impl Host {
             linger: parts.linger,
         };
         let extensions = Extensions::new(&store, folder, hub.clone(), work.clone(), extensions)?;
-        let mut tools = parts.tools;
-        tools.push(Arc::new(Ext::new(extensions.all.clone())));
+        let tools = Tools::new(parts.tools, extensions.all.clone());
         let commands = parts.commands.clone();
         let allows_all = memory.allow_all;
         let allows_all = allows_all.is_some_and(|said| devices.check(said.by).is_ok());
@@ -236,7 +235,7 @@ impl Host {
             search: parts.search,
             pages: Semaphore::new(MOST_PAGES),
             questions: Semaphore::new(MOST_QUESTIONS),
-            tools: Tools::new(tools),
+            tools,
             ongoing: parts.ongoing,
             warm_up: parts.warm_up,
             clean: parts.clean,
@@ -292,13 +291,7 @@ impl Host {
             Some(prompt) => (prompt.text, prompt.trust),
             None => ("".into(), Trust::new()),
         };
-        Setup {
-            system,
-            trust,
-            tools: self.tools.specs.clone(),
-            earlier: self.tools.earlier.clone(),
-            limits: self.limits.clone(),
-        }
+        self.tools.setup(system, trust, self.limits.clone())
     }
 
     /// What the agent of this session is told first in this folder. The folder has to be one from
@@ -868,31 +861,4 @@ fn signed_in(who: SignedIn) -> SignIn {
 fn show_folders(folders: &[std::path::PathBuf]) -> Vec<String> {
     let folders = folders.iter().map(|folder| folder.display().to_string());
     folders.collect()
-}
-
-pub struct Tools {
-    by_name: HashMap<String, Arc<dyn Tool>>,
-    specs: Arc<[ToolSpec]>,
-    /// See [`Tool::earlier`].
-    earlier: Arc<[ToolSpec]>,
-}
-
-impl Tools {
-    fn new(tools: Vec<Arc<dyn Tool>>) -> Self {
-        let specs = tools.iter().map(|tool| tool.spec().clone()).collect();
-        let earlier = tools.iter().flat_map(|tool| tool.earlier().to_vec());
-        let earlier = earlier.collect();
-        let named = tools
-            .into_iter()
-            .map(|tool| (tool.spec().name.clone(), tool));
-        Self {
-            by_name: named.collect(),
-            specs,
-            earlier,
-        }
-    }
-
-    pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.by_name.get(name).cloned()
-    }
 }
