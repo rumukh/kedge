@@ -3,7 +3,7 @@
 //! The agent knows what goes on there and what follows from each end, and the shell tool looks after
 //! the commands. This brings the two together, and shows clients what's there. It also stops what
 //! nobody wants any more: whatever is left in an archived session, and what everybody has forgotten.
-//! And if the agent waits for something that does nothing, it has to look.
+//! And if the agent waits for something that does nothing, or that goes on long after its limit, it has to look.
 //!
 //! Extensions can keep programs running, too. The user sees and stops them in the same way, but their
 //! extension looks after them, and the agent doesn't know them.
@@ -50,6 +50,8 @@ pub struct Watch {
     forgotten: Round,
     /// For what the agent waits for in vain.
     silent: Round,
+    /// For what it waits for although it should have ended long ago.
+    late: Round,
 }
 
 /// How far the looks at one command have come, for the next host.
@@ -59,6 +61,8 @@ struct Looks {
     forgotten: Quiet,
     #[serde(default)]
     silent: Quiet,
+    #[serde(default)]
+    late: Quiet,
 }
 
 impl Watch {
@@ -67,6 +71,7 @@ impl Watch {
         Looks {
             forgotten: quiet(&self.forgotten),
             silent: quiet(&self.silent),
+            late: quiet(&self.late),
         }
     }
 
@@ -74,14 +79,12 @@ impl Watch {
     fn goes_on(&mut self, call: ExecutionId, looks: Looks) {
         self.forgotten.quiet.insert(call, looks.forgotten);
         self.silent.quiet.insert(call, looks.silent);
+        self.late.quiet.insert(call, looks.late);
     }
 
     pub fn next_look(&self) -> Option<Instant> {
-        self.forgotten
-            .next
-            .into_iter()
-            .chain(self.silent.next)
-            .min()
+        let all = [&self.forgotten, &self.silent, &self.late];
+        all.iter().filter_map(|round| round.next).min()
     }
 
     pub fn has_news(&mut self) {
@@ -97,14 +100,14 @@ struct Round {
 }
 
 impl Round {
-    /// Those that have done hardly anything for this long. `is_needed` can say that one of them counts as
-    /// busy all the same, if that's so since the last look.
+    /// Those for which each look in all this time has found the same. `has_enough` counts that, and it gets
+    /// the time since the last look.
     fn find(
         &mut self,
         ongoing: &Ongoing,
         calls: &[ExecutionId],
         time: Duration,
-        is_needed: impl Fn(&Look, Duration) -> bool,
+        has_enough: impl Fn(&mut Quiet, &Look, Duration) -> bool,
     ) -> Vec<ExecutionId> {
         self.quiet.retain(|call, _| calls.contains(call));
         let (now, pause) = (Instant::now(), time / LOOKS);
@@ -118,7 +121,7 @@ impl Round {
         let found = calls.iter().filter(|call| {
             let quiet = self.quiet.entry(**call).or_default();
             let look = ongoing.look(**call);
-            look.is_some_and(|look| quiet.look(&look, pause, is_needed(&look, pause)))
+            look.is_some_and(|look| has_enough(quiet, &look, pause))
         });
         found.copied().collect()
     }
@@ -132,29 +135,45 @@ struct Quiet {
     /// How much processor time it had used before that. `None` as long as nobody has measured it.
     #[serde(skip_serializing_if = "Option::is_none")]
     used: Option<Duration>,
+    /// The same for the bytes that it had read and written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moved: Option<u64>,
 }
 
 impl Quiet {
     /// Counts looks and not hours, because a computer that sleeps leaves nobody the time to do
-    /// anything. Returns whether that was long enough.
+    /// anything. Returns whether that was long enough. `is_needed` says that it counts as busy in any case.
     fn look(&mut self, look: &Look, pause: Duration, is_needed: bool) -> bool {
-        // The first measurement only comes after a while. What it has used until then was for its start. Later ones
+        // The first measurement only comes after a while. What it has done until then was for its start. Later ones
         // can be less than that, see `Look::used`.
-        self.used = match (self.used, look.used) {
-            (Some(before), Some(now)) => Some(before.min(now)),
-            (before, now) => before.or(now),
-        };
+        fn least<T: Ord>(before: Option<T>, now: Option<T>) -> Option<T> {
+            match (before, now) {
+                (Some(before), Some(now)) => Some(before.min(now)),
+                (before, now) => before.or(now),
+            }
+        }
+        self.used = least(self.used, look.used);
+        self.moved = least(self.moved, look.moved);
         let used = look.used.zip(self.used);
         let computes = used.is_some_and(|(now, before)| now.saturating_sub(before) >= pause);
-        if is_needed || look.silence < pause || computes {
+        let moved = look.moved.zip(self.moved);
+        let moves = |(now, before): (u64, u64)| Look::moves(now - before, pause * LOOKS);
+        if is_needed || look.silence < pause || computes || moved.is_some_and(moves) {
             *self = Self {
                 looks: 0,
                 used: look.used,
+                moved: look.moved,
             };
             return false;
         }
         self.looks += 1;
         self.looks >= LOOKS
+    }
+
+    /// The same for how long it has been going on after its limit, whatever it does.
+    fn is_late(&mut self, look: &Look) -> bool {
+        self.looks += u32::from(look.is_over_time);
+        self.looks > LOOKS
     }
 }
 
@@ -258,18 +277,27 @@ impl Open {
         }
 
         let (host, news) = (self.host.clone(), self.watch.news);
-        let is_needed = |look: &Look, pause: Duration| {
+        let is_forgotten = |quiet: &mut Quiet, look: &Look, pause: Duration| {
             // Some jobs compute for days without a word. If nobody knows, it may be one of them.
             let may_compute = look.used.is_none();
-            is_working || may_compute || news.is_some_and(|at| at.elapsed() < pause)
+            let has_news = news.is_some_and(|at| at.elapsed() < pause);
+            quiet.look(look, pause, is_working || may_compute || has_news)
         };
         let forgotten = &mut self.watch.forgotten;
-        for call in forgotten.find(&host.ongoing, &all, host.forget, is_needed) {
+        for call in forgotten.find(&host.ongoing, &all, host.forget, is_forgotten) {
             let _ = self.stop_background(Some(call), Stopped::Forgotten);
         }
+        let is_silent = |quiet: &mut Quiet, look: &Look, pause| quiet.look(look, pause, false);
         let silent = &mut self.watch.silent;
-        for call in silent.find(&host.ongoing, &awaited, host.silence, |_, _| false) {
+        for call in silent.find(&host.ongoing, &awaited, host.silence, is_silent) {
             if let Some(parts) = host.ongoing.silence_of(call) {
+                self.report(Input::BackgroundSilent { call, parts });
+            }
+        }
+        let is_late = |quiet: &mut Quiet, look: &Look, _| quiet.is_late(look);
+        let late = &mut self.watch.late;
+        for call in late.find(&host.ongoing, &awaited, host.overtime, is_late) {
+            if let Some(parts) = host.ongoing.overtime_of(call) {
                 self.report(Input::BackgroundSilent { call, parts });
             }
         }
@@ -418,6 +446,8 @@ mod tests {
             output: String::new(),
             silence,
             used,
+            moved: None,
+            is_over_time: false,
         };
         let long = 100 * HOUR;
         let after = |looks: &mut dyn FnMut(u32) -> (Look, bool)| {
@@ -456,6 +486,30 @@ mod tests {
         assert_eq!(after(&mut |_| (look(long, None), false)), Some(24));
         let talks = |hour: u32| look(if hour % 20 == 0 { HOUR / 2 } else { long }, Some(HOUR / 2));
         assert_eq!(after(&mut |hour| (talks(hour), false)), None);
+        // A quiet download hardly computes. What a server reads and writes while it waits is much less.
+        let moves = |hour: u32, bytes: u64| Look {
+            moved: Some(9_000_000_000 + u64::from(hour) * bytes),
+            ..idle()
+        };
+        assert_eq!(after(&mut |hour| (moves(hour, 3_600_000_000), false)), None);
+        assert_eq!(after(&mut |hour| (moves(hour, 3_600_000), false)), Some(24));
+    }
+
+    #[test]
+    fn time_after_the_limit_counts_whatever_happens() {
+        let mut quiet = Quiet::default();
+        let is_late = (1..1_000).find(|look: &u32| {
+            quiet.is_late(&Look {
+                command: String::new(),
+                file: "".into(),
+                output: String::new(),
+                silence: Duration::ZERO,
+                used: Some(HOUR * *look),
+                moved: None,
+                is_over_time: *look >= 10,
+            })
+        });
+        assert_eq!(is_late, Some(34));
     }
 
     #[test]

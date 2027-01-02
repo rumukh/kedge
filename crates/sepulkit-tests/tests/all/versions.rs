@@ -18,7 +18,7 @@ use sepulkit_link::{
 };
 use sepulkit_supervisor::{state::Version, version::program};
 use sepulkit_tests::{
-    FLAVOUR, FORGET, Flavour, PATIENCE, PROBATION, PROOF, REAL_TOOLS,
+    FLAVOUR, FORGET, Flavour, PATIENCE, PROBATION, PROOF, REAL_TOOLS, SHORT_LIMIT,
     script::{Step, call, prompt, say},
 };
 use serde_json::json;
@@ -524,6 +524,56 @@ async fn commands_go_on_although_it_takes_long_to_save_that() {
     let are_through = |it: &Follower| it.extra(&talk).background.is_empty().then_some(());
     client.until("the end of both", are_through).await;
     assert_eq!(film_and_tests(), [(1, 1); 2]);
+}
+
+/// That can be before it, in the middle of it, when nobody looks after the command, and in the next version. As long
+/// as it's at work, it goes on all the same, and its agent hears of its end once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_can_reach_its_limit_while_the_version_changes() {
+    let rig = Rig::supervised();
+    rig.add_version("second", Flavour::Good);
+    let mut client = start_with(&rig, &[(SHORT_LIMIT, "1000")]).await;
+    let mut all = Vec::new();
+    for limit in [2, 4, 5, 6, 7, 8, 10] {
+        let (talk, id) = (client.new_session(&rig).await, format!("build-{limit}"));
+        rig.hold_aloud(&id);
+        let build = json!({ "id": id, "shell": true, "timeout": limit });
+        let steps = [call("run", build), say("It goes on."), say("It's built.")];
+        let steps = prompt("Build it", &steps);
+        client.prompt(&talk, "build", &steps).await.unwrap();
+        all.push((talk, id));
+    }
+    for (_, id) in &all {
+        rig.command(id).await;
+    }
+    // So it takes some seconds.
+    let file = rig.lock_file_of(&all[6].0);
+    let id = client.want_at_once("second").await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    drop(file);
+    assert_eq!(client.end(id).await.problem, None);
+    client.settles("second").await;
+    // By then, the time of the last one is over, too.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    for (talk, id) in &all {
+        let turn = client.end_of(talk, "build").await;
+        assert_eq!(text(&turn), "It goes on.", "{id}");
+        let [it] = &client.extra(talk).background[..] else {
+            panic!("{id}: {:#?}", client.chat(talk).turns);
+        };
+        assert_eq!((it.awaited, it.ended), (true, None), "{id}");
+        assert_eq!(rig.ledger()[id], (1, 0), "{id}");
+    }
+    for (talk, id) in &all {
+        rig.release(id);
+        let next = |it: &Follower| it.chat(talk).turns.get(1).cloned();
+        let turn = client.until("what follows from its end", next).await;
+        assert_eq!(text(&turn), "It's built.", "{id}");
+        let said = &turn.message.text;
+        assert_eq!(said.matches("This has ended after ").count(), 1, "{said}");
+        assert_eq!(rig.ledger()[id], (1, 1), "{id}");
+        assert_eq!(client.extra(talk).background, []);
+    }
 }
 
 /// The owner of a server that nobody needs may change versions every day. If each host started to count

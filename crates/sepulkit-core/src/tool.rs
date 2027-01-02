@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     blob::Blobs,
-    id::{ExecutionId, PromptId, SessionId},
+    id::{ExecutionId, PromptId, RequestId, SessionId},
     message::Part,
 };
 
@@ -29,7 +29,8 @@ pub trait Tool: Send + Sync {
     fn spec(&self) -> &ToolSpec;
 
     /// How earlier versions have described it, as far as all of that still holds. A session that has started with one
-    /// of these keeps it. With another description, it would have to start a fresh stretch.
+    /// of these keeps it. With another description, it would have to start a fresh stretch. A test in `sepulkit-host`
+    /// knows what each release has said, and fails if something of it is missing here.
     fn earlier(&self) -> &[ToolSpec] {
         &[]
     }
@@ -47,6 +48,9 @@ pub trait Tool: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct Workplace {
     pub session: SessionId,
+    /// The request that the model has answered with this call. It writes all calls of one reply at once, so it
+    /// didn't know yet how those before this one would end.
+    pub request: RequestId,
     /// The session's folder. Relative paths start here, unless the tool's state says otherwise.
     pub folder: PathBuf,
     /// Another one that only this session has, for files that nobody needs after it, such as the full

@@ -237,9 +237,10 @@ impl Running {
     ) -> io::Result<Outcome> {
         let Watch {
             limit,
+            goes_on,
             stop,
             output,
-            used,
+            effort,
             interests: _,
             talk,
             stays,
@@ -288,7 +289,7 @@ impl Running {
                 self.family.look_for_strays(true);
                 next_look = Instant::now() + LOOK_INTERVAL;
                 if measure_at <= now {
-                    used(self.family.used());
+                    effort(self.family.effort(), &self.family.asks());
                     measure_at = next_measure(started, now);
                 }
             }
@@ -325,8 +326,20 @@ impl Running {
             let message_at = add(outgoing.and_then(Outgoing::event));
             let output_at = add(self.output.event());
             add(input.map(|input| input.bell.handle()));
-            match wait_for_any(&handles, wait)? {
-                None if is_over => break End::TimedOut,
+            let ready = wait_for_any(&handles, wait)?;
+            // Maybe it has ended just before that, or said so.
+            let has_news = ready.is_some_and(|at| at <= 1 || Some(at) == notes_at);
+            if is_over && !has_news {
+                let runs = matches!(start, Start::At(_));
+                if let Some(goes_on) = goes_on.filter(|_| runs) {
+                    effort(self.family.effort(), &self.family.asks());
+                    if goes_on() {
+                        continue;
+                    }
+                }
+                break End::TimedOut;
+            }
+            match ready {
                 None => {}
                 Some(0) => {
                     let mut code = 0;
@@ -335,7 +348,6 @@ impl Running {
                     break End::Exited(code.cast_signed());
                 }
                 Some(1) => break End::Stopped,
-                at if at == pause_at && is_over => break End::TimedOut,
                 at if at == pause_at => {
                     // The next pause needs another call.
                     stop.pause.silence();
@@ -373,7 +385,6 @@ impl Running {
                     }
                     self.notes.start();
                 }
-                Some(_) if is_over => break End::TimedOut,
                 at if at == message_at => message.iter_mut().for_each(Outgoing::is_through),
                 at if at == output_at => {
                     let length = self.output.take(|bytes| output(Some(bytes)));

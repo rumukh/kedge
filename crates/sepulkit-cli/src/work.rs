@@ -912,7 +912,7 @@ impl Work {
     }
 
     /// Looks at what's in the background. Returns whether the agent hears of one of them right now: it
-    /// has ended, or it does nothing any more.
+    /// has ended, or nobody should wait for it any longer.
     fn look(&mut self, background: &[InBackground]) -> bool {
         let is_as_before = |id: &String| {
             let mut all = background.iter();

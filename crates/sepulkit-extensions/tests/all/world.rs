@@ -12,7 +12,7 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use sepulkit_core::{
     blob::{BlobId, Blobs},
-    id::{ExecutionId, GrantId, SessionId},
+    id::{ExecutionId, GrantId, RequestId, SessionId},
     message::Part,
     time::Timestamp,
     tool::{CallCheck, Tool, ToolContext, ToolOutcome, Workplace},
@@ -266,6 +266,7 @@ impl Session<'_> {
     fn workplace(&self) -> Workplace {
         Workplace {
             session: self.place.session,
+            request: RequestId::new(),
             folder: self.place.folder.clone(),
             scratch: self.world.folder.path().join("scratch"),
             trusted: self.place.trusted,

@@ -419,9 +419,10 @@ fn run(
     };
     let watch = Watch {
         limit: &Limit::new(Some(limit)),
+        goes_on: None,
         stop,
         output: &mut take,
-        used: &|_| {},
+        effort: &|_, _| {},
         interests: None,
         talk: None,
         stays: None,
@@ -841,9 +842,10 @@ mod tests {
         let limit = Duration::from_secs(20);
         let watch = Watch {
             limit: &Limit::new(Some(limit)),
+            goes_on: None,
             stop: &Stop::new().unwrap(),
             output: &mut |bytes| output.extend_from_slice(bytes.unwrap_or_default()),
-            used: &|_| {},
+            effort: &|_, _| {},
             interests: None,
             talk: None,
             stays: None,

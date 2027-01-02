@@ -140,9 +140,10 @@ impl Inner {
         };
         let watch = Watch {
             limit: &self.limit,
+            goes_on: None,
             stop: &self.stop,
             output: &mut take,
-            used: &|_| {},
+            effort: &|_, _| {},
             interests: None,
             talk: Some(Talk {
                 input: &self.input,

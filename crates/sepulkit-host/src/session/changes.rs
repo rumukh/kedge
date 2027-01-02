@@ -317,9 +317,8 @@ impl Open {
         }
         self.changes.unsaid = None;
         let changed = self.changes.as_record(found, true);
-        if self.give(Input::Changed(Box::new(changed))).is_ok() {
-            self.changes.is_saved();
-        }
+        // With any input, the agent also begins what's due by now.
+        self.report_now(Input::Changed(Box::new(changed)));
         // If it can't be saved at the moment, they have to do without.
         for waiting in self.changes.waiting.drain(..) {
             let _ = waiting.send(());
@@ -586,5 +585,38 @@ fn reference(content: &Content, size: Option<usize>, content_type: &str) -> Cont
         content_type: Some(content_type.to_owned()),
         nonce: None,
         extra: Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::{
+        super::testing::{GATHER, Testing, prompt},
+        *,
+    };
+
+    /// Somebody has looked at the files of a turn for so long that it has ended without them. In the meantime, something
+    /// has ended in the background, and its turn is due at the very moment when the files are known.
+    #[test]
+    fn a_turn_that_starts_together_with_a_late_result_is_shown() {
+        let mut testing = Testing::new();
+        let first = testing.turn();
+        let open = &mut testing.open;
+        open.changes.unsaid = Some(first);
+        let next = prompt(Author::Sepulkit, Delivery::Wake);
+        let id = next.id;
+        open.report(Input::Prompt(next));
+        thread::sleep(GATHER);
+        open.take_found(Found {
+            turn: first,
+            from: None,
+            line: None,
+            report: "{}".into(),
+        });
+        assert_eq!(open.agent.agent().turn(), Some(id));
+        let shown = open.chat.active_turn.as_ref();
+        assert_eq!(shown.map(|turn| names::prompt_id(&turn.id)), Some(id));
     }
 }

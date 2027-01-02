@@ -34,7 +34,7 @@ use ahp_types::{
 use sepulkit_core::{
     agent::{
         Action, Event, FailureKind, Input, ModelChoice, NoteReason, Output, Prompt, Refusal, Taken,
-        TurnEnd,
+        TurnEnd, Work,
     },
     id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
     message::{self, UserMessage},
@@ -350,8 +350,9 @@ impl Open {
 
     // The agent.
 
-    /// Passes this to the agent and does what it wants. The events still have to be shown.
-    pub fn give(&mut self, input: Input) -> Result<(Result<Taken, Refusal>, Vec<Event>), Trouble> {
+    /// Passes this to the agent and does what it wants. The events still have to be [shown](Self::show), so this is
+    /// only for the functions below. All others take one of those.
+    fn give(&mut self, input: Input) -> Result<(Result<Taken, Refusal>, Vec<Event>), Trouble> {
         self.let_through();
         let start = Instant::now();
         self.agent
@@ -644,7 +645,7 @@ impl Open {
                 });
             }
             Action::Check(work) => {
-                let place = self.place(work.state.clone());
+                let place = self.place(&work);
                 if place.trusted {
                     self.trusted_calls.insert(work.call);
                 }
@@ -652,7 +653,7 @@ impl Open {
             }
             Action::Run(work) => {
                 let call = work.call;
-                let place = self.place(work.state.clone());
+                let place = self.place(&work);
                 let was_trusted = self.trusted_calls.remove(&call);
                 let scratch = match self.scratch() {
                     // It was about to run when the user took the trust back.
@@ -701,17 +702,18 @@ impl Open {
         }
     }
 
-    fn place(&self, state: Option<serde_json::Value>) -> Workplace {
+    fn place(&self, work: &Work) -> Workplace {
         let shell = self.agent.agent().tool_state("shell");
         Workplace {
             session: self.id,
+            request: work.request,
             folder: self.agent.info().folder.clone(),
             scratch: self.host.store.scratch_path(self.id),
             trusted: self.is_trusted(),
             time_zone: self.marks.zone.clone(),
             work: self.agent.agent().work_of_turn().flatten(),
             trusted_folder: self.host.trusted_folder(&self.folder),
-            state,
+            state: work.state.clone(),
             shell_folder: shell.and_then(sepulkit_tools::shell_folder),
             temporary: sepulkit_tools::temporary_folder(shell),
         }

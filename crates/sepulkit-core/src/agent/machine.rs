@@ -2141,6 +2141,7 @@ impl Agent {
         tools.find(|tool| tool.name == call.name)?;
         Some(Work {
             call: id,
+            request: self.state.answered.as_ref()?.request,
             tool: call.name.clone(),
             arguments: parse_arguments(&call.arguments).ok()?,
             state: self.state.carried.tool_states.get(&call.name).cloned(),
