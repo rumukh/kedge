@@ -32,7 +32,7 @@ use tokio::{
 use crate::{
     access::{Access, Endpoint, Model, Secrets},
     api::Api,
-    company::{Company, Key},
+    company::{Company, Key, refused_key},
     error::error,
     family::{can_change_effort, has_cache_options, is_ahead, keeps_thoughts, version},
     http::{NO_NETWORK, connection, listen, presentable},
@@ -129,10 +129,7 @@ impl Keyed {
 
     fn refused(&self) -> ModelError {
         let Company { id, name, .. } = self.company;
-        let message = format!(
-            "{name} doesn't accept the key any more. `sepulkit source add {id}` takes a new one."
-        );
-        error(ModelErrorKind::SignInNeeded, message)
+        error(ModelErrorKind::SignInNeeded, refused_key(id, name))
     }
 }
 

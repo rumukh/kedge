@@ -29,6 +29,10 @@ pub struct Asked {
 #[derive(Default)]
 struct State {
     keys: BTreeSet<String>,
+    /// These are for a whole organization.
+    of_organization: BTreeSet<String>,
+    /// With these, somebody only gets the first model of Anthropic.
+    limited: BTreeSet<String>,
     asked: Vec<Asked>,
     /// As long as this is there, nobody gets an answer.
     is_silent: bool,
@@ -68,6 +72,16 @@ impl Companies {
 
     pub fn refuse(&self, key: &str) {
         self.shared.state.lock().unwrap().keys.remove(key);
+    }
+
+    /// From now on, each request with this key would have to name a workspace.
+    pub fn ask_for_workspace(&self, key: &str) {
+        let mut state = self.shared.state.lock().unwrap();
+        state.of_organization.insert(key.into());
+    }
+
+    pub fn limit(&self, key: &str) {
+        self.shared.state.lock().unwrap().limited.insert(key.into());
     }
 
     /// From now on, nobody gets an answer, or everybody again.
@@ -116,7 +130,9 @@ fn serve(stream: TcpStream, shared: &Shared) -> Option<()> {
         .changed
         .wait_timeout_while(state, PATIENCE, |it| it.is_silent);
     let (state, _) = waiting.unwrap();
-    let is_right = key.is_some_and(|key| state.keys.contains(&key));
+    let is_in = |keys: &BTreeSet<String>| key.as_ref().is_some_and(|key| keys.contains(key));
+    let is_right = is_in(&state.keys);
+    let (of_organization, limited) = (is_in(&state.of_organization), is_in(&state.limited));
     drop(state);
 
     let is_public = what == "GET /api/v1/models?q=claude";
@@ -127,9 +143,22 @@ fn serve(stream: TcpStream, shared: &Shared) -> Option<()> {
         });
         return answer(&mut stream, "401 Unauthorized", &refusal.to_string());
     }
+    if of_organization {
+        let refusal = json!({
+            "type": "error",
+            "error": { "type": "invalid_request_error", "message": NO_WORKSPACE },
+        });
+        return answer(&mut stream, "400 Bad Request", &refusal.to_string());
+    }
     let answer = |stream: &mut TcpStream, body: Value| answer(stream, "200 OK", &body.to_string());
     match &*what {
-        "GET /v1/models?limit=1000" => answer(&mut stream, claudes()),
+        "GET /v1/models?limit=1000" => {
+            let mut all = claudes();
+            if limited {
+                all.truncate(1);
+            }
+            answer(&mut stream, json!({ "data": all }))
+        }
         "GET /api/v1/models?q=claude" => {
             let claudes = offers().into_iter().filter(is_claude);
             answer(&mut stream, json!({ "data": claudes.collect::<Vec<_>>() }))
@@ -155,6 +184,11 @@ fn serve(stream: TcpStream, shared: &Shared) -> Option<()> {
     }
 }
 
+/// From their documentation.
+const NO_WORKSPACE: &str = "This API key is not scoped to a workspace, so this request must include the \
+                            anthropic-workspace-id header with the ID of the workspace to use. Add the header, or use \
+                            an API key that is scoped to a workspace.";
+
 fn answer(stream: &mut TcpStream, status: &str, body: &str) -> Option<()> {
     write(stream, status, "application/json", body)
 }
@@ -165,7 +199,7 @@ fn write(stream: &mut TcpStream, status: &str, kind: &str, body: &str) -> Option
 }
 
 /// Anthropic's list has no prices.
-fn claudes() -> Value {
+fn claudes() -> Vec<Value> {
     let model = |id: &str, name: &str| {
         let is_there = json!({ "supported": true });
         json!({
@@ -182,10 +216,10 @@ fn claudes() -> Value {
             },
         })
     };
-    json!({ "data": [
+    vec![
         model("claude-haiku-5-5", "Claude Haiku 5.5"),
         model("claude-opus-5-6", "Claude Opus 5.6"),
-    ] })
+    ]
 }
 
 fn is_claude(offer: &Value) -> bool {

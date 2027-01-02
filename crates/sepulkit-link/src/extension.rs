@@ -67,7 +67,7 @@ use crate::{
     extensions::Question,
     files,
     remote::address::Address,
-    sources::SourceOffer,
+    sources::{KeyPage, SourceOffer},
     versions::{ChangeEnd, RunningVersion, VersionChange},
 };
 
@@ -879,9 +879,9 @@ pub struct ModelSource {
     /// [`FIND_MODELS`](crate::sources::FIND_MODELS).
     #[serde(default)]
     pub models: u32,
-    /// The page where the user gets another key, and can say how much it may cost at most. Missing if it has no key.
+    /// Where the user gets another key. Missing if it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keys: Option<String>,
+    pub keys: Option<KeyPage>,
 }
 
 /// Whether the host can use the models of GitHub Copilot.
@@ -1919,6 +1919,10 @@ mod tests {
 
     #[test]
     fn the_host_state_travels_in_an_ordinary_action() {
+        let page = |address: &str| KeyPage {
+            address: address.into(),
+            advice: "Set a limit.".into(),
+        };
         let state = HostState {
             identity: Identity {
                 instance: Uuid::now_v7(),
@@ -1934,13 +1938,13 @@ mod tests {
                 name: "Anthropic".into(),
                 problem: Some("It's closed.".into()),
                 models: 9,
-                keys: Some("https://example.com/keys".into()),
+                keys: Some(page("https://example.com/keys")),
             }],
             offers: vec![SourceOffer {
                 id: "openrouter".into(),
                 name: "OpenRouter".into(),
                 about: "Nearly all models".into(),
-                keys: "https://example.com/more-keys".into(),
+                keys: page("https://example.com/more-keys"),
                 is_plain: true,
             }],
             trusted_folders: vec!["/work".into()],

@@ -3,6 +3,7 @@
 //! And only the user decides which sources there are.
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -311,6 +312,100 @@ async fn a_company_is_added_used_and_removed() {
     assert!(
         again.err.contains("There's no source \"anthropic\"."),
         "{again:?}"
+    );
+}
+
+/// Some keys look right, and can't work here. The user hears what to do, before they enter one and after that.
+#[test]
+fn a_key_that_cannot_work_here_says_why() {
+    let companies = Companies::new(&[KEY]);
+    companies.ask_for_workspace(KEY);
+    let rig = start_with(&companies, &[]);
+    let offers = cli::json(&rig, &["source"])["offers"].clone();
+    let advice = offers[0]["keys"]["advice"].as_str().unwrap();
+    assert!(
+        advice.starts_with("Under \"Scope\", choose one workspace"),
+        "{advice}"
+    );
+
+    let refused = |key: &str| {
+        let done = enter(&rig, &["source", "add", "anthropic"], key);
+        assert_eq!((done.code, &*done.out), (1, ""), "{done:?}");
+        done.err
+    };
+    let said = refused(KEY);
+    let expected = "This key is for a whole organization at Anthropic, and Sepulkit needs one for a single workspace. \
+                    Make a new one at https://platform.claude.com/keys/api-keys, and choose the workspace under \"Scope\".";
+    assert!(said.contains(expected), "{said}");
+    // These don't even get there. They could do more than a key for models, or nobody else may have them.
+    let asked = companies.asked().len();
+    for (key, expected) in [
+        ("sk-ant-admin01-madeup", "This is an Admin API key."),
+        (
+            "sk-ant-oat01-madeup",
+            "This is the sign-in of a Claude subscription.",
+        ),
+    ] {
+        let said = refused(key);
+        assert!(said.contains(expected), "{said}");
+    }
+    assert_eq!(companies.asked().len(), asked);
+    assert!(!key_file(&rig).exists());
+}
+
+/// Nobody would see it, so nobody could remove it.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_key_stays_without_its_source() {
+    let companies = Companies::new(&[KEY, NEXT_KEY]);
+    companies.limit(NEXT_KEY);
+    let rig = start_with(&companies, &[]);
+    let saved = || {
+        let saved = fs::read(key_file(&rig)).unwrap();
+        serde_json::from_slice::<BTreeMap<String, Value>>(&saved).unwrap()
+    };
+    let memory = rig.place.folder.join("host.json");
+    // That's where it would be written to first.
+    let obstacle = memory.with_extension("new");
+    let fails = |key: &str| {
+        fs::create_dir(&obstacle).unwrap();
+        let done = enter(&rig, &["source", "add", "anthropic"], key);
+        assert_eq!((done.code, &*done.out), (1, ""), "{done:?}");
+        fs::remove_dir(&obstacle).unwrap();
+    };
+    fails(KEY);
+    assert_eq!(saved(), BTreeMap::new());
+
+    // The one from before is still there.
+    add(&rig, "anthropic", KEY);
+    let before = saved();
+    fails(NEXT_KEY);
+    rig.kill_host();
+    go_on_with(&rig, &companies, &[]);
+    fine(&rig, &["source", "test"]);
+    assert_eq!(companies.asked().pop().unwrap().key.as_deref(), Some(KEY));
+
+    // Its host has died in between. And there's one that only a newer version knows.
+    rig.kill_host();
+    let mut remembered: Value = serde_json::from_slice(&fs::read(&memory).unwrap()).unwrap();
+    let later = json!([{ "id": "later", "address": "somewhere" }]);
+    remembered["added_sources"] = later.clone();
+    fs::write(&memory, remembered.to_string()).unwrap();
+    let mut keys = before.clone();
+    keys.insert("later".into(), before["anthropic"].clone());
+    fs::write(key_file(&rig), json!(keys).to_string()).unwrap();
+    go_on_with(&rig, &companies, &[]);
+    assert_eq!(saved().into_keys().collect::<Vec<_>>(), ["later"]);
+    let client = client_of(&rig).await;
+    assert!(sources(&client).is_empty());
+    add(&rig, "anthropic", KEY);
+    assert_eq!(
+        saved().into_keys().collect::<Vec<_>>(),
+        ["anthropic", "later"]
+    );
+    let remembered: Value = serde_json::from_slice(&fs::read(&memory).unwrap()).unwrap();
+    assert_eq!(
+        remembered["added_sources"],
+        json!([later[0], { "id": "anthropic" }])
     );
 }
 
@@ -827,7 +922,8 @@ async fn a_key_that_has_ended_is_replaced() {
     companies.refuse(KEY);
     let turn = client.ask(&talk, &prompt("Hi", &[say("hi")])).await;
     assert_eq!(turn.state, TurnState::Error);
-    let problem = "Anthropic doesn't accept the key any more. `sepulkit source add anthropic` takes a new one.";
+    let problem = "Anthropic doesn't accept the key any more. Maybe it has expired. `sepulkit source add anthropic` takes \
+                   a new one.";
     let shown = serde_json::to_string(&turn).unwrap();
     assert!(shown.contains(problem), "{shown}");
     let has_problem =
@@ -885,9 +981,11 @@ async fn a_host_that_dies_while_it_adds_a_company_has_all_of_it_or_nothing() {
         let offers: Vec<SourceOffer> = client.mirror.host.as_ref().unwrap().offers.clone();
         let is_offered = offers.iter().any(|it| it.id == "anthropic");
         assert_eq!(sources(&client).is_empty(), is_offered, "{list}");
-        if dies_early {
-            assert!(is_offered && !key_file(&rig).exists(), "{list}");
+        if is_offered {
+            let saved = fs::read_to_string(key_file(&rig)).unwrap_or_default();
+            assert!(!saved.contains("anthropic"), "{list}");
         }
+        assert!(is_offered || !dies_early, "{list}");
         if !is_offered {
             let works = |it: &Follower| (sources(it)[0].models == 2).then_some(());
             client.until("its models", works).await;

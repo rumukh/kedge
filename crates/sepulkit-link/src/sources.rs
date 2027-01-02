@@ -48,12 +48,22 @@ pub struct SourceOffer {
     pub name: String,
     /// Which models they have, in a few words.
     pub about: String,
-    /// The page where somebody gets a key, and can say how much it may cost at most.
-    pub keys: String,
+    pub keys: KeyPage,
     /// The host would keep the key in a file that only the user can read, but not encrypted. See
     /// [`PLAIN_SECRETS`](crate::extensions::PLAIN_SECRETS).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_plain: bool,
+}
+
+/// Where the user gets a key. Whoever asks for the key should show both before that.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyPage {
+    /// Starts with `https://`.
+    pub address: String,
+    /// What matters there, in one or two sentences. With some settings, a key doesn't work here, and a lost one could
+    /// cost more than it has to.
+    pub advice: String,
 }
 
 /// A request to [`HOST`](crate::extension::HOST) with [`NameSource`], without a result. Its key is gone after that, and

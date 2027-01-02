@@ -16,7 +16,8 @@ use futures_util::StreamExt;
 use sepulkit_core::model::{
     MakeWay, ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, ReplyStream,
 };
-use sepulkit_link::{automations::EntryExtra, extension::ModelSource};
+use sepulkit_link::{automations::EntryExtra, extension::ModelSource, sources::KeyPage};
+use sepulkit_models::refused_key;
 use tokio::sync::{self, Notify};
 use tokio_util::sync::CancellationToken;
 
@@ -41,8 +42,8 @@ pub struct Source {
     pub id: Option<String>,
     /// For people.
     pub name: String,
-    /// The page for its keys, if the user has one.
-    pub keys: Option<String>,
+    /// Where its keys are from, if the user has one.
+    pub keys: Option<KeyPage>,
     pub models: Arc<dyn ModelProvider>,
     /// Fires when its list may not be true any more.
     pub ask: Arc<Notify>,
@@ -94,17 +95,14 @@ impl Source {
         }
     }
 
-    /// The same for one that knows the user by a key. `keys` is the page where they get another one.
-    pub fn with_key(id: &str, name: &str, keys: &str, models: Arc<dyn ModelProvider>) -> Self {
+    /// The same for one that knows the user by a key. `keys` is where they get another one.
+    pub fn with_key(id: &str, name: &str, keys: &KeyPage, models: Arc<dyn ModelProvider>) -> Self {
         let source = Self::new(id, name, models.clone());
-        let refused = format!(
-            "{name} doesn't accept the key any more. `sepulkit source add {id}` takes a new one."
-        );
         Self {
-            keys: Some(keys.into()),
+            keys: Some(keys.clone()),
             models: Arc::new(Beside {
                 models,
-                refused: Some(refused),
+                refused: Some(refused_key(id, name)),
                 ask: source.ask.clone(),
             }),
             ..source

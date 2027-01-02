@@ -13,6 +13,7 @@ use sepulkit_extensions::{KEY_FILES, SECRET_FILES};
 use sepulkit_instructions::UserFolders;
 use sepulkit_link::{
     place::{CHANGES, CHATS, DATA, Own, PRICES, PROGRAMS, Place},
+    sources::KeyPage,
     web::{Found, FoundPage},
 };
 use sepulkit_models::{
@@ -102,7 +103,10 @@ pub fn offers(place: &Place, blobs: &Arc<dyn Blobs>, server: Option<&str>) -> Ve
             id: company.id.into(),
             name: company.name.into(),
             about: about.into(),
-            keys: company.keys.into(),
+            keys: KeyPage {
+                address: company.keys.into(),
+                advice: company.advice.into(),
+            },
             server: server.clone().unwrap_or_else(|| company.address.into()),
             open: Box::new(move |key| {
                 let options = KeyedOptions {

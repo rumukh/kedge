@@ -192,6 +192,18 @@ impl Secrets {
             None => Ok(()),
         }
     }
+
+    /// The same for all except these. Returns whose there were.
+    pub fn remove_others(&self, known: &[&str]) -> io::Result<Vec<String>> {
+        let _lock = self.lock();
+        let mut saved = self.read()?;
+        let others = saved.extract_if(.., |of, _| !known.contains(&of.as_str()));
+        let others: Vec<_> = others.map(|(of, _)| of).collect();
+        if !others.is_empty() {
+            self.write(&saved)?;
+        }
+        Ok(others)
+    }
 }
 
 #[cfg(test)]
@@ -254,6 +266,15 @@ mod tests {
 
         secrets.set("a", &key, None).unwrap();
         assert_eq!(get("a", &key), None);
+        secrets.set("b", &key, Some("of b")).unwrap();
+        secrets.set("c", &key, Some("of c")).unwrap();
+        let others = || secrets.remove_others(&["a", "c", "d"]).unwrap();
+        assert_eq!((others(), others()), (vec!["b".to_owned()], Vec::new()));
+        assert_eq!(
+            (get("b", &key), get("c", &key)),
+            (None, Some("of c".into()))
+        );
+        secrets.remove("c").unwrap();
         secrets.remove("a").unwrap();
         assert_eq!(get("a", &other), None);
 

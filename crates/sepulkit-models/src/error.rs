@@ -175,6 +175,12 @@ impl Complaint {
         self.company.is_some() && self.message.to_lowercase().contains("data policy")
     }
 
+    /// The key is for a whole organization at Anthropic. So each request would have to say for which of its
+    /// workspaces it is, and nobody here knows that.
+    fn is_about_workspace(&self) -> bool {
+        self.company.is_some() && self.message.contains("anthropic-workspace-id")
+    }
+
     /// Copilot's own servers say this before a model gets the request, and they mean the bytes. If it has
     /// too many tokens, that's a 400. By OpenAI's documentation, `audio_too_large` means that all recordings
     /// together are too long. That's a 400, too, but the same helps: without the old ones, there's room again.
@@ -214,7 +220,11 @@ impl Complaint {
             || self.is_named(&REFUSED) || self.company.is_some() && self.is_named(&ALSO_REFUSED);
         if self.is_about_waiting() {
             ModelErrorKind::RateLimited
-        } else if self.is_about_quota() || self.is_about_privacy() || self.is_named(&NOT_ALLOWED) {
+        } else if self.is_about_quota()
+            || self.is_about_privacy()
+            || self.is_about_workspace()
+            || self.is_named(&NOT_ALLOWED)
+        {
             ModelErrorKind::NotAllowed
         } else if self.is_named(&["model_not"]) {
             ModelErrorKind::NoModel
@@ -273,6 +283,11 @@ impl Complaint {
                 "There's no credit left at {who}, or a limit there is reached ({})",
                 company.credit
             ),
+            (_, Some(company)) if self.is_about_workspace() => format!(
+                "This key is for a whole organization at {who}, and Sepulkit needs one for a single workspace. \
+                 Make a new one at {}, and choose the workspace under \"Scope\"",
+                company.keys
+            ),
             _ if self.is_about_privacy() => format!(
                 "{who} knows nobody with this model who promises not to keep what they get, and \
                  Sepulkit sends nothing to others"
@@ -280,9 +295,10 @@ impl Complaint {
             _ => format!("{who} refused the request"),
         };
         let said = self.message.trim();
+        let is_all = private || self.is_about_privacy() || self.is_about_workspace();
         error(
             kind,
-            if private || said.is_empty() || self.is_about_privacy() {
+            if is_all || said.is_empty() {
                 format!("{summary}.")
             } else {
                 format!("{summary}: {said}")
@@ -438,6 +454,27 @@ mod tests {
                 claude("invalid_request_error", "messages: unexpected"),
                 Rejected,
                 "Anthropic refused the request: messages: unexpected",
+            ),
+            (
+                &ANTHROPIC,
+                400,
+                claude(
+                    "invalid_request_error",
+                    "This API key is not scoped to a workspace, so this request must include the \
+                     anthropic-workspace-id header with the ID of the workspace to use.",
+                ),
+                NotAllowed,
+                "This key is for a whole organization at Anthropic, and Sepulkit needs one for a single workspace.",
+            ),
+            (
+                &ANTHROPIC,
+                403,
+                claude(
+                    "permission_error",
+                    "The account linked to this API key does not have permission for this endpoint.",
+                ),
+                NotAllowed,
+                "Anthropic refused the request: The account linked to this API key does not have permission",
             ),
             (
                 &ANTHROPIC,

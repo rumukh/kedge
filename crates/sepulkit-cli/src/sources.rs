@@ -9,7 +9,8 @@ use sepulkit_link::{
     extension::{HOST, ModelSource, SignIn},
     extensions::PLAIN_SECRETS,
     sources::{
-        ADD_SOURCE, AddSource, NameSource, REMOVE_SOURCE, SourceOffer, TRY_SOURCE, TriedSource,
+        ADD_SOURCE, AddSource, KeyPage, NameSource, REMOVE_SOURCE, SourceOffer, TRY_SOURCE,
+        TriedSource,
     },
 };
 use serde_json::{Value, json};
@@ -62,7 +63,8 @@ pub async fn run(link: &mut Link, what: Option<SourceCommand>, json: bool) -> Re
             if let Some(keys) = &source.keys {
                 let name = &source.name;
                 note(&format!(
-                    "{name} still accepts the key until you delete it there: {keys}"
+                    "{name} still accepts the key until you delete it there: {}",
+                    keys.address
                 ));
             }
         }
@@ -188,11 +190,8 @@ async fn add(link: &mut Link, source: Option<&str>, more: &[String], json: bool)
                 wanted.name
             ));
         }
-        let keys = &wanted.keys;
-        note(&format!("You get a key at {keys}"));
-        note(
-            "Also say there how much it may cost at most. Then a lost key can't cost more than that.",
-        );
+        note(&format!("You get a key at {}", wanted.keys.address));
+        note(&wanted.keys.advice);
         if wanted.is_plain {
             note(PLAIN_SECRETS);
         }
@@ -258,7 +257,7 @@ async fn add(link: &mut Link, source: Option<&str>, more: &[String], json: bool)
 struct Wanted {
     id: String,
     name: String,
-    keys: String,
+    keys: KeyPage,
     is_plain: bool,
     /// It has a key already.
     is_known: bool,

@@ -35,7 +35,7 @@ mod sse;
 
 pub use access::{Access, Endpoint, Model};
 pub use api::Api;
-pub use company::{ANTHROPIC, Company, Key, OPENROUTER};
+pub use company::{ANTHROPIC, Company, Key, OPENROUTER, refused_key};
 pub use http::Limits;
 pub use keyed::{Keyed, Options as KeyedOptions};
 pub use provider::Provider;

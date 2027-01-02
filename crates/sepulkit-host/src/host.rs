@@ -182,7 +182,9 @@ impl Host {
         let sessions = store.list()?.len();
         let sources = Sources::new(parts.models, parts.sources);
         let keys = Keys::new(folder);
-        for added in remembered.get().added_sources {
+        let added = remembered.get().added_sources;
+        keys.delete_others(&added);
+        for added in added {
             match keys::open(&parts.offers, &keys, &hidden, &added.id) {
                 Some(source) => drop(sources.put(source)),
                 // A newer version knows it.

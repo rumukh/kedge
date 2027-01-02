@@ -3,6 +3,8 @@
 //! Nobody ever gets a key back from the host. It comes in with a request, and then it's in a file of its own that only
 //! this user can read, and in the client that talks to the company. Everything that tools return goes through
 //! [`Hidden`], so that it isn't there by accident either.
+//!
+//! No key stays without its source. Nobody would see that it's there, so nobody could remove it.
 
 use std::{io, path::Path, sync::Arc, time::Instant};
 
@@ -20,7 +22,7 @@ use sepulkit_core::{
 use sepulkit_extensions::{HAS_PLAIN_SECRETS, KEY_FILES, SecretNeed, Secrets};
 use sepulkit_link::{
     extension::ModelSource,
-    sources::{SourceOffer, TriedSource},
+    sources::{KeyPage, SourceOffer, TriedSource},
 };
 use sepulkit_tools::Hidden;
 use serde_json::json;
@@ -31,6 +33,7 @@ use crate::{
     host::{Host, not_saved},
     rpc::Fault,
     session::Job,
+    settings::AddedSource,
     show,
     sources::{Nobody, Source, Sources},
 };
@@ -43,8 +46,7 @@ pub struct Offer {
     pub name: String,
     /// Which models they have, in a few words.
     pub about: String,
-    /// The page for keys.
-    pub keys: String,
+    pub keys: KeyPage,
     /// Who gets the key. If that's somebody else one day, it doesn't go along.
     pub server: String,
     pub open: Open,
@@ -106,6 +108,21 @@ impl Keys {
 
     fn get(&self, offer: &Offer) -> io::Result<Option<String>> {
         self.0.get(&offer.id, &Self::need(offer))
+    }
+
+    fn set(&self, offer: &Offer, key: Option<&str>) -> io::Result<()> {
+        self.0.set(&offer.id, &Self::need(offer), key)
+    }
+
+    /// Deletes the keys of all sources except these. There can be one if the last host has died while it was adding its
+    /// source. Blocks.
+    pub fn delete_others(&self, added: &[AddedSource]) {
+        let added: Vec<_> = added.iter().map(|source| &*source.id).collect();
+        match self.0.remove_others(&added) {
+            Ok(others) if others.is_empty() => {}
+            Ok(others) => tracing::info!(?others, "these keys had no source any more"),
+            Err(error) => tracing::warn!(%error, "can't look for keys without a source"),
+        }
     }
 }
 
@@ -171,13 +188,18 @@ impl Host {
             let offer = host.offer(&name)?;
             // From now on, nothing shows it, also if the rest goes wrong.
             hide(&host.hidden, &key);
-            let set = host.keys.0.set(&name, &Keys::need(offer), Some(&key));
-            set.map_err(not_saved)?;
+            let before = host.keys.get(offer).unwrap_or_default();
+            host.keys.set(offer, Some(&key)).map_err(not_saved)?;
             let changed = host.remembered.change(|memory| {
                 memory.add_source(&name);
                 memory.set_models(Some(&name), known);
             });
-            changed.map_err(not_saved)
+            changed.map_err(|error| {
+                if let Err(error) = host.keys.set(offer, before.as_deref()) {
+                    tracing::warn!(source = name, %error, "its new key stays until the next start");
+                }
+                not_saved(error)
+            })
         });
         saved
             .await
