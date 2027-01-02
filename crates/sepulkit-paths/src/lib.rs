@@ -16,6 +16,8 @@ use ignore::{
 };
 
 pub mod git;
+#[cfg(windows)]
+pub mod held;
 
 /// Makes a path from a model absolute. Relative ones start at `folder`, and `~` is the user's
 /// home folder.
@@ -306,6 +308,19 @@ fn belongs_to(checkout: &Path, other: &Path) -> bool {
         Some(is_near && real(&place).ok()? == real(checkout).ok()?)
     };
     compare().unwrap_or(false)
+}
+
+/// The other checkouts of the repository that's in this one, as far as they're there and on this computer.
+pub fn worktrees(main: &Path) -> Vec<PathBuf> {
+    let near = |path: PathBuf| away_from(main, &path).is_none().then_some(path);
+    let repository = repository(main).filter(|it| it.common == main.join(".git"));
+    let all = repository.and_then(|it| fs::read_dir(near(it.common.join("worktrees"))?).ok());
+    let place = |own: PathBuf| {
+        let git = own.join(short_text(&near(own.join("gitdir"))?)?.trim());
+        real(&near(git.parent()?.to_owned())?).ok()
+    };
+    let all = all.into_iter().flatten().flatten();
+    all.filter_map(|it| place(it.path())).collect()
 }
 
 /// What's in a file with a path in it. Longer ones are something else.
@@ -636,6 +651,17 @@ mod tests {
             &root.join("shop"),
             &root.join("shop/my part")
         ));
+
+        let found = |main: &str| {
+            let mut found = worktrees(&root.join(main));
+            found.sort();
+            found
+        };
+        let real = ["fix", "near"].map(|name| real(&root.join(name)).unwrap());
+        assert_eq!(found("shop"), real);
+        for other in ["fix", "false-1", "missing"] {
+            assert_eq!(found(other), <[PathBuf; 0]>::default(), "{other}");
+        }
 
         // Without a repository, a project is a folder and nothing else.
         write(root.join("notes/clone/.git/HEAD"), "ref: refs/heads/main\n");
