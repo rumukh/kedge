@@ -394,7 +394,7 @@ A folder that the user doesn't trust may be a clone from the internet, and whoev
 | Programs that a repository names, when Sepulkit asks Git | `nothing_runs_that_a_repository_names`, `strangers_cant_change_settings_in_between`, `the_next_host_knows_where_strangers_are_at_work`. With a lock: `settings_are_only_held_where_a_stranger_is_at_work` | Yes |
 | The user's own network, for `sepulkit web` | `an_agent_of_a_stranger_stays_out_of_the_own_network`, `sepulkit_web_hears_that_it_has_to_stay_far_away` | Yes |
 | Images that a command names, because Sepulkit would open them | `a_session_goes_on_whatever_the_user_says` | Yes |
-| Leaving the lock without a yes, or with one that was for something else | `only_what_leaves_the_lock_asks`, `a_yes_only_counts_for_what_was_asked`, `a_yes_counts_as_far_as_the_user_has_meant_it` | It's about the question |
+| Leaving the lock without a yes, or with one that was for something else | `only_what_leaves_the_lock_asks`, `a_yes_only_counts_for_what_was_asked`, `a_yes_counts_as_far_as_the_user_has_meant_it`, `a_yes_for_a_lock_doesnt_count_without_one` | It's about the question |
 | Running without a lock when there can't be one | `if_there_cant_be_a_lock_the_next_command_asks`, `without_a_lock_nothing_runs_that_nobody_has_agreed_to` | It's about the question |
 | Getting out when Sepulkit changes to another version, crashes or ends | `a_command_stays_locked_in_when_the_version_changes`, `nothing_from_a_lock_outlives_its_host`, `nobody_gets_out_when_its_gone` | No |
 | Variables and folders that carry over from in there, also to a version that knows no locks | `variables_dont_get_in_or_out`, `outside_it_starts_in_the_folder_that_it_is_about`, `an_earlier_version_finds_nothing_from_a_lock` | Yes |

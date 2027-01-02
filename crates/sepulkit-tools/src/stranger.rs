@@ -317,11 +317,10 @@ impl Open<'_> {
             self.add(place);
         }
         let path = env::split_paths(usual.get("PATH").unwrap_or_default());
-        // `sepulkit` can't reach its host from there.
-        let path = path.filter(|folder| {
-            !is_from_store(folder.as_os_str()) && !folder.join("sepulkit.exe").exists()
-        });
+        let path = path.filter(|folder| !is_from_store(folder.as_os_str()));
         let mut path: Vec<_> = path.filter_map(|folder| on_a_drive(&folder)).collect();
+        // `sepulkit` can't reach its host from there. Before this, one of them could be on a computer that doesn't answer.
+        path.retain(|folder| !folder.join("sepulkit.exe").exists());
         let homes = HOMES
             .into_iter()
             .filter_map(|name| on_a_drive(Path::new(usual.get(name)?)));

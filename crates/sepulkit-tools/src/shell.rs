@@ -325,8 +325,12 @@ pub fn knows_lock(tools: &[ToolSpec]) -> bool {
 
 /// Whether a command of this session could use the internet although it was locked in, by the same.
 pub fn had_internet(state: &Value) -> bool {
-    let lock = State::read(state).and_then(|it| it.lock);
-    lock.is_some_and(|lock| lock.internet)
+    lock_of(state).is_some_and(|lock| lock.internet)
+}
+
+/// The lock of the last command, if it was in one.
+fn lock_of(state: &Value) -> Option<InLock> {
+    State::read(state)?.lock
 }
 
 impl Shell {
@@ -808,12 +812,22 @@ impl Shell {
     fn runs(&self, command: &str, context: &ToolContext) -> Result<Runs, String> {
         let place = &context.place;
         // They may have allowed everything just when they were asked about the internet.
-        let is_free = place.allows_all && !place.locks;
-        if place.trusted || is_free || !self.locks.are_on() {
+        if place.trusted || place.allows_all && !place.locks {
             return Ok(Runs::Freely);
         }
         let approved = context.approved.as_deref().unwrap_or_default();
         let may_leave = approved.starts_with(UNTRUSTED);
+        if !self.locks.are_on() {
+            // A question can outlast its host. If it was about a lock, and there's none any more, a yes means something else
+            // than all of their rights.
+            let was_locked = || place.state.as_ref().and_then(lock_of).is_some();
+            let is_about_lock = approved.starts_with(INTERNET)
+                || !approved.is_empty() && !may_leave && was_locked();
+            return match is_about_lock {
+                true => Err(NOT_ASKED.into()),
+                false => Ok(Runs::Freely),
+            };
+        }
         match self.locks.temporary(place) {
             Some(_) if may_leave => Ok(Runs::Outside),
             Some(_) if only_looks_after(command) => Ok(Runs::Apart),

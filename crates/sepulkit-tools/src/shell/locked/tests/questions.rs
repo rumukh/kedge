@@ -399,6 +399,42 @@ fn a_yes_only_counts_for_what_was_asked() {
     assert_eq!(it.asks("echo a").as_deref(), Some(UNTRUSTED));
 }
 
+/// Somebody can turn them off while a question is open, and say yes to the next host.
+#[test]
+fn a_yes_for_a_lock_doesnt_count_without_one() {
+    let it = World::new(&[], false);
+    let lock = InLock {
+        temporary: it.root.join("temp"),
+        internet: false,
+    };
+    let inside = State {
+        lock: Some(lock),
+        ..State::default()
+    };
+    let inside = Some(inside.save());
+    let deletes = "`Remove-Item` deletes `.`, which is the whole project.";
+    let both = format!("{}\n{deletes}", internet());
+    for (state, approved, counts) in [
+        (&None, Some(INTERNET), false),
+        (&None, Some(&*both), false),
+        (&None, Some(UNTRUSTED), true),
+        // The user may have trusted the folder when they were asked.
+        (&None, Some(deletes), true),
+        (&None, None, true),
+        (&inside, Some(INTERNET), false),
+        (&inside, Some(deletes), false),
+        (&inside, Some(UNTRUSTED), true),
+        (&inside, Some(OUTSIDE), true),
+    ] {
+        let mut context = it.session.context(&it.shell);
+        context.approved = approved.map(Into::into);
+        context.place.state.clone_from(state);
+        let runs = it.shell.runs("echo a", &context);
+        assert_eq!(runs.is_ok(), counts, "{approved:?}, {state:?}");
+        assert!(!counts || runs == Ok(Runs::Freely));
+    }
+}
+
 /// Otherwise, a command that the user has agreed to could clean up in their documents.
 #[test]
 fn outside_it_starts_in_the_folder_that_it_is_about() {

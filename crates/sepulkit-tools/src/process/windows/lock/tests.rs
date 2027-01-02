@@ -524,7 +524,7 @@ fn nobody_sees_the_windows_of_the_other_side() {
         )
     };
     let look = format!(
-        "Add-Type -Namespace Own -Name Windows -MemberDefinition '[DllImport(\"user32.dll\", CharSet = \
+        "$ErrorActionPreference = 'Stop'; Add-Type -Namespace Own -Name Windows -MemberDefinition '[DllImport(\"user32.dll\", CharSet = \
          CharSet.Unicode)] public static extern IntPtr FindWindowW(string kind, string title);'; \
          foreach ($try in 1..20) {{ if ([Own.Windows]::FindWindowW([NullString]::Value, '{title}') -ne 0) \
          {{ exit 3 }}; Start-Sleep -Milliseconds 500 }}"
