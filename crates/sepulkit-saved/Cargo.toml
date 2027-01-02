@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+sepulkit-contain.workspace = true
 sepulkit-link.workspace = true
 sepulkit-paths.workspace = true
 serde.workspace = true

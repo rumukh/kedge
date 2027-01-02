@@ -3,7 +3,9 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::Command,
     sync::Arc,
+    thread,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -74,6 +76,44 @@ fn link_folder(folder: &Path, link: &Path) {
         make.args(["/d", "/c", "mklink", "/j"]).args([link, folder]);
         assert!(make.output().unwrap().status.success());
     }
+}
+
+/// A program that only starts another one and waits for it, as the `git` in the `PATH` does on Windows. That one writes
+/// something into `alive` for as long as it lives. Whatever else it's asked, it doesn't care.
+fn endless(folder: PathBuf) -> Command {
+    let mut program;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        program = Command::new("cmd");
+        program.raw_arg(
+            "/d /c cmd /d /c \"for /l %i in (1,1,60) do @(echo x>>alive & ping -n 2 127.0.0.1 >nul)\" & rem",
+        );
+    }
+    #[cfg(unix)]
+    {
+        program = Command::new("sh");
+        let inner = "for i in $(seq 300); do echo x >> alive; sleep 0.2; done";
+        program.args(["-c", &format!("sh -c '{inner}'; true"), "git"]);
+    }
+    program.current_dir(folder);
+    program
+}
+
+#[test]
+fn a_git_that_takes_too_long_ends_with_everything_that_it_has_started() {
+    let world = World::new();
+    world.write("shop/a.txt", "a");
+    world.git("shop", &["init", "-q"]);
+    let git = || endless(world.path("own"));
+    let losses = [loss(world.path("shop/a.txt"), How::Deletes)];
+    let found = find(&losses, &git, Instant::now() + Duration::from_secs(8));
+    assert_eq!(found.files.len(), 1, "then it counts as lost");
+    let written = || fs::metadata(world.path("own/alive")).unwrap().len();
+    let before = written();
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(written(), before, "it still goes on");
 }
 
 #[test]
