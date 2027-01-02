@@ -170,9 +170,6 @@ pub const KEEP_CONTENT: &str = "SEPULKIT_TEST_KEEP_CONTENT";
 /// With this variable, agents have the real tools for commands and files, besides those for tests.
 pub const REAL_TOOLS: &str = "SEPULKIT_TEST_REAL_TOOLS";
 
-/// With this one, their commands are locked in where the user doesn't trust the folder, if the system can do that.
-pub const LOCKS: &str = "SEPULKIT_TEST_LOCKS";
-
 /// A folder in which every client writes down what it does, for tests that wait for it in vain.
 pub const CLIENT_LOGS: &str = "SEPULKIT_TEST_CLIENT_LOGS";
 

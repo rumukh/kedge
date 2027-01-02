@@ -295,10 +295,16 @@ impl Host {
             .setup(system, trust, self.limits.clone(), is_locked)
     }
 
+    /// Whether commands can be locked in at all. If not, nobody has to look at anything for that.
+    pub fn has_locks(&self) -> bool {
+        self.locks.are_on()
+    }
+
     /// Whether commands are locked in here if the user doesn't trust the folder, and if that's possible. Blocks for less
     /// than a millisecond, and so does the next one.
     pub fn locks(&self, folder: &Path, allows_all: bool) -> bool {
-        (!allows_all || self.settings.lock_with_allow_all)
+        self.has_locks()
+            && (!allows_all || self.settings.lock_with_allow_all)
             && !self.remembered.trusts_part_of(folder)
     }
 

@@ -599,7 +599,7 @@ fn find(path: &str, context: &ToolContext, limits: &Limits) -> Result<Target, St
     }
     let target = target(path, place)?;
     // Programs of strangers could have put a link there since it was checked.
-    if !place.trusted && context.approved.is_none() {
+    if place.locks && !place.trusted && context.approved.is_none() {
         let temporary = limits.locks.temporary(place);
         let own_settings = limits.own_settings.get();
         if why_ask(&target, place, &own_settings, temporary.as_deref()).is_some() {

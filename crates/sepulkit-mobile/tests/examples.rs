@@ -616,6 +616,7 @@ fn shows() -> Vec<Show> {
         place: "Server".into(),
         folder: some("/home/example/code"),
         is_trusted: Some(true),
+        is_locked: true,
         allows_all: AllowsAll::Here,
         scope: Scope::AllRuns,
         is_new: true,

@@ -132,7 +132,9 @@ impl Note {
                 let if_not = match is_locked {
                     true => {
                         "its commands are locked in: they can only change this folder, can't open \
-                         your other files, and have no internet until you agree"
+                         your other files, and have no internet connection of their own until you agree. \
+                         That protects you from mistakes and from most harmful programs, but not from \
+                         every one"
                     }
                     false => "it asks before every change",
                 };

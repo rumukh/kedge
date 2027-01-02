@@ -76,6 +76,7 @@ use sepulkit_tools::{Access, Commands, Locks, Ongoing};
 
 pub use self::{
     program::main,
+    settings::for_strangers,
     sign_in::{Account, SignedIn, User},
     sources::Source,
     start::{main_with, main_with_check},

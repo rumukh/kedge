@@ -6,8 +6,8 @@
 use std::{env, fs, process::Command};
 
 use sepulkit_tests::{
-    LOCKS, REAL_TOOLS,
-    script::{call, prompt, say},
+    REAL_TOOLS,
+    script::{Step, call, prompt, say},
 };
 use serde_json::{Value, json};
 
@@ -31,7 +31,7 @@ impl World {
         }
         let rig = Rig::new();
         rig.set(settings);
-        rig.start_host_with(&[(REAL_TOOLS, "1"), (LOCKS, "1")]);
+        rig.start_host_with(&[(REAL_TOOLS, "1")]);
         Some(Self(rig))
     }
 
@@ -101,10 +101,54 @@ fn outside() -> Value {
 
 const ONLINE: &str = "use the internet?";
 
+/// It's off until somebody turns it on. Until then, nothing is different from before there were locks, also if this Windows
+/// could make some. So this one runs everywhere.
+#[test]
+fn as_long_as_its_off_nothing_is_different() {
+    let rig = Rig::new();
+    rig.start_host_with(&[(REAL_TOOLS, "1")]);
+    let world = World(rig);
+    let rig = &world.0;
+    let system = Step {
+        repeat_system: true,
+        ..Step::default()
+    };
+    let new = sepulkit(rig, &["new", &prompt("Who are you?", &[system])]);
+    let about = "You don't trust this folder yet, so the agent asks before it changes anything or runs a command.";
+    assert!(new.err.contains(about), "{}", new.err);
+
+    let session = new_session(rig);
+    let system = Step {
+        repeat_system: true,
+        ..Step::default()
+    };
+    fine(
+        rig,
+        &["prompt", &session, &prompt("Who are you?", &[system])],
+    );
+    let said = world.last(&session);
+    assert!(
+        said.contains("everything except reading files needs their approval"),
+        "{said}"
+    );
+    for word in ["locked in", "`outside`", "`internet`"] {
+        assert!(!said.contains(word), "{word}: {said}");
+    }
+
+    let command = json!({ "command": "echo works" });
+    assert!(world.call(&session, command).is_err());
+    let question = json(rig, &["question", &session]);
+    assert_eq!(question["reason"], "This folder isn't trusted.");
+    assert!(world.answer(&session, true).contains("works"));
+    // Each of them asks.
+    world.asks(&session, plain(), "This folder isn't trusted.");
+    assert!(world.answer(&session, true).contains(FREE));
+    assert!(!rig.place.folder.join("strangers").exists());
+}
 #[test]
 #[ignore = "makes locks, see above"]
 fn a_yes_counts_as_far_as_the_user_has_meant_it() {
-    let Some(world) = World::with(&json!({})) else {
+    let Some(world) = World::with(&json!({ "lock": true })) else {
         return;
     };
     let rig = &world.0;
@@ -155,7 +199,7 @@ fn a_yes_counts_as_far_as_the_user_has_meant_it() {
 #[test]
 #[ignore = "makes locks, see above"]
 fn the_repository_of_a_trusted_checkout_stays_closed() {
-    let Some(world) = World::with(&json!({})) else {
+    let Some(world) = World::with(&json!({ "lock": true })) else {
         return;
     };
     let rig = &world.0;
@@ -215,7 +259,7 @@ fn the_repository_of_a_trusted_checkout_stays_closed() {
 #[test]
 #[ignore = "makes locks, see above"]
 fn the_users_variables_stay_out_of_the_conversation() {
-    let Some(world) = World::with(&json!({})) else {
+    let Some(world) = World::with(&json!({ "lock": true })) else {
         return;
     };
     let rig = &world.0;
@@ -251,7 +295,7 @@ fn the_users_variables_stay_out_of_the_conversation() {
 #[test]
 #[ignore = "makes locks, see above"]
 fn with_everything_allowed_there_is_no_lock() {
-    let Some(world) = World::with(&json!({})) else {
+    let Some(world) = World::with(&json!({ "lock": true })) else {
         return;
     };
     let rig = &world.0;
@@ -280,7 +324,7 @@ fn with_everything_allowed_there_is_no_lock() {
 #[test]
 #[ignore = "makes locks, see above"]
 fn whoever_wants_it_has_locks_with_everything_allowed() {
-    let Some(world) = World::with(&json!({ "lock_with_allow_all": true })) else {
+    let Some(world) = World::with(&json!({ "lock": true, "lock_with_allow_all": true })) else {
         return;
     };
     let rig = &world.0;

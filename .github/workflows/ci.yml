@@ -253,7 +253,7 @@ jobs:
             (Get-Content $built | ConvertFrom-Json | Where-Object { $_.executable -and $_.profile.test }).executable
           }
           function Start-Tests($built, [string[]]$names) {
-            target\debug\examples\as_user.exe (Find-Tests $built) --ignored --nocapture @names
+            target\debug\examples\as_user.exe (Find-Tests $built) --include-ignored --nocapture @names
             if ($LASTEXITCODE) { $script:failed = $true }
           }
           Start-Tests tools.json process::windows::lock, shell::locked

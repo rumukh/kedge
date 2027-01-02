@@ -765,6 +765,8 @@ data class About(
     val place: String = "",
     val folder: String? = null,
     val isTrusted: Boolean? = null,
+    /** Whether commands are locked in there as long as the user doesn't trust the folder. */
+    val isLocked: Boolean = false,
     val allowsAll: AllowsAll = AllowsAll.No,
     val scope: Scope = Scope.Session,
     val isNew: Boolean = false,

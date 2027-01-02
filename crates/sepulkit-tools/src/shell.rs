@@ -774,7 +774,8 @@ impl Shell {
     fn runs(&self, command: &str, context: &ToolContext) -> Result<Runs, String> {
         let place = &context.place;
         // They may have allowed everything just when they were asked about the internet.
-        if place.trusted || place.allows_all && !place.locks {
+        let is_free = place.allows_all && !place.locks;
+        if place.trusted || is_free || !self.locks.are_on() {
             return Ok(Runs::Freely);
         }
         let approved = context.approved.as_deref().unwrap_or_default();

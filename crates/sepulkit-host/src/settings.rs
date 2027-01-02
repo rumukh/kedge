@@ -18,7 +18,13 @@ use sepulkit_core::{
     model::{CachePrices, ModelInfo, PriceStep},
     time::Timestamp,
 };
-use sepulkit_link::{choices::What, files::real_path, place::SETTINGS, remote::address::Address};
+use sepulkit_link::{
+    choices::What,
+    files::real_path,
+    place::{POWERSHELL, Place, SETTINGS, STRANGERS},
+    remote::address::Address,
+};
+use sepulkit_tools::ForStrangers;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
@@ -54,7 +60,8 @@ pub struct Settings {
     /// Whether extensions start. If not, all of them are off until somebody switches them on. That
     /// helps if one of them is in the way.
     pub extensions: bool,
-    /// Whether commands are locked in where the user doesn't trust the folder. If not, each of them asks there.
+    /// Whether commands are locked in where the user doesn't trust the folder. If not, each of them asks there. It's off
+    /// until that has run on a computer with Intel or AMD.
     pub lock: bool,
     /// Whether they're also locked in there if the user has allowed everything. Then nobody is asked, and the agent lets
     /// out what needs more.
@@ -73,7 +80,7 @@ impl Default for Settings {
             import_in_background: None,
             keep_cache: None,
             extensions: true,
-            lock: true,
+            lock: false,
             lock_with_allow_all: false,
         }
     }
@@ -465,6 +472,15 @@ impl Memory {
             }),
         }
     }
+}
+
+/// What it takes to lock commands in, if the user wants that.
+pub fn for_strangers(place: &Place) -> Option<ForStrangers> {
+    let settings = Settings::read(&place.folder).unwrap_or_default();
+    settings.lock.then(|| ForStrangers {
+        projects: place.folder.join(STRANGERS),
+        powershell: place.folder.join(POWERSHELL),
+    })
 }
 
 fn is_damage(error: &io::Error) -> bool {

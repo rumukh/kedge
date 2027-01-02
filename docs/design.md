@@ -330,7 +330,7 @@ It takes a tenth of a second if git has to be asked, and less than a second for 
 
 What `sepulkit automation` does is only known to the host, so the check asks it, see [Automations](#automations). The same goes for a prompt that an agent gives to another one: only the host knows what the user has allowed there.
 
-In other folders, commands are [locked in](#locked-in) if the system can do that. Otherwise, everything except reading needs approval there.
+In other folders, everything except reading needs approval. Windows 11 can also [lock commands in](#locked-in) there, but that's off for now.
 
 **Allow all.** Whoever is tired of saying yes can switch all of these questions off, for one session or for all of them. Then nothing waits for the user before it runs: no command, no change to a file, no tool or privilege of an extension, wherever that is. A question that's open is answered with yes. It stays like that until they switch it off, also after a restart and in another version. From another device, it only counts right away, because the user may have said something else by the time it arrives. So nothing keeps it until there's a connection again, and said in a question, it only counts while that one is open.
 
@@ -353,6 +353,8 @@ Nothing else goes there by itself either: no search for files, no list of a fold
 
 ### Locked in
 
+**This is off until it has run on a computer with Intel or AMD,** because GitHub only has Windows 11 on Arm. `{ "lock": true }` in `settings.json` turns it on. Until then, nothing is different from before there were locks: every command asks where the user doesn't trust the folder, and no agent hears of a lock. `as_long_as_its_off_nothing_is_different` shows that, and that `shell` has the same description as before is in `conversations_go_on_after_an_update`.
+
 A folder that the user doesn't trust may be a clone from the internet, and whoever builds or tests it runs what strangers have written. Windows 11 has containers for that since September 2026, which need no administrator. So commands run in one there, and nobody is asked before that. It allows less than a yes would have:
 
 - **They can work on the project.** They change what they like in its folder and among their own temporary files, and they use the tools that are installed. What npm, Cargo, Gradle and others download stays in a folder that only this project has, until nobody has worked on it for 14 days. In the shared ones, a stranger could leave something that the user's own projects run later.
@@ -364,7 +366,7 @@ A folder that the user doesn't trust may be a clone from the internet, and whoev
 - **Nothing carries over between in there and outside,** neither variables nor the folder. In there, a stranger could have changed `PATH`, and from outside, a key could come along.
 - **`sepulkit` isn't in there,** because it can do what the user can. Two of its commands run outside all the same, if a call has nothing else in it: `sepulkit running`, and after the yes for the internet, `sepulkit web`. That one doesn't go into the user's own network then.
 - **Nobody trusts what strangers can change.** They can put a link anywhere in their folder, also right after a check. So `read`, `edit` and `write` look where the file really is that they've opened, and so does `sepulkit saved` before it brings one back. Sepulkit holds the settings of a repository while Git works for it, because Git starts programs that are named there. In a worktree, commands can only change its own part of the repository, since others share the rest, and a hook in there would run for them, too. So `git commit` needs `outside` there. And if the user trusts the main checkout, its `.git` is closed altogether.
-- **If there can't be a lock, every command asks.** That's so on Linux, macOS and older versions of Windows, in the home folder, in folders with Sepulkit's own settings, and for an hour after Windows has refused one. It's also so if the user trusts something that commands could change from there: a folder in this one, or another worktree of its repository. Whatever they left in there would run without a lock later. `{ "lock": false }` in `settings.json` switches it off. It's also like that in a conversation that has begun without a lock, such as one from before 0.10.0, until its next stretch: its agent doesn't know how to ask for more than it gets in one.
+- **If there can't be a lock, every command asks.** That's so on Linux, macOS and older versions of Windows, in the home folder, in folders with Sepulkit's own settings, and for an hour after Windows has refused one. It's also so if the user trusts something that commands could change from there: a folder in this one, or another worktree of its repository. Whatever they left in there would run without a lock later. It's also like that in a conversation that has begun without a lock, until its next stretch: its agent doesn't know how to ask for more than it gets in one.
 - **PowerShell from the Store doesn't run in there.** If there's no other version 7, Sepulkit gets it from Microsoft's archive when the first command needs it: 110 MB, once, with a known hash, and with a line that says so.
 - **It costs little.** A lock takes 50 to 120 ms, once per session. After that, a new PowerShell takes 0.13 s more than outside, and one that's ready takes the same 25 ms. Windows can make about 64,000 containers until it starts again, so Sepulkit stops at half of that.
 
@@ -378,7 +380,7 @@ A folder that the user doesn't trust may be a clone from the internet, and whoev
 | Starting along with Windows, changing the registry, and what other programs keep there | `they_cant_get_at_other_programs` | Yes |
 | Stored passwords, the clipboard, and starting something through the management of Windows | `they_cant_get_at_other_programs` | Yes |
 | The user's screen: nobody sees their windows | `nobody_sees_their_windows` | Yes |
-| The internet before the yes, and the user's own servers at any time | `the_internet_is_a_right_of_its_own` | Yes |
+| An internet connection of their own before the yes, and the user's own servers at any time | `the_internet_is_a_right_of_its_own` | Yes |
 | Computers nearby, also after the yes | `no_computer_nearby_is_open` | For one that answers. Nobody is at the others |
 | Shared folders, and letters that lead there | `shared_folders_are_closed` | Yes |
 | Drives that know no permissions, such as USB sticks | `drives_without_permissions_are_closed` | Yes |
@@ -398,7 +400,7 @@ A folder that the user doesn't trust may be a clone from the internet, and whoev
 **What isn't closed, or has no test:**
 
 - **The user's variables in the registry** can be read, see above.
-- **Windows does some things for programs, also for those in a lock.** In a trial, one of its services asked for a web address because a program in there wanted that, before any yes for the internet. So "no internet" is right for what programs usually do, and not for one that's made to get around it. We don't know a way to close that without an administrator.
+- **Windows does some things for programs, also for those in a lock.** In a trial, one of its services asked for a web address because a program in there wanted that, before any yes for the internet. So they have no connection of their own, but one that's made to get around that can still send something away. We don't know a way to close that without an administrator. That's why the user reads, where they first hear of a lock, that it doesn't protect them from every harmful program.
 - **Shared folders:** Windows refuses them, but it may contact the other computer before that. No test has looked at that.
 - **Scheduled tasks, the camera and the microphone** have no test. Scheduled tasks were refused in a trial.
 - **Files that somebody has opened for all apps** can be read.

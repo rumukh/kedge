@@ -737,8 +737,9 @@ impl Open {
         // If everything is allowed, only the session itself knows it.
         let had_internet = || shell.is_some_and(had_internet);
         let allows_all = self.allowed.is_some();
-        let locks = !is_trusted && self.knows_lock() && host.locks(&self.folder, allows_all);
-        if !is_trusted {
+        let locks = !is_trusted && host.locks(&self.folder, allows_all) && self.knows_lock();
+        // Some may still be at work there, also if this one isn't locked in.
+        if !is_trusted && host.has_locks() {
             strangers_are_in(&self.folder);
         }
         let is_from_trusted = || {

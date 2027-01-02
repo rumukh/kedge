@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use sepulkit_core::{agent::Limits, model::ModelErrorKind};
 use sepulkit_instructions::UserFolders;
 use sepulkit_link::{
-    place::{CHANGES, DATA, Own, POWERSHELL, PROGRAMS, Place, STRANGERS},
+    place::{CHANGES, DATA, Own, PROGRAMS, Place, STRANGERS},
     web::{Found, FoundPage},
 };
 use sepulkit_models::{
@@ -20,11 +20,11 @@ use sepulkit_models::{
 };
 use sepulkit_store::Store;
 use sepulkit_supervisor::run::own_folder;
-use sepulkit_tools::{ForStrangers, Tools};
+use sepulkit_tools::Tools;
 
 use crate::{
     Account, FORGET, KEEP_CONTENT, LINGER, LOOK_AT_CLOCK, OVERTIME, PATIENCE, Parts, Programs,
-    SILENCE, Search, SignedIn, User, settings::Settings, start,
+    SILENCE, Search, SignedIn, User, settings::for_strangers, start,
 };
 
 pub fn main() -> ExitCode {
@@ -47,12 +47,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     let protected = move |files: Vec<PathBuf>| own.iter().cloned().chain(files).collect();
     let user_folders = UserFolders::of_current_user(place.folder.clone());
     let own_settings = protected(user_folders.files());
-    let settings = Settings::read(&place.folder).unwrap_or_default();
-    let strangers = settings.lock.then(|| ForStrangers {
-        projects: place.folder.join(STRANGERS),
-        powershell: place.folder.join(POWERSHELL),
-    });
-    let saved = Some(place.saved());
+    let (saved, strangers) = (Some(place.saved()), for_strangers(place));
     let tools = Tools::with_programs(own_settings, &own_programs(), saved, strangers)?;
     // Before any session opens. The store is open, so there's no other host.
     for note in tools.finish_changes(place.folder.join(CHANGES)) {

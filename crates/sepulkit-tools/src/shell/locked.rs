@@ -55,9 +55,12 @@ impl Locks {
         }
     }
 
-    /// Whether that happens at all.
+    /// Whether that happens at all. If not, everything is as if there were no locks.
     pub fn are_on(&self) -> bool {
-        self.folders.is_some() && Lock::is_known()
+        let is_known = Lock::is_known();
+        #[cfg(test)]
+        let is_known = is_known || self.acts_known;
+        self.folders.is_some() && is_known
     }
 
     /// Whether commands in this folder can be locked in, as far as anybody can tell before trying it.
@@ -80,10 +83,7 @@ impl Locks {
     }
 
     fn place_for(&self, folder: &Path) -> Option<(&ForStrangers, PathBuf)> {
-        let is_known = Lock::is_known();
-        #[cfg(test)]
-        let is_known = is_known || self.acts_known;
-        let folders = self.folders.as_ref().filter(|_| is_known)?;
+        let folders = self.folders.as_ref().filter(|_| self.are_on())?;
         let project = stranger::on_a_drive(folder)?;
         // They could change everything that's in it.
         let is_fine = !self.own_settings.get().are_in(&project);

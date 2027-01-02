@@ -121,8 +121,12 @@ fun AboutAllAllowed(about: About, askAgain: () -> Unit) {
                     "You trust this folder. So without this, the agent only asks before something that " +
                         "can't be undone."
                 false ->
-                    "You don't trust this folder. So without this, the agent asks before it does more than " +
-                        "it may there."
+                    if (about.isLocked) {
+                        "You don't trust this folder. So without this, the agent asks before it does more " +
+                            "than it may there."
+                    } else {
+                        "Without this, the agent asks before every change and every command."
+                    }
                 null -> null
             }
         if (then != null) Text(then, style = look.small)

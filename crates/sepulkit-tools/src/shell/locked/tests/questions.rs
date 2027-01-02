@@ -25,6 +25,11 @@ struct World {
 impl World {
     /// These are their own settings, in the folder above the project.
     fn with(own_settings: &[&str]) -> Self {
+        Self::new(own_settings, true)
+    }
+
+    /// `is_on` says whether the user wants locks. This Windows can make some.
+    fn new(own_settings: &[&str], is_on: bool) -> Self {
         let mut session = Session::new();
         session.trust(false);
         let root = session.folder().parent().unwrap().to_owned();
@@ -36,7 +41,7 @@ impl World {
         };
         let locks = Arc::new(Locks {
             acts_known: true,
-            ..Locks::new(Some(folders), own_settings.clone())
+            ..Locks::new(is_on.then_some(folders), own_settings.clone())
         });
         let limits = Arc::new(Limits {
             own_settings: own_settings.clone(),
@@ -68,6 +73,43 @@ impl World {
     fn asks(&self, command: &str) -> Option<String> {
         self.asks_at(&self.shell, json!({ "command": command }), &self.place())
     }
+}
+
+/// Nothing is different from before there were any.
+#[tokio::test]
+async fn as_long_as_its_off_everything_asks() {
+    let mut it = World::new(&[], false);
+    fs::write(it.session.folder().join("a.txt"), "a").unwrap();
+    fs::write(it.root.join("plans.txt"), "secret").unwrap();
+    let plans = it.root.join("plans.txt");
+    let change = json!({ "path": "a.txt", "old_text": "a", "new_text": "b" });
+    let place = Workplace {
+        internet: true,
+        ..it.place()
+    };
+    for (tool, arguments, asks) in [
+        (&it.shell as &dyn Tool, json!({ "command": "echo a" }), true),
+        (&it.shell, json!({ "command": "sepulkit running" }), true),
+        (&it.shell, json!({ "command": "sepulkit web 'a'" }), true),
+        (&it.write, json!({ "path": "b.txt", "content": "b" }), true),
+        (&it.edit, json!({ "changes": [change] }), true),
+        (&it.read, json!({ "path": "a.txt" }), false),
+        (&it.read, json!({ "path": plans }), false),
+    ] {
+        let asked = it.asks_at(tool, arguments.clone(), &place);
+        assert_eq!(asked.as_deref(), asks.then_some(UNTRUSTED), "{arguments}");
+    }
+    assert!(!it.locks.are_on() && !it.locks.can(it.session.folder()));
+
+    // What comes of it is the same as in a folder that they trust.
+    let look = json!({ "command": "echo made-up-0123456789 \"$env:SEPULKIT_IMAGES.\"" });
+    let (asked, outcome) = it.session.ask(&it.shell, look.clone()).await;
+    assert_eq!(asked.as_deref(), Some(UNTRUSTED));
+    let said = text(&outcome);
+    assert!(said.contains("made-up-0123456789"), "{said}");
+    it.session.trust(true);
+    let trusted = it.session.call(&it.shell, look).await;
+    assert_eq!((text(&trusted), trusted.state), (said, outcome.state));
 }
 
 #[test]

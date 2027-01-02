@@ -95,7 +95,9 @@ const WITH_QUESTIONS: Words = Words {
 /// If commands are locked in where the user doesn't trust the folder.
 const IN_A_LOCK: Words = Words {
     if_not: "If you don't, it doesn't follow what the folder says, and its commands are locked in: they can \
-             only change this folder, can't open your other files, and have no internet until you agree.",
+             only change this folder, can't open your other files, and have no internet connection of their \
+             own until you agree. That protects you from mistakes and from most harmful programs, but not \
+             from every one.",
     no: "Don't trust it",
     about_no: "Commands are locked in, and the agent asks before anything else",
     ..WITH_QUESTIONS
