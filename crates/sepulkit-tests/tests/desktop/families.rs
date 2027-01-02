@@ -278,6 +278,7 @@ const MOVE: Duration = Duration::from_millis(400);
 
 /// What's next to go, in the menu of a session and in the one of what's left over.
 const ARCHIVE: usize = 3;
+const ARCHIVE_BELOW: usize = 4;
 const DELETE: usize = 5;
 const DELETE_ALL: usize = 4;
 
@@ -288,7 +289,12 @@ async fn go(app: &mut Driver) {
     let title = format!("Archive “{PLAN}” and the 3 sessions below it?");
     let said = app.question(&title);
     assert!(said.contains("take them back from there"), "{said}");
-    app.click("ok");
+    // It stays as long as something below it does, and the rest can follow.
+    app.click("only-this");
+    app.until_there(("in-archive", 2_usize)).await;
+    assert_eq!(names(app), CLOSED);
+    app.picture("archived");
+    app.choose_in_menu(session(2), ARCHIVE_BELOW).await;
     until_names(app, &[OTHER, OLD]).await;
     app.press("f8");
     until_shown(app, OLD).await;
@@ -320,7 +326,9 @@ async fn go(app: &mut Driver) {
     app.until_dialog(true).await;
     app.click("only-this");
     until_names(app, &[OTHER, "Left over from deleted sessions", OLD]).await;
-    let about = "3 sessions whose agent was started by a session that you've deleted: 3 are new";
+    let about = format!(
+        "3 sessions that were started by the agent of “{PLAN}”, which was deleted: 3 are new"
+    );
     assert_eq!(app.label(opener(2)), about);
     app.click(("lost", 2_usize));
     let open = [OTHER, "Left over from deleted sessions", DRUM, BELL, OLD];

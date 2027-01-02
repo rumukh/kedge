@@ -20,7 +20,7 @@ use gpui_kit::{
     px,
 };
 
-use super::{INDENT, LEFT, List, Wanted};
+use super::{LEFT, List, Wanted, indent};
 use crate::{
     key::SessionKey,
     sessions::Row,
@@ -270,22 +270,11 @@ impl List {
         Some(bar.child(archive).child(delete).child(end))
     }
 
-    /// Nobody has to confirm what they can take back. But what runs in the background doesn't come back from the
-    /// archive.
     fn decide(&mut self, fate: Fate, cx: &mut Context<Self>) {
         let all = self.selected(cx);
-        if all.is_empty() {
-            return;
+        if !all.is_empty() {
+            cx.emit(Wanted::Ask(fate, all));
         }
-        let hosts = self.hosts.read(cx);
-        let has_running = |key| hosts.entry(key).is_some_and(|entry| entry.has_running);
-        let ends_something = fate == Fate::Archive && all.iter().any(has_running);
-        if fate == Fate::Delete || ends_something {
-            return cx.emit(Wanted::Ask(fate, all));
-        }
-        cx.emit(Wanted::Archive(all, fate == Fate::Archive));
-        self.end_selecting(cx);
-        cx.emit(Wanted::Leave);
     }
 
     /// The box in front of a row. What's around it also belongs to it.
@@ -326,7 +315,7 @@ impl List {
             .left_0()
             .top_0()
             .bottom_0()
-            .w(cx.space(LEFT + INDENT - 0.2))
+            .w(cx.space(LEFT + indent(1) - 0.2))
             .pl(cx.space(LEFT))
             .flex()
             .items_center()

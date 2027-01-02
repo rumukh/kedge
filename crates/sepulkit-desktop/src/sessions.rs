@@ -4,7 +4,8 @@
 //! turn starts, or the list would never be still with several agents at work.
 //!
 //! What an agent has started is below its own session, see [`Member`]. Together, they're a family, and that moves
-//! like a single session: when somebody in there starts to work after all of them were at rest.
+//! like a single session: when somebody in there starts to work after all of them were at rest. An archived one stays as
+//! long as something below it is there, because nobody would see otherwise what belongs together.
 
 use std::{
     cmp::{Ordering, Reverse},
@@ -315,7 +316,7 @@ impl Entry {
 
     /// Whether the session of the agent that has started it was on the same device and is gone. `known` are all that
     /// are there.
-    fn is_lost(&self, known: &HashSet<&SessionKey>) -> bool {
+    pub fn is_lost(&self, known: &HashSet<&SessionKey>) -> bool {
         let starter = self.starter.as_ref().and_then(|it| it.session.as_ref());
         let starter = starter.map(|uri| SessionKey::new(&self.key.host, uri));
         starter.is_some_and(|starter| !known.contains(&starter))
@@ -494,14 +495,18 @@ impl Sessions {
         Some(uri)
     }
 
+    pub fn has_below(&self, session: &str) -> bool {
+        let mut starters = self.all.values().filter_map(|it| it.starter.as_ref());
+        starters.any(|starter| starter.session.as_deref() == Some(session))
+    }
+
     /// Everything that's below this session, whatever list it's in.
     pub fn below(&self, session: &str) -> Vec<&Entry> {
         let Some(top) = self.all.get(session) else {
             return Vec::new();
         };
         let mut families = Families::new(self.all.values());
-        let family = families.take_out(top);
-        family.0.into_iter().skip(1).map(|(_, it)| it).collect()
+        families.take_out(top).all().skip(1).collect()
     }
 
     /// The user has seen it. The host gets to know that, too, but its answer takes a moment.
@@ -676,6 +681,8 @@ pub struct Below {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lost {
     pub key: String,
+    /// What the session was called that had started them, if it was only one.
+    pub starter: Option<String>,
     /// From top to bottom, with everything that's below them.
     pub all: Vec<SessionKey>,
     pub is_open: bool,
@@ -759,12 +766,12 @@ pub fn arrange<'a>(entries: impl Iterator<Item = &'a Entry>, wish: &Wish, now: &
     let words: Vec<&str> = search.split_whitespace().collect();
     let is_searching = !words.is_empty();
     let is_wanted =
-        |entry: &&Entry| wish.shows(entry) && words.iter().all(|it| entry.words.contains(it));
+        |entry: &Entry| wish.shows(entry) && words.iter().all(|it| entry.words.contains(it));
     let all: Vec<&Entry> = entries.collect();
-    let wanted = all.iter().copied().filter(is_wanted);
+    let wanted = || all.iter().copied().filter(|entry| is_wanted(entry));
     let mut rows = Vec::new();
     if is_searching {
-        let mut found: Vec<&Entry> = wanted.collect();
+        let mut found: Vec<&Entry> = wanted().collect();
         found.sort_by(|a, b| latest_first((a.started, &a.key), (b.started, &b.key)));
         let found = found.into_iter().map(|entry| entry.key.clone());
         rows.extend(found.map(Member::new).map(Row::Session));
@@ -772,7 +779,7 @@ pub fn arrange<'a>(entries: impl Iterator<Item = &'a Entry>, wish: &Wish, now: &
     }
     if wish.only.is_some() {
         // It's about each of them alone.
-        let alone = wanted.map(|entry| Family(vec![(0, entry)])).collect();
+        let alone = wanted().map(Family::alone).collect();
         let lines = join(alone, &HashSet::new(), wish, now);
         lines
             .into_iter()
@@ -781,7 +788,7 @@ pub fn arrange<'a>(entries: impl Iterator<Item = &'a Entry>, wish: &Wish, now: &
     }
 
     let known: HashSet<&SessionKey> = all.iter().map(|entry| &entry.key).collect();
-    let lines = join(Families::new(wanted).all(), &known, wish, now);
+    let lines = join(families(&all, is_wanted), &known, wish, now);
     let mut groups: Vec<Group> = Vec::new();
     let mut places: HashMap<String, usize> = HashMap::new();
     for line in lines {
@@ -850,40 +857,50 @@ struct Group<'a> {
 }
 
 /// A session and everything below it, from top to bottom, each with its level. There's always one.
-struct Family<'a>(Vec<(usize, &'a Entry)>);
+pub struct Family<'a>(Vec<(usize, &'a Entry)>);
+
+/// What several titles begin with, and those that do, see [`Member::shared`].
+pub type Shared<'a> = HashMap<&'a SessionKey, Arc<str>>;
 
 impl<'a> Family<'a> {
-    fn top(&self) -> &'a Entry {
+    /// Whatever is below this one isn't in there.
+    pub fn alone(entry: &'a Entry) -> Self {
+        Self(vec![(0, entry)])
+    }
+
+    pub fn top(&self) -> &'a Entry {
         self.0[0].1
     }
 
+    pub fn all(&self) -> impl Iterator<Item = &'a Entry> {
+        self.0.iter().map(|(_, entry)| *entry)
+    }
+
     /// Decides about its place in the list. The latest comes first.
-    fn moved(&self) -> Timestamp {
-        let all = self.0.iter().map(|(_, entry)| entry.moved);
+    pub fn moved(&self) -> Timestamp {
+        let all = self.all().map(|entry| entry.moved);
         all.max().unwrap_or_default()
     }
 
-    /// Adds their rows, unless the one above them is closed. `level` and `first` are for the first one. `shared` is
-    /// what's known about the titles so far.
-    fn show(
+    /// Those that have rows, because the ones above them are `open`. The first one is on this level. `shared` is what's
+    /// known about the titles so far.
+    pub fn members(
         &self,
         level: usize,
-        wish: &Wish,
-        first: fn(Member) -> Row,
-        shared: &mut HashMap<&'a SessionKey, Arc<str>>,
-        rows: &mut Vec<Row>,
-    ) {
+        open: &HashSet<SessionKey>,
+        shared: &mut Shared<'a>,
+    ) -> Vec<Member> {
+        let mut members = Vec::new();
         let mut rest = &self.0[..];
         while let [(at, entry), others @ ..] = rest {
             let count = others.iter().take_while(|(level, _)| level > at).count();
-            let is_open = wish.open.contains(&entry.key);
+            let is_open = open.contains(&entry.key);
             let below = &others[..count];
             if is_open {
                 let next = below.iter().filter(|(level, _)| *level == at + 1);
                 shared.extend(shared_starts(next.map(|(_, entry)| *entry)));
             }
-            let row = if *at == 0 { first } else { Row::Session };
-            rows.push(row(Member {
+            members.push(Member {
                 key: entry.key.clone(),
                 level: level + at,
                 below: (count > 0).then(|| Below {
@@ -891,15 +908,35 @@ impl<'a> Family<'a> {
                     is_open,
                 }),
                 shared: shared.remove(&entry.key),
-            }));
+            });
             rest = &others[if is_open { 0 } else { count }..];
         }
+        members
     }
+}
+
+/// Finds out who's below whom among those that the user wants to see. The ones above them are there, too, whatever they
+/// are. The family that has moved last comes first.
+pub fn families<'a>(all: &[&'a Entry], is_wanted: impl Fn(&Entry) -> bool) -> Vec<Family<'a>> {
+    let known: HashMap<_, _> = all
+        .iter()
+        .map(|entry| ((&entry.key.host, &*entry.key.session), *entry))
+        .collect();
+    let mut shown: Vec<&Entry> = all.iter().copied().filter(|it| is_wanted(it)).collect();
+    let mut taken: HashSet<&SessionKey> = shown.iter().map(|entry| &entry.key).collect();
+    let mut next = 0;
+    while let Some(entry) = shown.get(next) {
+        let starter = entry.starter.as_ref().and_then(|it| it.session.as_deref());
+        let above = starter.and_then(|uri| known.get(&(&entry.key.host, uri)));
+        shown.extend(above.filter(|entry| taken.insert(&entry.key)));
+        next += 1;
+    }
+    Families::new(shown.into_iter()).all()
 }
 
 /// What the titles of some of these begin with, up to the end of a word. An agent that tests something may give all of
 /// them nearly the same prompt.
-fn shared_starts<'a>(
+pub fn shared_starts<'a>(
     entries: impl Iterator<Item = &'a Entry>,
 ) -> impl Iterator<Item = (&'a SessionKey, Arc<str>)> {
     /// With fewer letters in common, there's enough room for what's different.
@@ -937,7 +974,6 @@ fn shared_starts<'a>(
     })
 }
 
-/// Finds out who's below whom.
 struct Families<'a> {
     /// Those that are the first of their family.
     tops: Vec<&'a Entry>,
@@ -1073,8 +1109,7 @@ fn join<'a>(
 
 impl<'a> Line<'a> {
     fn members(&self) -> impl Iterator<Item = &'a Entry> {
-        let families = self.families.iter();
-        families.flat_map(|family| family.0.iter().map(|(_, entry)| *entry))
+        self.families.iter().flat_map(Family::all)
     }
 
     fn needs_attention(&self) -> bool {
@@ -1089,7 +1124,8 @@ impl<'a> Line<'a> {
         let mut shared = HashMap::new();
         let (shares, [_, _, ..]) = (&self.shares, &self.families[..]) else {
             let alone = self.families.iter();
-            return alone.for_each(|it| it.show(0, wish, Row::Session, &mut shared, rows));
+            let members = alone.flat_map(|it| it.members(0, &wish.open, &mut shared));
+            return rows.extend(members.map(Row::Session));
         };
         let is_open = |key| wish.open_runs.contains(key);
         let (is_open, row): (_, fn(Member) -> Row) = match shares {
@@ -1099,8 +1135,7 @@ impl<'a> Line<'a> {
                 let Some(first) = tops().min_by_key(|entry| entry.rank()) else {
                     return;
                 };
-                let mut below = self.families.iter().flat_map(|family| &family.0[1..]);
-                let mut below = below.by_ref().map(|(_, entry)| *entry);
+                let mut below = self.families.iter().flat_map(|it| it.all().skip(1));
                 let background = tops().map(|entry| entry.background).max();
                 rows.push(Row::Runs(Runs {
                     key: key.clone(),
@@ -1114,8 +1149,16 @@ impl<'a> Line<'a> {
                 (is_open(key), Row::Run)
             }
             Some(Shares::Lost(key)) => {
+                let starters = self
+                    .families
+                    .iter()
+                    .filter_map(|it| it.top().starter.as_ref());
+                let mut titles = starters.map(|starter| starter.title.trim());
+                let first = titles.next().filter(|title| !title.is_empty());
+                let starter = first.filter(|first| titles.all(|title| title == *first));
                 rows.push(Row::Lost(Lost {
                     key: key.clone(),
+                    starter: starter.map(str::to_owned),
                     all: keys(&mut self.members()),
                     is_open: is_open(key),
                 }));
@@ -1126,7 +1169,11 @@ impl<'a> Line<'a> {
         };
         if is_open {
             let all = self.families.iter();
-            all.for_each(|family| family.show(1, wish, row, &mut shared, rows));
+            let members = all.flat_map(|it| it.members(1, &wish.open, &mut shared));
+            rows.extend(members.map(|member| match member.level {
+                1 => row(member),
+                _ => Row::Session(member),
+            }));
         }
     }
 }
@@ -1815,7 +1862,8 @@ mod tests {
 
     /// The agent of the session `by` has started it.
     fn started(by: &str, mut summary: SessionSummary) -> SessionSummary {
-        let starter = json!({ "session": format!("ahp-session:/{by}"), "title": "" });
+        let title = format!("Title of {by}");
+        let starter = json!({ "session": format!("ahp-session:/{by}"), "title": title });
         summary.meta = extension::to_meta(&json!({ "startedBy": starter }));
         summary
     }
@@ -1930,6 +1978,17 @@ mod tests {
         let mut wish = Wish::default();
         let together = ["# p", "lost (d b c)", "mine"];
         assert_eq!(rows(&sessions, &wish)[..3], together);
+        let starter = |sessions: &Sessions| {
+            let rows = arrange(sessions.iter(), &Wish::default(), &now());
+            rows.into_iter().find_map(|row| match row {
+                Row::Lost(lost) => Some(lost.starter),
+                _ => None,
+            })
+        };
+        assert_eq!(starter(&sessions), Some(None), "they're from two");
+        let mut from_one = sessions.clone();
+        from_one.add(quiet("gone", "d", 4));
+        assert_eq!(starter(&from_one), Some(Some("Title of gone".into())));
         wish.open_runs.insert("here file:///p lost".into());
         let open = ["# p", "lost (d b c)", ". d", ". b >1", "mine"];
         assert_eq!(rows(&sessions, &wish)[..5], open);
@@ -1937,7 +1996,7 @@ mod tests {
         for id in ["gone", "other"] {
             sessions.add(summary(id, IDLE | READ | ARCHIVED, 1, "p"));
         }
-        let each = ["# p", "d", "mine", "b >1", "# q", "elsewhere"];
+        let each = ["# p", "other >1", "mine", "gone >3"];
         assert_eq!(rows(&sessions, &wish), each);
         // Nobody knows what's on another device.
         sessions.replace(Vec::from(["e", "f"].map(|id| {
@@ -2033,5 +2092,36 @@ mod tests {
             "Short: b",
         ];
         assert_eq!(shown, expected);
+    }
+
+    #[test]
+    fn an_archived_session_stays_with_what_is_below_it() {
+        let archived = |by: &str, id: &str, day| {
+            let summary = summary(id, IDLE | READ | ARCHIVED, day, "p");
+            if by.is_empty() {
+                summary
+            } else {
+                started(by, summary)
+            }
+        };
+        let mut sessions = Sessions::new(HostId::here());
+        sessions.replace(vec![
+            archived("", "top", 1),
+            archived("top", "middle", 2),
+            quiet("middle", "here", 3),
+            archived("top", "away", 4),
+            archived("", "alone", 5),
+        ]);
+        let mut wish = Wish {
+            open: [key("top"), key("middle")].into(),
+            ..Wish::default()
+        };
+        let shown = ["# p", "top v2", ". middle v1", ". . here"];
+        assert_eq!(rows(&sessions, &wish), shown);
+        // In the archive, it's the other way round.
+        sessions.change("ahp-session:/top", change(IDLE | READ, 1));
+        wish.shows_archived = true;
+        let shown = ["# p", "alone", "top v2", ". away", ". middle"];
+        assert_eq!(rows(&sessions, &wish), shown);
     }
 }

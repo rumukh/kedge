@@ -8,11 +8,12 @@ use std::collections::HashSet;
 
 use jiff::Timestamp;
 use sepulkit_transcript::{safe, words::count};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     automations::lost_with,
     host::Host,
-    key::SessionKey,
+    key::{HostId, SessionKey},
     sessions::{Entry, Row, State},
 };
 
@@ -115,7 +116,8 @@ impl Several {
 }
 
 /// What should happen to sessions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Fate {
     Delete,
     Archive,
@@ -132,6 +134,8 @@ pub struct Question {
     pub yes: String,
     /// It's about a session and everything below it, and the user can also leave those alone.
     pub can_spare: bool,
+    /// Nobody has to ask it, because the user can take all of it back.
+    pub is_harmless: bool,
 }
 
 /// One of the sessions that it's about.
@@ -148,25 +152,56 @@ pub struct About {
 /// What they choose for that.
 pub const ONLY_THIS: &str = "Only this one";
 
+/// What the row is called that stands for all sessions whose own starters are gone.
+pub const LEFT_OVER: &str = "Left over from deleted sessions";
+
 /// A session, and the host that it's on.
 pub type Known<'a> = (&'a Host, &'a Entry);
 
-/// The ones below a session to which the same can happen.
-pub fn below<'a>(host: &'a Host, session: &str, fate: Fate) -> Vec<&'a Entry> {
-    let mut below = host.sessions.below(session);
-    below.retain(|entry| match fate {
-        Fate::Delete => true,
-        Fate::Archive => !entry.is_archived,
-        Fate::TakeBack => entry.is_archived,
-    });
-    below
+/// The sessions with these keys, without those that are gone, and those to which it has already happened. If the user
+/// has chosen only one, everything below it comes next.
+pub fn meant<'a>(
+    fate: Fate,
+    keys: &[SessionKey],
+    find: impl Fn(&HostId) -> Option<&'a Host>,
+) -> Vec<Known<'a>> {
+    let known = |key: &SessionKey| {
+        let host = find(&key.host)?;
+        Some((host, host.sessions.get(&key.session)?))
+    };
+    let mut all: Vec<Known> = keys.iter().filter_map(known).collect();
+    if let ([_], [(host, first)]) = (keys, &all[..]) {
+        let (host, session) = (*host, &first.key.session);
+        let below = host.sessions.below(session).into_iter();
+        all.extend(below.map(|entry| (host, entry)));
+    }
+    all.retain(|(_, entry)| fate.fits(entry));
+    all
+}
+
+impl Fate {
+    /// Whether it can happen to this one.
+    pub fn fits(self, entry: &Entry) -> bool {
+        match self {
+            Self::Delete => true,
+            Self::Archive => !entry.is_archived,
+            Self::TakeBack => entry.is_archived,
+        }
+    }
+}
+
+/// Whether the same can happen to others below this session.
+pub fn has_below(host: &Host, session: &str, fate: Fate) -> bool {
+    let below = host.sessions.below(session);
+    below.into_iter().any(|entry| fate.fits(entry))
 }
 
 impl Question {
-    /// `all` are the sessions, and there has to be one. `is_family` says that the user has chosen the first one, and
-    /// that the others are below it.
-    pub fn new(fate: Fate, all: &[Known], is_family: bool, now: Timestamp) -> Self {
+    /// `all` are the sessions that are [meant], and there has to be one. If `chosen` is the first one, the others are
+    /// below it.
+    pub fn new(fate: Fate, all: &[Known], chosen: &[SessionKey], now: Timestamp) -> Self {
         let (host, first) = all[0];
+        let is_family = matches!(chosen, [only] if *only == first.key);
         let is_together = all.iter().all(|(other, _)| other.id == host.id);
         let on = if is_together {
             host.on()
@@ -223,6 +258,13 @@ impl Question {
                 number => format!("{verb} all {number}"),
             },
             can_spare: is_family && all.len() > 1,
+            is_harmless: match fate {
+                Fate::Delete => false,
+                _ if is_family && all.len() > 1 => false,
+                // What runs in the background doesn't come back from the archive.
+                Fate::Archive => !all.iter().any(|(_, entry)| entry.has_running),
+                Fate::TakeBack => true,
+            },
         }
     }
 }
@@ -448,12 +490,10 @@ mod tests {
             all.into_iter().map(move |entry| (host, entry))
         });
         let all: Vec<Known> = all.collect();
-        Question::new(
-            fate,
-            &all,
-            is_family,
-            "2027-01-02T08:00:00Z".parse().unwrap(),
-        )
+        let chosen: Vec<_> = all.iter().map(|(_, entry)| entry.key.clone()).collect();
+        let chosen = if is_family { &chosen[..1] } else { &chosen };
+        let now = "2027-01-02T08:00:00Z".parse().unwrap();
+        Question::new(fate, &all, chosen, now)
     }
 
     fn with(mut host: Host, sessions: &[Value]) -> Host {
@@ -507,6 +547,8 @@ mod tests {
         // If they're on several devices, each says where it is.
         let on_both = question(Fate::TakeBack, &[here(&all[..1]), there], false);
         assert_eq!(on_both.title, "Take back 3 sessions from the archive?");
+        assert!(on_one.is_harmless && on_both.is_harmless);
+        assert!(!question(Fate::Archive, &[here(&all)], true).is_harmless);
         let titles: Vec<&str> = on_both.all.iter().map(|it| &*it.title).collect();
         assert_eq!(titles, ["A", "B (server)", "C (server)"]);
     }
@@ -586,6 +628,7 @@ mod tests {
             session("d", QUIET, &running),
         ];
         let host = [here(&all)];
+        assert!(!question(Fate::Archive, &host, false).is_harmless);
         let about = |is_family| {
             let all = question(Fate::Delete, &host, is_family).all.into_iter();
             all.map(|it| (it.level, it.note.unwrap_or_default()))
