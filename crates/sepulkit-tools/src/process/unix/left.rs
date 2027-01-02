@@ -282,6 +282,15 @@ fn call_of(id: pid_t) -> Option<String> {
     })
 }
 
+/// See [`Origin`](super::super::Origin).
+pub fn origin(id: u32) -> Option<(SystemTime, Vec<String>)> {
+    let id = pid_t::try_from(id).ok()?;
+    let found = find(id).filter(|it| !it.is_over)?;
+    let variables = variables_of(id)?;
+    // In the meantime, another one may have got its number.
+    (find(id)?.process == found.process).then_some((found.since, variables))
+}
+
 #[cfg(target_os = "linux")]
 fn program_of(id: pid_t) -> Option<PathBuf> {
     fs::read_link(format!("/proc/{id}/exe")).ok()

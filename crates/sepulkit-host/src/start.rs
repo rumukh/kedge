@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use sepulkit_import::AGENT_SESSION;
 use sepulkit_link::{
     AGENT_MARK, CALL_MARK, WORK_MARK, ZONE_MARK,
     client::{IN_USE, START_PROBLEM},
@@ -40,7 +41,7 @@ use crate::{
     handover::{self, Handover},
     heir,
     host::{Found, Host},
-    keys,
+    imports, keys,
     log::Log,
     network,
     session::Job,
@@ -418,6 +419,7 @@ fn run(
             let extensions = host.extensions.all.clone();
             async move { extensions.check_again().await }
         });
+        work.spawn(imports::watch(host.clone()));
         work.spawn(sweep(host.clone()));
         work.spawn(clean(host.clone()));
         let versions = Versions::of(&place.folder);
@@ -645,6 +647,7 @@ fn mark_children() {
         std::env::remove_var(ZONE_MARK);
         std::env::remove_var(WORK_MARK);
         std::env::remove_var(CALL_MARK);
+        std::env::remove_var(AGENT_SESSION);
         std::env::remove_var(INSTANCE);
         std::env::remove_var(VERSION_FOLDER);
     }

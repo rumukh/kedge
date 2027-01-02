@@ -1,5 +1,7 @@
 //! Sessions of GitHub Copilot, from a made-up folder of its own programs.
 
+mod starters;
+
 use std::{
     collections::HashSet,
     fs,

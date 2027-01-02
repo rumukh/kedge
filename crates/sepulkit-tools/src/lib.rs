@@ -44,7 +44,7 @@ pub use edit::{file_at, paths_in};
 use files::{Journal, Permit};
 pub use hidden::Hidden;
 use keeping::Keeping;
-pub use process::{Server, Thing, ThingRef};
+pub use process::{Origin, Server, Thing, ThingRef};
 use read::Read;
 pub use shell::{
     Commands, Held, Look, Offered, Ongoing, folder as shell_folder, temporary as temporary_folder,

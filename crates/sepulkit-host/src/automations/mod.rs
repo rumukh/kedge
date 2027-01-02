@@ -38,7 +38,7 @@ use sepulkit_core::{
 };
 use sepulkit_import::Source;
 use sepulkit_link::{save, when};
-use sepulkit_store::{SessionInfo, StoreError};
+use sepulkit_store::{Listed, SessionInfo, StoreError};
 use sepulkit_tools::Commands;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -823,7 +823,8 @@ impl Owner {
             for session in sessions.iter().filter(|it| !open.contains(it)) {
                 let info = host.store.read(*session).and_then(|reader| reader.info());
                 if let Some(info) = info.ok().filter(|it| Marks::of(it).runs_of().is_some()) {
-                    catalogue::tell_allowed(&host, info);
+                    let damaged = None;
+                    catalogue::tell_closed(&host, &Listed { info, damaged });
                 }
             }
         });

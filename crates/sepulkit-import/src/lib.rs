@@ -14,6 +14,8 @@
 //!    [`Importer::recent`] has the end of the session in less than a second, and
 //!    [`Importer::import`] gets all of it before all others.
 //! 5. [`Importer::leave_out`] before the user deletes one. Otherwise it comes back.
+//! 6. [`Starters`] knows who has started which session. After each list, [`Starters::take_news`] says for
+//!    which ones that's new. For those of the CLI, somebody has to look with [`Importer::begun`] while it runs.
 //!
 //! All calls block. A session that's [open](sepulkit_store::Store::session) can't be imported again
 //! until it's closed.
@@ -37,6 +39,7 @@
 
 mod attempts;
 mod background;
+mod begun;
 mod calls;
 mod choice;
 mod convert;
@@ -53,6 +56,7 @@ mod names;
 mod priority;
 mod published;
 mod recent;
+mod starters;
 mod words;
 mod workspace;
 
@@ -64,11 +68,13 @@ use serde::{Deserialize, Serialize};
 
 pub use self::{
     background::{Background, News},
+    begun::{AGENT_SESSION, Beginnings, Begun},
     calls::{answered, is_question},
     copilot::{Client, Stamp, home},
     importer::Importer,
     log::{Log, LogPlace},
     recent::Recent,
+    starters::{Starter, Starters},
 };
 use self::{choice::Choice, copilot::Listed, journal::JournalError};
 
@@ -90,6 +96,8 @@ pub struct Found {
     /// The ID that it has in Sepulkit, or will have. If Sepulkit has several [copies](Source::copy),
     /// it's the one of the newest.
     pub id: SessionId,
+    /// Its name in Copilot, see [`Source::name`].
+    pub name: String,
     /// Empty if it has none. Once it's imported, it has the start of the first prompt as its title.
     pub title: String,
     /// Where it worked. The folder may not exist any more.
@@ -102,6 +110,8 @@ pub struct Found {
     pub project: Option<Project>,
     /// It never had one. Its folder is only for this session, somewhere in Copilot's own.
     pub is_chat: bool,
+    /// Missing if it was the user, or if nobody knows.
+    pub started_by: Option<Starter>,
     pub client: Client,
     /// The size of its log, in bytes.
     pub size: u64,
