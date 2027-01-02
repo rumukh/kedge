@@ -6770,10 +6770,11 @@ version = "0.9.1"
 dependencies = [
  "ahp-types",
  "bytes",
- "rustix",
+ "sepulkit-contain",
  "sepulkit-core",
  "sepulkit-link",
  "sepulkit-paths",
+ "sepulkit-saved",
  "sepulkit-tools",
  "serde",
  "serde_json",
@@ -7171,6 +7172,7 @@ name = "sepulkit-saved"
 version = "0.9.1"
 dependencies = [
  "rustix",
+ "sepulkit-contain",
  "sepulkit-link",
  "sepulkit-paths",
  "serde",

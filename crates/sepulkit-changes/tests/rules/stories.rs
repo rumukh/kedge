@@ -994,6 +994,150 @@ pub fn tell<W: World>(new: &(dyn Fn(bool) -> W + Sync), with_restarts: bool) -> 
         "1 file changed +2 −0 · `cargo test` passed, but `made.rs` may have changed since|\
          1 file changed +2 −0 · `cargo test` passed, but `made.rs` has changed since",
     );
+    // Tests that were there before.
+    let (test, other) = ("tests/parse.rs", "tests/store.rs");
+    told.with(
+        "The agent changes the code and a test",
+        move || {
+            start()
+                .edit(LIB, &["a"])
+                .edit_by(None, test, |s| s.shorten(test))
+                .test(TEST, 0)
+                .end()
+        },
+        "2 files changed +1 −1 · 1 of them is an existing test · then `cargo test` passed",
+        &["tests/parse.rs +0 −1  (existing test)"],
+        &[],
+    );
+    told.with(
+        "It only adds tests, and the user changes one",
+        move || {
+            start()
+                .edit(test, &["a"])
+                .edit("tests/new.rs", &["a"])
+                .edit_by(None, "tests/new.rs", |s| {
+                    s.world.replace("tests/new.rs", "b")
+                })
+                .user(|s| s.shorten(other))
+                .end()
+        },
+        "2 files changed +2 −0 · no check seen",
+        &[],
+        &["existing"],
+    );
+    told.with(
+        "It changes one test, and deletes the other one",
+        move || {
+            start()
+                .run("cargo fmt", |run| run.does(|s| s.shorten(test)))
+                .run("rm tests/store.rs", |run| {
+                    run.does(|s| s.world.delete(other))
+                })
+                .test(TEST, 0)
+                .end()
+        },
+        "2 files changed +0 −21 · both of them are existing tests · then `cargo test` passed",
+        &[
+            "tests/parse.rs +0 −1  (existing test, while `cargo fmt` ran)",
+            "tests/store.rs −20  (existing test, gone after `rm tests/store.rs` ran)",
+        ],
+        &[],
+    );
+    told.with(
+        "A test gets another name",
+        move || {
+            let text = start().world.text(test).unwrap();
+            let rename = |s: &mut Story<W>| {
+                s.world.replace("tests/words.rs", &text);
+                s.world.delete(test);
+            };
+            start()
+                .run("git mv tests/parse.rs tests/words.rs", |run| {
+                    run.does(rename)
+                })
+                .end()
+        },
+        "2 files changed +20 −20 · no check seen",
+        &["tests/parse.rs −20  (gone"],
+        &["existing"],
+    );
+    told.with(
+        "It changes a test, and there's a lot to say about the checks",
+        move || {
+            start()
+                .edit_by(None, test, |s| s.shorten(test))
+                .run(
+                    "cargo clippy --workspace --all-targets --all-features; cargo test --workspace",
+                    |run| {
+                        run.check(
+                            "cargo clippy --workspace --all-targets --all-features",
+                            Some(0),
+                        );
+                        run.check("cargo test --workspace --all-features", Some(0));
+                    },
+                )
+                .end()
+        },
+        "1 file changed +0 −1 · then `cargo test --workspace --all-features` and \
+         `cargo clippy --workspace --all-targets --all-features` passed",
+        &["(existing test)"],
+        &[],
+    );
+
+    // What Python leaves behind, in a repository that doesn't ignore it.
+    const UNITTEST: &str = "python -m unittest";
+    let compile = &|s: &mut Story<W>| {
+        let text = format!("compiled at {}", s.world.now().0);
+        s.world.replace("src/__pycache__/prices.pyc", &text);
+    };
+    for is_committed in [false, true] {
+        told.with(
+            "A test compiles something, and the next one does it again",
+            move || {
+                let mut story = start();
+                for line in ["a", "b"] {
+                    story.edit(LIB, &[line]).run(UNITTEST, |run| {
+                        run.check_while(UNITTEST, Some(0), |s| compile(s));
+                    });
+                    if is_committed {
+                        story.run("git commit -am x", |run| {
+                            run.does(|s| s.world.git(Git::Commit));
+                        });
+                    }
+                }
+                story.user(|s| compile(s)).end()
+            },
+            "1 file changed +2 −0 · then `python -m unittest` passed",
+            &[],
+            &["pyc"],
+        );
+    }
+    told.story(
+        "A script compiles something after the test, in the same command",
+        move || {
+            start()
+                .edit(LIB, &["a"])
+                .run("python make.py; cargo test; python src/show.py", |run| {
+                    run.check(TEST, Some(0));
+                    run.does(|s| compile(s));
+                })
+                .end()
+        },
+        "1 file changed +1 −0 · then `cargo test` passed",
+    );
+    told.story(
+        "The agent cleans up after the test, in the same command",
+        move || {
+            start()
+                .edit(LIB, &["a"])
+                .run("python -m unittest; rm -rf src/__pycache__", |run| {
+                    run.check_while(UNITTEST, Some(0), |s| compile(s));
+                    run.does(|s| s.world.delete_folder("src/__pycache__"));
+                })
+                .end()
+        },
+        "1 file changed +1 −0 · then `python -m unittest` passed",
+    );
     told.story(
         "A report, and then it's changed",
         move || {

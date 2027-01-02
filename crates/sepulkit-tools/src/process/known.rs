@@ -235,7 +235,6 @@ fn of_java(arguments: &[String]) -> Option<&'static str> {
 
 /// The servers that may be at work for this program, unless it's one of them itself. While it waits for them, it does
 /// hardly anything.
-#[cfg(any(windows, target_os = "linux", test))]
 pub fn asks(program: &Path) -> &'static [&'static str] {
     // With those that the first one asks in turn: `gradlew` only knows Gradle, and Gradle has Kotlin compiled.
     const ALL: [(&str, &[&str]); 6] = [

@@ -11,9 +11,9 @@ use jiff::{SignedDuration, Timestamp, Zoned};
 use sepulkit_link::{
     automations::{
         self, Allowed as Where, DELETED, DefinitionExtra, Details, EntryExtra, IS_OVER,
-        LeaveReason, LeftOut, RunExtra, Standing, Waits, describe_to_change, describe_when,
-        difference, going_on_in, is_over, is_single, message, only_time, repeats, set_folder,
-        set_when, standing,
+        LeaveReason, LeftOut, RunEnd, RunExtra, RunResult, Standing, Waits, describe_to_change,
+        describe_when, difference, going_on_in, is_over, is_single, message, only_time, repeats,
+        set_folder, set_when, standing,
     },
     extension::{Cost, MessageExtra, SessionExtra, from_meta},
     when::{self, When},
@@ -107,21 +107,25 @@ pub fn name(host: &Host, session: &Entry) -> String {
 }
 
 /// What has come of the run that this session was made for, in one line. `None` as long as it isn't over, once
-/// the user has gone on there, and if its automation doesn't know it any more.
+/// the user has gone on there, and if neither the session nor its automation says it.
 pub fn result(host: &Host, session: &Entry) -> Option<String> {
-    use AutomationRunLifecycle::{Cancelled, Completed, Failed, Pending, Running};
     let automation = session.automation.as_ref().filter(|_| session.only_run)?;
-    let known = host.automation(automation).map(|entry| &entry.runs);
-    let mut runs = known.into_iter().flatten().chain(&host.last_runs);
-    let run = runs.find(|run| run.primary_session.as_ref() == Some(&session.key.session))?;
-    let said = RunExtra::of(run).said;
-    Some(match &run.lifecycle {
-        Pending(_) | Running(_) => return None,
-        Completed(_) if said.is_empty() => "Done.".into(),
-        Completed(_) => safe::line(&said),
-        Cancelled(_) => "It was stopped.".into(),
-        Failed(it) if it.error.error_type == "limit" => "It has stopped at its limit.".into(),
-        Failed(it) => words::sentence(&self::said(&safe::line(&it.error.message))),
+    // Older hosts don't say it in the session. And if the model couldn't be reached, only this knows whether it's
+    // over.
+    let from_automation = || {
+        let known = host.automation(automation).map(|entry| &entry.runs);
+        let mut runs = known.into_iter().flatten().chain(&host.last_runs);
+        let run = runs.find(|run| run.primary_session.as_ref() == Some(&session.key.session))?;
+        RunResult::of(run)
+    };
+    let RunResult { how, said } = session.result.clone().or_else(from_automation)?;
+    let said = safe::line(&said);
+    Some(match how {
+        RunEnd::Completed if said.is_empty() => "Done.".into(),
+        RunEnd::Completed => said,
+        RunEnd::Cancelled => "It was stopped.".into(),
+        RunEnd::AtLimit => "It has stopped at its limit.".into(),
+        RunEnd::Failed => words::sentence(&self::said(&said)),
     })
 }
 
@@ -2128,6 +2132,41 @@ mod tests {
         let changes = changes.into();
         here.take(Update::SessionChanged { session, changes });
         assert_eq!(words(&here), None);
+    }
+
+    /// What runs a single time is gone when it's over. So whoever comes later only hears it from the session.
+    #[test]
+    fn a_session_says_what_has_come_of_its_run_when_its_automation_is_gone() {
+        let mut here = host(&[]);
+        add_run(&mut here, 1, true);
+        let mut result = |only_run: bool, how: &str, said: &str| {
+            let run_result = json!({ "how": how, "said": said });
+            let extra = json!({ "onlyRun": only_run, "runResult": run_result });
+            let changes = PartialSessionSummary {
+                meta: to_meta(&extra),
+                ..PartialSessionSummary::default()
+            };
+            let session = "ahp-session:/1".to_owned();
+            let changes = changes.into();
+            here.take(Update::SessionChanged { session, changes });
+            result(&here, here.sessions.get("ahp-session:/1").unwrap())
+        };
+        for (how, said, expected) in [
+            ("completed", "Two new issues.", "Two new issues."),
+            ("completed", "", "Done."),
+            ("cancelled", "", "It was stopped."),
+            ("atLimit", "", "It has stopped at its limit."),
+            (
+                "failed",
+                "There's no such folder",
+                "There's no such folder.",
+            ),
+            // From a newer host.
+            ("postponed", "It comes tomorrow.", "It comes tomorrow."),
+        ] {
+            assert_eq!(result(true, how, said).as_deref(), Some(expected), "{how}");
+        }
+        assert_eq!(result(false, "completed", "Two new issues."), None);
     }
 
     /// Adds the session of a run. Once the user has gone on there, there's more in it than that.

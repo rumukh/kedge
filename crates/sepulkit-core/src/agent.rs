@@ -188,6 +188,7 @@ mod context;
 mod ids;
 mod input;
 mod keep;
+mod kept;
 mod machine;
 mod output;
 mod record;
@@ -206,6 +207,7 @@ pub use self::{
     input::{
         BackgroundEnd, Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Stopped, Taken,
     },
+    kept::{Kept, NextRequest, TimesKept},
     machine::{Agent, MOST_REMINDERS, NoBeginning, Saved, UnderWay},
     output::{Action, DoneCall, Event, Matter, Moment, Output, Step, Work},
     record::{

@@ -80,7 +80,7 @@ pub struct Watch<'a> {
     /// Gets the output as it comes, and `None` when there's nothing new for a moment.
     pub output: &'a mut dyn FnMut(Option<&[u8]>),
     /// Hears now and then how much all of it has done until then, and which [servers](Server) may be at work
-    /// for it. Not on macOS, because nobody knows there what belongs to a program.
+    /// for it. On macOS, whatever has left the process group of the program is missing.
     pub effort: &'a dyn Fn(Effort, &[&'static str]),
     /// See [`Finished::programs`].
     #[cfg_attr(unix, expect(dead_code, reason = "nobody tells who they are"))]
@@ -309,7 +309,6 @@ impl Limit {
 pub const LONGEST_STEP: Duration = Duration::from_secs(60);
 
 /// When to measure it next. The first time is soon after the start of the program.
-#[cfg(any(windows, target_os = "linux"))]
 fn next_measure(begun: Instant, now: Instant) -> Instant {
     const FIRST: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
     now + (now - begun).clamp(FIRST, LONGEST_STEP)

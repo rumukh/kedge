@@ -689,7 +689,7 @@ impl Model {
         });
         let usage = self.rng.percent(85).then(|| Usage {
             input: size,
-            cache_read: size / 2,
+            cache_read: self.rng.pick(&[size / 2, size]),
             output: parts.iter().map(part_size).sum::<u64>() * 10 / self.kind.bytes_for_ten_tokens,
             ..Usage::default()
         });

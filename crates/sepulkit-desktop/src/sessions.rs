@@ -20,7 +20,10 @@ use ahp_types::{
     state::{ProjectInfo, SessionChatSummary, SessionOrigin, SessionStatus, SessionSummary},
 };
 use jiff::{Timestamp, Zoned};
-use sepulkit_link::extension::{self, ImportExtra, SessionExtra, Starter};
+use sepulkit_link::{
+    automations::RunResult,
+    extension::{self, ImportExtra, SessionExtra, Starter},
+};
 
 use crate::{
     folder::{Folder, Paths, Workplace},
@@ -66,6 +69,8 @@ pub struct Entry {
     pub starter: Option<Starter>,
     /// There's nothing in it but what has come of the run that it was made for.
     pub only_run: bool,
+    /// What that was, if the host says it.
+    pub result: Option<RunResult>,
     /// Where the agent works.
     pub folder: Option<Folder>,
     /// The one that the host has made for it, if it's a chat or was one.
@@ -204,6 +209,7 @@ impl Entry {
             },
             starter: None,
             only_run: false,
+            result: None,
             folder: None,
             chat_folder: None,
             project: Project::default(),
@@ -258,6 +264,7 @@ impl Entry {
         self.for_agents = extra.for_agents;
         self.starter = extra.started_by;
         self.only_run = extra.only_run;
+        self.result = extra.run_result;
         self.damage = extra.damaged;
         self.import = extra.import;
         self.has_running = extra.background.iter().any(|it| it.ended.is_none());

@@ -71,7 +71,7 @@ const LONGEST_BREAK: Duration = Duration::from_secs(5 * LONGEST_STEP.as_secs() /
 /// `sepulkit` doesn't take less for an ID either.
 const SHORTEST_NAME: usize = 4;
 
-/// What a command has done by now, as far as somebody has measured that.
+/// What a command has done by now.
 pub struct Work {
     /// See [`Look::used`].
     pub used: Option<Duration>,
@@ -133,11 +133,8 @@ enum State {
 pub enum Verdict {
     /// The limit was below [`SHORT_LIMIT`].
     IsKept,
-    /// It hadn't done anything for this long. If nobody knows what it computes, only its output counts.
-    DoesNothing {
-        since: Duration,
-        is_measured: bool,
-    },
+    /// It hadn't done anything for this long.
+    DoesNothing(Duration),
     /// It was at work, but there's no room in the background.
     HasNoRoom,
     GoesOn(Lately),
@@ -220,9 +217,6 @@ impl Work {
         let works = self.busy.is_some_and(|busy| now - busy < time);
         if silence < time || works {
             return State::AtWork;
-        }
-        if self.used.is_none() {
-            return State::Rests(silence);
         }
         let watched = now - self.since;
         match time.checked_sub(watched) {
@@ -316,10 +310,7 @@ impl Watched {
                 Some(all) if !all.has_room(self.session) => Verdict::HasNoRoom,
                 _ => Verdict::GoesOn(self.lately(time)),
             },
-            State::Rests(since) => Verdict::DoesNothing {
-                since,
-                is_measured: self.used().is_some(),
-            },
+            State::Rests(since) => Verdict::DoesNothing(since),
             State::Unclear(missing) => {
                 self.limit.set(Some(self.age() + missing));
                 return true;
@@ -358,16 +349,10 @@ impl Watched {
     /// Why it was stopped at its limit, as a sentence. `None` if that's what the limit is for.
     pub fn why_stopped(&self) -> Option<String> {
         match &*self.verdict() {
-            Some(Verdict::DoesNothing { since, is_measured }) => {
-                let since = in_words(*since);
-                Some(match is_measured {
-                    true => format!(
-                        "It had done nothing for {since}: no output, no data read or written, and hardly any \
-                         processor time."
-                    ),
-                    false => format!("It had printed nothing for {since}."),
-                })
-            }
+            Some(Verdict::DoesNothing(since)) => Some(format!(
+                "It had done nothing for {}: no output, no data read or written, and hardly any processor time.",
+                in_words(*since)
+            )),
             Some(Verdict::HasNoRoom) => Some(format!(
                 "It was still at work, but {MOST} are the most that can run in the background."
             )),
@@ -390,7 +375,7 @@ impl Watched {
 
     /// Whether it may only have waited for something that Sepulkit can't see.
     pub fn did_nothing(&self) -> bool {
-        matches!(*self.verdict(), Some(Verdict::DoesNothing { .. }))
+        matches!(*self.verdict(), Some(Verdict::DoesNothing(_)))
     }
 
     /// The limit that it was started with.
@@ -544,9 +529,6 @@ mod tests {
         let (work, now) = after(Work::new(start), start, &hangs(7));
         assert_eq!(work.state(seconds(59), seconds(60), now), State::AtWork);
         assert_eq!(work.state(seconds(60), seconds(60), now), RESTS(60));
-        // If nobody knows what it computes, nobody claims that it doesn't.
-        let (work, now) = (Work::new(start), start + LONG_AGO);
-        assert_eq!(work.state(seconds(300), seconds(60), now), RESTS(300));
     }
 
     #[test]

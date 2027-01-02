@@ -13,6 +13,7 @@ pub mod pattern;
 mod store;
 mod system;
 
+pub use builds::{are_named_in, is_built};
 pub use find::{File, Found, How, Loss, Names, find};
 pub use store::{About, Back, Entry, Kept, LONGEST, NotSaved, Pending, Settled, Store};
 pub use system::{Drives, RealDrives};

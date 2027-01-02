@@ -126,16 +126,24 @@ impl Testing {
 
     /// A turn of the user, up to its end.
     pub fn turn(&mut self) -> PromptId {
-        let prompt = prompt(Author::User, Delivery::Queue);
+        self.turn_of(prompt(Author::User, Delivery::Queue))
+    }
+
+    pub fn turn_of(&mut self, prompt: Prompt) -> PromptId {
         let id = prompt.id;
         assert!(self.open.pass_on(Input::Prompt(prompt)).is_ok());
+        self.finish();
+        id
+    }
+
+    /// Up to the end of the running turn.
+    pub fn finish(&mut self) {
         while self.open.agent.agent().turn().is_some() {
             let job = self.jobs.recv_timeout(Duration::from_secs(20));
             if let Job::Report(input) = job.expect("the model answers") {
                 self.open.report(input);
             }
         }
-        id
     }
 }
 

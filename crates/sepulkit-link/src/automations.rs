@@ -9,6 +9,7 @@
 //! | [`DefinitionExtra`] in definitions | A run can also wake a session that's there already. A command can look first, so that no model is asked if there's nothing to do. And there's a limit for what it may cost |
 //! | [`EntryExtra`] in entries | Why it has stopped, which times were left out, and what it costs |
 //! | [`RunExtra`] in runs | What came of it, in one line, and what it has cost |
+//! | [`RunResult`] in sessions | The same, for as long as the session is there. What runs a single time is gone when it's over |
 //! | [`CHANGE_AUTOMATION`] | Whoever adds or changes one gets to know what its command has printed. And agents have to say who they are |
 
 use ahp_types::{
@@ -228,6 +229,44 @@ pub struct RunExtra {
     /// Why nobody is at work on it, although it isn't over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits: Option<Waits>,
+}
+
+/// What has come of a run, in one line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunResult {
+    pub how: RunEnd,
+    /// How the last answer of the agent starts, or why it has failed. Otherwise, it's empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub said: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RunEnd {
+    Completed,
+    /// Somebody has stopped it.
+    Cancelled,
+    /// It has used up what it may cost.
+    AtLimit,
+    // Also stands for anything a newer version may add, so it has to come last.
+    #[serde(other)]
+    Failed,
+}
+
+impl RunResult {
+    /// The same from what an automation says about its run. `None` as long as that isn't over.
+    pub fn of(run: &AutomationRunSummary) -> Option<Self> {
+        use AutomationRunLifecycle::{Cancelled, Completed, Failed, Pending, Running};
+        let (how, said) = match &run.lifecycle {
+            Pending(_) | Running(_) => return None,
+            Completed(_) => (RunEnd::Completed, RunExtra::of(run).said),
+            Cancelled(_) => (RunEnd::Cancelled, String::new()),
+            Failed(it) if it.error.error_type == "limit" => (RunEnd::AtLimit, String::new()),
+            Failed(it) => (RunEnd::Failed, it.error.message.clone()),
+        };
+        Some(Self { how, said })
+    }
 }
 
 /// What a run waits for.
