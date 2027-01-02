@@ -965,7 +965,8 @@ mod tests {
     async fn somebody_hears_when_a_command_runs() {
         let folder = tempfile::tempdir().unwrap();
         let command = || {
-            let output = Output::new(folder.path().join("1.txt"), Arc::new(|_| {}));
+            let (file, hidden) = (folder.path().join("1.txt"), Hidden::default());
+            let output = Output::new(file, Arc::new(|_| {}), &hidden);
             let (call, session) = (ExecutionId::new(), SessionId::new());
             let text = "build".into();
             let command = Watched::new(call, session, text, None, output, Vec::new(), None);
