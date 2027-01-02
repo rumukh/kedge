@@ -340,11 +340,31 @@ async fn the_next_program_waits_for_the_end_of_the_last() {
                   :end\r\n\
                   ping -n 2 127.0.0.1 >nul\r\n";
     session.file("parrot.cmd", script);
-    for options in ["", "minutes: 5,", "minutes: 6,"] {
-        world.publish(&source(options, "")).await;
-        let said = session.ok("parrot.say", words(&["a"])).await;
-        assert_eq!(said, "fine (1)");
+    let think = "tools: {
+    think: {
+      description: \"Thinks without a break.\",
+      run() {
+        for (const end = Date.now() + 900; Date.now() < end; ) {}
+        return \"Fine.\";
+      },
+    },";
+    let source = |options: &str| source(options, "").replace("tools: {", think);
+    let say = async || assert_eq!(session.ok("parrot.say", words(&["a"])).await, "fine (1)");
+    for options in ["", "minutes: 5,"] {
+        world.publish(&source(options)).await;
+        say().await;
     }
+
+    // While the last one thinks, it doesn't hear that it was replaced. Building the next one takes as long, so that
+    // comes first.
+    let next = source("minutes: 6,");
+    assert!(world.extensions.prepare(&next, "test.ts").await.is_ok());
+    let next = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        world.publish(&next).await;
+        say().await;
+    };
+    tokio::join!(session.ok("parrot.think", json!({})), next);
 }
 
 #[tokio::test(flavor = "multi_thread")]
