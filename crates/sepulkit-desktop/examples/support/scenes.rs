@@ -163,20 +163,6 @@ fn select_in_families(frame: &mut Frame, window: &mut Window, cx: &mut Context<F
     list.update(cx, |list, cx| list.select_from_here(window, cx));
 }
 
-/// Above the folders, there's "No folder".
-fn start_chat(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
-    frame.start(&HostId::here(), None, window, cx);
-    cx.spawn_in(window, async move |_, cx| {
-        for key in ["up", "enter"] {
-            let _ = cx.update(|window, cx| {
-                window.draw(cx).clear(cx);
-                press(key, window, cx);
-            });
-        }
-    })
-    .detach();
-}
-
 /// The user wants to delete this session, and others are below it.
 fn delete_family(id: &str, frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
     self::open(frame, window, cx);
@@ -1010,7 +996,9 @@ const SCENES: &[Scene] = &[
         name: "chats-new",
         updates: families,
         there: nothing,
-        then: start_chat,
+        then: |frame, window, cx| {
+            frame.start(&HostId::here(), Some(Workplace::Chat), window, cx);
+        },
         typed: "How long do lentils have to cook? I have the small green ones.",
         keys: &[],
     },
