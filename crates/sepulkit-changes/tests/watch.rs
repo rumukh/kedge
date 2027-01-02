@@ -67,6 +67,8 @@ struct World {
     tools: Tools,
     runtime: Runtime,
     others: Others,
+    /// How long it takes until something begins elsewhere.
+    delay: Duration,
     root: PathBuf,
     project: PathBuf,
     /// Goes last, when nobody is in there any more.
@@ -95,6 +97,7 @@ impl World {
             tools: Tools::new(Vec::new()).unwrap(),
             runtime: Runtime::new().unwrap(),
             others: Others::default(),
+            delay: Duration::ZERO,
             root,
             project,
             _temporary: temporary,
@@ -106,7 +109,7 @@ impl World {
     }
 
     fn session_with(&self, name: &'static str, git: Git) -> Session<'_> {
-        let scratch = self.root.join(format!("scratch {name}"));
+        let scratch = self.scratch(name);
         fs::create_dir_all(&scratch).unwrap();
         let (watcher, found) = self.watcher(name, git);
         Session {
@@ -134,12 +137,23 @@ impl World {
         }
     }
 
+    fn scratch(&self, name: &str) -> PathBuf {
+        self.root.join(format!("scratch {name}"))
+    }
+
     fn watcher(&self, name: &str, git: Git) -> (Watcher, Receiver<Found>) {
         let (sender, found) = mpsc::channel();
+        let delay = self.delay;
         let watcher = Watcher::new(Around {
             git,
-            elsewhere: Arc::new(|work| drop(thread::spawn(work))),
+            elsewhere: Arc::new(move |work| {
+                thread::spawn(move || {
+                    thread::sleep(delay);
+                    work();
+                });
+            }),
             log: self.root.join(format!("{name}.log")),
+            scratch: self.scratch(name),
             others: self.others.clone(),
             tell: Arc::new(move |found| _ = sender.send(found)),
         });
@@ -327,8 +341,8 @@ fn a_turn_says_what_has_come_of_it() {
     session.shell("rustfmt --check main.rs ugly.rs");
     let (found, line, list) = session.finish(turn);
     assert_eq!(
-        line,
-        "2 files changed +4 −1 · then `rustfmt --check main.rs ugly.rs` passed"
+        line, "2 files changed +4 −1 · then `rustfmt --check main.rs ugly.rs` passed",
+        "{list}"
     );
     assert!(list.contains("main.rs +3 −1\n"), "{list}");
     assert!(list.contains("while `rustfmt ugly.rs` ran"), "{list}");
@@ -353,6 +367,22 @@ fn a_turn_says_what_has_come_of_it() {
         "{list}"
     );
     assert!(list.contains(tone) && !list.contains("other.txt"), "{list}");
+}
+
+/// A call doesn't wait until somebody has found out everything that's good to know.
+#[test]
+fn what_is_only_for_the_agent_never_counts() {
+    let world = World {
+        delay: Duration::from_millis(1_200),
+        ..World::new(true)
+    };
+    let session = world.session("A");
+    let turn = session.turn(false);
+    session.write("main.rs", "fn main() {\n    run();\n}\n");
+    let own = session.place.scratch.join("note.txt");
+    session.write(own.to_str().unwrap(), "A note.\n");
+    let (_, line, list) = session.finish(turn);
+    assert_eq!(line, "1 file changed +3 −1 · no check seen", "{list}");
 }
 
 #[test]
