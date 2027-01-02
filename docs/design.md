@@ -474,7 +474,10 @@ Agents work for hours, and in the end, people want to know what has come of it. 
 **While the user is away, Sepulkit can keep a conversation in Claude's cache,** if they [want that](#what-costs-something-needs-a-yes). Whenever the server gets a request, it remembers all of it for another hour. So 57 minutes after the last one, Sepulkit sends the same request again, but only asks for a single token. That costs a fortieth of what it would cost to go on without the cache, and the agent keeps everything. Sepulkit does this up to four times in a row, for conversations from 50,000 tokens on that aren't archived.
 
 - **It's never too late.** Only the real time counts. If the computer has slept for too long, Sepulkit doesn't ask any more, because then this request would pay for everything.
-- **It's not a turn.** It doesn't hold up a prompt or wake the computer, and clients only see what it has cost.
+- **It's not a turn.** It doesn't hold up a prompt or wake the computer, and clients only see it in the cost.
+- **The user can see whether it pays off.** The window says it at the credits of a session: how often the next question still found the conversation there and what that has saved, and how often it was for nothing and what that has cost. Only what the server says about that question counts. What it has found in the cache would have cost the price for reading and keeping it once more.
+  - *It has helped* if that was nearly all of the conversation. The beginning is the same in every session, so a part of it is nearly always there. And if the question came within three minutes after the first of these requests, the server would still have known it, so that doesn't count.
+  - *Nobody knows it* if the user stops the reply to that question before the server says anything. Then the window doesn't say anything about it either.
 - **If it fails,** it isn't repeated before the next prompt. If its server doesn't take such a request at all, this session never does it again.
 - **It's never sent twice.** It's saved before it goes out. If the host dies or another one takes over before there's an answer, the next one comes after the next prompt.
 - **After a new start,** the host only does this for sessions that somebody opens.

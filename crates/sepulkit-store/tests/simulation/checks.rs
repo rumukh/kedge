@@ -185,6 +185,8 @@ pub struct Counts {
     pub breaks: usize,
     /// Requests that only kept a conversation in the cache.
     pub kept: usize,
+    /// How often somebody asked something after that.
+    pub came_back: usize,
     /// Those that came while a model was still replying, and while something else took its time.
     pub kept_while_writing: usize,
     pub kept_at_work: usize,
@@ -297,6 +299,7 @@ impl Counts {
         self.too_large += more.too_large;
         self.breaks += more.breaks;
         self.kept += more.kept;
+        self.came_back += more.came_back;
         self.kept_at_work += more.kept_at_work;
         self.kept_while_waiting += more.kept_while_waiting;
         self.kept_while_writing += more.kept_while_writing;

@@ -37,7 +37,7 @@ use sepulkit_core::{
         TurnEnd, Work,
     },
     id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
-    message::{self, UserMessage},
+    message::{self, Usage, UserMessage},
     model::ReplyEvent,
     time::Timestamp,
     tool::{FindInstructions, Workplace},
@@ -47,7 +47,7 @@ use sepulkit_import::Source;
 use sepulkit_link::{
     attention::Need,
     devices::TakenBackIn,
-    extension::{self, AddFile, AddedFile, Context, Cost, SessionExtra},
+    extension::{self, AddFile, AddedFile, Context, Cost, SessionExtra, UseOfKeeping},
     files,
 };
 use sepulkit_store::{Session, StoreError};
@@ -58,6 +58,7 @@ use super::{
     carry_out::{Accepted, Part, Trouble},
     changes::Changes,
     coming::View,
+    kept,
     run::OpenRun,
     summary::{self, CHAT_TITLE, Marks, chat_summary},
     together,
@@ -177,6 +178,7 @@ struct Gauges {
     context: Option<Context>,
     cost: Option<Cost>,
     cost_of_keeping: Option<Cost>,
+    use_of_keeping: Option<UseOfKeeping>,
     /// The same as `cost`, also if that's nothing. `None` as long as nobody could find out.
     so_far: Option<message::Cost>,
     is_old: bool,
@@ -1590,13 +1592,14 @@ impl Open {
             // The agent may only learn it with the next prompt.
             limit: context.limit.min(self.current_model().context_limit()),
         });
-        match self
-            .host
-            .store
-            .read(self.id)
-            .and_then(|reader| reader.cost())
-        {
-            Ok(spent) => {
+        let spent = self.host.store.read(self.id).and_then(|reader| {
+            let spent = reader.cost()?;
+            let is_kept = spent.is_some_and(|spent| spent.kept.is_some());
+            let times = is_kept.then(|| reader.times_kept()).transpose()?;
+            Ok((spent, times.unwrap_or_default()))
+        });
+        match spent {
+            Ok((spent, times)) => {
                 self.gauges.so_far = Some(spent.map_or(together::NOTHING, |spent| spent.all));
                 self.gauges.cost = spent.map(|spent| show::cost(spent.all));
                 let kept = spent.and_then(|spent| spent.kept).map(show::cost);
@@ -1604,6 +1607,11 @@ impl Open {
                     self.host.extensions.costs_grow(self.id);
                 }
                 self.gauges.cost_of_keeping = kept;
+                let (known, chosen) = (&self.host.remembered, self.current_model().model);
+                let saved = |model: Option<&str>, used: &Usage| {
+                    known.saved_by_cache(model.unwrap_or(&chosen), used)
+                };
+                self.gauges.use_of_keeping = kept::use_of(&times, saved);
             }
             Err(error) => {
                 tracing::warn!(session = %self.id, %error, "couldn't find out what a session costs");
@@ -1644,6 +1652,7 @@ impl Open {
             context: self.gauges.context,
             cost: self.gauges.cost.clone(),
             cost_of_keeping: self.gauges.cost_of_keeping.clone(),
+            use_of_keeping: self.gauges.use_of_keeping.clone(),
             together: self.together(),
             cost_of_new_level: of_new_level.map(show::cost),
             time_zone: self.marks.zone.clone(),

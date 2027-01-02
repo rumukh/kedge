@@ -377,6 +377,12 @@ fn keeping_a_conversation_in_the_cache_only_costs_something() {
     let (heads, ..) = look();
     let own: Vec<_> = heads.iter().map(|head| head.usage.cost).collect();
     assert_eq!(own, [Some(dollars(500)), Some(dollars(1_000))]);
+
+    // What failed never reached its server. So all of this was the same time, and the next request has found the
+    // conversation.
+    let times = store.read(session_id(1)).unwrap().times_kept().unwrap();
+    let times = times.iter().map(|it| (it.cost, it.has_helped()));
+    assert_eq!(times.collect::<Vec<_>>(), [(Some(dollars(57)), Some(true))]);
 }
 
 /// It counts for the turn, also if that's over. Nobody has done anything then, so the session stays where it

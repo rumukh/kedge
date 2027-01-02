@@ -1024,6 +1024,9 @@ pub struct SessionExtra {
     /// nobody asked anything. Missing if that's nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_of_keeping: Option<Cost>,
+    /// What has come of that. Missing as long as nobody knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_of_keeping: Option<UseOfKeeping>,
     /// What everybody has used for what the user has last said here. Missing as long as that's only this
     /// session itself, and in lists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1048,6 +1051,27 @@ impl SessionExtra {
     pub fn will_go_on(&self) -> bool {
         self.background.iter().any(|it| it.awaited)
     }
+}
+
+/// Whether it has helped to keep a conversation in the cache of the model's server while nobody asked anything.
+/// Only what the server has said about the next request counts.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UseOfKeeping {
+    /// How often that request still found it there, and wouldn't have without this.
+    pub helped: usize,
+    /// What that has saved. Otherwise, the server would have had to read all of it again. Missing if nobody knows
+    /// the price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<Cost>,
+    /// How often it was for nothing. Mostly, the user has come back too late.
+    pub in_vain: usize,
+    /// What that has cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_in_vain: Option<Cost>,
+    /// What it has cost since the last request. Nobody knows yet whether that helps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_for_next: Option<Cost>,
 }
 
 /// A command that goes on although its call has returned, or a program that an [extension](Self::extension)
