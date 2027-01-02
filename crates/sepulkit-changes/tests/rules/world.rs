@@ -1,15 +1,17 @@
 //! What happens in a project, and what Sepulkit would know about it.
 
-use std::{fmt::Debug, path::PathBuf};
+use std::{collections::BTreeSet, fmt::Debug, path::PathBuf};
 
 use sepulkit_changes::{
     clock::Clock,
+    contents::Contents,
     disk::{Problem, Wish},
     log::Begun,
-    look::{Look, Name, Observer, Project},
+    look::{Commit, Look, Name, Observer, Project},
     rules::{Blind, Check, Command, Edit, Evidence, Place, Undone},
     span::{Span, Wanted},
-    state::File,
+    state::{File, is_same},
+    undo::{Goal, No, decide},
 };
 use sepulkit_core::{id::PromptId, time::Timestamp};
 use tempfile::TempDir;
@@ -46,6 +48,73 @@ pub trait World: Project<Error: Debug> {
     fn prepare(&mut self, _name: &'static str, fill: &dyn Fn(&mut Self)) {
         fill(self);
     }
+}
+
+/// What was in a file before somebody has taken something back there, as the safety net has it. Its ID comes first.
+pub type Saved = (Box<str>, Name, Option<String>);
+
+/// Takes something back as it would happen on a real disk.
+pub fn undo<W: World>(
+    world: &mut W,
+    wish: &Wish,
+    saved: &[Saved],
+    id: &str,
+    at: Timestamp,
+) -> Result<Undone, Problem> {
+    let now = world.text(wish.name);
+    let bytes = now.as_deref().map(str::as_bytes);
+    let commits = wish.reports[..=wish.at].iter().rev();
+    let commits: BTreeSet<Commit> = commits.map(|it| it.evidence.commit.clone()).collect();
+    let in_git = commits.iter().filter_map(|commit| {
+        let found = world.in_commit(commit, &[wish.name.into()]);
+        found.unwrap().remove(0)?.text
+    });
+    let in_git: Vec<_> = in_git.collect();
+    let mut contents = Contents::default();
+    bytes.into_iter().for_each(|bytes| contents.add(bytes));
+    for it in wish.reports {
+        contents.add_turn(&it.evidence, wish.name);
+    }
+    for text in &in_git {
+        contents.add_from_git(|| Some(text.as_bytes().to_vec()));
+    }
+    let evidence = &wish.reports[wish.at].evidence;
+    let plan = decide(
+        evidence,
+        wish.name,
+        &wish.what,
+        wish.is_sure,
+        bytes,
+        &mut contents,
+    );
+    let plan = plan.map_err(Problem::No)?;
+    let after = match &plan.goal {
+        Goal::Content(bytes) => Some(bytes.clone()),
+        Goal::Nothing => None,
+        Goal::File(file, text) => {
+            let wanted = Some(file.clone());
+            let is_it = |text: &&String| is_same(&Some(File::on_disk(text.as_bytes())), &wanted);
+            let saved = saved.iter().filter(|(_, it, _)| **it == *wish.name);
+            let saved = saved.filter_map(|(.., text)| text.as_ref()).find(is_it);
+            let saved = saved.map(|text| text.as_bytes().to_vec());
+            Some(
+                saved
+                    .or_else(|| text.clone())
+                    .ok_or(Problem::No(No::Unknown))?,
+            )
+        }
+    };
+    let after = after.map(|bytes| String::from_utf8(bytes).unwrap());
+    match &after {
+        Some(text) => world.replace(wish.name, text),
+        None => world.delete(wish.name),
+    }
+    Ok(plan.done(
+        id,
+        wish.name,
+        at,
+        [bytes, after.as_deref().map(str::as_bytes)],
+    ))
 }
 
 pub enum Git<'a> {

@@ -26,6 +26,13 @@ pub struct Seen<'a> {
     pub pieces: Range<usize>,
 }
 
+impl Seen<'_> {
+    /// Whether all of it is from the agent. `pieces` are those that it was made from.
+    pub fn is_own(&self, pieces: &[Piece]) -> bool {
+        pieces[self.pieces.clone()].iter().all(|it| it.who.is_own())
+    }
+}
+
 /// What people see as different in a file, one after the other. What nobody can compare is missing.
 pub fn seen(pieces: &[Piece]) -> Vec<Seen<'_>> {
     if let Some(net) = net(pieces) {

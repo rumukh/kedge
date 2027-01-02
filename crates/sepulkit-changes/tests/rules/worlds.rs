@@ -10,7 +10,6 @@ use std::{
 use sepulkit_changes::{
     back::sections,
     clock::Clock,
-    contents::Contents,
     log::Begun,
     look::{BLUR, Commit, Look, Name, Observer, OnDisk, Project, Status, Times, Written},
     rules::{
@@ -19,7 +18,7 @@ use sepulkit_changes::{
     },
     span::{Span, Wanted},
     state::{File, State},
-    undo::{Goal, No, What, decide},
+    undo::{No, What},
 };
 use sepulkit_core::{id::PromptId, time::Timestamp};
 use sepulkit_tools::diff::Diff;
@@ -27,7 +26,7 @@ use tempfile::TempDir;
 
 use crate::{
     fake::is_compiled,
-    world::{Git, STEP, World},
+    world::{Git, STEP, Saved, World},
 };
 
 mod undo;
@@ -109,7 +108,7 @@ pub struct Random<W> {
     /// When the last turn has ended.
     ended: Timestamp,
     /// What was in files before somebody has taken something back there, as the safety net has it.
-    kept: Vec<(Box<str>, Name, Option<String>)>,
+    kept: Vec<Saved>,
     /// When each look has begun and ended.
     looks: Vec<(Timestamp, Timestamp)>,
     /// When the first look was.

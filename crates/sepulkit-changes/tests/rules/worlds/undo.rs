@@ -6,12 +6,12 @@
 use sepulkit_changes::{
     disk::{Problem, Wish},
     report::Report,
-    state::is_same,
     undo::undone,
     words,
 };
 
 use super::*;
+use crate::world::undo;
 
 /// What's in a file, and `None` if it isn't there.
 type Content = Option<String>;
@@ -131,8 +131,9 @@ impl<W: World> Random<W> {
                 session: "session".into(),
                 command: "undo".into(),
             };
+            let (id, at) = (it.call(), it.now());
             let real = it.world.undo(&wish);
-            done = Some(real.unwrap_or_else(|| it.undo_by_hand(&wish)));
+            done = Some(real.unwrap_or_else(|| undo(&mut it.world, &wish, &it.kept, &id, at)));
         });
         let after = self.world.text(&name);
         let does = match again {
@@ -179,69 +180,13 @@ impl<W: World> Random<W> {
         Some((undone, wrong))
     }
 
-    /// As it would happen on a real disk.
-    fn undo_by_hand(&mut self, wish: &Wish) -> Result<Undone, Problem> {
-        let now = self.world.text(wish.name);
-        let bytes = now.as_deref().map(str::as_bytes);
-        let commits = wish.reports[..=wish.at].iter().rev();
-        let commits = commits.map(|it| it.evidence.commit.clone());
-        let commits: BTreeSet<Commit> = commits.collect();
-        let in_git = commits.iter().filter_map(|commit| {
-            let found = self.world.in_commit(commit, &[wish.name.into()]);
-            found.unwrap().remove(0)?.text
-        });
-        let in_git: Vec<_> = in_git.collect();
-        let mut contents = Contents::default();
-        bytes.into_iter().for_each(|bytes| contents.add(bytes));
-        for it in wish.reports {
-            contents.add_turn(&it.evidence, wish.name);
-        }
-        for text in &in_git {
-            contents.add_from_git(|| Some(text.as_bytes().to_vec()));
-        }
-        let evidence = &wish.reports[wish.at].evidence;
-        let plan = decide(
-            evidence,
-            wish.name,
-            &wish.what,
-            wish.is_sure,
-            bytes,
-            &mut contents,
-        );
-        let plan = plan.map_err(Problem::No)?;
-        let after = match &plan.goal {
-            Goal::Content(bytes) => Some(bytes.clone()),
-            Goal::Nothing => None,
-            Goal::File(file, text) => {
-                let is_it = |text: &&String| {
-                    is_same(&Some(File::on_disk(text.as_bytes())), &Some(file.clone()))
-                };
-                let kept = self.kept.iter().filter(|(_, it, _)| **it == *wish.name);
-                let kept = kept.filter_map(|(.., text)| text.as_ref()).find(is_it);
-                let kept = kept.map(|text| text.as_bytes().to_vec());
-                Some(
-                    kept.or_else(|| text.clone())
-                        .ok_or(Problem::No(No::Unknown))?,
-                )
-            }
-        };
-        let after = after.map(|bytes| String::from_utf8(bytes).unwrap());
-        self.put(Actor::Undo, wish.name, after.as_deref(), true);
-        let (id, at) = (self.call(), self.now());
-        Ok(plan.done(
-            &id,
-            wish.name,
-            at,
-            [bytes, after.as_deref().map(str::as_bytes)],
-        ))
-    }
-
     /// What people see of a file, as they would choose from it.
     fn choose_spot(&mut self, evidence: &Evidence, name: &Name) -> Option<Spot> {
         let around = words::Surroundings {
             top: "/project",
             folder: "",
             output: &|_| None,
+            can_undo: true,
         };
         let list = words::list(evidence, &around);
         let file = list.files.iter().find(|file| *file.name == **name)?;

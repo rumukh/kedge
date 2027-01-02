@@ -112,6 +112,47 @@ pub fn undone<'a>(all: &'a [Undone], name: &str) -> impl Iterator<Item = &'a Und
     all_of_it.filter(move |it| it.puts_back.is_none() && !is_back(&it.id))
 }
 
+/// How much of what the agent has done in a file is taken back at the moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Back {
+    Nothing,
+    Some,
+    Everything,
+}
+
+pub fn back(evidence: &Evidence, name: &str) -> Back {
+    let mut out = BTreeSet::new();
+    for it in undone(&evidence.undone, name) {
+        if it.spots.is_empty() {
+            return Back::Everything;
+        }
+        out.extend(&it.spots);
+    }
+    if out.is_empty() {
+        return Back::Nothing;
+    }
+    let pieces = evidence.files.get(name).map_or(&[][..], Vec::as_slice);
+    let all = seen(pieces);
+    let own = all.iter().enumerate().filter(|(_, it)| it.is_own(pieces));
+    let mut own = own.flat_map(|(at, it)| parts(at, it));
+    match own.all(|part| out.contains(&part.spot)) {
+        true => Back::Everything,
+        false => Back::Some,
+    }
+}
+
+/// The part of the agent's work that has this line of the file, as the newest difference counts them from 1.
+pub fn spot_at(evidence: &Evidence, name: &str, line: u64) -> Option<Spot> {
+    let at = usize::try_from(line.checked_sub(1)?).ok()?;
+    let pieces = evidence.files.get(name)?;
+    let all = seen(pieces);
+    let own = all.iter().enumerate().filter(|(_, it)| it.is_own(pieces));
+    let mut parts = own.rev().flat_map(|(index, it)| parts(index, it));
+    parts
+        .find(|part| part.section.new.contains(&at))
+        .map(|part| part.spot)
+}
+
 /// What has to become of a file. `now` is what's in it, and `None` if it isn't there. Everything about this turn has to be
 /// in `contents` already.
 pub fn decide(
@@ -185,15 +226,14 @@ fn plan(
         return Err(No::IsLink);
     }
     let all = seen(pieces);
-    let is_own = |it: &Seen| pieces[it.pieces.clone()].iter().all(|it| it.who.is_own());
     let mut wanted: Vec<Part> = match what {
         What::File => {
-            let own = all.iter().enumerate().filter(|(_, it)| is_own(it));
+            let own = all.iter().enumerate().filter(|(_, it)| it.is_own(pieces));
             own.flat_map(|(at, it)| parts(at, it)).collect()
         }
         What::Spot(spot) => {
             let it = all.get(spot.difference).ok_or(No::NotThere)?;
-            if !is_own(it) {
+            if !it.is_own(pieces) {
                 return Err(No::NotOwn);
             }
             let parts = parts(spot.difference, it);

@@ -15,9 +15,11 @@ use std::{
 
 use bytes::Bytes;
 use sepulkit_changes::{
+    disk::{Disk, Wish},
     git::Git,
     others::Others,
     report::Report,
+    undo::What,
     watch::{Around, Found, Left, Turn, Watcher},
     words::{self, Surroundings},
 };
@@ -28,6 +30,7 @@ use sepulkit_core::{
     time::Timestamp,
     tool::{Background, Tool, ToolContext, ToolOutcome, Workplace},
 };
+use sepulkit_saved::Store;
 use sepulkit_tools::Tools;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -256,6 +259,7 @@ fn as_text(report: &Report) -> String {
         top: &report.top,
         folder: &report.folder,
         output: &|_| None,
+        can_undo: true,
     };
     words::list(&report.evidence, &around).to_text(false)
 }
@@ -457,6 +461,65 @@ fn agents_in_the_same_project_know_of_each_other() {
     assert_eq!(line, "1 file changed +3 −1 · no check seen");
 }
 
+/// The user takes something back while an agent is at work, and the agent does it, too.
+#[test]
+fn whoever_watches_hears_what_is_taken_back() {
+    let world = World::new(true);
+    let (a, b) = (world.session("A"), world.session("B"));
+    let first = a.turn(false);
+    a.write("main.rs", "fn main() {\n    run();\n}\n");
+    a.write("new.rs", "fn run() {}\n");
+    let (found, ..) = a.finish(first);
+    let mut reports: Vec<Report> = vec![serde_json::from_str(&found.report).unwrap()];
+    let net = Store::new(world.root.join("saved"));
+    let undo = |reports: &[Report], at: usize, name: &str, by: Option<&Session>| {
+        let disk = Disk {
+            git: Arc::new(git),
+            net: &net,
+        };
+        let done = disk.undo(&Wish {
+            reports,
+            at,
+            name,
+            what: What::File,
+            is_sure: false,
+            session: String::new(),
+            command: String::new(),
+        });
+        let (done, project) = (done.unwrap(), &world.project);
+        let by = by.map(|it| it.name);
+        a.watcher
+            .has_undone(&done, project.join(name), project.clone(), by);
+        done
+    };
+
+    // Both of them are at work when the user takes the first thing back.
+    let (second, other) = (a.turn(false), b.turn(false));
+    a.write("a.txt", "a\n");
+    b.write("b.txt", "b\n");
+    let done = undo(&reports, 0, "main.rs", None);
+    reports[0].evidence.undone.push(done);
+    for (session, turn) in [(&a, second), (&b, other)] {
+        let (_, line, list) = session.finish(turn);
+        assert_eq!(line, "1 file changed +1 −0 · no check seen");
+        let by = "main.rs +1 −3  (by somebody who has taken something back)";
+        assert!(list.contains(by), "{list}");
+    }
+
+    // And now, the agent does it itself. So that's its own work in this turn.
+    let (third, other) = (a.turn(false), b.turn(false));
+    b.write("c.txt", "c\n");
+    let done = undo(&reports, 0, "new.rs", Some(&a));
+    reports[0].evidence.undone.push(done);
+    let (_, line, _) = a.finish(third);
+    assert_eq!(line, "1 file changed +0 −1 · no check seen");
+    let (_, line, list) = b.finish(other);
+    assert_eq!(line, "1 file changed +1 −0 · no check seen");
+    assert!(
+        list.contains("new.rs −1  (gone, by the agent in “A”)"),
+        "{list}"
+    );
+}
 /// A message steers the agent, and a check in the background wakes it up again.
 #[test]
 fn several_turns_can_be_about_one_prompt() {
