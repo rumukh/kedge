@@ -30,6 +30,10 @@ mod process;
 mod read;
 mod recording;
 mod shell;
+// Nothing but tests uses it yet.
+#[cfg(windows)]
+#[cfg_attr(not(test), expect(dead_code))]
+mod stranger;
 #[cfg(test)]
 mod testing;
 mod text;
@@ -42,10 +46,11 @@ use edit::{Edit, Write};
 pub use edit::{file_at, paths_in};
 use files::{Journal, Permit};
 use keeping::Keeping;
-pub use process::{Origin, Server, Thing, ThingRef};
+pub use process::{Lock, NoLock, Origin, Rights, Server, Thing, ThingRef};
 use read::Read;
 pub use shell::{
-    Commands, Held, Look, Offered, Ongoing, folder as shell_folder, temporary as temporary_folder,
+    Commands, Held, Look, Offered, Ongoing, folder as shell_folder, keep_limits_up_to,
+    temporary as temporary_folder,
 };
 use shell::{OwnPrograms, Shell};
 use trust::CurrentSettings;
@@ -298,7 +303,10 @@ fn failure(problem: impl Into<String>) -> ToolOutcome {
 mod tests {
     use std::fs;
 
-    use sepulkit_core::{id::SessionId, tool::Workplace};
+    use sepulkit_core::{
+        id::{RequestId, SessionId},
+        tool::Workplace,
+    };
     use serde_json::json;
 
     use super::*;
@@ -306,6 +314,7 @@ mod tests {
     fn check(tools: &Tools, folder: &std::path::Path, name: &str, arguments: Value) -> CallCheck {
         let place = Workplace {
             session: SessionId::new(),
+            request: RequestId::new(),
             folder: folder.into(),
             scratch: folder.join("scratch"),
             trusted: true,

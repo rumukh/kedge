@@ -32,8 +32,8 @@ use libc::{c_char, c_int, pid_t};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    A_LOT, Channels, End, Finished, GATHER, Input, LAST_OUTPUT, Launch, Next, Outcome, PATIENCE,
-    PAUSE, Paused, Stays, Talk, Watch, keep,
+    A_LOT, Channels, End, Finished, GATHER, Input, LAST_OUTPUT, Launch, Next, NoLock, Outcome,
+    PATIENCE, PAUSE, Paused, Rights, Stays, Talk, Watch, keep,
 };
 
 mod left;
@@ -42,6 +42,17 @@ pub use left::{Left, LeftParts, Overview, origin};
 
 /// How long processes have to clean up after being asked to end. Then they're killed.
 const GRACE: Duration = Duration::from_millis(500);
+
+/// There's none yet. On Linux, a program could still ask Docker or systemd to start something outside, unless the
+/// kernel is 7.1 or newer.
+#[derive(Clone)]
+pub enum Lock {}
+
+impl Lock {
+    pub fn new(_rights: &Rights) -> Result<Self, NoLock> {
+        Err(NoLock::Unknown)
+    }
+}
 
 /// Dropping this ends the program and everything it has started.
 pub struct Running {
@@ -104,6 +115,9 @@ const RECORD: usize = 5;
 
 impl Running {
     pub fn start(launch: &Launch) -> io::Result<Running> {
+        if let Some(lock) = launch.lock {
+            match *lock {}
+        }
         Guardian::clean_up();
         let input = File::open("/dev/null")?;
         let (their_message, message) = pipe()?;
@@ -202,9 +216,10 @@ impl Running {
     ) -> io::Result<Outcome> {
         let Watch {
             limit,
+            goes_on,
             stop,
             output,
-            used,
+            effort,
             // Nobody tells us who they are.
             interests: _,
             talk,
@@ -231,12 +246,15 @@ impl Running {
         // When to take more output, and when to say that there's nothing new.
         let mut next_output = None;
         let mut next_silence = None;
-        #[cfg(target_os = "linux")]
         let started = Instant::now();
-        #[cfg(target_os = "linux")]
         let mut next_measure = super::next_measure(started, started);
-        #[cfg(not(target_os = "linux"))]
-        let _ = used;
+        let measure = |running: &Self| {
+            if let Some(program) = running.program {
+                let place = left::place_of(running.guardian.0, program);
+                let overview = Overview::now();
+                effort(overview.effort_in(place), &overview.asks_in(place));
+            }
+        };
         let [mut notes_open, mut output_open] = [true, true];
 
         loop {
@@ -253,6 +271,12 @@ impl Running {
                 poll(&mut status, Duration::ZERO).is_ok_and(|ready| ready > 0)
             };
             if until <= now && !has_news() {
+                if let Some(goes_on) = goes_on.filter(|_| patience.is_none()) {
+                    measure(&self);
+                    if goes_on() {
+                        continue;
+                    }
+                }
                 if self.control.take().is_none() {
                     survivors = true;
                     break;
@@ -261,10 +285,13 @@ impl Running {
                 patience = Some(Instant::now() + PATIENCE);
                 continue;
             }
-            #[cfg(target_os = "linux")]
             if next_measure <= now {
                 next_measure = super::next_measure(started, now);
-                used(Overview::now().used_below(self.guardian.0));
+                // Once it has to end, most of it may be gone. Then this would say that it has done nothing and that it
+                // can't ask anybody.
+                if patience.is_none() {
+                    measure(&self);
+                }
             }
             if is_due(next_output) {
                 next_output = None;
@@ -284,9 +311,7 @@ impl Running {
             let is_sent = sent == message.len();
             let has_room = input.is_none_or(|input| !input.is_full());
             let next = [next_output, next_silence].into_iter().flatten();
-            #[cfg(target_os = "linux")]
-            let next = next.chain([next_measure]);
-            let next = next.fold(until, Instant::min);
+            let next = next.chain([next_measure]).fold(until, Instant::min);
             let to_program = self.message.as_ref().filter(|_| !is_sent);
             // There has to be something that goes on, and nobody else can send the rest of this.
             let can_pause = self.control.is_some()

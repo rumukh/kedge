@@ -59,10 +59,11 @@ use windows_sys::{
                 AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
                 JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
                 JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+                JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION,
                 JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
-                JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
-                JobObjectExtendedLimitInformation, QueryInformationJobObject,
-                SetInformationJobObject, TerminateJobObject,
+                JobObjectBasicAccountingInformation, JobObjectBasicAndIoAccountingInformation,
+                JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+                QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
             },
             Threading::{
                 GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION,
@@ -76,9 +77,9 @@ use windows_sys::{
 };
 
 use super::{
-    super::{AboutCalls, Interests, Programs},
+    super::{AboutCalls, Effort, Interests, Programs},
     PATIENCE, Variables, check,
-    left::{Left, end_one, is_server},
+    left::{Left, asks, end_one, is_server},
     own,
     programs::{self, Before, Watched},
     words,
@@ -116,8 +117,8 @@ pub struct Family {
     /// Those that don't belong to it: their number and when they were created. Finding that out once
     /// is enough.
     strangers: HashSet<(usize, u64)>,
-    /// How much processor time strays had used that have ended.
-    past: Duration,
+    /// What strays had done that have ended.
+    past: Effort,
     /// What [`Self::end`] has returned.
     ended: Option<bool>,
     /// Those that were still there when it began. See [`settle`](super::settle).
@@ -179,8 +180,8 @@ impl Stray {
         is_alive(&self.process) || self.job.as_ref().is_some_and(|job| job.alive() > 0)
     }
 
-    fn used(&self) -> Duration {
-        self.job.as_ref().map_or(Duration::ZERO, Job::used)
+    fn effort(&self) -> Effort {
+        self.job.as_ref().map(Job::effort).unwrap_or_default()
     }
 
     fn end(&self) {
@@ -220,7 +221,7 @@ impl Family {
             strays: Vec::new(),
             relatives: HashMap::new(),
             strangers: HashSet::new(),
-            past: Duration::ZERO,
+            past: Effort::default(),
             ended: None,
             leaving: Vec::new(),
             told: Told::Nothing,
@@ -287,7 +288,7 @@ impl Family {
     pub fn look_for_strays(&mut self, only_running: bool) -> usize {
         // A long build can have thousands of them.
         for gone in self.strays.extract_if(.., |stray| !stray.is_alive()) {
-            self.past += gone.used();
+            self.past += gone.effort();
         }
         let before = self.strays.len();
         // The clock may have been set back a little in the meantime.
@@ -442,10 +443,20 @@ impl Family {
             .flat_map(Job::processes)
     }
 
-    /// How much processor time all of it has used, also what has ended by now.
-    pub fn used(&self) -> Duration {
-        let strays = self.strays.iter().map(Stray::used);
-        self.job.used() + self.past + strays.sum::<Duration>()
+    /// Also what has ended by now.
+    pub fn effort(&self) -> Effort {
+        let mut all = self.job.effort();
+        all += self.past;
+        self.strays.iter().for_each(|stray| all += stray.effort());
+        all
+    }
+
+    /// The servers of build tools that may be at work for something in here.
+    pub fn asks(&self) -> Vec<&'static str> {
+        let mut all: Vec<_> = self.processes().flat_map(|it| asks(&it)).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        all
     }
 
     pub fn pack<'a>(&'a self, things: &mut Vec<BorrowedHandle<'a>>) -> Parts {
@@ -473,7 +484,7 @@ impl Family {
             main: self.main.map(|(id, _)| id),
             mark: self.mark.clone(),
             begun: self.begun,
-            past: self.past,
+            past: self.past.time,
             strays: strays.collect(),
             // In the same order as their handles.
             relatives: self.relatives.keys().copied().collect(),
@@ -510,7 +521,10 @@ impl Family {
             strays,
             relatives,
             strangers: HashSet::new(),
-            past: parts.past,
+            past: Effort {
+                time: parts.past,
+                bytes: 0,
+            },
             ended: None,
             leaving: Vec::new(),
             told: told.transpose()?.map_or(Told::Nothing, Told::Before),
@@ -733,31 +747,52 @@ impl Job {
         self.accounts().map_or(0, |info| info.TotalProcesses)
     }
 
-    /// Of all processes that have ever been in it.
-    pub fn used(&self) -> Duration {
-        let Some(info) = self.accounts() else {
-            return Duration::ZERO;
+    /// What all processes have done that have ever been in it.
+    pub fn effort(&self) -> Effort {
+        // SAFETY: Windows fills one of these for this question, and it's a plain C struct of numbers.
+        let info: Option<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION> =
+            unsafe { self.ask(JobObjectBasicAndIoAccountingInformation) };
+        let Some(info) = info else {
+            return Effort::default();
         };
         // In units of 100 ns.
-        let time = info.TotalUserTime + info.TotalKernelTime;
-        Duration::from_micros(time.unsigned_abs() / 10)
+        let time = info.BasicInfo.TotalUserTime + info.BasicInfo.TotalKernelTime;
+        let io = info.IoInfo;
+        Effort {
+            time: Duration::from_micros(time.unsigned_abs() / 10),
+            // What comes from the network is among the others.
+            bytes: [
+                io.ReadTransferCount,
+                io.WriteTransferCount,
+                io.OtherTransferCount,
+            ]
+            .into_iter()
+            .fold(0, u64::saturating_add),
+        }
     }
 
     fn accounts(&self) -> Option<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
-        // SAFETY: A plain C struct of numbers.
-        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
-        // SAFETY: Pointer and size describe `info`, which outlives the call. The last argument
+        // SAFETY: As in `effort`.
+        unsafe { self.ask(JobObjectBasicAccountingInformation) }
+    }
+
+    /// # Safety
+    /// `T` has to be what Windows fills for this question, and all zeroes have to be fine for it.
+    unsafe fn ask<T>(&self, about: i32) -> Option<T> {
+        // SAFETY: That's up to the caller.
+        let mut answer: T = unsafe { zeroed() };
+        // SAFETY: Pointer and size describe `answer`, which outlives the call. The last argument
         // may be null.
         let known = unsafe {
             QueryInformationJobObject(
                 self.0.as_raw_handle(),
-                JobObjectBasicAccountingInformation,
-                (&raw mut info).cast(),
-                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                about,
+                (&raw mut answer).cast(),
+                size_of::<T>() as u32,
                 null_mut(),
             )
         };
-        (known != 0).then_some(info)
+        (known != 0).then_some(answer)
     }
 }
 

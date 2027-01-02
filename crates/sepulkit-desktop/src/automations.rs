@@ -11,9 +11,9 @@ use jiff::{SignedDuration, Timestamp, Zoned};
 use sepulkit_link::{
     automations::{
         self, Allowed as Where, DELETED, DefinitionExtra, Details, EntryExtra, IS_OVER,
-        LeaveReason, LeftOut, RunExtra, Standing, Waits, describe_to_change, describe_when,
-        difference, going_on_in, is_over, is_single, message, only_time, repeats, set_folder,
-        set_when, standing,
+        LeaveReason, LeftOut, RunEnd, RunExtra, RunResult, Standing, Waits, describe_to_change,
+        describe_when, difference, going_on_in, is_over, is_single, message, only_time, repeats,
+        set_folder, set_when, standing,
     },
     extension::{Cost, MessageExtra, SessionExtra, from_meta},
     when::{self, When},
@@ -107,21 +107,25 @@ pub fn name(host: &Host, session: &Entry) -> String {
 }
 
 /// What has come of the run that this session was made for, in one line. `None` as long as it isn't over, once
-/// the user has gone on there, and if its automation doesn't know it any more.
+/// the user has gone on there, and if neither the session nor its automation says it.
 pub fn result(host: &Host, session: &Entry) -> Option<String> {
-    use AutomationRunLifecycle::{Cancelled, Completed, Failed, Pending, Running};
     let automation = session.automation.as_ref().filter(|_| session.only_run)?;
-    let known = host.automation(automation).map(|entry| &entry.runs);
-    let mut runs = known.into_iter().flatten().chain(&host.last_runs);
-    let run = runs.find(|run| run.primary_session.as_ref() == Some(&session.key.session))?;
-    let said = RunExtra::of(run).said;
-    Some(match &run.lifecycle {
-        Pending(_) | Running(_) => return None,
-        Completed(_) if said.is_empty() => "Done.".into(),
-        Completed(_) => safe::line(&said),
-        Cancelled(_) => "It was stopped.".into(),
-        Failed(it) if it.error.error_type == "limit" => "It has stopped at its limit.".into(),
-        Failed(it) => words::sentence(&self::said(&safe::line(&it.error.message))),
+    // Older hosts don't say it in the session. And if the model couldn't be reached, only this knows whether it's
+    // over.
+    let from_automation = || {
+        let known = host.automation(automation).map(|entry| &entry.runs);
+        let mut runs = known.into_iter().flatten().chain(&host.last_runs);
+        let run = runs.find(|run| run.primary_session.as_ref() == Some(&session.key.session))?;
+        RunResult::of(run)
+    };
+    let RunResult { how, said } = session.result.clone().or_else(from_automation)?;
+    let said = safe::line(&said);
+    Some(match how {
+        RunEnd::Completed if said.is_empty() => "Done.".into(),
+        RunEnd::Completed => said,
+        RunEnd::Cancelled => "It was stopped.".into(),
+        RunEnd::AtLimit => "It has stopped at its limit.".into(),
+        RunEnd::Failed => words::sentence(&self::said(&said)),
     })
 }
 
@@ -748,29 +752,35 @@ pub fn go_on_in(entry: &AutomationEntry, folder: Uri, now: Timestamp) -> Automat
     difference(&entry.definition, new)
 }
 
-/// What the user should know before they delete this session, if automations go on in there.
-pub fn lost_with(host: &Host, session: &str, now: Timestamp) -> Option<String> {
+/// What the user should know before they delete these sessions, if automations go on in there.
+pub fn lost_with(sessions: &[(&Host, &str)], now: Timestamp) -> Option<String> {
     /// If there are more, two of them are enough to know what it's about.
     const MOST: usize = 3;
-    let entries = &host.automations.as_ref()?.entries;
-    let names = going_on_in(entries, session, now).map(|entry| {
+    let entries = sessions.iter().filter_map(|(host, session)| {
+        let known = host.automations.as_ref()?;
+        Some(going_on_in(&known.entries, session, now))
+    });
+    let names = entries.flatten().map(|entry| {
         let name = safe::title(&entry.definition.title);
         format!("“{}”", safe::short(&name, LONGEST_NAME))
     });
     let names: Vec<String> = names.collect();
+    let (there, in_all) = match sessions {
+        [_] => ("in this session", "in this session"),
+        _ => ("in one of them", "in them"),
+    };
     let all = match &names[..] {
         [] => return None,
         [only] => {
             return Some(format!(
-                "The automation {only} goes on in this session, so it stops until it gets another \
-                 place."
+                "The automation {only} goes on {there}, so it stops until it gets another place."
             ));
         }
         [first @ .., last] if names.len() <= MOST => format!("{} and {last}", first.join(", ")),
         [one, two, others @ ..] => format!("{one}, {two} and {} more", others.len()),
     };
     Some(format!(
-        "The automations {all} go on in this session, so they stop until they get another place."
+        "The automations {all} go on {in_all}, so they stop until they get another place."
     ))
 }
 
@@ -1891,7 +1901,7 @@ mod tests {
     #[test]
     fn whoever_deletes_a_session_knows_what_stops_with_it() {
         let mut here = host(&[READ, READ]);
-        let words = |host: &Host| lost_with(host, "ahp-session:/1", now().timestamp());
+        let words = |host: &Host| lost_with(&[(host, "ahp-session:/1")], now().timestamp());
         assert_eq!(words(&here), None, "nobody knows any automations yet");
         let mut entries = Vec::new();
         for (name, session) in [("Other", Some("ahp-session:/2")), ("New ones", None)] {
@@ -2062,6 +2072,41 @@ mod tests {
         assert_eq!(words(&here), None);
     }
 
+    /// What runs a single time is gone when it's over. So whoever comes later only hears it from the session.
+    #[test]
+    fn a_session_says_what_has_come_of_its_run_when_its_automation_is_gone() {
+        let mut here = host(&[]);
+        add_run(&mut here, 1, true);
+        let mut result = |only_run: bool, how: &str, said: &str| {
+            let run_result = json!({ "how": how, "said": said });
+            let extra = json!({ "onlyRun": only_run, "runResult": run_result });
+            let changes = PartialSessionSummary {
+                meta: to_meta(&extra),
+                ..PartialSessionSummary::default()
+            };
+            let session = "ahp-session:/1".to_owned();
+            let changes = changes.into();
+            here.take(Update::SessionChanged { session, changes });
+            result(&here, here.sessions.get("ahp-session:/1").unwrap())
+        };
+        for (how, said, expected) in [
+            ("completed", "Two new issues.", "Two new issues."),
+            ("completed", "", "Done."),
+            ("cancelled", "", "It was stopped."),
+            ("atLimit", "", "It has stopped at its limit."),
+            (
+                "failed",
+                "There's no such folder",
+                "There's no such folder.",
+            ),
+            // From a newer host.
+            ("postponed", "It comes tomorrow.", "It comes tomorrow."),
+        ] {
+            assert_eq!(result(true, how, said).as_deref(), Some(expected), "{how}");
+        }
+        assert_eq!(result(false, "completed", "Two new issues."), None);
+    }
+
     /// Adds the session of a run. Once the user has gone on there, there's more in it than that.
     fn add_run(host: &mut Host, session: u32, is_only_run: bool) {
         let summary = json!({
@@ -2125,6 +2170,7 @@ mod tests {
                 key: String::new(),
                 first: all[0].clone(),
                 all,
+                below: Vec::new(),
                 new: 0,
                 background: Background::Nothing,
                 is_open: false,

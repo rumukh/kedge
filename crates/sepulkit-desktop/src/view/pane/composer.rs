@@ -12,7 +12,7 @@ use gpui_kit::{
     div, px, relative,
 };
 use sepulkit_editor::File;
-use sepulkit_link::extension::{Cost, Together};
+use sepulkit_link::extension::{Cost, Together, UseOfKeeping};
 
 use super::{Hint, Pane, When};
 use crate::{
@@ -350,7 +350,11 @@ impl Pane {
                 .id("cost")
                 .flex_none()
                 .pl(cx.space(0.6))
-                .tooltip(explain(explain_cost(cost, extra.cost_of_keeping.as_ref())))
+                .tooltip(explain(explain_cost(
+                    cost,
+                    extra.cost_of_keeping.as_ref(),
+                    extra.use_of_keeping.as_ref(),
+                )))
                 .child(cost.words())
         });
         let line = div()
@@ -397,21 +401,54 @@ impl Pane {
     }
 }
 
-/// `kept` is a part of what the session has cost.
-fn explain_cost(cost: &Cost, kept: Option<&Cost>) -> String {
+/// `kept` is a part of what the session has cost, and `used` is what has come of that.
+fn explain_cost(cost: &Cost, kept: Option<&Cost>, used: Option<&UseOfKeeping>) -> String {
     let mut text = "What this session has cost so far.".to_owned();
     if let Some(kept) = kept {
         let kept = kept.words();
         text.push_str(&format!(
-            " {kept} of that kept the conversation in the model's cache while you were away, so that \
-             your next question costs less."
+            " {kept} of that kept the conversation in the model's cache while you were away"
         ));
+        match used {
+            None => text.push_str(", so that your next question costs less."),
+            Some(used) => text.push_str(&format!(".{}", explain_use(used))),
+        }
     }
     if cost.is_estimate {
         text.push_str(
             " A part of it is an estimate: when the model has to end a reply early for a message of \
              yours, nobody says what that reply has cost.",
         );
+    }
+    text
+}
+
+fn explain_use(used: &UseOfKeeping) -> String {
+    let times = |count| match count {
+        1 => "Once".to_owned(),
+        2 => "Twice".into(),
+        _ => format!("{count} times"),
+    };
+    let which = |verb: &str, cost: &Option<Cost>| {
+        let words = cost.as_ref().map(Cost::words);
+        words.map_or_else(String::new, |cost| format!(", which has {verb} {cost}"))
+    };
+    let mut text = String::new();
+    if used.helped > 0 {
+        let (times, saved) = (times(used.helped), which("saved", &used.saved));
+        text.push_str(&format!(
+            " {times}, it was still there when you came back{saved}."
+        ));
+    }
+    if used.in_vain > 0 {
+        let (times, lost) = (times(used.in_vain), which("cost", &used.cost_in_vain));
+        text.push_str(&format!(" {times}, it was for nothing{lost}."));
+    }
+    if let Some(cost) = &used.cost_for_next {
+        let cost = cost.words();
+        text.push_str(&format!(
+            " For your next question, it has cost {cost} so far."
+        ));
     }
     text
 }
@@ -461,10 +498,36 @@ mod tests {
             serde_json::from_value(cost).unwrap()
         };
         let (exact, about) = (cost(false.into()), cost(true.into()));
-        let text = explain_cost(&exact, None);
+        let text = explain_cost(&exact, None, None);
         assert_eq!(text, "What this session has cost so far.");
-        let text = explain_cost(&about, Some(&exact));
+        let text = explain_cost(&about, Some(&exact), None);
         assert!(text.contains(". 4 credits of that kept"), "{text}");
-        assert!(text.contains(" A part of it is an estimate"), "{text}");
+        assert!(
+            text.contains(
+                " away, so that your next question costs less. A part of it is an estimate"
+            ),
+            "{text}"
+        );
+
+        let used = UseOfKeeping {
+            helped: 1,
+            saved: Some(about),
+            in_vain: 3,
+            cost_in_vain: Some(exact.clone()),
+            cost_for_next: Some(exact.clone()),
+        };
+        let text = explain_cost(&exact, Some(&exact), Some(&used));
+        let expected = " away. Once, it was still there when you came back, which has saved about 4 credits. \
+                        3 times, it was for nothing, which has cost 4 credits. For your next question, it has cost \
+                        4 credits so far.";
+        assert!(text.ends_with(expected), "{text}");
+        // Nobody knows what that model costs.
+        let used = UseOfKeeping {
+            helped: 2,
+            ..UseOfKeeping::default()
+        };
+        let text = explain_cost(&exact, Some(&exact), Some(&used));
+        let expected = " away. Twice, it was still there when you came back.";
+        assert!(text.ends_with(expected), "{text}");
     }
 }

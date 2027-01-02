@@ -97,7 +97,7 @@ impl Access {
         blocking(cancel, move |_| {
             let target = access.target(&path, &reach, false)?;
             let explain = |problem| format!("{path}: {}", explain(problem));
-            let (file, _) = files::open(&target).map_err(explain)?;
+            let (file, _) = files::open_target(&target).map_err(explain)?;
             let mut bytes = Vec::new();
             file.take(LARGEST as u64 + 1)
                 .read_to_end(&mut bytes)
@@ -380,6 +380,7 @@ fn start(program: &Program, path: &Path, variables: &Variables) -> io::Result<Ru
         arguments: &|_| program.arguments.iter().map(Into::into).collect(),
         folder: &program.folder,
         variables,
+        lock: None,
     })
 }
 
@@ -419,9 +420,10 @@ fn run(
     };
     let watch = Watch {
         limit: &Limit::new(Some(limit)),
+        goes_on: None,
         stop,
         output: &mut take,
-        used: &|_| {},
+        effort: &|_, _| {},
         interests: None,
         talk: None,
         stays: None,
@@ -841,9 +843,10 @@ mod tests {
         let limit = Duration::from_secs(20);
         let watch = Watch {
             limit: &Limit::new(Some(limit)),
+            goes_on: None,
             stop: &Stop::new().unwrap(),
             output: &mut |bytes| output.extend_from_slice(bytes.unwrap_or_default()),
-            used: &|_| {},
+            effort: &|_, _| {},
             interests: None,
             talk: None,
             stays: None,

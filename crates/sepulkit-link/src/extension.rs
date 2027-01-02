@@ -57,6 +57,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::{
+    automations::RunResult,
     changes::Summary,
     choices::Choices,
     devices::Rights,
@@ -1014,6 +1015,11 @@ pub struct SessionExtra {
     /// there's nothing in it but what has come of that run.
     #[serde(default, skip_serializing_if = "is_false")]
     pub only_run: bool,
+    /// What has come of that run. The automation says it, too, but only as long as it's there, and what runs a
+    /// single time is gone right after that. Missing as long as the run isn't over, and after an outage, because
+    /// mostly, it goes on by itself then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_result: Option<RunResult>,
     /// How full the model's memory is. Missing in lists, and before the first question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Context>,
@@ -1024,6 +1030,9 @@ pub struct SessionExtra {
     /// nobody asked anything. Missing if that's nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_of_keeping: Option<Cost>,
+    /// What has come of that. Missing as long as nobody knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_of_keeping: Option<UseOfKeeping>,
     /// What everybody has used for what the user has last said here. Missing as long as that's only this
     /// session itself, and in lists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1050,6 +1059,27 @@ impl SessionExtra {
     }
 }
 
+/// Whether it has helped to keep a conversation in the cache of the model's server while nobody asked anything.
+/// Only what the server has said about the next request counts.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UseOfKeeping {
+    /// How often that request still found it there, and wouldn't have without this.
+    pub helped: usize,
+    /// What that has saved. Otherwise, the server would have had to read all of it again. Missing if nobody knows
+    /// the price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<Cost>,
+    /// How often it was for nothing. Mostly, the user has come back too late.
+    pub in_vain: usize,
+    /// What that has cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_in_vain: Option<Cost>,
+    /// What it has cost since the last request. Nobody knows yet whether that helps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_for_next: Option<Cost>,
+}
+
 /// A command that goes on although its call has returned, or a program that an [extension](Self::extension)
 /// keeps running.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1071,8 +1101,9 @@ pub struct InBackground {
     /// what somebody wanted from it isn't done yet.
     #[serde(default, skip_serializing_if = "is_false")]
     pub awaited: bool,
-    /// The agent doesn't wait for it any more, because it has done hardly anything for a long time.
-    /// Maybe it hangs, or it's a server after all. If it ends one day, the agent goes on all the same.
+    /// The agent doesn't wait for it any more, because it has done hardly anything for a long time, or
+    /// because it goes on for an hour longer than it should. Maybe it hangs, or it's a server after all. If
+    /// it ends one day, the agent goes on all the same.
     #[serde(default, skip_serializing_if = "is_false")]
     pub silent: bool,
     /// Missing as long as it's running. After that, it's only here until the agent knows it.
@@ -1103,7 +1134,7 @@ pub enum BackgroundEnd {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<i32>,
     },
-    /// It has reached the limit that the agent had given it.
+    /// It has reached the limit that the agent had given it, and did nothing any more.
     TimedOut,
     /// It had done hardly anything for a long time, and nothing had happened in the session either. So
     /// the host has stopped it.

@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sepulkit_core::time::Timestamp;
+use sepulkit_saved::are_named_in;
 use sepulkit_tools::checks::About;
 use serde::{Deserialize, Serialize};
 
@@ -923,10 +924,15 @@ impl Seen {
                 Some(_) => at >= check.ended,
                 None => !is_before(at),
             };
+            // Many agents clean up after a test. That's nobody's file either.
+            let was_cleaned = |at: Timestamp| {
+                let mut commands = self.commands.iter();
+                commands.any(|it| it.ran_at(at) && are_named_in(&it.text))
+            };
             let gone: Vec<Name> = last
                 .folders
                 .iter()
-                .filter(|(_, at)| is_later(**at))
+                .filter(|(_, at)| is_later(**at) && !was_cleaned(**at))
                 .map(|(folder, _)| folder)
                 .filter(|folder| {
                     let mut known = since.keys().chain(edited.iter().copied());

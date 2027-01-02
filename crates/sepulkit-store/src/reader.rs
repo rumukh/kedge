@@ -3,7 +3,7 @@
 use std::{collections::HashMap, ops::RangeBounds};
 
 use sepulkit_core::{
-    agent::{CallEnded, Changed, Entry, Turn, TurnHead},
+    agent::{CallEnded, Changed, Entry, Kept, Turn, TurnHead},
     id::{ExecutionId, PromptId},
     message::Cost,
     time::Timestamp,
@@ -14,7 +14,8 @@ use crate::{
     AllChanged, Branch, CallHead, SessionInfo, Since, Spent, StoreError,
     file::{
         SessionFile, read_all_changed, read_branches, read_call, read_call_heads, read_changed,
-        read_cost, read_heads, read_info, read_kept, read_said, read_starts, read_turn,
+        read_cost, read_heads, read_info, read_kept, read_said, read_starts, read_times_kept,
+        read_turn,
     },
     import::since,
 };
@@ -98,6 +99,11 @@ impl Reader {
     /// in the usage of the turn. Turns without that are missing.
     pub fn costs_of_keeping(&self) -> Result<HashMap<PromptId, Cost>, StoreError> {
         read_kept(self.0.db())
+    }
+
+    /// The times in which the conversation was only kept, and whether that has helped. The oldest comes first.
+    pub fn times_kept(&self) -> Result<Vec<Kept>, StoreError> {
+        read_times_kept(self.0.db())
     }
 
     /// Calls that have ended, the newest first: all, or those whose ID ends like this. If there's a

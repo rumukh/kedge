@@ -233,6 +233,29 @@ fn of_java(arguments: &[String]) -> Option<&'static str> {
     }
 }
 
+/// The servers that may be at work for this program, unless it's one of them itself. While it waits for them, it does
+/// hardly anything.
+pub fn asks(program: &Path) -> &'static [&'static str] {
+    // With those that the first one asks in turn: `gradlew` only knows Gradle, and Gradle has Kotlin compiled.
+    const ALL: [(&str, &[&str]); 6] = [
+        ("java", &["Gradle", "Kotlin"]),
+        ("javaw", &["Gradle", "Kotlin"]),
+        ("dotnet", &["MSBuild", "VBCSCompiler"]),
+        ("MSBuild", &["MSBuild", "VBCSCompiler"]),
+        ("devenv", &["MSBuild", "VBCSCompiler"]),
+        ("adb", &["adb"]),
+    ];
+    let name = program.file_stem().unwrap_or_default().to_string_lossy();
+    // It can have its version in its name.
+    let bazel = name.get(..BAZEL.len());
+    if bazel.is_some_and(|name| name.eq_ignore_ascii_case(BAZEL)) {
+        return &[BAZEL];
+    }
+    let mut all = ALL.iter();
+    let found = all.find(|(own, _)| own.eq_ignore_ascii_case(&name));
+    found.map_or(&[], |(_, servers)| servers)
+}
+
 fn is(program: &Path, name: &str) -> bool {
     let own = program.file_stem();
     own.is_some_and(|own| own.eq_ignore_ascii_case(name))
@@ -475,5 +498,25 @@ mod tests {
         }
         let nobody_asks = || panic!("the program is another one");
         assert_eq!(server(Path::new("/usr/bin/python3"), nobody_asks), None);
+    }
+
+    #[test]
+    fn a_server_only_works_for_those_who_can_ask_it() {
+        let (java, net) = (&["Gradle", "Kotlin"][..], &["MSBuild", "VBCSCompiler"][..]);
+        for (program, expected) in [
+            ("C:/Java/bin/java.exe", java),
+            ("/usr/lib/jvm/17/bin/java", java),
+            ("C:/dotnet/dotnet.exe", net),
+            ("/usr/bin/dotnet", net),
+            ("C:/VS/MSBuild.exe", net),
+            ("C:/sdk/adb.exe", &["adb"]),
+            ("C:/tools/BAZEL.exe", &["Bazel"]),
+            ("/home/a/.cache/bazel-8.4.2-linux-x86_64", &["Bazel"]),
+            ("/usr/bin/javac", &[]),
+            ("C:/Windows/System32/cmd.exe", &[]),
+            ("/", &[]),
+        ] {
+            assert_eq!(asks(Path::new(program)), expected, "{program}");
+        }
     }
 }

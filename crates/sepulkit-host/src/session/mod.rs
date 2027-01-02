@@ -10,11 +10,14 @@ pub mod chain;
 pub mod changes;
 mod coming;
 pub mod giving;
+mod kept;
 mod open;
 mod pictures;
 pub mod run;
 pub mod sent;
 pub mod summary;
+#[cfg(test)]
+mod testing;
 mod together;
 mod work;
 

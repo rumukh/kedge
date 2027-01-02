@@ -300,7 +300,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::sessions::{Only, Sessions, State};
+    use crate::sessions::{Member, Only, Sessions, State};
 
     fn sessions() -> Sessions {
         let mut sessions = Sessions::new(HostId::here());
@@ -350,10 +350,11 @@ mod tests {
     fn rows(mentions: &Mentions, titles: usize, wish: &Wish) -> String {
         let sessions = sessions();
         let key = |number| SessionKey::new(&HostId::here(), &format!("ahp-session:/{number}"));
-        let mut rows = (0..titles).map(key).map(Row::Session).collect();
+        let titles = (0..titles).map(key).map(Member::new);
+        let mut rows = titles.map(Row::Session).collect();
         mentions.add_to(&mut rows, wish, |key| sessions.get(&key.session));
         let rows = rows.into_iter().filter_map(|row| match row {
-            Row::Session(key) | Row::Place(key, _) => Some(key.id().to_owned()),
+            Row::Session(Member { key, .. }) | Row::Place(key, _) => Some(key.id().to_owned()),
             Row::More { count, .. } => Some(format!("+{count}")),
             Row::Said("In your prompts") => Some("you:".into()),
             Row::Said(_) => Some("agents:".into()),

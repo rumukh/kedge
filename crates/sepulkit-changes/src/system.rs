@@ -1,14 +1,7 @@
 //! What each system does in its own way.
 #![cfg_attr(windows, allow(unsafe_code))]
 
-#[cfg(windows)]
-use std::os::windows::io::OwnedHandle;
-use std::{
-    collections::BTreeSet,
-    fs,
-    path::Path,
-    process::{Child, Command},
-};
+use std::{collections::BTreeSet, fs, path::Path};
 
 use sepulkit_core::time::Timestamp;
 
@@ -44,97 +37,7 @@ pub fn is_remote(_: &Path) -> bool {
     false
 }
 
-/// A program with everything that it has started. Dropping this ends what's left of them.
-///
-/// The `git` that's in the `PATH` on Windows only starts the real one and waits for it. So it's not enough to end that
-/// one.
-#[cfg(windows)]
-pub struct Family(OwnedHandle);
-
-#[cfg(windows)]
-impl Family {
-    /// Ask right after the start, before it has started anything.
-    pub fn of(child: &Child) -> Option<Self> {
-        use std::{
-            mem::size_of,
-            os::windows::io::{AsRawHandle, FromRawHandle},
-            ptr::null,
-        };
-
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
-        };
-
-        // SAFETY: A job needs neither a name nor attributes.
-        let job = unsafe { CreateJobObjectW(null(), null()) };
-        if job.is_null() {
-            return None;
-        }
-        // SAFETY: It's new, and nobody else has it.
-        let job = unsafe { OwnedHandle::from_raw_handle(job) };
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: Both handles are open. Pointer and size describe `limits`, and that's what Windows reads for this class.
-        let is_in = unsafe {
-            SetInformationJobObject(
-                job.as_raw_handle(),
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            ) != 0
-                && AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) != 0
-        };
-        is_in.then_some(Self(job))
-    }
-
-    pub fn end(&self) {
-        use std::os::windows::io::AsRawHandle;
-
-        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-
-        // SAFETY: The handle is open. They may all have ended, and that's fine.
-        unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
-    }
-}
-
-#[cfg(unix)]
-pub struct Family(rustix::process::Pid);
-
-#[cfg(unix)]
-impl Family {
-    pub fn of(child: &Child) -> Option<Self> {
-        let id = i32::try_from(child.id()).ok()?;
-        rustix::process::Pid::from_raw(id).map(Self)
-    }
-
-    /// Only as long as nobody has waited for its end. After that, the number can belong to others.
-    pub fn end(&self) {
-        // They may all have ended.
-        let _ = rustix::process::kill_process_group(self.0, rustix::process::Signal::KILL);
-    }
-}
-
-/// It shows no window, and lets everybody else go first.
-#[cfg(windows)]
-pub fn stay_in_background(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
-    command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
-}
-
-#[cfg(unix)]
-pub fn stay_in_background(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-
-    // See `Family`.
-    command.process_group(0);
-}
-
-/// The same for what this thread does meanwhile.
+/// Lets everybody else go first while this thread does something.
 #[cfg(windows)]
 pub fn quietly<T>(work: impl FnOnce() -> T) -> T {
     use windows_sys::Win32::System::Threading::{
@@ -161,19 +64,6 @@ pub fn quietly<T>(work: impl FnOnce() -> T) -> T {
 pub fn quietly<T>(work: impl FnOnce() -> T) -> T {
     work()
 }
-
-/// The same for systems where that's only possible once it runs.
-#[cfg(unix)]
-pub fn take_it_easy(child: &Child) {
-    let id = i32::try_from(child.id()).ok();
-    if let Some(id) = id.and_then(rustix::process::Pid::from_raw) {
-        // It may have ended by now.
-        let _ = rustix::process::setpriority_process(Some(id), 10);
-    }
-}
-
-#[cfg(windows)]
-pub fn take_it_easy(_: &Child) {}
 
 /// When anything about a file has changed the last time. Programs can choose when it was written, but not this.
 #[cfg(windows)]

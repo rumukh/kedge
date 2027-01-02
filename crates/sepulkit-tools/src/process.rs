@@ -11,6 +11,7 @@ use std::{
     collections::VecDeque,
     ffi::{OsStr, OsString},
     io, mem,
+    ops::AddAssign,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime},
@@ -20,6 +21,8 @@ use serde::{Deserialize, Serialize};
 
 mod known;
 pub use known::{AboutCalls, Call, Server, server};
+mod lock;
+pub use lock::{NoLock, Rights};
 mod variables;
 pub use variables::Variables;
 
@@ -28,16 +31,19 @@ mod windows;
 #[cfg(windows)]
 use windows::{Bell, Parts, origin};
 #[cfg(windows)]
-pub use windows::{Left, LeftParts, MARK, Overview, Places, Progress, Running, no_error_dialogs};
+pub use windows::{
+    Left, LeftParts, Lock, MARK, Overview, Places, Progress, Running, is_from_store,
+    no_error_dialogs,
+};
 #[cfg(all(windows, test))]
-pub use windows::{is_from_store, settle, stuck};
+pub use windows::{settle, stuck};
 
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
 use unix::{Bell, Parts, origin};
 #[cfg(unix)]
-pub use unix::{Left, LeftParts, Overview, Running, no_error_dialogs};
+pub use unix::{Left, LeftParts, Lock, Overview, Running, no_error_dialogs};
 
 /// How to start a program. It gets no input, and its output and errors go into the same pipe.
 ///
@@ -50,10 +56,13 @@ pub struct Launch<'a> {
     pub folder: &'a Path,
     /// All of them. Nothing is inherited.
     pub variables: &'a Variables,
+    /// It only gets what this allows, and so does everything that it starts. If that isn't possible, it doesn't
+    /// start.
+    pub lock: Option<&'a Lock>,
 }
 
 /// Two more pipes, next to the usual three. File descriptors on Unix, handles on Windows.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Channels {
     /// The program reads what [`Running::finish`] sends it.
     pub message: usize,
@@ -65,11 +74,14 @@ pub struct Channels {
 pub struct Watch<'a> {
     pub limit: &'a Limit,
     pub stop: &'a Stop,
+    /// Asked when its time is over, right after `effort`: whether it may go on all the same. Whoever says so
+    /// has changed the limit. `None` if it never may.
+    pub goes_on: Option<&'a dyn Fn() -> bool>,
     /// Gets the output as it comes, and `None` when there's nothing new for a moment.
     pub output: &'a mut dyn FnMut(Option<&[u8]>),
-    /// Hears now and then how much processor time all of it has used until then. Not on macOS, because
-    /// nobody knows there what belongs to a program.
-    pub used: &'a dyn Fn(Duration),
+    /// Hears now and then how much all of it has done until then, and which [servers](Server) may be at work
+    /// for it. On macOS, whatever has left the process group of the program is missing.
+    pub effort: &'a dyn Fn(Effort, &[&'static str]),
     /// See [`Finished::programs`].
     #[cfg_attr(unix, expect(dead_code, reason = "nobody tells who they are"))]
     pub interests: Option<Interests>,
@@ -77,6 +89,23 @@ pub struct Watch<'a> {
     pub talk: Option<Talk<'a>>,
     /// Whether the [servers of build tools](known) stay when it's over. `None` if nothing of it may.
     pub stays: Option<Stays<'a>>,
+}
+
+/// How much a program has done so far, together with everything that it has started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Effort {
+    /// Processor time.
+    pub time: Duration,
+    /// How many bytes it has read and written. A quiet download needs hardly any time, so this is all that
+    /// tells it from a program that hangs.
+    pub bytes: u64,
+}
+
+impl AddAssign for Effort {
+    fn add_assign(&mut self, more: Self) {
+        self.time += more.time;
+        self.bytes += more.bytes;
+    }
 }
 
 /// See [`Watch::stays`].
@@ -276,13 +305,13 @@ impl Limit {
     }
 }
 
-/// When to measure a program's processor time next: for the first time soon after its start, and later
-/// once a minute.
-#[cfg(any(windows, target_os = "linux"))]
+/// How long it takes at most until somebody measures the [effort](Effort) of a program again.
+pub const LONGEST_STEP: Duration = Duration::from_secs(60);
+
+/// When to measure it next. The first time is soon after the start of the program.
 fn next_measure(begun: Instant, now: Instant) -> Instant {
     const FIRST: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
-    const LATER: Duration = Duration::from_secs(60);
-    now + (now - begun).clamp(FIRST, LATER)
+    now + (now - begun).clamp(FIRST, LONGEST_STEP)
 }
 
 /// What has come of looking after a program.

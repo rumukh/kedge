@@ -46,6 +46,8 @@ pub struct RunArguments {
     pub shell: bool,
     /// The same, and it goes there by itself: a `task` or a `server`.
     pub background: Option<String>,
+    /// Its limit in seconds, if it goes through the shell.
+    pub timeout: Option<u32>,
 }
 
 /// Something can happen while a tool looks at a call. It takes as long as this file exists, and
@@ -104,6 +106,7 @@ impl Run {
             ms,
             lines,
             background,
+            timeout,
             ..
         } = arguments;
         let call = if cfg!(windows) { "& " } else { "" };
@@ -111,6 +114,7 @@ impl Run {
         json!({
             "command": format!("{call}'{probe}' '{id}' {ms} {lines} '{ledger}'"),
             "background": background,
+            "timeout": timeout,
         })
     }
 }

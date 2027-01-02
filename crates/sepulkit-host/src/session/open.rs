@@ -34,10 +34,10 @@ use ahp_types::{
 use sepulkit_core::{
     agent::{
         Action, Event, FailureKind, Input, ModelChoice, NoteReason, Output, Prompt, Refusal, Taken,
-        TurnEnd,
+        TurnEnd, Work,
     },
     id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
-    message::{self, UserMessage},
+    message::{self, Usage, UserMessage},
     model::ReplyEvent,
     time::Timestamp,
     tool::{FindInstructions, Workplace},
@@ -47,7 +47,7 @@ use sepulkit_import::Source;
 use sepulkit_link::{
     attention::Need,
     devices::TakenBackIn,
-    extension::{self, AddFile, AddedFile, Context, Cost, SessionExtra},
+    extension::{self, AddFile, AddedFile, Context, Cost, SessionExtra, UseOfKeeping},
     files,
 };
 use sepulkit_store::{Session, StoreError};
@@ -58,6 +58,7 @@ use super::{
     carry_out::{Accepted, Part, Trouble},
     changes::Changes,
     coming::View,
+    kept,
     run::OpenRun,
     summary::{self, CHAT_TITLE, Marks, chat_summary},
     together,
@@ -177,6 +178,7 @@ struct Gauges {
     context: Option<Context>,
     cost: Option<Cost>,
     cost_of_keeping: Option<Cost>,
+    use_of_keeping: Option<UseOfKeeping>,
     /// The same as `cost`, also if that's nothing. `None` as long as nobody could find out.
     so_far: Option<message::Cost>,
     is_old: bool,
@@ -350,8 +352,9 @@ impl Open {
 
     // The agent.
 
-    /// Passes this to the agent and does what it wants. The events still have to be shown.
-    pub fn give(&mut self, input: Input) -> Result<(Result<Taken, Refusal>, Vec<Event>), Trouble> {
+    /// Passes this to the agent and does what it wants. The events still have to be [shown](Self::show), so this is
+    /// only for the functions below. All others take one of those.
+    fn give(&mut self, input: Input) -> Result<(Result<Taken, Refusal>, Vec<Event>), Trouble> {
         self.let_through();
         let start = Instant::now();
         self.agent
@@ -644,7 +647,7 @@ impl Open {
                 });
             }
             Action::Check(work) => {
-                let place = self.place(work.state.clone());
+                let place = self.place(&work);
                 if place.trusted {
                     self.trusted_calls.insert(work.call);
                 }
@@ -652,7 +655,7 @@ impl Open {
             }
             Action::Run(work) => {
                 let call = work.call;
-                let place = self.place(work.state.clone());
+                let place = self.place(&work);
                 let was_trusted = self.trusted_calls.remove(&call);
                 let scratch = match self.scratch() {
                     // It was about to run when the user took the trust back.
@@ -701,17 +704,18 @@ impl Open {
         }
     }
 
-    fn place(&self, state: Option<serde_json::Value>) -> Workplace {
+    fn place(&self, work: &Work) -> Workplace {
         let shell = self.agent.agent().tool_state("shell");
         Workplace {
             session: self.id,
+            request: work.request,
             folder: self.agent.info().folder.clone(),
             scratch: self.host.store.scratch_path(self.id),
             trusted: self.is_trusted(),
             time_zone: self.marks.zone.clone(),
             work: self.agent.agent().work_of_turn().flatten(),
             trusted_folder: self.host.remembered.trusted_folder(&self.folder),
-            state,
+            state: work.state.clone(),
             shell_folder: shell.and_then(sepulkit_tools::shell_folder),
             temporary: sepulkit_tools::temporary_folder(shell),
         }
@@ -1588,13 +1592,14 @@ impl Open {
             // The agent may only learn it with the next prompt.
             limit: context.limit.min(self.current_model().context_limit()),
         });
-        match self
-            .host
-            .store
-            .read(self.id)
-            .and_then(|reader| reader.cost())
-        {
-            Ok(spent) => {
+        let spent = self.host.store.read(self.id).and_then(|reader| {
+            let spent = reader.cost()?;
+            let is_kept = spent.is_some_and(|spent| spent.kept.is_some());
+            let times = is_kept.then(|| reader.times_kept()).transpose()?;
+            Ok((spent, times.unwrap_or_default()))
+        });
+        match spent {
+            Ok((spent, times)) => {
                 self.gauges.so_far = Some(spent.map_or(together::NOTHING, |spent| spent.all));
                 self.gauges.cost = spent.map(|spent| show::cost(spent.all));
                 let kept = spent.and_then(|spent| spent.kept).map(show::cost);
@@ -1602,6 +1607,11 @@ impl Open {
                     self.host.extensions.costs_grow(self.id);
                 }
                 self.gauges.cost_of_keeping = kept;
+                let (known, chosen) = (&self.host.remembered, self.current_model().model);
+                let saved = |model: Option<&str>, used: &Usage| {
+                    known.saved_by_cache(model.unwrap_or(&chosen), used)
+                };
+                self.gauges.use_of_keeping = kept::use_of(&times, saved);
             }
             Err(error) => {
                 tracing::warn!(session = %self.id, %error, "couldn't find out what a session costs");
@@ -1639,9 +1649,11 @@ impl Open {
             allows_all: self.marks.allow_all.map(|said| said.on),
             for_all_runs: false,
             only_run: self.is_only_for_run(),
+            run_result: self.marks.result_of_run(),
             context: self.gauges.context,
             cost: self.gauges.cost.clone(),
             cost_of_keeping: self.gauges.cost_of_keeping.clone(),
+            use_of_keeping: self.gauges.use_of_keeping.clone(),
             together: self.together(),
             cost_of_new_level: of_new_level.map(show::cost),
             time_zone: self.marks.zone.clone(),

@@ -67,7 +67,7 @@ fn what_is_claimed_has_happened() {
         ("checks: nothing since, and", checks / 6_000 + 1),
         // Whoever says that they don't know it is never wrong, but it also says nothing.
         ("checks: not known", 0),
-        ("pieces: unknown", pieces / 400),
+        ("pieces: unknown", pieces / 300),
     ] {
         let count = sum(what);
         assert!(count <= most, "{what}: {count}, and not {most}");

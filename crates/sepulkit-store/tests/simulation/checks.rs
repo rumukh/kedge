@@ -185,6 +185,8 @@ pub struct Counts {
     pub breaks: usize,
     /// Requests that only kept a conversation in the cache.
     pub kept: usize,
+    /// How often somebody asked something after that.
+    pub came_back: usize,
     /// Those that came while a model was still replying, and while something else took its time.
     pub kept_while_writing: usize,
     pub kept_at_work: usize,
@@ -268,6 +270,7 @@ struct Sent {
 type Whom = (String, Option<String>);
 
 struct Planned {
+    request: RequestId,
     tool: String,
     /// No two calls have the same ones.
     arguments: String,
@@ -296,6 +299,7 @@ impl Counts {
         self.too_large += more.too_large;
         self.breaks += more.breaks;
         self.kept += more.kept;
+        self.came_back += more.came_back;
         self.kept_at_work += more.kept_at_work;
         self.kept_while_waiting += more.kept_while_waiting;
         self.kept_while_writing += more.kept_while_writing;
@@ -625,6 +629,7 @@ impl Checks {
                 assert_eq!(planned.clone().count(), calls.len());
                 for (call, id) in planned.zip(calls) {
                     let planned = Planned {
+                        request: *request,
                         tool: call.name.clone(),
                         arguments: call.arguments.clone(),
                         asked: false,
@@ -1195,6 +1200,7 @@ impl Checks {
     pub fn wants_check(&self, work: &Work) {
         let call = &self.calls[&work.call];
         assert!(!call.started && call.end.is_none());
+        assert_eq!(work.request, call.request);
         assert_eq!(work.state, self.tool_states.get(&work.tool).cloned());
         let others = self.running.values();
         assert!(
@@ -1207,7 +1213,7 @@ impl Checks {
         let call = &self.calls[&work.call];
         assert!(call.started, "it runs before that was saved");
         assert!(!flag(work, "ask") || call.approved, "nobody approved it");
-        assert_eq!(work.tool, call.tool);
+        assert_eq!((&work.tool, work.request), (&call.tool, call.request));
         assert_eq!(work.state, self.tool_states.get(&work.tool).cloned());
         let words = words_of(work);
         assert!(self.executed.insert(work.call), "{words} runs twice");
