@@ -995,7 +995,9 @@ async fn choose_another_folder(app: &mut Driver) {
     app.press("enter");
     app.until_pane("another folder", |pane, cx| {
         let folder = pane.folder(cx);
-        folder.is_some_and(|folder| folder.name() == "moved")
+        let is_moved = folder.is_some_and(|folder| folder.name() == "moved");
+        // That comes a moment after the name, and before it, nothing can be sent.
+        is_moved && !pane.extra(cx).folder_missing
     })
     .await;
     app.until_editor().await;
