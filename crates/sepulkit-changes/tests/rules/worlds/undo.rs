@@ -9,6 +9,7 @@ use sepulkit_changes::{
     undo::undone,
     words,
 };
+use sepulkit_link::changes::Changes;
 
 use super::*;
 use crate::world::undo;
@@ -29,56 +30,64 @@ struct Asked<'a> {
 }
 
 impl<W: World> Random<W> {
-    /// Between two turns, or while one is running. Returns what's wrong with it.
+    /// Somebody takes back something of a turn that's over. Returns what's wrong with it.
     pub fn undo(&mut self, tally: &mut Tally, is_running: bool) -> Vec<String> {
         if self.turns.is_empty() {
             return Vec::new();
         }
         let at = self.dice.below(self.turns.len());
-        let Some((undone, wrong)) = self.do_it(Actor::Undo, Some(at), tally) else {
+        self.undo_by(Actor::Undo, Some(at), is_running, tally)
+    }
+
+    /// The agent does the same, mostly with what it has done in this turn.
+    pub fn undo_itself(&mut self, tally: &mut Tally) -> Vec<String> {
+        // It always hears what it has done until now.
+        self.look_while(0);
+        let is_earlier = !self.turns.is_empty() && self.dice.chance(30);
+        let at = is_earlier.then(|| self.dice.below(self.turns.len()));
+        self.undo_by(Actor::Agent, at, true, tally)
+    }
+
+    fn undo_by(
+        &mut self,
+        who: Actor,
+        at: Option<usize>,
+        is_running: bool,
+        tally: &mut Tally,
+    ) -> Vec<String> {
+        let Some((undone, wrong)) = self.do_it(who, at, tally) else {
             return Vec::new();
         };
         let since = match is_running {
-            true => self.span.begun.turn,
+            true => self.span.last,
             false => *self.turns.last().unwrap().turns.last().unwrap(),
         };
+        let by_agent = who == Actor::Agent;
         let undone = Undone {
             since: Some(since),
             was_running: is_running,
+            by_agent,
             ..undone
         };
-        // Everybody who watches hears of it.
-        let edit = self.as_edit(&undone);
-        self.span.others(vec![edit], Vec::new());
-        self.turns[at].evidence.undone.push(undone);
-        self.wait();
-        wrong
-    }
-
-    /// The agent does the same in its own turn.
-    pub fn undo_itself(&mut self, tally: &mut Tally) -> Vec<String> {
-        self.look_while(0);
-        let Some((undone, wrong)) = self.do_it(Actor::Agent, None, tally) else {
-            return Vec::new();
-        };
-        let (call, edit) = (self.call(), self.as_edit(&undone));
-        self.span.edits(&call, vec![edit.clone()]);
-        self.seen.edits.push(edit);
-        self.wait();
-        wrong
-    }
-
-    fn as_edit(&mut self, done: &Undone) -> Edit {
-        Edit {
-            name: done.name.clone(),
-            begun: done.at,
+        let edit = Edit {
+            name: undone.name.clone(),
+            begun: undone.at,
             ended: self.now(),
             has_worked: true,
-            before: done.before.clone(),
-            after: done.after.clone(),
-            difference: done.difference.clone(),
+            before: undone.before.clone(),
+            after: undone.after.clone(),
+            difference: undone.difference.clone(),
+            by: by_agent.then(|| "A".into()),
             ..Edit::default()
+        };
+        let first = at.map_or(self.span.begun.turn, |at| self.firsts[at]);
+        self.span.has_undone(first, edit, undone.clone());
+        if let Some(at) = at {
+            self.turns[at].evidence.undone.push(undone);
         }
+        self.wait();
+        self.restart();
+        wrong
     }
 
     /// `at` is which one of the turns it's about. Without it, it's the one that's running. Returns what was done, if it was
@@ -97,13 +106,18 @@ impl<W: World> Random<W> {
         let evidence = turns[index].clone();
         let has_own = |pieces: &[Piece]| pieces.iter().any(|piece| piece.who.is_own());
         let own = evidence.files.iter().filter(|(_, pieces)| has_own(pieces));
-        let own: Vec<&Name> = own.map(|(name, _)| name).collect();
-        if own.is_empty() {
+        let own: BTreeSet<&Name> = own.map(|(name, _)| name).collect();
+        // Nothing may be left of it in the turn itself.
+        let out = evidence.undone.iter().map(|it| &it.name);
+        let out = out.filter(|name| undone(&evidence.undone, name).next().is_some());
+        let names: BTreeSet<&Name> = own.iter().copied().chain(out).collect();
+        if names.is_empty() {
             return None;
         }
-        let name = own[self.dice.below(own.len())].clone();
+        let name = names.iter().nth(self.dice.below(names.len()));
+        let name = (*name.unwrap()).clone();
         let again = undone(&evidence.undone, &name).last();
-        let again = again.filter(|_| self.dice.chance(40));
+        let again = again.filter(|_| !own.contains(&name) || self.dice.chance(40));
         let what = match again {
             Some(undone) => What::Undone(undone.id.clone()),
             None if self.dice.chance(50) => What::File,
@@ -137,6 +151,7 @@ impl<W: World> Random<W> {
         });
         let after = self.world.text(&name);
         let does = match again {
+            Some(it) if it.is_within => "put back what the turn has lost",
             Some(_) => "put back",
             None => "undo",
         };
@@ -182,13 +197,7 @@ impl<W: World> Random<W> {
 
     /// What people see of a file, as they would choose from it.
     fn choose_spot(&mut self, evidence: &Evidence, name: &Name) -> Option<Spot> {
-        let around = words::Surroundings {
-            top: "/project",
-            folder: "",
-            output: &|_| None,
-            can_undo: true,
-        };
-        let list = words::list(evidence, &around);
+        let list = list(evidence);
         let file = list.files.iter().find(|file| *file.name == **name)?;
         let spots = file.differences.iter().enumerate().flat_map(|(at, it)| {
             let sections = it.diff.as_deref().and_then(sections).unwrap_or_default();
@@ -288,7 +297,7 @@ impl<W: World> Random<W> {
             wrong.push(format!("it isn't what it was before: {before:?}"));
         }
         let after = self.log.iter().find(|it| {
-            let is_undo = it.who == Actor::Undo && it.name == undone.name;
+            let is_undo = matches!(it.who, Actor::Undo | Actor::Agent) && it.name == undone.name;
             is_undo && it.before == *before && is_it(&undone.after, it.after.as_ref())
         });
         let after = after.and_then(|it| it.after.clone());
@@ -306,6 +315,17 @@ impl<W: World> Random<W> {
     }
 }
 
+/// What people see.
+pub fn list(evidence: &Evidence) -> Changes {
+    let around = words::Surroundings {
+        top: "/project",
+        folder: "",
+        output: &|_| None,
+        can_undo: true,
+    };
+    words::list(evidence, &around)
+}
+
 fn lines(text: &Content) -> BTreeSet<&str> {
     text.iter().flat_map(|text| text.lines()).collect()
 }
@@ -316,7 +336,7 @@ fn order<'a>(text: &'a Content, others: &BTreeSet<&str>) -> Vec<&'a str> {
     all.filter(|line| others.contains(line)).collect()
 }
 
-fn touches(it: &Happened, line: &str) -> bool {
+pub fn touches(it: &Happened, line: &str) -> bool {
     lines(&it.before).contains(line) != lines(&it.after).contains(line)
 }
 

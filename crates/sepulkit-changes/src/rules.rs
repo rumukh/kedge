@@ -10,8 +10,11 @@ use sepulkit_tools::checks::About;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    back::without_sections,
     look::{BLUR, Change, Commit, Look, Looks, Name},
+    net::steps,
     state::{Hash, State, is_same},
+    undo::out,
 };
 
 /// If a file has changed later than this after the look before, and nothing of the agent ran in between, it's likely
@@ -141,6 +144,8 @@ pub struct Seen {
     pub begun: Timestamp,
     /// What was different in the first look from the last one of the turn before.
     pub between: Before,
+    /// What of all this was taken back, or put back again. Each of these is also an edit.
+    pub undone: Vec<Undone>,
 }
 
 /// What follows from that.
@@ -171,7 +176,7 @@ pub struct Evidence {
     /// What was in files when the turn began, if nobody could find that anywhere else.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub texts: BTreeMap<Hash, Box<str>>,
-    /// What somebody has taken back since, or put back again, one after the other.
+    /// What somebody has taken back of it, or put back again, one after the other.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub undone: Vec<Undone>,
 }
@@ -202,6 +207,20 @@ pub struct Undone {
     pub since: Option<PromptId>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub was_running: bool,
+    /// It happened before the turn that it's about was over, or before that one went on. So what the turn says about the
+    /// file has it already, and its parts don't say anything any more.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_within: bool,
+    /// The agent has done it itself.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub by_agent: bool,
+}
+
+impl Undone {
+    /// The agent has tried something in its turn and has taken it back. So nobody else has to hear of it.
+    pub fn is_detour(&self) -> bool {
+        self.is_within && self.by_agent
+    }
 }
 
 /// A part of one of the differences that people see of a file.
@@ -309,6 +328,9 @@ pub enum Who {
     Between,
     /// Somebody has taken back what an agent had done, or has put it back again.
     Undone,
+    /// What was done here was taken back later, or this is where that has happened. Only for [`together`], if it can't be
+    /// left out.
+    Nobody,
     /// Nobody knows, or only a newer version does.
     Unknown,
 }
@@ -337,6 +359,7 @@ mod saved {
         OtherAfter,
         Between,
         Undone,
+        Nobody,
         #[serde(other)]
         Unknown,
     }
@@ -354,6 +377,7 @@ mod saved {
                 Kind::OtherAfter => Self::OtherAfter(name),
                 Kind::Between => Self::Between,
                 Kind::Undone => Self::Undone,
+                Kind::Nobody => Self::Nobody,
                 Kind::Unknown => Self::Unknown,
             }
         }
@@ -549,6 +573,7 @@ pub fn evidence(seen: &Seen) -> Evidence {
         gaps,
         between,
         commit: seen.looks.first().and_then(|look| look.commit.clone()),
+        undone: seen.undone.clone(),
         ..Evidence::default()
     }
 }
@@ -572,10 +597,153 @@ pub struct Known {
 
 /// The same for several turns, one after the other.
 pub fn together(turns: Vec<Known>) -> Evidence {
+    let late = turns.iter().flat_map(|it| &it.evidence.undone);
+    let late = late.filter(|it| !it.is_within).map(|it| it.name.clone());
+    let late: BTreeSet<Name> = late.collect();
+    let left = (!late.is_empty()).then(|| without_undone(&turns, &late));
+    let mut all = one_after_the_other(turns, true);
+    // If somebody else was at a file in between, nobody can say what its differences come to. Then those that were taken
+    // back would count twice.
+    let is_shared = |name: &&Name| {
+        (all.files.get(*name)).is_some_and(|it| it.iter().any(|it| !it.who.is_own()))
+    };
+    let shared: Vec<&Name> = late.iter().filter(is_shared).collect();
+    if let Some(left) = left.filter(|_| !shared.is_empty()) {
+        let mut left = one_after_the_other(left, false).files;
+        for name in shared {
+            match left.remove(name) {
+                Some(pieces) => drop(all.files.insert(name.clone(), pieces)),
+                None => drop(all.files.remove(name)),
+            }
+        }
+    }
+    all
+}
+
+/// The same turns, but their differences don't have any more what was taken back after them. This is only about these
+/// files.
+fn without_undone(turns: &[Known], names: &BTreeSet<Name>) -> Vec<Known> {
+    // What was taken back of the turns until then.
+    let mut late: Vec<&Undone> = Vec::new();
+    let left = turns.iter().map(|turn| {
+        let evidence = &turn.evidence;
+        let mut files: BTreeMap<Name, Vec<Piece>> = BTreeMap::new();
+        for name in names {
+            let Some(pieces) = evidence.files.get(name) else {
+                continue;
+            };
+            let mut pieces = left_of(pieces, out(evidence, name).as_ref());
+            // If that was while this one ran, it's among its pieces.
+            let is_undone = |it: &Difference| {
+                let mut late = late.iter().filter(|undone| undone.name == *name);
+                late.any(|undone| undone.difference.as_ref() == Some(it))
+            };
+            for piece in &mut pieces {
+                let before = piece.differences.len();
+                piece.differences.retain(|it| !is_undone(it));
+                if piece.differences.is_empty() && before > 0 {
+                    piece.who = Who::Nobody;
+                }
+            }
+            files.insert(name.clone(), pieces);
+        }
+        let undone = evidence.undone.iter().filter(|it| names.contains(&it.name));
+        let (within, after): (Vec<&Undone>, Vec<&Undone>) = undone.partition(|it| it.is_within);
+        // The turn itself doesn't have that, so it's something new if somebody has put it back later.
+        let is_new = |it: &&Undone| {
+            let mut within = within.iter();
+            within.any(|within| it.puts_back.as_ref() == Some(&within.id))
+        };
+        late.extend(after.iter().copied().filter(|it| !is_new(it)));
+        let undone = after.into_iter().map(|it| Undone {
+            difference: it.difference.clone().filter(|_| is_new(&it)),
+            ..it.clone()
+        });
+        let between = evidence.between.as_ref().map(|all| {
+            let all = all.iter().filter(|(name, _)| names.contains(*name));
+            all.map(|(name, it)| (name.clone(), it.clone())).collect()
+        });
+        Known {
+            turns: turn.turns.clone(),
+            evidence: Evidence {
+                files,
+                between,
+                blind: evidence.blind,
+                undone: undone.collect(),
+                ..Evidence::default()
+            },
+        }
+    });
+    left.collect()
+}
+
+/// What has happened to a file, without these parts of what the agent has done. `None` stands for all of them.
+fn left_of(pieces: &[Piece], out: Option<&BTreeSet<&Spot>>) -> Vec<Piece> {
+    let (mut left, mut at, mut shown) = (Vec::new(), 0, 0);
+    let steps = steps(pieces);
+    let mut steps = steps.iter().peekable();
+    while let Some(first) = pieces.get(at) {
+        let (mut end, mut differences) = (at + 1, Vec::new());
+        while let Some(step) = steps.next_if(|it| it.pieces.start == at) {
+            end = step.pieces.end;
+            let text = step.difference.text.as_deref();
+            let here = out
+                .into_iter()
+                .flatten()
+                .filter(|it| text.is_some() && it.difference == shown);
+            let heads: BTreeSet<&str> = here.map(|it| &*it.head).collect();
+            shown += usize::from(text.is_some());
+            let rest = match text {
+                _ if out.is_none() => None,
+                Some(text) if !heads.is_empty() => {
+                    let rest = without_sections(text, &heads);
+                    rest.map(|(text, [added, removed])| Difference {
+                        added,
+                        removed,
+                        text: Some(text.into()),
+                    })
+                }
+                _ => Some(step.difference.clone().into_owned()),
+            };
+            differences.extend(rest);
+        }
+        let has_parts = first.who.is_own() && !(out.is_some() && first.differences.is_empty());
+        let is_gone = differences.is_empty();
+        for (index, piece) in pieces[at..end].iter().enumerate() {
+            left.push(match has_parts {
+                true if is_gone => Piece {
+                    who: Who::Nobody,
+                    differences: Vec::new(),
+                    ..piece.clone()
+                },
+                // For people, all of these are one difference.
+                true if index > 0 => Piece {
+                    differences: vec![Difference {
+                        text: Some("".into()),
+                        ..Difference::default()
+                    }],
+                    ..piece.clone()
+                },
+                true => Piece {
+                    differences: std::mem::take(&mut differences),
+                    ..piece.clone()
+                },
+                false => piece.clone(),
+            });
+        }
+        at = end;
+    }
+    left
+}
+
+/// Everything that has happened in these turns and between them. `counts_undone`: what was taken back belongs to the
+/// agent's work, as if it had done less. Otherwise, that's only so if it has a difference.
+fn one_after_the_other(turns: Vec<Known>, counts_undone: bool) -> Evidence {
     // What somebody has taken back after each of them. If that was during another one, that one has seen it.
     let mut undone: Vec<BTreeMap<Name, Vec<Undone>>> = vec![BTreeMap::new(); turns.len()];
     let mut during: Vec<Undone> = Vec::new();
-    let mut each: Vec<&Undone> = turns.iter().flat_map(|it| &it.evidence.undone).collect();
+    let each = turns.iter().flat_map(|it| &it.evidence.undone);
+    let mut each: Vec<&Undone> = each.filter(|it| !it.is_within).collect();
     each.sort_by_key(|it| it.at);
     for it in each {
         let after = it.since.filter(|_| !it.was_running);
@@ -591,13 +759,16 @@ pub fn together(turns: Vec<Known>) -> Evidence {
     let mut turns: Vec<Evidence> = turns.into_iter().map(|it| it.evidence).collect();
     for piece in turns.iter_mut().flat_map(|it| &mut it.files) {
         let (name, pieces) = piece;
-        let here: Vec<&Undone> = during.iter().filter(|it| it.name == *name).collect();
+        let here = during.iter().filter(|it| it.name == *name);
+        let here = here.filter(|it| counts_undone || it.difference.is_some());
+        let here: Vec<&Undone> = here.collect();
         for piece in pieces.iter_mut().filter(|it| it.who == Who::Undone) {
             if leads_through(piece, &here) {
                 piece.who = Who::Edit;
             }
         }
     }
+    let with_undone = |between, undone| with_undone(between, undone, counts_undone);
 
     let blind = turns.iter().filter(|turn| turn.blind.is_some()).count();
     let mut all = Evidence {
@@ -665,7 +836,10 @@ pub fn together(turns: Vec<Known>) -> Evidence {
     }
     all.files = std::mem::take(&mut all.files)
         .into_iter()
-        .filter(|(_, pieces)| pieces.iter().any(|piece| piece.who != Who::Between))
+        .filter(|(_, pieces)| {
+            let is_other = |piece: &Piece| !matches!(piece.who, Who::Between | Who::Nobody);
+            pieces.iter().any(is_other)
+        })
         .map(|(name, pieces)| (name, joined(pieces)))
         .filter(|(_, pieces)| match (pieces.first(), pieces.last()) {
             (Some(first), Some(last)) => !is_same(&first.before, &last.after),
@@ -707,16 +881,23 @@ fn unseen(before: &State, after: &State) -> Option<Piece> {
     })
 }
 
-/// What has happened between two turns, or after the last one. What somebody has taken back then belongs to the agent's
-/// work, as if it had done less.
-fn with_undone(between: Before, undone: BTreeMap<Name, Vec<Undone>>) -> BTreeMap<Name, Vec<Piece>> {
+/// What has happened between two turns, or after the last one.
+fn with_undone(
+    between: Before,
+    undone: BTreeMap<Name, Vec<Undone>>,
+    counts_undone: bool,
+) -> BTreeMap<Name, Vec<Piece>> {
     let knows_all = between.is_some();
     let mut between = between.unwrap_or_default();
     let mut all: BTreeMap<Name, Vec<Piece>> = BTreeMap::new();
-    for (name, undone) in undone {
+    for (name, mut undone) in undone {
         let known = between.remove(&name);
-        if knows_all && known.is_none() {
-            // Nobody had looked before the next turn did something, so it's in there, together with that.
+        // If nobody had looked before the next turn did something, it's in there, together with that.
+        if let Some(last) = &known {
+            let mut all = undone.iter();
+            let unseen = all.position(|it| is_same(&it.before, &last.after));
+            undone.truncate(unseen.unwrap_or(undone.len()));
+        } else if knows_all {
             continue;
         }
         let mut now = match &known {
@@ -728,7 +909,10 @@ fn with_undone(between: Before, undone: BTreeMap<Name, Vec<Undone>>) -> BTreeMap
             pieces.extend(unseen(&now, &it.before));
             now.clone_from(&it.after);
             pieces.push(Piece {
-                who: Who::Edit,
+                who: match counts_undone || it.difference.is_some() {
+                    true => Who::Edit,
+                    false => Who::Nobody,
+                },
                 before: it.before,
                 after: it.after,
                 at: Some(it.at),
@@ -1120,17 +1304,33 @@ fn is_in(name: &str, folder: &str) -> bool {
     folder.is_empty() || rest.is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// The same without what lies between two changes by the same one, and without what has changed nothing.
+/// The same without what lies between two changes by the same one, and without what has changed nothing. That's also so for
+/// several steps of the agent if the file is as it was before them again.
 fn joined(all: Vec<Piece>) -> Vec<Piece> {
     let mut joined: Vec<Piece> = Vec::new();
     for piece in all {
+        // What somebody can compare has to stay apart from everything else. Otherwise, a step would be missing.
+        let is_next = |last: &Piece| {
+            last.who == piece.who
+                && is_same(&last.after, &piece.before)
+                && last.differences.is_empty() == piece.differences.is_empty()
+        };
         match joined.last_mut() {
-            Some(last) if last.who == piece.who && is_same(&last.after, &piece.before) => {
+            Some(last) if is_next(last) => {
                 last.after = piece.after;
                 last.at = piece.at;
                 last.differences.extend(piece.differences);
             }
             _ => joined.push(piece),
+        }
+        let Some(end) = joined.last().map(|last| last.after.clone()) else {
+            continue;
+        };
+        let own = joined.iter().rev().take_while(|it| it.who.is_own());
+        let own = own.count();
+        let mut own = joined.len() - own..joined.len();
+        if let Some(begun) = own.find(|at| is_same(&joined[*at].before, &end)) {
+            joined.truncate(begun);
         }
     }
     joined.retain(|piece| !is_same(&piece.before, &piece.after));

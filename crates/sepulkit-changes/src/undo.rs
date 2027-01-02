@@ -112,6 +112,23 @@ pub fn undone<'a>(all: &'a [Undone], name: &str) -> impl Iterator<Item = &'a Und
     all_of_it.filter(move |it| it.puts_back.is_none() && !is_back(&it.id))
 }
 
+/// The parts of what the turn says about a file that are taken back at the moment. `None` if it's all of it, and nobody
+/// can compare it.
+pub fn out<'a>(evidence: &'a Evidence, name: &str) -> Option<BTreeSet<&'a Spot>> {
+    let mut out = BTreeSet::new();
+    for it in undone(&evidence.undone, name).filter(|it| !it.is_within) {
+        if it.spots.is_empty() {
+            return None;
+        }
+        out.extend(&it.spots);
+    }
+    Some(out)
+}
+
+fn has_own(pieces: &[Piece]) -> bool {
+    pieces.iter().any(|it| it.who.is_own())
+}
+
 /// How much of what the agent has done in a file is taken back at the moment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Back {
@@ -121,17 +138,18 @@ pub enum Back {
 }
 
 pub fn back(evidence: &Evidence, name: &str) -> Back {
-    let mut out = BTreeSet::new();
-    for it in undone(&evidence.undone, name) {
-        if it.spots.is_empty() {
-            return Back::Everything;
-        }
-        out.extend(&it.spots);
-    }
-    if out.is_empty() {
-        return Back::Nothing;
-    }
+    let Some(out) = out(evidence, name) else {
+        return Back::Everything;
+    };
     let pieces = evidence.files.get(name).map_or(&[][..], Vec::as_slice);
+    if out.is_empty() {
+        let is_it = |it: &Undone| !it.is_detour();
+        return match undone(&evidence.undone, name).any(is_it) {
+            true if has_own(pieces) => Back::Some,
+            true => Back::Everything,
+            false => Back::Nothing,
+        };
+    }
     let all = seen(pieces);
     let own = all.iter().enumerate().filter(|(_, it)| it.is_own(pieces));
     let mut own = own.flat_map(|(at, it)| parts(at, it));
@@ -174,14 +192,12 @@ pub fn decide(
             false => Err(No::Done),
         };
     }
-    let pieces = evidence.files.get(name).ok_or(No::NotOwn)?;
-    let mut out = BTreeSet::new();
-    for it in undone(&evidence.undone, name) {
-        if it.spots.is_empty() {
-            return Err(No::Done);
-        }
-        out.extend(&it.spots);
+    let pieces = evidence.files.get(name).map_or(&[][..], Vec::as_slice);
+    if !has_own(pieces) {
+        let was_undone = undone(&evidence.undone, name).next().is_some();
+        return Err(if was_undone { No::Done } else { No::NotOwn });
     }
+    let out = out(evidence, name).ok_or(No::Done)?;
     plan(pieces, what, &out, is_sure, now, contents)
 }
 
@@ -242,10 +258,8 @@ fn plan(
         What::Undone(_) => return Err(No::NotThere),
     };
     let is_whole = matches!(what, What::File);
-    match is_whole {
-        true if !pieces.iter().any(|it| it.who.is_own()) => return Err(No::NotOwn),
-        false if wanted.is_empty() => return Err(No::NotThere),
-        _ => {}
+    if !is_whole && wanted.is_empty() {
+        return Err(No::NotThere);
     }
     let all_wanted = wanted.len();
     wanted.retain(|it| !out.contains(&it.spot));
