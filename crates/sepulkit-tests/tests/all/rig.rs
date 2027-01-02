@@ -34,7 +34,7 @@ use sepulkit_host::Programs;
 use sepulkit_link::{
     AGENT_MARK, SESSION_MARK, ZONE_MARK,
     client::{Client, Event, Failure, Options, Patience, Target},
-    extension::{self, Dispatched, SessionExtra},
+    extension::{self, Dispatched, NoteExtra, SessionExtra},
     mirror::Mirror,
     pipe,
     place::{DATA, PROGRAMS, Place},
@@ -1111,6 +1111,39 @@ pub fn calls(parts: &[ResponsePart]) -> impl Iterator<Item = &ToolCallState> {
 }
 
 /// Everything the model has said in a turn.
+/// When a turn ends, the host may still be looking at the files. What it finds out takes the place of the note about
+/// that, but clients that were there only see it when they open the session again. So here, `turn` gets those notes back.
+/// There can be several, because a turn can go on after a failure.
+pub fn with_old_notes(turn: &Turn, seen: &Turn) -> Turn {
+    let mut turn = turn.clone();
+    for (now, seen) in turn.response_parts.iter_mut().zip(&seen.response_parts) {
+        if is_looking(seen) == Some(true) && is_looking(now).is_some() {
+            now.clone_from(seen);
+        }
+    }
+    turn
+}
+
+/// `None` if this isn't about what has changed.
+fn is_looking(part: &ResponsePart) -> Option<bool> {
+    let ResponsePart::SystemNotification(note) = part else {
+        return None;
+    };
+    match extension::from_meta(note.meta.as_ref())? {
+        NoteExtra::Changes(summary) => Some(summary.is_looking),
+        _ => None,
+    }
+}
+
+/// The same for a whole chat.
+pub fn chat_with_old_notes(chat: &ChatState, seen: &ChatState) -> ChatState {
+    let mut chat = chat.clone();
+    for (now, seen) in chat.turns.iter_mut().zip(&seen.turns) {
+        *now = with_old_notes(now, seen);
+    }
+    chat
+}
+
 pub fn text(turn: &Turn) -> String {
     let texts = turn.response_parts.iter().filter_map(|part| match part {
         ResponsePart::Markdown(part) => Some(part.content.as_str()),
