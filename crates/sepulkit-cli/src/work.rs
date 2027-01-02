@@ -23,8 +23,8 @@ use sepulkit_link::{
     extension::{
         self, CONTEXT_TIER, Chain, DEFAULT_CONTEXT, FromAgent, GIVE_WORK, GiveWork, HOST,
         ImportClient, ImportExtra, ImportReport, ImportSessions, InBackground, LONG_CONTEXT,
-        MessageExtra, ModelExtra, MoveSession, SessionExtra, SignIn, StartSignIn, Starter,
-        StillTrusted, THINKING_LEVEL, TrustFolder, UseModel, select_model, with_context,
+        MessageExtra, ModelExtra, ModelSource, MoveSession, SessionExtra, SignIn, StartSignIn,
+        Starter, StillTrusted, THINKING_LEVEL, TrustFolder, UseModel, select_model, with_context,
     },
     files,
     mirror::Mirror,
@@ -1043,20 +1043,47 @@ pub async fn wait_for_models(link: &mut Link, screen: &mut dyn Screen) -> Result
 /// How people call the two values of [`CONTEXT_TIER`].
 const CONTEXTS: [(&str, &str); 2] = [("normal", DEFAULT_CONTEXT), ("long", LONG_CONTEXT)];
 
-/// Finds a model by its name or a unique part of it. What comes after a colon is how hard it thinks,
-/// or how long the conversation may get.
-pub fn read_model(link: &Link, text: &str) -> Result<ModelSelection> {
-    let models = link.models();
-    let find = |name: &str| {
-        let lower = name.to_lowercase();
-        let exact = models.iter().find(|it| it.id == name);
-        let similar = |it: &&SessionModelInfo| {
-            it.id.to_lowercase().contains(&lower) || it.name.to_lowercase().contains(&lower)
-        };
-        let mut found = models.iter().filter(similar);
-        let only = found.next().filter(|_| found.next().is_none());
-        exact.or(only)
+/// Finds a model by its name or a unique part of it. In front of that, there can be the source that it's from,
+/// such as `anthropic/opus`. Without one, it's a model of Copilot if that has one with this name. So whoever adds
+/// another source still gets the same models as before.
+fn find_model<'a>(
+    models: &'a [SessionModelInfo],
+    sources: &[ModelSource],
+    name: &str,
+) -> Option<&'a SessionModelInfo> {
+    let exact = models.iter().find(|it| it.id == name);
+    if exact.is_some() {
+        return exact;
+    }
+    // Copilot isn't among them.
+    let split = |name: &str| {
+        let (source, rest) = name.split_once('/')?;
+        let source = sources.iter().position(|it| it.id == source)?;
+        Some((source, rest.to_lowercase()))
     };
+    let (source, part) = match split(name) {
+        Some((source, part)) => (Some(source), part),
+        None => (None, name.to_lowercase()),
+    };
+    let only = |is_from: &dyn Fn(Option<usize>) -> bool| {
+        let mut found = models.iter().filter(|it| {
+            let from = split(&it.id);
+            let id = from
+                .as_ref()
+                .map_or(it.id.to_lowercase(), |(_, rest)| rest.clone());
+            is_from(from.map(|(source, _)| source))
+                && (id.contains(&part) || it.name.to_lowercase().contains(&part))
+        });
+        found.next().filter(|_| found.next().is_none())
+    };
+    let found = only(&|from| from == source);
+    found.or_else(|| only(&|_| source.is_none()))
+}
+
+/// Finds the model with this name, see [`find_model`]. What comes after a colon is how hard it thinks, or how long
+/// the conversation may get.
+pub fn read_model(link: &Link, text: &str) -> Result<ModelSelection> {
+    let find = |name: &str| find_model(link.models(), &link.host().sources, name);
     let (mut name, mut level, mut context) = (text, None, None);
     loop {
         if let Some(model) = find(name) {
@@ -1310,7 +1337,13 @@ pub async fn sign_out(link: &mut Link) -> Result<String> {
 }
 
 pub fn describe_sign_in(link: &Link) -> String {
-    match &link.host().sign_in {
+    let host = link.host();
+    let others: Vec<_> = host.sources.iter().map(|it| it.name.as_str()).collect();
+    match &host.sign_in {
+        SignIn::Unknown | SignIn::SignedOut { problem: None } if !others.is_empty() => {
+            let others = others.join(" and ");
+            format!("You work with models from {others}, and you aren't signed in to GitHub.")
+        }
         SignIn::Unknown => "The host is still finding out whether you're signed in.".into(),
         SignIn::SignedOut { problem: None } => {
             let program = link.program();
@@ -1419,6 +1452,49 @@ mod tests {
         let id = id_of("Alpha").to_string();
         assert_eq!(fitting(&list, &id)[0].title, "1");
         assert_eq!([find("alpha"), find("ALPHA")], [1, 2]);
+    }
+
+    #[test]
+    fn another_source_changes_no_names() {
+        let model = |id: &str| -> SessionModelInfo {
+            let model = json!({ "id": id, "provider": "sepulkit", "name": id.to_uppercase() });
+            serde_json::from_value(model).unwrap()
+        };
+        let source = |id: &str| ModelSource {
+            id: id.into(),
+            name: id.into(),
+            problem: None,
+        };
+        let sources = [source("one"), source("two")];
+        let own = ["claude-opus", "gpt", "gpt-luna"].map(model);
+        let others = [
+            "one/claude-opus",
+            "one/claude-haiku",
+            "two/claude-haiku",
+            "two/meta/llama",
+        ];
+        let others = others.map(model);
+        let all = [&own[..], &others].concat();
+        let find = |models: &[SessionModelInfo], name: &str| {
+            let found = find_model(models, &sources, name);
+            found.map_or("none or several".into(), |it| it.id.clone())
+        };
+        for (name, alone, with_others) in [
+            ("claude-opus", "claude-opus", "claude-opus"),
+            ("OPUS", "claude-opus", "claude-opus"),
+            ("gpt", "gpt", "gpt"),
+            ("GP", "none or several", "none or several"),
+            ("one/opus", "none or several", "one/claude-opus"),
+            ("two/haiku", "none or several", "two/claude-haiku"),
+            // Nobody else has that one.
+            ("llama", "none or several", "two/meta/llama"),
+            ("haiku", "none or several", "none or several"),
+            ("one/gpt", "none or several", "none or several"),
+        ] {
+            assert_eq!(find(&own, name), alone, "{name}");
+            assert_eq!(find(&all, name), with_others, "{name}");
+        }
+        assert_eq!(find(&others, "opus"), "one/claude-opus", "without Copilot");
     }
 
     #[test]

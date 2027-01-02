@@ -50,7 +50,9 @@ use sepulkit_tests::{
     BLOCKS, CLIENT_LOGS, CLOCK, COPILOT, Flavour, PROOF,
     hosts::{self, Hosts},
     ledger,
-    script::{CACHE_PRICES, COUNTS, CRASH, FEWER, LATE, Request, SHORT_CACHE},
+    script::{
+        ASKED_GITHUB, CACHE_PRICES, COUNTS, CRASH, FEWER, LATE, OTHER_FAILS, Request, SHORT_CACHE,
+    },
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -84,7 +86,8 @@ const BUILD_SERVER: &str = if cfg!(windows) {
 };
 
 /// What the tests and their own programs put into Sepulkit's folder.
-const OF_TESTS: [&str; 15] = [
+const OF_TESTS: [&str; 17] = [
+    ASKED_GITHUB,
     BLOCKS,
     BUILD_SERVER,
     CACHE_PRICES,
@@ -93,6 +96,7 @@ const OF_TESTS: [&str; 15] = [
     CRASH,
     FEWER,
     LATE,
+    OTHER_FAILS,
     SHORT_CACHE,
     hosts::NUMBERS,
     "alive",

@@ -9,9 +9,9 @@ use ahp_types::{
 };
 use sepulkit_core::id::ExecutionId;
 use sepulkit_link::extension::{
-    self, FindCalls, FindPrompts, FoundCall, FoundCalls, FoundPrompts, ListExtra, SessionExtra,
+    self, FindCalls, FindPrompts, FoundCall, FoundCalls, FoundPrompts, ListExtra,
 };
-use sepulkit_store::{Listed, SessionInfo};
+use sepulkit_store::Listed;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -23,7 +23,7 @@ use crate::{
     names,
     rpc::Fault,
     said,
-    session::summary::{self, Marks},
+    session::summary,
 };
 
 /// So many calls fit into one answer.
@@ -46,8 +46,7 @@ pub fn list(host: &Host, params: &ListSessionsParams) -> Result<Answer, Fault> {
     let items = listed.iter().map(|listed| {
         found.remove(&listed.info.id);
         let open = open.get(&listed.info.id).cloned();
-        let add = |marks: &Marks, extra: &mut SessionExtra| host.show_allow_all_in(marks, extra);
-        open.unwrap_or_else(|| summary::listed_with(listed, add))
+        open.unwrap_or_else(|| summary::listed_in(host, listed))
     });
     let mut items: Vec<SessionSummary> = items.collect();
     items.extend(found.into_values());
@@ -73,15 +72,9 @@ pub fn list(host: &Host, params: &ListSessionsParams) -> Result<Answer, Fault> {
     Ok(Answer { list, meta })
 }
 
-/// Tells clients about a session that's closed. Something else may count there, because it goes by the runs of an
-/// automation.
-pub fn tell_allowed(host: &Host, info: SessionInfo) {
-    let listed = Listed {
-        info,
-        damaged: None,
-    };
-    let add = |marks: &Marks, extra: &mut SessionExtra| host.show_allow_all_in(marks, extra);
-    let summary = summary::listed_with(&listed, add);
+/// Tells clients about a session that's closed, if something has changed that [isn't in the store](Host::show_rest).
+pub fn tell_closed(host: &Host, listed: &Listed) {
+    let summary = summary::listed_in(host, listed);
     let params = SessionSummaryChangedParams {
         channel: ROOT_RESOURCE_URI.into(),
         session: summary.resource,

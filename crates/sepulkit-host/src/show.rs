@@ -431,6 +431,7 @@ pub fn cost(cost: Cost) -> extension::Cost {
         unit: match cost.unit {
             CostUnit::CopilotAiCredit => "copilot_ai_credit".into(),
         },
+        in_dollars: cost.in_dollars,
         is_estimate: cost.is_estimate,
     }
 }

@@ -181,9 +181,10 @@ pub fn is_signed_in() -> bool {
 }
 
 /// An account that signs in after a moment, like a user who's quick.
-#[derive(Default)]
 pub struct FakeAccount {
     is_busy: AtomicBool,
+    /// See [`script::asks_github`].
+    log: PathBuf,
 }
 
 /// Like the real one, it can only do one thing at a time.
@@ -205,6 +206,13 @@ impl Drop for Busy<'_> {
 }
 
 impl FakeAccount {
+    pub fn new(log: PathBuf) -> Self {
+        Self {
+            is_busy: AtomicBool::new(false),
+            log,
+        }
+    }
+
     fn own() -> SignedIn {
         SignedIn {
             account: Some("octocat".into()),
@@ -216,6 +224,7 @@ impl FakeAccount {
 #[async_trait]
 impl Account for FakeAccount {
     async fn find(&self) -> Result<Option<SignedIn>, String> {
+        script::asks_github(&self.log, "account");
         if IS_SIGNED_IN.load(Ordering::Relaxed) {
             return Ok(Some(Self::own()));
         }
