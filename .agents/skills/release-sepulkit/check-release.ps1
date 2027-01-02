@@ -7,8 +7,9 @@ and does Windows Defender find nothing in it? It changes nothing.
 param([Parameter(Mandatory)][string]$Tag)
 $ErrorActionPreference = 'Stop'
 $repository = 'rumukh/sepulkit'
-# The fingerprint of the key that signs the app. Phones refuse an update with another one.
-$key = '37b3ef710b9f67927a07f3a1c87e738ccaa09cb8ed441a9238248ea19089891b'
+# Of the certificate that the app for phones is signed with. Everybody can read it in there, and phones refuse an update
+# with another one.
+$fingerprint = '37b3ef710b9f67927a07f3a1c87e738ccaa09cb8ed441a9238248ea19089891b'
 $wrong = 0
 
 function Check([bool]$isFine, [string]$text) {
@@ -40,7 +41,7 @@ try {
     $java = 'C:\Program Files\Android\Android Studio\jbr\bin\java.exe'
     if ($signer -and (Test-Path $java)) {
         $signed = & $java -jar $signer.FullName verify --print-certs (Join-Path $folder 'sepulkit-android.apk') 2>&1 | Out-String
-        Check ($signed -match $key) 'the app has the right key'
+        Check ($signed -match $fingerprint) 'the app has the right key'
     } else {
         "  ?     Without Android Studio, nobody can look at the key of the app here."
     }
