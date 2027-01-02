@@ -16,8 +16,8 @@ use crate::{
     cli,
     pair::free_port,
     rig::{
-        Follower, Proxy, Rig, Talk, calls, end_of, eventually, in_time, is_complete, text,
-        turn_started,
+        Follower, Proxy, Rig, Talk, calls, chat_with_old_notes, end_of, eventually, in_time,
+        is_complete, text, turn_started,
     },
 };
 
@@ -45,10 +45,11 @@ async fn some_text(client: &mut Follower, talk: &Talk, more_than: usize) {
 async fn assert_up_to_date(rig: &Rig, client: &mut Follower, talk: &Talk) {
     let mut fresh = rig.client().await;
     fresh.open(talk, None).await;
-    let expected = json!(fresh.chat(talk));
+    let new = fresh.chat(talk).clone();
     client
         .until("the same chat as in a new client", |it| {
-            (json!(it.chat(talk)) == expected).then_some(())
+            let seen = it.chat(talk);
+            (json!(seen) == json!(chat_with_old_notes(&new, seen))).then_some(())
         })
         .await;
     let expected = json!(fresh.session(talk));

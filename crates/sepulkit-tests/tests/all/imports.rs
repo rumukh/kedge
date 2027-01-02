@@ -1,5 +1,7 @@
 //! Sessions of GitHub Copilot, from a made-up folder of its own programs.
 
+mod starters;
+
 use std::{
     collections::HashSet,
     fs,
@@ -31,7 +33,7 @@ use tokio::time::timeout;
 use crate::{
     cli,
     copilot::{Copilot, Log, drawn, published},
-    rig::{Follower, Proxy, Rig, Talk, calls, eventually, text},
+    rig::{Follower, Proxy, Rig, Talk, calls, chat_with_old_notes, eventually, text},
 };
 
 /// The setting. If it's off, a session is only imported when somebody opens it.
@@ -144,19 +146,20 @@ impl Follower {
             session
         }
         /// The newest turns, and everything else.
-        fn chat(it: &Follower, talk: &Talk) -> Value {
+        fn chat(it: &Follower, talk: &Talk) -> ChatState {
             let mut chat = it.chat(talk).clone();
             let old = chat.turns.len() - 1;
             chat.turns.drain(..old);
             chat.turns_next_cursor = None;
-            json!(chat)
+            chat
         }
         let mut late = rig.client().await;
         late.open(talk, Some(1)).await;
+        let expected = |it: &Self| chat_with_old_notes(&chat(&late, talk), &chat(it, talk));
         let start = Instant::now();
-        while chat(self, talk) != chat(&late, talk) || session(self, talk) != session(&late, talk) {
+        while chat(self, talk) != expected(self) || session(self, talk) != session(&late, talk) {
             if start.elapsed() > Duration::from_secs(20) {
-                assert_eq!(chat(self, talk), chat(&late, talk));
+                assert_eq!(chat(self, talk), expected(self));
                 assert_eq!(session(self, talk), session(&late, talk));
             }
             let _ = timeout(Duration::from_millis(100), self.next()).await;

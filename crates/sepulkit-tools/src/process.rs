@@ -27,7 +27,7 @@ pub use variables::Variables;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-use windows::{Bell, Parts};
+use windows::{Bell, Parts, origin};
 #[cfg(windows)]
 pub use windows::{Left, LeftParts, MARK, Overview, Places, Progress, Running, no_error_dialogs};
 #[cfg(all(windows, test))]
@@ -36,7 +36,7 @@ pub use windows::{is_from_store, settle, stuck};
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-use unix::{Bell, Parts};
+use unix::{Bell, Parts, origin};
 #[cfg(unix)]
 pub use unix::{Left, LeftParts, Overview, Running, no_error_dialogs};
 
@@ -439,8 +439,64 @@ const MOST_NOTES: usize = 16 << 20;
 /// there is. Something that couldn't be ended could go on writing forever.
 const LAST_OUTPUT: usize = 4 << 20;
 
+/// Where a process comes from, also if it isn't one of ours.
+pub struct Origin {
+    pub begun: SystemTime,
+    /// Each is like `NAME=value`.
+    variables: Vec<String>,
+}
+
+impl Origin {
+    /// `None` if it has ended, or if the system doesn't tell us. On Linux, the time can be up to a second too early.
+    pub fn of(process: u32) -> Option<Self> {
+        let (begun, variables) = origin(process)?;
+        Some(Self { begun, variables })
+    }
+
+    pub fn variable(&self, name: &str) -> Option<&str> {
+        let mut all = self.variables.iter().filter_map(|it| it.split_once('='));
+        all.find_map(|(it, value)| (it == name).then_some(value))
+    }
+}
+
 /// Keeps notes, but not without end: errors of a plain program can be of any length.
 fn keep(notes: &mut Vec<u8>, more: &[u8]) {
     let left = MOST_NOTES.saturating_sub(notes.len());
     notes.extend_from_slice(&more[..more.len().min(left)]);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    #[test]
+    fn a_process_says_where_it_comes_from() {
+        let before = SystemTime::now();
+        // It waits for input.
+        let mut child = if cfg!(windows) {
+            let mut child = Command::new("cmd");
+            child.args(["/d", "/c", "pause"]);
+            child
+        } else {
+            Command::new("cat")
+        };
+        child.env(crate::CALL_MARK, "a=b").env("EMPTY_ONE", "");
+        child.stdin(Stdio::piped()).stdout(Stdio::null());
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut child, 0x0800_0000);
+        let mut child = child.spawn().unwrap();
+        let origin = Origin::of(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let origin = origin.unwrap();
+        assert_eq!(origin.variable(crate::CALL_MARK), Some("a=b"));
+        assert_eq!(origin.variable("EMPTY_ONE"), Some(""));
+        assert_eq!(origin.variable("SEPULKIT"), None);
+        assert!(before - Duration::from_secs(2) < origin.begun);
+        assert!(origin.begun <= SystemTime::now());
+        assert!(Origin::of(child.id()).is_none(), "it has ended");
+    }
 }

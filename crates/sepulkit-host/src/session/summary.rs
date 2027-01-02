@@ -33,7 +33,7 @@ use super::{
     sent::SentFrom,
     together::Used,
 };
-use crate::{models::PROVIDER, names};
+use crate::{host::Host, models::PROVIDER, names};
 
 /// The title of the chat with the agent of a session. It never changes, because AHP can't tell the
 /// subscribers of a chat about a new title. Clients should show the one of the session.
@@ -332,6 +332,16 @@ pub fn summary(
     }
 }
 
+/// What clients learn about who has started a session of another program.
+pub fn starter(starter: &sepulkit_import::Starter) -> Starter {
+    let id = || starter.session.to_string();
+    let name = starter.name.clone().unwrap_or_else(id);
+    Starter {
+        session: Some(names::session_uri(&name)),
+        title: starter.title.clone(),
+    }
+}
+
 pub fn import(info: &SessionInfo, source: &Source) -> ImportExtra {
     ImportExtra {
         from: source.from.clone(),
@@ -358,25 +368,46 @@ pub fn of_closed(store: &Store, session: SessionId) -> Option<SessionSummary> {
     Some(summary(&info, &marks, source.as_ref(), None, |_| {}))
 }
 
+/// What the store says about it. That's not all, see [`listed_in`].
 pub fn listed(listed: &Listed) -> SessionSummary {
-    listed_with(listed, |_, _| {})
+    listed_with(listed, |_, _, _| {})
 }
 
-/// `add` is for what isn't in the store.
-pub fn listed_with(listed: &Listed, add: impl FnOnce(&Marks, &mut SessionExtra)) -> SessionSummary {
+/// What clients should see of it.
+pub fn listed_in(host: &Host, listed: &Listed) -> SessionSummary {
+    listed_with(listed, |marks, source, extra| {
+        host.show_rest(marks, source, extra)
+    })
+}
+
+fn listed_with(
+    listed: &Listed,
+    add: impl FnOnce(&Marks, Option<&Source>, &mut SessionExtra),
+) -> SessionSummary {
     let info = &listed.info;
     let (marks, source) = (Marks::of(info), Source::of(info));
-    let add = |extra: &mut SessionExtra| add(&marks, extra);
+    let add = |extra: &mut SessionExtra| add(&marks, source.as_ref(), extra);
     let mut summary = summary(info, &marks, source.as_ref(), None, add);
     if let Some(problem) = &listed.damaged {
+        let known: SessionExtra = extension::from_meta(summary.meta.as_ref()).unwrap_or_default();
         summary.status = SessionStatus::Error.bits();
         summary.meta = extension::to_meta(&SessionExtra {
             damaged: Some(problem.clone()),
-            import: source.map(|source| import(info, &source)),
+            import: known.import,
+            started_by: known.started_by,
             ..SessionExtra::default()
         });
     }
     summary
+}
+
+impl Host {
+    /// Adds to what clients see of a session what isn't in the store, because it can change without it.
+    pub fn show_rest(&self, marks: &Marks, source: Option<&Source>, extra: &mut SessionExtra) {
+        self.show_allow_all_in(marks, extra);
+        let started_by = source.and_then(|source| self.imports.starter(source));
+        extra.started_by = extra.started_by.take().or(started_by);
+    }
 }
 
 /// A session of another program that isn't in the store yet. `problem` says why the import didn't
@@ -412,6 +443,7 @@ pub fn found(found: &Found, problem: Option<String>) -> SessionSummary {
                 is_coming: true,
                 problem,
             }),
+            started_by: found.started_by.as_ref().map(starter),
             ..SessionExtra::default()
         }),
         chats: None,

@@ -6,6 +6,8 @@
 //! A session is in the list as soon as it's found. Its import only moves it into the store, with
 //! the same ID. So nobody has to care where it is at the moment.
 
+mod starters;
+
 use std::{
     collections::{HashMap, HashSet},
     ops::ControlFlow,
@@ -25,15 +27,17 @@ use ahp_types::{
 use sepulkit_core::{id::SessionId, model::ModelInfo, time::Timestamp};
 use sepulkit_import::{
     Background, Found, FoundState, ImportError, Importer, List, Log, LogPlace, News, Progress,
-    Recent, Source, Stamp, What,
+    Recent, Source, Stamp, Starters, What,
 };
 use sepulkit_link::{
     choices::NotCopied,
-    extension::{ImportProblem, ImportReport},
+    extension::{ImportProblem, ImportReport, Starter},
 };
-use sepulkit_store::{Listed, Store, StoreError};
+use sepulkit_store::{Store, StoreError};
 
+pub use self::starters::watch;
 use crate::{
+    catalogue,
     host::Host,
     names,
     rpc::Fault,
@@ -58,6 +62,8 @@ const SIZE_OF_COPY: f64 = 0.65;
 pub struct Imports {
     /// `None` if there's nothing to import from.
     importer: Option<Importer>,
+    /// They're still known when there's nothing to import from any more.
+    starters: Starters,
     background: Mutex<Option<Background>>,
     state: Mutex<State>,
     /// Somebody may be waiting for a change of `state`.
@@ -112,8 +118,9 @@ struct Known {
 impl Imports {
     /// `folder` is Sepulkit's own, and `copilot` the one of GitHub Copilot's programs.
     pub fn new(store: &Store, folder: &Path, copilot: Option<&Path>, models: &[ModelInfo]) -> Self {
+        let folder = folder.join("import");
         let importer = copilot.and_then(|copilot| {
-            let importer = Importer::with_home(store.clone(), &folder.join("import"), copilot);
+            let importer = Importer::with_home(store.clone(), &folder, copilot);
             // Everything else works without it.
             let told = importer.inspect_err(|error| {
                 tracing::error!(%error, "can't import anything from Copilot");
@@ -123,8 +130,10 @@ impl Imports {
         if let Some(importer) = &importer {
             importer.set_models(models);
         }
+        let starters = importer.as_ref().map(|it| it.starters().clone());
         Self {
             importer,
+            starters: starters.unwrap_or_else(|| Starters::open(&folder)),
             background: Mutex::default(),
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -240,6 +249,7 @@ impl Imports {
                 let needed = list.sessions.iter().filter(|found| found.needs_import());
                 let left = u32::try_from(needed.count()).unwrap_or(u32::MAX);
                 self.compare(host, list);
+                self.tell_starters(host);
                 let mut state = self.lock();
                 state.left = Some(left).filter(|left| imports && *left > 0);
             }
@@ -300,12 +310,10 @@ impl Imports {
     }
 
     /// Takes in what a look has found, and tells clients what's different.
-    fn compare(&self, host: &Host, list: List) {
+    fn compare(&self, host: &Host, mut list: List) {
         // Whoever imports a session in the meantime tells about it after this.
         let order = self.order();
-        let listed = host.store.list();
-        let mut state = self.lock();
-        let listed = match listed {
+        let listed = match host.store.list() {
             Ok(listed) => listed,
             Err(error) => {
                 // The next look may have more luck.
@@ -313,10 +321,13 @@ impl Imports {
                 return;
             }
         };
-        let own: HashMap<SessionId, &Listed> = listed
+        self.look_at_folders(host, &mut list, &listed);
+        // Before the lock, because this needs others.
+        let own = listed
             .iter()
-            .map(|listed| (listed.info.id, listed))
-            .collect();
+            .map(|listed| (listed.info.id, summary::listed_in(host, listed)));
+        let own: HashMap<SessionId, SessionSummary> = own.collect();
+        let mut state = self.lock();
         let mut known = HashMap::new();
         let mut outdated = Vec::new();
         for found in list.sessions {
@@ -334,7 +345,7 @@ impl Imports {
             }
             let own = own.get(&id);
             let summary = match own {
-                Some(listed) => summary::listed(listed),
+                Some(summary) => summary.clone(),
                 None => summary::found(&found, state.failed.get(&id).cloned()),
             };
             let new = Known {
@@ -388,7 +399,7 @@ impl Imports {
         let listed = listed.into_iter().flatten();
         let summary = listed
             .filter(|listed| listed.info.id == session)
-            .map(|listed| summary::listed(&listed))
+            .map(|listed| summary::listed_in(host, &listed))
             .next();
         let name = session.to_string();
         let mut state = self.lock();
@@ -513,6 +524,20 @@ impl Imports {
             updated: count(|what| matches!(what, What::Updated | What::Copied)),
             problems: general.chain(single).collect(),
         })
+    }
+
+    /// The session whose agent has started this one. Missing if it was the user, or if nobody knows.
+    pub fn starter(&self, source: &Source) -> Option<Starter> {
+        let starter = self.starters.of(&source.name);
+        starter.as_ref().map(summary::starter)
+    }
+
+    /// Tells clients about a session that was closed just before it could do that itself. Asks the disk.
+    pub fn tell_closed(&self, host: &Host, session: SessionId) {
+        let all = host.store.list().unwrap_or_default();
+        if let Some(listed) = all.iter().find(|listed| listed.info.id == session) {
+            catalogue::tell_closed(host, listed);
+        }
     }
 
     // What was said in there, also if it isn't imported.

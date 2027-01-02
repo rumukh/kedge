@@ -32,7 +32,7 @@ use sepulkit_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
-    sync::{oneshot, watch},
+    sync::{Notify, oneshot, watch},
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -81,6 +81,8 @@ pub struct Ongoing(Arc<All>);
 
 struct All {
     commands: Mutex<BTreeMap<ExecutionId, Arc<Watched>>>,
+    /// There's one more.
+    added: Notify,
     servers: Mutex<Servers>,
     /// Makes the thread that looks at the servers do it at once. `None` if there's nothing to look at.
     wake: Mutex<Option<Sender<()>>>,
@@ -98,6 +100,7 @@ impl Default for All {
     fn default() -> Self {
         Self {
             commands: Mutex::default(),
+            added: Notify::new(),
             servers: Mutex::default(),
             wake: Mutex::default(),
             moved: Mutex::default(),
@@ -177,6 +180,21 @@ impl Ongoing {
     pub(super) fn add(&self, command: Arc<Watched>) {
         *command.belongs_to() = Arc::downgrade(&self.0);
         self.all().insert(command.call, command);
+        self.0.added.notify_one();
+    }
+
+    /// Waits until a command is running. Only for one at a time.
+    pub async fn until_one_runs(&self) {
+        while self.all().is_empty() {
+            self.0.added.notified().await;
+        }
+    }
+
+    /// The session whose agent runs the command of this call. `None` if that isn't running here.
+    pub fn session_of(&self, call: &str) -> Option<SessionId> {
+        let all = self.all();
+        let command = all.values().find(|it| it.call.to_string() == call);
+        command.map(|command| command.session)
     }
 
     fn get(&self, call: ExecutionId) -> Option<Arc<Watched>> {
@@ -975,6 +993,42 @@ mod tests {
         assert_eq!(look(Some(0), Some(400), "600\n").await, 400);
         assert_eq!(look(Some(0), None, "600").await, 600);
         assert_eq!(look(Some(0), None, "999999").await, 1800);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn somebody_hears_when_a_command_runs() {
+        let folder = tempfile::tempdir().unwrap();
+        let command = || {
+            let output = Output::new(folder.path().join("1.txt"), Arc::new(|_| {}));
+            let (call, session) = (ExecutionId::new(), SessionId::new());
+            let text = "build".into();
+            let command = Watched::new(call, session, text, None, output, Vec::new(), None);
+            Arc::new(command.unwrap())
+        };
+        let ongoing = Ongoing::default();
+        let hears = async || {
+            let longest = Duration::from_secs(60);
+            timeout(longest, ongoing.until_one_runs()).await.is_ok()
+        };
+        assert!(!hears().await);
+        // It's over before anybody has looked.
+        let short = command();
+        ongoing.add(short.clone());
+        ongoing.forget(short.call);
+        assert!(!hears().await);
+
+        let long = command();
+        let begins = async {
+            sleep(Duration::from_secs(1)).await;
+            ongoing.add(long.clone());
+        };
+        assert!(tokio::join!(hears(), begins).0);
+        assert!(hears().await, "it still runs");
+        let session = |call: ExecutionId| ongoing.session_of(&call.to_string());
+        assert_eq!(
+            (session(long.call), session(short.call)),
+            (Some(long.session), None)
+        );
     }
 
     /// This is how the first version packs a command that could do it. All later ones have to

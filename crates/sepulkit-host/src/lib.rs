@@ -62,6 +62,7 @@ mod sign_in;
 mod sources;
 mod start;
 mod take_back;
+mod tools;
 mod updates;
 mod web;
 mod websocket;
