@@ -21,11 +21,11 @@ use super::{Frame, all_of};
 use crate::{
     key::SessionKey,
     sessions::State,
-    several::{self, Fate, Known, ONLY_THIS, Question},
+    several::{self, About, Fate, Known, ONLY_THIS, Question},
     store::Store,
     view::{
         commands,
-        list::{boxed, color, sign},
+        list::{DEEPEST, INDENT, boxed, color, sign},
         look::Look as _,
         pane::Pane,
     },
@@ -278,20 +278,31 @@ impl Frame {
 }
 
 /// The sessions that a question is about.
-fn list_of(all: Rc<Vec<(State, String)>>, scroll: &UniformListScrollHandle, cx: &App) -> Div {
+fn list_of(all: Rc<Vec<About>>, scroll: &UniformListScrollHandle, cx: &App) -> Div {
     let count = all.len();
-    let line = |(state, title): &(State, String), cx: &App| {
-        let sign = sign(*state, cx.space(0.5), color(*state, cx));
+    let line = |it: &About, cx: &App| {
+        let color = color(it.state, cx);
+        let sign = sign(it.state, cx.space(0.5), color);
+        let quiet = it.state != State::Asks;
+        let note = it.note.map(|note| {
+            div()
+                .flex_none()
+                .text_size(cx.smaller())
+                .text_color(if quiet { cx.quiet() } else { color })
+                .child(note)
+        });
         div()
             .h(cx.space(LINE))
             .w_full()
             .px(cx.space(0.6))
+            .pl(cx.space(0.6 + INDENT * it.level.min(DEEPEST) as f32))
             .flex()
             .items_center()
             .gap(cx.space(0.5))
             .text_size(cx.small())
             .child(boxed(sign, cx))
-            .child(div().min_w_0().truncate().child(title.clone()))
+            .child(div().flex_1().min_w_0().truncate().child(it.title.clone()))
+            .children(note)
     };
     let lines = uniform_list("sessions", count, move |range: Range<usize>, _, cx| {
         let shown = all[range].iter();

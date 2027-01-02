@@ -67,10 +67,10 @@ const LONGEST_TITLE: usize = 80;
 /// Where a row begins, and how much further to the right the one of a session is that its agent has started. So its
 /// sign is below the name there. The same goes for a run of an automation.
 const LEFT: f32 = 0.55;
-const INDENT: f32 = 1.65;
+pub const INDENT: f32 = 1.65;
 
 /// Nobody would see much of the names on deeper levels.
-const DEEPEST: usize = 4;
+pub const DEEPEST: usize = 4;
 
 /// For so long after the mouse has moved, the rows stay where they are.
 const STILL: Duration = Duration::from_millis(1_200);
@@ -83,6 +83,9 @@ const SMALL_LINE: f32 = 1.05;
 
 /// About how wide a letter is, as a multiple of its size.
 const LETTER: f32 = 0.52;
+
+/// What follows the name in a row needs about this much.
+const AFTER_A_NAME: f32 = 5.5;
 
 /// With less room than this, nobody would understand what has come of a run.
 const ENOUGH_OF_A_RESULT: f32 = 4.0;
@@ -598,9 +601,9 @@ fn toggles_runs(is_open: bool) -> &'static str {
     }
 }
 
-/// Those of several runs that are like this.
+/// Those of several runs that are like this, and of what's below them.
 fn those(runs: &Runs, host: &Host, are_like: impl Fn(&Entry) -> bool) -> Vec<SessionKey> {
-    let keys = runs.all.iter();
+    let keys = runs.all.iter().chain(&runs.below);
     let entries = keys.filter_map(|key| host.sessions.get(&key.session));
     let entries = entries.filter(|entry| are_like(entry));
     entries.map(|entry| entry.key.clone()).collect()
@@ -654,12 +657,20 @@ impl List {
             false => ("Archive all…", Fate::Archive),
         };
         let ask = |fate| Choice::Want(Wanted::Ask(fate, lost.all.clone()));
-        items.extend([
-            ("Select", select),
-            (archive, ask(fate)),
-            ("Delete all…", ask(Fate::Delete)),
-        ]);
+        items.push(("Select", select));
+        let news = self.news_of(&lost.all, cx);
+        if !news.is_empty() {
+            let read = Choice::Want(Wanted::MarkRead(news, true));
+            items.push(("Mark all as read", read));
+        }
+        items.extend([(archive, ask(fate)), ("Delete all…", ask(Fate::Delete))]);
         items
+    }
+
+    fn news_of(&self, keys: &[SessionKey], cx: &App) -> Vec<SessionKey> {
+        let hosts = self.hosts.read(cx);
+        let is_news = |key: &&SessionKey| hosts.entry(key).is_some_and(Entry::is_news);
+        keys.iter().filter(is_news).cloned().collect()
     }
 
     /// What can be done with several runs at once.
@@ -749,14 +760,25 @@ impl List {
             true => Wanted::Ask(fate, vec![key.clone()]),
             false => Wanted::Archive(vec![key.clone()], !entry.is_archived),
         };
-        let mark = match entry.is_read {
-            true => "Mark as new",
-            false => "Mark as read",
+        let mut rows = self.rows.iter();
+        let hidden = rows.find_map(|row| match row {
+            Row::Session(member) | Row::Run(member) if member.key == *key => Some(member.hidden()),
+            _ => None,
+        });
+        // A closed row stands for everything below it.
+        let mut news = self.news_of(hidden.unwrap_or_default(), cx);
+        let (mark, marks) = match (news.is_empty(), entry.is_read) {
+            (true, true) => ("Mark as new", Wanted::MarkRead(vec![key.clone()], false)),
+            (true, false) => ("Mark as read", Wanted::MarkRead(vec![key.clone()], true)),
+            (false, is_read) => {
+                news.extend((!is_read).then(|| key.clone()));
+                ("Mark all as read", Wanted::MarkRead(news, true))
+            }
         };
         vec![
             open,
             ("Rename", Wanted::Rename(key.clone())),
-            (mark, Wanted::MarkRead(vec![key.clone()], !entry.is_read)),
+            (mark, marks),
             (archive, archives),
             delete,
         ]
@@ -1046,7 +1068,7 @@ impl List {
             Row::Session(member) | Row::Run(member) => (member.level, member.below.as_ref()),
             _ => (0, None),
         };
-        let from_agent = (level == 0).then(|| self.from_agent(index, entry, cx));
+        let from_agent = (level == 0).then(|| self.mark_of_agent(index, entry, cx));
         let below = below.map(|below| self.below_button(index, &entry.key, below, is_there, cx));
         let select = self.select_box(row, index, cx);
         // What somebody has said has an age of its own.
@@ -1259,6 +1281,17 @@ impl List {
         let host = self.hosts.read(cx).get(&entry.key.host);
         let title = entry.title.clone();
         match row {
+            Row::Session(Member {
+                shared: Some(shared),
+                ..
+            }) => {
+                let rest = title.strip_prefix(&**shared);
+                let short = rest.map(|rest| format!("… {rest}"));
+                (
+                    Some(short.unwrap_or(title)),
+                    automations::result(host, entry),
+                )
+            }
             Row::Runs(runs) => {
                 let result = automations::last_result(host, runs);
                 (Some(automations::name(host, entry)), result)
@@ -1290,6 +1323,21 @@ impl List {
                 .child(result)
         });
         let line = cx.space(LINE);
+        let name = name.map(|name| {
+            let level = match row {
+                Row::Session(member) | Row::Run(member) => member.level,
+                _ => 0,
+            };
+            let is_cut = name != entry.title || !self.has_room_for(&name, level, cx);
+            div()
+                .id(("name", index))
+                .max_w_full()
+                .truncate()
+                .when(is_cut && !matches!(row, Row::Runs(_)), |it| {
+                    it.tooltip(explain(entry.title.clone()))
+                })
+                .child(name)
+        });
         // If there isn't enough room for the result, it goes into a second line, which nobody sees.
         let texts = div()
             .min_w_0()
@@ -1299,7 +1347,7 @@ impl List {
             .flex_wrap()
             .gap_x(cx.space(0.5))
             .when(result.is_some(), |texts| texts.flex_1())
-            .children(name.map(|name| div().max_w_full().truncate().child(name)))
+            .children(name)
             .children(result);
         // Then no other row says it.
         let is_alone = self.is_searching() || self.wish.only.is_some() || self.wish.by == By::Time;
@@ -1321,6 +1369,16 @@ impl List {
             .gap(cx.space(0.5))
             .child(texts)
             .children(project)
+    }
+
+    /// Whether all of this name can be seen, more or less.
+    fn has_room_for(&self, name: &str, level: usize, cx: &App) -> bool {
+        // Chinese characters and others like them are as wide as two letters.
+        let wide = name.chars().filter(|char| *char >= '\u{2e80}').count();
+        let letters = (name.chars().count() + wide) as f32;
+        let list = self.scroll.0.borrow().base_handle.bounds().size.width;
+        let room = list - cx.space(self.left(level) + SIGN + AFTER_A_NAME);
+        letters * LETTER * f32::from(cx.small()) < f32::from(room)
     }
 
     /// The clock of several runs. It shows all of them.
@@ -1429,7 +1487,7 @@ impl List {
     }
 
     /// Marks what an agent has started if nothing above it says so.
-    fn from_agent(&self, index: usize, entry: &Entry, cx: &App) -> Option<AnyElement> {
+    fn mark_of_agent(&self, index: usize, entry: &Entry, cx: &App) -> Option<AnyElement> {
         let starter = entry.starter.as_ref()?;
         let title = match starter.title.trim() {
             "" => "another session".to_owned(),

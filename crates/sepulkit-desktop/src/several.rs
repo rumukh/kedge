@@ -142,10 +142,21 @@ pub struct Question {
     pub title: String,
     pub text: String,
     /// What it's about, unless the title says it already.
-    pub all: Vec<(State, String)>,
+    pub all: Vec<About>,
     pub yes: String,
     /// It's about a session and everything below it, and the user can also leave those alone.
     pub can_spare: bool,
+}
+
+/// One of the sessions that it's about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct About {
+    pub state: State,
+    pub title: String,
+    /// How many of the others are above it, if it's about a session and everything below it.
+    pub level: usize,
+    /// What still goes on there.
+    pub note: Option<&'static str>,
 }
 
 /// What they choose for that.
@@ -188,11 +199,25 @@ impl Question {
             Fate::Archive => ("Archive", ""),
             Fate::TakeBack => ("Take back", " from the archive"),
         };
-        let line = |(host, entry): &Known| {
+        let level = |(host, entry): &Known| host.sessions.level(&entry.key.session);
+        let top = level(&all[0]);
+        let about = |known: &Known| {
+            let (host, entry) = known;
             let title = safe::short(entry.title.trim(), LONGEST_TITLE);
             let place = host.place().filter(|_| !is_together);
-            let title = place.map_or_else(|| title.to_string(), |it| format!("{title} ({it})"));
-            (entry.state, title)
+            About {
+                state: entry.state,
+                title: place.map_or_else(|| title.to_string(), |it| format!("{title} ({it})")),
+                level: match is_family {
+                    true => level(known).saturating_sub(top),
+                    false => 0,
+                },
+                note: match entry.state {
+                    State::Asks => Some("waits for you"),
+                    State::Works => Some("still at work"),
+                    _ => entry.has_running.then_some("something still runs"),
+                },
+            }
         };
         Self {
             title: format!("{verb} {what}{on}{from}?"),
@@ -204,7 +229,7 @@ impl Question {
             },
             all: match all.len() {
                 1 => Vec::new(),
-                _ => all.iter().map(line).collect(),
+                _ => all.iter().map(about).collect(),
             },
             yes: match all.len() {
                 1 => verb.to_owned(),
@@ -285,20 +310,30 @@ fn before_deleting(all: &[Known], now: Timestamp) -> String {
 }
 
 fn before_archiving(all: &[Known]) -> String {
+    let number = |is_so: fn(&Entry) -> bool| all.iter().filter(|(_, it)| is_so(it)).count();
     let them = if all.len() == 1 { "it" } else { "them" };
-    let text = format!("You'll find {them} in the archive, and can take {them} back from there.");
-    let busy = all.iter().filter(|(_, entry)| entry.is_busy()).count();
-    let until = match busy {
-        0 => return text,
-        1 => "it's done",
-        _ => "they're done",
+    let mut text = vec![format!(
+        "You'll find {them} in the archive, and can take {them} back from there."
+    )];
+    let busy = number(Entry::is_busy);
+    if busy > 0 {
+        let like = (
+            "still at work, and only disappears",
+            "still at work, and only disappear",
+        );
+        let until = if busy == 1 { "it's" } else { "they're" };
+        let busy = so_many(busy, all.len(), like.0, like.1);
+        text.push(format!("{busy} from the list once {until} done."));
+    }
+    // That doesn't come back with them.
+    let whose = match (number(|entry| entry.has_running), all.len()) {
+        (0, _) => None,
+        (_, 1) => Some("its background".to_owned()),
+        (1, _) => Some("the background of one of them".to_owned()),
+        (running, _) => Some(format!("the background of {running} of them")),
     };
-    let like = (
-        "still at work, and only disappears",
-        "still at work, and only disappear",
-    );
-    let busy = so_many(busy, all.len(), like.0, like.1);
-    format!("{text} {busy} from the list once {until}.")
+    text.extend(whose.map(|whose| format!("Something still runs in {whose}, and ends with that.")));
+    text.join("\n\n")
 }
 
 #[cfg(test)]
@@ -315,6 +350,7 @@ mod tests {
 
     const QUIET: u32 = 1 | 32;
     const WORKS: u32 = 8 | 32;
+    const ASKS: u32 = 24 | 32;
     const ARCHIVED: u32 = QUIET | 64;
 
     fn key(id: &str) -> SessionKey {
@@ -450,7 +486,7 @@ mod tests {
         let all = ["a", "b", "c"].map(|id| session(id, QUIET, &own));
         let ask = |number: usize, is_family| {
             let question = question(Fate::Delete, &[here(&all[..number])], is_family);
-            let all: Vec<_> = question.all.into_iter().map(|(_, title)| title).collect();
+            let all: Vec<_> = question.all.into_iter().map(|it| it.title).collect();
             (
                 question.title,
                 question.yes,
@@ -485,7 +521,7 @@ mod tests {
         // If they're on several devices, each says where it is.
         let on_both = question(Fate::TakeBack, &[here(&all[..1]), there], false);
         assert_eq!(on_both.title, "Take back 3 sessions from the archive?");
-        let titles: Vec<&str> = on_both.all.iter().map(|(_, title)| &**title).collect();
+        let titles: Vec<&str> = on_both.all.iter().map(|it| &*it.title).collect();
         assert_eq!(titles, ["A", "B (server)", "C (server)"]);
     }
 
@@ -534,12 +570,44 @@ mod tests {
                 "2 of them are in the archive.",
             ]
         );
+        let server = json!({
+            "id": "1", "kind": "server", "command": "serve", "startedAt": "2027-01-01T08:00:00Z",
+        });
+        let running = json!({ "background": [server] });
         assert_eq!(
-            say(Fate::Archive, &[(WORKS, &own), (QUIET, &own)]),
+            say(
+                Fate::Archive,
+                &[(WORKS, &own), (QUIET, &running), (QUIET, &own)]
+            ),
             [
-                "You'll find them in the archive, and can take them back from there. One of them is still \
-              at work, and only disappears from the list once it's done."
+                "You'll find them in the archive, and can take them back from there.",
+                "One of them is still at work, and only disappears from the list once it's done.",
+                "Something still runs in the background of one of them, and ends with that.",
             ]
         );
+        let all = [
+            session("a", WORKS, &running),
+            session(
+                "b",
+                ASKS,
+                &json!({ "startedBy": { "session": "ahp-session:/a", "title": "" } }),
+            ),
+            session(
+                "c",
+                QUIET,
+                &json!({ "startedBy": { "session": "ahp-session:/b", "title": "" } }),
+            ),
+            session("d", QUIET, &running),
+        ];
+        let host = [here(&all)];
+        let about = |is_family| {
+            let all = question(Fate::Delete, &host, is_family).all.into_iter();
+            all.map(|it| (it.level, it.note.unwrap_or_default()))
+                .collect::<Vec<_>>()
+        };
+        let notes = ["still at work", "waits for you", "", "something still runs"];
+        let with = |levels: [usize; 4]| levels.into_iter().zip(notes).collect::<Vec<_>>();
+        assert_eq!(about(true), with([0, 1, 2, 0]));
+        assert_eq!(about(false), with([0; 4]));
     }
 }

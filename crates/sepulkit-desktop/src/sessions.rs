@@ -639,6 +639,9 @@ pub struct Member {
     pub level: usize,
     /// `None` if its agent hasn't started any.
     pub below: Option<Below>,
+    /// What its title begins with, and the titles of others next to it do, too. That can be all that there's room for,
+    /// so the row is easier to find without it.
+    pub shared: Option<Arc<str>>,
 }
 
 impl Member {
@@ -648,6 +651,7 @@ impl Member {
             key,
             level: 0,
             below: None,
+            shared: None,
         }
     }
 
@@ -845,13 +849,25 @@ impl<'a> Family<'a> {
         all.max().unwrap_or_default()
     }
 
-    /// Adds their rows, unless the one above them is closed. `level` and `first` are for the first one.
-    fn show(&self, level: usize, wish: &Wish, first: fn(Member) -> Row, rows: &mut Vec<Row>) {
+    /// Adds their rows, unless the one above them is closed. `level` and `first` are for the first one. `shared` is
+    /// what's known about the titles so far.
+    fn show(
+        &self,
+        level: usize,
+        wish: &Wish,
+        first: fn(Member) -> Row,
+        shared: &mut HashMap<&'a SessionKey, Arc<str>>,
+        rows: &mut Vec<Row>,
+    ) {
         let mut rest = &self.0[..];
         while let [(at, entry), others @ ..] = rest {
             let count = others.iter().take_while(|(level, _)| level > at).count();
             let is_open = wish.open.contains(&entry.key);
             let below = &others[..count];
+            if is_open {
+                let next = below.iter().filter(|(level, _)| *level == at + 1);
+                shared.extend(shared_starts(next.map(|(_, entry)| *entry)));
+            }
             let row = if *at == 0 { first } else { Row::Session };
             rows.push(row(Member {
                 key: entry.key.clone(),
@@ -860,10 +876,51 @@ impl<'a> Family<'a> {
                     all: below.iter().map(|(_, it)| it.key.clone()).collect(),
                     is_open,
                 }),
+                shared: shared.remove(&entry.key),
             }));
             rest = &others[if is_open { 0 } else { count }..];
         }
     }
+}
+
+/// What the titles of some of these begin with, up to the end of a word. An agent that tests something may give all of
+/// them nearly the same prompt.
+fn shared_starts<'a>(
+    entries: impl Iterator<Item = &'a Entry>,
+) -> impl Iterator<Item = (&'a SessionKey, Arc<str>)> {
+    /// With fewer letters in common, there's enough room for what's different.
+    const LEAST: usize = 16;
+    let long = |title: &str| title.char_indices().nth(LEAST).map(|(end, _)| end);
+    let mut alike: HashMap<&str, Vec<&Entry>> = HashMap::new();
+    for entry in entries {
+        if let Some(end) = long(&entry.title) {
+            let start = &entry.title[..end];
+            alike.entry(start).or_default().push(entry);
+        }
+    }
+    let shared = alike.into_values().filter_map(move |alike| {
+        let first = &*alike[0].title;
+        let all = alike.iter().fold(first, |shared, entry| {
+            let same = shared.chars().zip(entry.title.chars());
+            let same = same.take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8());
+            &shared[..same.sum()]
+        });
+        // At least the last word of each stays.
+        let is_whole = |entry: &&Entry| entry.title.trim_end().len() <= all.len();
+        let all = match alike.iter().any(is_whole) {
+            true => all.trim_end(),
+            false => all,
+        };
+        let (end, last) = all.char_indices().rfind(|(_, it)| it.is_whitespace())?;
+        let shared = &all[..end + last.len_utf8()];
+        let is_different = alike.iter().any(|entry| entry.title != first);
+        let is_worth_it = is_different && long(shared).is_some();
+        is_worth_it.then(|| (Arc::<str>::from(shared), alike))
+    });
+    shared.flat_map(|(shared, alike)| {
+        let alike = alike.into_iter();
+        alike.map(move |entry| (&entry.key, shared.clone()))
+    })
 }
 
 /// Finds out who's below whom.
@@ -1015,9 +1072,10 @@ impl<'a> Line<'a> {
         let keys = |entries: &mut dyn Iterator<Item = &'a Entry>| {
             entries.map(|entry| entry.key.clone()).collect::<Vec<_>>()
         };
+        let mut shared = HashMap::new();
         let (shares, [_, _, ..]) = (&self.shares, &self.families[..]) else {
             let alone = self.families.iter();
-            return alone.for_each(|it| it.show(0, wish, Row::Session, rows));
+            return alone.for_each(|it| it.show(0, wish, Row::Session, &mut shared, rows));
         };
         let is_open = |key| wish.open_runs.contains(key);
         let (is_open, row): (_, fn(Member) -> Row) = match shares {
@@ -1047,13 +1105,14 @@ impl<'a> Line<'a> {
                     all: keys(&mut self.members()),
                     is_open: is_open(key),
                 }));
+                shared.extend(shared_starts(self.families.iter().map(Family::top)));
                 (is_open(key), Row::Session)
             }
             None => return,
         };
         if is_open {
             let all = self.families.iter();
-            all.for_each(|family| family.show(1, wish, row, rows));
+            all.for_each(|family| family.show(1, wish, row, &mut shared, rows));
         }
     }
 }
@@ -1908,5 +1967,57 @@ mod tests {
         sessions.change("ahp-session:/a", change(WORKS, 5));
         assert_eq!(sessions.below("ahp-session:/b").len(), 2);
         assert_eq!(sessions.level("ahp-session:/b"), 2);
+    }
+
+    /// A test of something often begins with the same words as all others, and there's only room for these.
+    #[test]
+    fn titles_in_a_family_show_what_is_different() {
+        let titles = [
+            "You can listen to audio. Which instrument is it?",
+            "You can listen to audio. What does she say?",
+            "You can listen to audio.",
+            "You can listen to music, too",
+            "Write down all that you hear: bells",
+            "Write down all that you hear: a voice",
+            "The same once more",
+            "The same once more",
+            "Short: a",
+            "Short: b",
+        ];
+        let mut sessions = Sessions::new(HostId::here());
+        let all = (1..).zip(titles).map(|(day, title)| SessionSummary {
+            title: title.into(),
+            ..quiet("a", &day.to_string(), day)
+        });
+        let top = summary("a", IDLE | READ, 1, "p");
+        sessions.replace([top].into_iter().chain(all).collect());
+        let wish = Wish {
+            open: [key("a")].into(),
+            ..Wish::default()
+        };
+        let rows = arrange(sessions.iter(), &wish, &now()).into_iter();
+        let shared = rows.filter_map(|row| match row {
+            Row::Session(member) if member.level == 1 => {
+                let title = &sessions.get(&member.key.session).unwrap().title;
+                let shared = member.shared.as_deref().unwrap_or_default();
+                Some(title.strip_prefix(shared).unwrap().to_owned())
+            }
+            _ => None,
+        });
+        let mut shown: Vec<String> = shared.collect();
+        shown.reverse();
+        let expected = [
+            "audio. Which instrument is it?",
+            "audio. What does she say?",
+            "audio.",
+            "music, too",
+            "bells",
+            "a voice",
+            "The same once more",
+            "The same once more",
+            "Short: a",
+            "Short: b",
+        ];
+        assert_eq!(shown, expected);
     }
 }
