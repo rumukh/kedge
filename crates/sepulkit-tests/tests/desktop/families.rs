@@ -165,7 +165,6 @@ async fn open(app: &mut Driver) {
     app.press("escape");
     app.press("escape");
     until_names(app, &[OTHER, PLAN, DRUM, BELL, OLD]).await;
-    app.leave().await;
 }
 
 async fn again(app: &mut Driver) {
