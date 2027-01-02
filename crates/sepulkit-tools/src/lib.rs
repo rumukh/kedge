@@ -30,6 +30,10 @@ mod process;
 mod read;
 mod recording;
 mod shell;
+// Nothing but tests uses it yet.
+#[cfg(windows)]
+#[cfg_attr(not(test), expect(dead_code))]
+mod stranger;
 #[cfg(test)]
 mod testing;
 mod text;

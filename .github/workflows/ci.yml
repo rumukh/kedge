@@ -159,7 +159,7 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Windows' && matrix.part == 'rest' }}
         env:
           SEPULKIT_LOCKS: 'no'
-        run: cargo test --workspace --lib --locked -- --ignored process::windows::lock
+        run: cargo test --workspace --lib --locked -- --ignored process::windows::lock shell::locked
       # Our tests kill programs all the time, also while they create others.
       - name: Nothing sleeps that nobody can wake up
         if: ${{ !cancelled() && runner.os == 'Windows' }}
@@ -226,7 +226,7 @@ jobs:
           SEPULKIT_OPEN_DRIVE: 'X:\'
         run: |
           $tests = Get-Content tests.json | ConvertFrom-Json | Where-Object executable
-          target\debug\examples\as_user.exe $tests.executable --ignored --nocapture process::windows::lock
+          target\debug\examples\as_user.exe $tests.executable --ignored --nocapture process::windows::lock shell::locked
           exit $LASTEXITCODE
 
   checks:

@@ -31,10 +31,11 @@ mod windows;
 use windows::{Bell, Parts};
 #[cfg(windows)]
 pub use windows::{
-    Left, LeftParts, Lock, MARK, Overview, Places, Progress, Running, no_error_dialogs,
+    Left, LeftParts, Lock, MARK, Overview, Places, Progress, Running, is_from_store,
+    no_error_dialogs,
 };
 #[cfg(all(windows, test))]
-pub use windows::{is_from_store, settle, stuck};
+pub use windows::{settle, stuck};
 
 #[cfg(unix)]
 mod unix;

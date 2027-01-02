@@ -1,7 +1,9 @@
 //! Commands for PowerShell.
 
 use std::{
+    borrow::Cow,
     cell::Cell,
+    collections::BTreeMap,
     env,
     ffi::OsString,
     fs, io,
@@ -17,7 +19,10 @@ use std::{
 use super::{Command, Ran, Snapshot, Trouble, Went, changes};
 use crate::{
     irreversible::Language,
-    process::{self, Channels, End, Launch, Outcome, Paused, Progress, Running, Variables, Watch},
+    process::{
+        self, Channels, End, Launch, Lock, Outcome, Paused, Progress, Running, Variables, Watch,
+    },
+    stranger::{self, Stranger},
 };
 
 pub const LANGUAGE: Language = Language::PowerShell;
@@ -89,6 +94,11 @@ pub struct Interpreter {
 struct Launcher {
     program: OsString,
     variables: Variables,
+    /// Where they wait.
+    folder: PathBuf,
+    lock: Option<Lock>,
+    /// How many of them.
+    most: usize,
     spares: Mutex<Spares>,
     changed: Condvar,
     /// Whether Windows was stuck when somebody last tried to start one.
@@ -160,30 +170,34 @@ impl Interpreter {
         self.other.get_or_init(old).as_deref()
     }
 
-    fn with(program: PathBuf, mut variables: Variables, description: &'static str) -> Self {
-        for (name, value) in [
-            // We start many of them, and each would report that to Microsoft.
-            ("POWERSHELL_TELEMETRY_OPTOUT", "1"),
-            // Python can't write all characters into a pipe otherwise.
-            ("PYTHONIOENCODING", "utf-8"),
-            // `wsl --list` would write UTF-16.
-            ("WSL_UTF8", "1"),
-        ] {
-            if variables.get(name).is_none() {
-                variables.set(name, value);
-            }
+    fn with(program: PathBuf, variables: Variables, description: &'static str) -> Self {
+        Self {
+            launcher: Arc::new(Launcher::new(program, variables)),
+            description,
+            other: OnceLock::new(),
         }
+    }
+
+    /// The same one in a lock, where `folder` has one that fits in. `None` if it has to be
+    /// [downloaded](stranger::powershell::download) first.
+    pub fn program_for_lock(&self, folder: &Path) -> Option<PathBuf> {
+        let Launcher {
+            program, variables, ..
+        } = &*self.launcher;
+        stranger::powershell::find(Path::new(program), variables, folder)
+    }
+
+    /// All of its commands are in this lock, and the PowerShells that wait for them, too. They end with it.
+    pub fn in_lock(&self, program: PathBuf, stranger: &Stranger, lock: Lock) -> Self {
         Self {
             launcher: Arc::new(Launcher {
-                program: program.into(),
-                variables,
-                spares: Mutex::default(),
-                changed: Condvar::new(),
-                is_stuck: false.into(),
-                #[cfg(test)]
-                acts_stuck: false.into(),
+                folder: stranger.temporary.clone(),
+                lock: Some(lock),
+                // That's only for one session.
+                most: 1,
+                ..Launcher::new(program, stranger.variables.clone())
             }),
-            description,
+            description: self.description,
             other: OnceLock::new(),
         }
     }
@@ -246,9 +260,10 @@ impl Interpreter {
         // PowerShell stops practising when it sees the first byte.
         let mut message = b"!".to_vec();
         push_string(&mut message, &command.folder.to_string_lossy());
-        let count = i32::try_from(command.variables.len()).unwrap_or(i32::MAX);
+        let variables = self.launcher.changes(command.variables);
+        let count = i32::try_from(variables.len()).unwrap_or(i32::MAX);
         message.extend(count.to_le_bytes());
-        for (name, value) in command.variables {
+        for (name, value) in &*variables {
             push_string(&mut message, name);
             match value {
                 Some(value) => push_string(&mut message, &format!("={value}")),
@@ -356,7 +371,7 @@ impl Interpreter {
             let changes = match (reports.before, reports.after) {
                 (Some(before), Some(after)) => {
                     let mut before = before.variables;
-                    before.change(command.variables);
+                    before.change(&variables);
                     // Every shell gets another one, and it has to keep it.
                     before.remove(process::MARK);
                     Some(changes(&before, after))
@@ -387,9 +402,15 @@ pub fn go_on(paused: Paused, _command: &str, watch: Watch) -> Result<Went, Troub
 
 #[cfg(test)]
 impl Interpreter {
+    /// For somebody who has no other one.
+    pub fn from_store(variables: Variables) -> Self {
+        let program = r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\pwsh.exe";
+        Self::with(program.into(), variables, "PowerShell 7 on Windows")
+    }
+
     /// Whether nobody is starting another one at the moment.
     pub fn has_all_spares(&self) -> bool {
-        self.launcher.spares().waiting.len() == SPARES
+        self.launcher.spares().waiting.len() == self.launcher.most
     }
 
     pub fn start_one(&self) -> io::Result<Running> {
@@ -424,6 +445,55 @@ impl Drop for Interpreter {
 }
 
 impl Launcher {
+    fn new(program: PathBuf, mut variables: Variables) -> Self {
+        for (name, value) in [
+            // We start many of them, and each would report that to Microsoft.
+            ("POWERSHELL_TELEMETRY_OPTOUT", "1"),
+            // Python can't write all characters into a pipe otherwise.
+            ("PYTHONIOENCODING", "utf-8"),
+            // `wsl --list` would write UTF-16.
+            ("WSL_UTF8", "1"),
+        ] {
+            if variables.get(name).is_none() {
+                variables.set(name, value);
+            }
+        }
+        Self {
+            program: program.into(),
+            variables,
+            // Windows doesn't let anyone delete or rename a folder that a process is in. So nobody should wait in the
+            // user's folders.
+            folder: env::temp_dir(),
+            lock: None,
+            most: SPARES,
+            spares: Mutex::default(),
+            changed: Condvar::new(),
+            is_stuck: false.into(),
+            #[cfg(test)]
+            acts_stuck: false.into(),
+        }
+    }
+
+    /// What a command has to change, compared with what its PowerShell has. In a lock, Windows has replaced some of ours.
+    fn changes<'a>(
+        &self,
+        wanted: &'a BTreeMap<String, Option<String>>,
+    ) -> Cow<'a, BTreeMap<String, Option<String>>> {
+        if self.lock.is_none() {
+            return Cow::Borrowed(wanted);
+        }
+        let ours = ["LOCALAPPDATA", "TEMP", "TMP"].into_iter();
+        let ours = ours.filter_map(|name| {
+            let value = self.variables.get(name)?.to_str()?;
+            Some((name.to_owned(), Some(value.to_owned())))
+        });
+        let wanted = wanted
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()));
+        // The name can also be there in another way, such as `Temp`. That one comes later in here, so it counts.
+        Cow::Owned(ours.chain(wanted).collect())
+    }
+
     fn start(&self) -> io::Result<Running> {
         let started = self.try_to_start();
         match &started {
@@ -459,11 +529,9 @@ impl Launcher {
                 .chain([start_script(channels).into()])
                 .collect()
             },
-            // Windows doesn't let anyone delete or rename a folder that a process is in. So
-            // nobody should wait in the user's folders.
-            folder: &env::temp_dir(),
+            folder: &self.folder,
             variables: &self.variables,
-            lock: None,
+            lock: self.lock.as_ref(),
         })
     }
 
@@ -489,7 +557,7 @@ impl Launcher {
             if left.is_zero() {
                 break;
             }
-            if spares.waiting.len() < SPARES {
+            if spares.waiting.len() < self.most {
                 drop(spares);
                 let started = self.start();
                 spares = self.spares();
