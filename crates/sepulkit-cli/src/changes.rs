@@ -15,10 +15,7 @@ use sepulkit_link::{
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
-use crate::{
-    link::{Link, Result, Talk},
-    work,
-};
+use crate::link::{Link, Result, Talk};
 
 /// If the host is still looking at the files when a turn ends, somebody waits for it at most this long.
 pub const LONGEST_LOOK: Duration = Duration::from_secs(10);
@@ -79,40 +76,26 @@ pub async fn add_differences(link: &mut Link, list: &mut Changes) -> Result<()> 
     Ok(())
 }
 
-/// Takes back what the agent of this session has done in a file, or puts it back again. `file` can end with `:` and
-/// the number of a line.
-pub async fn undo(
-    link: &mut Link,
-    talk: &Talk,
-    file: &str,
-    puts_back: bool,
-    is_sure: bool,
-) -> Result<Undid> {
-    let own = work::own_session().filter(|_| link.there().is_none());
-    let is_own = own.as_ref() == Some(&talk.session);
-    if work::is_agent() && !is_own {
-        return Err(
-            "That's the work of another agent. Only that one can take it back, or the user.".into(),
-        );
-    }
+/// The same for this file. `FILE:LINE` is only about one of its changes.
+pub fn about(wish: &Undo, file: &str) -> Result<Undo> {
     let (file, line) = match file.rsplit_once(':') {
-        Some((file, line)) if !puts_back && !file.is_empty() => match line.parse() {
-            Ok(line) => (file, Some(line)),
-            Err(_) => return Err(format!("\"{line}\" isn't the number of a line.")),
-        },
+        // `C:\a.txt` has one, too.
+        Some((name, line)) if !wish.puts_back && !line.contains(['/', '\\']) => {
+            let number = line.parse();
+            let problem = |_| format!("\"{line}\" isn't the number of a line.");
+            (name, Some(number.map_err(problem)?))
+        }
         _ => (file, None),
     };
-    let wish = Undo {
-        channel: talk.session.clone(),
+    Ok(Undo {
         file: file.into(),
         line,
-        puts_back,
-        is_sure,
-        call: work::own_call()
-            .filter(|_| is_own)
-            .map(|call| call.to_string()),
-        ..Undo::default()
-    };
+        ..wish.clone()
+    })
+}
+
+/// Takes back what an agent has done in a file, or puts it back again.
+pub async fn undo(link: &mut Link, wish: &Undo) -> Result<Undid> {
     // Nobody wants this to happen later.
     link.request_now(UNDO, wish).await
 }

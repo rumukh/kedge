@@ -93,6 +93,8 @@ fn a_command_says_what_it_takes_away() {
         Language::Bash,
         &[
             ("rm a.txt ~/other/b.txt", "-~/other/b.txt -a.txt"),
+            // It saves the file itself.
+            ("sepulkit changes --undo a.txt --undo=b.txt", ""),
             ("rm -rf build ~/other/*.log", "-~/other[*.log] -build"),
             ("cd ~/other && rm -rf ./*", "-~/other[*]"),
             (

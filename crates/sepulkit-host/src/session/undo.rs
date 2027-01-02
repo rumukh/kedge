@@ -5,7 +5,7 @@
 //! be, and the safety net has what was in it. Only the list doesn't know that yet.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, PoisonError, mpsc},
 };
 
@@ -14,9 +14,8 @@ use sepulkit_changes::{
     disk::{Disk, Problem, Wish},
     look::{Name, path_of},
     report::Report,
-    rules::{Evidence, Spot, Undone},
+    rules::{Evidence, Piece, Spot, Undone},
     undo::{self, No, What},
-    watch::UntilNow,
     words,
 };
 use sepulkit_core::{
@@ -25,7 +24,8 @@ use sepulkit_core::{
     message::{Author, Part, UserMessage},
 };
 use sepulkit_link::changes::{Undid, Undo};
-use serde_json::Value;
+use sepulkit_store::StoreError;
+use serde_json::{Value, json};
 
 use super::{
     Job,
@@ -44,16 +44,40 @@ pub struct Done {
     undone: Undone,
     path: PathBuf,
     project: PathBuf,
-    /// What was known about its turn until now. `None` if that's still running, because then, it says it at its end.
+    /// The turn that it was about, or the first one if there are several.
+    first: PromptId,
+    /// What was known about it until now. `None` if it's still running, because then, it says that at its end.
     about: Option<(Changed, Report)>,
     /// What the agent hears about it. `None` if it has done that itself.
     note: Option<String>,
 }
 
-/// A turn, and what's known about it. If it's still running, nobody has saved that yet.
+/// A turn, and what's known about it.
 struct Turn {
+    /// The first one if it's about several.
+    first: PromptId,
+    /// How it's saved. `None` if it's still running.
     changed: Option<Changed>,
     report: Report,
+}
+
+/// Why nothing has happened.
+enum Stop {
+    /// In words for people.
+    Because(String),
+    Failed(Fault),
+}
+
+impl From<Fault> for Stop {
+    fn from(fault: Fault) -> Self {
+        Self::Failed(fault)
+    }
+}
+
+impl From<StoreError> for Stop {
+    fn from(problem: StoreError) -> Self {
+        Self::Failed(problem.into())
+    }
 }
 
 /// `call` is the one in [`Undo::call`]. Blocks.
@@ -64,23 +88,41 @@ pub fn undo(
     call: Option<ExecutionId>,
     by: Option<GrantId>,
 ) -> Result<Undid, Fault> {
-    let stopped = |text: String| Ok(Undid::Stopped { text, lines: None });
     // One after the other. Otherwise, a second click would find what the first one has left.
     let _turn = host.undoing.lock().unwrap_or_else(PoisonError::into_inner);
+    match undo_now(host, session, params, call, by) {
+        Ok(undid) => Ok(undid),
+        Err(Stop::Because(text)) => Ok(Undid::Stopped { text, lines: None }),
+        Err(Stop::Failed(fault)) => Err(fault),
+    }
+}
+
+fn undo_now(
+    host: &Arc<Host>,
+    session: SessionId,
+    params: &Undo,
+    call: Option<ExecutionId>,
+    by: Option<GrantId>,
+) -> Result<Undid, Stop> {
     let turns = turns(host, session, params, call)?;
-    // All of that may have taken a while.
-    host.devices.check(by)?;
-    let (at, name) = match choose(&turns, params) {
-        Ok(chosen) => chosen,
-        Err(why) => return stopped(why),
-    };
+    let (at, name) = choose(&turns, params)?;
     let reports: Vec<Report> = turns.iter().map(|turn| turn.report.clone()).collect();
     let report = &reports[at];
     let (evidence, file) = (&report.evidence, around(report).name(&name));
-    let what = match what(params, evidence, &name) {
-        Ok(what) => what,
-        Err(why) => return stopped(why),
-    };
+    if turns[at].changed.is_none() && call.is_none() {
+        // What people see of it can change under their hands.
+        return Err(Stop::Because(format!(
+            "The agent has changed {} in a turn that's still running. So tell it what you don't want, or wait until \
+             it's done.",
+            words::code(&file)
+        )));
+    }
+    let what = what(params, evidence, &name)?;
+    if call.is_some() {
+        may_change(host, session, &path_of(&name, report.top.as_ref()))?;
+    }
+    // All of that may have taken a while.
+    host.devices.check(by)?;
     let does = if params.puts_back { "redo" } else { "undo" };
     let line = params
         .line
@@ -101,7 +143,7 @@ pub fn undo(
     });
     let undone = match done {
         Ok(undone) => undone,
-        Err(Problem::Failed(why)) => return stopped(why),
+        Err(Problem::Failed(why)) => return Err(Stop::Because(why)),
         Err(Problem::No(why)) => {
             let text = words::why_not(evidence, &name, &why);
             let lines = |at: &std::ops::Range<usize>| [at.start as u64 + 1, at.end as u64];
@@ -115,13 +157,17 @@ pub fn undo(
             });
         }
     };
+    let undone = Undone {
+        by_agent: call.is_some(),
+        ..undone
+    };
 
-    let Turn { changed, report } = turns.into_iter().nth(at).ok_or_else(gone)?;
-    let project = PathBuf::from(&report.top);
-    let mut after = report.evidence.clone();
+    let turn = turns.into_iter().nth(at).ok_or_else(gone)?;
+    let project = PathBuf::from(&turn.report.top);
+    let mut after = turn.report.evidence.clone();
     after.undone.push(undone.clone());
-    let mut text = words::done(&after, &undone);
-    let list = changed.as_ref().map(|changed| {
+    let mut text = words::done(&after, &undone, params.turn.is_none());
+    let list = turn.changed.as_ref().map(|changed| {
         let content = Content::Changes {
             talk: session.into(),
             turn: changed.turn,
@@ -135,8 +181,10 @@ pub fn undo(
         path: path_of(&undone.name, &project),
         undone,
         project,
-        about: changed.map(|changed| (changed, report)),
+        first: turn.first,
+        about: turn.changed.map(|changed| (changed, turn.report)),
     });
+    // That's for everybody to know now, even if the device isn't allowed to do anything any more.
     host.sessions
         .send(host, session, Job::Undone { done, answer });
     if !is_saved.recv().is_ok_and(|saved| saved) {
@@ -152,10 +200,10 @@ fn turns(
     session: SessionId,
     params: &Undo,
     call: Option<ExecutionId>,
-) -> Result<Vec<Turn>, Fault> {
+) -> Result<Vec<Turn>, Stop> {
     let talk = Talk::from(session);
     let wanted = params.turn.as_deref().map(names::prompt_id);
-    // If it's about a certain turn, that one has ended.
+    // Nobody has the list of a turn that's still running.
     let now = match wanted {
         Some(_) => None,
         None => changes::running(host, session, call)?,
@@ -174,79 +222,94 @@ fn turns(
     }
     let reader = talk.read(&host.store)?;
     let saved = match &now {
-        Some(UntilNow { from, .. }) => reader.all_changed(..*from)?,
+        Some(now) => reader.all_changed(..now.from)?,
         None => reader.all_changed(..)?,
     };
+    if let Some(turn) = wanted.filter(|turn| !saved.known.iter().any(|it| it.turn == *turn)) {
+        return Err(Stop::Because(match reader.changed(turn)? {
+            Some(_) => {
+                "The agent has gone on with this since, so there's a newer list of it.".into()
+            }
+            None => "Nobody has looked at what has changed in this turn.".into(),
+        }));
+    }
     let saved = saved.known.into_iter().filter_map(|changed| {
         let report = report_in(&changed)?;
         Some(Turn {
+            first: changed.from.unwrap_or(changed.turn),
             changed: Some(changed),
             report,
         })
     });
     let now = now.map(|now| Turn {
+        first: now.from,
         changed: None,
         report: now.report,
     });
     Ok(saved.chain(now).collect())
 }
 
-/// Which turn it's about, and what the file is called there. The error is for people.
-fn choose(turns: &[Turn], params: &Undo) -> Result<(usize, Name), String> {
+/// Which turn it's about, and what the file is called there.
+fn choose(turns: &[Turn], params: &Undo) -> Result<(usize, Name), Stop> {
     let file = words::code(&params.file);
-    let find = |turn: &Turn| {
+    let find = |turn: &Turn| -> Result<Option<Name>, Stop> {
         let found = words::find(&turn.report.evidence, &around(&turn.report), &params.file);
-        found.cloned().map_err(|several| {
-            let several: Vec<String> = several.iter().map(|it| words::code(it)).collect();
-            (!several.is_empty())
-                .then(|| format!("{file} can be several files: {}.", several.join(", ")))
-        })
+        match found {
+            Ok(name) => Ok(Some(name.clone())),
+            Err(several) if several.is_empty() => Ok(None),
+            Err(several) => {
+                let several: Vec<String> = several.iter().map(|it| words::code(it)).collect();
+                Err(Stop::Because(format!(
+                    "{file} can be several files: {}.",
+                    several.join(", ")
+                )))
+            }
+        }
     };
     if let Some(id) = &params.turn {
         let id = names::prompt_id(id);
         let is_it = |turn: &Turn| turn.changed.as_ref().is_some_and(|it| it.turn == id);
-        let at = turns.iter().position(is_it);
-        let at = at.ok_or("Nobody has looked at what has changed in this turn.")?;
-        let name = find(&turns[at]);
-        let name =
-            name.map_err(|why| why.unwrap_or(format!("{file} isn't in the list of this turn.")));
-        return Ok((at, name?));
+        let at = turns.iter().position(is_it).ok_or_else(gone)?;
+        let name = find(&turns[at])?;
+        let missing = || Stop::Because(format!("{file} isn't in the list of this turn."));
+        return Ok((at, name.ok_or_else(missing)?));
     }
+    let mut last = None;
     for (at, turn) in turns.iter().enumerate().rev() {
+        let Some(name) = find(turn)? else { continue };
         let evidence = &turn.report.evidence;
-        match find(turn) {
-            Err(None) => {}
-            Err(Some(several)) => return Err(several),
-            Ok(name) => {
-                let is_it = match params.puts_back {
-                    true => undo::undone(&evidence.undone, &name).next().is_some(),
-                    false => evidence.files[&name].iter().any(|it| it.who.is_own()),
-                };
-                if is_it {
-                    return Ok((at, name));
-                }
-            }
+        let undone = undo::undone(&evidence.undone, &name).last();
+        if params.puts_back {
+            let when = undone.map(|it| it.at);
+            last = last.max(when.map(|when| (when, at, name)));
+            continue;
+        }
+        let pieces = evidence.files.get(&name).into_iter().flatten();
+        // If it's taken back already, this says so. Nobody wants to have it go on with an earlier turn then.
+        if undone.is_some() || pieces.into_iter().any(|it: &Piece| it.who.is_own()) {
+            return Ok((at, name));
         }
     }
-    Err(match params.puts_back {
+    if let Some((_, at, name)) = last {
+        return Ok((at, name));
+    }
+    Err(Stop::Because(match params.puts_back {
         true => format!("Nothing is taken back in {file}."),
         false => {
             format!("It isn't certain that the agent of this session has ever changed {file}.")
         }
-    })
+    }))
 }
 
-/// What of this file it's about. The error is for people.
-fn what(params: &Undo, evidence: &Evidence, name: &Name) -> Result<What, String> {
-    // In sentences, it has the same name that the person has used.
+/// What of this file it's about.
+fn what(params: &Undo, evidence: &Evidence, name: &Name) -> Result<What, Stop> {
     let file = words::code(&params.file);
     if params.puts_back {
         let last = || undo::undone(&evidence.undone, name).last();
         let id = params.undone.as_deref().map(Into::into);
         let id = id.or_else(|| last().map(|last| last.id.clone()));
-        return id
-            .map(What::Undone)
-            .ok_or_else(|| format!("Nothing is taken back in {file}."));
+        let nothing = || Stop::Because(format!("Nothing is taken back in {file}."));
+        return id.map(What::Undone).ok_or_else(nothing);
     }
     if let Some(part) = &params.part {
         return Ok(What::Spot(Spot {
@@ -258,7 +321,32 @@ fn what(params: &Undo, evidence: &Evidence, name: &Name) -> Result<What, String>
         return Ok(What::File);
     };
     let spot = undo::spot_at(evidence, name, line).map(What::Spot);
-    spot.ok_or_else(|| format!("The agent hasn't changed anything at line {line} of {file}."))
+    let missing = || format!("The agent hasn't changed anything at line {line} of {file}.");
+    spot.ok_or_else(|| Stop::Because(missing()))
+}
+
+/// Some files are only changed by an agent if the user agrees. So it can't do that here either, because here, nobody asks
+/// them.
+fn may_change(host: &Arc<Host>, session: SessionId, file: &Path) -> Result<(), Stop> {
+    let (answer, place) = mpsc::channel();
+    host.sessions.send(host, session, Job::Place(answer));
+    let (place, allows_all) = place.recv().map_err(|_| gone())?;
+    // In a folder that isn't trusted, they've agreed to this very command.
+    if allows_all || !place.trusted {
+        return Ok(());
+    }
+    let arguments = json!({ "path": file, "content": "" });
+    let write = host.tools.get("write").ok_or_else(gone)?;
+    let why = match write.check(&arguments, &place) {
+        Ok(check) => check.needs_approval,
+        Err(why) => Some(why),
+    };
+    match why {
+        Some(why) => Err(Stop::Because(format!(
+            "{why} So change it with `edit`, which asks the user."
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn gone() -> Fault {
@@ -272,6 +360,7 @@ impl Open {
             undone,
             path,
             project,
+            first,
             about,
             note,
         } = done;
@@ -283,9 +372,9 @@ impl Open {
             was_running: running.is_some(),
             ..undone
         };
-        let by = note.is_none().then(|| self.summary.title.clone());
+        let by = undone.by_agent.then(|| self.summary.title.clone());
         let watcher = &self.changes.watcher;
-        watcher.has_undone(&undone, path, project, by.as_deref());
+        watcher.has_undone(&undone, first, path, project, by.as_deref());
         let mut is_saved = true;
         if let Some((changed, mut report)) = about {
             report.evidence.undone.push(undone.clone());

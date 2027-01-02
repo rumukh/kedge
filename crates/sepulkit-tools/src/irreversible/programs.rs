@@ -233,6 +233,8 @@ pub fn changed<'a>(name: &str, arguments: &'a [String]) -> Vec<&'a str> {
         }
         "docker" | "podman" if words.contains(&"cp") => only(words.last()),
         "gh" if !words.iter().any(|it| ["clone", "download"].contains(it)) => Vec::new(),
+        // With `--undo`, it saves the file itself.
+        "sepulkit" if words.first() == Some(&"changes") => Vec::new(),
         _ if builds(name) => {
             let mut arguments = arguments.iter();
             let mut changed = Vec::new();
