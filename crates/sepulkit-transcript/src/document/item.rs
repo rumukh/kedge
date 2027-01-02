@@ -15,7 +15,7 @@ use sepulkit_link::extension::{self, ImageInText, NoteExtra, StretchReason};
 use super::{
     Sent, Wish,
     drawing::{self, Drawable, HEAD, count_pieces, first_to_show},
-    outcome::Outcome,
+    outcome::{self, Outcome},
     row::{
         Choice, Content, Drawn, Failure, Frame, Gap, Key, Line, Note, Place, Question, Row, Time,
         Tone, Way, What,
@@ -29,7 +29,7 @@ use crate::{
     markdown::{self, Markdown},
     recording::Recording,
     rich::Rich,
-    safe, sentence, words,
+    safe, sentence, undo, words,
 };
 
 /// Thinking without a text is only worth a line if it took as long as this, in milliseconds.
@@ -51,6 +51,10 @@ pub struct Context<'a> {
     pub device: Option<&'a str>,
     pub is_view_only: bool,
     pub offers_all: bool,
+    /// How it goes with what the user has wanted to take back.
+    pub undos: &'a HashMap<Key, undo::State>,
+    /// Another one as soon as somebody has taken something back. `None` if nobody has.
+    pub version: Option<&'a str>,
 }
 
 #[derive(Clone, Copy)]
@@ -99,6 +103,8 @@ pub struct Item {
     group: Group,
     /// What the host has found for this text, each with what it calls it.
     found: Vec<(String, Found)>,
+    /// Somebody has taken something back in its turn, and the document hasn't heard of that yet.
+    pub has_new_list: bool,
 }
 
 /// The group that it's in. That shows all images of its calls. As long as it's closed, it also shows their
@@ -319,6 +325,7 @@ impl Item {
             is_newest: false,
             group: Group::None,
             found: Vec::new(),
+            has_new_list: false,
         }
     }
 
@@ -490,7 +497,12 @@ impl Item {
             (kind, _) => {
                 let new = Kind::new(part, can_grow);
                 (!kind.says_the_same(&new)).then(|| {
-                    *kind = new;
+                    match (kind, new) {
+                        (Kind::Outcome { outcome, .. }, Kind::Outcome { outcome: new, .. }) => {
+                            self.has_new_list |= outcome.replace(new.summary);
+                        }
+                        (kind, new) => *kind = new,
+                    }
                     0
                 })
             }
@@ -806,9 +818,16 @@ impl Item {
                 is_outdated: true, ..
             } => Vec::new(),
             Kind::Outcome { outcome, .. } => {
-                let open = context.open;
-                let is_open = |place| open.contains(&self.key(turn, place));
-                let made = outcome.rows(context.contents, &is_open, context.is_last);
+                let (open, undos) = (context.open, context.undos);
+                let made = outcome.rows(&mut outcome::Surroundings {
+                    turn: context.turn_id,
+                    contents: context.contents,
+                    version: context.version,
+                    is_open: &|place| open.contains(&self.key(turn, place)),
+                    undo: &|place| undos.get(&self.key(turn, place)).cloned(),
+                    is_view_only: context.is_view_only,
+                    is_last: context.is_last,
+                });
                 made.into_iter()
                     .map(|(place, gap, level, content)| row(place, gap, level, content))
                     .collect()
@@ -938,7 +957,7 @@ impl Kind {
                 let extra = extension::from_meta(part.meta.as_ref()).unwrap_or(NoteExtra::Other);
                 if let NoteExtra::Changes(summary) = extra {
                     return Self::Outcome {
-                        outcome: Outcome { summary },
+                        outcome: Outcome::new(summary),
                         is_outdated: false,
                     };
                 }
@@ -1094,7 +1113,7 @@ impl Kind {
             (Self::Found { found, .. }, Self::Found { found: other, .. }) => found == other,
             // The turns after it say whether it's outdated.
             (Self::Outcome { outcome, .. }, Self::Outcome { outcome: other, .. }) => {
-                outcome == other
+                outcome.summary == other.summary
             }
             _ => false,
         }
@@ -1175,22 +1194,12 @@ fn detail_rows(
             continue;
         };
         let gap = match detail {
-            Detail::Code { is_first, .. } | Detail::Diff { is_first, .. } if *is_first => {
-                Gap::Small
-            }
-            Detail::Code { .. } | Detail::Diff { .. } | Detail::Fold(_) => Gap::None,
+            _ if detail.goes_on() == Some(true) => Gap::None,
             // It's about what's above it.
             Detail::Quote(_) if was_want => Gap::Tiny,
             // What it could do is the point. The rest only says why.
             Detail::Quote(_) | Detail::Caption(_) if was_means => Gap::Medium,
-            Detail::Caption(_)
-            | Detail::Note(_)
-            | Detail::Problem(_)
-            | Detail::Want(..)
-            | Detail::Change(_)
-            | Detail::Toggle { .. }
-            | Detail::Quote(_)
-            | Detail::Means(_) => Gap::Small,
+            _ => Gap::Small,
         };
         was_means = matches!(detail, Detail::Means(_));
         was_want = match detail {

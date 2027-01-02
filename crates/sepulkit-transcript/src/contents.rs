@@ -113,6 +113,12 @@ impl Contents {
         &self.known[&name]
     }
 
+    /// Something that has no nonce, if it's there. Otherwise, nobody asks for it.
+    pub fn known(&self, uri: &str) -> Option<&Content> {
+        let content = self.known.get(uri);
+        content.filter(|content| matches!(content, Content::Text(..)))
+    }
+
     /// Whether it's still on its way, at least some of it.
     pub fn is_coming(&self, name: &str) -> bool {
         match self.known.get(name) {

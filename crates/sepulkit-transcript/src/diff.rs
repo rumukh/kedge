@@ -42,6 +42,15 @@ pub struct Piece {
     pub continues: bool,
 }
 
+impl Piece {
+    /// How many digits there has to be room for, before the lines.
+    pub fn digits(&self) -> usize {
+        let numbers = self.lines.iter().filter_map(|line| line.old.max(line.new));
+        let largest = numbers.max();
+        largest.map_or(0, |number| number.to_string().len().max(3))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
     pub change: Change,
@@ -130,6 +139,18 @@ fn is_complete(lines: &[&str]) -> bool {
 /// Reads what agents' tools say about a change. It has no names of files. Nothing in a line can
 /// make it look like several ones.
 pub fn read(diff: &str, maker: Maker, language: Option<Language>) -> Vec<Piece> {
+    pieces(&raw(diff, maker), language)
+}
+
+/// The same for a single change, without the line that says that something is left out above it. Also
+/// says whether that's so.
+pub fn read_change(diff: &str, language: Option<Language>) -> (bool, Vec<Piece>) {
+    let lines = raw(diff, Maker::Unknown);
+    let has_gap = lines.first().is_some_and(|it| it.change == Change::Gap);
+    (has_gap, pieces(&lines[has_gap.into()..], language))
+}
+
+fn raw(diff: &str, maker: Maker) -> Vec<Raw<'_>> {
     let mut lines = Vec::new();
     let (mut old, mut new) = (1, 1);
     for text in self::lines(diff, maker) {
@@ -172,7 +193,7 @@ pub fn read(diff: &str, maker: Maker, language: Option<Language>) -> Vec<Piece> 
         }
         lines.push(line);
     }
-    pieces(&lines, language)
+    lines
 }
 
 /// Compares two texts. Nobody knows where they are in the file, so the lines have no numbers. Every

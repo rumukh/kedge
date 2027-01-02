@@ -191,7 +191,8 @@ enum Chunk {
 fn has_meaning(content: &Content) -> bool {
     match content {
         Content::Block { block, .. } => matches!(block.kind, Kind::Rule),
-        Content::Detail(detail) => matches!(detail, Detail::Fold(_)),
+        Content::Detail(Detail::Fold(_)) => true,
+        Content::Detail(Detail::Undo(offer)) => offer.edge.is_some_and(|edge| edge.has_gap),
         // It's an empty line between others.
         Content::Prompt(prompt) => prompt.text.is_empty() && !(prompt.is_first && prompt.is_last),
         _ => false,
@@ -401,18 +402,7 @@ fn is_same_box(before: &Row, row: &Row) -> bool {
             Kind::Table(table) => !table.is_first,
             _ => block.continues,
         },
-        (Content::Detail(_), Content::Detail(detail)) => match detail {
-            Detail::Code { is_first, .. } | Detail::Diff { is_first, .. } => !is_first,
-            Detail::Fold(_) => true,
-            Detail::Caption(_)
-            | Detail::Note(_)
-            | Detail::Problem(_)
-            | Detail::Want(..)
-            | Detail::Change(_)
-            | Detail::Toggle { .. }
-            | Detail::Quote(_)
-            | Detail::Means(_) => false,
-        },
+        (Content::Detail(_), Content::Detail(detail)) => detail.goes_on() == Some(true),
         _ => false,
     }
 }
@@ -477,6 +467,8 @@ fn join_code(parts: &[Part]) -> String {
                 (piece.text.written(part.clone()), piece.continues)
             }
             Content::Detail(Detail::Fold(text)) => (format!("[{}]", text.text()), false),
+            // An empty line between two changes.
+            Content::Detail(Detail::Undo(_)) => (String::new(), false),
             _ => continue,
         };
         if index > 0 && !continues {
@@ -512,11 +504,24 @@ fn copy_box(parts: &[Part]) -> String {
                 false => format!("* {text} ({})", line.note),
             }
         }
-        Content::Detail(Detail::Diff { .. }) => {
+        Content::Detail(Detail::Diff { .. } | Detail::Undo(_))
+            if parts.len() > 1 || is_diff(row) =>
+        {
             let mut lines = String::new();
             for (row, part) in parts {
-                if let Content::Detail(Detail::Diff { piece, .. }) = &*row.content {
-                    add_diff_lines(piece, part, &mut lines);
+                match &*row.content {
+                    Content::Detail(Detail::Diff { piece, .. }) => {
+                        add_diff_lines(piece, part, &mut lines);
+                    }
+                    Content::Detail(Detail::Undo(offer))
+                        if offer.edge.is_some_and(|edge| edge.has_gap) =>
+                    {
+                        if !lines.is_empty() {
+                            lines.push('\n');
+                        }
+                        lines.push_str(diff::Change::Gap.sign());
+                    }
+                    _ => {}
                 }
             }
             in_fence(&lines, "diff")
@@ -531,6 +536,10 @@ fn copy_box(parts: &[Part]) -> String {
             .text()
             .map_or(String::new(), |text| text.markdown(part.clone())),
     }
+}
+
+fn is_diff(row: &Row) -> bool {
+    matches!(&*row.content, Content::Detail(Detail::Diff { .. }))
 }
 
 fn copy_block(block: &Block, parts: &[Part]) -> String {

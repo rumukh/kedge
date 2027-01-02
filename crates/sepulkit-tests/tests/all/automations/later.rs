@@ -889,7 +889,10 @@ async fn a_session_that_is_blocked_lifts_no_limit() {
     assert_eq!(about(&run).said, "They hang.");
     rig.command("build").await;
     let count = rig.requests().len();
-    let session = |it: &Follower| Some(talk_of(find(it, "build")?.runs.first()?));
+    let session = |it: &Follower| {
+        let run = find(it, "build")?.runs.first()?;
+        run.primary_session.is_some().then(|| talk_of(run))
+    };
     let talk = client.until("the session of the build", session).await;
     rig.kill_host();
 

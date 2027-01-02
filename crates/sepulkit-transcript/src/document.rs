@@ -13,6 +13,7 @@ use std::{
 };
 
 use ahp_types::{commands::ResourceReadResult, state::ChatState};
+use sepulkit_link::changes::Undid;
 
 use crate::{
     call::Detail,
@@ -21,7 +22,7 @@ use crate::{
     gallery::{Image, Look},
     markdown::Kind,
     parts::Sheet,
-    safe,
+    safe, undo,
 };
 
 mod copy;
@@ -126,6 +127,11 @@ struct Around {
     is_view_only: bool,
     /// They can also allow everything from now on.
     offers_all: bool,
+    /// How it goes with what they have wanted to take back, or to put back again.
+    undos: HashMap<Key, undo::State>,
+    /// How often a turn got another list since this was opened, and the same as a name for a version.
+    lists: usize,
+    version: Option<String>,
 }
 
 /// How much is shown of the name of a device, in characters. Sepulkit never gives them longer ones.
@@ -271,14 +277,19 @@ impl Document {
         new.any(|rows| rows.start <= last && first < rows.end)
     }
 
+    /// Whether one of these changes, which have just been made, is in the same part of its turn.
+    pub fn is_beside(&self, key: Key, changes: &[Change]) -> bool {
+        let mut new = changes
+            .iter()
+            .flat_map(|it| &self.rows[it.old.start..it.old.start + it.new]);
+        new.any(|row| (row.key.turn, row.key.part) == (key.turn, key.part))
+    }
+
     /// The last row of a box around code that starts with this row.
     pub fn end_of_box(&self, first: usize) -> usize {
         let rest = self.rows[first + 1..].iter();
         let same = rest.take_while(|row| match &*row.content {
-            Content::Detail(Detail::Code { is_first, .. } | Detail::Diff { is_first, .. }) => {
-                !is_first
-            }
-            Content::Detail(Detail::Fold(_)) => true,
+            Content::Detail(detail) => detail.goes_on() == Some(true),
             Content::View(_) | Content::Drawn(_) => false,
             Content::Block { block, .. } => {
                 matches!(&block.kind, Kind::Code(code) if !code.is_first)
@@ -374,6 +385,7 @@ impl Document {
         let mut waiting = Vec::new();
         // How many rows are gone with the turns before which one.
         let mut gone = Vec::new();
+        let mut has_new_list = false;
         for (index, view) in ended.chain(active).enumerate() {
             if self.turns.get(index).is_none_or(|turn| turn.id != view.id) {
                 waiting.extend(self.turns.drain(index..).rev());
@@ -383,6 +395,20 @@ impl Document {
             let turn = &mut self.turns[index];
             let has_changed = turn.update(&view, index + 1 == last);
             turn.is_stale |= has_changed || turn.is_live() && is_active_elsewhere;
+            if has_changed && turn.take_new_list() {
+                has_new_list = true;
+                let list = turn.outcome().map_or("", |it| &it.summary.list);
+                let undos = &mut self.around.undos;
+                undos.retain(|it, state| it.turn != turn.number || state.is_about(list));
+            }
+        }
+        if has_new_list {
+            // What's in the list of the session may be in any other one, too.
+            self.around.lists += 1;
+            self.around.version = Some(self.around.lists.to_string());
+            for turn in &mut self.turns {
+                turn.is_stale |= turn.forget_lists();
+            }
         }
         waiting.extend(self.turns.drain(last..).rev());
         gone.extend(waiting.iter().rev().map(|turn| (last, turn.count)));
@@ -466,7 +492,44 @@ impl Document {
         };
         from.remove(&key);
         to.insert(key);
+        // Whoever goes on has read what the host has said about the last one.
+        self.around.undos.retain(|it, state| {
+            *state == undo::State::UnderWay || (it.turn, it.part) != (key.turn, key.part)
+        });
         self.make_again(key, !was_open)
+    }
+
+    /// The user wants to take back what this row is about, or to put it back again. `is_sure` says that they want it
+    /// although not all of it is from the agent for certain. The host has to do what this returns.
+    pub fn undo(&mut self, key: Key, is_sure: bool) -> (Option<undo::Order>, Vec<Change>) {
+        let row = self.find(key).map(|row| &*self.rows[row].content);
+        let wanted = match row {
+            Some(Content::Detail(Detail::Undo(offer))) => offer.order(is_sure),
+            _ => None,
+        };
+        let Some(undo) = wanted else {
+            return (None, Vec::new());
+        };
+        let changes = self.set_undo(key, undo::State::UnderWay);
+        (Some(undo::Order { key, undo }), changes)
+    }
+
+    /// They don't want it any more, because not all of it is from the agent for certain.
+    pub fn leave(&mut self, key: Key) -> Vec<Change> {
+        self.set_undo(key, undo::State::Ready)
+    }
+
+    /// What has come of it, or why nobody knows. If something has changed, the chat says where the new list is.
+    pub fn undone(&mut self, order: &undo::Order, answer: Result<Undid, String>) -> Vec<Change> {
+        self.set_undo(order.key, undo::State::of(answer))
+    }
+
+    fn set_undo(&mut self, key: Key, state: undo::State) -> Vec<Change> {
+        match state {
+            undo::State::Ready => self.around.undos.remove(&key),
+            state => self.around.undos.insert(key, state),
+        };
+        self.make_again(key, false)
     }
 
     /// Loads again what a row is about, because that didn't work.
@@ -678,7 +741,8 @@ impl Document {
         let languages = self.around.drawings.languages();
         self.renew(|turn| {
             let has_code = turn.forget_drawings(false, &languages);
-            turn.forget_decisions() || has_code
+            let has_outcome = turn.forget_outcome();
+            turn.forget_decisions() || has_code || has_outcome
         })
     }
 

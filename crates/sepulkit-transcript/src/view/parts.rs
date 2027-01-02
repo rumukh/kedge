@@ -138,7 +138,10 @@ impl RowView {
                 let code = self.code(&text.rich, text.start, false);
                 self.code_box(code, None, true, true).into_any_element()
             }
-            Node::Diff { piece, start } => self.diff(piece, *start, true, true).into_any_element(),
+            Node::Diff { piece, start } => {
+                let changes = self.diff(piece, *start, true);
+                self.boxed(true, true).child(changes).into_any_element()
+            }
             Node::Picture { picture, label } => {
                 show_picture(picture, label, place.width).into_any_element()
             }

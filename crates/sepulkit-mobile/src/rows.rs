@@ -20,6 +20,7 @@ use sepulkit_transcript::{
     markdown::{self, Alignment, Block, Marker, Nest},
     recording::{self, Recording},
     rich::{Rich, Style},
+    undo::{Offer, State},
 };
 use serde::{Deserialize, Serialize};
 
@@ -183,6 +184,26 @@ pub enum Content {
         lines: Vec<DiffLine>,
         is_first: bool,
         is_last: bool,
+        /// Somebody has taken it back.
+        #[serde(default, skip_serializing_if = "is_false")]
+        is_undone: bool,
+    },
+    /// Takes back something that the agent has changed, or puts it back again, see [`Order::Undo`].
+    ///
+    /// [`Order::Undo`]: crate::message::Order::Undo
+    Undo {
+        /// It's the upper edge of a change, in the same box. Otherwise, it's about the whole file.
+        edge: Option<Edge>,
+        /// What's taken back, or what the host has said about that.
+        done: Option<Text>,
+        /// What the button says, and what it's called for people who can't see what's around it. `None` if there isn't
+        /// one.
+        button: Option<String>,
+        name: Option<String>,
+        is_under_way: bool,
+        /// Why nothing has happened. If it `asks`, the user can want it all the same.
+        problem: Option<Text>,
+        asks: bool,
     },
     /// Stands for lines that aren't shown.
     Fold {
@@ -246,6 +267,16 @@ pub enum Content {
         is_stopping: bool,
         problem: Option<String>,
     },
+}
+
+/// Where a change begins, in the box with all changes of a file.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Edge {
+    /// The box begins here, too.
+    pub is_first: bool,
+    /// The file has more lines before this one.
+    pub has_gap: bool,
 }
 
 /// The lists and quotes that something is in.
@@ -872,12 +903,16 @@ fn from_detail(detail: &Detail) -> Content {
             piece,
             is_first,
             is_last,
+            is_undone,
+            ..
         } => Content::Diff {
             lines: diff_lines(piece),
             text: (&piece.text).into(),
             is_first: *is_first,
             is_last: *is_last,
+            is_undone: *is_undone,
         },
+        Detail::Undo(offer) => from_offer(offer),
         Detail::Fold(text) => Content::Fold {
             text: text.text().to_owned(),
         },
@@ -889,6 +924,32 @@ fn from_detail(detail: &Detail) -> Content {
         Detail::Want(_, text) => remark(text, Sign::Want),
         Detail::Change(text) => remark(text, Sign::Change),
         Detail::Quote(text) => remark(text, Sign::Quote),
+    }
+}
+
+fn from_offer(offer: &Offer) -> Content {
+    let done = || {
+        offer
+            .done
+            .as_deref()
+            .map(|done| Text::from(&Rich::title(done)))
+    };
+    let (done, problem) = match &offer.state {
+        State::Done(text, _) => (Some(text.into()), None),
+        State::Asks(text) | State::Stopped(text) => (done(), Some(text.into())),
+        State::Ready | State::UnderWay => (done(), None),
+    };
+    Content::Undo {
+        edge: offer.edge.map(|edge| Edge {
+            is_first: edge.is_first,
+            has_gap: edge.has_gap,
+        }),
+        done,
+        button: offer.button.clone(),
+        name: offer.name(),
+        is_under_way: !offer.is_ready(),
+        problem,
+        asks: matches!(offer.state, State::Asks(_)),
     }
 }
 

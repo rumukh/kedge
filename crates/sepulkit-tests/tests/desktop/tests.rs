@@ -257,6 +257,10 @@ pub const ALL: &[Test] = &[
         "a_turn_ends_with_what_it_has_changed",
         outcome::a_turn_ends_with_what_it_has_changed,
     ),
+    (
+        "what_an_agent_has_changed_can_be_taken_back",
+        outcome::what_an_agent_has_changed_can_be_taken_back,
+    ),
     ("what_was_written_outlives_its_session", || {
         let rig = Rig::with_host();
         let part = Process::start(&rig, "gone/before");
@@ -2489,7 +2493,9 @@ async fn before_a_crash(app: &mut Driver) {
     app.wait(Duration::from_millis(500)).await;
     app.until_editor().await;
     std::fs::remove_file(&drafts).unwrap();
-    std::fs::rename(&aside, &drafts).unwrap();
+    // If the app was faster, it has a new one with everything in it.
+    let back = std::fs::rename(&aside, &drafts);
+    assert!(back.is_ok() || drafts.is_dir(), "{back:?}");
     app.until_it("disk that works", |frame, _| frame.not_saved().is_none())
         .await;
     app.type_in("a sen");

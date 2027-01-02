@@ -273,8 +273,18 @@ class Conversation(
     /** The next change is what the user wants to see. */
     private var staysHere = false
 
+    /**
+     * The row with the button that the user has tapped last, if that also changes what's above it. It stays below the
+     * finger until they go somewhere else.
+     */
+    private var tapped: Int? = null
+
     /** Whether the user has gone somewhere else since Rust has heard where they are. */
     var hasMoved = false
+        set(value) {
+            field = value
+            if (value) tapped = null
+        }
 
     /** What the user is writing. */
     val draft = TextFieldState()
@@ -402,6 +412,8 @@ class Conversation(
             place = show.place
             follows = false
         }
+        val tapped = list.layoutInfo.visibleItemsInfo.find { it.key == tapped }
+        if (tapped != null) follows = false
         val isAtEnd = follows || !list.canScrollForward
         for (change in show.changes) {
             rows.removeRange(change.at, change.at + change.remove)
@@ -409,7 +421,12 @@ class Conversation(
             if (change.rows.any { it.isAsked }) version++
         }
         val isOpened = show.opened?.let(::bringUp) ?: false
-        if (isAtEnd && !staysHere && !isOpened) goToEnd()
+        val at = if (tapped == null) -1 else rows.indexOfFirst { it.id == tapped.key }
+        if (tapped != null && at >= 0) {
+            if (!list.isScrollInProgress) list.requestScrollToItem(at, -tapped.offset)
+        } else if (isAtEnd && !staysHere && !isOpened) {
+            goToEnd()
+        }
         staysHere = false
     }
 
@@ -444,6 +461,14 @@ class Conversation(
     }
 
     fun tryAgain(row: Int) = send(Order.TryAgain(key, row))
+
+    /** Takes back what this row is about, or puts it back again. The [answer] is for a question of the host. */
+    fun undo(row: Item, answer: Boolean? = null) {
+        // While the phone asked for a fingerprint, somebody else may have done it. Then the button says something else.
+        if (row !in rows) return
+        tapped = row.id
+        send(Order.Undo(key, row.id, answer))
+    }
 
     fun copy(row: Int) = send(Order.Copy(key, row))
 

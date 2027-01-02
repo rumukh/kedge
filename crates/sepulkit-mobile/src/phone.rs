@@ -678,6 +678,16 @@ impl Core {
                     talk.try_again(row);
                 }
             }
+            Order::Undo {
+                session,
+                row,
+                answer,
+            } => {
+                if let Some(talk) = self.looked_at(&session) {
+                    talk.undo(row, answer, Instant::now());
+                }
+                self.carry_out_all(&session);
+            }
             Order::Copy { session, row } => {
                 let text = self.talk(&session).and_then(|talk| talk.copy(row));
                 self.tell(match text {
@@ -1340,6 +1350,19 @@ impl Core {
                 });
             }
             Want::Draw(order) => self.draw(&session, order),
+            Want::Undo(order) => {
+                let work = {
+                    let (order, name) = (order.clone(), session.session.clone());
+                    async move { link.undo(&order, &name).await }
+                };
+                self.begin(work, move |core, answer| {
+                    // By now, the chat may say where the new list is.
+                    if let Some(talk) = core.looked_at(&session) {
+                        let answer = answer.map_err(|problem| problem.to_string());
+                        talk.undone(&order, answer, Instant::now());
+                    }
+                });
+            }
             // Kotlin asks for images, and it opens links by itself.
             // It can't look for anything yet, and it can't play anything.
             Want::ReadForSearch(_)

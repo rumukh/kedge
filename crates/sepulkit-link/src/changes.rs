@@ -4,18 +4,26 @@
 //! says the same for programs that don't know this. [`Changes`] is everything behind it. That can be long, so a client
 //! only reads it when somebody wants to see it: with AHP's `resourceRead`, from the address in [`Summary::list`].
 //!
-//! With [`Undo`], somebody takes back what an agent has done in a file, or puts it back again. Apart from the answer, no
-//! client hears of that by itself, because a turn that has ended never changes in AHP. But whoever reads the list again
-//! gets the new one, with the new [`Changes::summary`].
+//! With [`Undo`], somebody takes back what an agent has done in a file, or puts it back again. In AHP, a turn that has
+//! ended never changes. So everybody who follows the chat hears of that with an action of our own, [`SUMMARY_CHANGED`].
+//! And whoever reads the old list again gets the new one, with the new [`Changes::summary`].
 //!
 //! The host makes all sentences, so everybody says the same. Names of files and programs in there are in `` ` ``.
 //!
 //! [`NoteExtra::Changes`]: crate::extension::NoteExtra::Changes
 
-use ahp_types::{common::Uri, state::ContentRef};
+use ahp_types::{
+    actions::StateAction,
+    common::{StringOrMarkdown, Uri},
+    state::{ChatState, ContentRef, ResponsePart},
+};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-use crate::names::id_of;
+use crate::{
+    extension::{NoteExtra, from_meta, to_meta},
+    names::id_of,
+};
 
 /// What has come of everything that followed from one prompt, in one line.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +55,10 @@ pub struct Summary {
     pub list: Uri,
 }
 
+/// An action in the channel of a chat: what one of its turns has changed has another [`Summary`] now, because somebody has
+/// [taken back](Undo) something or put it back again. Programs that don't know it only miss that.
+pub const SUMMARY_CHANGED: &str = "x-sepulkit/summaryChanged";
+
 impl Summary {
     /// All of it in one line.
     pub fn text(&self) -> String {
@@ -54,6 +66,44 @@ impl Summary {
             "" => self.title.clone(),
             note => format!("{} · {note}", self.title),
         }
+    }
+
+    /// See [`SUMMARY_CHANGED`].
+    pub fn changed(&self) -> StateAction {
+        StateAction::Unknown(json!({ "type": SUMMARY_CHANGED, "summary": self }))
+    }
+
+    pub fn from_action(action: &StateAction) -> Option<Self> {
+        match action {
+            StateAction::Unknown(action) if action["type"] == SUMMARY_CHANGED => {
+                Self::deserialize(&action["summary"]).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Puts it into somebody's copy of the chat, instead of the one that's there for the same turn. Returns whether
+    /// there's one.
+    pub fn put_into(self, chat: &mut ChatState) -> bool {
+        // What comes after the `?` only says that it's a newer one.
+        let turn = |list: &str| list.split('?').next().map(str::to_owned);
+        let wanted = turn(&self.list);
+        let parts = chat.turns.iter_mut().rev();
+        let parts = parts.flat_map(|turn| turn.response_parts.iter_mut().rev());
+        let mut notes = parts.filter_map(|part| match part {
+            ResponsePart::SystemNotification(note) => Some(note),
+            _ => None,
+        });
+        let old = notes.find(|note| match from_meta(note.meta.as_ref()) {
+            Some(NoteExtra::Changes(old)) => turn(&old.list) == wanted,
+            _ => false,
+        });
+        let is_there = old.is_some();
+        if let Some(note) = old {
+            note.content = StringOrMarkdown::Plain(self.text());
+            note.meta = to_meta(&NoteExtra::Changes(self));
+        }
+        is_there
     }
 }
 

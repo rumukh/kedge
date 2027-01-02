@@ -12,6 +12,7 @@ use std::{
 
 use ahp_types::{commands::ResourceReadResult, common::Uri, state::ChatState};
 use sepulkit_desktop::{folder::Folder, key::SessionKey};
+use sepulkit_link::changes::Undid;
 use sepulkit_text::find::Words;
 use sepulkit_transcript::{
     contents::Read,
@@ -20,7 +21,7 @@ use sepulkit_transcript::{
     gallery::Source,
     guard::{self, Guard, Visible},
     parts::{Picture, Sheet},
-    select,
+    select, undo,
     want::Want,
 };
 
@@ -52,6 +53,10 @@ const ROWS_LEFT: usize = 12;
 
 /// No phone shows more rows than this at the same time.
 const ON_SCREEN: usize = 40;
+
+/// Somebody who taps twice wants something once. Within this time after the host has answered, they can't know that the
+/// button is the way back now, or what it has asked.
+const TWICE: Duration = Duration::from_millis(500);
 
 /// What the user has seen of a question counts for this long after its buttons were ready. It has to
 /// be enough for a fingerprint.
@@ -149,6 +154,8 @@ pub struct Talk {
     /// The host has sent the chat once more. Somebody may have waited for older turns before that.
     asks_again: bool,
     questions: HashMap<Key, Asked>,
+    /// When the host has answered the last time that somebody wanted to take something back.
+    undone: Option<Instant>,
     /// Where the images in the rows are, by what Kotlin calls them.
     images: HashMap<String, Source>,
     /// The same for the pictures that extensions have drawn. As long as they're in a row, they're
@@ -228,6 +235,7 @@ impl Talk {
             behind: None,
             asks_again: false,
             questions: HashMap::new(),
+            undone: None,
             images: HashMap::new(),
             pictures: HashMap::new(),
             painters: Painters::new(),
@@ -734,6 +742,30 @@ impl Talk {
         self.apply(&changes);
     }
 
+    /// See [`message::Order::Undo`].
+    pub fn undo(&mut self, row: u32, answer: Option<bool>, now: Instant) {
+        let Some(key) = self.names.key(row) else {
+            return;
+        };
+        let changes = match answer {
+            Some(false) => self.document.leave(key),
+            _ if self.undone.is_some_and(|at| now < at + TWICE) => return,
+            _ => {
+                let (order, changes) = self.document.undo(key, answer == Some(true));
+                self.wants.extend(order.map(Want::Undo));
+                changes
+            }
+        };
+        self.apply(&changes);
+    }
+
+    /// What has come of it.
+    pub fn undone(&mut self, order: &undo::Order, answer: Result<Undid, String>, now: Instant) {
+        self.undone = Some(now);
+        let changes = self.document.undone(order, answer);
+        self.apply(&changes);
+    }
+
     /// What somebody wants to have from this row, see [`message::Order::Copy`]. `None` if that's nothing.
     pub fn copy(&self, row: u32) -> Option<String> {
         let index = self.document.find(self.names.key(row)?)?;
@@ -939,7 +971,7 @@ mod tests {
 
     use ahp_types::commands::ContentEncoding;
     use sepulkit_desktop::key::HostId;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -1159,9 +1191,8 @@ mod tests {
         );
     }
 
-    /// What has come of a turn is usually the last line on the screen, and its list is loaded later.
-    #[test]
-    fn what_somebody_has_opened_should_be_on_the_screen() {
+    /// A turn that has changed something, and the number of the row that says so.
+    fn with_changes(start: Instant) -> (Talk, ChatState, u32) {
         let mut chat = chat(1..=1);
         let note = json!({
             "kind": "systemNotification", "content": "2 files changed",
@@ -1173,7 +1204,6 @@ mod tests {
         let mut talk = Talk::new(key, "ahp-chat:/a".into(), None);
         talk.is_open = true;
         talk.arrived(None, &chat);
-        let start = Instant::now();
         let rows = talk.take_rows(Some(&chat), start).unwrap();
         assert_eq!(rows.opened, None);
         let rows = &rows.changes[0].rows;
@@ -1181,7 +1211,62 @@ mod tests {
             .iter()
             .find(|row| matches!(row.content, rows::Content::Line { .. }));
         let line = line.unwrap().id;
+        (talk, chat, line)
+    }
 
+    fn list(files: &Value) -> ResourceReadResult {
+        ResourceReadResult {
+            data: json!({ "files": files }).to_string(),
+            encoding: ContentEncoding::Utf8,
+            content_type: None,
+            size: None,
+        }
+    }
+
+    /// As soon as the host has done it, the button is the way back.
+    #[test]
+    fn the_second_tap_of_two_does_not_put_it_back() {
+        let start = Instant::now();
+        let (mut talk, _, line) = with_changes(start);
+        talk.toggle(line);
+        let wants = talk.take_wants();
+        let [Want::Read(read)] = &wants[..] else {
+            panic!("nobody wants the list");
+        };
+        let files = json!([{ "name": "a.png", "canUndo": true }]);
+        talk.loaded(read, Ok(list(&files)));
+        let last = |talk: &mut Talk| {
+            let mut last = talk.document.rows().iter().rev();
+            let last =
+                last.find(|row| matches!(&*row.content, Content::Line(_) | Content::Detail(_)));
+            talk.names.number(last.unwrap().key)
+        };
+        let file = last(&mut talk);
+        talk.toggle(file);
+        let button = last(&mut talk);
+        assert_ne!(button, file);
+
+        talk.undo(button, None, start);
+        let wants = talk.take_wants();
+        let [Want::Undo(order)] = &wants[..] else {
+            panic!("nobody wants to take it back");
+        };
+        let done = Undid::Done {
+            text: "Took back everything.".into(),
+            list: None,
+        };
+        talk.undone(order, Ok(done), start + STEP);
+        talk.undo(button, None, start + STEP + TWICE / 2);
+        assert!(talk.take_wants().is_empty());
+        talk.undo(button, None, start + STEP + TWICE);
+        assert!(matches!(talk.take_wants()[..], [Want::Undo(_)]));
+    }
+
+    /// What has come of a turn is usually the last line on the screen, and its list is loaded later.
+    #[test]
+    fn what_somebody_has_opened_should_be_on_the_screen() {
+        let start = Instant::now();
+        let (mut talk, chat, line) = with_changes(start);
         let opened = |talk: &mut Talk| {
             let rows = talk.take_rows(Some(&chat), start).unwrap();
             rows.opened.map(|opened| {
@@ -1201,14 +1286,8 @@ mod tests {
         let [Want::Read(read)] = &talk.take_wants()[..] else {
             panic!("nobody wants the list");
         };
-        let list = json!({ "files": [{ "name": "a.rs" }, { "name": "b.rs" }] });
-        let list = || ResourceReadResult {
-            data: list.to_string(),
-            encoding: ContentEncoding::Utf8,
-            content_type: None,
-            size: None,
-        };
-        talk.loaded(read, Ok(list()));
+        let files = json!([{ "name": "a.rs" }, { "name": "b.rs" }]);
+        talk.loaded(read, Ok(list(&files)));
         assert_eq!(opened(&mut talk).as_deref(), Some("b.rs"));
 
         // Nobody wants to be brought back from where they've gone, or by something else that arrives.
@@ -1217,7 +1296,7 @@ mod tests {
         talk.toggle(line);
         assert_eq!(opened(&mut talk).as_deref(), Some("b.rs"));
         let other = Read::whole("x:/2", None);
-        talk.loaded(&other, Ok(list()));
+        talk.loaded(&other, Ok(list(&files)));
         assert!(!talk.opened.unwrap().1);
         talk.toggle(line);
         talk.toggle(line);

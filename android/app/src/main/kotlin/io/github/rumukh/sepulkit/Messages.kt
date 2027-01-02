@@ -161,6 +161,14 @@ sealed interface Order {
     data class TryAgain(val session: SessionKey, val row: Int) : Order
 
     /**
+     * The user has pressed the button of a [row][Content.Undo] that takes something back, or puts it back again. If the
+     * host has asked whether they want it all the same, [answer] is what they say.
+     */
+    @Serializable
+    @SerialName("undo")
+    data class Undo(val session: SessionKey, val row: Int, val answer: Boolean?) : Order
+
+    /**
      * The user wants to have all of the code that starts with this row. If the row is the last one of a
      * turn, it's what the agent has said there.
      */
@@ -1138,7 +1146,31 @@ sealed interface Content {
         val lines: List<DiffLine>,
         val isFirst: Boolean,
         val isLast: Boolean,
+        /** Somebody has taken it back. */
+        val isUndone: Boolean = false,
     ) : Content
+
+    /**
+     * Takes back something that the agent has changed, or puts it back again. If it has an [edge], it's the upper one
+     * of a change, in the same box. Otherwise, it's about the whole file.
+     */
+    @Serializable
+    @SerialName("undo")
+    data class Undo(
+        val edge: Edge?,
+        /** What's taken back, or what the host has said about that. */
+        val done: Rich?,
+        /** What the button says, and what it's called for people who can't see what's around it. */
+        val button: String?,
+        val name: String?,
+        val isUnderWay: Boolean,
+        /** Why nothing has happened. If it [asks], the user can want it all the same. */
+        val problem: Rich?,
+        val asks: Boolean,
+    ) : Content {
+        /** If the box [begins here, too][isFirst], and if the file [has more lines][hasGap] before this one. */
+        @Serializable data class Edge(val isFirst: Boolean, val hasGap: Boolean)
+    }
 
     @Serializable @SerialName("fold") data class Fold(val text: String) : Content
 

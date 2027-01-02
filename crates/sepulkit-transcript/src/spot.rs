@@ -6,6 +6,7 @@ use crate::{
     gallery::Kind,
     markdown,
     rich::Rich,
+    undo::State,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -20,6 +21,13 @@ pub enum Spot {
     Deny,
     /// Loads again what a question is about.
     Load,
+    /// Takes something back, or puts it back again.
+    Undo,
+    /// The same, although not all of it is from the agent for certain. It's another one, so nobody does that by pressing
+    /// the same key twice.
+    UndoAnyway,
+    /// Doesn't do it then.
+    Leave,
     Resume,
     SignIn,
     Stop,
@@ -71,6 +79,10 @@ pub fn spots(content: &Content) -> Vec<Spot> {
         }
         Content::Line(line) if line.is_open.is_some() => spots = vec![Spot::Toggle],
         Content::Detail(Detail::Fold(_) | Detail::Toggle { .. }) => spots.push(Spot::Toggle),
+        Content::Detail(Detail::Undo(offer)) if offer.is_ready() => match offer.state {
+            State::Asks(_) => spots.extend([Spot::Leave, Spot::UndoAnyway]),
+            _ => spots.extend(offer.button.is_some().then_some(Spot::Undo)),
+        },
         Content::Drawn(drawn) if drawn.shows_code.is_some() => spots.push(Spot::Toggle),
         Content::Choice(choice) => {
             spots.extend(choice.can_load().then_some(Spot::Load));

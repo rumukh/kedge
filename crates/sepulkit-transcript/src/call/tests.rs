@@ -79,6 +79,7 @@ fn show(details: &Details) -> Vec<String> {
             Detail::Toggle { text, .. } => ("toggle".to_owned(), &**text),
             Detail::Quote(text) => ("quote".to_owned(), text.text()),
             Detail::Means(text) => ("means".to_owned(), text.text()),
+            Detail::Undo(_) => panic!("no call has that"),
         };
         format!("{section:?} {number} {what}: {text}")
     });

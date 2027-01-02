@@ -386,8 +386,16 @@ impl Open {
         if let Some((changed, mut report)) = about {
             report.evidence.undone.push(undone.clone());
             let changed = after_undo(&changed, &report);
+            let summary = changes::summary(self.id.into(), &changed);
             // If the disk has a problem, it's saved as soon as that has passed.
             is_saved = self.pass_on(Input::Changed(Box::new(changed))).is_ok();
+            // Otherwise, they would only find the old list.
+            if let Some(summary) = summary.filter(|_| is_saved) {
+                let action = summary.changed();
+                // Here, only the last turn is there. Whoever asks for the others gets them from the disk.
+                summary.put_into(&mut self.chat);
+                self.host.hub.publish(&self.chat_uri, &action, None);
+            }
         }
         if let Some(note) = note {
             self.tell_agent(&undone, note);

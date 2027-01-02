@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ahp::reducers::{apply_action_to_automation, apply_action_to_chat, apply_action_to_session};
+use ahp::reducers::{apply_action_to_automation, apply_action_to_session};
 use ahp_types::{
     actions::StateAction,
     common::{JsonObject, Uri},
@@ -29,6 +29,7 @@ use sepulkit_link::{
         self, CONTEXT_TIER, DEFAULT_CONTEXT, HostState, SessionExtra, THINKING_LEVEL, Welcome,
     },
     memory,
+    mirror::apply_to_chat,
     remote::known,
 };
 use sepulkit_transcript::document::Document;
@@ -479,7 +480,7 @@ impl Host {
 
     fn change(&mut self, channel: &str, action: &StateAction) -> Vec<News> {
         if let Some(chat) = self.chats.get_mut(channel) {
-            apply_action_to_chat(chat, action);
+            apply_to_chat(chat, action);
             return vec![News::Chat(channel.to_owned())];
         }
         if let Some(automations) = self.automations.as_mut().filter(|_| channel == AUTOMATIONS) {

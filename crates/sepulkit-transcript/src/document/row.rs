@@ -411,6 +411,7 @@ impl Content {
                 | Detail::Quote(text)
                 | Detail::Means(text) => Some(text),
                 Detail::Diff { piece, .. } => Some(&piece.text),
+                Detail::Undo(offer) => offer.state.text(),
                 Detail::Fold(_) | Detail::Toggle { .. } => None,
             },
             Self::Question(question) => Some(&question.reason),

@@ -519,10 +519,12 @@ impl<K: Copy + Eq + Hash> Scroll<K> {
         self.aim(Goal::Stay);
     }
 
-    /// The user opens or closes something in this row. So this is the one that has to stay, also
-    /// if the view was following.
-    pub fn hold(&mut self, index: usize) {
-        if let Some(&Placed { index, top, .. }) = self.find(index) {
+    /// The user opens or closes something in this row, for example. So this is the one that has to stay when something
+    /// changes, also if the view was following.
+    pub fn hold(&mut self, key: K) {
+        let mut placed = self.placed.iter();
+        let row = placed.find(|placed| self.rows[placed.index].item.key == key);
+        if let Some(&Placed { index, top, .. }) = row {
             (self.anchor, self.offset, self.share) = (index, top, None);
         }
         self.aim(Goal::StayOrEnd);
@@ -791,13 +793,13 @@ mod tests {
     fn what_the_user_opens_stays_where_it_is() {
         let mut list = List::new(&[40.0; 30]);
         let before = list.top(29);
-        list.scroll.hold(28);
+        list.scroll.hold(29);
         list.replace(28..29, &[(29, 40.0), (200, 100.0), (201, 100.0)]);
         list.lay_out();
         assert_eq!(list.top(29), before);
         assert!(!list.scroll.is_following());
         // When it's closed again, the end is where it was, and so the view follows.
-        list.scroll.hold(28);
+        list.scroll.hold(29);
         list.replace(28..31, &[(29, 40.0)]);
         list.lay_out();
         assert_eq!(list.top(29), before);
@@ -811,7 +813,7 @@ mod tests {
             let mut list = List::new(&[40.0; 30]);
             let before = list.top(key).unwrap();
             let index = key as usize - 1;
-            list.scroll.hold(index);
+            list.scroll.hold(key);
             let new = (100..100 + count).map(|key| (key, 30.0));
             let new: Vec<(u32, f32)> = [(key, 40.0)].into_iter().chain(new).collect();
             list.replace(index..index + 1, &new);

@@ -125,6 +125,28 @@ fn show_content(content: &Content) -> String {
             format!("{open} {what}: {text}{note}{time}")
         }
         Content::Detail(Detail::Fold(text)) => format!("fold {}", text.text()),
+        Content::Detail(Detail::Undo(offer)) => {
+            let mut shown = match offer.edge {
+                Some(edge) if edge.has_gap => "undo ⋯".to_owned(),
+                _ => "undo".to_owned(),
+            };
+            for it in [
+                &offer.done,
+                &offer.button.as_ref().map(|it| format!("[{it}]")),
+            ] {
+                shown.extend(it.iter().map(|it| format!(" {it}")));
+            }
+            if offer.is_old {
+                shown += " Old";
+            }
+            match &offer.state {
+                undo::State::Ready => shown,
+                state => {
+                    let state = format!("{state:?}").split('(').next().unwrap().to_owned();
+                    format!("{shown} {state} {text}").trim_end().to_owned()
+                }
+            }
+        }
         Content::Detail(_) => format!("detail {text}"),
         Content::Question(question) => {
             let place = question.device.iter().map(|name| format!(" on {name}"));
