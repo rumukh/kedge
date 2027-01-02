@@ -10,7 +10,7 @@
 //! - **If we close it or end, nobody in there gets out.** They go on with what they're allowed.
 //! - **Only one program from the Store fits in.** Windows refuses the second one. So there's none at all here.
 //! - **Windows sets `LOCALAPPDATA`, `TEMP` and `TMP`** for everybody in there, whatever we say. Those folders belong to
-//!   the container and go with it.
+//!   the container and go with it, also if we crash.
 //! - **A process only inherits its input, its output and its errors,** whatever else is in the list for it. So
 //!   [`hand_over`] gives it the rest.
 

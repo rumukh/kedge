@@ -15,6 +15,8 @@ pub struct ForStrangers {
     pub projects: PathBuf,
     /// The PowerShell for their commands.
     pub powershell: PathBuf,
+    /// Whether commands are locked in there. If not, this is only for cleaning up.
+    pub are_wanted: bool,
 }
 
 /// The files and folders that decide what an agent may do and what it's told. It may only change

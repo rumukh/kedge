@@ -224,6 +224,24 @@ pub fn link_folder(folder: &Path, link: &Path) {
     }
 }
 
+/// Makes a repository without Git.
+#[cfg(windows)]
+pub fn make_repository(top: &Path) {
+    let git = top.join(".git");
+    std::fs::create_dir_all(git.join("refs")).unwrap();
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
+}
+
+/// Whether nobody can change the settings of this repository while our Git is at work there.
+#[cfg(windows)]
+pub fn are_settings_held(top: &Path) -> bool {
+    let git = std::process::Command::new("git");
+    let (_git, _held) = crate::paths::git::reading(git, top).unwrap();
+    let mut settings = std::fs::OpenOptions::new();
+    settings.append(true).open(top.join(".git/config")).is_err()
+}
+
 #[derive(Default)]
 pub struct Memory(Mutex<HashMap<BlobId, Bytes>>);
 

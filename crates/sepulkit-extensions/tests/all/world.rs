@@ -4,7 +4,10 @@ use std::{
     collections::HashMap,
     fs, io,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -235,6 +238,7 @@ impl World {
                 is_far: false,
             },
             ext: Ext::new(self.extensions.clone()),
+            internet: AtomicBool::default(),
         }
     }
 
@@ -260,6 +264,8 @@ pub struct Session<'a> {
     world: &'a World,
     pub place: Place,
     pub ext: Ext,
+    /// Whether commands may use the internet, although they're locked in.
+    pub internet: AtomicBool,
 }
 
 impl Session<'_> {
@@ -273,7 +279,7 @@ impl Session<'_> {
             allows_all: false,
             locks: false,
             is_from_trusted: false,
-            internet: false,
+            internet: self.internet.load(Ordering::Relaxed),
             time_zone: None,
             work: None,
             trusted_folder: None,

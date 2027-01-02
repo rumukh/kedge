@@ -317,7 +317,10 @@ impl Open<'_> {
             self.add(place);
         }
         let path = env::split_paths(usual.get("PATH").unwrap_or_default());
-        let path = path.filter(|folder| !is_from_store(folder.as_os_str()));
+        // `sepulkit` can't reach its host from there.
+        let path = path.filter(|folder| {
+            !is_from_store(folder.as_os_str()) && !folder.join("sepulkit.exe").exists()
+        });
         let mut path: Vec<_> = path.filter_map(|folder| on_a_drive(&folder)).collect();
         let homes = HOMES
             .into_iter()
@@ -451,18 +454,31 @@ pub fn temporary(all: &Path, project: &Path) -> PathBuf {
 
 /// Deletes the caches of projects that nobody has used for a while. It can take long.
 pub fn clean(all: &Path, now: SystemTime, is_used: impl Fn(&Path) -> bool) {
+    let is_old = |time: io::Result<SystemTime>| {
+        time.is_ok_and(|time| now.duration_since(time).is_ok_and(|age| age > KEEP))
+    };
     for entry in fs::read_dir(all).into_iter().flatten().flatten() {
         // It may also be the mark of one.
         let folder = entry.path().with_extension("");
         let mark = mark_of(&folder);
         let about = fs::metadata(&mark).or_else(|_| entry.metadata());
-        let used = about.and_then(|about| about.modified());
-        let is_old = used.is_ok_and(|used| now.duration_since(used).is_ok_and(|age| age > KEEP));
-        if is_old && !is_used(&folder) {
+        if is_old(about.and_then(|about| about.modified())) && !is_used(&folder) {
             let _ = fs::remove_dir_all(&folder);
             // If something is left, the next try has to know it.
             if !folder.exists() {
                 let _ = fs::remove_file(mark);
+            }
+            continue;
+        }
+        // Windows gives each lock a folder of its own in there, and some programs keep something in it.
+        let locks = folder.join(r"home\AppData\Local\Packages");
+        // A stranger could have turned it into a link to the user's files.
+        let Ok(_held) = paths::held::hold(&locks) else {
+            continue;
+        };
+        for lock in fs::read_dir(&locks).into_iter().flatten().flatten() {
+            if is_old(lock.metadata().and_then(|about| about.created())) {
+                let _ = fs::remove_dir_all(lock.path());
             }
         }
     }

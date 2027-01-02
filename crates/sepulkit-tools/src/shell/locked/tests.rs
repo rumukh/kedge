@@ -1,6 +1,12 @@
 //! With the real Windows, the real tools and the internet, so they only run in CI, see `process/windows/lock/tests.rs`.
 
-use std::{env, fs, path::Path, sync::Arc, time::Instant};
+use std::{
+    env, fs,
+    net::{Ipv4Addr, TcpStream},
+    path::Path,
+    sync::Arc,
+    time::Instant,
+};
 
 use serde_json::json;
 
@@ -8,7 +14,7 @@ use super::{super::Shell, *};
 use crate::{
     process::Variables,
     shell::{OwnPrograms, mask, variables},
-    testing::{Session, text},
+    testing::{Session, are_settings_held, make_repository, text},
     trust::{INTERNET, OUTSIDE, UNTRUSTED},
 };
 
@@ -34,6 +40,7 @@ impl Place {
         ForStrangers {
             projects: self.own.join("strangers"),
             powershell: self.own.join("powershell"),
+            are_wanted: true,
         }
     }
 
@@ -448,6 +455,82 @@ async fn a_session_goes_on_whatever_the_user_says() {
     }
 }
 
+/// They reach what they've started themselves. Nobody else does.
+#[tokio::test]
+#[ignore = "makes locks, see above"]
+async fn a_server_in_there_is_only_for_its_session() {
+    if !can_lock() {
+        return;
+    }
+    let mut place = Place::new();
+    let project = place.project(&env::temp_dir());
+    let (mut session, shell) = place.session(usual(), &project, false);
+    let file = project.join("port.txt");
+    let serve = json!({ "background": "server", "command":
+        "$server = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $server.Start(); \
+         Set-Content port.txt $server.LocalEndpoint.Port; while ($true) { $client = $server.AcceptTcpClient(); \
+         $client.GetStream().WriteByte(104); $client.Close() }" });
+    let visit = "$client = [Net.Sockets.TcpClient]::new(); \
+                 if ($client.ConnectAsync('127.0.0.1', (Get-Content port.txt)).Wait(5000)) \
+                 { \"answer: $($client.GetStream().ReadByte())\" }; 'tried'";
+    for is_locked in [true, false] {
+        session.trust(!is_locked);
+        let _ = fs::remove_file(&file);
+        session.ask(&shell, serve.clone()).await;
+        let start = Instant::now();
+        let port = loop {
+            let port = fs::read_to_string(&file).unwrap_or_default();
+            if let Ok(port) = port.trim().parse::<u16>() {
+                break port;
+            }
+            assert!(start.elapsed().as_secs() < 60, "it doesn't start");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let mut visits = async |internet: bool| {
+            let arguments = json!({ "command": visit, "internet": internet });
+            let said = text(&session.ask(&shell, arguments).await.1);
+            assert!(said.contains("tried"), "{said}");
+            said
+        };
+        assert!(visits(false).await.contains("answer: 104"));
+        let address = (Ipv4Addr::LOCALHOST, port).into();
+        let user = TcpStream::connect_timeout(&address, Duration::from_secs(5));
+        assert_eq!(user.is_err(), is_locked);
+        if is_locked {
+            // It stays in there when the next commands are in another lock or in none, and the agent hears that.
+            let said = visits(true).await;
+            assert!(
+                !said.contains("answer") && said.contains("in a new lock"),
+                "{said}"
+            );
+            session.trust(true);
+            let said = text(&session.call(&shell, json!({ "command": visit })).await);
+            assert!(!said.contains("answer"), "{said}");
+            assert!(said.contains("aren't locked in any more"), "{said}");
+        }
+    }
+    for call in shell.ongoing().of(session.place(&shell).session) {
+        shell.ongoing().stop(call);
+    }
+}
+
+/// Our Git reads them there, and a program could change them at that moment. Elsewhere, it's in nobody's way.
+#[tokio::test]
+#[ignore = "makes locks, see above"]
+async fn settings_are_only_held_where_a_stranger_is_at_work() {
+    if !can_lock() {
+        return;
+    }
+    let mut place = Place::new();
+    let project = place.project(&env::temp_dir());
+    make_repository(&project);
+    let (mut session, shell) = place.session(usual(), &project, false);
+    assert!(!are_settings_held(&project));
+    let problems = all_of(&mut session, &shell, &["echo works"]).await;
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(are_settings_held(&project));
+}
+
 /// Then it's as if there were no locks.
 #[tokio::test]
 #[ignore = "makes locks, see above"]
@@ -493,6 +576,10 @@ async fn strangers_reach_nothing_of_the_user() {
         let other = place.project(&above).join("plans.txt");
         fs::write(&other, "secret").unwrap();
         let (mut session, shell) = place.session(usual(), &project, true);
+        // Without a lock, all of the others would fail, too.
+        let own = ["Set-Content a.txt x -ErrorAction Stop"];
+        let problems = all_of(&mut session, &shell, &own).await;
+        assert!(problems.is_empty(), "{}: {problems:?}", above.display());
         let other = other.display();
         let new = format!("sepulkit-{}.txt", std::process::id());
         let bin = home.join(r".cargo\bin").join(&new);

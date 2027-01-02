@@ -474,13 +474,14 @@ impl Memory {
     }
 }
 
-/// What it takes to lock commands in, if the user wants that.
-pub fn for_strangers(place: &Place) -> Option<ForStrangers> {
+/// What it takes to lock commands in, and whether the user wants that.
+pub fn for_strangers(place: &Place) -> ForStrangers {
     let settings = Settings::read(&place.folder).unwrap_or_default();
-    settings.lock.then(|| ForStrangers {
+    ForStrangers {
         projects: place.folder.join(STRANGERS),
         powershell: place.folder.join(POWERSHELL),
-    })
+        are_wanted: settings.lock,
+    }
 }
 
 fn is_damage(error: &io::Error) -> bool {

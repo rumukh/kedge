@@ -257,7 +257,9 @@ jobs:
             if ($LASTEXITCODE) { $script:failed = $true }
           }
           Start-Tests tools.json process::windows::lock, shell::locked
-          Start-Tests host.json locks::
+          # The last two are for a host with the usual settings. This Windows could lock something in, but nobody wants it.
+          Start-Tests host.json locks::, real::an_agent_changes_files_with_the_real_tools,
+            real::only_a_prompt_for_an_agent_that_asks_nobody_is_a_question
           exit [int]$failed
 
   checks:

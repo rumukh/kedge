@@ -230,3 +230,31 @@ fn run(name: &str, arguments: &[&str], stop: &Stop) -> io::Result<()> {
         Outcome::Paused(_) => Err(io::Error::other("nobody has waited for it")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_microsoft_has_published_is_unpacked() {
+        let folder = tempfile::tempdir().unwrap();
+        let [own, packed, archive] = ["own", "packed", "a.zip"].map(|it| folder.path().join(it));
+        fs::create_dir(&packed).unwrap();
+        fs::write(packed.join("pwsh.exe"), "made up").unwrap();
+        let stop = Stop::new().unwrap();
+        let text = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        let pack = ["-cf", &text(&archive), "-C", &text(&packed), "pwsh.exe"];
+        run("tar.exe", &pack, &stop).unwrap();
+        let size = fs::metadata(&archive).unwrap().len();
+        let url = format!("file:///{}", text(&archive));
+        let hash = hash_of(&archive).unwrap();
+        let other = hash_of(&packed.join("pwsh.exe")).unwrap();
+        let problem = get(&own, &url, size, &other, &stop).unwrap_err();
+        assert!(
+            problem.to_string().contains("isn't what Microsoft"),
+            "{problem}"
+        );
+        assert_eq!(fs::read_dir(&own).unwrap().count(), 0);
+        assert!(get(&own, &url, size, &hash, &stop).unwrap().is_file());
+    }
+}

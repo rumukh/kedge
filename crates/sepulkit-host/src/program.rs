@@ -47,7 +47,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     let protected = move |files: Vec<PathBuf>| own.iter().cloned().chain(files).collect();
     let user_folders = UserFolders::of_current_user(place.folder.clone());
     let own_settings = protected(user_folders.files());
-    let (saved, strangers) = (Some(place.saved()), for_strangers(place));
+    let (saved, strangers) = (Some(place.saved()), Some(for_strangers(place)));
     let tools = Tools::with_programs(own_settings, &own_programs(), saved, strangers)?;
     // Before any session opens. The store is open, so there's no other host.
     for note in tools.finish_changes(place.folder.join(CHANGES)) {

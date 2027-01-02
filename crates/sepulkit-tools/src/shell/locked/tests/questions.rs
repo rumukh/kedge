@@ -7,8 +7,8 @@ use super::*;
 use crate::{
     edit::{Edit, Limits, Write},
     read::Read,
-    shell::{Call, InLock, Runs, knows_lock, only_looks_after, only_looks_up},
-    testing::link_folder,
+    shell::{Call, InLock, Runs, State, knows_lock, only_looks_after, only_looks_up},
+    testing::{link_folder, write_program},
 };
 
 /// A session in a folder that the user doesn't trust, with all tools.
@@ -38,10 +38,11 @@ impl World {
         let folders = ForStrangers {
             projects: root.join("strangers"),
             powershell: root.join("powershell"),
+            are_wanted: is_on,
         };
         let locks = Arc::new(Locks {
             acts_known: true,
-            ..Locks::new(is_on.then_some(folders), own_settings.clone())
+            ..Locks::new(Some(folders), own_settings.clone())
         });
         let limits = Arc::new(Limits {
             own_settings: own_settings.clone(),
@@ -110,6 +111,19 @@ async fn as_long_as_its_off_everything_asks() {
     it.session.trust(true);
     let trusted = it.session.call(&it.shell, look).await;
     assert_eq!((text(&trusted), trusted.state), (said, outcome.state));
+}
+
+/// Somebody may have had them on before.
+#[test]
+fn caches_also_go_if_its_off() {
+    let it = World::new(&[], false);
+    let all = it.root.join("strangers");
+    fs::create_dir_all(all.join("old")).unwrap();
+    let mark = fs::File::create(all.join("old.txt")).unwrap();
+    let day = Duration::from_secs(24 * 60 * 60);
+    mark.set_modified(SystemTime::now() - 15 * day).unwrap();
+    it.locks.clean();
+    assert!(!all.join("old").exists());
 }
 
 #[test]
@@ -207,6 +221,29 @@ fn with_the_internet_sepulkit_looks_things_up() {
     };
     let arguments = json!({ "command": "sepulkit web 'a b'" });
     assert_eq!(it.asks_at(&it.shell, arguments, &place), None);
+}
+
+/// It runs outside, so nothing else keeps it away from the user's router.
+#[tokio::test]
+async fn sepulkit_web_hears_that_it_has_to_stay_far_away() {
+    let mut it = World::with(&[]);
+    let bin = it.root.join("bin");
+    write_program(&bin, "sepulkit", "echo far: %SEPULKIT_ONLY_FAR%.");
+    // Otherwise, it could be the real one of whoever runs the tests.
+    let mut variables = variables(&OwnPrograms::default());
+    variables.set("PATH", &bin);
+    it.shell.interpreter = Arc::new(Interpreter::old(variables).unwrap());
+    let look = json!({ "command": "sepulkit web a" });
+    let mut context = it.session.context(&it.shell);
+    context.place.internet = true;
+    let said = text(&it.shell.run(look.clone(), context).await);
+    assert!(said.starts_with("far: 1."), "{said}");
+    // It's only about this one, whatever another command has left behind.
+    it.session.trust(true);
+    let set = json!({ "command": "$env:SEPULKIT_ONLY_FAR = '1'" });
+    it.session.call(&it.shell, set).await;
+    let said = text(&it.session.call(&it.shell, look).await);
+    assert!(said.starts_with("far: ."), "{said}");
 }
 
 #[test]
@@ -446,6 +483,30 @@ fn variables_dont_get_in_or_out() {
     assert_eq!(call(&inside, Runs::Freely), (0, false));
     assert_eq!(call(&outside, Runs::Freely), (1, true));
     assert_eq!(call(&outside, Runs::In(lock)), (0, false));
+}
+
+/// One without locks would take the `PATH` of a stranger for the user's own.
+#[test]
+fn an_earlier_version_finds_nothing_from_a_lock() {
+    let lock = InLock {
+        temporary: "temp".into(),
+        internet: true,
+    };
+    let inside = State {
+        folder: Some("sub".into()),
+        variables: [("PATH".into(), Some("bin".into())), ("A".into(), None)].into(),
+        lock: Some(lock),
+        ..State::default()
+    };
+    let saved = inside.save();
+    assert_eq!(saved.get("folder").or(saved.get("variables")), None);
+    assert_eq!(State::read(&saved).unwrap(), inside);
+    let outside = State {
+        lock: None,
+        ..inside
+    };
+    assert_eq!(outside.save(), json!(outside));
+    assert_eq!(State::read(&json!(outside)).unwrap(), outside);
 }
 
 #[tokio::test]

@@ -337,6 +337,7 @@ fn nobody_leads_a_file_elsewhere_at_the_last_moment() {
     });
     assert_eq!(fs::read_dir(&theirs).unwrap().count(), 0);
 }
+
 #[test]
 fn nothing_is_overwritten_when_something_comes_back() {
     let world = World::new();

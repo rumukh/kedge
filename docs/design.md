@@ -353,7 +353,7 @@ Nothing else goes there by itself either: no search for files, no list of a fold
 
 ### Locked in
 
-**This is off until it has run on a computer with Intel or AMD,** because GitHub only has Windows 11 on Arm. `{ "lock": true }` in `settings.json` turns it on. Until then, nothing is different from before there were locks: every command asks where the user doesn't trust the folder, and no agent hears of a lock. `as_long_as_its_off_nothing_is_different` shows that, and that `shell` has the same description as before is in `conversations_go_on_after_an_update`.
+**This is off until it has run on a computer with Intel or AMD,** because GitHub only has Windows 11 on Arm. `{ "lock": true }` in `settings.json` turns it on. Until then, nothing is different from before there were locks: every command asks where the user doesn't trust the folder, and no agent hears of a lock. `as_long_as_its_off_nothing_is_different` and `an_agent_changes_files_with_the_real_tools` show that, also on a Windows that could make one. And that `shell` has the same description as before is in `conversations_go_on_after_an_update`.
 
 A folder that the user doesn't trust may be a clone from the internet, and whoever builds or tests it runs what strangers have written. Windows 11 has containers for that since September 2026, which need no administrator. So commands run in one there, and nobody is asked before that. It allows less than a yes would have:
 
@@ -362,10 +362,10 @@ A folder that the user doesn't trust may be a clone from the internet, and whoev
 - **They don't get the user's variables,** because many people have keys in there, only those that nobody keeps a key in. But Windows also has all of them in the registry, and there, programs in a lock can read them. .NET and others don't work without a look into it, and a mark that should have closed them didn't: in a test with a real lock, they could still be read. So Sepulkit is open about it. The question about the internet names the variables that could have a key in them, and never what's in there. And whatever a command in a lock prints has `[hidden by Sepulkit]` in the place of such a value, so a list of all variables brings none of them into the conversation. That's against mistakes: a program can still use a key, or write it in another form. Paths, plain words and whatever has fewer than 8 characters don't count, unless the name says that it's a key or a password. What other programs keep in the registry is closed, and settings of Windows itself are open.
 - **For more, the agent asks with the call itself.** `shell` has two further parameters there. With `internet`, a command stays locked in and reaches the internet, but no computer nearby. Windows takes most networks at home for a part of the internet, so it gets a list: all private addresses, and the networks that this computer is in, because with IPv6, everybody at home has an address in the internet, too. With `outside`, it leaves the lock and has all rights of the user. The agent says why, and that's in the question. If a command may have failed because of the lock, its result says so. Small models needed clear words for that: at first, they told the user that access was denied, in all of 12 tries, and now 13 of 16 ask.
 - **The yes for the internet is for the folder,** and `sepulkit untrust` takes it back. But private files and the internet mustn't come together. So from then on, `read` and tools of extensions ask before they open something outside the project, and a session that had begun before has to ask once more.
-- **All commands of a session are in the same lock,** so they reach the servers that they start. The user doesn't, and the agent hears that.
+- **All commands of a session are in the same lock,** so they reach the servers that they start. The user doesn't, and the agent hears that. It also hears when its next commands are in another lock or in none, because then they don't reach those servers any more.
 - **Nothing carries over between in there and outside,** neither variables nor the folder. In there, a stranger could have changed `PATH`, and from outside, a key could come along.
 - **`sepulkit` isn't in there,** because it can do what the user can. Two of its commands run outside all the same, if a call has nothing else in it: `sepulkit running`, and after the yes for the internet, `sepulkit web`. That one doesn't go into the user's own network then.
-- **Nobody trusts what strangers can change.** They can put a link anywhere in their folder, also right after a check. So `read`, `edit` and `write` look where the file really is that they've opened, and so does `sepulkit saved` before it brings one back. Sepulkit holds the settings of a repository while Git works for it, because Git starts programs that are named there. In a worktree, commands can only change its own part of the repository, since others share the rest, and a hook in there would run for them, too. So `git commit` needs `outside` there. And if the user trusts the main checkout, its `.git` is closed altogether.
+- **Nobody trusts what strangers can change.** They can put a link anywhere in their folder, also right after a check. So `read`, `edit` and `write` look where the file really is that they've opened, and so does `sepulkit saved` before it brings one back. Sepulkit holds the settings of a repository while Git works for it, because Git starts programs that are named there. It only does that where something has been locked in. In a worktree, commands can only change its own part of the repository, since others share the rest, and a hook in there would run for them, too. So `git commit` needs `outside` there. And if the user trusts the main checkout, its `.git` is closed altogether.
 - **If there can't be a lock, every command asks.** That's so on Linux, macOS and older versions of Windows, in the home folder, in folders with Sepulkit's own settings, and for an hour after Windows has refused one. It's also so if the user trusts something that commands could change from there: a folder in this one, or another worktree of its repository. Whatever they left in there would run without a lock later. It's also like that in a conversation that has begun without a lock, until its next stretch: its agent doesn't know how to ask for more than it gets in one.
 - **PowerShell from the Store doesn't run in there.** If there's no other version 7, Sepulkit gets it from Microsoft's archive when the first command needs it: 110 MB, once, with a known hash, and with a line that says so.
 - **It costs little.** A lock takes 50 to 120 ms, once per session. After that, a new PowerShell takes 0.13 s more than outside, and one that's ready takes the same 25 ms. Windows can make about 64,000 containers until it starts again, so Sepulkit stops at half of that.
@@ -378,24 +378,27 @@ A folder that the user doesn't trust may be a clone from the internet, and whoev
 | The same through a link in the folder | `they_cant_do_anything_else` | Yes |
 | Other programs: ending them, and talking to them, such as to Sepulkit itself | `they_cant_get_at_other_programs` | Yes |
 | Starting along with Windows, changing the registry, and what other programs keep there | `they_cant_get_at_other_programs` | Yes |
-| Stored passwords, the clipboard, and starting something through the management of Windows | `they_cant_get_at_other_programs` | Yes |
-| The user's screen: nobody sees their windows | `nobody_sees_their_windows` | Yes |
+| Stored passwords and the clipboard, for reading and writing | `they_cant_get_at_other_programs` | Yes |
+| Starting something through the management of Windows | `they_cant_get_at_other_programs` | Yes |
+| The screen: the user doesn't see their windows, and they don't find those of the user | `nobody_sees_the_windows_of_the_other_side` | Yes |
 | An internet connection of their own before the yes, and the user's own servers at any time | `the_internet_is_a_right_of_its_own` | Yes |
+| Their own servers, for everybody but their session | `a_server_in_there_is_only_for_its_session` | Yes |
 | Computers nearby, also after the yes | `no_computer_nearby_is_open` | For one that answers. Nobody is at the others |
 | Shared folders, and letters that lead there | `shared_folders_are_closed` | Yes |
 | Drives that know no permissions, such as USB sticks | `drives_without_permissions_are_closed` | Yes |
 | The user's variables, in a command's own | `a_stranger_gets_no_keys`, `the_users_variables_stay_out_of_the_conversation` | Yes |
 | The repository of a trusted checkout, and what other worktrees share | `the_repository_of_a_trusted_checkout_stays_closed` | Yes |
-| Private files, once commands may use the internet: `read` and others ask | `private_files_and_the_internet_dont_go_together` | It's about the question |
+| Private files, once commands may use the internet: `read` and tools of extensions ask | `private_files_and_the_internet_dont_go_together`, `in_a_folder_that_is_not_trusted_the_user_is_asked` | It's about the question |
 | `read`, `edit` and `write` somewhere else, through a link that's made at the last moment | `nobody_can_put_another_folder_in_the_place_of_one` | No lock in it |
 | The same for a file that `sepulkit saved` brings back | `nobody_leads_a_file_elsewhere_at_the_last_moment` | No lock in it |
-| Programs that a repository names, when Sepulkit asks Git | `nothing_runs_that_a_repository_names`, `strangers_cant_change_settings_in_between` | No lock in it |
-| The user's own network, for `sepulkit web` | `an_agent_of_a_stranger_stays_out_of_the_own_network` | Yes |
+| Programs that a repository names, when Sepulkit asks Git | `nothing_runs_that_a_repository_names`, `strangers_cant_change_settings_in_between`, `the_next_host_knows_where_strangers_are_at_work`. With a lock: `settings_are_only_held_where_a_stranger_is_at_work` | Yes |
+| The user's own network, for `sepulkit web` | `an_agent_of_a_stranger_stays_out_of_the_own_network`, `sepulkit_web_hears_that_it_has_to_stay_far_away` | Yes |
 | Images that a command names, because Sepulkit would open them | `a_session_goes_on_whatever_the_user_says` | Yes |
 | Leaving the lock without a yes, or with one that was for something else | `only_what_leaves_the_lock_asks`, `a_yes_only_counts_for_what_was_asked`, `a_yes_counts_as_far_as_the_user_has_meant_it` | It's about the question |
 | Running without a lock when there can't be one | `if_there_cant_be_a_lock_the_next_command_asks`, `without_a_lock_nothing_runs_that_nobody_has_agreed_to` | It's about the question |
-| Getting out after Sepulkit has ended | `nobody_gets_out_when_its_gone` | No |
-| Variables and folders that carry over from in there | `variables_dont_get_in_or_out`, `outside_it_starts_in_the_folder_that_it_is_about` | Yes |
+| Getting out when Sepulkit changes to another version, crashes or ends | `a_command_stays_locked_in_when_the_version_changes`, `nothing_from_a_lock_outlives_its_host`, `nobody_gets_out_when_its_gone` | No |
+| Variables and folders that carry over from in there, also to a version that knows no locks | `variables_dont_get_in_or_out`, `outside_it_starts_in_the_folder_that_it_is_about`, `an_earlier_version_finds_nothing_from_a_lock` | Yes |
+| A PowerShell that isn't from Microsoft | `only_what_microsoft_has_published_is_unpacked` | Yes |
 
 **What isn't closed, or has no test:**
 
@@ -408,7 +411,7 @@ A folder that the user doesn't trust may be a clone from the internet, and whoev
 - **In the developer mode of Windows,** a link to another computer at the right moment can make Windows sign in there.
 - **Intel and AMD:** GitHub only has Windows 11 on Arm, so nothing of this has run on them yet.
 
-Docker, WSL and Git Bash before 2.98 don't work in a lock.
+Docker, WSL and Git Bash before 2.98 don't work in a lock. And after each command, Sepulkit asks Git for about 150 ms what has changed. If another one in there changes the settings of the repository just then, such as `git remote add`, it fails and has to try again. That can happen until Sepulkit ends, also if the user trusts the folder by then.
 
 ### The web
 

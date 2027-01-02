@@ -60,7 +60,7 @@ impl Locks {
         let is_known = Lock::is_known();
         #[cfg(test)]
         let is_known = is_known || self.acts_known;
-        self.folders.is_some() && is_known
+        self.folders.as_ref().is_some_and(|it| it.are_wanted) && is_known
     }
 
     /// Whether commands in this folder can be locked in, as far as anybody can tell before trying it.
@@ -127,6 +127,7 @@ impl Locks {
             if self.acts_known {
                 return Err(NoLock::Refused(io::Error::other("made up")));
             }
+            paths::git::strangers_are_in(&wanted.project);
             lock_in(usual, folders, &wanted, more, stop, say)
         };
         let shell = make().map_err(|problem| {

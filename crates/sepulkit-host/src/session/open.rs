@@ -50,7 +50,6 @@ use sepulkit_link::{
     extension::{self, AddFile, AddedFile, Context, Cost, SessionExtra, UseOfKeeping},
     files,
 };
-use sepulkit_paths::git::strangers_are_in;
 use sepulkit_store::{Session, StoreError};
 use sepulkit_tools::{INTERNET, had_internet, knows_lock};
 
@@ -738,10 +737,6 @@ impl Open {
         let had_internet = || shell.is_some_and(had_internet);
         let allows_all = self.allowed.is_some();
         let locks = !is_trusted && host.locks(&self.folder, allows_all) && self.knows_lock();
-        // Some may still be at work there, also if this one isn't locked in.
-        if !is_trusted && host.has_locks() {
-            strangers_are_in(&self.folder);
-        }
         let is_from_trusted = || {
             let repository = sepulkit_paths::repository(&self.folder)?;
             let common = files::real_path(&repository.common).ok()?;
@@ -946,10 +941,6 @@ impl Open {
         let host = &self.host;
         let prompt = host.system_prompt(self.id, folder, sent_from, allows_all);
         let shown = customizations::show(&prompt);
-        if prompt.is_locked {
-            // Some may still be there from the last host.
-            strangers_are_in(&self.folder);
-        }
         self.agent.set_setup(host.setup(Some(prompt)));
         shown
     }

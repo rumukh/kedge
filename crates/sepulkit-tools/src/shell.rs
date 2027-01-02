@@ -152,6 +152,34 @@ struct State {
     lost: Option<Lost>,
 }
 
+impl State {
+    /// These two are in the lock that they're from. A version before 0.10 doesn't look there. Otherwise, the `PATH` that a
+    /// stranger has left behind would count outside after somebody has gone back to one.
+    const FROM_LOCK: [&str; 2] = ["folder", "variables"];
+
+    fn read(saved: &Value) -> Option<Self> {
+        let mut saved = saved.clone();
+        for name in Self::FROM_LOCK {
+            if let Some(it) = saved.get_mut("lock").and_then(|lock| lock.get_mut(name)) {
+                let it = it.take();
+                saved[name] = it;
+            }
+        }
+        serde_json::from_value(saved).ok()
+    }
+
+    fn save(&self) -> Value {
+        let mut saved = json!(self);
+        if self.lock.is_some() {
+            for name in Self::FROM_LOCK {
+                let it = saved.as_object_mut().and_then(|all| all.remove(name));
+                saved["lock"][name] = it.unwrap_or_default();
+            }
+        }
+        saved
+    }
+}
+
 /// A folder in which no command can start any more, for example because it was deleted.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Lost {
@@ -273,14 +301,13 @@ struct Snapshot {
 /// Where the next command starts, by what the last one has left behind. `None` if none has ever left
 /// the session's folder.
 pub fn folder(state: &Value) -> Option<PathBuf> {
-    State::deserialize(state).ok()?.folder
+    State::read(state)?.folder
 }
 
 /// Where the next command has its temporary files, by the same.
 pub fn temporary(state: Option<&Value>) -> PathBuf {
     let name = if cfg!(windows) { "TEMP" } else { "TMPDIR" };
-    let state = state.and_then(|state| State::deserialize(state).ok());
-    let state = state.unwrap_or_default();
+    let state = state.and_then(State::read).unwrap_or_default();
     let mut changed = Variables::default();
     changed.change(&state.variables);
     let folder = changed.get(name).map(PathBuf::from);
@@ -298,7 +325,7 @@ pub fn knows_lock(tools: &[ToolSpec]) -> bool {
 
 /// Whether a command of this session could use the internet although it was locked in, by the same.
 pub fn had_internet(state: &Value) -> bool {
-    let lock = State::deserialize(state).ok().and_then(|it| it.lock);
+    let lock = State::read(state).and_then(|it| it.lock);
     lock.is_some_and(|lock| lock.internet)
 }
 
@@ -526,9 +553,13 @@ impl Tool for Shell {
         }
         let file = output::file(&context.scratch, context.execution);
         let mut output = Output::new(file, Arc::clone(&context.live_output));
-        if matches!(call.runs, Runs::In(_)) {
-            output = output.hiding(Mask::of_user());
-        }
+        let stranger = match &call.runs {
+            Runs::In(_) => {
+                output = output.hiding(Mask::of_user());
+                Some(call.session_folder.clone())
+            }
+            _ => None,
+        };
         let command = Watched::new(
             context.execution,
             call.session,
@@ -542,13 +573,13 @@ impl Tool for Shell {
             Ok(mut command) => {
                 command.is_server = wanted == Some(Background::Server);
                 command.about_lock = call.about_lock();
+                command.stranger = stranger;
                 Arc::new(command.in_place(call.folder()))
             }
             Err(problem) => return failure(format!("The command wasn't started: {problem}")),
         };
         // Its thread can't ask for them: as long as somebody has the list, nothing in there ends by itself.
-        let has_others =
-            matches!(call.runs, Runs::In(_)) && !self.ongoing.of(call.session).is_empty();
+        let has_locked = self.ongoing.has_locked(call.session);
         self.ongoing.add(Arc::clone(&command));
         // If nobody waits for the result any more, the command has to end as well.
         let _guard = StopOnDrop(&self.ongoing, Arc::clone(&command));
@@ -570,7 +601,7 @@ impl Tool for Shell {
             // once, and it keeps the time limit even if everything else is busy.
             thread::Builder::new().name("shell".into()).spawn(move || {
                 let run = || {
-                    let (mut interpreter, mut is_apart) = (interpreter, false);
+                    let (mut interpreter, mut is_apart) = (interpreter, call.has_left_lock);
                     if let Runs::In(lock) = &call.runs {
                         let place = Workplace {
                             internet: lock.internet,
@@ -581,12 +612,10 @@ impl Tool for Shell {
                         let say = &mut |news: &str| live_output(&format!("{news}\n"));
                         let shell =
                             locks.shell_for(&interpreter, &place, &more, &command.stop, say);
-                        let is_new;
-                        (interpreter, is_new) = match shell {
+                        (interpreter, is_apart) = match shell {
                             Ok(shell) => shell,
                             Err(problem) => return Some((command.is_over(), failure(problem))),
                         };
-                        is_apart = is_new && has_others;
                     }
                     let keeping = Arc::clone(&check.keeping);
                     let kept = check.keep(&call, place, command.call);
@@ -602,8 +631,9 @@ impl Tool for Shell {
                         &*blobs,
                         settle,
                     )?;
-                    if is_apart && !was_let_go {
-                        outcome.parts.push(Part::Text(APART.into()));
+                    if is_apart && has_locked && !was_let_go {
+                        let about = if call.has_left_lock { LEFT } else { APART };
+                        outcome.parts.push(Part::Text(about.into()));
                     }
                     Some((was_let_go, outcome))
                 };
@@ -659,6 +689,10 @@ const CRASHED: &str = "Sepulkit failed while it ran the command.";
 /// For an agent whose servers can't be reached by its commands any more.
 const APART: &str = "\nCommands are in a new lock from now on. They can't reach what you've started in the background before, so \
                      start that again if you need it.";
+
+/// The same for one whose commands aren't locked in any more, because the user trusts the folder by now, for example.
+const LEFT: &str = "\nCommands aren't locked in any more. They can't reach what you've started in the background before, so start \
+                    that again if you need it.";
 
 const NOT_ASKED: &str = "Commands in this folder can't be locked in any more, so the user has to agree to each of them. This one \
                          hasn't run. Call it again, then they're asked.";
@@ -1087,6 +1121,8 @@ struct Call {
     /// Why it can't be locked in.
     outside: Option<String>,
     runs: Runs,
+    /// Whether the last one was locked in, and none of them is from now on.
+    has_left_lock: bool,
     /// Where it starts if that isn't where the last one has ended.
     start: Option<PathBuf>,
     /// What the last one has left behind, as far as that counts here.
@@ -1116,8 +1152,8 @@ impl Call {
             Some(_) => return Err("`timeout` must be more than 0.".into()),
         };
         // If the state is from a version that did this differently, starting over is fine.
-        let state = place.state.clone().map(serde_json::from_value::<State>);
-        let state = state.and_then(Result::ok).unwrap_or_default();
+        let state = place.state.as_ref().and_then(State::read);
+        let state = state.unwrap_or_default();
         let lost = state.lost.as_ref();
         if let Some(Lost { folder, .. }) = lost.filter(|lost| lost.request == place.request) {
             let next = next_folder(&place.folder);
@@ -1137,6 +1173,7 @@ impl Call {
             // Some models write something for everything that they may leave out.
             outside: outside.filter(|why| !why.trim().is_empty()),
             runs: Runs::Freely,
+            has_left_lock: false,
             start: None,
             saved: state.clone(),
             state,
@@ -1156,6 +1193,7 @@ impl Call {
             self.state.variables.clear();
         }
         self.state.lock = lock;
+        self.has_left_lock = was_locked && runs == Runs::Freely;
         self.start = match &runs {
             Runs::In(_) => None,
             Runs::Freely if !was_locked => None,
@@ -1239,9 +1277,8 @@ impl Call {
         variables.insert(SERVER_MARK.into(), for_server.and_then(text));
         let for_images = own_folder.map(folders::list_of_images);
         variables.insert(IMAGES_MARK.into(), for_images.and_then(text));
-        if self.runs == Runs::Apart {
-            variables.insert(FAR_MARK.into(), Some("1".into()));
-        }
+        let only_far = (self.runs == Runs::Apart).then(|| "1".into());
+        variables.insert(FAR_MARK.into(), only_far);
         let knows_other = Cell::new(self.state.knows_other);
         let shell_command = Command {
             text: &self.command,
@@ -1315,14 +1352,14 @@ impl Call {
                 self.lose(folder, &mut state);
                 let next = next_folder(&self.session_folder);
                 return ToolOutcome {
-                    state: Some(json!(state)),
+                    state: Some(state.save()),
                     ..failure(format!("{problem}\n{next}"))
                 };
             }
             Err(trouble) => {
                 let text = with_line_end(collected.text);
                 return ToolOutcome {
-                    state: (state != self.saved).then(|| json!(state)),
+                    state: (state != self.saved).then(|| state.save()),
                     ..failure(format!("{text}{notes}{}", trouble.says()))
                 };
             }
@@ -1370,7 +1407,7 @@ impl Call {
             parts: vec![Part::Text(with_line_end(collected.text) + &notes)],
             is_error: ran.is_error(meaning),
             details,
-            state: (state != self.saved).then(|| json!(state)),
+            state: (state != self.saved).then(|| state.save()),
             ..ToolOutcome::default()
         }
     }

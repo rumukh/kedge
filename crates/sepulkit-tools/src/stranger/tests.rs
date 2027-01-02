@@ -26,6 +26,7 @@ impl Computer {
             r"tools\go\bin\go.exe",
             r"tools\go\src\fmt.go",
             r"tools\jdk\release",
+            r"tools\sepulkit\sepulkit.exe",
             r"work\bin\mine.cmd",
             r"work\secret\plans.txt",
             r"dev\mine.cmd",
@@ -55,6 +56,8 @@ impl Computer {
             r"all\Programs\nodejs",
             r"tools\go\bin",
             r"tools\ffmpeg\bin",
+            // It can do what the user can, so nobody finds it in there.
+            r"tools\sepulkit",
             r"work\bin",
             "dev",
             r"gone\bin",
@@ -291,10 +294,23 @@ fn caches_go_when_nobody_needs_them() {
         names.sort();
         names
     };
+    // That's what Windows makes for each lock of a project.
+    let other = tempfile::tempdir().unwrap();
+    let local = |name: &str| all.join(name).join(r"home\AppData\Local");
+    let (locks, link) = (local("used").join("Packages"), local("new"));
+    for folder in [&locks.join("1"), &link, &other.path().join("2")] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    crate::testing::link_folder(other.path(), &link.join("Packages"));
     clean(all, now, |it| it.ends_with("used"));
     assert_eq!(left(), ["half", "new", "new.txt", "used", "used.txt"]);
+    assert!(locks.join("1").exists());
+    clean(all, now + day * 15, |it| !it.ends_with("half"));
+    assert_eq!(left(), ["new", "new.txt", "used", "used.txt"]);
+    assert!(!locks.join("1").exists());
     clean(all, now + day * 15, |_| false);
     assert_eq!(left(), [""; 0]);
+    assert!(other.path().join("2").exists(), "it was behind a link");
 }
 
 #[test]
