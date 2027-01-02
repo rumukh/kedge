@@ -44,6 +44,7 @@ export default extension({
     later: {
       description: "Adds to the count once there's a file called go.",
       async run(_, { session, sessionState }) {
+        console.log("begun");
         while ((await session.findFiles("go")).length === 0) await sleep(20);
         sessionState.count += 100;
         return `VERSION: ${sessionState.count}`;
@@ -70,6 +71,21 @@ export default extension({
 });
 "#
     .replace("VERSION", version)
+}
+
+/// Ends as soon as something in this extension has begun that says so in its log. How long that takes depends on how
+/// busy the computer is.
+fn begins(world: &World, name: &str) -> impl Future<Output = ()> {
+    let count = move || {
+        let log = world.extensions.log(name);
+        log.iter().filter(|line| line.contains("begun")).count()
+    };
+    let before = count();
+    async move {
+        while count() == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 }
 
 /// Changes a source, and makes sure that something has changed.
@@ -273,9 +289,10 @@ async fn a_new_version_takes_over_while_the_old_one_is_busy() {
     session.ok("counter.add", json!({ "by": 5 })).await;
     session.sees("counter.main", "v1: 5").await;
 
+    let begins = begins(&world, "counter");
     let later = session.call("counter.later", json!({}));
     let swap = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        begins.await;
         let begun = Instant::now();
         world.publish(&counter("v2")).await;
         session.sees("counter.main", "v2: 5").await;
@@ -433,9 +450,10 @@ async fn switching_off_doesnt_undo_what_was_going_on() {
     world.publish(&counter("v1")).await;
     // Nobody can count for two processes at once, so the one that's about to end hears so.
     for (is_soon_back, expected) in [(false, "v1: 101"), (true, "v1: 103")] {
+        let begins = begins(&world, "counter");
         let later = session.call("counter.later", json!({}));
         let switch = async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            begins.await;
             world.extensions.turn_off("counter").await.unwrap();
             if is_soon_back {
                 world.extensions.turn_on("counter").await.unwrap();
@@ -864,7 +882,10 @@ export default extension({
   needs: { conversation: "Looks at calls" },
   hooks: {
     async beforeCall({ tool, input }) {
-      if (input.command === "slow NAME") await sleep(60_000);
+      if (input.command === "slow NAME") {
+        console.log("begun");
+        await sleep(60_000);
+      }
       if (input.command === "throw NAME") throw new Error("Oh.");
       if (input.command === "hang NAME") while (true) {}
       if (input.command === "slow c" && ["b"].includes("NAME")) {
@@ -2272,9 +2293,10 @@ async fn a_late_change_is_saved_or_the_agent_hears_that_it_is_not() {
         (false, true, "old: 105"),
     ] {
         world.publish(&counter("old")).await;
+        let begins = begins(&world, "counter");
         let later = session.call("counter.later", json!({}));
         let switch = async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            begins.await;
             match is_new {
                 true => drop(world.publish(&counter("new")).await),
                 false => {
@@ -2306,9 +2328,10 @@ async fn a_removed_extension_leaves_nothing_behind() {
     let id = session.place.session;
     let news = world.extensions.news(id, "a").await.unwrap();
     world.extensions.told(id, news).await;
+    let begins = begins(&world, "counter");
     let later = session.call("counter.later", json!({}));
     let replace = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        begins.await;
         world.extensions.remove("counter").await.unwrap();
         // Agents hear about that, even if it was the last one.
         assert!(world.extensions.may_have_news());
@@ -2373,8 +2396,9 @@ async fn a_slow_hook_of_an_older_version_says_nothing_about_the_new_one() {
         let results = extensions.hook(HookName::BeforeCall, &events, place, &cancel);
         results.await.len()
     };
+    let begins = begins(&world, "a");
     let publish = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        begins.await;
         world.publish(&change(&hooks, "{ ask:", "{ deny:")).await;
     };
     let (slow, ()) = tokio::join!(hook("slow a"), publish);

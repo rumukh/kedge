@@ -114,9 +114,10 @@ impl Commands {
         };
         let watch = Watch {
             limit: &Limit::new(Some(limit)),
+            goes_on: None,
             stop,
             output: &mut take,
-            used: &|_| {},
+            effort: &|_, _| {},
             interests: None,
             talk: None,
             stays: None,

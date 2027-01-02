@@ -24,8 +24,8 @@ use sepulkit_supervisor::run::own_folder;
 use sepulkit_tools::{Hidden, Tools};
 
 use crate::{
-    Account, FORGET, KEEP_CONTENT, LINGER, LOOK_AT_CLOCK, Offer, PATIENCE, Parts, Programs,
-    SILENCE, Search, SignedIn, User, start,
+    Account, FORGET, KEEP_CONTENT, LINGER, LOOK_AT_CLOCK, OVERTIME, Offer, PATIENCE, Parts,
+    Programs, SILENCE, Search, SignedIn, User, start,
 };
 
 pub fn main() -> ExitCode {
@@ -88,6 +88,7 @@ fn parts(place: &Place, store: &Store, hidden: &Hidden) -> Result<Parts, String>
         patience: PATIENCE,
         forget: FORGET,
         silence: SILENCE,
+        overtime: OVERTIME,
         keep_content: KEEP_CONTENT,
     })
 }

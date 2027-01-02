@@ -24,7 +24,7 @@ use sepulkit_changes::{
 use sepulkit_core::{
     agent::Work,
     blob::{BlobId, Blobs},
-    id::{ExecutionId, PromptId, SessionId},
+    id::{ExecutionId, PromptId, RequestId, SessionId},
     time::Timestamp,
     tool::{Background, Tool, ToolContext, ToolOutcome, Workplace},
 };
@@ -112,6 +112,7 @@ impl World {
             name,
             place: Workplace {
                 session: SessionId::new(),
+                request: RequestId::new(),
                 folder: self.project.clone(),
                 scratch,
                 trusted: true,
@@ -184,6 +185,7 @@ impl Session<'_> {
         let check = tool.check(&arguments, &self.place).unwrap();
         Work {
             call: ExecutionId::new(),
+            request: self.place.request,
             tool: tool.spec().name.clone(),
             arguments,
             state: None,

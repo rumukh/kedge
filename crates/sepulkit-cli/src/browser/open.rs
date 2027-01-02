@@ -41,6 +41,10 @@ const LONGEST_BREAK: Duration = Duration::from_secs(60 * 60);
 /// A server that was started together with the browser may need so long until it answers.
 const SERVER_PATIENCE: Duration = Duration::from_secs(30);
 
+/// A step waits for so long if something is there, but covered or switched off. What isn't there fails at once.
+/// Playwright's own limit is 5 s, and on a busy computer with Windows, a single click can take that long.
+const STEP_PATIENCE: Duration = Duration::from_secs(15);
+
 /// The call of an agent waits for so long until the user has signed in. They can still do that later.
 const USER_PATIENCE: Duration = Duration::from_secs(10 * 60);
 
@@ -458,7 +462,10 @@ fn settings(folder: &Path, browser: &Path, profile: Option<&Path>, has_sandbox: 
         "imageResponses": "omit",
         "snapshot": { "mode": "none" },
         "console": { "level": "warning" },
-        "timeouts": { "idle": LONGEST_BREAK.as_millis() as u64 },
+        "timeouts": {
+            "idle": LONGEST_BREAK.as_millis() as u64,
+            "action": STEP_PATIENCE.as_millis() as u64,
+        },
     })
 }
 

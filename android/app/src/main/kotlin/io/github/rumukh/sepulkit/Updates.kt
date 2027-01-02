@@ -280,7 +280,7 @@ class Updates(
             "Android wants to ask Google about this app, and there's no connection for that."
         } else {
             "Android only installs apps whose developer is registered with Google. To allow others, go to " +
-                "Android's settings, System, Developer options, \"Allow apps from unverified developers\". " +
+                "Android's settings, System, Developer options, “Allow apps from unverified developers”. " +
                 "That takes a day."
         }
 

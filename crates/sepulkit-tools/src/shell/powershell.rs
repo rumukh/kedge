@@ -236,9 +236,10 @@ impl Interpreter {
         }
         let Watch {
             limit,
+            goes_on,
             stop,
             output,
-            used,
+            effort,
             interests,
             stays,
             ..
@@ -277,9 +278,10 @@ impl Interpreter {
                     Err(_) if self.other().is_some() => {
                         let watch = Watch {
                             limit,
+                            goes_on,
                             stop,
                             output,
-                            used,
+                            effort,
                             interests,
                             talk: None,
                             stays,
@@ -311,9 +313,10 @@ impl Interpreter {
             // The limit is for the command, and not for PowerShell.
             let watch = Watch {
                 limit,
+                goes_on,
                 stop,
                 output: &mut show,
-                used,
+                effort,
                 interests,
                 talk: None,
                 stays,

@@ -27,8 +27,11 @@ needs for that is in [Sepulkit on a server](server.md).
   made, it's for all of its runs, now and later, and so is the way back. The button says that. The switch for
   all sessions is in the settings on the computer. The app only says that it's on. It needs Sepulkit 0.6.5 or
   later there.
-- **Hold a session** to rename it, to mark it as new, to put it away or to delete it. The archive is at the
-  end of the list, and a search also finds what's in there.
+- **Hold a session** to rename it, to mark it as new, to put it away or to delete it. "Select" is for several
+  of them at once. The archive is at the end of the list, and a search also finds what's in there.
+- **What an agent has started is below its session.** The number beside that shows them, and a dot there says
+  that something in there is new. One that needs you is also at the top. If you put away or delete a session,
+  the app asks whether everything below it should go, too.
 - **The runs of an automation share a row** once they're over, so they don't fill the list. It says how many are
   new, and what has come of the one that a tap leads to: the last one that has failed, or else the last one
   that's new. The number beside it shows each run. Hold the row to mark all of them as read, or to put them

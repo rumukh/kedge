@@ -25,8 +25,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Job, now, open::Open};
 use crate::{
-    Account, FORGET, KEEP_CONTENT, LINGER, LOOK_AT_CLOCK, PATIENCE, Parts, Programs, SILENCE,
-    Search, SignedIn, User,
+    Account, FORGET, KEEP_CONTENT, LINGER, LOOK_AT_CLOCK, OVERTIME, PATIENCE, Parts, Programs,
+    SILENCE, Search, SignedIn, User,
     choices::Choices,
     devices::Devices,
     handover::Handover,
@@ -103,6 +103,7 @@ impl Testing {
             patience: PATIENCE,
             forget: FORGET,
             silence: SILENCE,
+            overtime: OVERTIME,
             keep_content: KEEP_CONTENT,
         };
         let host = Host::new(folder, found, parts, (work.handle().clone(), stop)).unwrap();

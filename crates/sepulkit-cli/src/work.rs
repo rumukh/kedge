@@ -222,6 +222,16 @@ pub fn is_archived(summary: &SessionSummary) -> bool {
     SessionStatus(summary.status).contains(SessionStatus::IsArchived)
 }
 
+/// Whether its agent is at work, or waits for an answer.
+pub fn is_busy(summary: &SessionSummary) -> bool {
+    SessionStatus(summary.status).contains(SessionStatus::InProgress)
+}
+
+/// The agent that has started it.
+pub fn starter(summary: &SessionSummary) -> Option<Starter> {
+    extra(summary).started_by
+}
+
 pub fn is_from(summary: &SessionSummary, origin: Origin) -> bool {
     let is_imported = extra(summary).import.is_some();
     is_imported == (origin == Origin::Copilot)
@@ -294,6 +304,17 @@ pub fn short_id(id: &str) -> &str {
 }
 
 pub fn describe_session(link: &Link, summary: &SessionSummary) -> String {
+    let starter = starter(summary).as_ref().map(describe_starter);
+    describe_row(link, summary, 0, starter)
+}
+
+/// The same for one that's below so many others. `starter` is for one that isn't.
+pub fn describe_row(
+    link: &Link,
+    summary: &SessionSummary,
+    level: usize,
+    starter: Option<String>,
+) -> String {
     let id = Talk::new(&summary.resource).id().to_owned();
     let short = short_id(&id);
     let status = SessionStatus(summary.status);
@@ -314,7 +335,6 @@ pub fn describe_session(link: &Link, summary: &SessionSummary) -> String {
     let folder = summary.working_directories.iter().flatten().next();
     let folder = folder.map(|uri| link.path(uri));
     let origin = extra.import.as_ref().map(|it| describe_origin(it).into());
-    let starter = extra.started_by.as_ref().map(describe_starter);
     let archived = is_archived(summary).then(|| "archived".into());
     let running = extra.background.iter().filter(|it| it.ended.is_none());
     let running = match running.count() {
@@ -328,14 +348,15 @@ pub fn describe_session(link: &Link, summary: &SessionSummary) -> String {
     let about = [folder, origin, starter, archived, running, allowed].into_iter();
     let about: Vec<String> = about.flatten().collect();
     format!(
-        "{short}  {:<11}  {doing:<8}  {}  ({})",
+        "{short}  {:<11}  {doing:<8}  {}{}  ({})",
         ago(&summary.modified_at),
+        "  ".repeat(level),
         summary.title,
         about.join(", ")
     )
 }
 
-fn describe_starter(starter: &Starter) -> String {
+pub fn describe_starter(starter: &Starter) -> String {
     match starter.title.trim() {
         "" => "started by another agent".into(),
         title => format!("started by \"{}\"", safe::short(title, LONGEST_STARTER)),
@@ -846,7 +867,7 @@ impl Work {
     }
 
     /// Looks at what's in the background. Returns whether the agent hears of one of them right now: it
-    /// has ended, or it does nothing any more.
+    /// has ended, or nobody should wait for it any longer.
     fn look(&mut self, background: &[InBackground]) -> bool {
         let is_as_before = |id: &String| {
             let mut all = background.iter();

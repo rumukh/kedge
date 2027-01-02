@@ -1,6 +1,7 @@
 //! Single commands, for people in a hurry and for scripts.
 
 use std::{
+    collections::HashSet,
     env,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -31,6 +32,7 @@ use crate::{
     calls::{self, Output},
     changes, choices, devices, editor,
     extensions::{self, asked_by},
+    families::{self, Chosen},
     find,
     images::{self, Image},
     link::{Link, NOT_ALL, Result, Sessions, Talk, is_quotable, is_word},
@@ -78,9 +80,13 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             let is_complete = !sessions.is_looking || from == Some(Origin::Sepulkit);
             let mut list = sessions.items;
             list.retain(|it| from.is_none_or(|from| work::is_from(it, from)));
-            let all = list.len();
-            list.retain(|it| archived || !work::is_archived(it));
-            let hidden = all - list.len();
+            let all: HashSet<_> = list.iter().map(|it| it.resource.clone()).collect();
+            if !archived && limit.is_none() && !json {
+                list = families::without_archived(list);
+            } else if !archived {
+                list.retain(|it| !work::is_archived(it));
+            }
+            let hidden = all.len() - list.len();
             list.truncate(limit.unwrap_or(usize::MAX));
             if json {
                 let list = list.iter().map(|it| {
@@ -94,8 +100,9 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                     false => Err(NOT_ALL.into()),
                 };
             }
-            list.iter()
-                .for_each(|it| line(&work::describe_session(link, it)));
+            let all = is_complete.then_some(&all);
+            let lines = families::describe_list(link, list, all);
+            lines.iter().for_each(|it| line(it));
             if !is_complete {
                 Script.note(NOT_ALL);
             }
@@ -438,14 +445,14 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             let talk = work::find_session(link, &session).await?;
             work::rename(link, &talk, &title.join(" ")).await?;
         }
-        Command::Archive { session } => {
-            let talk = work::find_session(link, &session).await?;
-            work::archive(link, &talk, true).await?;
-        }
-        Command::Unarchive { session } => {
-            let talk = work::find_session(link, &session).await?;
-            work::archive(link, &talk, false).await?;
-        }
+        Command::Archive {
+            sessions,
+            recursive,
+        } => archive(link, &sessions, recursive, true).await?,
+        Command::Unarchive {
+            sessions,
+            recursive,
+        } => archive(link, &sessions, recursive, false).await?,
         Command::Move { session, folder } => {
             let talk = work::find_session(link, &session).await?;
             let folder = work::move_to(link, &talk, &folder).await?;
@@ -482,12 +489,27 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             let lines = choices::describe(link, what, &command)?;
             lines.iter().for_each(|it| line(it));
         }
-        Command::Delete { sessions } => {
-            for session in sessions {
-                let talk = work::find_session(link, &session).await?;
+        Command::Delete {
+            sessions,
+            recursive,
+            yes,
+        } => {
+            let chosen = Chosen::find(link, &sessions, recursive).await?;
+            if chosen.has_more_than(&sessions) && !yes {
+                let lines = chosen.describe(link);
+                lines.iter().for_each(|it| Script.note(it));
+                // A script doesn't get to see the question.
+                Script.note(&chosen.before_deleting());
+                if !confirm("Go on? [y/N]").await? {
+                    return Err("Nothing has changed. With `--yes`, this doesn't ask.".into());
+                }
+            }
+            for talk in chosen.talks() {
                 let lost = automations::delete_session(link, &talk).await?;
                 lost.iter().for_each(|it| Script.note(it));
             }
+            let rest = chosen.about_the_rest();
+            rest.iter().for_each(|it| Script.note(it));
         }
         Command::SignIn { plain_text } => sign_in(link, plain_text).await?,
         Command::SignOut => {
@@ -526,6 +548,19 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         | Command::StopHost => {}
     }
     Ok(DONE)
+}
+
+async fn archive(
+    link: &mut Link,
+    names: &[String],
+    recursive: bool,
+    is_archived: bool,
+) -> Result<()> {
+    let chosen = Chosen::find(link, names, recursive).await?;
+    for talk in chosen.keep_if_archived(!is_archived).talks() {
+        work::archive(link, &talk, is_archived).await?;
+    }
+    Ok(())
 }
 
 // Extensions.

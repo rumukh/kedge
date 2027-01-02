@@ -235,26 +235,28 @@ impl Choices {
     }
 }
 
-/// The rows for a search. Without one, everything is there, with heads for the groups.
+/// The rows for a search. Without one, everything is there, with heads for the groups. What's only found by the words
+/// that nobody sees comes last.
 fn find(all: &[Choice], search: &str) -> Vec<Row> {
     let search = search.to_lowercase();
     let words: Vec<&str> = search.split_whitespace().collect();
-    let mut rows = Vec::new();
+    let has_all = |text: &str| words.iter().all(|word| text.contains(word));
+    let (mut rows, mut others) = (Vec::new(), Vec::new());
     let mut group = &SharedString::default();
     for (index, choice) in all.iter().enumerate() {
         if words.is_empty() && choice.group != *group {
             group = &choice.group;
             rows.push(Row::Head(index));
         }
-        let text = format!(
-            "{} {} {} {}",
-            choice.label, choice.detail, choice.words, choice.group
-        );
+        let text = format!("{} {} {}", choice.label, choice.detail, choice.group);
         let text = text.to_lowercase();
-        if words.iter().all(|word| text.contains(word)) {
+        if has_all(&text) {
             rows.push(Row::Choice(index));
+        } else if has_all(&format!("{text} {}", choice.words.to_lowercase())) {
+            others.push(Row::Choice(index));
         }
     }
+    rows.extend(others);
     rows
 }
 
@@ -341,7 +343,10 @@ mod tests {
             ..Choice::default()
         };
         let all = [
-            choice("New session", "Sessions"),
+            Choice {
+                words: "find a place".into(),
+                ..choice("New session", "Sessions")
+            },
             choice("Find a session", "Sessions"),
             Choice {
                 words: "options".into(),
@@ -356,7 +361,8 @@ mod tests {
             Row::Choice(2),
         ];
         assert_eq!(find(&all, ""), everything);
-        assert_eq!(find(&all, "SESS find"), [Row::Choice(1)]);
+        // What the user can read counts for more.
+        assert_eq!(find(&all, "SESS find"), [Row::Choice(1), Row::Choice(0)]);
         assert_eq!(find(&all, "sepulkit"), [Row::Choice(2)]);
         assert_eq!(find(&all, "option"), [Row::Choice(2)]);
         assert_eq!(find(&all, "x"), []);

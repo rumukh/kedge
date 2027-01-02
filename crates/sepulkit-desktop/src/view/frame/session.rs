@@ -1,25 +1,39 @@
-//! What the user can do with a whole session: give it another name, or delete it.
+//! What the user can do with whole sessions: give one another name, and archive or delete one or several.
+
+use std::{cmp::Reverse, collections::BTreeMap, ops::Range, rc::Rc};
 
 use futures_util::future::join_all;
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Subscription, Window,
+    App, AppContext as _, ClickEvent, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, Styled as _, Subscription, UniformListScrollHandle, Window,
     component::{
-        Sizable as _, WindowExt as _,
-        button::ButtonVariant,
+        ActiveTheme as _, Sizable as _, WindowExt as _,
+        button::{Button, ButtonVariant, ButtonVariants as _},
+        dialog::DialogFooter,
         input::{Input, InputEvent, InputState},
+        scroll::Scrollbar,
     },
-    div,
+    div, px, uniform_list,
 };
 use jiff::Timestamp;
 
-use super::Frame;
+use super::{Frame, all_of};
 use crate::{
-    automations::lost_with,
     key::SessionKey,
+    sessions::State,
+    several::{self, About, Fate, ONLY_THIS, Question},
     store::Store,
-    view::{commands, look::Look as _, pane::Pane},
+    view::{
+        commands,
+        list::{boxed, color, indent, sign},
+        look::Look as _,
+        pane::Pane,
+    },
 };
+
+/// How high the line of a session in a question is, and for how many there's room without scrolling.
+const LINE: f32 = 1.75;
+const SHOWN: usize = 7;
 
 /// The title of the session on the screen, while the user changes it.
 pub struct Renaming {
@@ -93,74 +107,159 @@ impl Frame {
         Some(title)
     }
 
-    /// Asks first, because nobody can bring it back.
-    pub(super) fn ask_to_delete(
+    /// Asks before something happens to these sessions, unless it's harmless. If it's only one, everything below it can
+    /// go the same way.
+    pub(super) fn ask(
         &mut self,
-        key: SessionKey,
+        fate: Fate,
+        keys: Vec<SessionKey>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut panes = self.panes.iter().map(|pane| pane.read(cx));
-        let pane = panes.find(|pane| pane.key == key);
-        let entry = self.hosts.read(cx).entry(&key);
-        // It only exists here so far.
-        let is_new = pane.is_some_and(Pane::is_new);
-        let title = entry.map(|entry| entry.title.clone().into());
-        let title = title.or_else(|| pane?.title(cx));
-        let host = self.hosts.read(cx).get(&key.host);
-        let on = host.on();
-        let question: SharedString = match title {
-            Some(title) => format!("Delete “{title}”{on}?").into(),
-            // The host hasn't said yet what it's called.
-            None => format!("Delete this session{on}?").into(),
+        let hosts = self.hosts.read(cx);
+        let all = several::meant(fate, &keys, |id| Some(hosts.get(id)));
+        let (question, keys) = match all.is_empty() {
+            true => (self.before_deleting_new(&keys[0], cx), keys),
+            false => (
+                Question::new(fate, &all, &keys, Timestamp::now()),
+                all.iter().map(|(_, entry)| entry.key.clone()).collect(),
+            ),
         };
-        let mut text = match is_new {
+        if question.is_harmless {
+            self.decide(fate, &keys, window, cx);
+            return self.focus_pane(window, cx);
+        }
+        let (title, text) = (
+            SharedString::from(question.title),
+            SharedString::from(question.text),
+        );
+        let (all, yes) = (Rc::new(question.all), SharedString::from(question.yes));
+        let (keys, can_spare) = (Rc::new(keys), question.can_spare);
+        let variant = match fate {
+            Fate::Delete => ButtonVariant::Danger,
+            Fate::Archive | Fate::TakeBack => ButtonVariant::Primary,
+        };
+        let (this, scroll) = (cx.weak_entity(), UniformListScrollHandle::new());
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
+            let (this, keys) = (this.clone(), keys.clone());
+            // The first so many of them.
+            let go_on = Rc::new(move |number: usize, window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| {
+                    let keys = &keys[..number.min(keys.len())];
+                    this.decide(fate, keys, window, cx);
+                });
+            });
+            let dialog = dialog
+                .title(title.clone())
+                .description(text.clone())
+                .children((!all.is_empty()).then(|| list_of(all.clone(), &scroll, cx)));
+            if !can_spare {
+                return dialog
+                    .show_cancel(true)
+                    .ok_text(yes.clone())
+                    .ok_variant(variant)
+                    .on_ok(move |_, window, cx| {
+                        go_on(usize::MAX, window, cx);
+                        true
+                    });
+            }
+            let button = |id: &'static str, label: SharedString, number: Option<usize>| {
+                let go_on = go_on.clone();
+                let click = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    window.close_dialog(cx);
+                    if let Some(number) = number {
+                        go_on(number, window, cx);
+                    }
+                };
+                Button::new(id).label(label).on_click(click)
+            };
+            let all = button("ok", yes.clone(), Some(usize::MAX)).with_variant(variant);
+            let buttons = DialogFooter::new()
+                .child(button("cancel", "Cancel".into(), None))
+                .child(button("only-this", ONLY_THIS.into(), Some(1)))
+                .child(all);
+            // Neither of the two answers is so likely that Enter should give it from anywhere.
+            dialog.on_ok(|_, _, _| false).footer(buttons)
+        });
+    }
+
+    /// The host doesn't have it yet, or hasn't told about it.
+    fn before_deleting_new(&self, key: &SessionKey, cx: &App) -> Question {
+        let mut panes = self.panes.iter().map(|pane| pane.read(cx));
+        let pane = panes.find(|pane| pane.key == *key);
+        let on = self.hosts.read(cx).get(&key.host).on();
+        let text = match pane.is_some_and(Pane::is_new) {
             true => "The agent hasn't got your prompt yet, and it will be gone.",
             false => {
                 "The conversation will be gone for good. Files that the agent has changed stay as they \
                  are."
             }
+        };
+        Question {
+            title: match pane.and_then(|pane| pane.title(cx)) {
+                Some(title) => format!("Delete “{title}”{on}?"),
+                None => format!("Delete this session{on}?"),
+            },
+            text: text.to_owned(),
+            all: Vec::new(),
+            yes: "Delete".to_owned(),
+            can_spare: false,
+            is_harmless: false,
         }
-        .to_owned();
-        if let Some(lost) = lost_with(host, &key.session, Timestamp::now()) {
-            text.push_str(&format!("\n\n{lost}"));
-        }
-        let (this, text) = (cx.weak_entity(), SharedString::from(text));
-        window.open_alert_dialog(cx, move |dialog, _, _| {
-            let (this, key) = (this.clone(), key.clone());
-            dialog
-                .title(question.clone())
-                .description(text.clone())
-                .show_cancel(true)
-                .ok_text("Delete")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| this.remove(&key, window, cx));
-                    true
-                })
-        });
     }
 
-    fn remove(&mut self, key: &SessionKey, window: &mut Window, cx: &mut Context<Self>) {
-        let is_shown = self.pane().is_some_and(|pane| pane.read(cx).key == *key);
-        let is_it = |pane: &mut Entity<Pane>| pane.read(cx).key == *key;
-        let gone: Vec<_> = self.panes.extract_if(.., is_it).collect();
-        // Without a pane, it's from the list, so the host has it.
-        let may_exist = gone.is_empty() || gone.iter().any(|pane| pane.read(cx).may_exist());
-        self.drafts.retain(|saved| saved.session != *key);
-        if let Some(store) = cx.try_global::<Store>() {
-            store.remove_draft(key, &key.chat());
+    /// The user has said yes.
+    fn decide(
+        &mut self,
+        fate: Fate,
+        keys: &[SessionKey],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match fate {
+            Fate::Delete => self.remove(keys, window, cx),
+            Fate::Archive => self.archive_all(keys, true, window, cx),
+            Fate::TakeBack => self.archive_all(keys, false, window, cx),
         }
+        self.list.update(cx, |list, cx| list.end_selecting(cx));
+    }
+
+    fn remove(&mut self, keys: &[SessionKey], window: &mut Window, cx: &mut Context<Self>) {
+        let is_gone = |pane: &Pane| keys.contains(&pane.key);
+        let is_shown = self.pane().is_some_and(|pane| is_gone(pane.read(cx)));
+        let gone = self.panes.extract_if(.., |pane| is_gone(pane.read(cx)));
+        let gone: Vec<Entity<Pane>> = gone.collect();
+        self.drafts.retain(|saved| !keys.contains(&saved.session));
+        if let Some(store) = cx.try_global::<Store>() {
+            keys.iter()
+                .for_each(|key| store.remove_draft(key, &key.chat()));
+        }
+        // Without a pane, it's from the list, so the host has it.
+        let only_here = gone.iter().map(|pane| pane.read(cx));
+        let only_here = only_here.filter(|pane| !pane.may_exist());
+        let only_here: Vec<SessionKey> = only_here.map(|pane| pane.key.clone()).collect();
         let ends: Vec<_> = gone
             .into_iter()
             .map(|pane| pane.update(cx, |pane, cx| pane.give_up(cx)))
             .collect();
-        if may_exist {
-            let (link, session) = self.link_to(key, cx);
+        // What's below another one goes first. Otherwise, the list would show it as left over for a moment.
+        let mut levels: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for key in keys.iter().filter(|key| !only_here.contains(key)) {
+            let host = self.hosts.read(cx).get(&key.host);
+            let level = Reverse(host.sessions.level(&key.session));
+            levels.entry(level).or_default().push(self.link_to(key, cx));
+        }
+        if !levels.is_empty() {
             let delete = async move {
-                // The host may just be creating it for the first prompt. That has to come first.
+                // The host may just be creating one for its first prompt. That has to come first.
                 join_all(ends).await;
-                link.delete(&session).await
+                let mut result = Ok(());
+                for level in levels.into_values() {
+                    let level = level.into_iter();
+                    let all = level.map(|(link, key)| async move { link.delete(&key).await });
+                    result = result.and(all_of(all.collect()).await);
+                }
+                result
             };
             Self::try_to(delete, window, cx);
         }
@@ -173,4 +272,54 @@ impl Frame {
         }
         cx.notify();
     }
+}
+
+/// The sessions that a question is about.
+fn list_of(all: Rc<Vec<About>>, scroll: &UniformListScrollHandle, cx: &App) -> Div {
+    let count = all.len();
+    let line = |it: &About, cx: &App| {
+        let color = color(it.state, cx);
+        let sign = sign(it.state, cx.space(0.5), color);
+        let quiet = it.state != State::Asks;
+        let note = it.note.map(|note| {
+            div()
+                .flex_none()
+                .text_size(cx.smaller())
+                .text_color(if quiet { cx.quiet() } else { color })
+                .child(note)
+        });
+        div()
+            .h(cx.space(LINE))
+            .w_full()
+            .px(cx.space(0.6))
+            .pl(cx.space(0.6 + indent(it.level)))
+            .flex()
+            .items_center()
+            .gap(cx.space(0.5))
+            .text_size(cx.small())
+            .child(boxed(sign, cx))
+            .child(div().flex_1().min_w_0().truncate().child(it.title.clone()))
+            .children(note)
+    };
+    let lines = uniform_list("sessions", count, move |range: Range<usize>, _, cx| {
+        let shown = all[range].iter();
+        shown.map(|it| line(it, cx)).collect::<Vec<_>>()
+    });
+    let bar = || {
+        let bar = div().absolute().inset_0().left_auto().w(px(12.0));
+        bar.child(Scrollbar::vertical(scroll))
+    };
+    div()
+        .relative()
+        .py(cx.space(0.3))
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(cx.theme().border)
+        .child(
+            lines
+                .w_full()
+                .h(cx.space(LINE) * count.min(SHOWN) as f32)
+                .track_scroll(scroll),
+        )
+        .children((count > SHOWN).then(bar))
 }

@@ -15,7 +15,7 @@ use std::{
 use bytes::Bytes;
 use sepulkit_core::{
     blob::{BlobId, Blobs},
-    id::{ExecutionId, SessionId},
+    id::{ExecutionId, RequestId, SessionId},
     tool::{ToolContext, Workplace},
 };
 use sepulkit_tools::Tools;
@@ -186,6 +186,7 @@ impl Lab {
             approved: None,
             place: Workplace {
                 session: SessionId::new(),
+                request: RequestId::new(),
                 folder: self.folder.clone(),
                 scratch: self.folder.join("scratch"),
                 trusted: true,

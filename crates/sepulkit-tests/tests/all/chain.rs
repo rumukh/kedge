@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    cli::{Done, end, fine, json, new_session, start},
+    cli::{Done, end, fine, json, new_session, sepulkit, start},
     pair::Pair,
     rig::{Follower, Rig, Talk, eventually, text},
     sessions::refreshed,
@@ -70,10 +70,6 @@ fn an_agent_that_checks_work_doesnt_start_another_one_for_its_own() {
     }
     let list = fine(&rig, &["list"]);
     assert_eq!(list.lines().count(), 3, "{list}");
-    assert!(
-        list.contains("started by \"Make imports faster\""),
-        "{list}"
-    );
 
     // It can still talk to the others, and everybody sees who it is.
     let asked = agent(&rig, &last, &["prompt", &own, "Is this on purpose?"]);
@@ -86,6 +82,68 @@ fn an_agent_that_checks_work_doesnt_start_another_one_for_its_own() {
     // If the user goes on with it, it's an agent of theirs.
     fine(&rig, &["prompt", &last, "Repair what you've found"]);
     started_by(&rig, &last);
+}
+
+/// In the list, it's below the one that has started it, and both can go at once.
+#[test]
+fn what_an_agent_has_started_goes_with_its_session() {
+    let rig = Rig::new();
+    let own = new_session(&rig);
+    fine(&rig, &["rename", &own, "Make", "imports", "faster"]);
+    let checker = started_by(&rig, &own);
+    let last = started_by(&rig, &checker);
+    let other = new_session(&rig);
+    fine(&rig, &["prompt", &other, "Write a poem"]);
+    let listed = |arguments: &[&str]| -> Vec<String> {
+        let list = fine(&rig, &[&["list"], arguments].concat());
+        list.lines().map(|line| line[33..].to_owned()).collect()
+    };
+    let titles = |arguments: &[&str]| -> Vec<String> {
+        let title = |line: String| line.split("  (").next().unwrap().to_owned();
+        listed(arguments).into_iter().map(title).collect()
+    };
+    let (top, below) = ("Make imports faster", ["  Check this", "    Check this"]);
+    let all = ["Write a poem", top, below[0], below[1]];
+    assert_eq!(titles(&[]), all);
+    // These are the latest ones, whoever has started them.
+    let latest = listed(&["-n", "2"]);
+    assert!(latest[1].starts_with("Check this  ("), "{latest:?}");
+    assert!(
+        latest[1].ends_with(", started by \"Check this\")"),
+        "{latest:?}"
+    );
+
+    // It stays above what isn't archived.
+    fine(&rig, &["archive", &own]);
+    assert_eq!(titles(&[]), all);
+    assert!(listed(&[])[1].ends_with(", archived)"));
+    fine(&rig, &["archive", "--recursive", &own]);
+    assert_eq!(titles(&[]), all[..1]);
+    fine(&rig, &["unarchive", "--recursive", &own]);
+    assert_eq!(titles(&[]), all);
+
+    // Nobody has named all of them, so they say yes to that.
+    let unsure = sepulkit(&rig, &["delete", "--recursive", &own]);
+    assert_eq!(unsure.code, 1);
+    for part in [
+        top,
+        below[1],
+        "This deletes all 3 for good.",
+        "Nothing has changed.",
+    ] {
+        assert!(unsure.err.contains(part), "{unsure:?}");
+    }
+    assert_eq!(titles(&[]), all);
+    let deleted = sepulkit(&rig, &["delete", &checker]);
+    let end = &last[last.len() - 8..];
+    let note = format!("! 1 session below that is still there: {end}\n");
+    assert_eq!((deleted.code, deleted.err), (0, note));
+    let list = listed(&[]);
+    let gone = ", started by \"Check this\", which was deleted)";
+    assert!(list[1].ends_with(gone) && list.len() == 3, "{list:?}");
+    started_by(&rig, &own);
+    fine(&rig, &["delete", "--recursive", "--yes", &own]);
+    assert_eq!(titles(&[]), ["Write a poem", "Check this"]);
 }
 
 /// With a rule such as "Let another agent use the browser", that one would otherwise start the next.

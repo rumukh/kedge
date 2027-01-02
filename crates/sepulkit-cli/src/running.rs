@@ -197,8 +197,7 @@ pub async fn wait(link: &mut Link, all: &[Running], name: &str) -> Result<String
     Ok(match found.map(|it| it.ended) {
         Some(Some(how)) => format!("{}.", in_words(how)),
         Some(None) => {
-            "It's still running, but it has done hardly anything for a long time. Find out \
-                       if it still works."
+            "It's still running, but nobody should wait for it any longer. Find out if it still works."
                 .into()
         }
         None => "It has ended.".into(),
