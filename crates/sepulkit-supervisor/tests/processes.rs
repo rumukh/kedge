@@ -14,7 +14,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sepulkit_link::{client::start_host, pipe::Listener, place::Place};
+use sepulkit_link::{
+    client::{IN_USE, start_host, start_host_with},
+    pipe::Listener,
+    place::Place,
+};
 use sepulkit_supervisor::{
     client,
     message::{self, Heir, Phase, ToClient, ToSupervisor},
@@ -92,10 +96,14 @@ impl Rig {
     }
 
     fn start(&self) -> Child {
+        self.start_with(&[])
+    }
+
+    fn start_with(&self, variables: &[(&str, &str)]) -> Child {
         let own = self.versions.folder(&self.first);
         let program = start::supervisor(&self.place, &own, 0);
         let _runtime = self.runtime.enter();
-        start_host(&program, &self.place).unwrap()
+        start_host_with(&program, &self.place, variables).unwrap()
     }
 
     fn ended(&self, mut child: Child) -> ExitStatus {
@@ -576,6 +584,40 @@ fn whoever_is_killed_comes_back() {
         !platform::lives(&supervisor) && rig.supervisor(&rig.first) != supervisor
     });
     assert_eq!(rig.settle(&rig.first), host, "the host has stayed");
+}
+
+/// A host that finds no supervisor starts one. On a busy computer, that can take seconds, and the user may have ended
+/// everything by then.
+#[test]
+fn a_supervisor_that_a_host_has_started_can_be_too_late() {
+    let rig = Rig::new();
+    let start_by_host = || rig.start_with(&[(message::BY_HOST, "1")]);
+    let supervisor = rig.start();
+    rig.settle(&rig.first);
+    rig.leave();
+    rig.ended(supervisor);
+    assert_eq!(rig.ended(start_by_host()).code(), Some(IN_USE));
+    assert!(!rig.is_running());
+
+    // If nobody has wanted that, it does what it's there for.
+    drop(rig.start());
+    let host = rig.settle(&rig.first);
+    platform::kill(&rig.supervisor(&rig.first));
+    platform::kill(&host);
+    drop(start_by_host());
+    until("there's another host", || rig.settle(&rig.first) != host);
+
+    // And whatever the state says, a host is never alone. This one starts a supervisor itself.
+    let host = rig.settle(&rig.first);
+    platform::kill(&rig.supervisor(&rig.first));
+    let (mut file, state) = StateFile::open(&rig.versions.state()).unwrap();
+    let state = State {
+        process: None,
+        ..state.unwrap()
+    };
+    file.save(&state).unwrap();
+    drop(file);
+    assert_eq!(rig.settle(&rig.first), host);
 }
 
 /// Only a process that has never run, and only if it's from this host. Everything else may be needed.

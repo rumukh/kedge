@@ -233,7 +233,7 @@ impl Open {
         let id = info.id;
         let mut marks = Marks::of(info);
         let source = Source::of(info);
-        // It's from an older version, or the host has died right after creating it.
+        // It's from an older version.
         let is_chat = host.chats.find(&info.folder).is_some();
         let has_no_project = marks.project.is_none() && source.is_none() && !is_chat;
         if has_no_project {
@@ -991,16 +991,19 @@ impl Open {
         let prompt = host.system_prompt(self.id, Some(&folder), None, allows_all);
         let customizations = customizations::show(&prompt);
         let setup = host.setup(Some(prompt));
+        let before = host.chats.of(self.agent.info());
+        let mut marks = self.marks.clone();
+        host.chats.mark(&mut marks, &folder, before);
+        marks.moved = true;
+        marks.sent_from = None;
+        let extra = BTreeMap::from([(Marks::KEY.to_owned(), marks.to_json())]);
         // Until others can see that this one is there.
         let kept = host.chats.keep(&folder)?;
-        let before = host.chats.of(self.agent.info());
-        let output = self.agent.move_to(now(), folder.clone(), setup);
+        let output = self.agent.move_to(now(), folder.clone(), setup, extra);
         drop(kept);
         // Even if it isn't saved yet, the agent is there from now on.
-        host.chats.mark(&mut self.marks, &folder, before);
-        self.marks.moved = true;
-        self.marks.sent_from = None;
-        self.marks_have_changed();
+        self.marks = marks;
+        self.marks_due = None;
         self.folder = folder;
         self.is_folder_missing = false;
         self.is_far = false;

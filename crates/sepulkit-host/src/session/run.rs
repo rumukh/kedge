@@ -259,20 +259,12 @@ impl Actor {
 
     fn start_run(&mut self, prompt: Prompt, new: Option<Box<NewSession>>) -> Vec<News> {
         let by = self.by;
-        let run = new.as_ref().map(|new| RunOf {
-            automation: new.automation.clone(),
-            id: new.run,
-        });
-        let zone = new.as_ref().map(|new| new.zone.clone());
-        let chain = new.as_ref().and_then(|new| new.chain);
-        let sent_from = new.as_ref().and_then(|new| new.sent_from.clone());
-        let like = new.as_ref();
-        let like = like.map(|new| {
+        // `None` if it goes on in a session that isn't only for this run.
+        let like = new.as_ref().map(|new| {
             let host = &self.host;
             let was_in = new.was_in.as_deref();
             host.like_agent(&new.automation, &new.set_up_in, was_in, by)
         });
-        let like = like.unwrap_or_default();
         if let Some(new) = new {
             // If this is from a chat that's gone, or if somebody has tidied up, that's no reason to fail.
             let folder = new.folder.as_deref();
@@ -292,11 +284,14 @@ impl Actor {
                 may_lack_folder: prompt.missing.is_some(),
                 title: new.title,
                 model,
-                run: run.clone(),
+                run: Some(RunOf {
+                    automation: new.automation,
+                    id: new.run,
+                }),
                 zone: Some(new.zone),
-                chain,
+                chain: new.chain,
                 sent_from: new.sent_from,
-                like: like.clone(),
+                like: like.clone().unwrap_or_default(),
                 ..Create::new(new.name, new.folder)
             });
             match created {
@@ -325,15 +320,9 @@ impl Actor {
         if is_archived {
             open.bring_back();
         }
-        match run {
-            // The last host may have died before it could save that.
-            Some(run) if !open.marks.taken => {
-                open.marks.run = Some(run);
-                open.marks.zone = open.marks.zone.take().or(zone);
-                open.marks.chain = open.marks.chain.or(chain);
-                open.marks.sent_from = open.marks.sent_from.take().or(sent_from);
-                open.take_along(like);
-            }
+        match like {
+            // The last host may have made the session, and by now, the user may allow something else there.
+            Some(like) if !open.marks.taken => open.take_along(like),
             Some(_) => {}
             None => open.note_taken(),
         }

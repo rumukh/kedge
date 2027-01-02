@@ -1425,11 +1425,11 @@ fn a_problem_of_the_system_doesnt_cost_the_user_all_versions() {
 
 #[test]
 fn whoever_waits_for_a_host_only_hears_about_a_lasting_problem() {
+    let problem = |world: &World| {
+        let supervisor = world.supervisor.as_ref().unwrap();
+        supervisor.machine.lasting_problem().map(str::to_owned)
+    };
     play(1, Chaos::default(), |world| {
-        let problem = |world: &World| {
-            let supervisor = world.supervisor.as_ref().unwrap();
-            supervisor.machine.lasting_problem().map(str::to_owned)
-        };
         world.settle();
         // Somebody kills it twice, and the next one is always on its way.
         for _ in 0..2 {
@@ -1449,6 +1449,19 @@ fn whoever_waits_for_a_host_only_hears_about_a_lasting_problem() {
         world.settle();
         assert_eq!(problem(world), None);
     });
+    // Somebody kills it while another version comes. As soon as the next one works, that's over, however long it has to
+    // wait for a command.
+    for ticks in 0..100 {
+        play(1, Chaos::default(), |world| {
+            world.settle();
+            world.want("second", Good, false);
+            (0..ticks).for_each(|_| world.tick());
+            world.exit(0, End::Crashed("It was killed.".into()));
+            world.start_film();
+            wait(world, 20);
+            assert_eq!(problem(world), None);
+        });
+    }
 }
 
 #[test]

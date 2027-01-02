@@ -117,6 +117,7 @@ jobs:
         env:
           SEPULKIT_WINDOWS: 1
           SEPULKIT_WINDOWS_AT_ONCE: 4
+          SEPULKIT_KEEP_FAILED: ${{ runner.temp }}/failed
         run: |
           python="$(command -v python3 || command -v python)"
           run=("$python" .github/tests.py ${{ matrix.part }} "$RUNNER_TEMP/builder.json" "$RUNNER_TEMP/tests.json")
@@ -125,6 +126,15 @@ jobs:
           else
             "${run[@]}"
           fi
+      # Some only fail once in a hundred runs, and nobody can see that again.
+      - name: Keep what the hosts of failed tests have said
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failed-${{ matrix.part }}-${{ runner.os }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/failed
+          if-no-files-found: ignore
+          retention-days: 14
       - name: What the documentation shows
         if: ${{ !cancelled() && matrix.part == 'rest' }}
         run: cargo test --workspace --locked --doc

@@ -8,12 +8,13 @@ use std::{
 };
 
 use sepulkit_link::{
-    client::{HostProgram, IN_USE, start_host},
+    client::{HostProgram, IN_USE, start_host_with},
     place::Place,
 };
 use tokio::process::Child;
 
 use crate::{
+    message::BY_HOST,
     state::{self, Version},
     version::{LAUNCHERS, Versions, program},
 };
@@ -126,7 +127,7 @@ impl Caretaker {
         }
         let program = supervisor(&self.place, &self.own, self.failures);
         tracing::info!(program = %program.display(), "starting the next supervisor");
-        match start_host(&program, &self.place) {
+        match start_host_with(&program, &self.place, &[(BY_HOST, "1")]) {
             Ok(child) => self.started = Some((child, Some(Instant::now()))),
             Err(error) => {
                 tracing::error!(%error, "can't start the supervisor");

@@ -43,7 +43,7 @@ use sepulkit_link::{
 use sepulkit_supervisor::platform::registry::OTHER_LISTS;
 use sepulkit_supervisor::{
     platform::{self, Leftovers},
-    state::{Process, State, Version},
+    state::{State, Version},
     version::{Manifest, Versions, program},
 };
 use sepulkit_tests::{
@@ -121,8 +121,7 @@ pub struct Rig {
     host: Mutex<Option<Child>>,
     /// Those that clients have started.
     started: Mutex<Hosts>,
-    /// What hosts leave behind whose supervisor was killed.
-    orphaned: Mutex<Vec<Leftovers>>,
+    has_killed_supervisor: AtomicBool,
     client_logs: PathBuf,
     /// Which programs start with Windows, and which are installed.
     #[cfg(windows)]
@@ -153,7 +152,7 @@ impl Rig {
             programs: None,
             host: Mutex::new(None),
             started: Mutex::default(),
-            orphaned: Mutex::default(),
+            has_killed_supervisor: AtomicBool::new(false),
             client_logs,
             #[cfg(windows)]
             lists: Lists::of_a_test(),
@@ -369,24 +368,31 @@ impl Rig {
     }
 
     /// Kills the supervisor. Returns whether there was one.
-    ///
-    /// It can't tidy up after its hosts any more then. If one of them is just about to end, for example because the
-    /// next version has taken over, nobody else knows for sure what it leaves behind. So this remembers it.
     pub fn kill_supervisor(&self) -> bool {
         let process = self.state().process;
         let Some(process) = process.filter(platform::lives) else {
             return false;
         };
-        let hosts = hosts::read(&self.place.folder).into_iter();
-        let hosts = hosts.map(|(number, started)| Process { number, started });
-        let left = hosts.map(|host| Leftovers::of(&host));
-        self.orphaned().extend(left);
         platform::kill(&process);
+        self.has_killed_supervisor.store(true, Ordering::Relaxed);
         true
     }
 
-    fn orphaned(&self) -> MutexGuard<'_, Vec<Leftovers>> {
-        self.orphaned.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Ends what its hosts had just created when they ended, because nobody can wake that up any more. Returns what
+    /// their supervisor should have ended before this.
+    fn end_what_sleeps(&self) -> Vec<String> {
+        #[cfg(windows)]
+        {
+            let left = hosts::left_behind(&self.place.folder);
+            for it in &left {
+                hosts::kill(it.number, Some(it.created), Path::new(&it.name));
+            }
+            // If a host ends and its supervisor is killed right after that, nobody has done it.
+            if self.is_supervised && !self.has_killed_supervisor.load(Ordering::Relaxed) {
+                return left.iter().map(|it| format!("{it:?}")).collect();
+            }
+        }
+        Vec::new()
     }
 
     /// Whether a host or a supervisor is there.
@@ -783,21 +789,28 @@ impl Drop for Rig {
             thread::sleep(Duration::from_millis(300));
             self.kill_started_hosts();
         }
-        self.orphaned().iter().for_each(Leftovers::end);
+        let left = self.end_what_sleeps();
+        let test = thread::current()
+            .name()
+            .unwrap_or("test")
+            .replace("::", "-");
+        // A test with two devices has two of them, but often only one has a host.
+        let name = self.folder.path().file_name().unwrap().to_string_lossy();
+        let name = format!("{test}{name}");
         // For whoever wants to know what a test has done.
-        if let Some(folder) = env::var_os("SEPULKIT_KEEP_LOGS") {
-            let test = thread::current()
-                .name()
-                .unwrap_or("test")
-                .replace("::", "-");
-            // A test with two devices has two of them, but often only one has a host.
-            let name = self.folder.path().file_name().unwrap().to_string_lossy();
-            let file = format!("{test}{name}.log");
-            if !self.log().is_empty() {
-                fs::write(Path::new(&folder).join(file), self.log()).unwrap();
-            }
+        if let Some(folder) = env::var_os("SEPULKIT_KEEP_LOGS")
+            && !self.log().is_empty()
+        {
+            fs::write(Path::new(&folder).join(format!("{name}.log")), self.log()).unwrap();
         }
-        if thread::panicking() {
+        let has_failed = thread::panicking();
+        if has_failed || !left.is_empty() {
+            // Everything that was said, for somebody who can't run it again.
+            if let Some(folder) = env::var_os("SEPULKIT_KEEP_FAILED") {
+                let folder = Path::new(&folder).join(name);
+                copy_files(&self.place.logs(), &folder);
+                copy_files(&self.client_logs, &folder.join("clients"));
+            }
             let log = self.log();
             let lines: Vec<&str> = log.lines().collect();
             let last = &lines[lines.len().saturating_sub(40)..];
@@ -806,26 +819,25 @@ impl Drop for Rig {
             if let Ok(log) = fs::read_to_string(log) {
                 println!("----- the supervisor's log -----\n{log}");
             }
-        } else {
+        }
+        if !has_failed {
+            assert!(left.is_empty(), "nobody could wake these up: {left:?}");
             let unlisted = self.unlisted();
             assert!(
                 unlisted.is_empty(),
                 "these belong to PROGRAMS or DATA in `sepulkit_link::place`: {unlisted:?}"
             );
             #[cfg(windows)]
-            {
-                check_the_real_ones(self.folder.path());
-                let mut left = hosts::left_behind(&self.place.folder);
-                // A host can also end by itself while it creates a process. That's a matter for its supervisor, and
-                // most tests have none.
-                if !self.is_supervised {
-                    left.retain(|it| {
-                        !hosts::kill(it.number, Some(it.created), Path::new(&it.name))
-                    });
-                }
-                assert!(left.is_empty(), "nobody can wake these up: {left:?}");
-            }
+            check_the_real_ones(self.folder.path());
         }
+    }
+}
+
+/// As far as that's possible.
+fn copy_files(from: &Path, to: &Path) {
+    let _ = fs::create_dir_all(to);
+    for entry in fs::read_dir(from).into_iter().flatten().flatten() {
+        let _ = fs::copy(entry.path(), to.join(entry.file_name()));
     }
 }
 

@@ -22,7 +22,7 @@ mod together;
 mod work;
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{
         Arc,
@@ -51,7 +51,7 @@ use sepulkit_link::{
     extension::{AddFile, Chain, Dispatched, FromAgent, Starter},
     files, memory,
 };
-use sepulkit_store::{Care, NewSession, StoreError};
+use sepulkit_store::{NewSession, StoreError};
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, mpsc::UnboundedSender, oneshot};
 
@@ -1101,19 +1101,6 @@ impl Actor {
                 return Err(Fault::invalid(format!("There's no folder {folder}.")));
             }
         };
-        let new = NewSession {
-            id: self.id,
-            title,
-            folder: folder.clone(),
-            model,
-        };
-        // Until others can see that this one has the folder.
-        let kept = match may_lack_folder {
-            true => None,
-            false => host.chats.keep(&folder)?,
-        };
-        let created = host.store.create(new, host.setup(None), now());
-        drop(kept);
         let sent_from = match &started_by {
             Some(agent) => host.sent_from(agent.session.as_deref(), &folder),
             None => sent_from,
@@ -1133,15 +1120,24 @@ impl Actor {
             ..Marks::default()
         };
         host.chats.mark(&mut marks, &folder, Vec::new());
-        if matches!(created, Err(StoreError::AlreadyExists)) {
-            self.mark_again(marks)?;
-            return Err(StoreError::AlreadyExists.into());
-        }
-        let mut agent = created?;
+        // Until others can see that this one has the folder.
+        let kept = match may_lack_folder {
+            true => None,
+            false => host.chats.keep(&folder)?,
+        };
+        let new = NewSession {
+            id: self.id,
+            title,
+            folder,
+            model,
+        };
+        let marks = BTreeMap::from([(Marks::KEY.to_owned(), marks.to_json())]);
+        let created = host.store.create_with(new, host.setup(None), now(), marks);
+        drop(kept);
+        let agent = created?;
         if let Some(chat) = chat {
             chat.keep();
         }
-        agent.set_extra(Marks::KEY, Some(marks.to_json()), Care::Sync)?;
         let mut open = Open::new(host.clone(), agent, self.reports.clone())?;
         open.look_at_allow_all();
         open.look_at_change();
@@ -1157,28 +1153,6 @@ impl Actor {
         host.hub
             .notify(ROOT_RESOURCE_URI, "root/sessionAdded", &params);
         host.root.count_sessions(&host.hub, 1);
-        Ok(())
-    }
-
-    /// If a host dies right after it has saved a new session, its special name is missing, and who has started
-    /// it.
-    fn mark_again(&mut self, new: Marks) -> Result<(), Fault> {
-        let open = self.open()?;
-        let has_no_name = new.name.is_some() && open.marks.name.is_none();
-        let has_no_starter = new.started_by.is_some() && open.marks.started_by.is_none();
-        if has_no_name || has_no_starter {
-            open.marks.name = new.name;
-            open.marks.started_by = new.started_by;
-            open.marks.chain = new.chain;
-            open.marks.sent_from = new.sent_from;
-            let marks = open.marks.to_json();
-            let saved = open.agent.set_extra(Marks::KEY, Some(marks), Care::Sync);
-            // All names in there are made from this one. And if it isn't saved, whoever tries again
-            // has to get here again.
-            self.open = None;
-            saved?;
-            self.open()?;
-        }
         Ok(())
     }
 

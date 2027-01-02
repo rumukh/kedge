@@ -18,6 +18,10 @@ use crate::state::{Outcome, Process, Request, State, Version, or_default};
 /// A host without this was started by somebody else, and works without a supervisor.
 pub const INSTANCE: &str = "SEPULKIT_INSTANCE";
 
+/// In the environment of a supervisor that a host has started, because it couldn't find any. If the user has ended
+/// everything before this one gets its turn, nobody needs it.
+pub const BY_HOST: &str = "SEPULKIT_BY_HOST";
+
 /// In the environment of a host that doesn't start from the folder of its version: that folder.
 pub const VERSION_FOLDER: &str = "SEPULKIT_VERSION_FOLDER";
 

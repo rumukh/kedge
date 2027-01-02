@@ -186,6 +186,15 @@ fn did_not_start(reason: &str) -> String {
 /// Better keep the result for as long as it's running. On Unix, a program that nobody waits for
 /// stays in the list of processes when it has ended.
 pub fn start_host(program: &Path, place: &Place) -> io::Result<Child> {
+    start_host_with(program, place, &[])
+}
+
+/// The same with these variables.
+pub fn start_host_with(
+    program: &Path,
+    place: &Place,
+    variables: &[(&str, &str)],
+) -> io::Result<Child> {
     let _ = fs::remove_file(place.logs().join(START_PROBLEM));
     let own = env::current_exe();
     let from_cargo = from_cargo(env::vars_os(), own.ok().as_deref().and_then(Path::parent));
@@ -200,6 +209,7 @@ pub fn start_host(program: &Path, place: &Place) -> io::Result<Child> {
         command
             .env("SEPULKIT_FOLDER", &place.folder)
             .env("SEPULKIT_PIPE", &place.pipe)
+            .envs(variables.iter().copied())
             .current_dir(&place.folder)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

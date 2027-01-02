@@ -20,7 +20,7 @@ use tokio::{
 use super::Problem;
 use crate::{
     client,
-    message::{ToClient, ToSupervisor},
+    message::{BY_HOST, ToClient, ToSupervisor},
     platform,
     state::{self, Process, Version},
     version::Versions,
@@ -126,11 +126,20 @@ pub(super) async fn last_process(place: &Place) -> Option<Process> {
     state.ok()?.ok()??.process
 }
 
+/// Whether the last supervisor has ended in an orderly way, and everything with it. `false` if nobody can tell.
+pub(super) async fn has_ended_all(place: &Place) -> bool {
+    let path = Versions::of(&place.folder).state();
+    let state = spawn_blocking(move || state::read(&path)).await;
+    let has_nobody = matches!(state, Ok(Ok(Some(state))) if state.process.is_none());
+    has_nobody && is_unused(place).await
+}
+
 /// Starts the supervisor of another version. When that one is ready, it ends this one. So this only
 /// returns if something has gone wrong.
 pub async fn start(place: Place, mut command: std::process::Command) -> Result<(), String> {
     command
         .arg(SUCCESSOR)
+        .env_remove(BY_HOST)
         .env("SEPULKIT_FOLDER", &place.folder)
         .env("SEPULKIT_PIPE", &place.pipe)
         .current_dir(&place.folder)

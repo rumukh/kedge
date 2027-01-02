@@ -25,7 +25,7 @@ use super::Event;
 use crate::{
     files::retry,
     machine::{End, Input},
-    message::{CANT_RUN_HERE, INSTANCE, NEW, VERSION_FOLDER, start_problem},
+    message::{BY_HOST, CANT_RUN_HERE, INSTANCE, NEW, VERSION_FOLDER, start_problem},
     platform::{self, Groups, Leftovers},
     state::{Process, Version},
     version::{Versions, program},
@@ -222,6 +222,7 @@ impl Start {
                 .env_remove(AGENT_MARK)
                 .env_remove(SESSION_MARK)
                 .env_remove(UPDATE_MARK)
+                .env_remove(BY_HOST)
                 .current_dir(&self.place.folder)
                 .stdin(Stdio::null());
         };

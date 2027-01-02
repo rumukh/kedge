@@ -671,6 +671,9 @@ impl Machine {
     fn decide(&mut self, now: Duration, wall: u64) -> Vec<Action> {
         (self.now, self.wall) = (now, wall);
         while self.step() {}
+        if self.active.iter().chain(&self.candidate).any(Host::works) {
+            self.problem = None;
+        }
         self.ping();
         std::mem::take(&mut self.actions)
     }
@@ -1208,7 +1211,6 @@ impl Machine {
         if !host.is_linked || !host.works() {
             return false;
         }
-        self.problem = None;
         self.refusals = 0;
         if host.phase == Phase::Serving && host.told != Some(Order::Pause) {
             return true;

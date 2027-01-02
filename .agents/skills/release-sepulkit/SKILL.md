@@ -36,7 +36,7 @@ It takes two hours or more, and nearly all of that is waiting for GitHub. The sc
 
 ## When something is red
 
-`why-failed.ps1 -Run ID` says which tests have failed, and why.
+`why-failed.ps1 -Run ID` says which tests have failed, and why. If that isn't enough, `gh run download ID --pattern "failed-*"` has all that the hosts in these tests have said.
 
 - **Find the cause each time,** also if it works when you try again. A test that fails now and then hides the next real mistake.
 - **On a busy computer, everything takes longer.** A test mustn't count on a pause. It waits for a sign that something has happened, such as a line in a log.
