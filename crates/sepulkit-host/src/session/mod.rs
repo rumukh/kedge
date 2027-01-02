@@ -125,7 +125,12 @@ pub enum Job {
         zone: Option<Arc<str>>,
         answer: Answer,
     },
-    UseModel(ModelSelection, Reply),
+    /// See [`USE_MODEL`](extension::USE_MODEL).
+    UseModel {
+        model: ModelSelection,
+        by_agent: bool,
+        reply: Reply,
+    },
     /// From now on, the agent works in this folder.
     MoveTo(PathBuf, Reply),
     /// See [`Open::allow_all`].
@@ -267,7 +272,7 @@ impl Job {
             Self::By(_, job) => job.needs_session(),
             Self::Subscribe { .. }
             | Self::Act { .. }
-            | Self::UseModel(..)
+            | Self::UseModel { .. }
             | Self::MoveTo(..)
             | Self::AllowAll { .. }
             | Self::AddFile(..)
@@ -727,9 +732,13 @@ impl Actor {
                 };
                 self.answer(answer, done);
             }
-            Job::UseModel(model, reply) => {
+            Job::UseModel {
+                model,
+                by_agent,
+                reply,
+            } => {
                 let done = match self.open() {
-                    Ok(open) => open.use_model(&model),
+                    Ok(open) => open.use_model(&model, by_agent),
                     Err(fault) => Err(fault.into()),
                 };
                 self.answer(Answer::Reply(reply), done);

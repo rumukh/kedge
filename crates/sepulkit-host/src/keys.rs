@@ -342,3 +342,29 @@ async fn whole(
     }
     Err("its answer broke off.".into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_is_hidden_in_every_form_in_which_it_is_around() {
+        const KEY: &str = "sk-test-Zm9vYmFyYmF6cXV4MTIz";
+        let hidden = Hidden::default();
+        hide(&hidden, KEY);
+        let of_windows: Vec<u8> = KEY.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for text in [
+            KEY.to_owned(),
+            BASE64_STANDARD.encode(KEY),
+            String::from_utf8_lossy(&of_windows).into_owned(),
+        ] {
+            let shown = format!("before {text} after");
+            let shown = hidden.hide(&shown);
+            assert!(
+                shown.starts_with("before <key hidden by Sepulkit>"),
+                "{shown:?}"
+            );
+            assert!(shown.ends_with(" after") && shown.len() < 50, "{shown:?}");
+        }
+    }
+}

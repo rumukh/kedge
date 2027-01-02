@@ -284,6 +284,8 @@ fn next_step(request: &Value) -> (Step, usize) {
         let Said::Prompt(text) = said else {
             return None;
         };
+        // What comes out of a pipe has the line ends of its computer.
+        let text = text.replace("\r\n", "\n");
         let (_, script) = text.split_once("```script\n")?;
         Some((at, script.split_once("\n```")?.0.to_owned()))
     });

@@ -227,6 +227,10 @@ pub const USE_MODEL: &str = "x-sepulkit/useModel";
 pub struct UseModel {
     pub channel: Uri,
     pub model: ModelSelection,
+    /// An agent wants this. New sessions also get what the user has chosen last for a chat, but not what an agent
+    /// has.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_agent: bool,
 }
 
 /// A request to [`HOST`] with [`FindFiles`], answered with [`FoundFiles`]. It's for `@` in a prompt.

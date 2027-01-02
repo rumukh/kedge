@@ -10,12 +10,13 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
+use ahp_types::state::AutomationEntry;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use sepulkit_core::model::{
     MakeWay, ModelError, ModelErrorKind, ModelInfo, ModelProvider, ModelRequest, ReplyStream,
 };
-use sepulkit_link::extension::ModelSource;
+use sepulkit_link::{automations::EntryExtra, extension::ModelSource};
 use tokio::sync::{self, Notify};
 use tokio_util::sync::CancellationToken;
 
@@ -24,6 +25,14 @@ use crate::settings::Memory;
 /// What the ID of a model says about where it's from. Copilot's don't say anything.
 pub fn origin(model: &str) -> Option<&str> {
     model.split_once('/').map(|(origin, _)| origin)
+}
+
+/// The source of the model that the next new session of this automation gets. `None` is Copilot.
+pub fn source_of_runs(automation: &AutomationEntry) -> Option<String> {
+    match &automation.definition.session.model {
+        Some(model) => origin(&model.id).map(str::to_owned),
+        None => EntryExtra::of(automation).source,
+    }
 }
 
 /// See [the module](self).

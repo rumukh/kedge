@@ -382,11 +382,14 @@ impl Open {
         self.host.choose_model(model, long_context)
     }
 
-    pub fn use_model(&mut self, model: &ModelSelection) -> Result<Accepted, Trouble> {
+    pub fn use_model(
+        &mut self,
+        model: &ModelSelection,
+        by_agent: bool,
+    ) -> Result<Accepted, Trouble> {
         let choice = self.choose(model)?;
         let accepted = self.pass_on(Input::UseModel(choice.clone()))?;
-        if accepted == Accepted::Already {
-            // Without an event, nobody else does this.
+        if !by_agent {
             self.prefer(choice);
         }
         Ok(accepted)

@@ -30,9 +30,20 @@ pub enum Whom {
 pub struct Models {
     /// See [`Work::on`].
     pub on: Option<String>,
+    pub whose: Whose,
     /// As somebody writes them, such as `opus` or `anthropic/opus:high`. An [`UNKNOWN`] in there stands for
-    /// any text.
+    /// any text. Without any, it's the usual one that answers a [question](Whose::Question).
     pub names: Vec<String>,
+}
+
+/// Who gets the model that a call chooses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Whose {
+    Agent(Whom),
+    /// A single question, without any agent.
+    Question,
+    /// All new sessions from then on.
+    Usual,
 }
 
 /// What the arguments say, as far as it matters here.
@@ -41,6 +52,7 @@ struct Line<'a> {
     words: Vec<&'a str>,
     on: Option<String>,
     id: Option<String>,
+    session: Option<String>,
     model: Option<String>,
     /// It has an option that isn't known here.
     is_unclear: bool,
@@ -86,7 +98,7 @@ impl<'a> Line<'a> {
                 "id" => &mut line.id,
                 "m" | "model" => &mut line.model,
                 "f" | "folder" | "attach" => &mut ignored,
-                "s" | "session" if is_about_models => &mut ignored,
+                "s" | "session" if is_about_models => &mut line.session,
                 "all" if is_about_models => continue,
                 "h" | "help" | "V" | "version" => return None,
                 "" | "json" | "no-wait" | "yes" | "steer" | "allow-all" | "yolo" => continue,
@@ -120,9 +132,8 @@ impl Work {
             (Some("prompt"), Some(session)) if session.contains(UNKNOWN) || words.len() > 0 => {
                 Whom::Of(session.into())
             }
-            (Some("open"), Some(session)) => Whom::Of(in_talk(session, input)?.into()),
-            // The latest one of this folder, or a new one.
-            (None, _) => Whom::Of(in_talk("last", input)?.into()),
+            (Some("open"), Some(session)) => Talk::read(session, input).prompted()?,
+            (None, _) => Talk::read(LATEST, input).prompted()?,
             _ => return None,
         };
         let whom = match is_unclear {
@@ -134,69 +145,114 @@ impl Work {
 }
 
 impl Models {
-    /// Like [`Work::read`]. `None` if it chooses none. What `sepulkit automation` does is
+    /// Like [`Work::read`]. `None` if it has nothing to do with models. What `sepulkit automation` does is
     /// [somewhere else](crate::automations::Arguments).
     pub fn read(arguments: &[String], input: &[String]) -> Option<Self> {
         let Line {
-            words, on, model, ..
+            words,
+            on,
+            id,
+            session,
+            model,
+            is_unclear,
         } = Line::read(arguments)?;
         let mut words = words.into_iter();
-        let names: Vec<String> = match words.next() {
-            Some("new" | "prompt" | "ask") => model.into_iter().collect(),
-            Some("model" | "models") => words.next().map(str::to_owned).into_iter().collect(),
-            Some("open") | None => {
-                let commands = lines(input).filter_map(|line| line.trim().strip_prefix('/'));
-                let commands = commands.filter_map(|it| it.split_once(char::is_whitespace));
-                let chosen = commands.filter(|(name, _)| ["model", "models"].contains(name));
-                let chosen = chosen.map(|(_, model)| model.trim().to_owned());
-                chosen.collect()
+        let (whose, names) = match words.next() {
+            Some("ask") => {
+                let names = model.into_iter().collect();
+                let whose = Whose::Question;
+                return Some(Self { on, whose, names });
             }
+            Some("model" | "models") => {
+                let whose = session.map_or(Whose::Usual, |it| Whose::Agent(Whom::Of(it)));
+                (whose, words.next().map(str::to_owned).into_iter().collect())
+            }
+            Some("new") => (Whose::Agent(Whom::New(id)), model.into_iter().collect()),
+            Some("prompt") => {
+                let whom = Whom::Of(words.next()?.into());
+                (Whose::Agent(whom), model.into_iter().collect())
+            }
+            Some("open") => Talk::read(words.next()?, input).choices(),
+            None => Talk::read(LATEST, input).choices(),
             _ => return None,
         };
-        (!names.is_empty()).then_some(Self { on, names })
+        let whose = match whose {
+            Whose::Agent(_) if is_unclear => Whose::Agent(Whom::Of(UNKNOWN.into())),
+            whose => whose,
+        };
+        (!names.is_empty()).then_some(Self { on, whose, names })
     }
 }
 
-/// What comes through a pipe are lines like those that a user writes.
-fn lines(input: &[String]) -> impl Iterator<Item = &str> {
-    // Not every shell makes a line end of `\n` in a text.
-    let lines = input.iter().flat_map(|text| text.split(['\n', '\r']));
-    lines.flat_map(|line| line.split(r"\n"))
+/// Without a word about it, a talk begins in the latest session of this folder, or in a new one.
+const LATEST: &str = "last";
+
+/// A talk whose lines come through a pipe. They're like those that a user writes: with a slash, a line is for
+/// `sepulkit` itself.
+struct Talk {
+    whom: Whom,
+    has_prompt: bool,
+    models: Vec<String>,
 }
 
-/// The session whose agent gets a prompt from a talk that begins in this one, if any does. With a slash, a line
-/// is for `sepulkit` itself.
-fn in_talk<'a>(session: &'a str, input: &[String]) -> Option<&'a str> {
-    let (mut has_prompt, mut moves_on) = (false, false);
-    for line in lines(input) {
-        let mut words = line.split_whitespace();
-        match words.next() {
-            None => {}
-            Some("/queue") => has_prompt |= words.next().is_some(),
-            Some("/open") => moves_on = true,
-            Some(word) => has_prompt |= !word.starts_with('/'),
+impl Talk {
+    /// It begins in this session.
+    fn read(session: &str, input: &[String]) -> Self {
+        let (mut has_prompt, mut moves_on, mut models) = (false, false, Vec::new());
+        // Not every shell makes a line end of `\n` in a text.
+        let lines = input.iter().flat_map(|text| text.split(['\n', '\r']));
+        for line in lines.flat_map(|line| line.split(r"\n")) {
+            let line = line.trim();
+            let (first, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+            match first {
+                "" => {}
+                "/queue" => has_prompt |= !rest.is_empty(),
+                "/open" => moves_on = true,
+                "/model" | "/models" if !rest.is_empty() => models.push(rest.trim().into()),
+                _ => has_prompt |= !first.starts_with('/'),
+            }
+        }
+        // Then nobody can say which of them gets what, and it hardly ever happens.
+        let session = if moves_on { "\0" } else { session };
+        Self {
+            whom: Whom::Of(session.into()),
+            has_prompt,
+            models,
         }
     }
-    // Then nobody can say which of them gets what, and it hardly ever happens.
-    let session = if moves_on { "\0" } else { session };
-    has_prompt.then_some(session)
+
+    fn prompted(self) -> Option<Whom> {
+        self.has_prompt.then_some(self.whom)
+    }
+
+    fn choices(self) -> (Whose, Vec<String>) {
+        (Whose::Agent(self.whom), self.models)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `on: ` for another device, and then who gets the prompt: `+` for a new agent.
-    fn read(line: &str, input: &[&str]) -> Option<String> {
+    fn split(line: &str, input: &[&str]) -> (Vec<String>, Vec<String>) {
         let arguments = line.split('|').filter(|it| !it.is_empty());
-        let arguments: Vec<String> = arguments.map(str::to_owned).collect();
-        let input: Vec<String> = input.iter().map(ToString::to_string).collect();
-        let Work { on, whom } = Work::read(&arguments, &input)?;
+        let input = input.iter().map(ToString::to_string);
+        (arguments.map(str::to_owned).collect(), input.collect())
+    }
+
+    /// `on: ` for another device, and then who it is: `+` for a new agent.
+    fn show(on: Option<String>, whom: Whom) -> String {
         let on = on.map(|on| format!("{on}: ")).unwrap_or_default();
-        Some(match whom {
+        match whom {
             Whom::New(id) => format!("{on}+{}", id.unwrap_or_default()),
             Whom::Of(session) => format!("{on}{session}"),
-        })
+        }
+    }
+
+    fn read(line: &str, input: &[&str]) -> Option<String> {
+        let (arguments, input) = split(line, input);
+        let Work { on, whom } = Work::read(&arguments, &input)?;
+        Some(show(on, whom))
     }
 
     #[test]
@@ -245,37 +301,44 @@ mod tests {
     }
 
     #[test]
-    fn it_finds_out_which_models_are_chosen() {
+    fn it_finds_out_which_models_are_chosen_and_who_gets_them() {
+        // `?` for a question, and `*` for all new sessions.
         let read = |line: &str, input: &[&str]| {
-            let arguments = line.split('|').filter(|it| !it.is_empty());
-            let arguments: Vec<String> = arguments.map(str::to_owned).collect();
-            let input: Vec<String> = input.iter().map(ToString::to_string).collect();
-            let Models { on, names } = Models::read(&arguments, &input)?;
-            let on = on.map(|on| format!("{on}: ")).unwrap_or_default();
-            Some(format!("{on}{}", names.join(", ")))
+            let (arguments, input) = split(line, input);
+            let Models { on, whose, names } = Models::read(&arguments, &input)?;
+            let whom = match whose {
+                Whose::Agent(whom) => whom,
+                Whose::Question => Whom::Of("?".into()),
+                Whose::Usual => Whom::Of("*".into()),
+            };
+            Some(format!("{} = {}", show(on, whom), names.join(", ")))
         };
         for (line, input, expected) in [
-            ("new|-m|opus|Go", &[][..], Some("opus")),
-            ("new|Go|--model=x/opus:high", &[], Some("x/opus:high")),
-            ("prompt|abc|-smx/opus|Go", &[], Some("x/opus")),
-            ("prompt|abc|-m=x|Go", &[], Some("x")),
-            ("--on|server|ask|What?|-m|x", &[], Some("server: x")),
-            ("ask|-m|\0|What?", &[], Some("\0")),
-            ("new|--unheard-of|-m|x|Go", &[], Some("x")),
-            ("model|x/opus", &[], Some("x/opus")),
-            ("models|-s|abc|x", &[], Some("x")),
-            ("model|-as|abc|x", &[], Some("x")),
-            ("model|--session=abc|x|--all", &[], Some("x")),
+            ("new|-m|opus|Go", &[][..], Some("+ = opus")),
+            ("new|-m|opus|--id|abc", &[], Some("+abc = opus")),
+            ("new|Go|--model=x/opus:high", &[], Some("+ = x/opus:high")),
+            ("prompt|abc|-smx/opus|Go", &[], Some("abc = x/opus")),
+            ("prompt|-m=x|abc|Go", &[], Some("abc = x")),
+            ("--on|server|ask|What?|-m|x", &[], Some("server: ? = x")),
+            ("ask|-m|\0|What?", &[], Some("? = \0")),
+            ("new|--unheard-of|-m|x|Go", &[], Some("\0 = x")),
+            ("model|x/opus", &[], Some("* = x/opus")),
+            ("model|x|--on=server|-s|abc", &[], Some("server: abc = x")),
+            ("models|-s|abc|x", &[], Some("abc = x")),
+            ("model|-as|abc|x", &[], Some("abc = x")),
+            ("model|--session=\0|x|--all", &[], Some("\0 = x")),
             (
                 "open|abc",
                 &["/model x\nGo", r"/models  y:low \n/model"],
-                Some("x, y:low"),
+                Some("abc = x, y:low"),
             ),
-            ("", &["/model x"], Some("x")),
+            ("open|abc", &["/open other\n/model x"], Some("\0 = x")),
+            ("", &["/model x"], Some("last = x")),
+            // Without a word about it, another device may take any.
+            ("ask|What?", &["/model x"], Some("? = ")),
             // These choose none, and after the two dashes, it's the prompt.
             ("new|Go", &[], None),
             ("new|Go|--|-m|x", &[], None),
-            ("ask|What?", &["/model x"], None),
             ("model", &[], None),
             ("models|-a|-s|abc", &[], None),
             ("open|abc", &["/model", "Which model x?"], None),

@@ -384,16 +384,19 @@ impl Memory {
 
     /// From now on, new sessions get this one.
     pub fn prefer(&mut self, model: ModelChoice) {
-        let is_beside = |it: &ModelChoice| origin(&it.model) == origin(&model.model);
-        self.models_before.retain(|before| !is_beside(before));
-        let before = self.model.take().filter(|before| !is_beside(before));
-        self.models_before.extend(before);
-        self.model = Some(model);
+        // An older version may have changed the last one without knowing of the others.
+        for choice in self.model.take().into_iter().chain([model]) {
+            let is_beside = |it: &ModelChoice| origin(&it.model) == origin(&choice.model);
+            self.models_before.retain(|before| !is_beside(before));
+            self.models_before.push(choice);
+        }
+        self.model = self.models_before.pop();
     }
 
     /// Somebody has chosen this one. Returns whether clients haven't had it in their list.
     pub fn use_model(&mut self, id: &str) -> bool {
-        if self.models_beside(id).len() <= SHORT_LIST {
+        // They always have all of Copilot's.
+        if origin(id).is_none() || self.models_beside(id).len() <= SHORT_LIST {
             return false;
         }
         let is_known = self.shown_models().any(|info| info.id == id);
@@ -838,6 +841,11 @@ mod tests {
         (10..50).for_each(|number| _ = use_model(&format!("two/{number}")));
         assert_eq!(shown(&again).len(), 3 + MOST_USED);
         assert_eq!(shown(&open(&["one", "two"])), shown(&again));
+        let many = (0..50).map(|number| info(&format!("gpt-{number}")));
+        let change = |memory: &mut Memory| memory.set_models(None, many.collect());
+        again.change(change).unwrap();
+        (0..50).for_each(|number| assert!(!use_model(&format!("gpt-{number}"))));
+        assert_eq!(shown(&again).len(), 52 + MOST_USED);
 
         // What doesn't go to another source by itself gets the last one that the user has chosen there.
         let next_of = |it: &Remembered, source: Option<&str>| {
@@ -858,6 +866,14 @@ mod tests {
         assert_eq!(of_each(&open(&["one", "two"])), of_each(&again));
         choose(&again, "gone");
         assert_eq!(of_each(&again), ["gpt", "one/b", "two/7", ""]);
+        // An older version doesn't know of the others, so it only changes this.
+        let change = |memory: &mut Memory| memory.model = Some(ModelChoice::unknown("opus"));
+        for id in ["gpt", "two/3"] {
+            choose(&again, id);
+        }
+        again.change(change).unwrap();
+        choose(&again, "one/b");
+        assert_eq!(of_each(&again), ["opus", "one/b", "two/0", ""]);
         for id in ["gpt", "two/3"] {
             choose(&again, id);
         }

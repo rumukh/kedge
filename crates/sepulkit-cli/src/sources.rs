@@ -73,10 +73,7 @@ pub async fn run(link: &mut Link, what: Option<SourceCommand>, json: bool) -> Re
 /// Each of them, and whether it works.
 fn describe(link: &Link) -> Vec<String> {
     let (host, program) = (link.host(), link.program());
-    let count = |models: usize| match models {
-        1 => "1 model".to_owned(),
-        models => format!("{models} models"),
-    };
+    let count = |models| work::count(models, "model", "models");
     let of = |source: Option<&str>| {
         let its = |id: &&str| work::source_of(&host.sources, id) == source;
         let models = link.models().iter().map(|model| model.id.as_str());
@@ -90,7 +87,10 @@ fn describe(link: &Link) -> Vec<String> {
     };
     let own = match of(None).len() {
         0 => own,
-        models => format!("{}. {own}", count(models)),
+        models => format!(
+            "{}. {own}",
+            count(u32::try_from(models).unwrap_or(u32::MAX))
+        ),
     };
     let mut lines = vec![format!("GitHub Copilot: {own}")];
     for source in &host.sources {
@@ -99,7 +99,7 @@ fn describe(link: &Link) -> Vec<String> {
         lines.push(format!(
             "{}: {}{}.",
             source.name,
-            count(source.models as usize),
+            count(source.models),
             example.unwrap_or_default()
         ));
         let problem = source.problem.iter();
@@ -220,12 +220,12 @@ async fn add(link: &mut Link, source: Option<&str>, more: &[String], json: bool)
             "problem": tried.as_ref().err(),
         }));
     } else {
-        let models = added.models;
+        let models = work::count(added.models, "model", "models");
         let has = match wanted.is_known {
             true => "has its new key",
             false => "is added",
         };
-        line(&format!("{} {has}, with {models} models.", added.name));
+        line(&format!("{} {has}, with {models}.", added.name));
     }
     let program = link.program();
     match tried {

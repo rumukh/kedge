@@ -1283,7 +1283,7 @@ pub struct How {
 #[cfg(test)]
 mod tests {
     use clap::error::ErrorKind;
-    use sepulkit_link::work::{Models, Whom, Work};
+    use sepulkit_link::work::{Models, Whom, Whose, Work};
 
     use super::*;
 
@@ -1408,7 +1408,7 @@ mod tests {
             &["list"],
             &[],
         ];
-        const PARTS: [&[&str]; 26] = [
+        const PARTS: [&[&str]; 27] = [
             &[],
             &[],
             &[],
@@ -1423,6 +1423,7 @@ mod tests {
             &["-m=opus"],
             &["--model=opus"],
             &["--model", "opus"],
+            &["--id", "7"],
             &["-sm", "opus"],
             &["-sm=opus"],
             &["-s"],
@@ -1437,29 +1438,42 @@ mod tests {
             &["--help"],
         ];
         crate::with_large_stack(|| {
-            let mut counts = [0; 5];
+            let mut counts = [0; 7];
             try_ways(&NAMES, &PARTS, |line, given| {
                 let read = Models::read(line, &["/model opus".to_owned()]);
                 let Some(given) = given else {
                     return assert_eq!(read, None, "{line:?}");
                 };
-                let (kind, model) = match given.command {
-                    Some(Command::New { how, .. } | Command::Prompt { how, .. }) => (0, how.model),
-                    Some(Command::Ask { model, .. }) => (1, model),
-                    Some(Command::Model { model, .. }) => (2, model),
-                    Some(Command::Open { .. }) | None => (3, Some("opus".into())),
-                    Some(_) => (4, None),
+                let of = |session: String| Whose::Agent(Whom::Of(session));
+                let opus = || Some("opus".to_owned());
+                let (kind, whose, model) = match given.command {
+                    Some(Command::New { how, .. }) => {
+                        (0, Whose::Agent(Whom::New(how.id)), how.model)
+                    }
+                    Some(Command::Prompt { session, how, .. }) => (1, of(session), how.model),
+                    Some(Command::Ask { model, .. }) => (2, Whose::Question, model),
+                    Some(Command::Model { model, session, .. }) => match session {
+                        Some(session) => (3, of(session), model),
+                        None => (4, Whose::Usual, model),
+                    },
+                    Some(Command::Open { session }) => (5, of(session), opus()),
+                    None => (6, of("last".into()), opus()),
+                    Some(_) => return assert_eq!(read, None, "{line:?}"),
                 };
-                counts[kind] += usize::from(model.is_some() || kind == 4);
-                let expected = model.map(|model| Models {
+                counts[kind] += usize::from(model.is_some());
+                // Without a word about it, another device may take any for a question.
+                let matters = model.is_some() || whose == Whose::Question;
+                let expected = matters.then(|| Models {
                     on: given.on,
-                    names: vec![model],
+                    whose,
+                    names: model.into_iter().collect(),
                 });
                 assert_eq!(read, expected, "{line:?}");
             });
             assert!(counts.iter().all(|count| *count > 20), "{counts:?}");
         });
     }
+
     /// The command at the start of this text, word by word. What it does comes behind a gap, or on the
     /// next line.
     fn first_command(text: &str) -> Vec<String> {

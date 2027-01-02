@@ -912,7 +912,11 @@ impl Client {
                 match Channel::parse(&params.channel) {
                     Some(Channel::Chat(name)) => {
                         if let Some(reply) = reply.take() {
-                            let job = Job::UseModel(params.model, reply);
+                            let job = Job::UseModel {
+                                model: params.model,
+                                by_agent: params.by_agent,
+                                reply,
+                            };
                             self.give(names::session_id(name), job);
                         }
                     }

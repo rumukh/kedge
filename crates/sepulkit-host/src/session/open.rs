@@ -960,9 +960,7 @@ impl Open {
         if current == *self.agent.agent().model() {
             return;
         }
-        if let Ok((_, mut events)) = self.give(Input::UseModel(current)) {
-            // It's still the same model, so this doesn't say anything about new sessions.
-            events.retain(|event| !matches!(event, Event::ModelChosen(_)));
+        if let Ok((_, events)) = self.give(Input::UseModel(current)) {
             self.show(events);
         }
     }
@@ -1174,6 +1172,7 @@ impl Open {
         }
         self.show_waiting_first(&mut events);
         let mut is_steered = false;
+        let mut has_new_model = false;
         for event in events {
             self.note_who_has_asked(&event, is_steered);
             if let Event::TurnEnded { end, .. } = &event {
@@ -1190,6 +1189,10 @@ impl Open {
                     ..
                 } => {
                     self.model.clone_from(&model.model);
+                    // It came with this prompt. An agent only chooses for the one that it gives work to.
+                    if std::mem::take(&mut has_new_model) && !prompts::is_from_agent(extra) {
+                        self.prefer(model.clone());
+                    }
                     // Another stretch may start in the middle of the turn.
                     self.has_old_instructions = true;
                     self.watch_turn(*turn, *at, Some(message), extra);
@@ -1200,7 +1203,7 @@ impl Open {
                     self.watch_turn(*turn, now(), None, &serde_json::Value::Null);
                 }
                 Event::Summarising { .. } => self.has_old_instructions = true,
-                Event::ModelChosen(model) => self.prefer(model.clone()),
+                Event::ModelChosen(_) => has_new_model = true,
                 _ => {}
             }
             // While the model writes, nothing is known yet.
@@ -1310,7 +1313,7 @@ impl Open {
         }
     }
 
-    /// New sessions get the model that was chosen last.
+    /// New sessions get the model that the user has chosen last.
     pub fn prefer(&self, model: ModelChoice) {
         if let Err(fault) = self.host.prefer(model) {
             tracing::warn!("couldn't remember the chosen model: {}", fault.message);

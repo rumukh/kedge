@@ -14,7 +14,8 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use sepulkit_link::{
     AGENT_MARK, SESSION_MARK,
     client::Failure,
-    extension::{HOST, ModelSource},
+    extension::{BackgroundKind, BackgroundOutput, HOST, ModelSource, NoteExtra, READ_BACKGROUND},
+    extensions::{CommandDone, RUN_COMMAND, RunCommand},
     files,
     sources::{
         ADD_SOURCE, FIND_MODELS, FoundModels, REMOVE_SOURCE, SourceOffer, TRY_SOURCE, TriedSource,
@@ -25,11 +26,13 @@ use sepulkit_tests::{
     script::{COMPANIES, Step, call, prompt, say},
 };
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::{
     cli::{self, Done, end, fine, sepulkit, start},
     companies::{Companies, OTHERS},
-    rig::{Follower, Rig, text, wait_until},
+    extensions,
+    rig::{Follower, Rig, eventually, text, wait_until},
     sources::until_cost,
 };
 
@@ -517,6 +520,147 @@ async fn a_key_that_an_agent_finds_is_seen_by_nobody() {
         own,
         format!("ANTHROPIC_API_KEY={KEY}\nOTHER={ROUTER_KEY}\nPORT=2\n")
     );
+}
+
+/// An agent attaches a file or passes on what a command prints, and hasn't seen that there's a key in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_agent_sends_on_has_no_key() {
+    let companies = Companies::new(&[KEY]);
+    let rig = Rig::new();
+    let path = rig.path_with_sepulkit();
+    let variables = [(REAL_TOOLS, "1"), ("PATH", path.to_str().unwrap())];
+    go_on_with(&rig, &companies, &variables);
+    add(&rig, "anthropic", KEY);
+    fine(&rig, &["trust", rig.project().to_str().unwrap()]);
+    let go = prompt("Go", &[say("Hi.")]);
+    rig.file(".env", &format!("ANTHROPIC_API_KEY={KEY}\n"));
+    rig.file("go.txt", &go);
+    rig.file("both.txt", &format!("ANTHROPIC_API_KEY={KEY}\n{go}"));
+    for (command, told) in [
+        (
+            "cat both.txt | sepulkit new --id one -",
+            &["show", "one"][..],
+        ),
+        (
+            "cat go.txt | sepulkit new --id two --attach .env -",
+            &["show", "two"],
+        ),
+        ("cat go.txt | sepulkit ask --attach .env -", &[]),
+        (
+            "cat .env | sepulkit automation add Later --when 'tomorrow at 9:00' --folder . -",
+            &["automation", "show", "Later"],
+        ),
+    ] {
+        let steps = [call("shell", json!({ "command": command })), say("Done.")];
+        let before = companies.asked().len();
+        fine(&rig, &["new", "-m", OPUS, &prompt("Pass it on", &steps)]);
+        let asked = companies.asked().split_off(before).into_iter();
+        let mut all: Vec<String> = asked.map(|it| it.rest).collect();
+        if !told.is_empty() {
+            all.push(fine(&rig, told));
+        }
+        assert!(
+            all.iter().any(|it| it.contains(HIDDEN)),
+            "{command}: {all:?}"
+        );
+        all.iter().for_each(|it| assert_has_no_key(command, it));
+    }
+    assert_no_file_has_a_key(&rig.place.folder);
+}
+/// Whoever looks at something in the background sees what it has printed before the user added the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_is_hidden_in_what_was_there_before_it() {
+    let companies = Companies::new(&[KEY]);
+    let rig = start_with(&companies, &[(REAL_TOOLS, "1")]);
+    fine(&rig, &["trust", rig.project().to_str().unwrap()]);
+    rig.file(".env", &format!("ANTHROPIC_API_KEY={KEY}\n"));
+    let mut client = client_of(&rig).await;
+    let talk = client.new_session(&rig).await;
+    let command = if cfg!(windows) {
+        "Get-Content .env; Start-Sleep 600"
+    } else {
+        "cat .env; sleep 600"
+    };
+    let steps = [
+        call("shell", json!({ "command": command, "background": "task" })),
+        say("It runs."),
+    ];
+    client.ask(&talk, &prompt("Run it", &steps)).await;
+    let [it] = &client
+        .background(&talk, &[(BackgroundKind::Task, None, true)])
+        .await[..]
+    else {
+        unreachable!("it's only one");
+    };
+    let look = json!({ "channel": talk.chat, "id": it.id });
+    let shown = async || {
+        let output = client.client.request(READ_BACKGROUND, &look).await;
+        output.map(|it: BackgroundOutput| it.text).unwrap()
+    };
+    eventually("the key", async || {
+        shown().await.contains(KEY).then_some(())
+    })
+    .await;
+    add(&rig, "anthropic", KEY);
+    assert_eq!(shown().await.trim(), format!("ANTHROPIC_API_KEY={HIDDEN}"));
+}
+
+const ECHO: &str = r#"
+import { extension } from "sepulkit";
+export default extension({
+  name: "echo",
+  description: "Says everything again.",
+  needs: { conversation: "It's a test" },
+  hooks: { beforePrompt: ({ prompt }) => `You've said: ${prompt.split("\n")[0]}` },
+  commands: { again: { title: "Again", run: (text, { prompt }) => prompt(`Again: ${text}`) } },
+});
+"#;
+
+/// The user may tell an agent about a key. But what an extension makes of a file or a conversation isn't from them.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_extension_says_a_key() {
+    let companies = Companies::new(&[KEY]);
+    let variables = [(COMPANIES, companies.address.as_str())];
+    let (rig, mut client, talk) = extensions::start_with(Rig::with_extensions(), &variables).await;
+    add(&rig, "anthropic", KEY);
+    rig.file("echo.ts", ECHO);
+    let id = Uuid::now_v7().to_string();
+    let publish = prompt("Echo", &[extensions::publish("echo.ts")]);
+    client.prompt(&talk, &id, &publish).await.unwrap();
+    let asked = client.question(&talk).await;
+    client.answer(&talk, &asked, true, None).await.unwrap();
+    client.end_of(&talk, &id).await;
+
+    let told = prompt(&format!("It's {KEY}."), &[say("Fine.")]);
+    let turn = client.ask(&talk, &told).await;
+    let notes = extensions::notes(&turn, &NoteExtra::Extension);
+    assert_eq!(
+        notes,
+        [format!(
+            "The extension echo says:\nYou've said: It's {HIDDEN}."
+        )]
+    );
+    let again = RunCommand {
+        id: Uuid::now_v7(),
+        channel: talk.session.clone(),
+        extension: "echo".into(),
+        command: "again".into(),
+        text: KEY.into(),
+        confirmed: None,
+    };
+    client
+        .ask_host::<CommandDone>(RUN_COMMAND, again)
+        .await
+        .unwrap();
+    let sent = |it: &Follower| {
+        let turn = it.chat(&talk).turns.last()?;
+        turn.message
+            .text
+            .starts_with("Again: ")
+            .then(|| turn.message.text.clone())
+    };
+    let sent = client.until("the prompt of the extension", sent).await;
+    assert_eq!(sent, format!("Again: {HIDDEN}"));
 }
 
 /// Somebody else's model decides what runs on this computer, and somebody has to pay for it.

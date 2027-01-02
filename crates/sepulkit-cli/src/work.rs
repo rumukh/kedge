@@ -1152,6 +1152,7 @@ pub async fn use_model(link: &mut Link, talk: Option<&Talk>, text: &str) -> Resu
     let params = UseModel {
         channel: talk.map_or(HOST, |talk| &talk.chat).into(),
         model: read_model(link, text).await?,
+        by_agent: is_agent(),
     };
     let used = link.request::<Value>(extension::USE_MODEL, params).await;
     used.map(drop)
