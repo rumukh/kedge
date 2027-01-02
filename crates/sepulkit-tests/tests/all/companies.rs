@@ -23,6 +23,7 @@ pub const KEY: &str = "sk-ant-api03-q7Zr_0mXw4TbN9cLhV2sYdKe8uJfGa1PoRi5-EnBtQxW
 pub const NEXT_KEY: &str =
     "sk-ant-api03-Lw8Kp_2nRt5VxCz7BmQj4HgFd9SaYe3UiOo6-TyNrMkEbWqDlXhGv1JcZuPfIsAA";
 pub const ROUTER_KEY: &str = "sk-or-v1-5f0d93c1a7e24b86d8f31c09e5b7a2466cd1f08e3a9b7452";
+
 /// What somebody has asked.
 #[derive(Clone, Debug)]
 pub struct Asked {

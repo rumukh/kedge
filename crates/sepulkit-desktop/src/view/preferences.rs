@@ -668,6 +668,7 @@ impl Preferences {
             )
             .child(small_button(id("remove"), "Remove…", remove))
     }
+
     fn ask_to_remove(
         &self,
         host: &HostId,

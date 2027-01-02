@@ -326,6 +326,7 @@ impl Pane {
         let note = note.role(Role::Label).aria_label(text.clone());
         Some(note.child(text))
     }
+
     /// How long the conversation can get. With some models, a long one costs more, and the user
     /// sees how much before choosing it. The others have the same lines, so that the list above
     /// stays where it is.
