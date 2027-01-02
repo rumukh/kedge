@@ -100,7 +100,8 @@ sealed interface Order {
     /**
      * With [isArchive], it's what the user has put away, instead of everything else. [openRuns] are the keys
      * of the [Runs] of which they want to see each one, and [open] the sessions of which they want to see what's
-     * below them.
+     * below them. If they look for something, [hasMentions] says whether it's also about what was said in the
+     * conversations. Of the parts in [full], they want to see everything: `titles`, and the keys of [Mentions].
      */
     @Serializable
     @SerialName("list")
@@ -110,6 +111,8 @@ sealed interface Order {
         val isArchive: Boolean,
         val openRuns: kotlin.collections.List<String>,
         val open: kotlin.collections.List<SessionKey>,
+        val hasMentions: Boolean,
+        val full: kotlin.collections.List<String>,
     ) : Order
 
     @Serializable
@@ -120,9 +123,15 @@ sealed interface Order {
     @SerialName("workIn")
     data class WorkIn(val host: String, val folder: String, val session: SessionKey?) : Order
 
+    /** With a [chat], it's another one of the same session, see [About.branch]. */
     @Serializable
     @SerialName("open")
-    data class Open(val session: SessionKey, val folder: String?) : Order
+    data class Open(val session: SessionKey, val folder: String?, val chat: String?) : Order
+
+    /** The user wants to see this place of a conversation, so [Open] comes right after this. */
+    @Serializable
+    @SerialName("goTo")
+    data class GoTo(val session: SessionKey, val spot: Spot) : Order
 
     @Serializable @SerialName("close") data class Close(val session: SessionKey) : Order
 
@@ -655,7 +664,44 @@ data class Sessions(
     val more: Int = 0,
     val archived: Int = 0,
     val isComing: Boolean = false,
+    /** If the user looks for something: where somebody has said it. That comes below the sessions. */
+    val mentions: List<Mentions> = emptyList(),
+    /** Some computers can still find more. */
+    val isLooking: Boolean = false,
+    /** What's missing there, in sentences. */
+    val gaps: List<String> = emptyList(),
 )
+
+/** A part of what was said about what the user looks for. */
+@Serializable
+data class Mentions(
+    val title: String,
+    val all: List<Mention>,
+    /** How many more there are. Then [key] is for [Order.List]. */
+    val more: Int,
+    val key: String,
+)
+
+/** A prompt or a part of an answer that has the words, and the session that it's in. */
+@Serializable
+data class Mention(
+    val session: SessionKey,
+    val title: String,
+    val project: String?,
+    val place: String,
+    val isThere: Boolean,
+    val isArchived: Boolean,
+    /** When somebody has said it. If [isOwn], that was the user. */
+    val at: Long,
+    val isOwn: Boolean,
+    /** Its styles are only the places of the words. */
+    val text: Rich,
+    val spot: Spot,
+)
+
+/** A place that a search has found, for [Order.GoTo]. Its [chat] is for [Order.Open]. */
+@Serializable
+data class Spot(val chat: String?, val turn: String, val part: String?, val words: String)
 
 @Serializable
 data class Session(
@@ -774,6 +820,8 @@ data class About(
     val allowsAll: AllowsAll = AllowsAll.No,
     val scope: Scope = Scope.Session,
     val isNew: Boolean = false,
+    /** It isn't the conversation with the agent, but what a sub-agent has done, for example. This says so. */
+    val branch: String? = null,
     val isArchived: Boolean = false,
     /** Its agent has started others. */
     val hasBelow: Boolean = false,
@@ -900,7 +948,8 @@ data class Waiting(
 
 @Serializable data class Change(val at: Int, val remove: Int, val rows: List<Item>)
 
-@Serializable data class Place(val row: Int, val share: Float)
+/** If it [isFound], the user has looked for something, and should see it with what's around it. */
+@Serializable data class Place(val row: Int, val share: Float, val isFound: Boolean = false)
 
 /** A row that's open, and the last one of those that are only there because of that. */
 @Serializable data class Opened(val row: Int, val last: Int)
@@ -987,6 +1036,9 @@ object Looks {
     const val ADDED = 32
     const val QUOTED = 64
     const val QUIET = 128
+
+    /** What the user has looked for. It's where the languages are, and none has so many kinds. */
+    const val FOUND = 0xff00
 }
 
 @Serializable

@@ -655,13 +655,8 @@ pub enum Row {
     /// The session in which somebody has said it. The next row says what it was.
     Talk(SessionKey, Arc<Place>),
     Place(SessionKey, Arc<Place>),
-    /// Somebody has said it elsewhere, too.
-    Missing {
-        /// In so many other conversations. That's too many to show them.
-        rest: usize,
-        /// How many others the host still has to read.
-        left: usize,
-    },
+    /// What the user should know about what has no row.
+    Note(String),
 }
 
 /// A session, and where it is in its family.
@@ -747,7 +742,7 @@ impl Row {
             | Self::More { .. }
             | Self::Said(_)
             | Self::Talk(..)
-            | Self::Missing { .. } => None,
+            | Self::Note(_) => None,
         }
     }
 

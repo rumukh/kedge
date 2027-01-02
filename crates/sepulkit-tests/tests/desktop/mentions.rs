@@ -4,19 +4,22 @@ use std::{fs, time::Duration};
 
 use gpui_kit::{App, Window, test::TestWindowExt as _};
 use sepulkit_desktop::view::{frame::Frame, pane::Pane};
+use sepulkit_link::devices::Rights;
 use sepulkit_tests::script::{prompt, say};
 use serde_json::json;
 
 use crate::{
     copilot::{Copilot, Log},
-    devices::in_the_background,
+    devices::{in_the_background, place, with_server},
     driver::{Driver, Part, Test, play as play_with},
-    rig::Rig,
-    tests::{is_called, state_of},
+    pair::Weather,
+    rig::{Follower, Rig, Talk},
+    tests::{is_called, state_of, tell_the_rig, until_told},
 };
 
 pub const PART: &str = "mentions";
 pub const COPILOT_PART: &str = "mentions/copilot";
+pub const SERVER_PART: &str = "mentions/server";
 
 /// More turns than the window gets at first.
 const MANY: usize = 60;
@@ -37,7 +40,36 @@ pub const ALL: &[Test] = &[
         rig.start_host();
         Part::start(&rig, COPILOT_PART).finish();
     }),
+    ("what_was_said_on_another_device_is_found_as_well", || {
+        // Somebody who may only watch there can also look for something.
+        with_server(Rights::ViewOnly, async |pair| {
+            let mut client = pair.server.client().await;
+            let talk = client.new_session(&pair.server).await;
+            client.ask(&talk, "Nets").await;
+            client.ask(&talk, "There was a pearl in the last net").await;
+            go_on(&mut client, &talk).await;
+            let mut client = pair.laptop.client().await;
+            let talk = client.new_session(&pair.laptop).await;
+            client.ask(&talk, "Oysters").await;
+            client.ask(&talk, "Who has sold the pearl?").await;
+            let part = Part::start(&pair.laptop, SERVER_PART);
+            pair.laptop.wait_for_file("opened");
+            pair.line.set(Weather::Gone);
+            pair.laptop.tell("gone");
+            pair.laptop.wait_for_file("alone");
+            pair.line.set(Weather::Fine);
+            part.finish();
+        });
+    }),
 ];
+
+/// What was said before that is far above what a conversation shows at first.
+async fn go_on(client: &mut Follower, talk: &Talk) {
+    for number in 0..MANY {
+        let answer = say(&format!("Answer {number}."));
+        client.ask(talk, &prompt("Go on", &[answer])).await;
+    }
+}
 
 /// The model repeats prompts without a script, and the user looks for a word in those.
 async fn make_sessions(rig: &Rig) {
@@ -47,10 +79,7 @@ async fn make_sessions(rig: &Rig) {
     let question = "Where do we keep the pearl until somebody wants to buy it? I'd rather not have it in the \
                     shop, because anybody could take it there.";
     client.ask(&talk, question).await;
-    for number in 0..MANY {
-        let answer = say(&format!("Answer {number}."));
-        client.ask(&talk, &prompt("Go on", &[answer])).await;
-    }
+    go_on(&mut client, &talk).await;
     let talk = client.new_session(rig).await;
     client.ask(&talk, "Clams").await;
     let answer =
@@ -102,6 +131,10 @@ pub fn play() {
 
 pub fn play_with_copilot() {
     play_with(find_it_in_copilot);
+}
+
+pub fn play_with_server() {
+    play_with(find_it_everywhere);
 }
 
 /// What's in the list besides titles, as a screen reader says it.
@@ -212,4 +245,44 @@ async fn find_it_in_copilot(app: &mut Driver) {
     app.press("enter");
     until_visible(app, "The short one", "There are seven black pearls.").await;
     app.picture("sub-agent");
+}
+
+/// Each computer only knows what was said there, and the list shows it as if it was one.
+async fn find_it_everywhere(app: &mut Driver) {
+    app.until_it("the sessions", |frame, cx| {
+        is_there(frame, "Nets", cx) && is_there(frame, "Oysters", cx)
+    })
+    .await;
+    app.press("ctrl-k");
+    app.type_at_once("pearl");
+    let expected = [
+        "In your prompts",
+        "You: Who has sold the pearl?",
+        "You: There was a pearl in the last net",
+    ];
+    until_said(app, &expected).await;
+    app.picture("both");
+    app.click(("place", 4_usize));
+    until_visible(app, "Nets", "There was a pearl in the last net").await;
+    assert_eq!(app.look(place).as_deref(), Some("server"));
+    app.wait(Duration::from_millis(100)).await;
+    app.picture("opened");
+
+    tell_the_rig("opened");
+    until_told(app, "gone").await;
+    app.press("ctrl-k");
+    app.type_at_once("pear");
+    let missing = "What was said on server is missing, because there's no connection to it.";
+    until_said(app, &[expected[0], expected[1], missing]).await;
+    app.picture("alone");
+    // There are no others, and that's not the whole truth.
+    app.press("ctrl-k");
+    app.type_at_once("nets pearl");
+    until_said(app, &[missing]).await;
+    app.picture("nothing");
+    app.press("ctrl-k");
+    app.type_at_once("pear");
+    until_said(app, &[expected[0], expected[1], missing]).await;
+    tell_the_rig("alone");
+    until_said(app, &expected).await;
 }

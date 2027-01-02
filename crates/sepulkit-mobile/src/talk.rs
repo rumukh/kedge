@@ -12,9 +12,10 @@ use std::{
 
 use ahp_types::{commands::ResourceReadResult, common::Uri, state::ChatState};
 use sepulkit_desktop::{folder::Folder, key::SessionKey};
+use sepulkit_text::find::Words;
 use sepulkit_transcript::{
     contents::Read,
-    document::{self, Content, Document, Key, Models, Older, Position},
+    document::{self, Content, Document, Key, Mention, Models, Older, Position},
     drawings::{Order, Painters},
     gallery::Source,
     guard::{self, Guard, Visible},
@@ -76,6 +77,14 @@ impl Names {
     }
 }
 
+/// Where the user wants to be.
+enum Goal {
+    /// Where they were the last time.
+    Position(Position),
+    /// What a search has found.
+    Mention(Mention),
+}
+
 /// A question that waits for an answer, and what the user has seen of it.
 #[derive(Default)]
 struct Asked {
@@ -129,8 +138,10 @@ pub struct Talk {
     /// What the user has opened last, and whether Kotlin still has to bring that onto the screen. Until they
     /// go somewhere else, they also want to see what's loaded for it later.
     opened: Option<(Key, bool)>,
-    /// Where the user was the last time, as long as that isn't loaded.
-    looking_for: Option<Position>,
+    /// Where the user should be, as long as that isn't loaded.
+    looking_for: Option<Goal>,
+    /// Until they come here again without having looked for something, these words are marked in this part.
+    marked: Option<(Key, Words)>,
     /// Where the user is. Without a place, that's the end.
     place: Option<Position>,
     /// As long as this is there, the rows are older than what the host has sent.
@@ -211,7 +222,8 @@ impl Talk {
             changes: Vec::new(),
             going: None,
             opened: None,
-            looking_for: place.clone(),
+            looking_for: place.clone().map(Goal::Position),
+            marked: None,
             place,
             behind: None,
             asks_again: false,
@@ -243,6 +255,11 @@ impl Talk {
     /// Whether there's something to show.
     pub fn is_there(&self) -> bool {
         self.is_there
+    }
+
+    /// Whether it's the conversation with the agent, and not another chat of its session.
+    pub fn is_main(&self) -> bool {
+        self.chat == self.key.chat()
     }
 
     /// Where the user is, to go back there later. Without a place, that's the end.
@@ -328,6 +345,7 @@ impl Talk {
     /// Kotlin has nothing of it any more, or it never had.
     pub fn show_from_start(&mut self) {
         self.is_shown = false;
+        self.marked = None;
         self.changes.clear();
         self.questions.clear();
         if self.is_there {
@@ -383,6 +401,15 @@ impl Talk {
             self.is_shown = true;
             let count = self.document.rows().len();
             self.changes = vec![self.replace(0, 0, count)];
+        }
+        if is_new && self.going.is_none() && matches!(self.looking_for, Some(Goal::Mention(_))) {
+            // As far as anybody knows, it's above everything that's there. Until then, the user sees that older
+            // turns are on their way.
+            self.going = self.document.rows().first().map(|row| Place {
+                row: self.names.number(row.key),
+                share: 0.0,
+                is_found: false,
+            });
         }
         let place = self.going.take();
         let changes = take(&mut self.changes);
@@ -443,7 +470,7 @@ impl Talk {
 
     /// The rows from `at` on that take the place of so many others.
     fn replace(&mut self, at: usize, remove: usize, count: usize) -> Change {
-        let host = &self.key.host;
+        let (host, marked) = (&self.key.host, self.marked.as_ref());
         let rows = self.document.rows()[at..at + count].iter();
         let rows = rows.map(|row| {
             for image in row.content.images().into_iter().flat_map(|(_, all)| all) {
@@ -458,6 +485,9 @@ impl Talk {
             let mut made = rows::row(row, self.names.number(row.key), host);
             if let rows::Content::Choice { offers_all, .. } = &mut made.content {
                 *offers_all = offers_all.map(|_| self.scope);
+            }
+            if let Some((_, words)) = marked.filter(|(key, _)| row.key.is_in_part_of(key)) {
+                rows::mark(&mut made.content, words);
             }
             made
         });
@@ -554,18 +584,69 @@ impl Talk {
         let (row, share) = self.document.find_position(place)?;
         let key = self.document.rows().get(row)?.key;
         let row = self.names.number(key);
-        Some(Place { row, share })
+        Some(Place {
+            row,
+            share,
+            is_found: false,
+        })
     }
 
-    /// Goes to where the user was the last time, as soon as that's loaded.
+    /// The same for what a search has found. Opens what it's in, and marks the words.
+    fn find_mention(&mut self, mention: &Mention) -> Option<Place> {
+        let found = self.document.find_mention(mention)?;
+        let mut opened = Vec::new();
+        while let Some(changes) = self.document.uncover_mention(&found, &mut opened) {
+            self.apply(&changes);
+        }
+        let (row, share) = self.document.place_of_mention(&found)?;
+        let (hit, _) = found;
+        self.marked = Some((hit.key, mention.words.clone()));
+        self.make_again(hit.key);
+        Some(Place {
+            row: self.names.number(row),
+            share,
+            is_found: true,
+        })
+    }
+
+    /// The rows in the same part as this one have to look different.
+    fn make_again(&mut self, key: Key) {
+        if !self.is_shown {
+            return;
+        }
+        let rows = self.document.rows();
+        let is_in = |row: &document::Row| row.key.is_in_part_of(&key);
+        if let Some(first) = rows.iter().position(is_in) {
+            let count = rows[first..].iter().take_while(|row| is_in(row)).count();
+            let change = self.replace(first, count, count);
+            self.changes.push(change);
+        }
+    }
+
+    /// The user wants to see this. If its turn isn't loaded, older ones are until it's there.
+    pub fn go_to(&mut self, mention: Mention) {
+        self.place = Some(Position::start_of(&mention.turn));
+        self.looking_for = Some(Goal::Mention(mention));
+        self.going = None;
+        if self.is_there {
+            self.look_for_place();
+            self.news.note();
+        }
+    }
+
+    /// Goes to where the user should be, as soon as that's loaded.
     fn look_for_place(&mut self) {
-        let Some(position) = self.looking_for.take() else {
+        let Some(goal) = self.looking_for.take() else {
             return;
         };
-        if let Some(place) = self.find(&position) {
+        let place = match &goal {
+            Goal::Position(position) => self.find(position),
+            Goal::Mention(mention) => self.find_mention(mention),
+        };
+        if let Some(place) = place {
             self.going = Some(place);
         } else if self.document.older_cursor().is_some() {
-            self.looking_for = Some(position);
+            self.looking_for = Some(goal);
             self.load_older();
         } else {
             // The chat doesn't have this turn any more, so it's the end.
@@ -928,6 +1009,71 @@ mod tests {
         assert!(rows.changes.iter().all(|change| change.remove == 0));
         assert!(rows.place.is_none());
         assert!(talk.take_wants().is_empty());
+    }
+
+    /// It's in a turn that the host hasn't sent at first. What's in the others isn't what they mean.
+    #[test]
+    fn whoever_has_found_something_gets_there_and_sees_it() {
+        let start = Instant::now();
+        let key = SessionKey::new(&HostId::here(), "ahp-session:/a");
+        let mut talk = Talk::new(key, "ahp-chat:/a".into(), None);
+        talk.is_open = true;
+        talk.show_from_start();
+        talk.go_to(Mention {
+            turn: "3".into(),
+            part: Some("a".into()),
+            words: Words::new("answer").unwrap(),
+        });
+        let end = chat(11..=20);
+        talk.arrived(None, &end);
+        let rows = talk.take_rows(Some(&end), start).unwrap();
+        let place = rows.place.unwrap();
+        assert_eq!(
+            (place.row, place.is_found),
+            (rows.changes[0].rows[0].id, false)
+        );
+        let cursor = "before 11".to_owned();
+        assert_eq!(talk.take_wants(), [Want::LoadOlder { cursor }]);
+        // Where they are meanwhile isn't where they want to be.
+        assert!(!talk.see((place.row, place.row), 0.0, false, false));
+
+        let all = chat(1..=20);
+        let marked = |rows: &Rows| -> Vec<(u32, String, Vec<u32>)> {
+            let rows = rows.changes.iter().flat_map(|change| &change.rows);
+            let texts = rows.filter_map(|row| match &row.content {
+                rows::Content::Text { text, .. } | rows::Content::Prompt { text, .. } => {
+                    Some((row.id, text.text.clone(), text.styles.clone()))
+                }
+                _ => None,
+            });
+            texts.filter(|(.., styles)| !styles.is_empty()).collect()
+        };
+        talk.changed();
+        let rows = talk.take_rows(Some(&all), start + STEP).unwrap();
+        let place = rows.place.unwrap();
+        assert!(place.is_found && talk.take_wants().is_empty());
+        let mark = vec![0, 6, rows::looks::FOUND];
+        assert_eq!(marked(&rows), [(place.row, "Answer 3.".into(), mark)]);
+        assert!(talk.see((place.row, place.row), 0.5, false, false));
+
+        // Once they come back for something else, it's like any other text. But they're still in this place.
+        talk.show_from_start();
+        let rows = talk.take_rows(Some(&all), start + STEP * 2).unwrap();
+        assert_eq!(marked(&rows), []);
+        let again = rows.place.unwrap();
+        assert_eq!((again.row, again.is_found), (place.row, false));
+        // It can also be in a conversation that's still here.
+        talk.show_from_start();
+        talk.go_to(Mention {
+            turn: "20".into(),
+            part: None,
+            words: Words::new("go on").unwrap(),
+        });
+        let rows = talk.take_rows(Some(&all), start + STEP * 3).unwrap();
+        let [(row, text, _)] = &marked(&rows)[..] else {
+            panic!("{rows:?}");
+        };
+        assert_eq!((&**text, *row), ("Go on", rows.place.unwrap().row));
     }
 
     /// Somebody deletes it at the computer, right after something has happened in it.

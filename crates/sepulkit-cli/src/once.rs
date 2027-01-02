@@ -147,6 +147,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             words,
             limit,
             within,
+            everywhere: _,
         } => find::run(link, &words.join(" "), limit, within.as_deref(), json).await?,
         Command::Show {
             session,

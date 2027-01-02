@@ -89,6 +89,7 @@ class Look(
 
     /** What a part of a text looks like, see [Looks]. */
     fun style(number: Int, isCode: Boolean): SpanStyle {
+        if (number == Looks.FOUND) return SpanStyle(background = warning.copy(alpha = 0.32f))
         fun has(bit: Int) = number and bit != 0
         val kind = kind(number shr 8)
         val color =

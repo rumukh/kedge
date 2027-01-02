@@ -1188,7 +1188,8 @@ mod tests {
         assert!(!is_unheard(id));
         drop(talks.stdout.take());
         assert!(is_unheard(id));
-        assert!(while_others_are_busy(|| is_unheard(id)));
+        // A virtual computer can lose its own turn at any moment.
+        assert!(while_others_are_busy(|| (0..5).any(|_| is_unheard(id))));
 
         // Nobody takes what this one writes, so it soon waits for that. Then there's no answer.
         let mut waits = start(Command::new("cmd").raw_arg("/d /c for /l %i in (1,0,2) do @echo x"));

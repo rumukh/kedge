@@ -183,11 +183,7 @@ impl Link {
         let place = Place::from_env().map_err(|error| error.to_string())?;
         if let Some(name) = on {
             let device = Known::new(&place.folder).find(name)?;
-            let way = Way {
-                folder: place.folder,
-                device: device.id(),
-            };
-            return Self::connect_to(Target::There(way), Some(device)).await;
+            return Self::connect_there(place, device).await;
         }
         let own = own_folder().map_err(|error| error.to_string())?;
         let host = host_program(&place, &own);
@@ -196,6 +192,14 @@ impl Link {
 
     pub async fn connect_here(place: Place, host: Option<HostProgram>) -> Result<Self> {
         Self::connect_to(Target::Here { place, host }, None).await
+    }
+
+    pub async fn connect_there(place: Place, device: Device) -> Result<Self> {
+        let way = Way {
+            folder: place.folder,
+            device: device.id(),
+        };
+        Self::connect_to(Target::There(way), Some(device)).await
     }
 
     async fn connect_to(to: Target, there: Option<Device>) -> Result<Self> {

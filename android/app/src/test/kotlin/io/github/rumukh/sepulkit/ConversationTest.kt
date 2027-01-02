@@ -336,6 +336,48 @@ class ConversationTest {
         look()
     }
 
+    /** A sub-agent doesn't hear anybody, and the last words of the one shouldn't be below the other. */
+    @Test
+    fun `nobody writes to a sub-agent`() {
+        val told = scene("reply")
+        val (session, about) = told.first() as Show.Talk
+        val orders = mutableListOf<Order>()
+        val phone = phone(told, orders)
+        val conversation = phone.open(session)
+        assertTrue(conversation.rows.isNotEmpty())
+        var isMain = false
+        val showMain = { isMain = true }
+        compose.setContent {
+            Theme { ConversationScreen(phone, session, null, {}, {}, {}, {}, chat = "1", showMain) }
+        }
+        compose.runOnIdle {
+            assertEquals(0 to null, conversation.rows.size to conversation.about)
+            assertEquals(Order.Open(session, null, "1"), orders.filterIsInstance<Order.Open>().last())
+            phone.take(Show.Talk(session, about.copy(branch = "A sub-agent has done this: Look")))
+        }
+        compose.onNodeWithText("What should it do?").assertDoesNotExist()
+        compose.onNodeWithText("Your conversation with the agent").performClick()
+        assertTrue(isMain)
+        // The notification of a session leads to the agent, also from there.
+        val all = mutableListOf<NavKey>(Screen.Sessions, Screen.Conversation(session, chat = "1"))
+        repeat(2) { Places(all).jump(session) }
+        assertEquals(listOf(Screen.Sessions, Screen.Conversation(session)), all)
+    }
+
+    /** What's right before it helps them to understand it. */
+    @Test
+    fun `whoever has found something also sees what's around it`() {
+        val told = scene("reply").foundIn(5, "index")
+        val session = (told.first() as Show.Talk).session
+        val phone = phone(told)
+        compose.setContent { Theme { ConversationScreen(phone, session, null, {}, {}, {}, {}) } }
+        compose.waitForIdle()
+        val view = phone.conversation(session).list.layoutInfo
+        val row = view.visibleItemsInfo.first { it.key == 5 }
+        val height = view.viewportSize.height
+        assertTrue("${row.offset} of $height", row.offset in height / 5..height / 2)
+    }
+
     /** What has come of a turn is usually the last line on the screen, and its list opens below that. */
     @Test
     fun `what somebody opens at the end of the screen is there`() {

@@ -101,14 +101,18 @@ class Phone(private val send: (Order) -> Unit, val pictures: Pictures = Pictures
     fun conversation(session: SessionKey): Conversation =
         conversations.getOrPut(session) { Conversation(session, pictures, send) }
 
-    /** The user looks at it now. If it's new and still empty, only its [folder] says what it is. */
-    fun open(session: SessionKey, folder: String? = null): Conversation {
+    /**
+     * The user looks at it now. If it's new and still empty, only its [folder] says what it is. With a [chat],
+     * it's another one of the same session.
+     */
+    fun open(session: SessionKey, folder: String? = null, chat: String? = null): Conversation {
         val conversation = conversations.remove(session) ?: Conversation(session, pictures, send)
+        conversation.changeTo(chat)
         conversations[session] = conversation
         screens[session] = (screens[session] ?: 0) + 1
         val others = conversations.values.filter { it.key !in screens }
         others.dropLast(KEPT).forEach { conversations.remove(it.key) }
-        send(Order.Open(session, folder))
+        send(Order.Open(session, folder, chat))
         return conversation
     }
 
@@ -236,6 +240,9 @@ class Conversation(
     val pictures: Pictures,
     private val send: (Order) -> Unit,
 ) {
+    /** All of this is from this chat of the session. Null is the conversation with the agent. */
+    private var chat: String? = null
+
     /** Null until Rust has said something about it. */
     var about: About? by mutableStateOf(null)
 
@@ -298,6 +305,12 @@ class Conversation(
         apart.clear()
         about = null
         viewed = null
+    }
+
+    /** Nobody should take one chat for the other, not even for a moment. */
+    fun changeTo(chat: String?) {
+        if (this.chat != chat) clear()
+        this.chat = chat
     }
 
     /** The user has written this the last time. */
