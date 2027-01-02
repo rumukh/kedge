@@ -181,10 +181,7 @@ impl ModelInfo {
         let price = self.new_effort_price?;
         let step = self.price_step.filter(|step| tokens > step.tokens);
         let times = step.map_or(1.0, |step| step.input);
-        Some(Cost {
-            nanos: (tokens as f64 * price.nanos as f64 * times) as u64,
-            ..price
-        })
+        Some(price.times(tokens as f64 * times))
     }
 }
 

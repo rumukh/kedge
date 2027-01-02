@@ -736,31 +736,35 @@ pub(crate) fn read_cost(db: &Connection) -> Result<Option<Spent>, StoreError> {
     let spent = db
         .prepare_cached(
             "SELECT ifnull(usage ->> '$.cost.unit', usage ->> '$.kept.cost.unit') AS unit,
-                 total(usage ->> '$.cost.nanos'), total(usage ->> '$.kept.cost.nanos'),
-                 total(usage ->> '$.cost.is_estimate') > 0
+                 total(usage ->> '$.cost.is_estimate') > 0,
+                 total(usage ->> '$.cost.nanos'), total(usage ->> '$.cost.in_dollars'),
+                 total(usage ->> '$.kept.cost.nanos'), total(usage ->> '$.kept.cost.in_dollars')
              FROM turns WHERE unit IS NOT NULL
              GROUP BY unit ORDER BY max(number) DESC LIMIT 1",
         )?
         .query_row([], |row| {
-            let (unit, turns, kept): (String, f64, f64) = (row.get(0)?, row.get(1)?, row.get(2)?);
-            Ok((unit, turns as u64, kept as u64, row.get(3)?))
+            let unit: String = row.get(0)?;
+            let cost = |nanos, in_dollars| {
+                Ok::<_, rusqlite::Error>(Cost {
+                    in_dollars: row.get::<_, f64>(in_dollars)? as u64,
+                    ..Cost::credits(row.get::<_, f64>(nanos)? as u64)
+                })
+            };
+            let turns = Cost {
+                is_estimate: row.get(1)?,
+                ..cost(2, 3)?
+            };
+            Ok((unit, turns, cost(4, 5)?))
         })
         .optional()?;
-    // Only a newer version knows other units.
-    Ok(
-        spent.and_then(|(unit, turns, kept, is_estimate): (_, _, _, bool)| {
-            let unit: CostUnit = serde_json::from_value(unit.into()).ok()?;
-            let cost = |nanos, is_estimate| Cost {
-                nanos,
-                unit,
-                is_estimate,
-            };
-            Some(Spent {
-                all: cost(turns + kept, is_estimate),
-                kept: (kept > 0).then(|| cost(kept, false)),
-            })
-        }),
-    )
+    Ok(spent.and_then(|(unit, turns, kept)| {
+        // Only a newer version knows other units.
+        let unit: CostUnit = serde_json::from_value(unit.into()).ok()?;
+        Some(Spent {
+            all: Cost { unit, ..turns } + kept,
+            kept: (kept.nanos > 0).then_some(kept),
+        })
+    }))
 }
 
 /// What came after turns only to keep the conversation in the server's cache.

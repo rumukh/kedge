@@ -31,7 +31,8 @@ const MOST_TRIGGERS: usize = 50;
 /// So many times that were missed are counted. After that, nobody cares.
 const MOST_COUNTED: u32 = 1000;
 
-const NANOS: u64 = 1_000_000_000;
+/// So much of one credit is what's counted.
+pub const NANOS: u64 = 1_000_000_000;
 
 /// An agent that waits for a build easily says "in 5 minutes" and means "from then on".
 const ONE_LOOK: &str = "At a single time, the command could only look once. If it finds nothing then, \

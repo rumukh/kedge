@@ -60,6 +60,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         clock: Box::new(jiff::Timestamp::now),
         look_at_clock: LOOK_AT_CLOCK,
         models: Arc::new(models.map_err(|error| error.message)?),
+        sources: Vec::new(),
         account: Arc::new(CopilotAccount(copilot)),
         search: Arc::new(CopilotSearch(search.map_err(|error| error.message)?)),
         first_use: FIRST_USE,

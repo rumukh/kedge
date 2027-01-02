@@ -13,7 +13,7 @@ use serde_json::{
 };
 
 use super::{
-    Api, Bill, Input, Progress, ReadReply, Sorted,
+    Bill, Input, Progress, ReadReply, Sorted,
     effort::Efforts,
     half_known,
     history::{Entry, FileUrl, Piece, entries},
@@ -21,7 +21,7 @@ use super::{
     parts::Parts,
     sealed_tokens,
 };
-use crate::error::Complaint;
+use crate::{access::Model, error::Complaint};
 
 #[derive(Serialize)]
 struct Body<'a> {
@@ -184,7 +184,7 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
         },
     });
     serde_json::to_vec(&Body {
-        model: &request.model,
+        model: &input.model.name_there,
         stream: true,
         stream_options: StreamOptions {
             include_usage: true,
@@ -228,6 +228,8 @@ struct PromptDetails {
 
 pub(super) struct Reader {
     model: String,
+    /// See [`Model::mark`].
+    mark: String,
     /// The fields of the message, including those that only this server knows.
     fields: Map<String, Value>,
     /// The calls by their index, each with its number among the parts.
@@ -242,9 +244,10 @@ pub(super) struct Reader {
 }
 
 impl Reader {
-    pub fn new(model: String) -> Self {
+    pub fn new(model: &Model) -> Self {
         Self {
-            model,
+            model: model.info.id.clone(),
+            mark: model.mark(),
             fields: Map::new(),
             calls: BTreeMap::new(),
             complete: (0, Map::new()),
@@ -315,6 +318,7 @@ impl Reader {
 
     /// The message as it has to go back. Without any content, a server may refuse it.
     fn message(
+        mark: String,
         mut fields: Map<String, Value>,
         calls: impl IntoIterator<Item = (usize, Map<String, Value>)>,
         parts: &[AssistantPart],
@@ -336,7 +340,7 @@ impl Reader {
         }
         let body = to_raw_value(&fields).ok()?;
         Some(NativeReply {
-            api: Api::ChatCompletions.name().into(),
+            api: mark,
             body: body.into(),
         })
     }
@@ -402,7 +406,7 @@ impl ReadReply for Reader {
         let parts = self.parts.finish(shown);
         AssistantMessage {
             model: self.model,
-            native: Self::message(self.fields, self.calls.into_values(), &parts),
+            native: Self::message(self.mark, self.fields, self.calls.into_values(), &parts),
             parts,
             stop: self.stop.unwrap_or(StopReason::EndTurn),
             usage: self
@@ -444,7 +448,7 @@ impl ReadReply for Reader {
         let calls = self.calls.into_values().take(count);
         AssistantMessage {
             model: self.model,
-            native: Self::message(fields, calls, &parts),
+            native: Self::message(self.mark, fields, calls, &parts),
             parts,
             stop: StopReason::made_way(),
             usage: Some(half_known(None, output)),

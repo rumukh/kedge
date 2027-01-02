@@ -7,7 +7,7 @@
 use ahp_types::common::Uri;
 use serde::{Deserialize, Serialize};
 
-use crate::extension::Cost;
+use crate::extension::{Cost, dollars};
 
 /// A request to [`HOST`](crate::extension::HOST) with [`Choose`]. It counts at once, and there's an
 /// answer when it's saved.
@@ -232,7 +232,7 @@ impl Keeping {
              that costs about {} per hour, and saves about {} when you come back.",
             self.model,
             self.tokens / 1_000,
-            credits(&self.cost),
+            with_unit(&self.cost),
             amount(&self.saved)
         )
     }
@@ -244,22 +244,25 @@ impl Keeping {
              and saves about {} when you come back.",
             self.model,
             self.tokens / 1_000,
-            credits(&self.cost),
+            with_unit(&self.cost),
             amount(&self.saved)
         )
     }
 }
 
+/// A model is paid either in credits or in dollars.
 fn amount(cost: &Cost) -> String {
-    about(cost.nanos as f64 / 1e9)
+    match cost.in_dollars {
+        0 => about(cost.nanos as f64 / 1e9),
+        in_dollars => dollars(in_dollars),
+    }
 }
 
-fn credits(cost: &Cost) -> String {
-    let amount = amount(cost);
-    match (&*cost.unit, &*amount) {
-        ("copilot_ai_credit", "1") => "1 AI credit".into(),
-        ("copilot_ai_credit", _) => format!("{amount} AI credits"),
-        (unit, _) => format!("{amount} {unit}"),
+fn with_unit(cost: &Cost) -> String {
+    match &*amount(cost) {
+        amount if cost.in_dollars > 0 => amount.to_owned(),
+        "1" => "1 AI credit".into(),
+        amount => format!("{amount} AI credits"),
     }
 }
 
@@ -291,11 +294,7 @@ mod tests {
     use super::*;
 
     fn choices(import_all: Choice, sessions: u32, keep_cache: Choice) -> Choices {
-        let cost = |credits: f64| Cost {
-            nanos: (credits * 1e9) as u64,
-            unit: "copilot_ai_credit".into(),
-            is_estimate: false,
-        };
+        let cost = |credits: f64| Cost::credits((credits * 1e9) as u64);
         Choices {
             import_all,
             not_copied: (sessions > 0).then_some(NotCopied {
@@ -353,6 +352,19 @@ mod tests {
              almost five hours, and saves about 160 when you come back."
         );
         assert_eq!((import.advice, cache.advice), (false, true));
+        // With a key, the same model is paid in dollars.
+        let mut with_key = of(0);
+        for cost in with_key
+            .keeping
+            .iter_mut()
+            .flat_map(|it| [&mut it.cost, &mut it.saved])
+        {
+            cost.in_dollars = cost.nanos;
+        }
+        let text = &with_key.questions("")[0].text;
+        let expected =
+            "costs about $0.04 per hour, for almost five hours, and saves about $1.56 when";
+        assert!(text.contains(expected), "{text}");
         let only = &of(1).questions("")[0].text;
         assert!(only.contains("Copying it now needs about 31 MB"), "{only}");
     }

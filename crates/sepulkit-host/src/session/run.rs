@@ -40,6 +40,7 @@ use super::{
     open::Open,
     sent::SentFrom,
     summary::{self, RunOf, Unseen},
+    together,
 };
 use crate::{
     automations::{
@@ -160,20 +161,14 @@ impl Phase {
 
 impl Cost {
     /// What this turn has cost until now, in this session.
-    fn new(session: SessionId, turn: PromptId, usage: &Usage) -> Self {
-        Self {
-            session,
-            turn,
-            cost: usage.cost.map_or(0, |cost| cost.nanos),
-            is_estimate: usage.cost.is_some_and(|cost| cost.is_estimate),
-        }
+    fn of_turn(session: SessionId, turn: PromptId, usage: &Usage) -> Self {
+        Self::new(session, turn, usage.cost.unwrap_or(together::NOTHING))
     }
 
     fn into_news(self, is_late: bool) -> News {
         News::Cost {
             turn: self.turn,
-            cost: self.cost,
-            is_estimate: self.is_estimate,
+            cost: self.price(),
             is_late,
         }
     }
@@ -892,7 +887,7 @@ impl Open {
         let Some(work) = self.work else { return };
         match event {
             Event::UsageChanged { turn, usage } => {
-                let cost = Cost::new(self.id, *turn, usage);
+                let cost = Cost::of_turn(self.id, *turn, usage);
                 self.tell(work, cost.clone().into_news(false));
                 self.new_cost = Some((work, cost));
             }
@@ -1014,7 +1009,7 @@ pub fn costs_of(
     work: PromptId,
 ) -> Result<Vec<Cost>, StoreError> {
     let turns = turns_of(&store.read(session)?, work)?.into_iter();
-    let costs = turns.map(|head| Cost::new(session, head.id, &head.usage));
+    let costs = turns.map(|head| Cost::of_turn(session, head.id, &head.usage));
     Ok(costs.collect())
 }
 

@@ -715,6 +715,10 @@ pub struct HostState {
     #[serde(flatten)]
     pub identity: Identity,
     pub sign_in: SignIn,
+    /// Where models come from beside GitHub Copilot. If there's anything, people can work without having
+    /// signed in. Missing if there isn't, or if the host is from before that.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<ModelSource>,
     /// The agent works in these and everything below them without asking, except for commands
     /// that can't be undone.
     pub trusted_folders: Vec<String>,
@@ -778,7 +782,21 @@ impl HostState {
     }
 }
 
-/// Whether the host can use models.
+/// A company or a server with models of its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSource {
+    /// What the IDs of its models start with, before a slash.
+    pub id: String,
+    /// For people.
+    pub name: String,
+    /// Why it couldn't say which models it has, the last time that the host has asked. Those from before
+    /// are still in the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// Whether the host can use the models of GitHub Copilot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "state",
@@ -786,7 +804,8 @@ impl HostState {
     rename_all_fields = "camelCase"
 )]
 pub enum SignIn {
-    /// The host hasn't found out yet.
+    /// The host hasn't found out yet. If there are [other sources](HostState::sources), it only does that
+    /// once the user wants Copilot.
     Unknown,
     SignedOut {
         /// Why the last attempt didn't work, or why the sign-in ended.
@@ -1423,8 +1442,8 @@ pub enum NoteExtra {
     Other,
 }
 
-fn is_zero(count: &u32) -> bool {
-    *count == 0
+fn is_zero<T: Default + PartialEq>(count: &T) -> bool {
+    *count == T::default()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1459,18 +1478,35 @@ pub struct UsageExtra {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Cost {
-    /// Billionths of one `unit`.
+    /// Billionths of one `unit`, everything together.
     pub nanos: u64,
-    /// For example `copilot_ai_credit`.
+    /// That's always `copilot_ai_credit`.
     pub unit: String,
+    /// So much of `nanos` was paid in dollars, to somebody else than GitHub. Each of them counts as a hundred
+    /// credits. Whoever doesn't know this shows all of it in credits.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub in_dollars: u64,
     /// Nobody has said what all of it, or a part of it, really was. That's so if a reply had to end
     /// early for a new message.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_estimate: bool,
 }
 
+/// Billionths of a credit.
+const DOLLAR: f64 = 100e9;
+
 impl Cost {
-    /// `1.3 credits`, or `about 1.3 credits` if that's an estimate.
+    pub fn credits(nanos: u64) -> Self {
+        Self {
+            nanos,
+            unit: "copilot_ai_credit".into(),
+            in_dollars: 0,
+            is_estimate: false,
+        }
+    }
+
+    /// `1.3 credits`, `$0.42` or `1.3 credits and $0.42`, and with an `about` before that if it's an
+    /// estimate.
     pub fn words(&self) -> String {
         let amount = self.amount();
         match self.is_estimate {
@@ -1479,24 +1515,76 @@ impl Cost {
         }
     }
 
+    /// Compared with a limit in credits: `6 of 200 credits`, `$0.42 of $2.00`, or `44 of 200 credits, with
+    /// $0.42` if it's both.
+    pub fn words_of(&self, limit: u32) -> String {
+        let about = if self.is_estimate { "about " } else { "" };
+        let most = self.as_limit(limit);
+        match (self.nanos.saturating_sub(self.in_dollars), self.in_dollars) {
+            (_, 0) => format!("{about}{} of {most}", self.number(self.nanos)),
+            (0, in_dollars) => format!("{about}{} of {most}", dollars(in_dollars)),
+            (_, in_dollars) => {
+                let (number, in_dollars) = (self.number(self.nanos), dollars(in_dollars));
+                format!("{about}{number} of {most}, with {in_dollars}")
+            }
+        }
+    }
+
+    /// A limit in credits for something that has cost this: `200 credits`, or `$2.00` if all of it was paid in
+    /// dollars.
+    pub fn as_limit(&self, credits: u32) -> String {
+        match self.in_dollars > 0 && self.in_dollars >= self.nanos {
+            true => dollars(u64::from(credits) * 1_000_000_000),
+            false => counted(credits as usize, "credit", "credits"),
+        }
+    }
+
     fn amount(&self) -> String {
+        let in_credits = self.nanos.saturating_sub(self.in_dollars);
+        match (in_credits, self.in_dollars) {
+            (_, 0) => self.in_credits(in_credits),
+            (0, in_dollars) => dollars(in_dollars),
+            (_, in_dollars) => {
+                format!(
+                    "{} and {}",
+                    self.in_credits(in_credits),
+                    dollars(in_dollars)
+                )
+            }
+        }
+    }
+
+    fn in_credits(&self, nanos: u64) -> String {
         let (one, many) = match &*self.unit {
             "copilot_ai_credit" => ("credit", "credits"),
             other => (other, other),
         };
-        let amount = self.nanos as f64 / 1e9;
-        let amount = match amount {
+        let number = self.number(nanos);
+        let unit = if number == "1" { one } else { many };
+        format!("{number} {unit}")
+    }
+
+    fn number(&self, nanos: u64) -> String {
+        let amount = nanos as f64 / 1e9;
+        let number = match amount {
             0.0 => "0".to_owned(),
-            ..0.01 => return format!("less than 0.01 {many}"),
+            ..0.01 => return "less than 0.01".into(),
             ..10.0 => format!("{amount:.2}"),
             _ => grouped(amount.round() as usize),
         };
-        let amount = match amount.contains('.') {
-            true => amount.trim_end_matches('0').trim_end_matches('.'),
-            false => &amount,
-        };
-        let unit = if amount == "1" { one } else { many };
-        format!("{amount} {unit}")
+        match number.contains('.') {
+            true => number.trim_end_matches('0').trim_end_matches('.').into(),
+            false => number,
+        }
+    }
+}
+
+/// `$0.42`, for billionths of a credit.
+pub(crate) fn dollars(nanos: u64) -> String {
+    match nanos as f64 / DOLLAR {
+        ..0.01 => "less than $0.01".into(),
+        amount @ ..100.0 => format!("${amount:.2}"),
+        amount => format!("${}", grouped(amount.round() as usize)),
     }
 }
 
@@ -1531,6 +1619,12 @@ impl Together {
     }
 }
 
+/// `1 credit` or `15,400 credits`
+fn counted(number: usize, one: &str, many: &str) -> String {
+    let unit = if number == 1 { one } else { many };
+    format!("{} {unit}", grouped(number))
+}
+
 /// `15,400`
 pub fn grouped(number: usize) -> String {
     let digits = number.to_string();
@@ -1550,13 +1644,62 @@ mod tests {
 
     use super::*;
 
+    /// In hundredths of a credit, and of a dollar.
+    fn cost(credits: u64, dollars: u64) -> Cost {
+        let in_dollars = dollars * 1_000_000_000;
+        Cost {
+            in_dollars,
+            ..Cost::credits(credits * 10_000_000 + in_dollars)
+        }
+    }
+
+    #[test]
+    fn people_see_whom_they_pay() {
+        for (cost, words, of_200) in [
+            (cost(0, 0), "0 credits", "0 of 200 credits"),
+            (cost(130, 0), "1.3 credits", "1.3 of 200 credits"),
+            (cost(0, 42), "$0.42", "$0.42 of $2.00"),
+            (cost(0, 123_450), "$1,235", "$1,235 of $2.00"),
+            (
+                cost(130, 1_250),
+                "1.3 credits and $12.50",
+                "1,251 of 200 credits, with $12.50",
+            ),
+            (
+                Cost {
+                    is_estimate: true,
+                    ..cost(0, 210)
+                },
+                "about $2.10",
+                "about $2.10 of $2.00",
+            ),
+            (
+                Cost {
+                    nanos: 500_000_000,
+                    in_dollars: 500_000_000,
+                    ..cost(0, 0)
+                },
+                "less than $0.01",
+                "less than $0.01 of $2.00",
+            ),
+        ] {
+            assert_eq!((&*cost.words(), &*cost.words_of(200)), (words, of_200));
+        }
+        assert_eq!(cost(100, 0).words_of(1), "1 of 1 credit");
+        // Earlier versions of Sepulkit only know these two.
+        let shown = serde_json::to_value(cost(130, 0)).unwrap();
+        assert_eq!(
+            shown,
+            json!({ "nanos": 1_300_000_000_u64, "unit": "copilot_ai_credit" })
+        );
+    }
+
     #[test]
     fn what_all_have_used_says_if_that_is_not_everything() {
         let words = |credits: u64, is_estimate, others, is_more| {
             let cost = Cost {
-                nanos: credits * 1_000_000_000,
-                unit: "copilot_ai_credit".into(),
                 is_estimate,
+                ..cost(credits * 100, 0)
             };
             let together = Together {
                 cost,
@@ -1645,6 +1788,11 @@ mod tests {
                 address: "https://example.com/device".into(),
                 code: "ABCD-1234".into(),
             },
+            sources: vec![ModelSource {
+                id: "anthropic".into(),
+                name: "Anthropic".into(),
+                problem: Some("It's closed.".into()),
+            }],
             trusted_folders: vec!["/work".into()],
             model: None,
             preparing: None,

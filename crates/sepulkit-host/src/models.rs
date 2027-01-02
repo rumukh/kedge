@@ -77,12 +77,15 @@ fn tier(long_context: Option<bool>) -> &'static str {
 }
 
 /// `long_context` is what new sessions get.
-pub fn agent(models: &[ModelInfo], long_context: Option<bool>) -> AgentInfo {
+pub fn agent<'a>(
+    models: impl Iterator<Item = &'a ModelInfo>,
+    long_context: Option<bool>,
+) -> AgentInfo {
     AgentInfo {
         provider: PROVIDER.into(),
         display_name: "Sepulkit".into(),
         description: "Works on this computer with a shell and the files.".into(),
-        models: models.iter().map(|info| show(info, long_context)).collect(),
+        models: models.map(|info| show(info, long_context)).collect(),
         protected_resources: None,
         customizations: None,
         capabilities: None,

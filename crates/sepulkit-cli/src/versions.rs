@@ -333,6 +333,7 @@ mod tests {
                 process: 1,
             },
             sign_in: SignIn::Unknown,
+            sources: Vec::new(),
             trusted_folders: Vec::new(),
             model: None,
             preparing: None,
