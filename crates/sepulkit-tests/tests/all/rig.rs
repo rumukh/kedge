@@ -784,20 +784,26 @@ impl Drop for Rig {
             self.kill_started_hosts();
         }
         self.orphaned().iter().for_each(Leftovers::end);
+        let test = thread::current()
+            .name()
+            .unwrap_or("test")
+            .replace("::", "-");
+        // A test with two devices has two of them, but often only one has a host.
+        let name = self.folder.path().file_name().unwrap().to_string_lossy();
+        let name = format!("{test}{name}");
         // For whoever wants to know what a test has done.
-        if let Some(folder) = env::var_os("SEPULKIT_KEEP_LOGS") {
-            let test = thread::current()
-                .name()
-                .unwrap_or("test")
-                .replace("::", "-");
-            // A test with two devices has two of them, but often only one has a host.
-            let name = self.folder.path().file_name().unwrap().to_string_lossy();
-            let file = format!("{test}{name}.log");
-            if !self.log().is_empty() {
-                fs::write(Path::new(&folder).join(file), self.log()).unwrap();
-            }
+        if let Some(folder) = env::var_os("SEPULKIT_KEEP_LOGS")
+            && !self.log().is_empty()
+        {
+            fs::write(Path::new(&folder).join(format!("{name}.log")), self.log()).unwrap();
         }
         if thread::panicking() {
+            // Everything that was said, for somebody who can't run it again.
+            if let Some(folder) = env::var_os("SEPULKIT_KEEP_FAILED") {
+                let folder = Path::new(&folder).join(name);
+                copy_files(&self.place.logs(), &folder);
+                copy_files(&self.client_logs, &folder.join("clients"));
+            }
             let log = self.log();
             let lines: Vec<&str> = log.lines().collect();
             let last = &lines[lines.len().saturating_sub(40)..];
@@ -826,6 +832,14 @@ impl Drop for Rig {
                 assert!(left.is_empty(), "nobody can wake these up: {left:?}");
             }
         }
+    }
+}
+
+/// As far as that's possible.
+fn copy_files(from: &Path, to: &Path) {
+    let _ = fs::create_dir_all(to);
+    for entry in fs::read_dir(from).into_iter().flatten().flatten() {
+        let _ = fs::copy(entry.path(), to.join(entry.file_name()));
     }
 }
 

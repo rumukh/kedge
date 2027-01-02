@@ -1,6 +1,6 @@
 //! An agent whose every step is saved.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use sepulkit_core::{
     agent::{
@@ -220,13 +220,15 @@ impl Session {
         Ok(())
     }
 
-    /// Lets the agent work in another folder from now on, with this setup, see [`Input::Moved`].
+    /// Lets the agent work in another folder from now on, with this setup, see [`Input::Moved`]. What the host notes
+    /// about that in its [own values](SessionInfo::extra) is saved together with it.
     /// While a turn is running, this is refused.
     pub fn move_to(
         &mut self,
         now: Timestamp,
         folder: PathBuf,
         setup: Setup,
+        extra: BTreeMap<String, Value>,
     ) -> Result<Output, StoreError> {
         if self.agent.turn().is_some() {
             let answer = Err(Refusal::Busy);
@@ -237,6 +239,7 @@ impl Session {
             });
         }
         let from = std::mem::replace(&mut self.info.folder, folder.clone());
+        self.info.extra.extend(extra);
         self.agent.set_setup(setup);
         self.held_back.has_moved = true;
         let step = self.agent.handle(now, Input::Moved { from, to: folder });

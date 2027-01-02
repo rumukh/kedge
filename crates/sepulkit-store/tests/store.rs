@@ -1,6 +1,6 @@
 //! The store on a real disk.
 
-use std::{fs, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, fs, path::Path, sync::Arc, time::Duration};
 
 use sepulkit_core::{
     agent::{
@@ -680,6 +680,26 @@ fn what_the_list_hasnt_heard_of_is_found_at_the_next_start() {
     assert!(store.unfinished().unwrap().is_empty());
 }
 
+/// Nothing else has to be saved after that, and if a power cut undoes what the list knows, the session is still there.
+#[test]
+fn a_new_session_is_complete_at_once() {
+    let folder = temporary_folder();
+    drop(open(folder.path()));
+    let list = folder.path().join("index.db");
+    let before = fs::read(&list).unwrap();
+    let store = open(folder.path());
+    let extra = BTreeMap::from([("name".to_owned(), json!("my-task"))]);
+    let session = store.create_with(new_session(1), setup(), NOW, extra.clone());
+    drop(session.unwrap());
+    assert_eq!(store.list().unwrap()[0].info.extra, extra);
+    drop(store);
+
+    fs::write(&list, before).unwrap();
+    let store = open(folder.path());
+    let listed = store.list().unwrap();
+    assert_eq!((listed.len(), &listed[0].info.extra), (1, &extra));
+}
+
 /// The host has to find them without opening every session, also if it died right after they came.
 #[test]
 fn the_list_says_who_has_sent_what_still_waits() {
@@ -801,19 +821,28 @@ fn a_session_can_move_to_another_folder() {
     let store = open(folder.path());
     let mut session = create(&store, 1);
     let move_to = |session: &mut Session, folder: &str| {
-        let moved = session.move_to(NOW, folder.into(), setup()).unwrap();
-        moved.answer
+        let extra = BTreeMap::from([("moved to".to_owned(), json!(folder))]);
+        let moved = session.move_to(NOW, folder.into(), setup(), extra);
+        moved.unwrap().answer
+    };
+    let moved_to = || {
+        let saved = store.read(session_id(1)).unwrap().info().unwrap();
+        assert_eq!(saved.extra["moved to"], json!(saved.folder));
+        saved.folder
     };
     // Also before the first prompt, when there's nothing to save but the folder.
     assert_eq!(move_to(&mut session, "/new"), Ok(Taken::Done));
+    assert_eq!(moved_to(), Path::new("/new"));
     assert_eq!(store.list().unwrap()[0].info.folder, Path::new("/new"));
 
     let output = session.handle(NOW, prompt(1, "go")).unwrap();
     assert_eq!(move_to(&mut session, "/other"), Err(Refusal::Busy));
     assert_eq!(session.info().folder, Path::new("/new"));
+    assert_eq!(moved_to(), Path::new("/new"));
     let (request, _) = the_request(&output);
     answer(&mut session, request, say("Done."));
     assert_eq!(move_to(&mut session, "/other"), Ok(Taken::Done));
+    assert_eq!(moved_to(), Path::new("/other"));
     assert_eq!(store.list().unwrap()[0].info.folder, Path::new("/other"));
     assert!(store.unfinished().unwrap().is_empty());
     drop(session);
@@ -843,7 +872,8 @@ fn only_going_on_with_a_turn_takes_its_end_back() {
     let failed = Input::ReplyFailed { request, error };
     session.handle(NOW, failed).unwrap();
     // A fresh stretch starts, although no turn is running.
-    session.move_to(NOW, "/other".into(), setup()).unwrap();
+    let moved = session.move_to(NOW, "/other".into(), setup(), BTreeMap::new());
+    assert_eq!(moved.unwrap().answer, Ok(Taken::Done));
     assert!(matches!(ended(), Some(TurnEnd::Failed(_))));
     let turn = prompt_id(1);
     session.handle(NOW, Input::Resume { turn }).unwrap();
