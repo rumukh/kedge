@@ -244,6 +244,17 @@ pub struct Start {
 }
 
 impl Start {
+    pub fn at(place: Workplace) -> Self {
+        Self {
+            is_chat: place == Workplace::Chat,
+            folder: match place {
+                Workplace::Folder(folder) => Some(folder),
+                Workplace::Chat => None,
+            },
+            ..Self::default()
+        }
+    }
+
     /// `None` if they haven't chosen anything yet.
     pub fn place(&self) -> Option<Workplace> {
         match self.is_chat {

@@ -1397,7 +1397,7 @@ impl Core {
         };
         let start = desk.start.as_ref().and_then(|start| {
             Some(NewSession {
-                folder: start.folder.clone()?,
+                place: start.place()?,
                 is_trusted: start.has_trusted,
             })
         });
@@ -1510,6 +1510,7 @@ fn show_host(host: &Host, ear: Option<&Ear>, is_locked_out: bool, now: Instant) 
         name: host.place().unwrap_or_default().to_owned(),
         address: device.and_then(|device| device.address.clone()),
         can_change: host.can_change(),
+        has_chats: host.has_chats() == Some(true),
         connection,
         problem,
         seen: seen.map(|seen| seen.as_millisecond()),
@@ -1583,7 +1584,7 @@ fn about(
     // If somebody has just deleted it, the user still knows what it was.
     let title = title.or_else(|| Some(&talk.told.as_ref()?.title));
     let folder = entry.and_then(|entry| entry.folder.as_ref());
-    let project = entry.map(|entry| entry.project.name.clone());
+    let project = entry.map(list::project);
     let turn = chat.and_then(|chat| Some(chat.active_turn.as_ref()?.id.clone()));
     let can_change = host.can_change();
     // This one can be different from all others, so before it's there, nobody knows.
@@ -1599,7 +1600,7 @@ fn about(
     let choice = extra.model.as_ref();
     message::Talk {
         title: title.cloned().unwrap_or_default(),
-        project: project.filter(|name| !name.is_empty()),
+        project,
         place: host.place().unwrap_or_default().to_owned(),
         folder: folder.map(|folder| host.paths.show(folder)),
         is_trusted: extra.trusted,
@@ -1633,7 +1634,10 @@ fn about_new(host: &Host, desk: &Desk, start: &NewStart, now: Instant) -> messag
     let choice = start.model.clone().or_else(|| host.chosen(None));
     let note = start::before_start(host, start).filter(|_| host.can_change());
     message::Talk {
-        title: "New session".into(),
+        title: match start.is_chat {
+            true => "New chat".into(),
+            false => "New session".into(),
+        },
         project: folder.map(|folder| folder.name().to_owned()),
         place: host.place().unwrap_or_default().to_owned(),
         folder: folder.map(|folder| host.paths.show(folder)),

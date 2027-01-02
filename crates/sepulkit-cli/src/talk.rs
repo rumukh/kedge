@@ -411,7 +411,7 @@ impl Chatting {
         let folder = session.working_directories.iter().flatten().next();
         let folder = folder.map(|uri| match session.project {
             Some(_) => format!(" in {}", self.link.path(uri)),
-            None => " without a project".into(),
+            None => " (chat)".into(),
         });
         let device = self.link.there().map(|name| format!(" on {name}"));
         let model = work::current_model(&self.link, Some(&self.talk));
@@ -897,6 +897,13 @@ impl Chatting {
             "delete" => {
                 let this = [talk.session.clone()];
                 let chosen = Chosen::find(link, &this, false).await?;
+                if rest != "yes"
+                    && let Some(files) = chosen.files(link).await?
+                {
+                    let note = format!("{files} `/delete yes` does that.");
+                    self.console.note(&note);
+                    return Ok(Flow::GoOn);
+                }
                 let mut notes = automations::delete_session(link, talk).await?;
                 notes.extend(chosen.about_the_rest());
                 let talk = latest(link).await?;

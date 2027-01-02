@@ -26,7 +26,7 @@ use super::{
     pane::WIDEST,
 };
 use crate::{
-    folder::{Folder, Workplace},
+    folder::{ABOUT_CHATS, Folder, Workplace},
     host::{Host, News},
     key::HostId,
     store,
@@ -101,24 +101,6 @@ const WITHOUT_QUESTIONS: Words = Words {
     no: "Don't trust it",
     about_no: "The agent doesn't follow what the folder says",
 };
-
-const ABOUT_CHATS: &str = "The agent can do the same as anywhere else, but it knows nothing of your projects. What it \
-                           makes is in a folder of its own, and goes together with the chat when you delete it.";
-
-/// Why there can't be a chat without a folder on this device, or not yet.
-pub fn chat_obstacle(host: &Host) -> Option<String> {
-    let place = host.place().unwrap_or("the host");
-    match host.has_chats() {
-        Some(true) => None,
-        Some(false) => Some(format!(
-            "Sepulkit{} is too old for a chat without a folder. Update it first, or choose a folder.",
-            host.on()
-        )),
-        None => Some(format!(
-            "Wait until {place} is there. It knows whether it can do that without a folder."
-        )),
-    }
-}
 
 impl EventEmitter<Event> for Start {}
 
@@ -253,7 +235,7 @@ impl Start {
                     "Choose the folder first in which the agent should work, or \"No folder\".";
                 return Some(text.into());
             }
-            Some(Workplace::Chat) => return chat_obstacle(host),
+            Some(Workplace::Chat) => return host.chat_obstacle(),
             Some(Workplace::Folder(folder)) => folder,
         };
         self.is_open(cx).then(|| match self.is_asking(cx) {
@@ -440,7 +422,6 @@ impl Start {
         let folder = self.folder().filter(|_| self.is_asking(cx));
         let trust = folder.map(|folder| self.trust_question(folder, cx).into_any_element());
         let card = card.children(trust);
-        // What nobody would expect of a folder that they don't see.
         let note = (*place == Workplace::Chat).then(|| {
             div()
                 .pt(cx.space(0.7))

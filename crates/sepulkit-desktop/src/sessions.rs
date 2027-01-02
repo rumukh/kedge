@@ -290,7 +290,8 @@ impl Entry {
 
     fn collect_words(&mut self, place: Option<&str>) {
         let folder = self.folder.as_ref().map(Folder::as_str);
-        let (title, project) = (&self.title, &self.project.name);
+        let (title, project) = (&self.title, self.project.name.as_str());
+        let project = if self.is_chat() { CHATS } else { project };
         let (folder, place) = (folder.unwrap_or_default(), place.unwrap_or_default());
         self.words = format!("{title}\n{project}\n{folder}\n{place}").to_lowercase();
     }

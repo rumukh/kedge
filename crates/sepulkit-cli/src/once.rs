@@ -452,11 +452,13 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             yes,
         } => {
             let chosen = Chosen::find(link, &sessions, recursive).await?;
-            if chosen.has_more_than(&sessions) && !yes {
+            let files = chosen.files(link).await?;
+            if (chosen.has_more_than(&sessions) || files.is_some()) && !yes {
                 let lines = chosen.describe(link);
                 lines.iter().for_each(|it| Script.note(it));
                 // A script doesn't get to see the question.
                 Script.note(&chosen.before_deleting());
+                files.iter().for_each(|it| Script.note(it));
                 if !confirm("Go on? [y/N]").await? {
                     return Err("Nothing has changed. With `--yes`, this doesn't ask.".into());
                 }

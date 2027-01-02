@@ -158,6 +158,12 @@
       }
     },
     {
+      "do": "workIn",
+      "host": "3k9q-example",
+      "folder": "",
+      "session": null
+    },
+    {
       "do": "open",
       "session": {
         "host": "3k9q-example",
@@ -729,6 +735,7 @@
           "name": "Server",
           "address": "server.example:4750",
           "canChange": true,
+          "hasChats": false,
           "connection": "connecting",
           "problem": null,
           "seen": 1798500000000,
@@ -749,6 +756,7 @@
           "name": "Server",
           "address": "server.example:4750",
           "canChange": true,
+          "hasChats": true,
           "connection": "there",
           "problem": null,
           "seen": 1798500000000,
@@ -821,6 +829,7 @@
           "name": "Server",
           "address": "server.example:4750",
           "canChange": true,
+          "hasChats": true,
           "connection": "there",
           "problem": null,
           "seen": 1798500000000,
@@ -851,6 +860,7 @@
           "name": "Server",
           "address": "server.example:4750",
           "canChange": true,
+          "hasChats": false,
           "connection": "away",
           "problem": "Nobody answers.",
           "seen": 1798500000000,
@@ -864,6 +874,7 @@
           "name": "Server",
           "address": "server.example:4750",
           "canChange": true,
+          "hasChats": false,
           "connection": "away",
           "problem": "Nobody answers.",
           "seen": 1798500000000,
@@ -877,6 +888,7 @@
           "name": "Server",
           "address": "server.example:4750",
           "canChange": true,
+          "hasChats": false,
           "connection": "lockedOut",
           "problem": null,
           "seen": 1798500000000,

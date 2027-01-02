@@ -100,7 +100,8 @@ pub enum Order {
         folder: Option<String>,
     },
     /// The agent should work in this folder: in a new session, or in this one from now on. For a new
-    /// one, [`Show::Begun`] says what it's called.
+    /// one, [`Show::Begun`] says what it's called. Here and everywhere else, an empty one means that it's a
+    /// chat, which has none that anybody has chosen.
     WorkIn {
         host: HostId,
         folder: String,
@@ -540,6 +541,8 @@ pub struct Host {
     pub address: Option<String>,
     /// Whether the user may do more there than to watch.
     pub can_change: bool,
+    /// Whether a session can go without a folder there, as far as the phone knows.
+    pub has_chats: bool,
     pub connection: Connection,
     /// Why it isn't there, in a sentence.
     pub problem: Option<String>,

@@ -1842,6 +1842,7 @@ mod tests {
             choices: None,
             allows_all: Some(true),
             last_change: None,
+            has_chats: true,
         };
 
         let sent = serde_json::to_string(&state.changed()).unwrap();

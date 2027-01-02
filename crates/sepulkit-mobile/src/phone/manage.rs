@@ -10,7 +10,7 @@ use sepulkit_desktop::{
     host::Host,
     key::{HostId, SessionKey},
     link::Link,
-    several::{Fate, Question, meant},
+    several::{self, Fate, Question, meant},
 };
 use sepulkit_link::client::Failure;
 
@@ -68,11 +68,28 @@ impl Core {
             return;
         }
         let all = meant(fate, sessions, |id| self.host(id));
+        let files = match fate {
+            Fate::Delete => several::Files::find(&all),
+            Fate::Archive | Fate::TakeBack => Ok(several::Files::default()),
+        };
+        match files {
+            Ok(files) => self.ask_with(fate, sessions, &files),
+            Err(find) => {
+                let sessions = sessions.to_vec();
+                self.spawn(find, move |core, files| {
+                    core.ask_with(fate, &sessions, &files)
+                });
+            }
+        }
+    }
+
+    fn ask_with(&self, fate: Fate, sessions: &[SessionKey], files: &several::Files) {
+        let all = meant(fate, sessions, |id| self.host(id));
         // Somebody else has just deleted them.
         if all.is_empty() {
             return;
         }
-        let question = Question::new(fate, &all, sessions, Timestamp::now());
+        let question = Question::new(fate, &all, sessions, files, Timestamp::now());
         let about = question.all.into_iter().map(|it| About {
             state: it.state.into(),
             title: it.title,

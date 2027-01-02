@@ -537,15 +537,15 @@ pub enum Command {
         #[arg(long, conflicts_with = "folder")]
         chat: bool,
     },
-    /// Delete sessions with everything in them. Those of GitHub Copilot stay where they are, but
-    /// Sepulkit doesn't show them any more.
+    /// Delete sessions with everything in them, and the folders of chats. Those of GitHub Copilot stay where
+    /// they are, but Sepulkit doesn't show them any more.
     #[command(visible_alias = "rm")]
     Delete {
         #[arg(required = true, help = SESSION_HELP)]
         sessions: Vec<String>,
         #[arg(short, long, help = RECURSIVE_HELP)]
         recursive: bool,
-        /// Don't ask before that deletes more than you've named.
+        /// Don't ask before that deletes more than you've named, or files in the folder of a chat.
         #[arg(short, long)]
         yes: bool,
     },

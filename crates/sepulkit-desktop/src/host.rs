@@ -104,6 +104,8 @@ pub struct Host {
     pub about: Option<HostState>,
     /// The folders that the user trusted there the last time, as long as nothing newer is known.
     trusted: Vec<String>,
+    /// The same for whether it had chats.
+    had_chats: bool,
     /// Since when it has been waiting for its agents, to change to another version of Sepulkit.
     pub waiting: Option<Instant>,
     /// How far it is on the way to the latest release.
@@ -189,6 +191,7 @@ impl Host {
             since: Instant::now(),
             about: None,
             trusted: Vec::new(),
+            had_chats: false,
             waiting: None,
             update: Progress::default(),
             models: Vec::new(),
@@ -327,11 +330,13 @@ impl Host {
                 paths,
                 sessions,
                 trusted,
+                has_chats,
             } => {
                 if let Some(paths) = paths {
                     self.set_paths(paths);
                 }
                 self.trusted = trusted;
+                self.had_chats = has_chats;
                 self.sessions.remember(sessions);
                 vec![News::List]
             }
@@ -610,10 +615,25 @@ impl Host {
 
     /// Whether a session can go without a folder there. `None` if nobody knows that yet.
     pub fn has_chats(&self) -> Option<bool> {
-        // On this computer, both are from the same version.
-        let is_certain = self.id.is_here().then_some(true);
+        // On this computer, both are from the same version. And nobody goes back to one without them.
+        let is_certain = (self.id.is_here() || self.had_chats).then_some(true);
         let about = self.about.as_ref();
         about.map(|about| about.has_chats).or(is_certain)
+    }
+
+    /// Why there can't be a chat without a folder there, or not yet.
+    pub fn chat_obstacle(&self) -> Option<String> {
+        let place = self.place().unwrap_or("the host");
+        match self.has_chats() {
+            Some(true) => None,
+            Some(false) => Some(format!(
+                "Sepulkit{} is too old for a chat without a folder. Update it first, or choose a folder.",
+                self.on()
+            )),
+            None => Some(format!(
+                "Wait until {place} is there. It knows whether it can do that without a folder."
+            )),
+        }
     }
 
     /// Whether the user can choose that there. An older host doesn't know it yet.
@@ -993,14 +1013,17 @@ mod tests {
             paths: None,
             sessions: Vec::new(),
             trusted: vec!["/srv/site".into()],
+            has_chats: true,
         });
         assert!(host.trusts(&site));
+        assert_eq!(host.has_chats(), Some(true));
         let about = json!({
             "instance": "018f0000-0000-7000-8000-000000000000", "version": "1", "process": 1,
             "signIn": { "state": "unknown" }, "trustedFolders": [],
         });
         host.take(Update::About(serde_json::from_value(about).unwrap()));
         assert!(!host.trusts(&site), "the user has taken it back there");
+        assert_eq!(host.has_chats(), Some(false), "it says so itself");
     }
 
     #[test]
@@ -1096,6 +1119,7 @@ mod tests {
             paths: None,
             sessions: vec![with("1", json!({ "allowsAll": true }))],
             trusted: Vec::new(),
+            has_chats: false,
         });
         assert_eq!(said(&host), Some(true));
         host.take(change(None));

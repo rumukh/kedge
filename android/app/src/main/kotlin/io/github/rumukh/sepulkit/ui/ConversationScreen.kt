@@ -132,7 +132,7 @@ fun ConversationScreen(
         val models = phone.models[session.host].orEmpty()
         ModelSheet(models, about, conversation::use) { choosesModel = false }
     }
-    if (isChosen) SessionMenu(chosen(session, about), phone, back) { isChosen = false }
+    if (isChosen) SessionMenu(chosen(session, about), phone, back, move = chooseFolder) { isChosen = false }
     BeforeDialog(phone, back)
     conversation.viewed?.let { Viewer(it, phone.pictures) { conversation.viewed = null } }
 }
@@ -235,9 +235,9 @@ private fun NewSession(
         Arrangement.spacedBy(14.dp),
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Picture(Icon.Folder, null, size = 24.dp)
+            Picture(if (about.folder == null) Icon.Chats else Icon.Folder, null, size = 24.dp)
             Column(Modifier.weight(1f)) {
-                Text(about.project.orEmpty(), style = look.line.copy(fontWeight = FontWeight.SemiBold))
+                Text(about.project ?: "No folder", style = look.line.copy(fontWeight = FontWeight.SemiBold))
                 val where = listOfNotNull(about.folder, about.place).joinToString(" · ")
                 Text(where, style = look.small)
             }

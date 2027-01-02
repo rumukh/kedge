@@ -543,6 +543,8 @@ data class Host(
     val version: String?,
     val alerts: Alerts,
     val need: Need? = null,
+    /** Whether a session can go without a folder there. */
+    val hasChats: Boolean = false,
 )
 
 /** What a device needs before agents can work there, or what it's busy with. */

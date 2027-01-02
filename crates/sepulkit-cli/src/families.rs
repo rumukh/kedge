@@ -7,7 +7,8 @@ use std::{
     iter::successors,
 };
 
-use ahp_types::state::SessionSummary;
+use ahp_types::{common::ROOT_RESOURCE_URI, state::SessionSummary};
+use sepulkit_link::extension::{Along, GOES_ALONG, GoesAlong};
 
 use crate::{
     link::{Link, Result, Talk},
@@ -170,6 +171,7 @@ impl Chosen {
         let all = self.rows.len();
         let copies = self.rows.iter().filter(|(_, it)| !work::was_used_here(it));
         let mut text = match copies.count() {
+            0 if all == 1 => "This deletes it for good.".to_owned(),
             0 => format!("This deletes all {all} for good."),
             copies if copies == all => {
                 "They stay in GitHub Copilot, but Sepulkit won't show them any more.".to_owned()
@@ -183,6 +185,21 @@ impl Chosen {
             text.push_str(" What's still at work stops.");
         }
         text
+    }
+
+    /// What goes, too: what's in the folders of chats.
+    pub async fn files(&self, link: &mut Link) -> Result<Option<String>> {
+        let has_folder = |(_, it): &Row| work::extra(it).chat_folder.is_some();
+        if !self.rows.iter().any(has_folder) {
+            return Ok(None);
+        }
+        let sessions = self.rows.iter().map(|(_, it)| it.resource.clone());
+        let params = GoesAlong {
+            channel: ROOT_RESOURCE_URI.into(),
+            sessions: sessions.collect(),
+        };
+        let along = link.request(GOES_ALONG, params).await?;
+        Ok(describe_files(&along, self.rows.len() == 1))
     }
 
     /// What the user should know if these are gone, and what's below them isn't.
@@ -202,6 +219,23 @@ impl Chosen {
         };
         (!ids.is_empty()).then(text)
     }
+}
+
+fn describe_files(along: &Along, is_single: bool) -> Option<String> {
+    /// So that it's still a sentence.
+    const MOST: usize = 5;
+    let mut names: Vec<_> = along.names.iter().take(MOST).cloned().collect();
+    let more = along.count.saturating_sub(names.len());
+    names.extend((more > 0).then(|| format!("{more} more")));
+    let last = names.pop()?;
+    let names = match names.is_empty() {
+        true => last,
+        false => format!("{} and {last}", names.join(", ")),
+    };
+    Some(match is_single {
+        true => format!("What's in its folder goes with it: {names}."),
+        false => format!("What's in the folders of chats goes with them: {names}."),
+    })
 }
 
 #[cfg(test)]
@@ -246,6 +280,23 @@ mod tests {
         // Somebody has deleted that one.
         assert_eq!(arranged("b<a c<b"), "b -c");
         assert_eq!(arranged("a<b x b<a"), "a -b x");
+    }
+
+    #[test]
+    fn the_user_knows_which_files_go_with_a_chat() {
+        let say = |names: &str, count| {
+            let names = names.split_whitespace().map(str::to_owned).collect();
+            let along = Along {
+                names,
+                count,
+                ..Along::default()
+            };
+            describe_files(&along, true).unwrap_or_default()
+        };
+        assert_eq!(say("", 0), "");
+        assert_eq!(say("a", 1), "What's in its folder goes with it: a.");
+        assert!(say("a b c", 3).ends_with(": a, b and c."));
+        assert!(say("a b c d e f", 9).ends_with(": a, b, c, d, e and 4 more."));
     }
 
     #[test]

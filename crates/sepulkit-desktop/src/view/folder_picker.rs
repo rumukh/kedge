@@ -603,7 +603,7 @@ impl FolderPicker {
         };
         let line = match row {
             Row::Chat => {
-                let about = "Only ask something. The agent gets an empty folder for it.";
+                let about = "Only ask something. The agent gets an empty folder.";
                 line_with(Icon::Chats, "No folder", Some(about.to_owned()), cx)
             }
             Row::Recent(folder) => line(folder.name(), Some(self.host(cx).paths.show(folder)), cx),

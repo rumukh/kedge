@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use ahp_types::state::{ModelSelection, SessionModelInfo};
 use sepulkit_desktop::{
     automations::own_choice,
-    folder::{Folder, Paths},
+    folder::{ABOUT_CHATS, Folder, Paths, Workplace},
     host::{self, Host},
     key::{HostId, SessionKey},
     note::Note,
@@ -41,8 +41,9 @@ impl Core {
         let Some(folder) = folder else {
             let recent = host.sessions.folders().into_iter();
             let folders: Vec<_> = recent.map(|folder| show(folder, &paths)).collect();
+            let has_chats = host.has_chats() == Some(true);
             // Where nobody has worked yet, the home folder is a good start.
-            if folders.is_empty() && host.is_connected() {
+            if folders.is_empty() && !has_chats && host.is_connected() {
                 return self.look_into(id, Some("~".into()));
             }
             let folders = Folders::Recent { folders };
@@ -76,14 +77,23 @@ impl Core {
         });
     }
 
-    /// The user has chosen a folder, for a new session or for this one.
+    /// The user has chosen a folder, for a new session or for this one. Or they don't want any.
     pub(super) fn work_in(&mut self, id: HostId, folder: &str, session: Option<SessionKey>) {
         let Some(host) = self.host(&id) else { return };
         let is_new = session.as_ref().is_none_or(|it| self.is_new(it));
+        if folder.is_empty() {
+            let refusal = || host.refusal(Instant::now()).filter(|_| !is_new);
+            let problem = host.only_watched().or_else(refusal);
+            return match problem.or_else(|| host.chat_obstacle()) {
+                Some(text) => self.tell(Show::Problem { text }),
+                None => self.has_found(id, session, Workplace::Chat),
+            };
+        }
         // Somebody has worked in it, so most likely it's still there. The device isn't, but that's no
         // reason to wait before writing the first prompt.
         if is_new && !host.is_connected() && host.only_watched().is_none() {
-            return self.has_found(id, session, Folder::new(folder));
+            let place = Workplace::Folder(Folder::new(folder));
+            return self.has_found(id, session, place);
         }
         if let Some(text) = host.refusal(Instant::now()) {
             return self.tell(Show::Problem { text });
@@ -97,7 +107,7 @@ impl Core {
         self.spawn(find, move |core, found| {
             let found = found.and_then(|uri| paths.folder(&uri).ok_or(NoFolder::Nothing));
             match found {
-                Ok(folder) => core.has_found(id, session, folder),
+                Ok(folder) => core.has_found(id, session, Workplace::Folder(folder)),
                 Err(problem) => {
                     let text = explain(problem, &place);
                     core.tell(Show::Problem { text });
@@ -106,13 +116,16 @@ impl Core {
         });
     }
 
-    fn has_found(&mut self, id: HostId, session: Option<SessionKey>, folder: Folder) {
+    fn has_found(&mut self, id: HostId, session: Option<SessionKey>, place: Workplace) {
         match session {
-            Some(session) if !self.is_new(&session) => self.move_to(&session, &folder),
+            Some(session) if !self.is_new(&session) => self.move_to(&session, &place),
             session => {
                 let session = session.unwrap_or_else(|| SessionKey::fresh(&id));
-                let path = folder.as_str().to_owned();
-                self.start_in(&session, folder);
+                let path = match &place {
+                    Workplace::Folder(folder) => folder.as_str().to_owned(),
+                    Workplace::Chat => String::new(),
+                };
+                self.start_in(&session, place);
                 self.tell(Show::Begun {
                     session,
                     folder: path,
@@ -121,10 +134,17 @@ impl Core {
         }
     }
 
-    /// The agent of a session that's there already works in this folder from now on.
-    fn move_to(&self, session: &SessionKey, folder: &Folder) {
-        let Some((host, uri)) = self.host(&session.host).zip(folder.uri()) else {
+    /// The agent of a session that's there already works here from now on.
+    fn move_to(&self, session: &SessionKey, place: &Workplace) {
+        let Some(host) = self.host(&session.host) else {
             return;
+        };
+        let uri = match place {
+            Workplace::Chat => None,
+            Workplace::Folder(folder) => match folder.uri() {
+                Some(uri) => Some(uri),
+                None => return,
+            },
         };
         let (link, session) = (host.link.clone(), session.session.clone());
         self.try_to(async move { link.move_session(&session, uri).await });
@@ -137,15 +157,14 @@ impl Core {
         desks.any(|desk| desk.session == *session && desk.start.is_some())
     }
 
-    fn start_in(&mut self, session: &SessionKey, folder: Folder) {
+    fn start_in(&mut self, session: &SessionKey, place: Workplace) {
         let desk = self.desk(session);
         // The first prompt is already on its way to the last one.
         if desk.start.is_none() || desk.outbox.is_empty() {
             let old = desk.start.take().unwrap_or_default();
             desk.start = Some(Start {
-                folder: Some(folder),
                 model: old.model,
-                ..Start::default()
+                ..Start::at(place)
             });
             self.start_changed(session);
         }
@@ -165,7 +184,11 @@ impl Core {
         let host = self.host(&session.host);
         let is_there = host.is_none_or(|host| host.sessions.get(&session.session).is_some());
         if !is_there && !self.is_new(session) {
-            self.start_in(session, Folder::new(folder));
+            let place = match folder.is_empty() {
+                true => Workplace::Chat,
+                false => Workplace::Folder(Folder::new(folder)),
+            };
+            self.start_in(session, place);
         }
     }
 
@@ -427,6 +450,14 @@ pub(super) fn price(extra: &SessionExtra) -> Option<String> {
 
 /// What the user has to say before the first prompt of a new session can go out.
 pub(super) fn before_start(host: &Host, start: &Start) -> Option<message::Note> {
+    if start.is_chat {
+        let obstacle = host.chat_obstacle();
+        return Some(message::Note {
+            is_obstacle: obstacle.is_some(),
+            text: obstacle.unwrap_or_else(|| ABOUT_CHATS.to_owned()),
+            way: Way::None,
+        });
+    }
     let folder = start.folder.as_ref()?;
     if start.has_trusted || start.has_declined || host.trusts(folder) {
         return None;

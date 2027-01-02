@@ -184,7 +184,7 @@ pub fn on(link: &Link) -> String {
     name.map(|name| format!(" on {name}")).unwrap_or_default()
 }
 
-fn extra(summary: &SessionSummary) -> SessionExtra {
+pub fn extra(summary: &SessionSummary) -> SessionExtra {
     extension::from_meta(summary.meta.as_ref()).unwrap_or_default()
 }
 

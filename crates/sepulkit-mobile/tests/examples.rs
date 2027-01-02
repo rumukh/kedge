@@ -161,6 +161,11 @@ fn orders() -> Vec<Order> {
             folder: "/srv/site".into(),
             session: Some(session.clone()),
         },
+        Order::WorkIn {
+            host: host(),
+            folder: String::new(),
+            session: None,
+        },
         Order::Open {
             session: session.clone(),
             folder: None,
@@ -526,6 +531,7 @@ fn shows() -> Vec<Show> {
         name: "Server".into(),
         address: some("server.example:4750"),
         can_change: true,
+        has_chats: connection == Connection::There,
         connection,
         problem: (connection == Connection::Away).then(|| "Nobody answers.".into()),
         seen: Some(1_798_500_000_000),

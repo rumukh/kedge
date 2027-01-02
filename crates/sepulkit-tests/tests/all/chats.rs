@@ -77,7 +77,14 @@ fn a_chat_needs_no_folder_and_no_trust() {
     let refused = sepulkit(&rig, &["new", "--id", "one"]);
     assert!(refused.err.contains("it works in"), "{refused:?}");
 
-    fine(&rig, &["delete", "one"]);
+    // Nobody sees that folder, so they have to hear what's in there.
+    let refused = sepulkit(&rig, &["delete", "one"]);
+    let files = "What's in its folder goes with it: poem.txt.";
+    assert!(refused.err.contains(files), "{refused:?}");
+    assert!(folder(&one).exists() && refused.code == 1, "{refused:?}");
+    let refused = talk(&rig, &["open", "one"], &["/delete", "/quit"]);
+    assert!(refused.out.contains(files), "{refused:?}");
+    fine(&rig, &["delete", "--yes", "one"]);
     assert!(!folder(&one).exists() && folder(&two).exists());
 }
 
@@ -113,6 +120,7 @@ fn the_folder_of_a_chat_goes_with_the_last_one_who_needs_it() {
         "Hi",
     ];
     fine(&rig, &daily);
+    // The other one still needs it, so nothing else goes.
     fine(&rig, &["delete", "first"]);
     assert!(place.join("poem.txt").exists());
     fine(&rig, &["delete", "helper"]);
@@ -122,7 +130,7 @@ fn the_folder_of_a_chat_goes_with_the_last_one_who_needs_it() {
     );
     chat(&rig, "last");
     let place = folder(&listed(&rig, "last"));
-    fine(&rig, &["delete", "last"]);
+    fine(&rig, &["delete", "--yes", "last"]);
     assert!(!place.exists());
 }
 
@@ -152,7 +160,7 @@ fn a_chat_becomes_work_on_a_project_and_back() {
     let back = listed(&rig, "idea");
     assert_eq!((back.get("project"), folder(&back)), (None, before.clone()));
     fine(&rig, &["move", "idea", project.to_str().unwrap()]);
-    fine(&rig, &["delete", "idea"]);
+    fine(&rig, &["delete", "--yes", "idea"]);
     assert!(!before.exists() && project.exists());
 
     // For the folder of a project that's gone, a chat is another way out.
@@ -167,7 +175,7 @@ fn a_chat_becomes_work_on_a_project_and_back() {
 fn an_empty_chat_goes_again() {
     let rig = Rig::new();
     let done = talk(&rig, &["chat"], &["/quit"]);
-    assert!(done.err.contains(" without a project"), "{done:?}");
+    assert!(done.out.contains(" (chat), with "), "{done:?}");
     assert_eq!(fine(&rig, &["list"]), "");
     let done = talk(&rig, &["chat"], &["/chat", "Hello", "/quit"]);
     assert_eq!(done.code, 0, "{done:?}");

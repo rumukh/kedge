@@ -624,7 +624,7 @@ async fn a_word_in_a_run_that_could_not_begin_still_counts_when_it_does() {
     say_here(&client, &first, None, None).await;
     let old = find(&client, "build").unwrap().definition.clone();
     let mut new = old.clone();
-    automations::set_folder(&mut new, files::uri(&rig.project()));
+    automations::set_folder(&mut new, Some(files::uri(&rig.project())));
     new.enabled = true;
     let new = automations::difference(&old, new);
     update(&client, "build", new).await.unwrap();
