@@ -80,8 +80,9 @@ export default extension({
       parameters: {
         words: { type: "array", items: { type: "string" } },
         seconds: { type: "number", optional: true },
+        pause: { type: "number", optional: true },
       },
-      async run({ words, seconds }, { session }) {
+      async run({ words, seconds, pause }, { session }) {
         const parrot = await session.start("PROGRAM", ARGUMENTS, {
           OPTIONS
           async begin(parrot) {
@@ -92,7 +93,7 @@ export default extension({
         const heard: string[] = [];
         for (const word of words) {
           await parrot.write(`${word}\n`);
-          await sleep(20);
+          await sleep(pause ?? 20);
           heard.push(await parrot.readLine({ seconds }));
         }
         return `${heard.join(", ")} (${greeted})`;
@@ -269,6 +270,29 @@ async fn a_program_ends_with_the_call_that_was_stopped() {
     }
     running(&world, &session, 0).await;
     assert_eq!(say(&["d"]).await, (true, "1 d (5)".into()));
+}
+
+/// The code of the extension can be the first who hears of that, and then it fails. Nobody should believe that this is
+/// why the call has ended, and the program would still be busy with it.
+// With a single thread, tokio goes on with what it has woken last, and that's the code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_stop_never_looks_like_an_error() {
+    let world = World::new();
+    let session = world.session();
+    give_parrot(&session);
+    world.publish(&source("", "")).await;
+    let cancel = CancellationToken::new();
+    let arguments = json!({ "words": ["quiet"], "pause": 60_000 });
+    let arguments = json!({ "tool": "parrot.say", "arguments": arguments });
+    let context = session.context(None, cancel.clone());
+    let calling = session.ext.run(arguments, context);
+    let stop = async {
+        says(&world, &session, "I won't say that").await;
+        tokio::spawn(async move { cancel.cancel() }).await.unwrap();
+    };
+    let (outcome, ()) = tokio::join!(calling, stop);
+    assert!(text(&outcome).contains("It was stopped"), "{outcome:?}");
+    running(&world, &session, 0).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
