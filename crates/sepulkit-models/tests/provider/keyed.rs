@@ -8,7 +8,7 @@ use tempfile::TempDir;
 
 use super::{
     replies::native,
-    requests::{blobs, with_results},
+    requests::{blobs, reply_of, with_results},
     server::*,
     *,
 };
@@ -492,8 +492,9 @@ async fn a_key_that_is_refused_has_nothing_to_do_with_github() {
         Answer::new(401, "application/json", problem.to_string())
     };
     // Somebody has removed the key at Anthropic.
-    let keys = Keys::new([claudes(), list([]), refused()]).await;
+    let keys = Keys::new([claudes(), list([]), refused(), refused()]).await;
     let provider = keys.provider(&ANTHROPIC);
+    assert_eq!(provider.models().await.unwrap().len(), 3);
     let reason = ask(&provider, hello_to("anthropic/claude-opus-5.6"))
         .await
         .unwrap_err();
@@ -507,6 +508,9 @@ async fn a_key_that_is_refused_has_nothing_to_do_with_github() {
         3,
         "nobody tries the same key twice"
     );
+    // From now on, the list says it, too.
+    let reason = provider.models().await.unwrap_err();
+    assert_eq!(reason.kind, ModelErrorKind::SignInNeeded);
 
     // It has never been right.
     let keys = Keys::new([refused()]).await;
@@ -545,11 +549,14 @@ async fn prices_are_kept_for_the_time_when_nobody_answers() {
         claudes(),
         broken(),
         usage(),
+        // The list is still good, so nobody asks for it again.
+        usage(),
+        // The next process.
         claudes(),
         list([cheaper(), haiku()]),
         usage(),
-        // Another process, a moment later. It asks again because of a model that isn't on the list, but only once an
-        // hour.
+        // And one more, a moment later. It would only ask because of a model that isn't on the list, but not more than
+        // once an hour.
         claudes(),
         usage(),
     ])
@@ -562,10 +569,92 @@ async fn prices_are_kept_for_the_time_when_nobody_answers() {
     };
     let provider = keys.provider(&ANTHROPIC);
     assert_eq!(cost_of(&provider).await, Some((0.004, true)));
-    assert_eq!(cost_of(&provider).await, Some((0.001, true)));
-    let other = keys.provider(&ANTHROPIC);
-    assert_eq!(cost_of(&other).await, Some((0.001, true)));
-    assert_eq!(keys.server.requests().len(), 8);
+    assert_eq!(cost_of(&provider).await, Some((0.004, true)));
+    for _ in 0..2 {
+        let other = keys.provider(&ANTHROPIC);
+        assert_eq!(cost_of(&other).await, Some((0.001, true)));
+    }
+    assert_eq!(keys.server.requests().len(), 9);
+}
+
+/// An agent can ask hundreds of questions in a row, and a list can have a megabyte.
+#[tokio::test]
+async fn a_list_is_good_for_some_minutes() {
+    let keys = Keys::new([list([gpt()])]).await;
+    let provider = keys.provider(&OPENROUTER);
+    for _ in 0..3 {
+        assert_eq!(provider.models().await.unwrap().len(), 1);
+    }
+    assert_eq!(keys.server.requests().len(), 1);
+}
+
+/// If a server doesn't know one of the newer things, that shouldn't be the end of a conversation. And if something else
+/// is wrong, the user has to hear that.
+#[tokio::test]
+async fn what_a_server_does_not_know_is_left_out() {
+    let refused = |message: &str| {
+        let error = json!({ "type": "invalid_request_error", "message": message });
+        let problem = json!({ "type": "error", "error": error });
+        Answer::new(400, "application/json", problem.to_string())
+    };
+    let done = || hi_from_claude(json!({ "output_tokens": 1 }));
+    // What each request has: another effort in the middle, and what should become of thoughts.
+    let has = |request: &Request| {
+        let body = request.json();
+        let messages = body["messages"].as_array().unwrap();
+        (
+            messages.iter().any(|it| it["role"] == "system"),
+            body["thinking"]["block_binding"].is_object(),
+        )
+    };
+    let (all, no_effort, no_binding) = ((true, true), (false, true), (true, false));
+    let nothing = (false, false);
+    for (answers, expected, problem) in [
+        (vec![done()], vec![all], None),
+        (
+            vec![refused("system messages aren't allowed here"), done()],
+            vec![all, no_effort],
+            None,
+        ),
+        (
+            vec![refused("thinking.block_binding: Extra inputs"), done()],
+            vec![all, no_binding],
+            None,
+        ),
+        (
+            vec![refused("the image is broken"), refused("2"), refused("3")],
+            vec![all, no_effort, nothing],
+            Some("Anthropic refused the request: the image is broken"),
+        ),
+    ] {
+        let server = Server::start(answers).await;
+        let access = TestAccess {
+            origin: Some("anthropic"),
+            company: Some(&ANTHROPIC),
+            ..TestAccess::new(&server.url)
+        };
+        let model = access.id(Api::Messages);
+        let asked = |from, effort: &str| Asked {
+            from,
+            model: model.clone(),
+            effort: Some(effort.into()),
+        };
+        let history = vec![
+            says(Author::User, "Hello"),
+            reply_of(&model, vec![AssistantPart::Text("Hi".into())]),
+            says(Author::User, "Go on"),
+        ];
+        let request = ModelRequest {
+            effort: Some("high".into()),
+            asked: vec![asked(0, "low"), asked(2, "high")],
+            ..to(&model, history)
+        };
+        let reply = ask(&Provider::new(access, blobs()).unwrap(), request).await;
+        let said = reply.err().map(|reason| reason.message);
+        assert_eq!(said.as_deref(), problem);
+        let requests = server.requests();
+        assert_eq!(requests.iter().map(has).collect::<Vec<_>>(), expected);
+    }
 }
 
 #[tokio::test]

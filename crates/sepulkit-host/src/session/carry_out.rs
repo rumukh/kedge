@@ -318,7 +318,8 @@ impl Open {
             self.need_model()?;
         }
         let blobs = self.host.store.blobs();
-        let mut prompt = prompts::read(name, message, delivery, model, &*blobs)?;
+        let message = prompts::without_keys(message, &self.host.hidden);
+        let mut prompt = prompts::read(name, &message, delivery, model, &*blobs)?;
         // Earlier versions haven't told the model. If one of them has accepted this, it's still the same prompt.
         if prompt.from_agent && !self.agent.agent().knows(prompt.id, &prompt.message) {
             prompts::say_who(&mut prompt, self.marks.started_by.is_some());

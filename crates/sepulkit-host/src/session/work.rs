@@ -208,13 +208,13 @@ pub fn consult(
     cancel: CancellationToken,
     reports: Inbox,
 ) -> Asking {
-    let all = host.extensions.all.clone();
+    let (all, hidden) = (host.extensions.all.clone(), host.hidden.clone());
     let task = host.work.spawn(async move {
         // They stop when nobody waits for them any more.
         let _stop = cancel.clone().drop_guard();
         let asked = desk::consult(&all, &moment, &place, &cancel);
         let asked = AssertUnwindSafe(asked).catch_unwind();
-        let (notes, news) = match cancel.run_until_cancelled(asked).await {
+        let (mut notes, news) = match cancel.run_until_cancelled(asked).await {
             None => return,
             Some(Ok(said)) => said,
             // The agent goes on without them.
@@ -223,6 +223,10 @@ pub fn consult(
                 (Vec::new(), None)
             }
         };
+        // They can read files of the project, too.
+        for (_, note) in &mut notes {
+            hidden.hide_in_parts(&mut note.parts);
+        }
         reports.send(Job::Advised {
             request,
             notes,

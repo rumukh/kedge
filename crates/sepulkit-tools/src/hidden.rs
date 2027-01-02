@@ -69,6 +69,10 @@ impl Hidden {
         *all = known.chain([new]).collect();
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.all().is_empty()
+    }
+
     fn all(&self) -> Arc<[Secret]> {
         let all = self.0.read().unwrap_or_else(PoisonError::into_inner);
         all.clone()
@@ -96,15 +100,19 @@ impl Hidden {
         }
     }
 
-    /// The same for all that a tool returns.
-    pub fn hide_in_outcome(&self, outcome: &mut ToolOutcome) {
-        for part in &mut outcome.parts {
+    pub fn hide_in_parts(&self, parts: &mut [Part]) {
+        for part in parts {
             if let Part::Text(text) = part
                 && let Cow::Owned(hidden) = self.hide(text)
             {
                 *text = hidden;
             }
         }
+    }
+
+    /// The same for all that a tool returns.
+    pub fn hide_in_outcome(&self, outcome: &mut ToolOutcome) {
+        self.hide_in_parts(&mut outcome.parts);
         self.hide_in(&mut outcome.details);
         outcome.state.iter_mut().for_each(|it| self.hide_in(it));
     }

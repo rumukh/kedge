@@ -3,6 +3,8 @@
 //! The model gets the text and what the attachments say. Everything else that a client has sent
 //! with a prompt is kept in [`Prompt::extra`], so that all clients see it exactly as it was.
 
+use std::borrow::Cow;
+
 use ahp_types::{
     common::Uri,
     state::{
@@ -22,7 +24,7 @@ use sepulkit_link::{
     extension::{self, LARGEST_ATTACHMENT, MessageExtra, Timing},
     files,
 };
-use sepulkit_tools::media;
+use sepulkit_tools::{Hidden, media};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -242,6 +244,35 @@ pub fn work_of(message: &Message) -> Option<PromptId> {
     let sender: MessageExtra = extension::from_meta(message.meta.as_ref())?;
     let is_agent = message.origin.kind == MessageKind::Agent;
     sender.work.filter(|_| is_agent).map(PromptId)
+}
+
+/// What the message of an agent says, without any key of the user. An agent attaches a file or sends on what a command
+/// has printed without looking at all of it, and both may be for a model of another company. What the user says
+/// themselves stays as it is.
+pub fn without_keys<'a>(message: &'a Message, hidden: &Hidden) -> Cow<'a, Message> {
+    if message.origin.kind == MessageKind::User || hidden.is_empty() {
+        return Cow::Borrowed(message);
+    }
+    let mut message = message.clone();
+    message.text = hidden.hide(&message.text).into_owned();
+    for attachment in message.attachments.iter_mut().flatten() {
+        match attachment {
+            MessageAttachment::EmbeddedResource(file) => {
+                let bytes = BASE64_STANDARD.decode(&file.data).unwrap_or_default();
+                if let Ok(text) = str::from_utf8(&bytes)
+                    && let Cow::Owned(text) = hidden.hide(text)
+                {
+                    file.data = BASE64_STANDARD.encode(text);
+                }
+            }
+            MessageAttachment::Simple(simple) => {
+                let text = simple.model_representation.iter_mut();
+                text.for_each(|text| *text = hidden.hide(text).into_owned());
+            }
+            _ => {}
+        }
+    }
+    Cow::Owned(message)
 }
 
 /// Turns the message of a client into a prompt. `model` is the one that the client has chosen for

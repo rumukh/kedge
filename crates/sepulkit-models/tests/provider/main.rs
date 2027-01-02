@@ -146,7 +146,7 @@ impl Access for TestAccess {
                 can_change_effort: !self.is_old,
                 has_cache_options: api == Api::Responses && !self.is_old,
                 keeps_thoughts: !self.is_old,
-                input_price: None,
+                input_price: self.has_prices.then_some(credits(10)),
                 output_price: self.has_prices.then_some(credits(50)),
                 short_cache_price: self.has_prices.then_some(credits(12)),
             })

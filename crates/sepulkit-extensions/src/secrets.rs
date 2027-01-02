@@ -55,8 +55,17 @@ impl Secret {
 }
 
 fn read(file: &Path) -> io::Result<Saved> {
+    // Somebody may have written a key in there by hand, so nothing repeats what's wrong with it.
+    let damaged = |problem: serde_json::Error| {
+        io::Error::other(format!(
+            "{} is damaged in line {}, column {}",
+            file.display(),
+            problem.line(),
+            problem.column()
+        ))
+    };
     match fs::read(file) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(damaged),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Saved::default()),
         Err(error) => Err(error),
     }
@@ -92,11 +101,18 @@ impl Secrets {
     }
 
     /// Everything that the user has entered, for somebody who has to recognise it. Another process may be using the
-    /// files at the same time.
+    /// files at the same time. If one of them can't be read any more, the others are still there.
     pub fn all_in(folder: &Path, [file, _]: [&str; 2]) -> io::Result<Vec<String>> {
         let saved = read(&folder.join(file))?;
-        let all = saved.values().flat_map(BTreeMap::values);
-        all.map(Secret::unlock).collect()
+        let all = saved.iter().flat_map(|(of, all)| {
+            all.values().filter_map(move |secret| {
+                let complain = |problem: &_| {
+                    tracing::warn!(of, %problem, "can't read something that the user has entered");
+                };
+                secret.unlock().inspect_err(complain).ok()
+            })
+        });
+        Ok(all.collect())
     }
 
     fn read(&self) -> io::Result<Saved> {
@@ -240,6 +256,27 @@ mod tests {
         assert_eq!(get("a", &key), None);
         secrets.remove("a").unwrap();
         assert_eq!(get("a", &other), None);
+
+        // One of them is broken, for example because the folder is from another computer. The others still count.
+        set(&key, Some("a synthetic value"));
+        set(&other, Some("another one"));
+        let mut saved = secrets.read().unwrap();
+        let broken = saved.get_mut("a").unwrap().get_mut("OTHER").unwrap();
+        broken.value = "?".into();
+        secrets.write(&saved).unwrap();
+        assert!(secrets.get("a", &other).is_err());
+        let all = Secrets::all_in(folder.path(), FILES).unwrap();
+        assert_eq!(all, ["a synthetic value"]);
+
+        // Somebody has changed the file by hand, and what they've done wrong can be the key itself.
+        let by_hand = r#"{"a": {"KEY": "a synthetic value"}}"#;
+        fs::write(&file, by_hand).unwrap();
+        let problem = Secrets::all_in(folder.path(), FILES).unwrap_err();
+        let problem = problem.to_string();
+        assert!(
+            problem.contains("is damaged in line 1") && !problem.contains("synthetic"),
+            "{problem}"
+        );
 
         // Nothing stays behind if it can't be saved, or after a crash.
         fs::remove_file(&file).unwrap();

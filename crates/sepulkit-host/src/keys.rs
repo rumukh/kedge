@@ -74,6 +74,8 @@ fn hide(hidden: &Hidden, key: &str) {
     hidden.add(key);
     // Without the encryption of Windows, that's how it's in the file.
     hidden.add(&BASE64_STANDARD.encode(key));
+    // Some programs on Windows write two bytes for each letter.
+    hidden.add(&key.chars().flat_map(|it| [it, '\0']).collect::<String>());
 }
 
 /// The same for all keys that the user has entered by now, also those that only a newer version can use. Another host
@@ -108,10 +110,14 @@ impl Keys {
 }
 
 /// Opens one that the user has added before. If that doesn't work, it's there all the same and says why.
-pub fn open(offers: &[Offer], keys: &Keys, id: &str) -> Option<Source> {
+pub fn open(offers: &[Offer], keys: &Keys, hidden: &Hidden, id: &str) -> Option<Source> {
     let offer = offers.iter().find(|offer| offer.id == id)?;
     let models = match keys.get(offer) {
-        Ok(Some(key)) => (offer.open)(&key),
+        Ok(Some(key)) => {
+            // When the host began, somebody may just have had the file.
+            hide(hidden, &key);
+            (offer.open)(&key)
+        }
         Ok(None) => Err("its key is gone".into()),
         Err(error) => Err(format!("its key can't be read: {error}")),
     };

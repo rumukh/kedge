@@ -42,6 +42,9 @@ use crate::{
 /// How long a list may take. OpenRouter's has a megabyte.
 const PATIENCE: Duration = Duration::from_secs(60);
 
+/// A script of an agent can ask hundreds of questions in a row, and each of them wants to know the models.
+const OLD: Duration = Duration::from_secs(600);
+
 /// How these servers see who asks.
 const US: &str = concat!("Sepulkit/", env!("CARGO_PKG_VERSION"));
 
@@ -64,8 +67,8 @@ pub struct Keyed {
     client: Client,
     prices: PriceList,
     known: RwLock<Vec<Arc<Model>>>,
-    /// Whoever asks for the list holds this.
-    busy: Mutex<()>,
+    /// When the company has sent it. `None` if that's too old by now. Whoever asks for the list holds this.
+    since: Mutex<Option<Instant>>,
 }
 
 /// Where a list comes from, beside the company itself.
@@ -92,7 +95,7 @@ impl Keyed {
             key,
             client,
             known: RwLock::default(),
-            busy: Mutex::default(),
+            since: Mutex::default(),
         })
     }
 
@@ -101,7 +104,7 @@ impl Keyed {
         known.iter().find(|model| model.info.id == id).cloned()
     }
 
-    async fn refresh(&self) -> Result<Vec<Arc<Model>>, ModelError> {
+    async fn refresh(&self) -> Result<(), ModelError> {
         let offers = match self.company.sends_on {
             true => openrouter::offers(self).await,
             false => anthropic::offers(self).await,
@@ -114,9 +117,8 @@ impl Keyed {
             let message = format!("{} has no models for this key.", self.company.name);
             return Err(error(ModelErrorKind::NotAllowed, message));
         }
-        let mut known = self.known.write().unwrap_or_else(PoisonError::into_inner);
-        known.clone_from(&models);
-        Ok(models)
+        *self.known.write().unwrap_or_else(PoisonError::into_inner) = models;
+        Ok(())
     }
 
     /// A list of the company, for the user.
@@ -188,18 +190,25 @@ fn bearer(key: &Key) -> Result<HeaderValue, ModelError> {
 #[async_trait]
 impl Access for Keyed {
     async fn models(&self) -> Result<Vec<Arc<Model>>, ModelError> {
-        let _busy = self.busy.lock().await;
-        self.refresh().await
+        let mut since = self.since.lock().await;
+        if since.is_none_or(|since| since.elapsed() > OLD) {
+            *since = None;
+            self.refresh().await?;
+            *since = Some(Instant::now());
+        }
+        let known = self.known.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(known.clone())
     }
 
     async fn model(&self, id: &str) -> Result<Arc<Model>, ModelError> {
         if let Some(model) = self.find(id) {
             return Ok(model);
         }
-        let _busy = self.busy.lock().await;
+        let mut since = self.since.lock().await;
         // Somebody else may have been faster.
         if self.find(id).is_none() {
             self.refresh().await?;
+            *since = Some(Instant::now());
         }
         self.find(id).ok_or_else(|| {
             let message = format!("{} has no model {id} for this key.", self.company.name);
@@ -207,8 +216,9 @@ impl Access for Keyed {
         })
     }
 
-    /// There's only this one key.
+    /// There's only this one key. Whoever wants the list next should hear the same.
     async fn renew(&self, _: &Arc<Model>) -> Result<Arc<Model>, ModelError> {
+        *self.since.lock().await = None;
         Err(self.refused())
     }
 }
@@ -276,7 +286,9 @@ impl Offer {
         let Listed { prices, step } = self.listed;
         let of_token = |price: Option<f64>| price.map(Cost::dollars);
         let cache_prices = prices.of_cache(|price| Some(Cost::dollars(price)));
-        let forgets = !self.efforts.is_empty() && !can_change_effort(family);
+        // At Copilot, nobody has tried it with that one.
+        let can_change_effort = can_change_effort(family) || family == "claude-opus-5";
+        let forgets = !self.efforts.is_empty() && !can_change_effort;
         let has_cache_options = has_cache_options(family);
         let cache_minutes = match api {
             Api::Messages => Some(60),
@@ -299,7 +311,7 @@ impl Offer {
                 false => "system",
             },
             adaptive_thinking: self.adaptive_thinking,
-            can_change_effort: can_change_effort(family),
+            can_change_effort,
             has_cache_options,
             keeps_thoughts: keeps_thoughts(family),
             input_price: of_token(prices.input),

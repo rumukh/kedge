@@ -70,7 +70,7 @@ impl Complaint {
         // And these say which limit it was.
         let limits = [&metadata["limit_source"], &metadata["reason"]];
         let message = [details, &details["message"], &json["message"]];
-        let status = details["code"].as_u64();
+        let status = details["code"].as_u64().filter(|_| company.is_some());
         let status = status.and_then(|status| u16::try_from(status).ok());
         Self {
             company,
@@ -89,6 +89,7 @@ impl Complaint {
                 .to_owned(),
         }
     }
+
     fn is_named(&self, parts: &[&str]) -> bool {
         self.names
             .iter()
@@ -206,7 +207,11 @@ impl Complaint {
             "internal_error",
         ];
         const NOT_ALLOWED: [&str; 2] = ["policy", "permission"];
-        const REFUSED: [&str; 5] = ["invalid", "not_found", "refusal", "unprocessable", "image"];
+        const REFUSED: [&str; 2] = ["invalid", "not_found"];
+        // OpenRouter's.
+        const ALSO_REFUSED: [&str; 3] = ["refusal", "unprocessable", "image"];
+        let is_refused =
+            || self.is_named(&REFUSED) || self.company.is_some() && self.is_named(&ALSO_REFUSED);
         if self.is_about_waiting() {
             ModelErrorKind::RateLimited
         } else if self.is_about_quota() || self.is_about_privacy() || self.is_named(&NOT_ALLOWED) {
@@ -228,7 +233,7 @@ impl Complaint {
                 Some(404) => ModelErrorKind::NoModel,
                 Some(408 | 500..) => ModelErrorKind::Unavailable,
                 Some(_) => ModelErrorKind::Rejected,
-                None if self.is_named(&REFUSED) => ModelErrorKind::Rejected,
+                None if is_refused() => ModelErrorKind::Rejected,
                 // The server had accepted the request, so it's probably the server's problem.
                 None => ModelErrorKind::Unavailable,
             }

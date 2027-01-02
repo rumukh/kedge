@@ -362,6 +362,7 @@ impl Sent {
             files: &Files::default(),
             strict: false,
             plain: false,
+            cant_drop: false,
         });
         let body: Value = serde_json::from_slice(&prepared.unwrap().body).unwrap();
         let mut sent = Self {

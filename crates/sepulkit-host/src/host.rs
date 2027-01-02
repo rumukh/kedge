@@ -181,7 +181,7 @@ impl Host {
         let sources = Sources::new(parts.models, parts.sources);
         let keys = Keys::new(folder);
         for added in remembered.get().added_sources {
-            match keys::open(&parts.offers, &keys, &added.id) {
+            match keys::open(&parts.offers, &keys, &hidden, &added.id) {
                 Some(source) => drop(sources.put(source)),
                 // A newer version knows it.
                 None => tracing::warn!(source = added.id, "this version doesn't know this source"),

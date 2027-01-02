@@ -136,6 +136,7 @@ fn send(api: Api, company: Option<&'static Company>, seed: u64) -> Prepared {
         files: &files,
         strict,
         plain,
+        cant_drop: plain,
     };
     prepare(&input).unwrap_or_else(|reason| panic!("{api:?}, conversation {seed}: {reason}"))
 }

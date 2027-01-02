@@ -113,6 +113,10 @@ impl Entry {
     }
 
     pub fn default_effort(&self) -> Option<String> {
+        if self.name() == "claude-opus-5.5" {
+            // The list says `high`, but both companies' documentation says this.
+            return Some("medium".into());
+        }
         let effort = self.reasoning.as_ref()?.get("default_effort")?;
         effort.as_str().map(str::to_owned)
     }

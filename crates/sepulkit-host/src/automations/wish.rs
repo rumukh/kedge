@@ -16,7 +16,7 @@ use ahp_types::{
     commands::{RunAutomationParams, RunAutomationResult},
     common::Uri,
     errors::ahp_error_codes::NOT_FOUND,
-    state::{AutomationDefinition, AutomationDefinitionPatch},
+    state::{AutomationDefinition, AutomationDefinitionPatch, Message},
 };
 use sepulkit_contain::be_silent_if_ending;
 use sepulkit_core::id::{ExecutionId, GrantId, PromptId};
@@ -224,7 +224,7 @@ impl Who {
     ) -> Result<ChangedAutomation, Fault> {
         let id = automation_id(&new.resource)?;
         let mut definition = new.definition.clone();
-        definition.message = message(&definition.message.text);
+        definition.message = self.message(host, &definition.message.text);
         self.add_zone(&mut definition);
         name_session(host, &mut definition).await?;
         let plan = Plan::read(&definition).map_err(Fault::invalid)?;
@@ -286,6 +286,9 @@ impl Who {
             let base = known.definition.clone();
             let mut definition = base.clone();
             apply(&mut definition, &update.changes);
+            if let Some(new) = &update.changes.message {
+                definition.message = self.message(host, &new.text);
+            }
             self.add_zone(&mut definition);
             if self.payer(&definition).is_some() {
                 // Its times may be from anywhere, but its limit still goes by the same day.
@@ -390,6 +393,15 @@ impl Who {
     fn payer(&self, definition: &AutomationDefinition) -> Option<PromptId> {
         let is_asked = self.about.as_ref().is_some_and(|it| !it.allows_all);
         self.work.filter(|_| !is_asked || !repeats(definition))
+    }
+
+    /// What each run gets. If an agent has sent on a whole file, a key may be in there, see
+    /// [`without_keys`](crate::prompts::without_keys).
+    fn message(&self, host: &Host, text: &str) -> Message {
+        match self.about {
+            Some(_) => message(&host.hidden.hide(text)),
+            None => message(text),
+        }
     }
 
     /// A day of the limit goes by the clock of whoever has set it up.

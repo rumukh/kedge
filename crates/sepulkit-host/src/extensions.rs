@@ -197,7 +197,7 @@ impl sepulkit_extensions::Host for Outlet {
     ) -> BoxFuture<'static, Result<(), String>> {
         let (answer, sent) = oneshot::channel();
         if let Some(host) = self.host() {
-            let prompt = prompts::from_extension(extension, &text);
+            let prompt = prompts::from_extension(extension, &host.hidden.hide(&text));
             let answer = Answer::Extension(answer);
             let job = Job::Prompt { prompt, answer }.by(by);
             host.sessions.send(&host, session, job);

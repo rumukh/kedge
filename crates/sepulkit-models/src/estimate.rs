@@ -14,21 +14,22 @@ use crate::access::Model;
 /// `told` is what's known: how much the model has written, and with some servers how large the request
 /// was. With `short_cache`, the server only has to keep that for a short time.
 pub(crate) fn complete(told: Usage, expected: Expected, model: &Model, short_cache: bool) -> Usage {
-    let usage = match told.input {
-        0 => Usage {
+    // OpenRouter doesn't know either how much of it was in the cache, and then it takes the normal price for all.
+    let (is_unknown, is_dear) = (told.input == 0, model.is_sent_on());
+    let usage = match is_unknown {
+        true => Usage {
             input: expected.input,
-            cache_read: expected.cached,
+            cache_read: if is_dear { 0 } else { expected.cached },
             ..told
         },
-        _ => told,
+        false => told,
+    };
+    let written = match is_unknown && is_dear {
+        true => 0,
+        false => usage.input.saturating_sub(usage.cache_read),
     };
     Usage {
-        cost: cost(
-            &usage,
-            model,
-            short_cache,
-            usage.input.saturating_sub(usage.cache_read),
-        ),
+        cost: cost(&usage, model, short_cache, written),
         ..usage
     }
 }

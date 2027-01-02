@@ -89,6 +89,8 @@ pub(crate) struct Input<'a> {
     /// Leave out everything that only newer models know: that the effort changes within the
     /// conversation, and how to use the cache.
     pub plain: bool,
+    /// The server doesn't know what [`Self::drops_thoughts`] is about.
+    pub cant_drop: bool,
 }
 
 /// Whether the model gets recordings as they are. Only one of the APIs has a word for them.
@@ -110,7 +112,8 @@ impl Input<'_> {
     /// Whether the server should leave out thoughts that it can't check any more, instead of refusing all of it.
     /// There shouldn't be any, because those from before this stretch [aren't sent](history::entries).
     fn drops_thoughts(&self) -> bool {
-        self.model.binds_thoughts() && self.model.adaptive_thinking && !self.strict && !self.plain
+        let can_have_some = self.model.binds_thoughts() && self.model.adaptive_thinking;
+        can_have_some && !self.strict && !self.cant_drop
     }
 
     /// Everybody who has a model keeps a cache of their own. With this, all requests of a conversation go to the
@@ -147,8 +150,8 @@ pub(crate) struct Prepared {
     pub drops_thoughts: bool,
     /// Whether it says somewhere in the conversation that the effort has changed.
     pub changes_effort: bool,
-    /// Whether every model knows everything that's in it.
-    pub plain: bool,
+    /// Whether there's something in it that only newer models know, see [`Input::plain`].
+    pub has_news: bool,
     /// See [`ModelRequest::short_cache`].
     pub short_cache: bool,
 }
@@ -190,7 +193,7 @@ pub(crate) fn prepare(input: &Input) -> Result<Prepared, ModelError> {
         strict: input.strict,
         drops_thoughts: input.drops_thoughts(),
         changes_effort,
-        plain: !changes_effort && !input.has_cache_options() && !input.drops_thoughts(),
+        has_news: changes_effort || input.has_cache_options(),
         short_cache: input.request.short_cache,
     })
 }

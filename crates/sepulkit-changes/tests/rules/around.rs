@@ -10,13 +10,14 @@ use std::{
 
 use sepulkit_changes::{
     git::{Checkout, Problem, Stop},
-    log::{Begun, Entry, Log},
+    log::{Begun, Entry, Log, Place},
     look::{Observer, Project},
     rules::{Blind, Edit, Evidence, Gap, Who},
     span::Span,
     state::File,
 };
 use sepulkit_core::{id::PromptId, time::Timestamp};
+use sepulkit_tools::Hidden;
 use tempfile::TempDir;
 
 use crate::{
@@ -37,13 +38,20 @@ fn begun(at: u64) -> Begun {
     }
 }
 
+/// The log in this folder.
+fn place(folder: &TempDir) -> Place {
+    Place {
+        path: folder.path().join("log"),
+        hidden: Hidden::default(),
+    }
+}
+
 /// What's in a log after some steps with changes in them.
-fn some_log(folder: &TempDir) -> Vec<u8> {
-    let path = folder.path().join("log");
+fn some_log(place: &Place) -> Vec<u8> {
     let mut world = Fake::new(false);
     world.write("a.txt", "one\n");
     world.git(Git::Commit);
-    let mut span = Span::new(begun(1), Observer::default(), Vec::new(), Some(&path));
+    let mut span = Span::new(begun(1), Observer::default(), Vec::new(), Some(place));
     for text in ["one\n", "one\ntwo\n", "one\ntwo\nüben\n", ""] {
         world.wait(30);
         world.write("a.txt", text);
@@ -62,12 +70,12 @@ fn some_log(folder: &TempDir) -> Vec<u8> {
         span.edits("1", vec![edit]);
     }
     drop(span);
-    fs::read(path).unwrap()
+    fs::read(&place.path).unwrap()
 }
 
 /// What the entries say, without the times at which somebody has opened it.
-fn read(path: &std::path::Path) -> Option<Vec<String>> {
-    let (_, entries, _) = Log::open(path).ok()?;
+fn read(place: &Place) -> Option<Vec<String>> {
+    let (_, entries, _) = Log::open(place).ok()?;
     let said = entries
         .iter()
         .filter(|it| !matches!(it, Entry::Opened { .. }));
@@ -77,23 +85,24 @@ fn read(path: &std::path::Path) -> Option<Vec<String>> {
 #[test]
 fn what_came_before_a_damaged_end_still_counts() {
     let folder = TempDir::new().unwrap();
-    let whole = some_log(&folder);
-    let path = folder.path().join("log");
-    fs::write(&path, &whole).unwrap();
-    let all = read(&path).unwrap();
+    let log = place(&folder);
+    let whole = some_log(&log);
+    let path = &log.path;
+    fs::write(path, &whole).unwrap();
+    let all = read(&log).unwrap();
     assert!(all.len() > 8, "{}", all.len());
 
     for end in (0..whole.len()).step_by(13) {
-        fs::write(&path, &whole[..end]).unwrap();
-        let some = read(&path).unwrap();
+        fs::write(path, &whole[..end]).unwrap();
+        let some = read(&log).unwrap();
         assert_eq!(some, all[..some.len()], "{end}");
         // Nothing may come after half an entry, and after that, it goes on as usual.
-        Log::open(&path)
+        Log::open(&log)
             .unwrap()
             .0
             .write(&Entry::ClockWasSetBack)
             .unwrap();
-        let more = read(&path).unwrap();
+        let more = read(&log).unwrap();
         assert_eq!(more.len(), some.len() + 1, "{end}");
         assert_eq!(more[some.len()], "ClockWasSetBack");
     }
@@ -102,24 +111,47 @@ fn what_came_before_a_damaged_end_still_counts() {
     for start in (whole.len() / 2..whole.len()).step_by(29) {
         let mut damaged = whole.clone();
         damaged[start..].fill(0);
-        fs::write(&path, &damaged).unwrap();
-        let some = read(&path).unwrap();
+        fs::write(path, &damaged).unwrap();
+        let some = read(&log).unwrap();
         assert_eq!(some, all[..some.len()], "{start}");
+    }
+}
+
+/// Something may go on for hours before the log goes away, or Sepulkit has crashed.
+#[test]
+fn a_key_never_gets_in_there() {
+    let folder = TempDir::new().unwrap();
+    let log = place(&folder);
+    // One of the files has a part of it, as long as it has three lines.
+    log.hidden.add("new one\ntwo\nüben\nand more");
+    let said = |log: &Place| {
+        let text = String::from_utf8(some_log(log)).unwrap();
+        (text, read(log).unwrap().len())
+    };
+    let ((without, some), (all, every)) = (said(&log), said(&place(&folder)));
+    assert_eq!(some, every, "everything else is there");
+    for (text, before, now) in [
+        ("new one\ntwo\nüben\n", 1, 0),
+        ("new one\ntwo\n", 2, 1),
+        ("mine one\ntwo\nüben\n", 1, 1),
+    ] {
+        let count = |log: &str| log.matches(text).count();
+        assert_eq!((count(&all), count(&without)), (before, now), "{text}");
     }
 }
 
 #[test]
 fn another_version_may_know_more() {
     let folder = TempDir::new().unwrap();
-    let whole = String::from_utf8(some_log(&folder)).unwrap();
-    let path = folder.path().join("log");
+    let log = place(&folder);
+    let whole = String::from_utf8(some_log(&log)).unwrap();
     let (first, rest) = whole.split_once('\n').unwrap();
     fs::write(
-        &path,
+        &log.path,
         format!("{first}\n{{\"dream\":{{\"about\":\"sheep\"}}}}\n{rest}"),
     )
     .unwrap();
-    let (_, entries, is_cut) = Log::open(&path).unwrap();
+    let (_, entries, is_cut) = Log::open(&log).unwrap();
     assert!(entries.len() > 8 && !is_cut, "{}", entries.len());
 
     let evidence = r#"{"files": {"a.txt": [{"who": "robot", "name": 5, "mood": 1}]}, "blind": "fog",

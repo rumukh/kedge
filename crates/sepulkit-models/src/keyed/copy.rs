@@ -12,29 +12,44 @@ use std::{
 };
 
 use reqwest::Client;
+use sepulkit_core::model::ModelErrorKind;
 use serde::{Deserialize, Serialize};
-use tokio::{sync::Mutex, task::spawn_blocking};
+use tokio::{
+    sync::Mutex,
+    task::spawn_blocking,
+    time::{Instant, timeout},
+};
 
 use super::{
     Listed, get,
     openrouter::{Entry, entries},
 };
-use crate::company::OPENROUTER;
+use crate::{company::OPENROUTER, error::error};
 
 /// OpenRouter's list of 2 January 2027. The newest model comes first, as in every list.
 static KNOWN: LazyLock<Vec<Entry>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("claude.json")).expect("it's a part of the program")
 });
 
-/// Nobody asks more often than that, unless there's a new model.
+/// Nobody asks more often than that, unless there's a new model, or nobody has answered.
 const OLD: Duration = Duration::from_secs(24 * 3600);
 const OLD_WITH_NEW_MODELS: Duration = Duration::from_secs(3600);
+
+/// Some networks let nobody through to OpenRouter and don't say so. There are other prices, so nobody waits long.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 pub(super) struct PriceList {
     /// Has the last one that was found, for the time when nobody answers.
     file: PathBuf,
     address: String,
-    last: Mutex<Option<Arc<Copy>>>,
+    last: Mutex<Last>,
+}
+
+#[derive(Default)]
+struct Last {
+    copy: Option<Arc<Copy>>,
+    /// When nobody has answered.
+    failed: Option<Instant>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -90,14 +105,20 @@ impl PriceList {
     /// What's known about Claude's models. `names` are those that somebody wants to know something about.
     pub async fn of_claude(&self, client: &Client, names: &[&str]) -> Arc<Copy> {
         let mut last = self.last.lock().await;
-        if last.is_none() {
-            *last = self.read().await;
+        if last.copy.is_none() {
+            last.copy = self.read().await;
         }
-        if let Some(last) = last.as_ref().filter(|last| last.is_fresh(names)) {
-            return last.clone();
+        let is_fresh = |copy: &&Arc<Copy>| copy.is_fresh(names);
+        if let Some(copy) = last.copy.as_ref().filter(is_fresh) {
+            return copy.clone();
         }
-        let list = get(client, &self.address, &OPENROUTER, None).await;
-        match list.and_then(entries) {
+        let is_recent = |failed: Instant| failed.elapsed() < OLD_WITH_NEW_MODELS;
+        if last.failed.is_some_and(is_recent) {
+            return last.copy.clone().unwrap_or_default();
+        }
+        let list = timeout(PATIENCE, get(client, &self.address, &OPENROUTER, None)).await;
+        let silent = |_| error(ModelErrorKind::Connection, "OpenRouter didn't answer.");
+        match list.map_err(silent).flatten().and_then(entries) {
             Ok(models) => {
                 let copy = Arc::new(Copy {
                     since: now(),
@@ -108,11 +129,14 @@ impl PriceList {
                 if let Err(reason) = written.map_err(io::Error::from).flatten() {
                     tracing::warn!(%reason, "couldn't keep the prices");
                 }
-                *last = Some(copy);
+                last.copy = Some(copy);
             }
-            Err(reason) => tracing::warn!(%reason, "couldn't find out what Claude costs"),
+            Err(reason) => {
+                last.failed = Some(Instant::now());
+                tracing::warn!(%reason, "couldn't find out what Claude costs");
+            }
         }
-        last.clone().unwrap_or_default()
+        last.copy.clone().unwrap_or_default()
     }
 
     async fn read(&self) -> Option<Arc<Copy>> {
