@@ -40,6 +40,10 @@ pub const ABOUT_VERSION: &str = "version.json";
 /// The folder with those of all chats: sessions that aren't about a project.
 pub const CHATS: &str = "chats";
 
+/// In this folder, an empty file has the name of each folder in [`CHATS`] that has to go, until it's gone. If the host
+/// dies before that, the next one goes on with it.
+pub const LEAVING: &str = "leaving";
+
 /// The folder for what an agent is just changing in several files at once. The next host finishes it if this one dies.
 pub const CHANGES: &str = "changes";
 
@@ -75,7 +79,7 @@ pub const PROGRAMS: [Own; 15] = [
 ];
 
 /// What belongs to the user: everything they've done, wanted and allowed.
-pub const DATA: [Own; 25] = [
+pub const DATA: [Own; 26] = [
     Own::Content("automations.json"),
     Own::Folder("blobs"),
     Own::Folder("branches"),
@@ -91,6 +95,7 @@ pub const DATA: [Own; 25] = [
     Own::Content("host.json"),
     Own::Folder("import"),
     Own::Content("index.db"),
+    Own::Folder(LEAVING),
     Own::Folder("looks"),
     Own::Content("remote-hosts.json"),
     Own::Content("said.db"),

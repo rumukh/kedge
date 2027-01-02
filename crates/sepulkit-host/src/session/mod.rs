@@ -23,7 +23,6 @@ mod work;
 
 use std::{
     collections::HashMap,
-    iter,
     path::PathBuf,
     sync::{
         Arc,
@@ -1252,8 +1251,8 @@ impl Actor {
         #[cfg(windows)]
         {
             let scratch = host.store.scratch_path(self.id);
-            let folders = iter::once(&*scratch).chain(leave.folders());
-            host.ongoing.free(folders);
+            let all = [&*scratch].into_iter().chain(leave.folders());
+            host.ongoing.free(all);
         }
         let deleted = leave.prepare().and_then(|()| self.delete_now());
         leave.end(deleted.is_ok());

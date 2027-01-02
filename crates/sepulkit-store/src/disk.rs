@@ -71,12 +71,16 @@ fn look_once(folder: &Path) -> Result<(), Obstacle> {
     let mut rest = vec![folder.to_owned()];
     while let Some(path) = rest.pop() {
         let looked = look_at(&path, folder).and_then(|is_folder| {
+            let before = rest.len();
             if is_folder {
                 for entry in fs::read_dir(&path)? {
                     rest.push(entry?.path());
                 }
             }
-            Ok(())
+            match rest.len() > before {
+                true => can_take_from(&path),
+                false => Ok(()),
+            }
         });
         match looked {
             // Somebody else has just deleted it.
@@ -94,13 +98,30 @@ fn look_at(path: &Path, _: &Path) -> io::Result<bool> {
     use std::os::windows::fs::OpenOptionsExt as _;
 
     const DELETE: u32 = 0x0001_0000;
+    const WRITE: u32 = 2;
     const SHARE_ALL: u32 = 7;
     const ALSO_FOLDERS: u32 = 0x0200_0000;
     const LINKS_THEMSELVES: u32 = 0x0020_0000;
-    let mut options = OpenOptions::new();
-    options.access_mode(DELETE).share_mode(SHARE_ALL);
-    options.custom_flags(ALSO_FOLDERS | LINKS_THEMSELVES);
-    Ok(options.open(path)?.metadata()?.is_dir())
+    const IN_USE: i32 = 32;
+    let open = |access| {
+        let mut options = OpenOptions::new();
+        options.access_mode(access).share_mode(SHARE_ALL);
+        options.custom_flags(ALSO_FOLDERS | LINKS_THEMSELVES);
+        options.open(path)
+    };
+    let is_folder = open(DELETE)?.metadata()?.is_dir();
+    // A program that runs can't be deleted either, or a library that's loaded. But Windows only says so to whoever wants
+    // to write into it.
+    match open(WRITE) {
+        Err(problem) if !is_folder && problem.raw_os_error() == Some(IN_USE) => Err(problem),
+        _ => Ok(is_folder),
+    }
+}
+
+/// Fails if nothing in this folder can be deleted. On Windows, that depends on each file.
+#[cfg(windows)]
+fn can_take_from(_: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// The same. `top` is the folder that all of it is in.
@@ -113,11 +134,15 @@ fn look_at(path: &Path, top: &Path) -> io::Result<bool> {
     if found.dev() != top.dev() {
         return Err(io::Error::other("it's on another disk"));
     }
-    // For example, because it's from a container.
-    if found.is_dir() && found.uid() != top.uid() {
-        return Err(io::Error::other("it belongs to another user"));
-    }
     Ok(found.is_dir())
+}
+
+/// The same. It may be from a container, or from a tool that protects its cache.
+#[cfg(unix)]
+fn can_take_from(folder: &Path) -> io::Result<()> {
+    use rustix::fs::{Access, access};
+
+    Ok(access(folder, Access::WRITE_OK | Access::EXEC_OK)?)
 }
 
 /// Makes sure that new names in a folder survive a power cut. Windows has no such call, and NTFS
@@ -347,7 +372,23 @@ mod tests {
         }
         let link = folder.join("link");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&other, &link).unwrap();
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            symlink(&other, &link).unwrap();
+            let protect = |folder: &Path, mode: u32| {
+                fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+            };
+            let inner = folder.join("deep/er");
+            protect(&inner, 0o555);
+            // Nothing keeps root from it.
+            if let Err(found) = look_for_obstacle(&folder) {
+                assert_eq!(found.path, inner);
+            }
+            protect(&inner, 0o755);
+            fs::create_dir(inner.join("empty")).unwrap();
+            protect(&inner.join("empty"), 0o555);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::{fs::OpenOptionsExt as _, process::CommandExt as _};
@@ -369,6 +410,16 @@ mod tests {
             let found = look_for_obstacle(&folder).unwrap_err();
             assert_eq!(found.path, file);
             drop(held);
+            let program = folder.join("deep/ping.exe");
+            fs::copy(r"C:\Windows\System32\ping.exe", &program).unwrap();
+            let mut runs = std::process::Command::new(&program);
+            runs.args(["-n", "60", "127.0.0.1"])
+                .creation_flags(0x0800_0000);
+            let mut runs = runs.stdout(std::process::Stdio::null()).spawn().unwrap();
+            let found = look_for_obstacle(&folder).unwrap_err();
+            assert_eq!(found.path, program);
+            runs.kill().unwrap();
+            runs.wait().unwrap();
             // Whoever only watches what changes in there isn't in the way.
             let _watched = open(&folder.join("deep"), 7);
             look_for_obstacle(&folder).unwrap();

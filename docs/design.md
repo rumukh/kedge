@@ -583,7 +583,7 @@ Only if a small model takes over, some have to go. In another replay, that model
 
 ### Chats
 
-A session doesn't have to be about a project. Whoever only wants to ask something shouldn't have to choose a folder for that, and an agent still needs one. So the host makes an empty one for each of these sessions, in `chats` in Sepulkit's folder. Its name is the date. If somebody has tidied up there, it's back with the next prompt, empty. Nobody has chosen it, so nobody has to choose another one.
+A session doesn't have to be about a project. Whoever only wants to ask something shouldn't have to choose a folder for that, and an agent still needs one. So the host makes an empty one for each of these sessions, in `chats` in Sepulkit's folder. Its name says when that was. If somebody has tidied up there, it's back with the next prompt, empty. Nobody has chosen it, so nobody has to choose another one.
 
 - **Nobody is asked whether they trust it,** because nothing gets in there except for what its agent puts there. For the same reason, nothing in there speaks for the user.
 - **It isn't a project either.** In lists, all chats are together, also those of the Copilot app. That one has folders of its own for them, and everything here counts there, too, but Sepulkit never deletes them.

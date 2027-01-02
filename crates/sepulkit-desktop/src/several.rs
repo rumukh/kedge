@@ -237,7 +237,11 @@ impl Files {
             }
             (Some(words), true) => format!("What's in its folder goes with it: {words}."),
             (Some(words), false) => {
-                format!("What's in the folders of chats goes with them: {words}.")
+                let others = match self.is_unsure {
+                    true => " So does everything in those on a device that hasn't answered.",
+                    false => "",
+                };
+                format!("What's in the folders of chats goes with them: {words}.{others}")
             }
         })
     }
@@ -723,11 +727,17 @@ mod tests {
         };
         let all = "Its folder goes with it, and everything in there.";
         assert_eq!(say(&unsure, &[&chat]), format!("{gone}\n\n{all}"));
-        assert_eq!(
-            say(&files(&["a"], 1), &[&chat, &own]),
-            "Their conversations will be gone for good. Files in projects stay as they are.\n\n\
-             What's in the folders of chats goes with them: a."
-        );
+        let both = "Their conversations will be gone for good. Files in projects stay as they are.\n\n\
+                    What's in the folders of chats goes with them: a.";
+        let known = files(&["a"], 1);
+        assert_eq!(say(&known, &[&chat, &own]), both);
+        // Whoever says yes to that agrees to all of it.
+        let half = Files {
+            is_unsure: true,
+            ..known
+        };
+        let more = "So does everything in those on a device that hasn't answered.";
+        assert_eq!(say(&half, &[&chat, &moved]), format!("{both} {more}"));
     }
 
     #[test]

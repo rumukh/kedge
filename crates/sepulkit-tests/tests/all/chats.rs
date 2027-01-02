@@ -210,7 +210,8 @@ fn nothing_goes_as_long_as_a_program_uses_a_file() {
     );
     drop(open);
     fine(&rig, &["delete", "--yes", "report"]);
-    assert!(!folder.exists() && !folder.with_extension("deleted").exists());
+    let marks = fs::read_dir(rig.place.folder.join("leaving")).unwrap();
+    assert!(!folder.exists() && marks.count() == 0);
 }
 
 /// The host can die between the end of a chat and the end of its folder.
@@ -226,12 +227,13 @@ async fn the_next_host_goes_on_with_what_the_last_one_has_deleted() {
         fs::write(folder.join("a.txt"), "a").unwrap();
     }
     rig.kill_host();
-    let marks = [&kept, &gone].map(|folder| folder.with_extension("deleted"));
-    for mark in &marks {
-        fs::write(mark, "").unwrap();
+    let marks = rig.place.folder.join("leaving");
+    fs::create_dir(&marks).unwrap();
+    for folder in [&kept, &gone] {
+        fs::write(marks.join(folder.file_name().unwrap()), "").unwrap();
     }
     rig.start_host_with(&[(REAL_TOOLS, "1")]);
-    let is_done = async || (!marks.iter().any(|mark| mark.exists())).then_some(());
+    let is_done = async || (fs::read_dir(&marks).unwrap().count() == 0).then_some(());
     eventually("the end of the folder", is_done).await;
     assert!(!gone.exists());
     assert!(kept.join("poem.txt").exists(), "its session is still there");

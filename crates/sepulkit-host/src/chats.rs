@@ -26,7 +26,11 @@ use ahp_types::state::AutomationEntry;
 use sepulkit_core::id::SessionId;
 use sepulkit_import::Source;
 use sepulkit_link::{
-    automations::DefinitionExtra, extension::Along, files, names::id_of, place::CHATS,
+    automations::DefinitionExtra,
+    extension::Along,
+    files,
+    names::id_of,
+    place::{CHATS, LEAVING},
 };
 use sepulkit_paths::is_in;
 use sepulkit_store::{Obstacle, SessionInfo, look_for_obstacle, remove_folder};
@@ -38,15 +42,13 @@ use crate::{
     session::summary::{Marks, has_gone_on, project_of},
 };
 
-/// An empty file has the name of a folder with this behind it, from when that folder has to go until it's gone. So if the
-/// host dies in between, the next one goes on with that.
-const GOES: &str = "deleted";
-
 pub struct Chats {
     /// Where Sepulkit's own ones are.
     own: PathBuf,
     /// The same of the Copilot app. In there, each day has a folder.
     copilot: Option<PathBuf>,
+    /// See [`LEAVING`].
+    marks: PathBuf,
     /// Locked while somebody finds out what goes, and while a session begins in one of these folders.
     leaving: Mutex<Leaving>,
 }
@@ -71,6 +73,7 @@ impl Chats {
         Self {
             own: real(sepulkit),
             copilot: copilot.map(real),
+            marks: sepulkit.join(LEAVING),
             leaving: Mutex::default(),
         }
     }
@@ -86,23 +89,19 @@ impl Chats {
         self.own(folder).or_else(of_copilot)
     }
 
-    /// Makes a new one. Its name says from when it is.
-    pub fn create(&self, today: &str) -> io::Result<NewFolder> {
+    /// Makes a new one. Its name says from when it is, to the second: nobody should get one with the name of another one
+    /// that's gone, because a reminder may still be for that.
+    pub fn create(&self, now: &str) -> io::Result<NewFolder> {
         fs::create_dir_all(&self.own)?;
         let mut number = 1;
         loop {
             let folder = self.own.join(match number {
-                1 => today.to_owned(),
-                _ => format!("{today}-{number}"),
+                1 => now.to_owned(),
+                _ => format!("{now}-{number}"),
             });
-            number += 1;
-            // Otherwise it would go together with what was there before.
-            if folder.with_extension(GOES).exists() {
-                continue;
-            }
             match fs::create_dir(&folder) {
                 Ok(()) => return Ok(NewFolder(Some(folder))),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
                 Err(error) => return Err(error),
             }
         }
@@ -160,6 +159,10 @@ impl Chats {
             ))),
             false => Ok(Some(leaving)),
         }
+    }
+
+    fn mark_of(&self, folder: &Path) -> PathBuf {
+        self.marks.join(folder.file_name().unwrap_or_default())
     }
 
     fn leaving(&self) -> MutexGuard<'_, Leaving> {
@@ -228,8 +231,8 @@ impl Host {
     }
 
     pub fn new_chat_folder(&self) -> Result<NewFolder, Fault> {
-        let today = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
-        let new = self.chats.create(&today);
+        let now = jiff::Zoned::now().strftime("%Y-%m-%d-%H%M%S").to_string();
+        let new = self.chats.create(&now);
         new.map_err(|error| Fault::internal(format!("Can't make a folder for this chat: {error}.")))
     }
 
@@ -333,21 +336,17 @@ impl Host {
 
     /// Deletes what the last host hasn't got to any more. Blocks.
     pub fn finish_leaves(&self) {
-        let entries = fs::read_dir(&self.chats.own)
-            .into_iter()
-            .flatten()
-            .flatten();
-        let marks = entries.map(|entry| entry.path());
-        for mark in marks.filter(|it| it.extension().is_some_and(|it| it == GOES)) {
+        let marks = fs::read_dir(&self.chats.marks);
+        for mark in marks.into_iter().flatten().flatten() {
             let mut leaving = self.chats.leaving();
-            let mut full = vec![mark.with_extension("")];
+            let mut full = vec![self.chats.own.join(mark.file_name())];
             match self.store.list() {
                 // Maybe the session is still there, because the host has died before it could delete that.
                 Ok(all) => self.keep_free_ones(&mut full, all.iter().map(|it| &it.info)),
                 Err(_) => return,
             }
             if full.is_empty() {
-                let _ = fs::remove_file(&mark);
+                let _ = fs::remove_file(mark.path());
             }
             leaving.folders.extend(full.iter().cloned());
             drop(leaving);
@@ -396,9 +395,11 @@ impl Leave<'_> {
             look_for_obstacle(folder)
                 .map_err(|found| Fault::internal(in_the_way(folder, &found)))?;
         }
+        let chats = &self.host.chats;
         for folder in &self.full {
+            let marked = fs::create_dir_all(&chats.marks);
             // Without this, it goes all the same. People also delete things because the disk is full.
-            let _ = fs::write(folder.with_extension(GOES), "");
+            let _ = marked.and_then(|()| fs::write(chats.mark_of(folder), ""));
         }
         Ok(())
     }
@@ -411,7 +412,7 @@ impl Leave<'_> {
                 false => Ok(()),
             };
             match gone {
-                Ok(()) => drop(fs::remove_file(folder.with_extension(GOES))),
+                Ok(()) => drop(fs::remove_file(self.host.chats.mark_of(folder))),
                 Err(error) => {
                     let folder = folder.display();
                     tracing::error!(%folder, %error, "couldn't delete the folder of a chat, so the next host tries it");

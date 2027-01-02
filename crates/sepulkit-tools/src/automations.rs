@@ -66,7 +66,7 @@ pub struct WorkCall<'a> {
     pub input: &'a [String],
 }
 
-const STARTS_AGENTS: &str = "It runs again and again and uses Sepulkit itself. So it could start agents each time, \
+pub(crate) const STARTS_AGENTS: &str = "It runs again and again and uses Sepulkit itself. So it could start agents each time, \
                              and nobody would count that.";
 
 /// Whether a command that looks first uses `sepulkit` for more than to look. An agent that runs it once
