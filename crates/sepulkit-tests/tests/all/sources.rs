@@ -87,7 +87,7 @@ fn costs(credits: u64) -> String {
     prompt("Do it", &[step])
 }
 
-async fn until_cost(client: &mut Follower, talk: &Talk, expected: &str) {
+pub async fn until_cost(client: &mut Follower, talk: &Talk, expected: &str) {
     let is_it = |it: &Follower| (it.extra(talk).cost?.words() == expected).then_some(());
     client.until(expected, is_it).await;
 }

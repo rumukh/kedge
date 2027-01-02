@@ -36,7 +36,7 @@ pub struct Source {
     pub keys: Option<String>,
     pub models: Arc<dyn ModelProvider>,
     /// Fires when its list may not be true any more.
-    pub ask: Notify,
+    pub ask: Arc<Notify>,
     /// Fires when the user has removed it, or given it another key.
     pub end: CancellationToken,
     wanted: Mutex<Wanted>,
@@ -69,14 +69,36 @@ impl Default for Wanted {
 impl Source {
     /// One beside Copilot. The IDs of all its models have to start with `id` and a slash.
     pub fn new(id: &str, name: &str, models: Arc<dyn ModelProvider>) -> Self {
+        let ask = Arc::<Notify>::default();
         Self {
             id: Some(id.into()),
             name: name.into(),
             keys: None,
-            models: Arc::new(Beside(models)),
-            ask: Notify::new(),
+            models: Arc::new(Beside {
+                models,
+                refused: None,
+                ask: ask.clone(),
+            }),
+            ask,
             end: CancellationToken::new(),
             wanted: Mutex::default(),
+        }
+    }
+
+    /// The same for one that knows the user by a key. `keys` is the page where they get another one.
+    pub fn with_key(id: &str, name: &str, keys: &str, models: Arc<dyn ModelProvider>) -> Self {
+        let source = Self::new(id, name, models.clone());
+        let refused = format!(
+            "{name} doesn't accept the key any more. `sepulkit source add {id}` takes a new one."
+        );
+        Self {
+            keys: Some(keys.into()),
+            models: Arc::new(Beside {
+                models,
+                refused: Some(refused),
+                ask: source.ask.clone(),
+            }),
+            ..source
         }
     }
 
@@ -86,7 +108,7 @@ impl Source {
             name: "GitHub Copilot".into(),
             keys: None,
             models,
-            ask: Notify::new(),
+            ask: Arc::default(),
             end: CancellationToken::new(),
             wanted: Mutex::default(),
         }
@@ -272,7 +294,13 @@ impl ModelProvider for Nobody {
 
 /// For Sepulkit, signing in means GitHub. So if somebody else doesn't accept the user's key, that's another
 /// kind of error, and nobody has to sign in because of that.
-struct Beside(Arc<dyn ModelProvider>);
+struct Beside {
+    models: Arc<dyn ModelProvider>,
+    /// What to say if that's how it is with the list. `None` if the user has no key there.
+    refused: Option<String>,
+    /// See [`Source::ask`].
+    ask: Arc<Notify>,
+}
 
 fn not_github(error: ModelError) -> ModelError {
     match error.kind {
@@ -287,11 +315,25 @@ fn not_github(error: ModelError) -> ModelError {
 #[async_trait]
 impl ModelProvider for Beside {
     async fn models(&self) -> Result<Vec<ModelInfo>, ModelError> {
-        self.0.models().await.map_err(not_github)
+        let models = self.models.models().await;
+        models.map_err(|error| match &self.refused {
+            Some(refused) if error.kind == ModelErrorKind::SignInNeeded => ModelError {
+                message: refused.clone(),
+                ..not_github(error)
+            },
+            _ => not_github(error),
+        })
     }
 
     async fn reply(&self, request: ModelRequest, way: MakeWay) -> Result<ReplyStream, ModelError> {
-        let reply = self.0.reply(request, way).await.map_err(not_github)?;
+        let reply = self.models.reply(request, way).await;
+        let reply = reply.map_err(|error| {
+            if error.kind == ModelErrorKind::SignInNeeded {
+                // Others should hear of it before they ask for something as well.
+                self.ask.notify_one();
+            }
+            not_github(error)
+        })?;
         Ok(reply.map(|event| event.map_err(not_github)).boxed())
     }
 }

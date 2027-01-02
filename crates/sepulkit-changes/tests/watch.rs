@@ -28,7 +28,7 @@ use sepulkit_core::{
     time::Timestamp,
     tool::{Background, Tool, ToolContext, ToolOutcome, Workplace},
 };
-use sepulkit_tools::Tools;
+use sepulkit_tools::{Hidden, Tools};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
@@ -63,6 +63,7 @@ struct World {
     tools: Tools,
     runtime: Runtime,
     others: Others,
+    hidden: Hidden,
     root: PathBuf,
     project: PathBuf,
     /// Goes last, when nobody is in there any more.
@@ -91,6 +92,7 @@ impl World {
             tools: Tools::new(Vec::new()).unwrap(),
             runtime: Runtime::new().unwrap(),
             others: Others::default(),
+            hidden: Hidden::default(),
             root,
             project,
             _temporary: temporary,
@@ -132,6 +134,7 @@ impl World {
             elsewhere: Arc::new(|work| drop(thread::spawn(work))),
             log: self.root.join(format!("{name}.log")),
             others: self.others.clone(),
+            hidden: self.hidden.clone(),
             tell: Arc::new(move |found| _ = sender.send(found)),
         });
         (watcher, found)
@@ -303,6 +306,33 @@ fn a_turn_says_what_has_come_of_it() {
     assert!(list.contains(tone) && !list.contains("other.txt"), "{list}");
 }
 
+/// The lines around a change are saved and shown, and one of them can have a key of the user.
+#[test]
+fn nobody_sees_a_key_beside_a_change() {
+    let (old, new) = (
+        "sk-ant-api03-q7Zr_0mXw4TbN9cLhV2sYdKe8uJf",
+        "sk-ant-api03-Lw8Kp_2nRt5VxCz7BmQj4HgFd9Sa",
+    );
+    for has_git in [true, false] {
+        let world = World::new(has_git);
+        world.hidden.add(old);
+        world.hidden.add(new);
+        fs::write(world.project.join(".env"), format!("KEY={old}\nPORT=1\n")).unwrap();
+        let session = world.session("a");
+        let turn = session.turn(false);
+        session.write(".env", &format!("KEY={new}\nPORT=2\n"));
+        let (found, ..) = session.finish(turn);
+        let report = &*found.report;
+        assert!(
+            !report.contains("q7Zr") && !report.contains("Lw8K"),
+            "{report}"
+        );
+        // The key itself is another one now, and that's no secret.
+        let changed =
+            r"-KEY=<key hidden by Sepulkit>\n-PORT=1\n+KEY=<key hidden by Sepulkit>\n+PORT=2\n";
+        assert!(report.contains(changed), "{report}");
+    }
+}
 #[test]
 fn without_git_it_says_what_it_knows() {
     let world = World::new(false);

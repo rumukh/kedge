@@ -49,6 +49,10 @@ pub struct SourceOffer {
     pub about: String,
     /// The page where somebody gets a key, and can say how much it may cost at most.
     pub keys: String,
+    /// The host would keep the key in a file that only the user can read, but not encrypted. See
+    /// [`PLAIN_SECRETS`](crate::extensions::PLAIN_SECRETS).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_plain: bool,
 }
 
 /// A request to [`HOST`](crate::extension::HOST) with [`NameSource`], without a result. Its key is gone after that, and

@@ -23,7 +23,7 @@ use sepulkit_core::{
     tool::{Background, ToolOutcome, Workplace},
 };
 use sepulkit_paths as paths;
-use sepulkit_tools::{checks::Run, file_at, paths_in};
+use sepulkit_tools::{Hidden, checks::Run, file_at, paths_in};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -62,6 +62,8 @@ pub struct Around {
     /// A file that only this one uses. After a crash, the next one goes on with it.
     pub log: PathBuf,
     pub others: Others,
+    /// See [`Report::of`].
+    pub hidden: Hidden,
     /// Hears what has come of a turn.
     pub tell: Arc<dyn Fn(Found) + Send + Sync>,
 }
@@ -605,7 +607,7 @@ impl Desk {
                 self.look(shared, by);
                 answer(self.span.as_ref().map(|span| UntilNow {
                     from: span.begun.turn,
-                    report: Report::of(span),
+                    report: Report::of(span, &shared.around.hidden),
                 }));
             }
             Job::GoOn { left, at } => self.go_on(shared, left, at),
@@ -772,7 +774,9 @@ impl Desk {
 
     /// See [`Found`].
     fn say(&mut self, shared: &Shared, turn: PromptId) {
-        let report = self.span.as_ref().map(Report::of).unwrap_or_default();
+        let hidden = &shared.around.hidden;
+        let report = self.span.as_ref().map(|span| Report::of(span, hidden));
+        let report = report.unwrap_or_default();
         let first = self.span.as_ref().map(|span| span.begun.turn);
         (shared.around.tell)(Found {
             turn,

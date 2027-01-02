@@ -31,6 +31,7 @@ mod said;
 mod saved;
 mod screen;
 mod service;
+mod sources;
 mod takeover;
 mod talk;
 mod terminal;

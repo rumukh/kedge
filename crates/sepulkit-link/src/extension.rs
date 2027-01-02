@@ -1521,8 +1521,12 @@ impl Cost {
     /// `1.3 credits`, `$0.42` or `1.3 credits and $0.42`, and with an `about` before that if it's an
     /// estimate.
     pub fn words(&self) -> String {
-        let amount = self.amount();
-        match self.is_estimate {
+        self.about(self.amount())
+    }
+
+    /// What's less than something is vague enough.
+    fn about(&self, amount: String) -> String {
+        match self.is_estimate && !amount.starts_with("less than") {
             true => format!("about {amount}"),
             false => amount,
         }
@@ -1531,16 +1535,17 @@ impl Cost {
     /// Compared with a limit in credits: `6 of 200 credits`, `$0.42 of $2.00`, or `44 of 200 credits, with
     /// $0.42` if it's both.
     pub fn words_of(&self, limit: u32) -> String {
-        let about = if self.is_estimate { "about " } else { "" };
         let most = self.as_limit(limit);
-        match (self.nanos.saturating_sub(self.in_dollars), self.in_dollars) {
-            (_, 0) => format!("{about}{} of {most}", self.number(self.nanos)),
-            (0, in_dollars) => format!("{about}{} of {most}", dollars(in_dollars)),
-            (_, in_dollars) => {
-                let (number, in_dollars) = (self.number(self.nanos), dollars(in_dollars));
-                format!("{about}{number} of {most}, with {in_dollars}")
-            }
-        }
+        self.about(
+            match (self.nanos.saturating_sub(self.in_dollars), self.in_dollars) {
+                (_, 0) => format!("{} of {most}", self.number(self.nanos)),
+                (0, in_dollars) => format!("{} of {most}", dollars(in_dollars)),
+                (_, in_dollars) => {
+                    let (number, in_dollars) = (self.number(self.nanos), dollars(in_dollars));
+                    format!("{number} of {most}, with {in_dollars}")
+                }
+            },
+        )
     }
 
     /// A limit in credits for something that has cost this: `200 credits`, or `$2.00` if all of it was paid in
@@ -1690,6 +1695,7 @@ mod tests {
                 Cost {
                     nanos: 500_000_000,
                     in_dollars: 500_000_000,
+                    is_estimate: true,
                     ..cost(0, 0)
                 },
                 "less than $0.01",
@@ -1813,6 +1819,7 @@ mod tests {
                 name: "OpenRouter".into(),
                 about: "Nearly all models".into(),
                 keys: "https://example.com/more-keys".into(),
+                is_plain: true,
             }],
             trusted_folders: vec!["/work".into()],
             model: None,

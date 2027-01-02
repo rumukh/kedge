@@ -431,7 +431,7 @@ async fn set_place(
             return Err("In a session that's there already, its own model counts.".into());
         }
         work::wait_for_models(link, &mut Script).await?;
-        definition.session.model = Some(work::read_model(link, model)?);
+        definition.session.model = Some(work::read_model(link, model).await?);
     }
     extra.put_into(definition);
     Ok(())

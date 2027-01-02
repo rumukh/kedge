@@ -17,7 +17,7 @@ use sepulkit_core::{
     model::{Expected, MakeWay, ModelInfo, ModelProvider, ModelRequest, ReplyEvent},
     tool::ToolSpec,
 };
-use sepulkit_extensions::{KEY_FILES, SecretNeed, Secrets};
+use sepulkit_extensions::{HAS_PLAIN_SECRETS, KEY_FILES, SecretNeed, Secrets};
 use sepulkit_link::{
     extension::ModelSource,
     sources::{SourceOffer, TriedSource},
@@ -55,9 +55,7 @@ pub type Open = Box<dyn Fn(&str) -> Result<Arc<dyn ModelProvider>, String> + Sen
 
 impl Offer {
     fn source(&self, models: Arc<dyn ModelProvider>) -> Source {
-        let mut source = Source::new(&self.id, &self.name, models);
-        source.keys = Some(self.keys.clone());
-        source
+        Source::with_key(&self.id, &self.name, &self.keys, models)
     }
 
     fn show(&self) -> SourceOffer {
@@ -66,6 +64,7 @@ impl Offer {
             name: self.name.clone(),
             about: self.about.clone(),
             keys: self.keys.clone(),
+            is_plain: HAS_PLAIN_SECRETS,
         }
     }
 }
@@ -138,7 +137,8 @@ impl Host {
             let known: Vec<_> = self.offers.iter().map(|offer| &*offer.id).collect();
             Fault::invalid(match known[..] {
                 [] => "This Sepulkit can't have any other source.".into(),
-                _ => format!("There's no source \"{id}\", only {}.", known.join(" and ")),
+                // It may be the key, in the wrong place.
+                _ => format!("That's none of the sources: {}.", known.join(" or ")),
             })
         })
     }
@@ -202,7 +202,7 @@ impl Host {
             .iter()
             .any(|it| it.id == id);
         if !is_there || !is_added {
-            return Err(Fault::invalid(format!("There's no source \"{id}\".")));
+            return Err(no_source());
         }
         let (host, name) = (self.clone(), id.to_owned());
         let removed = spawn_blocking(move || {
@@ -232,8 +232,7 @@ impl Host {
         self.devices.check(by)?;
         let all = self.sources.all();
         let source = all.iter().find(|source| source.id.as_deref() == Some(id));
-        let source =
-            source.ok_or_else(|| Fault::invalid(format!("There's no source \"{id}\".")))?;
+        let source = source.ok_or_else(no_source)?;
         let fresh = source.models.models().await;
         // Whatever comes of that, the list should say the same.
         source.ask.notify_one();
@@ -249,6 +248,10 @@ impl Host {
             cost: cost.map(show::cost),
         })
     }
+}
+
+fn no_source() -> Fault {
+    Fault::invalid("There's no such source.")
 }
 
 /// Everybody knows Claude and GPT, so if one of those doesn't do what it should, it isn't because of the model.

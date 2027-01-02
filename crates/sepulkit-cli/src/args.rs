@@ -480,6 +480,18 @@ pub enum Command {
         model: Option<String>,
         #[arg(short, long, help = session_help!("For this session. Otherwise it's for new ones. "))]
         session: Option<String>,
+        /// Also show those of a long list that you've never used, for example those of OpenRouter.
+        #[arg(short, long)]
+        all: bool,
+    },
+    /// Show where models come from, or add a company that knows you by a key.
+    ///
+    /// GitHub Copilot isn't added here: `sepulkit sign-in` is enough for that. All others want money for what you
+    /// use. An agent can't change any of this.
+    #[command(visible_alias = "sources")]
+    Source {
+        #[command(subcommand)]
+        what: Option<SourceCommand>,
     },
     /// Give a session another title.
     Rename {
@@ -1057,6 +1069,33 @@ pub struct AutomationHow {
     /// The time zone of `--when`, such as `Europe/Berlin`. Otherwise it's the one of the user.
     #[arg(long, requires = "when")]
     pub zone: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SourceCommand {
+    /// Add a company, or give it another key.
+    ///
+    /// `sepulkit` asks for the key and doesn't show it. A script can write it to the standard input. It never goes
+    /// into the command itself: others on this computer could read it there, and it would stay in the history
+    /// of your terminal.
+    Add {
+        /// Which one, such as `anthropic`. Without it, you can choose.
+        source: Option<String>,
+        // Somebody may write the key here.
+        #[arg(hide = true)]
+        more: Vec<String>,
+    },
+    /// Find out whether one works. That takes some seconds and costs less than a cent.
+    Test {
+        /// Which one. You can leave it out if there's only one.
+        source: Option<String>,
+    },
+    /// Remove one, and delete its key here.
+    #[command(visible_alias = "rm")]
+    Remove {
+        /// Which one, such as `anthropic`.
+        source: String,
+    },
 }
 
 /// What a command gets to name an extension.
