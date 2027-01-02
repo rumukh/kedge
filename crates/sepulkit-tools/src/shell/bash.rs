@@ -183,6 +183,7 @@ impl Interpreter {
             },
             folder: Path::new("/"),
             variables: &self.variables,
+            lock: None,
         })?;
         begins();
         let finished = match running.finish(&message, watch)? {

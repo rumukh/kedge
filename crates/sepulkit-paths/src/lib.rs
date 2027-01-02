@@ -401,7 +401,7 @@ pub fn short<'a>(path: &'a Path, folder: &Path) -> std::path::Display<'a> {
 /// Windows returns real names in a form such as `\\?\C:\folder`, which many programs don't
 /// understand. It's only needed for names that would otherwise mean something else.
 #[cfg(windows)]
-fn without_prefix(path: PathBuf) -> PathBuf {
+pub fn without_prefix(path: PathBuf) -> PathBuf {
     use std::path::Prefix;
 
     let mut parts = path.components();

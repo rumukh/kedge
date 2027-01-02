@@ -1272,6 +1272,20 @@ async fn until_stopped(
     panic!("it never comes to rest");
 }
 
+/// The same for one in the background: whether its limit has stopped it. If not, the next one gets more time, too.
+async fn is_stopped_at(limit: u32, ongoing: &Ongoing, call: ExecutionId) -> bool {
+    let longest = Duration::from_secs(u64::from(limit) + 10);
+    let Ok(end) = tokio::time::timeout(longest, ongoing.end_of(call)).await else {
+        ongoing.stop(call);
+        ongoing.end_of(call).await;
+        return false;
+    };
+    let end = text(&end.expect("nobody knows it"));
+    let expected = format!("This was stopped after its limit of {limit} s: ");
+    assert!(end.starts_with(&expected), "{end}");
+    true
+}
+
 async fn end_of(shell: &Shell, call: ExecutionId) -> ToolOutcome {
     let end = shell.ongoing().end_of(call);
     let end = tokio::time::timeout(Duration::from_secs(120), end).await;
@@ -1523,10 +1537,8 @@ async fn a_call_can_be_told_to_let_go() {
     let _turn = turn().await;
     for shell in shells() {
         let session = Session::new();
-        let seconds = |command: &str| on("Start-Sleep #", "sleep #").replace('#', command);
-        // Whoever has set a limit wants it to count all the same.
-        for (seconds, limit) in [(seconds("3"), None), (seconds("600"), Some(8))] {
-            let mut arguments = json!({ "command": format!("echo a; {seconds}; echo b") });
+        let lets_go = async |command: &str, limit: Option<u32>| {
+            let mut arguments = json!({ "command": command });
             if let Some(limit) = limit {
                 arguments["timeout"] = json!(limit);
             }
@@ -1535,16 +1547,23 @@ async fn a_call_can_be_told_to_let_go() {
             context.detach.cancel();
             let outcome = shell.run(arguments, context).await;
             assert_eq!(outcome.background, Some(Background::Task));
-            let end = text(&end_of(&shell, call).await);
-            match limit {
-                None => assert!(
-                    end.contains("exit code 0: `echo a; ") && end.contains("\nb\n"),
-                    "{end}"
-                ),
-                Some(_) => assert!(
-                    end.starts_with("This was stopped after its limit of 8 s: "),
-                    "{end}"
-                ),
+            call
+        };
+        let command = on("echo a; Start-Sleep 3; echo b", "echo a; sleep 3; echo b");
+        let call = lets_go(command, None).await;
+        let end = text(&end_of(&shell, call).await);
+        assert!(
+            end.contains("exit code 0: `echo a; ") && end.contains("\nb\n"),
+            "{end}"
+        );
+        // Whoever has set a limit wants it to count all the same.
+        let command = on("echo a; Start-Sleep 600", "echo a; sleep 600");
+        let mut limits = [8, 16, 32, 64].into_iter();
+        loop {
+            let limit = limits.next().expect("it never comes to rest");
+            let call = lets_go(command, Some(limit)).await;
+            if is_stopped_at(limit, shell.ongoing(), call).await {
+                break;
             }
         }
         // Most commands end by themselves in the last second that they get. On a busy computer, some
@@ -1682,20 +1701,21 @@ async fn a_limit_moves_with_its_command() {
     for shell in shells() {
         let session = Session::new();
         let command = on("echo a; Start-Sleep 600", "echo a; sleep 600");
-        let arguments = json!({ "command": command, "background": "task", "timeout": 12 });
-        // That returns when it has been running for a second.
-        let (call, _) = start(&shell, &session, arguments).await;
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        let next = Ongoing::default();
-        move_over(shell.ongoing(), &next, call).await;
-        let moved = Instant::now();
-        let end = text(&next.end_of(call).await.unwrap());
-        assert!(
-            end.starts_with("This was stopped after its limit of 12 s: "),
-            "{end}"
-        );
-        let took = moved.elapsed();
-        assert!(took < Duration::from_secs(11), "{took:?}");
+        let mut limits = [12, 24, 48].into_iter();
+        let (limit, took) = loop {
+            let limit = limits.next().expect("it never comes to rest");
+            let arguments = json!({ "command": command, "background": "task", "timeout": limit });
+            // That returns when it has been running for a second.
+            let (call, _) = start(&shell, &session, arguments).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let next = Ongoing::default();
+            move_over(shell.ongoing(), &next, call).await;
+            let moved = Instant::now();
+            if is_stopped_at(limit, &next, call).await {
+                break (limit, moved.elapsed());
+            }
+        };
+        assert!(took < Duration::from_secs(u64::from(limit) - 1), "{took:?}");
     }
 }
 

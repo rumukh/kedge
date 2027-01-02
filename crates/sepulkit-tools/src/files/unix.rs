@@ -99,6 +99,16 @@ impl Drop for Draft {
     }
 }
 
+/// Nobody is [locked in](crate::Lock) here yet. So whoever could turn a folder into a link at the wrong moment could also
+/// change the file itself.
+pub fn check_place(_: &File, _: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+pub fn create_folders(folder: &Path) -> io::Result<()> {
+    fs::create_dir_all(folder)
+}
+
 /// Makes sure that these are still in their places after a power failure.
 pub fn settle<'a>(drafts: impl Iterator<Item = &'a Draft>) {
     sync_folders(drafts.map(Draft::path));

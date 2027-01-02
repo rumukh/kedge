@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 
 mod known;
 pub use known::{AboutCalls, Call, Server, server};
+mod lock;
+pub use lock::{NoLock, Rights};
 mod variables;
 pub use variables::Variables;
 
@@ -29,16 +31,19 @@ mod windows;
 #[cfg(windows)]
 use windows::{Bell, Parts, origin};
 #[cfg(windows)]
-pub use windows::{Left, LeftParts, MARK, Overview, Places, Progress, Running, no_error_dialogs};
+pub use windows::{
+    Left, LeftParts, Lock, MARK, Overview, Places, Progress, Running, is_from_store,
+    no_error_dialogs,
+};
 #[cfg(all(windows, test))]
-pub use windows::{is_from_store, settle, stuck};
+pub use windows::{settle, stuck};
 
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
 use unix::{Bell, Parts, origin};
 #[cfg(unix)]
-pub use unix::{Left, LeftParts, Overview, Running, no_error_dialogs};
+pub use unix::{Left, LeftParts, Lock, Overview, Running, no_error_dialogs};
 
 /// How to start a program. It gets no input, and its output and errors go into the same pipe.
 ///
@@ -51,10 +56,13 @@ pub struct Launch<'a> {
     pub folder: &'a Path,
     /// All of them. Nothing is inherited.
     pub variables: &'a Variables,
+    /// It only gets what this allows, and so does everything that it starts. If that isn't possible, it doesn't
+    /// start.
+    pub lock: Option<&'a Lock>,
 }
 
 /// Two more pipes, next to the usual three. File descriptors on Unix, handles on Windows.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Channels {
     /// The program reads what [`Running::finish`] sends it.
     pub message: usize,
