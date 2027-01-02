@@ -70,10 +70,10 @@ pub struct Changes {
 
 impl Changes {
     pub fn new(host: &Host, id: SessionId, reports: Inbox) -> Self {
-        let work = host.work.clone();
+        let (looks, work) = (host.looks.clone(), host.work.clone());
         let watcher = Watcher::new(Around {
             git: host.git.clone(),
-            elsewhere: Arc::new(move |job| drop(work.spawn_blocking(job))),
+            elsewhere: Arc::new(move |job| drop(looks.spawn_blocking_on(job, &work))),
             log: host.store.looks_path(id),
             scratch: host.store.scratch_path(id),
             others: host.others.clone(),

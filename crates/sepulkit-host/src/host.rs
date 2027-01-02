@@ -143,6 +143,8 @@ pub struct Host {
     pub keep_content: Duration,
     /// The clients that are connected.
     pub connections: TaskTracker,
+    /// Whoever looks after what changes in a session, as long as they're at work.
+    pub looks: TaskTracker,
     /// Where models, tools and other slow things run. A tool that blocks its thread mustn't keep
     /// the host from answering.
     pub work: Handle,
@@ -286,6 +288,7 @@ impl Host {
             overtime: parts.overtime,
             keep_content: parts.keep_content,
             connections: TaskTracker::new(),
+            looks: TaskTracker::new(),
             work,
             stop,
             account: parts.account,

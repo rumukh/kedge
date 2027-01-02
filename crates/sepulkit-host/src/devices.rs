@@ -99,6 +99,13 @@ impl Saved {
         let first = || Uuid::new_v5(&Uuid::NAMESPACE_OID, self.key.id().as_str().as_bytes());
         self.grant.unwrap_or_else(|| GrantId(first()))
     }
+
+    /// It may have been silent for long before anybody notices that nobody is there.
+    fn was_here(&mut self, connection: &Connection) {
+        let silence = connection.traffic.arrivals.last().elapsed();
+        let seen = Timestamp(now().0.saturating_sub(silence.as_millis() as u64));
+        self.last_seen = self.last_seen.max(Some(seen));
+    }
 }
 
 struct Known {
@@ -173,6 +180,8 @@ pub struct Devices {
     saving: Mutex<()>,
     /// Somebody is about to save the list as it will be then.
     will_save: AtomicBool,
+    /// See [`Self::save_visits`].
+    has_saved_visits: AtomicBool,
     pub shown: AboutDevices,
     /// Whether there's a device to wait for. If not, the host doesn't listen.
     pub wanted: watch::Sender<bool>,
@@ -267,6 +276,7 @@ impl Devices {
             inner: Mutex::new(inner),
             saving: Mutex::new(()),
             will_save: AtomicBool::new(false),
+            has_saved_visits: AtomicBool::new(false),
             wanted,
             work,
             stop,
@@ -410,18 +420,33 @@ impl Devices {
         if let Some(known) = self.lock().find(&visit.key.id()) {
             let is_it = |it: &mut Connection| it.number == visit.number;
             for gone in known.connections.extract_if(.., is_it) {
-                // It may have been silent for long before anybody noticed that nobody is there.
-                let silence = gone.traffic.arrivals.last().elapsed();
-                let seen = Timestamp(now().0.saturating_sub(silence.as_millis() as u64));
-                known.saved.last_seen = known.saved.last_seen.max(Some(seen));
+                known.saved.was_here(&gone);
             }
         }
         self.tell(&visit.hub);
         // It's only for information, so it doesn't matter if this doesn't work. After an outage, many
         // connections end at once, and one time is enough.
-        if !self.will_save.swap(true, Ordering::Relaxed) {
+        let is_over = self.has_saved_visits.load(Ordering::Relaxed);
+        if !is_over && !self.will_save.swap(true, Ordering::Relaxed) {
             let work = self.work.clone();
             work.spawn_blocking(move || self.save());
+        }
+    }
+
+    /// Saves who was here until now, because the host is about to end. Nobody does that any more when they
+    /// leave: by then, everybody waits for the next host, and shouldn't have to wait for the disk, too. Blocks.
+    pub fn save_visits(&self) {
+        self.has_saved_visits.store(true, Ordering::Relaxed);
+        let mut inner = self.lock();
+        for known in &mut inner.known {
+            for connection in &known.connections {
+                known.saved.was_here(connection);
+            }
+        }
+        let has_devices = !inner.known.is_empty();
+        drop(inner);
+        if has_devices {
+            let _ = self.save();
         }
     }
 
@@ -1275,6 +1300,23 @@ mod tests {
         );
         assert!(visit.end.is_cancelled() && !devices.is_known(&laptop));
         assert_eq!(devices.standing(&laptop), Standing::Leaving);
+    }
+
+    #[test]
+    fn who_was_here_is_saved_before_everybody_has_to_go() {
+        let place = Place::new();
+        let devices = place.open();
+        let phone = place.pair_new(&devices, "phone", Rights::Full);
+        let visit = place.visit(&devices, phone).unwrap();
+        devices.save_visits();
+        let saved = fs::read(&devices.path).unwrap();
+        let saved: Vec<Saved> = serde_json::from_slice(&saved).unwrap();
+        assert!(saved[0].last_seen.is_some());
+
+        fs::remove_file(&devices.path).unwrap();
+        drop(visit);
+        place.runtime.shutdown_timeout(Duration::from_secs(10));
+        assert!(!devices.path.exists());
     }
 
     #[test]

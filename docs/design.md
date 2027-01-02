@@ -939,6 +939,8 @@ This protects against mistakes and bad code. It doesn't contain a malicious agen
 5. **It proves itself.** The agent that wanted it gets an answer from the model. If there was a window, the new one shows a chat. Until then, and for ten seconds at least, the version is on probation, and the last one still counts.
 6. **If it fails, the last version comes back,** and the agent hears why. That also happens later, if the host fails three times within ten minutes, or if the window doesn't work.
 
+**Nobody has a host for a moment,** because the new one can only start to work when the old one has ended. Usually, that's 0.2 seconds, and 0.3 on a busy hard disk. Whatever the user does then has to wait. So the old one doesn't [tidy up](#storage) any more, and before it sends anybody away, it waits for everything that could hold it up afterwards. No program can end while it's starting another one or waiting for the disk, and on a busy computer, it can take seconds just to start Git and look at [what has changed](#changes-and-checks).
+
 **Commands go on.** A server, a build, or a film that takes hours to compute doesn't notice the change:
 
 1. **The new host listens in a place of its own,** from its start until it takes over. The supervisor tells the old one where that is, so both can talk directly. The old one tries that out before anybody relies on it, because a virus scanner could be against it, for example.
