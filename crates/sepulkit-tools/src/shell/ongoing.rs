@@ -362,6 +362,10 @@ impl Ongoing {
             paused,
         };
         command.stop.pause();
+        // If it ends from now on, it takes the holder away. But if it has ended just before that, nobody answers.
+        if command.end.borrow().is_some() {
+            return None;
+        }
         let paused = timeout(LONGEST_HOLD, &mut wanted.paused).await.ok()?.ok()?;
         drop(wanted);
         let paused = Some(paused);

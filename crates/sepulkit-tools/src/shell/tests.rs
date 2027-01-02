@@ -2375,7 +2375,10 @@ async fn a_command_that_cant_move_goes_on_where_it_is() {
             "{end}"
         );
         assert!(!shell.ongoing().can_move(call));
+        // Everybody would have to wait for the next version in the meantime.
+        let start = Instant::now();
         assert!(shell.ongoing().hold(call).await.is_none(), "it has ended");
+        assert!(start.elapsed() < Duration::from_secs(1), "it has waited");
 
         // As long as a call waits for it, it's told to let go first.
         let context = session.context(&shell);
