@@ -438,6 +438,35 @@ class ConversationTest {
         assertTrue("${top()} after $before", top() > before)
     }
 
+    /** The button may be at the lower edge of the screen. Nobody should have to look for the question then. */
+    @Test
+    fun `a question of the host becomes visible as a whole`() {
+        val told = scene("taken-back")
+        val session = (told.first() as Show.Talk).session
+        val rows = told.filterIsInstance<Show.Rows>().first().changes.single().rows
+        val phone = phone(told)
+        compose.setContent { Theme { ConversationScreen(phone, session, null, {}, {}, {}, {}) } }
+        compose.waitForIdle()
+        val list = phone.conversation(session).list
+        val name = "Take back the change at line 97"
+        val at = rows.indexOfFirst { (it.content as? Content.Undo)?.name == name }
+        val end = list.layoutInfo.viewportEndOffset - list.layoutInfo.afterContentPadding
+        val row = { list.layoutInfo.visibleItemsInfo.first { it.index == at }.let { it.offset..it.offset + it.size } }
+        val height = { it: IntRange -> it.last - it.first }
+        compose.runOnIdle { list.requestScrollToItem(at, height(row()) - end) }
+        compose.waitForIdle()
+        val before = row()
+        assertEquals(end, before.last)
+        compose.onNodeWithContentDescription(name).performClick()
+        val question = rows.mapNotNull { it.content as? Content.Undo }.first { it.asks }
+        val asked = rows[at].copy(content = question.copy(edge = (rows[at].content as Content.Undo).edge))
+        compose.runOnIdle { phone.take(Show.Rows(session, false, listOf(Change(at, 1, listOf(asked))), null)) }
+        compose.waitForIdle()
+        val after = row()
+        assertTrue("$before $after", height(after) > height(before) && after.first < before.first)
+        assertTrue("$after of $end", after.last <= list.layoutInfo.viewportEndOffset)
+    }
+
     /** Each change has a button of its own. For people who can't see that, they say which one it is. */
     @Test
     fun `changes can be taken back`() {

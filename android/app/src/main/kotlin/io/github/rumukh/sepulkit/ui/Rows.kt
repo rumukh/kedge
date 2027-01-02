@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
@@ -663,7 +665,14 @@ private fun Undo(undo: Content.Undo, act: (Boolean?) -> Unit) {
     // In a box, it's above the code, and the sign is where it has its own ones.
     val start = if (isInBox) space(0.5f) else 0.dp
     val hasGap = undo.edge?.hasGap == true
-    Column(Modifier.fillMaxWidth()) {
+    // If it was at the lower edge of the screen, there's no room there for what the host says.
+    val view = remember { BringIntoViewRequester() }
+    var known by remember { mutableStateOf(undo.problem) }
+    LaunchedEffect(undo.problem) {
+        if (undo.problem != null && undo.problem != known) view.bringIntoView()
+        known = undo.problem
+    }
+    Column(Modifier.fillMaxWidth().bringIntoViewRequester(view)) {
         if (hasGap || undo.done != null || !undo.asks) {
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 36.dp).padding(start = start),

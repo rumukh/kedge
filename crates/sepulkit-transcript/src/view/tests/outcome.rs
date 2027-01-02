@@ -3,7 +3,7 @@
 use super::*;
 use sepulkit_link::changes::{Summary, Undid};
 
-use crate::sample::outcome;
+use crate::{sample::outcome, undo};
 
 impl User<'_> {
     /// The host answers everything that the transcript wants to read.
@@ -144,10 +144,8 @@ fn the_list_becomes_visible_when_it_arrives(cx: &mut TestAppContext) {
     );
 }
 
-/// As soon as the host has answered, the way back is in the same place, however long the line above is now. Whoever clicks
-/// twice or holds the key down doesn't mean that.
-#[gpui_kit::test]
-fn a_second_click_does_not_put_it_back(cx: &mut TestAppContext) {
+/// A turn has changed two places in a file, and everybody can see them.
+fn with_changes(cx: &mut TestAppContext) -> User<'_> {
     let mut user = User::new(cx, outcome::drafts);
     user.resize(1_000.0, 600.0);
     for (line, reads) in [("4 files changed", 1), ("crates/desktop/src/store.rs", 0)] {
@@ -155,13 +153,25 @@ fn a_second_click_does_not_put_it_back(cx: &mut TestAppContext) {
         user.click(line);
         assert_eq!(user.answer_reads(), reads);
     }
-    // The button that's found is the one of the second change.
-    let button = user.middle("Undo") - user.place("fn write") + user.place("pub fn save_soon");
-    let wish = |user: &mut User| match &user.wants()[..] {
+    user
+}
+
+/// What the host has to do now.
+#[track_caller]
+fn wish(user: &mut User) -> undo::Order {
+    match &user.wants()[..] {
         [Want::Undo(order)] => order.clone(),
         wants => panic!("{wants:?}"),
-    };
+    }
+}
 
+/// As soon as the host has answered, the way back is in the same place, however long the line above is now. Whoever clicks
+/// twice or holds the key down doesn't mean that.
+#[gpui_kit::test]
+fn a_second_click_does_not_put_it_back(cx: &mut TestAppContext) {
+    let mut user = with_changes(cx);
+    // The button that's found is the one of the second change.
+    let button = user.middle("Undo") - user.place("fn write") + user.place("pub fn save_soon");
     user.click(button);
     let order = wish(&mut user);
     assert!(!order.params(String::new()).puts_back);
@@ -203,4 +213,24 @@ fn a_second_click_does_not_put_it_back(cx: &mut TestAppContext) {
     user.wait(3_000);
     user.keys("enter");
     wish(&mut user);
+}
+
+/// The button may be the last thing in the view. Nobody should have to look for the question then.
+#[gpui_kit::test]
+fn a_question_becomes_visible_as_a_whole(cx: &mut TestAppContext) {
+    let mut user = with_changes(cx);
+    let button = user.button("Undo").unwrap();
+    user.resize(1_000.0, f32::from(button.bottom()) + 10.0);
+    let button = user.middle("Undo");
+    user.click(button);
+    let order = wish(&mut user);
+    let text = "It has changed while `cargo fmt` ran. ".repeat(9);
+    user.update(|transcript, cx| transcript.undone(&order, Ok(Undid::Asks { text }), cx));
+    let (start, end) = (user.place("It has changed"), user.button("Leave").unwrap());
+    let height = user.cx.update(|window, _| window.viewport_size().height);
+    assert!(
+        start.y > px(0.0) && end.bottom() <= height,
+        "{start:?} {end:?}"
+    );
+    assert!(start.y < button.y, "{start:?} {button:?}");
 }

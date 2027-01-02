@@ -768,6 +768,11 @@ impl Transcript {
         self.look(cx);
         let changes = self.document.undone(order, answer);
         self.apply(&changes, cx);
+        // At the end of the view, there may be no room for what the host says.
+        if self.stays == Some((order.key, self.scroll.moves())) {
+            self.scroll.reveal(order.key);
+            self.stays = Some((order.key, self.scroll.moves()));
+        }
     }
 
     /// The names of models by their IDs.
