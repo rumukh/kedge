@@ -171,7 +171,11 @@ async fn a_company_is_added_used_and_removed() {
         .lines()
         .filter(|line| !line.starts_with([' ', '*']))
         .collect();
-    assert_eq!(titles, ["GitHub Copilot", "Anthropic"], "{shown}");
+    let expected = [
+        "GitHub Copilot",
+        "Anthropic, with the prices of a million tokens",
+    ];
+    assert_eq!(titles, expected, "{shown}");
 
     // The conversation goes there and comes back.
     fine(&rig, &["model", "anthropic/opus", "--session", talk.name()]);
@@ -886,21 +890,21 @@ async fn a_key_that_has_ended_is_replaced() {
     companies.refuse(KEY);
     let turn = client.ask(&talk, &prompt("Hi", &[say("hi")])).await;
     assert_eq!(turn.state, TurnState::Error);
-    let problem = "Anthropic doesn't accept the key any more. Maybe it has expired. `sepulkit source add anthropic` takes \
-                   a new one.";
+    let problem = "Anthropic doesn't accept the key any more. Maybe it has expired.";
+    let with_way = format!("{problem} `sepulkit source add anthropic` takes a new one.");
     let shown = serde_json::to_string(&turn).unwrap();
-    assert!(shown.contains(problem), "{shown}");
+    assert!(shown.contains(&with_way), "{shown}");
     let has_problem =
         |it: &Follower| (sources(it)[0].problem.as_deref() == Some(problem)).then_some(());
     client.until("the problem", has_problem).await;
     let list = fine(&rig, &["source"]);
     assert!(
         list.contains(&format!(
-            "Anthropic: 2 models, such as {OPUS}.\n  ! {problem}\n"
+            "Anthropic: 2 models, such as {OPUS}.\n  ! {with_way}\n"
         )),
         "{list}"
     );
-    assert!(fine(&rig, &["status"]).contains(&format!("! Anthropic: {problem}")));
+    assert!(fine(&rig, &["status"]).contains(&format!("! Anthropic: {with_way}\n")));
     // That has nothing to do with GitHub.
     let now = client.mirror.host.as_ref().unwrap().sign_in.clone();
     assert_eq!(now, account);

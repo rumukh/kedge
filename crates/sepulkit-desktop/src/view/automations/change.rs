@@ -16,12 +16,15 @@ use gpui_kit::{
     div,
 };
 use jiff::Zoned;
-use sepulkit_link::automations::{EntryExtra, Standing, difference, standing};
+use sepulkit_link::{
+    automations::{EntryExtra, Standing, difference, standing},
+    extension::Cost,
+};
 use sepulkit_transcript::safe;
 
 use super::{AutomationsPage, TRYING, failure, quiet, tell};
 use crate::{
-    automations::{Field, Key, Mistake, Texts, said},
+    automations::{Field, Key, Mistake, Texts, pays_in_dollars, said},
     devices::plain,
     view::{hosts::Hosts, look::Look as _},
 };
@@ -455,10 +458,20 @@ impl Render for Change {
         const OTHERS: &str = "For everything else, such as the folder or the model, tell an agent.";
 
         let host = self.hosts.read(cx).get(&self.key.host);
-        let hint = host.automation(&self.key.automation).map(|entry| {
+        let entry = host.automation(&self.key.automation);
+        let in_dollars = entry.is_some_and(|entry| pays_in_dollars(entry, host));
+        let hint = entry.map(|entry| {
             let texts = self.texts(cx);
             texts.hint(&self.before, entry, &Zoned::now()).into()
         });
+        let limit = self.limit.read(cx).value().trim().parse();
+        let about_limit = match limit {
+            Ok(limit) if in_dollars => {
+                let dollars = Cost::limit(limit, true);
+                format!("credits a day, which is {dollars}. If it's empty, there's no limit.")
+            }
+            _ => "credits a day. If it's empty, there's no limit.".to_owned(),
+        };
         let name = Input::new(&self.name).small().aria_label(NAME);
         let prompt = Textarea::new(&self.prompt).small().aria_label(PROMPT);
         let when = Input::new(&self.when).small().aria_label(WHEN);
@@ -478,7 +491,7 @@ impl Render for Change {
                     .w(cx.space(5.0))
                     .child(Input::new(&self.limit).small().aria_label(LIMIT)),
             )
-            .child(quiet("credits a day. If it's empty, there's no limit.", cx));
+            .child(quiet(about_limit, cx));
         let save = Button::new("save-automation")
             .small()
             .primary()

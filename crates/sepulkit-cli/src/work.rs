@@ -1597,6 +1597,21 @@ mod tests {
     }
 
     #[test]
+    fn the_list_says_what_a_model_costs() {
+        let models = [json!({ "input": 0.28, "output": 1.1 }), Value::Null].map(|prices| {
+            let model = json!({
+                "id": "one/a", "provider": "sepulkit", "name": "A",
+                "_meta": { "sepulkit": { "prices": prices } },
+            });
+            serde_json::from_value::<SessionModelInfo>(model).unwrap()
+        });
+        let lines = lines_of(models.iter(), None);
+        let lines: Vec<_> = lines.iter().map(|line| line.trim()).collect();
+        let id = "one/a                        A";
+        assert_eq!(lines, [&format!("{id}  $0.28 in, $1.10 out"), id]);
+    }
+
+    #[test]
     fn another_source_changes_no_names() {
         let model = |id: &str| -> SessionModelInfo {
             let model = json!({ "id": id, "provider": "sepulkit", "name": id.to_uppercase() });

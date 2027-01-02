@@ -806,7 +806,7 @@ fn a_session_goes_on_with_another_model_in_another_folder() {
     for hint in [
         "! Its model retired isn't there any more. `--model` chooses another one.\n",
         "! Its folder doesn't exist any more. `sepulkit move` chooses another one.\n",
-        "\"retired\", doesn't exist any more. Choose another one first.\n",
+        "\"retired\", isn't there any more. Choose another one first.\n",
     ] {
         assert!(refused.err.contains(hint), "{refused:?}");
     }

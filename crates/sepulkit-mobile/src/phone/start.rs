@@ -23,15 +23,12 @@ use tokio::time::sleep;
 
 use super::Core;
 use crate::{
-    message::{self, AllowsAll, Choice, Folders, Model, Scope, Show, Way},
+    message::{self, AllowsAll, Choice, Folders, Model, Move, Scope, Show, Way},
     talk::Talk,
 };
 
 /// If a device says faster than this what's in a folder, nobody has to read that it's coming.
 const PATIENCE: Duration = Duration::from_millis(400);
-
-/// In billionths. Less than this isn't worth a word.
-const LITTLE: u64 = 10_000_000;
 
 impl Core {
     // Folders.
@@ -393,7 +390,7 @@ fn explain(problem: NoFolder, on: &str) -> String {
     }
 }
 
-fn describe_model(model: &SessionModelInfo, host: &Host) -> Model {
+pub(super) fn describe_model(model: &SessionModelInfo, host: &Host) -> Model {
     let tokens = model.max_prompt_tokens.or(model.max_context_window);
     let tokens = tokens.and_then(|tokens| u64::try_from(tokens).ok());
     let levels = host::levels(model).into_iter().map(str::to_owned);
@@ -412,6 +409,7 @@ fn describe_model(model: &SessionModelInfo, host: &Host) -> Model {
             })
             .collect(),
         price: ModelExtra::of(model).prices.map(|prices| prices.words()),
+        source: host.source_of(&model.id).map(|source| source.id.clone()),
     }
 }
 
@@ -443,6 +441,13 @@ pub(super) fn scope(host: &Host, session: &str) -> Scope {
 }
 
 pub(super) fn text(note: &Note, place: Option<&str>, allows_all: AllowsAll) -> String {
+    if let Note::NeedsKey { source, problem } = note {
+        let place = place.unwrap_or("the computer");
+        return format!(
+            "{problem} A new one is entered on {place}: in the settings of Sepulkit, or with `sepulkit source add \
+             {source}`."
+        );
+    }
     match allows_all {
         AllowsAll::No => note.text(place),
         AllowsAll::Here => note.text_without_questions(place, false),
@@ -450,13 +455,21 @@ pub(super) fn text(note: &Note, place: Option<&str>, allows_all: AllowsAll) -> S
     }
 }
 
-/// What another level costs, if the model then has to read everything again.
-pub(super) fn price(extra: &SessionExtra) -> Option<String> {
-    let price = extra.cost_of_new_level.as_ref()?;
-    (price.nanos >= LITTLE).then(|| {
-        let price = price.words();
-        format!("Another level costs about {price}, because the model reads everything again.")
-    })
+/// What's different if the conversation goes on with another model, by the source of that one.
+pub(super) fn moves(host: &Host, session: &SessionExtra) -> Vec<Move> {
+    let Some(from) = &session.model else {
+        return Vec::new();
+    };
+    let sources = host.about.iter().flat_map(|about| &about.sources);
+    let sources = [None].into_iter().chain(sources.map(Some));
+    let moves = sources.filter_map(|source| {
+        let price = session.cost_of_new_level.as_ref();
+        Some(Move {
+            source: source.map(|source| source.id.clone()),
+            about: host.about_moving(&from.id, source, price)?,
+        })
+    });
+    moves.collect()
 }
 
 /// What they should know before going on with one that's there.

@@ -29,9 +29,6 @@ use crate::{
 /// A click on the button closes the menu before the button gets it. It shouldn't open it again.
 const SAME_CLICK: Duration = Duration::from_millis(400);
 
-/// In billionths. Less than this isn't worth a word.
-const LITTLE: u64 = 10_000_000;
-
 /// How long somebody has to stop typing before the host looks for a model.
 const BEFORE_SEARCH: Duration = Duration::from_millis(150);
 
@@ -304,37 +301,24 @@ impl Pane {
     /// whether it has to be read again, and what each token costs if the user gets a bill for that. While they go
     /// through the list, this keeps its height, so that the list above stays where it is.
     fn about_costs(&self, menu: &Menu, cx: &App) -> Option<impl IntoElement + use<>> {
-        let price = self.extra(cx).cost_of_new_level;
-        let price = price.filter(|price| price.nanos >= LITTLE);
+        let extra = self.extra(cx);
         let host = self.host(cx);
+        let about_level = host::about_new_level(&extra);
         let can_move = self.start.is_none() && host.has_several_sources();
         let has_bills = host.about.as_ref().is_some_and(|it| !it.sources.is_empty());
-        let lines = u8::from(price.is_some() || can_move) + u8::from(has_bills);
+        let lines = u8::from(about_level.is_some() || can_move) + u8::from(has_bills);
         if lines == 0 {
             return None;
         }
-        let (model, current) = (Self::looks_at(menu, cx)?, self.model(cx));
-        let is_current = current.as_ref().is_some_and(|it| it.id == model.id);
-        let source = |model: &str| host.source_of(model).map_or(COPILOT, |source| &source.name);
-        let goes_to =
-            current.filter(|current| can_move && source(&current.id) != source(&model.id));
-        let about_talk = match (goes_to, price) {
-            (Some(_), price) => {
-                let reads = match price {
-                    Some(_) => ", which reads all of it first",
-                    None => "",
-                };
-                let source = source(&model.id);
-                Some(format!("This conversation would go to {source}{reads}."))
+        let model = Self::looks_at(menu, cx)?;
+        let current = self.model(cx).filter(|_| self.start.is_none());
+        let about_talk = current.and_then(|current| match current.id == model.id {
+            true => about_level,
+            false => {
+                let (to, price) = (host.source_of(&model.id), extra.cost_of_new_level.as_ref());
+                host.about_moving(&current.id, to, price)
             }
-            (None, Some(price)) if is_current => Some(format!(
-                "Another level costs about {}, because the model reads everything again.",
-                price.words(),
-            )),
-            // Nobody should think that this is free.
-            (None, Some(_)) => Some("This model would have to read everything first, too.".into()),
-            (None, None) => None,
-        };
+        });
         let about_tokens = ModelExtra::of(model).prices.map(|prices| prices.words());
         let text = about_talk.into_iter().chain(about_tokens);
         let text = SharedString::from(text.collect::<Vec<_>>().join(" "));

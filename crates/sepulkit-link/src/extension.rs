@@ -1731,13 +1731,21 @@ impl Cost {
     /// A limit in credits for something that has cost this: `200 credits`, or `$2.00` if all of it was paid in
     /// dollars.
     pub fn as_limit(&self, credits: u32) -> String {
-        Self::limit(
-            credits,
-            self.in_dollars > 0 && self.in_dollars >= self.nanos,
-        )
+        Self::limit(credits, self.is_in_dollars())
     }
 
-    /// The same for something that hasn't cost anything yet.
+    /// Whether all of it was paid in dollars.
+    pub fn is_in_dollars(&self) -> bool {
+        self.in_dollars > 0 && self.in_dollars >= self.nanos
+    }
+
+    /// What [`words_of`](Self::words_of) would say about something that hasn't cost anything yet.
+    pub fn nothing_of(limit: u32, in_dollars: bool) -> String {
+        let nothing = if in_dollars { "$0" } else { "0" };
+        format!("{nothing} of {}", Self::limit(limit, in_dollars))
+    }
+
+    /// The same as [`as_limit`](Self::as_limit) for something like that.
     pub fn limit(credits: u32, in_dollars: bool) -> String {
         match in_dollars {
             true => dollars(u64::from(credits) * 1_000_000_000),
@@ -1857,6 +1865,40 @@ mod tests {
             in_dollars,
             ..Cost::credits(credits * 10_000_000 + in_dollars)
         }
+    }
+
+    /// Cheap models differ by fractions of a cent.
+    #[test]
+    fn a_price_is_as_exact_as_it_has_to_be() {
+        for (input, output, words, short) in [
+            (
+                3.0,
+                15.0,
+                "A million tokens cost $3 in and $15 out.",
+                "$3 in, $15 out",
+            ),
+            (
+                0.075,
+                0.3,
+                "A million tokens cost $0.075 in and $0.30 out.",
+                "$0.075 in, $0.30 out",
+            ),
+            (
+                0.0,
+                1.25,
+                "A million tokens cost $0 in and $1.25 out.",
+                "$0 in, $1.25 out",
+            ),
+            (0.0, 0.0, "This model costs nothing.", "free"),
+        ] {
+            let prices = ModelPrices { input, output };
+            assert_eq!(
+                (prices.words(), prices.short()),
+                (words.into(), short.into())
+            );
+        }
+        assert_eq!(Cost::nothing_of(200, true), "$0 of $2.00");
+        assert_eq!(Cost::nothing_of(1, false), "0 of 1 credit");
     }
 
     #[test]

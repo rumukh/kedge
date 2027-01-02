@@ -57,6 +57,8 @@ needs for that is in [Sepulkit on a server](server.md).
 - **Panels of extensions** are behind the puzzle piece of a conversation, and so are their commands, such
   as `/todo.add Buy milk`. Hold a cell of a board for what a right click does on a computer. If a panel
   wants keys, it has a button for the keyboard.
+- **A model of another company** says whose it is. Before you take it, you see what its tokens cost, and that
+  the conversation goes there. Keys for such companies are only entered on a computer.
 - **How you hear from your agents** is your choice, in the settings: at once, within a quarter of an
   hour, or not at all while the app is closed. "At once" needs a small notification that's always there,
   because Android ends such an app otherwise. No push service of anybody is involved. Some phones, such

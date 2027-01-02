@@ -104,14 +104,7 @@ fn describe(link: &Link) -> Vec<String> {
             count(source.models),
             example.unwrap_or_default()
         ));
-        let problem = source.problem.iter().map(|problem| {
-            let way = match source.needs_key {
-                true => format!(" `{program} source add {}` takes another one.", source.id),
-                false => String::new(),
-            };
-            format!("  ! {problem}{way}")
-        });
-        lines.extend(problem);
+        lines.extend(problem_of(source, &program).map(|problem| format!("  ! {problem}")));
     }
     lines.extend(host.offers.iter().map(|offer| {
         let SourceOffer {
@@ -120,6 +113,18 @@ fn describe(link: &Link) -> Vec<String> {
         format!("`{program} source add {id}` adds {name}: {about}.")
     }));
     lines
+}
+
+/// Why a source can't be used now, and what to do about it here.
+pub fn problem_of(source: &ModelSource, program: &str) -> Option<String> {
+    let problem = source.problem.as_ref()?;
+    Some(match source.needs_key {
+        true => format!(
+            "{problem} `{program} source add {}` takes a new one.",
+            source.id
+        ),
+        false => problem.clone(),
+    })
 }
 
 /// A source that the user has added, by its ID or its name.

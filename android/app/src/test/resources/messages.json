@@ -1300,7 +1300,9 @@
               "about": "Up to 1M tokens. It costs twice as much.",
               "isDefault": true
             }
-          ]
+          ],
+          "price": "A million tokens cost $3 in and $15 out.",
+          "source": "example"
         }
       ]
     },
@@ -1382,6 +1384,12 @@
           "context": "long"
         },
         "price": "Another level costs about 2 credits.",
+        "moves": [
+          {
+            "source": "example",
+            "about": "This conversation would go to Example."
+          }
+        ],
         "turn": "turn-1",
         "isAsking": true,
         "isStopping": false,
@@ -1483,6 +1491,7 @@
         "model": null,
         "choice": null,
         "price": null,
+        "moves": [],
         "turn": null,
         "isAsking": false,
         "isStopping": false,
@@ -1522,6 +1531,7 @@
         "model": null,
         "choice": null,
         "price": null,
+        "moves": [],
         "turn": null,
         "isAsking": false,
         "isStopping": false,

@@ -1745,7 +1745,8 @@ fn about(
         is_archived: entry.is_some_and(|entry| entry.is_archived),
         has_below: host.sessions.has_below(session),
         model: choice.map(|choice| describe(choice, host)),
-        price: start::price(&extra),
+        price: host::about_new_level(&extra),
+        moves: start::moves(host, &extra),
         choice: choice.map(|choice| start::describe_choice(choice, host)),
         is_stopping: talk.stopping.is_some() && talk.stopping == turn,
         usual: usual(host, session, chat),
@@ -1805,11 +1806,11 @@ fn about_new(host: &Host, desk: &Desk, start: &NewStart, now: Instant) -> messag
 
 /// A model and how hard it thinks, in words.
 fn describe(choice: &ModelSelection, host: &Host) -> String {
-    let name = host.model(&choice.id).map(|model| &model.name);
-    let name = name.unwrap_or(&choice.id);
+    let name = host.model(&choice.id).map(|model| host.name_of(model));
+    let name = name.unwrap_or_else(|| choice.id.clone());
     match host::level(choice) {
         Some(level) => format!("{name} · {level}"),
-        None => name.clone(),
+        None => name,
     }
 }
 
@@ -1922,6 +1923,124 @@ mod tests {
         });
         let about = about(Some(&host), None, &talk, None, now);
         (offers.unwrap().is_some(), about.allows_all)
+    }
+
+    /// In the same words as the window. Only keys are another matter: nobody enters one on a phone.
+    #[test]
+    fn a_conversation_says_whose_model_it_has_and_where_it_could_go() {
+        let key = SessionKey::new(&HostId::nobody(), "ahp-session:/a");
+        let device = Device {
+            name: "server".into(),
+            rights: Rights::Full,
+            seen: None,
+            is_paired: true,
+            address: None,
+        };
+        let look = |model: &str, new_level: Value| {
+            let mut host = Host::there(key.host.clone(), Link::to_nowhere(), device.clone());
+            let models = ["opus", "anthropic/opus", "openrouter/opus"].map(|id| {
+                let prices = json!({ "input": 5.0, "output": 25.0 });
+                let meta = id
+                    .contains('/')
+                    .then(|| json!({ "sepulkit": { "prices": prices } }));
+                json!({ "id": id, "provider": "sepulkit", "name": "Opus", "_meta": meta })
+            });
+            host.take(Update::Models(
+                serde_json::from_value(json!(models)).unwrap(),
+            ));
+            let refused = "Anthropic doesn't accept the key any more.";
+            let state = json!({
+                "instance": "018f0000-0000-7000-8000-000000000000", "version": "1", "process": 1,
+                "signIn": { "state": "unknown" }, "trustedFolders": [],
+                "sources": [
+                    { "id": "anthropic", "name": "Anthropic", "problem": refused, "needsKey": true },
+                    { "id": "openrouter", "name": "OpenRouter" },
+                ],
+            });
+            host.take(Update::About(serde_json::from_value(state).unwrap()));
+            let extra = json!({
+                "trusted": true, "costOfNewLevel": new_level,
+                "model": { "id": model, "config": { "thinkingLevel": "high" } },
+            });
+            let session = json!({
+                "provider": "sepulkit", "title": "A", "status": 1, "lifecycle": "ready",
+                "activeClients": [], "chats": [], "_meta": { "sepulkit": extra },
+            });
+            host.take(Update::Session {
+                session: key.session.clone(),
+                state: serde_json::from_value(session).unwrap(),
+            });
+            let talk = Talk::new(key.clone(), key.chat(), None);
+            (about(Some(&host), None, &talk, None, Instant::now()), host)
+        };
+        let moves = |about: &message::Talk| {
+            let moves = about.moves.iter();
+            let moves = moves.map(|it| (it.source.clone().unwrap_or_default(), it.about.clone()));
+            moves.collect::<Vec<_>>()
+        };
+        let expected = |moves: &[(&str, &str)]| {
+            let moves = moves.iter();
+            let moves = moves.map(|(source, about)| ((*source).to_owned(), (*about).to_owned()));
+            moves.collect::<Vec<_>>()
+        };
+
+        let credit = json!({ "nanos": 1_000_000_000, "unit": "copilot_ai_credit" });
+        let (about, host) = look("opus", credit);
+        assert_eq!(about.model.as_deref(), Some("Opus · high"));
+        assert_eq!(
+            moves(&about),
+            expected(&[
+                ("", "This model would have to read everything first, too."),
+                (
+                    "anthropic",
+                    "This conversation would go to Anthropic, which reads all of it first."
+                ),
+                (
+                    "openrouter",
+                    "This conversation would go to OpenRouter, which reads all of it first."
+                ),
+            ])
+        );
+        assert_eq!(about.notes, []);
+        let models = host
+            .models
+            .iter()
+            .map(|it| start::describe_model(it, &host));
+        let models: Vec<_> = models.map(|it| (it.name, it.source, it.price)).collect();
+        let price = Some("A million tokens cost $5 in and $25 out.".to_owned());
+        let of = |id: &str| Some(id.to_owned());
+        assert_eq!(
+            models,
+            [
+                ("Opus".to_owned(), None, None),
+                (
+                    "Opus · Anthropic".to_owned(),
+                    of("anthropic"),
+                    price.clone()
+                ),
+                ("Opus · OpenRouter".to_owned(), of("openrouter"), price),
+            ]
+        );
+
+        // Here, nobody knows what it costs to read it again.
+        let (about, _) = look("anthropic/opus", Value::Null);
+        assert_eq!(about.model.as_deref(), Some("Opus · Anthropic · high"));
+        assert_eq!(
+            moves(&about),
+            expected(&[
+                ("", "This conversation would go to GitHub Copilot."),
+                ("openrouter", "This conversation would go to OpenRouter."),
+            ])
+        );
+        let [note] = &about.notes[..] else {
+            panic!("{:?}", about.notes);
+        };
+        assert_eq!(
+            note.text,
+            "Anthropic doesn't accept the key any more. A new one is entered on server: in the settings of Sepulkit, \
+             or with `sepulkit source add anthropic`."
+        );
+        assert_eq!((note.is_obstacle, note.way), (false, message::Way::Model));
     }
 
     #[test]

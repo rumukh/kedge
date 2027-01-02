@@ -26,12 +26,12 @@ use sepulkit_link::{
     client::NOT_WELCOME,
     devices::{DEVICES, DevicesState, Rights},
     extension::{
-        self, CONTEXT_TIER, DEFAULT_CONTEXT, HostState, ModelSource, SessionExtra, THINKING_LEVEL,
-        Welcome,
+        self, CONTEXT_TIER, Cost, DEFAULT_CONTEXT, HostState, ModelSource, SessionExtra,
+        THINKING_LEVEL, Welcome,
     },
     memory,
     remote::known,
-    sources::source_of,
+    sources::{COPILOT, source_of},
 };
 use sepulkit_transcript::document::Document;
 
@@ -703,6 +703,31 @@ impl Host {
         unlisted.sum()
     }
 
+    /// What the user should know before a conversation goes on with another model, if that's from `to`. It may go to
+    /// somebody else, and whoever gets it has to read all of it. `new_level` is what
+    /// [that](SessionExtra::cost_of_new_level) costs with the model that it has now.
+    pub fn about_moving(
+        &self,
+        from: &str,
+        to: Option<&ModelSource>,
+        new_level: Option<&Cost>,
+    ) -> Option<String> {
+        let name = |source: Option<&ModelSource>| {
+            source.map_or_else(|| COPILOT.to_owned(), |source| source.name.clone())
+        };
+        let has_to_read = new_level.is_some_and(is_worth_a_word);
+        match (name(self.source_of(from)) != name(to), has_to_read) {
+            (true, true) => Some(format!(
+                "This conversation would go to {}, which reads all of it first.",
+                name(to)
+            )),
+            (true, false) => Some(format!("This conversation would go to {}.", name(to))),
+            // Nobody should think that this is free.
+            (false, true) => Some("This model would have to read everything first, too.".into()),
+            (false, false) => None,
+        }
+    }
+
     /// The model that a session uses next, or the one for new sessions.
     pub fn chosen(&self, session: Option<&str>) -> Option<ModelSelection> {
         match session {
@@ -739,6 +764,20 @@ fn in_the_list(session: Uri, moment: Option<Moment>) -> Vec<News> {
 /// What Sepulkit says about a session, besides what AHP has.
 pub fn extra(session: &SessionState) -> SessionExtra {
     extension::from_meta(session.meta.as_ref()).unwrap_or_default()
+}
+
+/// Less than a hundredth of a credit isn't.
+fn is_worth_a_word(price: &Cost) -> bool {
+    price.nanos >= 10_000_000
+}
+
+/// What it costs if the model of a session thinks harder or less hard from now on.
+pub fn about_new_level(session: &SessionExtra) -> Option<String> {
+    let price = session.cost_of_new_level.as_ref();
+    let price = price.filter(|price| is_worth_a_word(price))?.words();
+    Some(format!(
+        "Another level costs about {price}, because the model reads everything again."
+    ))
 }
 
 /// How hard a model can think, from least to most. Empty if there's nothing to choose.

@@ -836,6 +836,8 @@ data class About(
     val model: String? = null,
     val choice: Choice? = null,
     val price: String? = null,
+    /** What's different with another model. */
+    val moves: List<Move> = emptyList(),
     val turn: String? = null,
     val isAsking: Boolean = false,
     val isStopping: Boolean = false,
@@ -913,6 +915,10 @@ data class Model(
     val size: String,
     val levels: List<String>,
     val contexts: List<Context>,
+    /** What its tokens cost, if the user gets a bill for that. */
+    val price: String? = null,
+    /** Whose it is. Without it, that's GitHub Copilot. */
+    val source: String? = null,
 ) {
     @Serializable
     data class Context(
@@ -922,6 +928,9 @@ data class Model(
         val isDefault: Boolean,
     )
 }
+
+/** What the user should know before a conversation goes on with another model that's from this [source]. */
+@Serializable data class Move(val source: String?, val about: String)
 
 @Serializable data class Choice(val model: String, val level: String?, val context: String?)
 

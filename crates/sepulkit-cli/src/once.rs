@@ -1654,8 +1654,9 @@ async fn status(link: &mut Link, json: bool) -> Result<()> {
     }
     line(&work::describe_sign_in(link));
     for source in &host.sources {
-        let problem = source.problem.iter();
-        problem.for_each(|problem| line(&format!("! {}: {problem}", source.name)));
+        if let Some(problem) = sources::problem_of(source, &link.program()) {
+            line(&format!("! {}: {problem}", source.name));
+        }
     }
     if host.allows_all == Some(true) {
         let command = format!("{} allow-all", link.program());
