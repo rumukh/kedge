@@ -454,8 +454,16 @@ fn report_in(changed: &Changed) -> Option<Report> {
 
 /// What has come of several turns, and then of the one that's still running.
 fn together(all: &AllChanged, running: Option<Report>) -> Report {
-    let known = all.known.iter().filter_map(report_in);
-    let mut whole = Report::together(known.chain(running).collect());
+    let mut known: Vec<(Vec<PromptId>, Report)> = Vec::new();
+    for changed in &all.known {
+        match (report_in(changed), known.last_mut()) {
+            (Some(report), _) => known.push((vec![changed.turn], report)),
+            (None, Some((turns, _))) => turns.push(changed.turn),
+            (None, None) => {}
+        }
+    }
+    known.extend(running.map(|report| (Vec::new(), report)));
+    let mut whole = Report::together(known);
     let unseen = (all.unknown > 0).then_some(Gap::Unseen(all.unknown));
     whole.evidence.gaps.extend(unseen);
     whole

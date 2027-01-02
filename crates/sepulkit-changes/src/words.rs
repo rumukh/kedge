@@ -10,7 +10,7 @@ use sepulkit_link::changes::{self, ChangedFile, Changes, Tone};
 use crate::{
     kinds::is_test,
     look::Name,
-    net::net,
+    net::{net, seen},
     rules::{Blind, Check, Checked, Difference, Evidence, Gap, Piece, Place, Since, Who},
     state::Hash,
 };
@@ -495,37 +495,25 @@ fn changed_file(name: String, pieces: &[Piece], is_own: bool) -> ChangedFile {
         _ => who,
     };
     let counts = sum.known > 0 && sum.unknown == 0;
-    let shown = |by: String, difference: &Difference| {
-        let diff = difference.text.as_ref()?.to_string();
-        Some(changes::Difference {
+    let differences = seen(pieces).into_iter().map(|it| {
+        let by = match it.pieces.len() {
+            1 if pieces.len() > 1 => upper(&by(&pieces[it.pieces.start].who)),
+            _ => String::new(),
+        };
+        let diff = it.difference.text.as_ref().map(ToString::to_string);
+        changes::Difference {
             by,
-            diff: Some(diff),
+            diff,
             content: None,
-        })
-    };
-    let has_several = pieces.len() > 1;
-    let differences: Vec<changes::Difference> = match net(pieces) {
-        // Nobody wants to read each step of the same agent.
-        Some(net) => shown(String::new(), &net).into_iter().collect(),
-        None => {
-            let each = pieces.iter().flat_map(|piece| {
-                let by = match has_several {
-                    true => upper(&by(&piece.who)),
-                    false => String::new(),
-                };
-                let differences = piece.differences.iter();
-                differences.filter_map(move |it| shown(by.clone(), it))
-            });
-            each.collect()
         }
-    };
+    });
     ChangedFile {
         name,
         added: (counts && !is_gone).then_some(sum.added),
         removed: (counts && !is_new).then_some(sum.removed),
         note,
         tone: Tone::Quiet,
-        differences,
+        differences: differences.collect(),
     }
 }
 
@@ -542,6 +530,7 @@ fn by(who: &Who) -> String {
             format!("by somebody else after {name} ran, which may have changed it, too")
         }
         Who::Between => "between two turns".into(),
+        Who::Undone => "taken back".into(),
         Who::Unknown => "nobody knows by whom".into(),
     }
 }

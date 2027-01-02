@@ -4,11 +4,14 @@
 //! together, their lines would be counted more than once. Only the differences are saved, and not the texts. But these
 //! have all lines that were changed, and those around them. So that's enough to put them together.
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use sepulkit_tools::diff::Diff;
 
-use crate::rules::{Difference, Piece};
+use crate::{
+    rules::{Difference, Piece},
+    state::is_same,
+};
 
 /// Nobody reads what's different in a longer one.
 const MOST_LINES: usize = 200_000;
@@ -16,11 +19,38 @@ const MOST_LINES: usize = 200_000;
 /// Stands for a line that nobody has seen. No text has it, because then it wouldn't count as one.
 const UNSEEN: char = '\0';
 
+/// A difference as people see it in a file.
+pub struct Seen<'a> {
+    pub difference: Cow<'a, Difference>,
+    /// Which pieces it's about. If these are several, it's what they come to all in all.
+    pub pieces: Range<usize>,
+}
+
+/// What people see as different in a file, one after the other. What nobody can compare is missing.
+pub fn seen(pieces: &[Piece]) -> Vec<Seen<'_>> {
+    if let Some(net) = net(pieces) {
+        // Nobody wants to read each step of the same agent.
+        return vec![Seen {
+            difference: Cow::Owned(net),
+            pieces: 0..pieces.len(),
+        }];
+    }
+    let each = pieces.iter().enumerate().flat_map(|(at, piece)| {
+        let compared = piece.differences.iter().filter(|it| it.text.is_some());
+        compared.map(move |difference| Seen {
+            difference: Cow::Borrowed(difference),
+            pieces: at..at + 1,
+        })
+    });
+    each.collect()
+}
 /// Everything that the agent has done with a file, as one difference. `None` if somebody else was at it in between, or if
 /// there's nothing to put together.
 pub fn net(pieces: &[Piece]) -> Option<Difference> {
     let is_known = |piece: &Piece| piece.who.is_own() && !piece.differences.is_empty();
-    if !pieces.iter().all(is_known) {
+    // For a file that Git ignores, nobody sees what has happened between two edits.
+    let has_no_gap = |it: &[Piece]| is_same(&it[0].after, &it[1].before);
+    if !pieces.iter().all(is_known) || !pieces.windows(2).all(has_no_gap) {
         return None;
     }
     let all: Vec<&Difference> = pieces.iter().flat_map(|piece| &piece.differences).collect();

@@ -773,6 +773,9 @@ impl Desk {
     /// See [`Found`].
     fn say(&mut self, shared: &Shared, turn: PromptId) {
         let report = self.span.as_ref().map(Report::of).unwrap_or_default();
+        if let Some(span) = &mut self.span {
+            span.is_reported(&report.evidence);
+        }
         let first = self.span.as_ref().map(|span| span.begun.turn);
         (shared.around.tell)(Found {
             turn,

@@ -58,6 +58,8 @@ pub struct Block {
 /// A part of a difference, from one line that starts with `@@` to the next one. It has some lines around the blocks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Section {
+    /// The line with `@@`.
+    pub head: Box<str>,
     /// Counted from 0.
     pub old: Range<usize>,
     pub new: Range<usize>,
@@ -112,8 +114,17 @@ impl Text {
         Some(Self(lines.collect()))
     }
 
+    pub const fn nothing() -> Self {
+        Self(Vec::new())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Whether these look the same to people.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.keys() == other.keys()
     }
 
     /// A line that nobody knows more about ends like the ones next to it.
@@ -304,7 +315,12 @@ pub fn sections(difference: &str) -> Option<Vec<Section>> {
             (block.old.end, block.new.end) = (at, to);
         }
         let is_whole = (at, to) == (old.end, new.end);
-        is_whole.then_some(Section { old, new, blocks })
+        is_whole.then(|| Section {
+            head: head.into(),
+            old,
+            new,
+            blocks,
+        })
     });
     sections.collect()
 }
