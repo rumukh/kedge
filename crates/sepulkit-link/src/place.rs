@@ -37,6 +37,11 @@ pub const PRICES: &str = "prices.json";
 /// What agents have thrown away.
 const SAVED: &str = "saved";
 
+/// See [`Place::saved`].
+pub fn saved_in(folder: &Path) -> PathBuf {
+    folder.join(SAVED)
+}
+
 /// Has the caches and temporary files of each folder that the user doesn't trust. Only programs from there may write in
 /// it.
 pub const STRANGERS: &str = "strangers";
@@ -210,7 +215,7 @@ impl Place {
 
     /// What agents have thrown away, for some days.
     pub fn saved(&self) -> PathBuf {
-        self.folder.join(SAVED)
+        saved_in(&self.folder)
     }
 
     /// Whether it's the folder that Sepulkit has if nobody wants another one, such as a test.

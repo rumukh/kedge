@@ -35,7 +35,7 @@ use crate::{
     look::{Look, Observer, name_of},
     others::{Did, Neighbour, Others},
     report::Report,
-    rules::{Blind, Check, Command, Difference, Edit, Place},
+    rules::{Blind, Check, Command, Difference, Edit, Place, Undone},
     span::{Span, Wanted},
     state::{File, Hash, LARGEST_TEXT},
     system,
@@ -61,6 +61,8 @@ pub struct Around {
     pub elsewhere: Elsewhere,
     /// A file that only this one uses. After a crash, the next one goes on with it.
     pub log: PathBuf,
+    /// What's in this folder is only for the agent, and has nothing to do with the project.
+    pub scratch: PathBuf,
     pub others: Others,
     /// What mustn't be in there, and not in what this tells either, see [`Report::of`].
     pub hidden: Hidden,
@@ -75,8 +77,26 @@ impl Around {
             hidden: self.hidden.clone(),
         }
     }
+
+    fn scratch(&self) -> Scratch {
+        let name = self.scratch.clone();
+        let real = paths::scratch(&name);
+        Scratch { name, real }
+    }
 }
 
+/// See [`Around::scratch`]. A path in there can begin with either of its names.
+struct Scratch {
+    name: PathBuf,
+    real: Option<PathBuf>,
+}
+
+impl Scratch {
+    fn has(&self, path: &Path) -> bool {
+        let mut names = [Some(&self.name), self.real.as_ref()].into_iter().flatten();
+        names.any(|name| paths::is_in(path, name))
+    }
+}
 /// What has come of a turn.
 #[derive(Clone, Debug)]
 pub struct Found {
@@ -178,6 +198,14 @@ enum Job {
         call: ExecutionId,
         at: Timestamp,
         details: Value,
+    },
+    /// See [`Span::has_undone`].
+    Undone {
+        first: PromptId,
+        edit: Box<Edit>,
+        undone: Box<Undone>,
+        path: PathBuf,
+        project: PathBuf,
     },
     Finish(PromptId),
     Show {
@@ -318,7 +346,6 @@ impl Watcher {
                 ended: now,
                 before: BTreeMap::new(),
                 after: BTreeMap::new(),
-                scratch: None,
                 outcome: None,
             }),
         })
@@ -331,6 +358,38 @@ impl Watcher {
             call,
             at: state.now(),
             details: outcome.details.clone(),
+        };
+        self.0.push_with(state, job);
+    }
+
+    /// Somebody has taken back what the agent had done in this file, or has put it back again. `first` is the first one of
+    /// the turns that it was about, and `project` its top. `by` is the name of this session if the agent did that itself.
+    pub fn has_undone(
+        &self,
+        undone: &Undone,
+        first: PromptId,
+        path: PathBuf,
+        project: PathBuf,
+        by: Option<&str>,
+    ) {
+        let mut state = self.0.state();
+        let edit = Edit {
+            name: undone.name.clone(),
+            begun: undone.at,
+            ended: state.now().max(undone.at),
+            has_worked: true,
+            before: undone.before.clone(),
+            after: undone.after.clone(),
+            difference: undone.difference.clone(),
+            by: by.map(Into::into),
+            ..Edit::default()
+        };
+        let job = Job::Undone {
+            first,
+            edit: Box::new(edit),
+            undone: Box::new(undone.clone()),
+            path,
+            project,
         };
         self.0.push_with(state, job);
     }
@@ -428,8 +487,6 @@ struct Ended {
     before: BTreeMap<PathBuf, Known>,
     /// The same after it.
     after: BTreeMap<PathBuf, Known>,
-    /// What's in there has nothing to do with the project.
-    scratch: Option<PathBuf>,
     /// What it says about itself, and what goes on in the background. `None` if nobody knows it.
     outcome: Option<(Value, Option<Background>)>,
 }
@@ -456,22 +513,11 @@ impl Known {
         let known = paths.filter_map(|path| Self::of(&path).map(|known| (path, known)));
         known.collect()
     }
-}
 
-/// What somebody finds out about a call before it begins.
-#[derive(Default)]
-struct Before {
-    files: BTreeMap<PathBuf, Known>,
-    scratch: Option<PathBuf>,
-}
-
-impl Before {
-    fn find(work: &Work, place: &Workplace) -> Self {
+    /// The files that a call is about, before it begins.
+    fn before(work: &Work, place: &Workplace) -> BTreeMap<PathBuf, Self> {
         let paths = paths_in(&work.tool, &work.arguments).unwrap_or_default();
-        Self {
-            files: Known::all(paths.iter().filter_map(|path| file_at(path, place))),
-            scratch: paths::scratch(&place.scratch),
-        }
+        Self::all(paths.iter().filter_map(|path| file_at(path, place)))
     }
 }
 
@@ -485,7 +531,7 @@ impl Call {
             if let Some(stop) = stop {
                 stop.stop();
             }
-            let _ = sender.send(Before::find(&theirs, &place));
+            let _ = sender.send(Known::before(&theirs, &place));
         }));
         let ready = async {
             if let Some(has_let_go) = has_let_go {
@@ -501,7 +547,7 @@ impl Call {
         let before = ready.ok().and_then(Result::ok).unwrap_or_default();
         let Some(ended) = &mut self.ended else { return };
         ended.begun = self.shared.now();
-        (ended.before, ended.scratch) = (before.files, before.scratch);
+        ended.before = before;
         let shell = work.arguments["command"].as_str();
         let shell = shell.filter(|_| work.tool == "shell");
         let text = match shell {
@@ -611,8 +657,24 @@ impl Desk {
                 },
                 false => command,
             }),
-            Job::Ended(ended) => self.end(&ended),
-            Job::BackgroundEnded { call, at, details } => self.end_background(call, at, &details),
+            Job::Ended(ended) => self.end(shared, &ended),
+            Job::BackgroundEnded { call, at, details } => {
+                self.end_background(shared, call, at, &details);
+            }
+            Job::Undone {
+                first,
+                mut edit,
+                mut undone,
+                path,
+                project,
+            } => {
+                // Nobody looks because of that. Between two turns, the first look of the next one has to find it.
+                self.neighbour.tell(&project, Did::Edit((*edit).clone()));
+                let Some(span) = &mut self.span else { return };
+                edit.name = name_of(&path, span.begun.base());
+                undone.name.clone_from(&edit.name);
+                span.has_undone(first, *edit, *undone);
+            }
             Job::Finish(turn) => self.finish(shared, turn),
             Job::Show { by, answer } => {
                 self.look(shared, by);
@@ -735,15 +797,16 @@ impl Desk {
         }
     }
 
-    fn end(&mut self, ended: &Ended) {
+    fn end(&mut self, shared: &Shared, ended: &Ended) {
         let Some(span) = &mut self.span else { return };
+        let scratch = shared.around.scratch();
         self.has_news = true;
         let call = ended.call.to_string();
         let known = span.find_command(&call).cloned();
         let mut command = known.unwrap_or_else(|| ended.as_command());
         command.ended = Some(ended.ended);
         if let (true, Some((details, _))) = (ended.is_edit, &ended.outcome) {
-            let edits = edits_of(details, ended, span.begun.base());
+            let edits = edits_of(details, ended, span.begun.base(), &scratch);
             span.edits(&call, edits.clone());
             // For others, it isn't a command any more either.
             command.changes_nothing = true;
@@ -754,8 +817,7 @@ impl Desk {
             return;
         }
         if let Some((details, background)) = &ended.outcome {
-            let scratch = ended.scratch.as_deref();
-            say_more(&mut command, details, &span.begun, scratch);
+            say_more(&mut command, details, &span.begun, &scratch);
             command.goes_on = background.is_some();
             command.ended = command.ended.filter(|_| background.is_none());
             if *background == Some(Background::Server) {
@@ -766,14 +828,20 @@ impl Desk {
         self.command(command);
     }
 
-    fn end_background(&mut self, call: ExecutionId, at: Timestamp, details: &Value) {
+    fn end_background(
+        &mut self,
+        shared: &Shared,
+        call: ExecutionId,
+        at: Timestamp,
+        details: &Value,
+    ) {
         let Some(span) = &self.span else { return };
         let Some(command) = span.find_command(&call.to_string()) else {
             return;
         };
         let mut command = command.clone();
         command.ended = Some(at);
-        say_more(&mut command, details, &span.begun, None);
+        say_more(&mut command, details, &span.begun, &shared.around.scratch());
         self.has_news = true;
         self.command(command);
     }
@@ -789,6 +857,9 @@ impl Desk {
         let hidden = &shared.around.hidden;
         let report = self.span.as_ref().map(|span| Report::of(span, hidden));
         let report = report.unwrap_or_default();
+        if let Some(span) = &mut self.span {
+            span.is_reported(&report.evidence);
+        }
         let first = self.span.as_ref().map(|span| span.begun.turn);
         (shared.around.tell)(Found {
             turn,
@@ -908,14 +979,11 @@ fn file_with(hash: Hash, known: Option<&Known>) -> File {
     }
 }
 
-fn edits_of(details: &Value, ended: &Ended, base: &Path) -> Vec<Edit> {
+fn edits_of(details: &Value, ended: &Ended, base: &Path, scratch: &Scratch) -> Vec<Edit> {
     let files = changed_in(details).into_iter();
     let failed = details["failed"].as_array().into_iter().flatten();
     let failed = failed.filter_map(Value::as_str).map(Path::new);
-    let is_in_project = |path: &Path| {
-        let scratch = ended.scratch.as_ref();
-        !scratch.is_some_and(|scratch| paths::is_in(path, scratch))
-    };
+    let is_in_project = |path: &Path| !scratch.has(path);
     let edit = |path: &Path| Edit {
         name: name_of(path, base),
         begun: ended.begun,
@@ -944,7 +1012,7 @@ fn edits_of(details: &Value, ended: &Ended, base: &Path) -> Vec<Edit> {
 }
 
 /// What's known about a command after its end.
-fn say_more(command: &mut Command, details: &Value, begun: &Begun, scratch: Option<&Path>) {
+fn say_more(command: &mut Command, details: &Value, begun: &Begun, scratch: &Scratch) {
     let runs = Vec::<Run>::deserialize(&details["checks"]).unwrap_or_default();
     let checks = runs.into_iter().map(|run| Check {
         name: run.name.into(),
@@ -961,9 +1029,9 @@ fn say_more(command: &mut Command, details: &Value, begun: &Begun, scratch: Opti
     command.has_gaps = details["missed_programs"] == true;
     let folder = details["folder"].as_str();
     let folder = folder.filter(|folder| {
-        let is_scratch = scratch.is_some_and(|scratch| paths::is_in(folder.as_ref(), scratch));
-        let is_elsewhere = || place_of(Some(folder), begun) == Place::Elsewhere;
-        !command.changes_nothing && begun.top.is_some() && !is_scratch && is_elsewhere()
+        let is_in_project = || place_of(Some(folder), begun) != Place::Elsewhere;
+        let is_known = || scratch.has(folder.as_ref()) || is_in_project();
+        !command.changes_nothing && begun.top.is_some() && !is_known()
     });
     command.elsewhere = folder.map(Into::into);
 }

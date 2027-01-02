@@ -962,6 +962,20 @@ impl Pane {
                 })
                 .detach();
             }
+            Want::Undo(order) => {
+                let session = self.key.session.clone();
+                let answer = {
+                    let order = order.clone();
+                    cx.background_spawn(async move { link.undo(&order, &session).await })
+                };
+                cx.spawn(async move |_, cx| {
+                    let answer = answer.await.map_err(|problem| problem.to_string());
+                    let _ = transcript.update(cx, |transcript, cx| {
+                        transcript.undone(&order, answer, cx);
+                    });
+                })
+                .detach();
+            }
             Want::Look(look) => cx.emit(Event::Look(look)),
             Want::Play { recording, from } => self.play(&recording, from, cx),
             Want::Pause => sound::pause(cx),

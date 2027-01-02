@@ -8,12 +8,13 @@
 use std::{error::Error, fs, path::Path};
 
 use sepulkit_desktop::key::{HostId, SessionKey};
-use sepulkit_link::extension::NOT_FOUND;
+use sepulkit_link::{changes::Undid, extension::NOT_FOUND};
 use sepulkit_mobile::{
-    message::{Change, Show, Talk},
+    message::{Change, Place, Show, Talk},
     rows,
 };
 use sepulkit_transcript::{
+    call::Detail,
     document::{Content, Document, Key},
     drawings::{self, Painter, Painters, Subject},
 };
@@ -34,7 +35,7 @@ struct Scene {
     open: &'static [&'static str],
 }
 
-const SCENES: [Scene; 10] = [
+const SCENES: [Scene; 11] = [
     Scene {
         name: "reply",
         title: "Why the cache is slow",
@@ -58,6 +59,12 @@ const SCENES: [Scene; 10] = [
         title: "Drafts survive a crash",
         fill: outcome::drafts,
         open: &["4 files changed", "store.rs"],
+    },
+    Scene {
+        name: "taken-back",
+        title: "Drafts survive a crash",
+        fill: outcome::taken_back,
+        open: &["4 files changed", "store.rs", "Cargo.lock"],
     },
     Scene {
         name: "outcomes",
@@ -133,7 +140,7 @@ fn draw(scene: &Scene) -> [Show; 2] {
         document.drawn(&order, drawings::make(&order.subject, &json));
     }
     for title in scene.open {
-        for key in with_title(&document, title) {
+        for key in with_title(&document, title, false) {
             document.toggle(key);
             for read in document.take_wanted() {
                 if let Some(content) = outcome::content(&read.uri) {
@@ -141,6 +148,9 @@ fn draw(scene: &Scene) -> [Show; 2] {
                 }
             }
         }
+    }
+    if scene.name == "taken-back" {
+        ask(&mut document);
     }
     let host: HostId = serde_json::from_value(json!("3k9q-example")).unwrap();
     let rows = document.rows().iter().enumerate();
@@ -157,6 +167,10 @@ fn draw(scene: &Scene) -> [Show; 2] {
         is_there: true,
         ..Talk::default()
     };
+    // It's long, and what matters is at its start.
+    let start = with_title(&document, "4 files changed", true);
+    let start = start.first().filter(|_| scene.name == "taken-back");
+    let start = start.and_then(|key| document.find(*key));
     let changes = vec![Change {
         at: 0,
         remove: 0,
@@ -171,17 +185,33 @@ fn draw(scene: &Scene) -> [Show; 2] {
             session,
             is_new: true,
             changes,
-            place: None,
+            place: start.map(|row| Place {
+                row: row as u32,
+                share: 0.0,
+                is_found: false,
+            }),
             opened: None,
         },
     ]
 }
 
-/// The rows that can be opened and have this in their titles.
-fn with_title(document: &Document, title: &str) -> Vec<Key> {
+/// Somebody has pressed the last button that takes something back, and the host isn't certain that it was the agent.
+fn ask(document: &mut Document) {
+    let rows = document.rows().iter();
+    let mut offers = rows.filter(|row| matches!(&*row.content, Content::Detail(Detail::Undo(_))));
+    let last = offers.next_back().expect("something can be taken back").key;
+    let (order, _) = document.undo(last, false);
+    let text = "`Cargo.lock` has changed while `cargo update -p image` ran, or just before that. So some of this can \
+                be from somebody else, and that would be taken back, too.";
+    let answer = Undid::Asks { text: text.into() };
+    document.undone(&order.expect("its button counts"), Ok(answer));
+}
+
+/// The rows that can be opened or closed and have this in their titles.
+fn with_title(document: &Document, title: &str, is_open: bool) -> Vec<Key> {
     let rows = document.rows().iter();
     let rows = rows.filter(|row| match &*row.content {
-        Content::Line(line) => line.is_open == Some(false) && line.title.text().contains(title),
+        Content::Line(line) => line.is_open == Some(is_open) && line.title.text().contains(title),
         _ => false,
     });
     rows.map(|row| row.key).collect()

@@ -1038,8 +1038,8 @@ pub(crate) fn read_all_changed(
             None => return Ok(AllChanged::default()),
         },
     };
-    // The number of the first turn, and then that of the last one and the place in the log. A later one that begins with
-    // the same turn replaces the one before.
+    // The number of the first turn, and then that of the last one and the place in the log. Of those that begin with the
+    // same turn, the one about the most turns counts, and then the latest.
     let mut places: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
     if has_table(db, "changes")? {
         let mut statement = db.prepare_cached(
@@ -1050,7 +1050,9 @@ pub(crate) fn read_all_changed(
         )?;
         let mut rows = statement.query([last])?;
         while let Some(row) = rows.next()? {
-            places.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+            let new = (row.get(1)?, row.get(2)?);
+            let known = places.entry(row.get(0)?).or_insert(new);
+            *known = new.max(*known);
         }
     }
     let is_known = |turn: i64| {

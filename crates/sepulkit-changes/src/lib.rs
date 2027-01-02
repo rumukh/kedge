@@ -8,9 +8,12 @@
 //! They never judge, and they never say more than they know. So each of them has a case in the tests in which
 //! something else would have been a wrong claim.
 
+pub mod back;
 mod caches;
 pub mod clock;
 pub mod compare;
+pub mod contents;
+pub mod disk;
 pub mod git;
 mod kinds;
 pub mod log;
@@ -22,5 +25,6 @@ pub mod rules;
 pub mod span;
 pub mod state;
 mod system;
+pub mod undo;
 pub mod watch;
 pub mod words;

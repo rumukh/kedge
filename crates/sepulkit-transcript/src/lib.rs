@@ -40,6 +40,7 @@ pub mod rich;
 pub mod scroll;
 pub mod select;
 pub mod spot;
+pub mod undo;
 #[cfg(feature = "view")]
 pub mod view;
 pub mod want;

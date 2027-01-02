@@ -24,8 +24,8 @@ use sepulkit_mobile::{
     parts::{Board, Cell, Choice as PartChoice, Form, Lines, Node, Shape, Style, Tone},
     pictures::Image,
     rows::{
-        Column, Content, DiffLine, Doing, End, Forward, Known, Link, Nested, Row, Sign, Status,
-        Text, Tool,
+        Column, Content, DiffLine, Doing, Edge, End, Forward, Known, Link, Nested, Row, Sign,
+        Status, Text, Tool,
     },
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -219,6 +219,16 @@ fn orders() -> Vec<Order> {
         Order::TryAgain {
             session: session.clone(),
             row: 4,
+        },
+        Order::Undo {
+            session: session.clone(),
+            row: 4,
+            answer: None,
+        },
+        Order::Undo {
+            session: session.clone(),
+            row: 4,
+            answer: Some(true),
         },
         Order::Copy {
             session: session.clone(),
@@ -499,6 +509,7 @@ fn kind_of_order(order: &Order) -> usize {
         Order::Front { .. } => 63,
         Order::At { .. } => 64,
         Order::GoTo { .. } => 65,
+        Order::Undo { .. } => 66,
     }
 }
 
@@ -1481,6 +1492,28 @@ fn contents() -> Vec<Content> {
             ],
             is_first: true,
             is_last: false,
+            is_undone: true,
+        },
+        Content::Undo {
+            edge: Some(Edge {
+                is_first: true,
+                has_gap: false,
+            }),
+            done: Some(plain("Taken back")),
+            button: some("Put back"),
+            name: some("Put back the change at line 3"),
+            is_under_way: false,
+            problem: None,
+            asks: false,
+        },
+        Content::Undo {
+            edge: None,
+            done: None,
+            button: None,
+            name: None,
+            is_under_way: true,
+            problem: Some(plain("It has changed while cargo fmt ran.")),
+            asks: true,
         },
         Content::Fold {
             text: "120 more lines".into(),
@@ -1591,6 +1624,7 @@ fn kind_of_content(content: &Content) -> usize {
         Content::Footer { .. } => 18,
         Content::Working { .. } => 19,
         Content::Images { .. } => 20,
+        Content::Undo { .. } => 21,
     }
 }
 
@@ -1609,9 +1643,9 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 65));
+    assert!(has_all(orders.iter().map(kind_of_order), 66));
     assert!(has_all(shows.iter().map(kind_of_show), 27));
-    assert!(has_all(contents().iter().map(kind_of_content), 20));
+    assert!(has_all(contents().iter().map(kind_of_content), 21));
     // The spacer is in a row.
     let nodes = nodes().iter().map(kind_of_node).collect::<Vec<_>>();
     assert!(has_all(nodes.into_iter().chain([2]), 16));

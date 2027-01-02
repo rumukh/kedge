@@ -37,6 +37,12 @@ pub struct File {
     /// Its size, and when it was written. That has to do for a file that nobody has read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<(u64, Timestamp)>,
+    /// Somebody has read it on the disk right before an edit, and the last commit when the turn began has the same.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_commit: bool,
+    /// It's a link. What's in it is where it leads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_link: bool,
     /// What's in it, if it's text and not too large.
     #[serde(skip)]
     pub text: Option<Arc<str>>,
@@ -54,9 +60,7 @@ impl File {
 
     /// As it is in a commit.
     pub fn in_git(bytes: &[u8]) -> Self {
-        // Git only has the address of a large file that's kept somewhere else.
-        let is_address = bytes.starts_with(b"version https://git-lfs.github.com/spec/");
-        let text = text(bytes).filter(|_| !is_address);
+        let text = text(bytes).filter(|_| !is_address(bytes));
         let on_windows = match &text {
             Some(text) if !text.contains('\r') => Hash::of(text.replace('\n', "\r\n").as_bytes()),
             _ => Hash::of(bytes),
@@ -65,7 +69,7 @@ impl File {
             hash: Some(Hash::of(bytes)),
             on_windows: Some(on_windows),
             text,
-            stamp: None,
+            ..Self::default()
         }
     }
 
@@ -88,6 +92,11 @@ impl File {
             _ => false,
         }
     }
+}
+
+/// Git only has the address of a large file that's kept somewhere else.
+pub fn is_address(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"version https://git-lfs.github.com/spec/")
 }
 
 /// Git's own form of a text is the same as the one that it writes to the disk.

@@ -30,6 +30,7 @@ import io.github.rumukh.sepulkit.ui.CommandDialogs
 import io.github.rumukh.sepulkit.ui.ConversationScreen
 import io.github.rumukh.sepulkit.ui.FolderScreen
 import io.github.rumukh.sepulkit.ui.From
+import io.github.rumukh.sepulkit.ui.LocalGate
 import io.github.rumukh.sepulkit.ui.Places
 import io.github.rumukh.sepulkit.ui.Screen
 import io.github.rumukh.sepulkit.ui.SessionsScreen
@@ -405,6 +406,111 @@ class ConversationTest {
         compose.waitForIdle()
         assertTrue("$before", before < list.layoutInfo.viewportEndOffset / 4)
         assertTrue("${below()}", below() >= list.layoutInfo.viewportEndOffset / 3)
+    }
+
+    /** What the host says about it also changes the line above, and that may get longer. */
+    @Test
+    fun `a button stays below the finger`() {
+        val told = scene("taken-back")
+        val session = (told.first() as Show.Talk).session
+        val rows = told.filterIsInstance<Show.Rows>().first().changes.single().rows
+        val phone = phone(told)
+        compose.setContent { Theme { ConversationScreen(phone, session, null, {}, {}, {}, {}) } }
+        compose.waitForIdle()
+        val list = phone.conversation(session).list
+        val button = rows.first { (it.content as? Content.Undo)?.edge != null }.id
+        val top = { list.layoutInfo.visibleItemsInfo.first { it.key == button }.offset }
+        val at = rows.indexOfLast { (it.content as? Content.Line)?.title?.text?.startsWith("4 files") == true }
+        val changeLine = { lines: Int ->
+            val line = (rows[at].content as Content.Line).copy(note = "Another line. ".repeat(lines * 4))
+            val change = Change(at, 1, listOf(rows[at].copy(content = line)))
+            compose.runOnIdle { phone.take(Show.Rows(session, false, listOf(change), null)) }
+            compose.waitForIdle()
+        }
+        val before = top()
+        compose.onNodeWithContentDescription("Put back the change at line 43").performClick()
+        for (lines in listOf(4, 5)) {
+            changeLine(lines)
+            assertEquals(before, top())
+        }
+        // Once they've gone somewhere else, it's like everywhere.
+        compose.runOnIdle { phone.conversation(session).hasMoved = true }
+        changeLine(6)
+        assertTrue("${top()} after $before", top() > before)
+    }
+
+    /** The button may be at the lower edge of the screen. Nobody should have to look for the question then. */
+    @Test
+    fun `a question of the host becomes visible as a whole`() {
+        val told = scene("taken-back")
+        val session = (told.first() as Show.Talk).session
+        val rows = told.filterIsInstance<Show.Rows>().first().changes.single().rows
+        val phone = phone(told)
+        compose.setContent { Theme { ConversationScreen(phone, session, null, {}, {}, {}, {}) } }
+        compose.waitForIdle()
+        val list = phone.conversation(session).list
+        val name = "Take back the change at line 97"
+        val at = rows.indexOfFirst { (it.content as? Content.Undo)?.name == name }
+        val end = list.layoutInfo.viewportEndOffset - list.layoutInfo.afterContentPadding
+        val row = { list.layoutInfo.visibleItemsInfo.first { it.index == at }.let { it.offset..it.offset + it.size } }
+        val height = { it: IntRange -> it.last - it.first }
+        compose.runOnIdle { list.requestScrollToItem(at, height(row()) - end) }
+        compose.waitForIdle()
+        val before = row()
+        assertEquals(end, before.last)
+        compose.onNodeWithContentDescription(name).performClick()
+        val question = rows.mapNotNull { it.content as? Content.Undo }.first { it.asks }
+        val asked = rows[at].copy(content = question.copy(edge = (rows[at].content as Content.Undo).edge))
+        compose.runOnIdle { phone.take(Show.Rows(session, false, listOf(Change(at, 1, listOf(asked))), null)) }
+        compose.waitForIdle()
+        val after = row()
+        assertTrue("$before $after", height(after) > height(before) && after.first < before.first)
+        assertTrue("$after of $end", after.last <= list.layoutInfo.viewportEndOffset)
+    }
+
+    /**
+     * Each change has a button of its own. For people who can't see that, they say which one it is. They change something
+     * on the computer, so the phone asks for a fingerprint first.
+     */
+    @Test
+    fun `changes can be taken back`() {
+        val orders = mutableListOf<Order>()
+        val told = scene("taken-back")
+        val session = (told.first() as Show.Talk).session
+        val all = told.filterIsInstance<Show.Rows>().first()
+        // Everything else would only be in the way.
+        val offers = all.changes.single().rows.filter { it.content is Content.Undo }
+        val phone = phone(listOf(told.first(), all.copy(changes = listOf(Change(0, 0, offers)), place = null)), orders)
+        val fingers = mutableListOf<() -> Unit>()
+        compose.setContent {
+            CompositionLocalProvider(LocalGate provides Gate { _, act -> fingers += act }) {
+                Theme { ConversationScreen(phone, session, null, {}, {}, {}, {}) }
+            }
+        }
+        compose.waitForIdle()
+        val (whole, first, other, asked) = offers.map { it.id }
+        val wanted = { orders.filterIsInstance<Order.Undo>().map { it.row to it.answer } }
+        for (name in listOf("Take back the other change", "Put back the change at line 43", "Take back the change at line 97")) {
+            compose.onNodeWithContentDescription(name).performClick()
+        }
+        // The host has asked whether they want it all the same. So its button is gone, and nobody takes it by mistake.
+        compose.onNodeWithContentDescription("Take back the change at line 7").assertDoesNotExist()
+        for (answer in listOf("Take it back", "Cancel")) compose.onNodeWithText(answer).performClick()
+        assertEquals(listOf<Pair<Int, Boolean?>>(asked to false), wanted())
+        compose.runOnIdle { fingers.forEach { it() } }
+        assertEquals(listOf(whole to null, first to null, other to null, asked to true), wanted().drop(1))
+
+        // While the host is at it, a second tap doesn't count. And if somebody else was faster than the finger, the
+        // button says something else.
+        fingers.clear()
+        // Sooner, it would be the second tap of two, and that selects a text.
+        compose.mainClock.advanceTimeBy(1_000)
+        compose.onNodeWithContentDescription("Take back the other change").performClick()
+        val busy = offers[0].copy(content = (offers[0].content as Content.Undo).copy(isUnderWay = true))
+        compose.runOnIdle { phone.take(Show.Rows(session, false, listOf(Change(0, 1, listOf(busy))), null)) }
+        compose.onNodeWithContentDescription("Take back the other change").assertIsNotEnabled()
+        compose.runOnIdle { fingers.single()() }
+        assertEquals(5, wanted().size)
     }
 
     /**

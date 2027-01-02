@@ -170,7 +170,11 @@ async fn become_work(app: &mut Driver) {
     app.press("enter");
     app.until_dialog(false).await;
     app.until_gone(("trust-it", 0_usize)).await;
-    assert!(!is_there(app));
+    app.until_pane("its own folder", |pane, cx| {
+        let folder = pane.folder(cx);
+        folder.is_some_and(|folder| folder.as_str() != project())
+    })
+    .await;
     app.picture("back");
 
     // If somebody has tidied up there, it has its folder again.

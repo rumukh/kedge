@@ -26,6 +26,7 @@ sepulkit-instructions.workspace = true
 sepulkit-link.workspace = true
 sepulkit-models.workspace = true
 sepulkit-paths.workspace = true
+sepulkit-saved.workspace = true
 sepulkit-store.workspace = true
 sepulkit-supervisor.workspace = true
 sepulkit-text.workspace = true

@@ -44,6 +44,9 @@ pub struct Look {
     /// It's from an earlier turn, because nobody had the time to look when this one began.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_old: bool,
+    /// The last commit at that time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Commit,
     /// What's different from the look before.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub changes: BTreeMap<Name, Change>,
@@ -242,6 +245,7 @@ impl Observer {
         self.last.as_ref().map(|last| Look {
             begun: last.begun,
             ended: last.ended,
+            commit: last.commit.clone(),
             ..Look::default()
         })
     }
@@ -261,6 +265,7 @@ impl Observer {
             ..Look::default()
         };
         let Status { commit, files } = project.status()?;
+        look.commit.clone_from(&commit);
         let mut names: BTreeSet<Name> = files.into_iter().collect();
         let before = self.last.as_ref();
         if let Some(before) = before {

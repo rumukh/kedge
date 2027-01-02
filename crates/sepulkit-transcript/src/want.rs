@@ -10,7 +10,7 @@ use ahp_types::{
 };
 
 use crate::{
-    contents::Read, document::Wish, drawings, gallery, link::Target, recording::Recording,
+    contents::Read, document::Wish, drawings, gallery, link::Target, recording::Recording, undo,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +53,9 @@ pub enum Want {
     /// An extension should draw a block of code, with `x-sepulkit/render`. Its answer goes to
     /// [`Transcript::drawn`](crate::view::Transcript::drawn).
     Draw(drawings::Order),
+    /// Takes back something that an agent has done, or puts it back again, with `x-sepulkit/undo`. The answer goes to
+    /// [`Transcript::undone`](crate::view::Transcript::undone).
+    Undo(undo::Order),
     /// A link, or a file that the agent has named.
     Open(Target),
     /// An image, above everything else. When it's closed, the transcript wants to know that, see
@@ -105,6 +108,7 @@ impl Want {
             | Self::ReadForSearch(_)
             | Self::Image(_)
             | Self::Draw(_)
+            | Self::Undo(_)
             | Self::Open(_)
             | Self::Look(_)
             | Self::Play { .. }
@@ -127,6 +131,7 @@ impl Want {
             | Self::ReadForSearch(_)
             | Self::Image(_)
             | Self::Draw(_)
+            | Self::Undo(_)
             | Self::Open(_)
             | Self::Look(_)
             | Self::Play { .. }

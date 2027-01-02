@@ -4,11 +4,14 @@
 //! together, their lines would be counted more than once. Only the differences are saved, and not the texts. But these
 //! have all lines that were changed, and those around them. So that's enough to put them together.
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use sepulkit_tools::diff::Diff;
 
-use crate::rules::{Difference, Piece};
+use crate::{
+    rules::{Difference, Piece},
+    state::is_same,
+};
 
 /// Nobody reads what's different in a longer one.
 const MOST_LINES: usize = 200_000;
@@ -16,15 +19,68 @@ const MOST_LINES: usize = 200_000;
 /// Stands for a line that nobody has seen. No text has it, because then it wouldn't count as one.
 const UNSEEN: char = '\0';
 
-/// Everything that the agent has done with a file, as one difference. `None` if somebody else was at it in between, or if
-/// there's nothing to put together.
-pub fn net(pieces: &[Piece]) -> Option<Difference> {
+/// A difference as people see it in a file.
+pub struct Seen<'a> {
+    pub difference: Cow<'a, Difference>,
+    /// Which pieces it's about. If these are several, it's what they come to all in all.
+    pub pieces: Range<usize>,
+}
+
+impl Seen<'_> {
+    /// Whether all of it is from the agent. `pieces` are those that it was made from.
+    pub fn is_own(&self, pieces: &[Piece]) -> bool {
+        pieces[self.pieces.clone()].iter().all(|it| it.who.is_own())
+    }
+}
+
+/// What people see as different in a file, one after the other. What nobody can compare is missing.
+pub fn seen(pieces: &[Piece]) -> Vec<Seen<'_>> {
+    let all = steps(pieces).into_iter();
+    all.filter(|it| it.difference.text.is_some()).collect()
+}
+
+/// The same with what nobody can compare.
+pub fn steps(pieces: &[Piece]) -> Vec<Seen<'_>> {
+    let (mut all, mut at) = (Vec::new(), 0);
+    while at < pieces.len() {
+        let end = end_of_work(pieces, at);
+        // Nobody wants to read each step of the same agent.
+        if let Some(net) = net(&pieces[at..end]) {
+            all.push(Seen {
+                difference: Cow::Owned(net),
+                pieces: at..end,
+            });
+            at = end;
+            continue;
+        }
+        for piece in &pieces[at..end] {
+            all.extend(piece.differences.iter().map(|difference| Seen {
+                difference: Cow::Borrowed(difference),
+                pieces: at..at + 1,
+            }));
+            at += 1;
+        }
+    }
+    all
+}
+
+/// Up to where the agent was the only one at the file, from this piece on.
+fn end_of_work(pieces: &[Piece], at: usize) -> usize {
     let is_known = |piece: &Piece| piece.who.is_own() && !piece.differences.is_empty();
-    if !pieces.iter().all(is_known) {
+    // For a file that Git ignores, nobody sees what has happened between two edits.
+    let goes_on = |it: &&[Piece]| it.iter().all(is_known) && is_same(&it[0].after, &it[1].before);
+    at + 1 + pieces[at..].windows(2).take_while(goes_on).count()
+}
+
+/// What all of this comes to, as one difference. `None` if it isn't all from the agent, or if there's nothing to put
+/// together.
+fn net(pieces: &[Piece]) -> Option<Difference> {
+    if !pieces.iter().all(|piece| piece.who.is_own()) {
         return None;
     }
     let all: Vec<&Difference> = pieces.iter().flat_map(|piece| &piece.differences).collect();
-    if all.len() < 2 {
+    // Every key looks the same in there. So nobody would see that one has become another.
+    if all.len() < 2 || all.iter().any(|it| it.hides_key()) {
         return None;
     }
     let all: Option<Vec<&str>> = all.iter().map(|it| it.text.as_deref()).collect();
@@ -43,8 +99,8 @@ fn together(changes: &[&str]) -> Option<Difference> {
         added,
         removed,
     } = Diff::new(old.as_bytes(), new.as_bytes());
-    // Somebody may have changed nothing but the ends of lines, and those aren't in there.
-    let text = text.filter(|text| !text.is_empty() && !text.contains(UNSEEN))?;
+    // It's empty if somebody has changed nothing but the ends of lines, or if a new file is empty.
+    let text = text.filter(|text| !text.contains(UNSEEN))?;
     Some(Difference {
         added: added as u64,
         removed: removed as u64,
@@ -183,7 +239,8 @@ mod tests {
         let both = below.replace("\n5\n", "\n5\nmore\nand more\n");
         is_right(&[&many, &below, &both, &both.replace("ninety", "90!")]);
         // It's the same again in the end.
-        assert_eq!(all(&["a\n", "b\n", "a\n"]), None);
+        let nothing = all(&["a\n", "b\n", "a\n"]).unwrap();
+        assert_eq!(nothing.text.as_deref(), Some(""));
         // These don't follow each other.
         let (one, other) = (diff("a\nb\n", "a\nB\n"), diff("x\ny\n", "x\nY\n"));
         let texts = [one.text.unwrap(), other.text.unwrap()];

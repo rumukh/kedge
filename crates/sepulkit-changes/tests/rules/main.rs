@@ -1,9 +1,11 @@
 //! The rules against stories and against random worlds. Most of them need neither Git nor a disk.
 
 mod around;
+mod back;
 mod fake;
 mod real;
 mod stories;
+mod undone;
 mod world;
 mod worlds;
 
@@ -62,16 +64,21 @@ fn what_is_claimed_has_happened() {
     let (pieces, checks) = (sum("pieces"), sum("checks"));
     for (what, most) in [
         ("pieces: two at the same file", pieces / 40),
-        ("pieces: somebody has taken back", pieces / 50_000 + 1),
+        ("pieces: somebody has taken back", pieces / 5_000 + 1),
         ("checks: one is missing", checks / 400 + 1),
         ("checks: nothing since, and", checks / 6_000 + 1),
         // Whoever says that they don't know it is never wrong, but it also says nothing.
         ("checks: not known", 0),
         ("pieces: unknown", pieces / 300),
+        // The same goes for what nobody can take back.
+        ("undo: stops: nobody", sum("undo: done") / 50),
+        ("undo: stops: touched", sum("undo: done") / 3),
     ] {
         let count = sum(what);
         assert!(count <= most, "{what}: {count}, and not {most}");
     }
+    assert!(sum("undo: done, and nobody else was there") > runs as usize / 5);
+    assert!(sum("put back: done") > runs as usize / 5);
 }
 
 /// Sepulkit ends now and then, and not always in an orderly way. Sometimes, the last things that it has written down are

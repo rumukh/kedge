@@ -567,6 +567,99 @@ async fn a_key_that_an_agent_finds_is_seen_by_nobody() {
     );
 }
 
+/// An agent changes what's next to a key, makes a file with one and deletes another one. Whoever takes that back gets the
+/// key again, or hears that it isn't possible. Nobody else gets to see it, and what stands for it is never in a file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_is_still_a_key_after_something_was_taken_back() {
+    let companies = Companies::new(&[KEY]);
+    let rig = Rig::new();
+    let path = rig.path_with_sepulkit();
+    let variables = [(REAL_TOOLS, "1"), ("PATH", path.to_str().unwrap())];
+    go_on_with(&rig, &companies, &variables);
+    add(&rig, "anthropic", KEY);
+    fine(&rig, &["trust", rig.project().to_str().unwrap()]);
+    let with_port = |port: u8| format!("ANTHROPIC_API_KEY={KEY}\nPORT={port}\n");
+    let read = |name: &str| {
+        let text = fs::read_to_string(rig.project().join(name)).ok();
+        text.map(|text| text.replace("\r\n", "\n"))
+    };
+    rig.file(".gitignore", "own.txt\n");
+    for name in ["known.txt", "old.txt"] {
+        rig.file(name, &with_port(1));
+    }
+    rig.commit_project();
+    rig.file("own.txt", &with_port(1));
+    let change = |name: &str| {
+        let arguments = json!({ "path": name, "old_text": "PORT=1", "new_text": "PORT=2" });
+        call("edit", arguments)
+    };
+    let shell = |command: &str| call("shell", json!({ "command": command }));
+    let steps = [
+        change("own.txt"),
+        change("known.txt"),
+        // Whoever wants to know that looks at the files. So it's certain that the next command has changed them.
+        shell("sepulkit changes"),
+        shell("cat own.txt > new.txt; rm old.txt"),
+        say("Done."),
+    ];
+    let text = prompt("Change the port", &steps);
+    fine(&rig, &["new", "--id", "one", "-m", OPUS, &text]);
+    let list = cli::json(&rig, &["changes", "one"]);
+    let files = list["files"].as_array().unwrap().iter();
+    let can_undo = files.map(|it| (it["name"].as_str().unwrap(), it["canUndo"] == true));
+    let expected = [
+        ("known.txt", false),
+        ("new.txt", true),
+        ("old.txt", true),
+        ("own.txt", false),
+    ];
+    assert_eq!(can_undo.collect::<Vec<_>>(), expected);
+
+    let undo = |name: &str| sepulkit(&rig, &["changes", "one", "--undo", name, "--sure"]);
+    for restarts in [false, true] {
+        if restarts {
+            rig.kill_host();
+            go_on_with(&rig, &companies, &variables);
+        }
+        let done = undo("own.txt");
+        let why = "Sepulkit can't bring this back, because there's a key in these lines of `own.txt`, and it never saves \
+                   keys.";
+        assert_eq!((done.code, done.err.trim()), (1, why));
+        assert_eq!(read("own.txt"), Some(with_port(2)));
+        for (name, before, after) in [
+            ("known.txt", Some(1), Some(2)),
+            ("new.txt", None, Some(2)),
+            ("old.txt", Some(1), None),
+        ] {
+            let done = undo(name);
+            assert_eq!(done.code, 0, "{done:?}");
+            assert_eq!(read(name), before.map(with_port), "{name}");
+            fine(&rig, &["changes", "one", "--redo", name]);
+            assert_eq!(read(name), after.map(with_port), "{name}");
+        }
+    }
+
+    // The agent hears what's different now.
+    assert_eq!(undo("known.txt").code, 0);
+    fine(&rig, &["prompt", "one", &prompt("Go on", &[say("Fine.")])]);
+    let asked = companies.asked();
+    let note = format!("ANTHROPIC_API_KEY={HIDDEN}\\n-PORT=2\\n+PORT=1");
+    assert!(asked.last().unwrap().rest.contains(&note), "{asked:?}");
+    for asked in asked {
+        assert_has_no_key(&asked.what, &asked.rest);
+    }
+    for arguments in [
+        &["show", "one"][..],
+        &["changes", "one", "--json"],
+        &["changes", "one", "--all", "--diff"],
+    ] {
+        assert_has_no_key("a command", &fine(&rig, arguments));
+    }
+    // The safety net keeps whole files of the user, and nothing else does.
+    rig.kill_host();
+    fs::remove_dir_all(rig.place.saved()).unwrap();
+    assert_no_file_has_a_key(&rig.place.folder);
+}
 /// An agent attaches a file or passes on what a command prints, and hasn't seen that there's a key in it.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_an_agent_sends_on_has_no_key() {

@@ -8,7 +8,7 @@ use ahp_types::{
     state::{ResponsePart, Turn},
 };
 use sepulkit_link::{
-    changes::{Changes, Summary, latest},
+    changes::{Changes, Summary, UNDO, Undid, Undo, latest},
     client::Client,
     extension::{self, NoteExtra},
 };
@@ -74,6 +74,30 @@ pub async fn add_differences(link: &mut Link, list: &mut Changes) -> Result<()> 
         }
     }
     Ok(())
+}
+
+/// The same for this file. `FILE:LINE` is only about one of its changes.
+pub fn about(wish: &Undo, file: &str) -> Result<Undo> {
+    let (file, line) = match file.rsplit_once(':') {
+        // `C:\a.txt` has one, too.
+        Some((name, line)) if !wish.puts_back && !line.contains(['/', '\\']) => {
+            let number = line.parse();
+            let problem = |_| format!("\"{line}\" isn't the number of a line.");
+            (name, Some(number.map_err(problem)?))
+        }
+        _ => (file, None),
+    };
+    Ok(Undo {
+        file: file.into(),
+        line,
+        ..wish.clone()
+    })
+}
+
+/// Takes back what an agent has done in a file, or puts it back again.
+pub async fn undo(link: &mut Link, wish: &Undo) -> Result<Undid> {
+    // Nobody wants this to happen later.
+    link.request_now(UNDO, wish).await
 }
 
 async fn read(link: &mut Link, address: &str) -> Result<String> {

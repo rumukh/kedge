@@ -461,13 +461,7 @@ impl Divider<'_> {
                     let note = Detail::Note(Rich::title("Nothing has changed."));
                     self.add(inside(place, "same"), gap, Content::Detail(note));
                 }
-                let last = pieces.len().saturating_sub(1);
-                for (index, piece) in pieces.into_iter().enumerate() {
-                    let diff = Detail::Diff {
-                        piece,
-                        is_first: index == 0,
-                        is_last: index == last,
-                    };
+                for (index, diff) in Detail::of_diff(pieces).enumerate() {
                     let gap = if index == 0 { gap } else { Gap::None };
                     self.add(inside(place, index), gap, Content::Detail(diff));
                 }

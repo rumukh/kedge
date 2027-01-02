@@ -13,11 +13,20 @@ use ahp_types::{
 
 use crate::{
     automations::AUTOMATIONS,
+    changes::Summary,
     client::Event,
     devices::{DEVICES, DevicesState},
     extension::{self, HostState},
     extensions::{self, EXTENSIONS, ExtensionsState, Panel, PanelState},
 };
+
+/// Brings somebody's copy of a chat up to date. AHP doesn't know all of these actions.
+pub fn apply_to_chat(chat: &mut ChatState, action: &StateAction) {
+    match Summary::from_action(action) {
+        Some(summary) => _ = summary.put_into(chat),
+        None => _ = apply_action_to_chat(chat, action),
+    }
+}
 
 /// Every channel the client has subscribed to.
 #[derive(Clone, Debug, Default)]
@@ -74,7 +83,7 @@ impl Mirror {
                     self.chats.remove(&gone.chat);
                 }
                 if let Some(chat) = self.chats.get_mut(channel) {
-                    apply_action_to_chat(chat, action);
+                    apply_to_chat(chat, action);
                 } else if let Some(session) = self.sessions.get_mut(channel) {
                     apply_action_to_session(session, action);
                 } else if channel == extension::HOST {

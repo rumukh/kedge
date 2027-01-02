@@ -1,6 +1,6 @@
 use ahp_types::state::ContentRef;
 use sepulkit_link::changes::{
-    ChangedFile, Changes, Check, Difference, Summary, Tone, WholeSession,
+    ChangedFile, Changes, Check, Difference, Part, Summary, Tone, Undid, Undo, Undone, WholeSession,
 };
 
 use super::*;
@@ -131,6 +131,7 @@ fn everything_behind_the_line_comes_with_a_click() {
         by: by.into(),
         diff,
         content,
+        ..Difference::default()
     };
     let whole = WholeSession {
         files: 5,
@@ -405,5 +406,459 @@ fn a_later_line_takes_the_place_of_those_before() {
         !show(&follower.document)
             .iter()
             .any(|row| row.contains("Three"))
+    );
+}
+
+const HEADS: [&str; 3] = ["@@ -1 +1 @@", "@@ -42 +42 @@", "@@ -90,0 +91 @@"];
+
+/// A file that the agent has changed at so many places. What's taken back of it are the places with these numbers,
+/// each group at once.
+fn own(name: &str, places: usize, undone: &[&[usize]]) -> ChangedFile {
+    let texts = ["\n-a\n+b\n", "\n-c\n+d\n", "\n+e\n"];
+    let places = HEADS.iter().zip(texts).take(places);
+    let diff: String = places.map(|(head, text)| format!("{head}{text}")).collect();
+    let part = |place: &usize| Part {
+        difference: 0,
+        head: HEADS[*place].into(),
+    };
+    let undone: Vec<Undone> = undone
+        .iter()
+        .enumerate()
+        .map(|(id, places)| Undone {
+            id: format!("{name} {id}"),
+            parts: places.iter().map(part).collect(),
+        })
+        .collect();
+    ChangedFile {
+        differences: match diff.is_empty() {
+            true => Vec::new(),
+            false => vec![Difference {
+                diff: Some(diff),
+                can_undo: true,
+                ..Difference::default()
+            }],
+        },
+        can_undo: true,
+        undone,
+        ..file(name, "")
+    }
+}
+
+/// A turn that has changed these files, and its open list.
+fn with_list(files: Vec<ChangedFile>) -> (Chat, Follower) {
+    let mut chat = Chat::default();
+    let mut follower = Follower::new();
+    chat.prompt("Go");
+    chat.outcome(&summary("Some files changed", ""));
+    chat.end(1_000);
+    follower.check(&chat);
+    follower.click("#> quiet: Some files changed");
+    let list = Changes {
+        files,
+        ..Changes::default()
+    };
+    follower.answer_list("x:/Some files changed", &list);
+    (chat, follower)
+}
+
+impl Follower {
+    /// The rows from where somebody can take something back.
+    fn undos(&self) -> Vec<String> {
+        let rows = show(&self.document).into_iter();
+        let rows = rows.filter_map(|row| Some(row.split_once("undo")?.1.trim().to_owned()));
+        rows.collect()
+    }
+
+    /// Presses the button of the one with this number. Returns what the host has to do.
+    fn undo(&mut self, number: usize, is_sure: bool) -> Option<undo::Order> {
+        let rows = self.document.rows().iter();
+        let mut keys = rows
+            .filter(|row| matches!(&*row.content, Content::Detail(Detail::Undo(_))))
+            .map(|row| row.key);
+        let key = keys.nth(number).unwrap();
+        let (order, changes) = self.document.undo(key, is_sure);
+        self.apply(changes);
+        order
+    }
+
+    fn undone(&mut self, order: &undo::Order, answer: Result<Undid, &str>) {
+        let changes = self.document.undone(order, answer.map_err(Into::into));
+        self.apply(changes);
+    }
+}
+
+#[test]
+fn each_change_and_each_file_can_be_taken_back() {
+    let binary = ChangedFile {
+        undone: vec![Undone {
+            id: "whole".into(),
+            parts: Vec::new(),
+        }],
+        can_undo: false,
+        ..own("gone.png", 0, &[])
+    };
+    for (file, expected) in [
+        // If there's only one, nobody needs two buttons for it.
+        (own("a.rs", 1, &[]), &["[Take back]"][..]),
+        (own("a.rs", 1, &[&[0]]), &["Taken back [Put back]"]),
+        (
+            own("a.rs", 2, &[]),
+            &["[Take back both changes]", "[Take back]", "⋯ [Take back]"],
+        ),
+        (
+            own("a.rs", 3, &[]),
+            &[
+                "[Take back all 3 changes]",
+                "[Take back]",
+                "⋯ [Take back]",
+                "⋯ [Take back]",
+            ],
+        ),
+        (
+            own("a.rs", 3, &[&[1]]),
+            &[
+                "[Take back the other 2 changes]",
+                "[Take back]",
+                "⋯ Taken back [Put back]",
+                "⋯ [Take back]",
+            ],
+        ),
+        (
+            own("a.rs", 3, &[&[1], &[0]]),
+            &[
+                "[Take back the other change]",
+                "Taken back [Put back]",
+                "⋯ Taken back [Put back]",
+                "⋯ [Take back]",
+            ],
+        ),
+        (
+            own("a.rs", 2, &[&[1], &[0]]),
+            &[
+                "Both changes are taken back",
+                "Taken back [Put back]",
+                "⋯ Taken back [Put back]",
+            ],
+        ),
+        // What has gone together only comes back together.
+        (
+            own("a.rs", 3, &[&[1], &[0, 2]]),
+            &[
+                "2 changes are taken back [Put back]",
+                "Taken back",
+                "⋯ Taken back [Put back]",
+                "⋯ Taken back",
+            ],
+        ),
+        (
+            own("a.rs", 3, &[&[0, 1, 2]]),
+            &[
+                "All 3 changes are taken back [Put back]",
+                "Taken back",
+                "⋯ Taken back",
+                "⋯ Taken back",
+            ],
+        ),
+        // Nobody can compare it.
+        (own("new.png", 0, &[]), &["[Take back]"]),
+        (binary, &["Taken back [Put back]"]),
+        // The turn has gone on since, and the agent has changed something else.
+        (
+            own("a.rs", 1, &[&[]]),
+            &["An earlier change is taken back [Put back]", "[Take back]"],
+        ),
+        (
+            own("a.rs", 2, &[&[], &[1]]),
+            &[
+                "An earlier change is taken back [Put back]",
+                "[Take back the other change]",
+                "[Take back]",
+                "⋯ Taken back [Put back]",
+            ],
+        ),
+    ] {
+        let row = format!(".  > quiet: {} (+1 −0)", file.name);
+        let (_, mut follower) = with_list(vec![file.clone()]);
+        follower.click(&row);
+        assert_eq!(follower.undos(), expected, "{file:?}");
+
+        // Whoever may only watch sees the same, without the buttons.
+        let changes = follower.document.set_view_only(true);
+        follower.apply(changes);
+        let without = expected
+            .iter()
+            .map(|row| row.split('[').next().unwrap().trim());
+        let without: Vec<_> = without.filter(|row| !row.is_empty()).collect();
+        assert_eq!(follower.undos(), without);
+        let boxes = follower
+            .document
+            .rows()
+            .iter()
+            .filter(|row| match &*row.content {
+                Content::Detail(detail @ Detail::Diff { .. } | detail @ Detail::Undo(_)) => {
+                    detail.goes_on() == Some(false)
+                }
+                _ => false,
+            });
+        assert_eq!(boxes.count(), file.differences.len());
+        if !without.is_empty() {
+            assert_eq!(follower.undo(0, false), None);
+        }
+        let changes = follower.document.set_view_only(false);
+        follower.apply(changes);
+        assert_eq!(follower.undos(), expected);
+    }
+}
+
+#[test]
+fn what_somebody_else_has_done_stays() {
+    let others = |by: &str| Difference {
+        by: by.into(),
+        diff: Some(format!("{}\n-x\n+y\n", HEADS[1])),
+        ..Difference::default()
+    };
+    let mut file = own("a.rs", 1, &[]);
+    file.differences.insert(0, others("By somebody else"));
+    let (_, mut follower) = with_list(vec![file]);
+    follower.click(".  > quiet: a.rs (+1 −0)");
+    assert_eq!(follower.undos(), ["[Take back]"]);
+    let order = follower.undo(0, false).unwrap();
+    let wanted = order.params("x:/session".into());
+    let part = Part {
+        difference: 1,
+        head: HEADS[0].into(),
+    };
+    assert_eq!((wanted.part, wanted.is_sure), (Some(part), false));
+
+    // It's still on its way, so nobody knows how many there are.
+    let mut file = own("a.rs", 1, &[]);
+    file.differences.push(Difference {
+        content: far("x:/rest"),
+        can_undo: true,
+        ..Difference::default()
+    });
+    let (_, mut follower) = with_list(vec![file]);
+    follower.click(".  > quiet: a.rs (+1 −0)");
+    assert_eq!(follower.undos(), ["[Take back all changes]", "[Take back]"]);
+    follower.answer("x:/rest", Ok(format!("{}\n-x\n+y\n", HEADS[1])));
+    assert_eq!(
+        follower.undos(),
+        ["[Take back both changes]", "[Take back]", "⋯ [Take back]"]
+    );
+    assert_eq!(
+        follower
+            .undo(2, false)
+            .unwrap()
+            .undo
+            .part
+            .unwrap()
+            .difference,
+        1
+    );
+}
+
+/// From the click until the list says it.
+#[test]
+fn taking_something_back_has_an_answer() {
+    let (mut chat, mut follower) = with_list(vec![own("a.rs", 2, &[]), own("b.rs", 1, &[])]);
+    follower.click(".  > quiet: a.rs (+1 −0)");
+    let order = follower.undo(1, false).unwrap();
+    let wanted = order.params("x:/session".into());
+    let expected = Undo {
+        channel: "x:/session".into(),
+        turn: Some(chat.turn().to_owned()),
+        file: "a.rs".into(),
+        part: Some(Part {
+            difference: 0,
+            head: HEADS[0].into(),
+        }),
+        ..Undo::default()
+    };
+    assert_eq!(wanted, expected);
+    assert_eq!(follower.undos()[1], "[Take back] UnderWay");
+    assert_eq!(
+        follower.undo(1, false),
+        None,
+        "a second click changes nothing"
+    );
+
+    // Not without the user, if it isn't certain that it was the agent.
+    let asks = || Undid::Asks {
+        text: "It has changed while `cargo fmt` ran.".into(),
+    };
+    let question = "[Take back] Asks It has changed while cargo fmt ran.";
+    follower.undone(&order, Ok(asks()));
+    assert_eq!(follower.undos()[1], question);
+    assert_eq!(
+        follower.undo(1, false),
+        None,
+        "the same key twice isn't a yes"
+    );
+    let changes = follower.document.leave(order.key);
+    follower.apply(changes);
+    assert_eq!(follower.undos()[1], "[Take back]");
+    let order = follower.undo(1, false).unwrap();
+    follower.undone(&order, Ok(asks()));
+    let order = follower.undo(1, true).unwrap();
+    assert!(order.params(String::new()).is_sure);
+
+    let stopped = Undid::Stopped {
+        text: "Somebody has changed `a.rs` in line 1 since.".into(),
+        lines: Some([1, 1]),
+    };
+    follower.undone(&order, Ok(stopped));
+    let stopped = "[Take back] Stopped Somebody has changed a.rs in line 1 since.";
+    assert_eq!(follower.undos()[1], stopped);
+    let order = follower.undo(1, false).unwrap();
+    follower.undone(&order, Err("There's no connection."));
+    assert_eq!(
+        follower.undos()[1],
+        "[Take back] Stopped There's no connection."
+    );
+
+    // The chat says that there's a new list. Until that has come, the old one stays, but its buttons don't count any more.
+    let order = follower.undo(1, false).unwrap();
+    let keys = |follower: &Follower| -> Vec<Key> {
+        let rows = follower.document.rows().iter();
+        rows.map(|row| row.key).collect()
+    };
+    let before = keys(&follower);
+    let new = Summary {
+        list: "x:/Some files changed?1".into(),
+        ..summary("Some files changed", "a part of `a.rs` was taken back")
+    };
+    let list = Changes {
+        summary: Some(new.clone()),
+        files: vec![own("a.rs", 2, &[&[0]]), own("b.rs", 1, &[])],
+        ..Changes::default()
+    };
+    assert!(new.clone().put_into(&mut chat.state));
+    follower.update(&chat);
+    assert_eq!(follower.undos()[1], "[Take back] Old UnderWay");
+    let done = Undid::Done {
+        text: "Took back one change in `a.rs`.".into(),
+        list: Some(new.list.clone()),
+    };
+    follower.undone(&order, Ok(done));
+    assert_eq!(
+        follower.undos()[1],
+        "[Take back] Old Done Took back one change in a.rs."
+    );
+    for number in 0..follower.undos().len() {
+        assert_eq!(follower.undo(number, false), None);
+    }
+    follower.answer_list(&new.list, &list);
+    assert_eq!(follower.document.take_wanted(), []);
+    assert_eq!(
+        show(&follower.document)[1],
+        "#v quiet: Some files changed (a part of a.rs was taken back)"
+    );
+    assert_eq!(
+        follower.undos(),
+        [
+            "[Take back the other change]",
+            "Taken back [Put back] Done Took back one change in a.rs.",
+            "⋯ [Take back]"
+        ]
+    );
+    // Nothing has moved.
+    assert_eq!(keys(&follower), before);
+
+    let order = follower.undo(1, false).unwrap();
+    let wanted = order.params(String::new());
+    let expected = (true, Some("a.rs 0".to_owned()), None);
+    assert_eq!((wanted.puts_back, wanted.undone, wanted.part), expected);
+    follower.undone(&order, Ok(asks()));
+
+    // Whoever goes on doesn't have to read it again later.
+    follower.click(".  > quiet: b.rs (+1 −0)");
+    assert_eq!(follower.undos()[1], "Taken back [Put back]");
+
+    // Somebody else has put it back. What's there stays until the new list has come, but the line is new at once, and
+    // nobody has to answer a question about the old one.
+    let before = show(&follower.document);
+    let order = follower.undo(1, false).unwrap();
+    follower.undone(&order, Ok(asks()));
+    let newest = Summary {
+        list: "x:/Some files changed?2".into(),
+        ..summary("Some files changed", "no check seen")
+    };
+    assert!(newest.clone().put_into(&mut chat.state));
+    follower.update(&chat);
+    let after = show(&follower.document);
+    assert_eq!(after[1], "#v quiet: Some files changed (no check seen)");
+    let after: Vec<String> = after.iter().map(|row| row.replace(" Old", "")).collect();
+    assert_eq!(after[2..], before[2..]);
+    let list = Changes {
+        summary: Some(newest.clone()),
+        files: vec![own("a.rs", 2, &[]), own("b.rs", 1, &[])],
+        ..Changes::default()
+    };
+    follower.answer_list(&newest.list, &list);
+    assert_eq!(follower.undos()[1], "[Take back]");
+
+    // The answer can be faster than what the chat says.
+    let order = follower.undo(1, false).unwrap();
+    let last = Summary {
+        list: "x:/Some files changed?3".into(),
+        ..newest.clone()
+    };
+    let done = Undid::Done {
+        text: "Took back one change.".into(),
+        list: Some(last.list.clone()),
+    };
+    follower.undone(&order, Ok(done));
+    assert!(last.put_into(&mut chat.state));
+    follower.update(&chat);
+    let row = "[Take back] Old Done Took back one change.";
+    assert_eq!(follower.undos()[1], row);
+
+    let other = Summary {
+        list: "x:/another turn".into(),
+        ..newest
+    };
+    assert!(!other.put_into(&mut chat.state));
+}
+
+/// What's taken back in one turn is in the lists of all sessions after that.
+#[test]
+fn the_list_of_the_session_is_read_again() {
+    let mut chat = Chat::default();
+    let mut follower = Follower::new();
+    for title in ["One", "Two"] {
+        chat.prompt("Go");
+        chat.outcome(&summary(title, ""));
+        chat.end(1_000);
+    }
+    follower.check(&chat);
+    follower.click("#> quiet: Two");
+    let whole = WholeSession {
+        files: 1,
+        added: 1,
+        removed: 0,
+        list: "x:/session".into(),
+    };
+    let list = Changes {
+        session: Some(whole),
+        ..Changes::default()
+    };
+    follower.answer_list("x:/Two", &list);
+    follower.click(".  > group: All changes of this session: 1 file  +1 −0");
+    let session = |note: &str| Changes {
+        files: vec![file("a.rs", note)],
+        ..Changes::default()
+    };
+    follower.answer_list("x:/session", &session(""));
+    let newer = Summary {
+        list: "x:/One?1".into(),
+        ..summary("One", "`a.rs` was taken back")
+    };
+    assert!(newer.put_into(&mut chat.state));
+    follower.update(&chat);
+    follower.answer_list("x:/session", &session("taken back"));
+    let rows = show(&follower.document);
+    assert!(
+        rows.contains(&".      quiet: a.rs (+1 −0, taken back)".to_owned()),
+        "{rows:#?}"
     );
 }

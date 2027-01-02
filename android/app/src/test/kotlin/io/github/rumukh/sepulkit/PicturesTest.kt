@@ -309,6 +309,7 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                     "work",
                     "edits",
                     "outcome",
+                    "taken-back",
                     "outcomes",
                     "question",
                     "long-question",

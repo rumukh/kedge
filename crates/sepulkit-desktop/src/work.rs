@@ -27,6 +27,7 @@ use sepulkit_core::id::PromptId;
 use sepulkit_editor::{Part, Prompt};
 use sepulkit_link::{
     automations::{AUTOMATIONS, CHANGE_AUTOMATION, ChangeAutomation},
+    changes::{UNDO, Undid},
     choices::{CHOOSE, Choose, What},
     client::Failure,
     devices::{
@@ -49,6 +50,7 @@ use sepulkit_link::{
 use sepulkit_transcript::{
     contents::Read,
     gallery::{self, Order},
+    undo,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -400,6 +402,13 @@ impl Link {
 
     pub async fn read(&self, params: ResourceReadParams) -> Result<ResourceReadResult, Failure> {
         self.request("resourceRead", params).await
+    }
+
+    /// Takes back something that an agent has done, or puts it back again. Nobody wants that to happen hours later, so
+    /// this doesn't wait for a connection.
+    pub async fn undo(&self, order: &undo::Order, session: &str) -> Result<Undid, Failure> {
+        self.request_now(UNDO, order.params(session.to_owned()))
+            .await
     }
 
     /// All of a content that isn't text, such as a recording. It comes in pieces, because everything else on

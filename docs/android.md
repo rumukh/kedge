@@ -39,6 +39,8 @@ needs for that is in [Sepulkit on a server](server.md).
   new, and what has come of the one that a tap leads to: the last one that has failed, or else the last one
   that's new. The number beside it shows each run. Hold the row to mark all of them as read, or to put them
   away.
+- **What an agent has changed** is in the last line of its turn. A tap shows the list, and there, you can take
+  back a single change or all of a file, and put it back again.
 - **Without a connection,** you can still read the last ten conversations that you've opened, write, add
   pictures and files, and start sessions. What you've sent goes out as soon as a computer is there again, and
   only once.
