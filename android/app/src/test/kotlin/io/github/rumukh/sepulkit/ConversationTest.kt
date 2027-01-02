@@ -12,10 +12,6 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.dragAndDrop
 import androidx.compose.ui.test.getBoundsInRoot
-import androidx.compose.ui.test.hasClickAction
-import androidx.compose.ui.test.hasContentDescription
-import androidx.compose.ui.test.hasScrollToNodeAction
-import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.longClick
@@ -24,7 +20,6 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performMouseInput
-import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
@@ -418,36 +413,29 @@ class ConversationTest {
         val orders = mutableListOf<Order>()
         val told = scene("taken-back")
         val session = (told.first() as Show.Talk).session
-        val phone = phone(told, orders)
+        val all = told.filterIsInstance<Show.Rows>().first()
+        // Everything else would only be in the way.
+        val offers = all.changes.single().rows.filter { it.content is Content.Undo }
+        val phone = phone(listOf(told.first(), all.copy(changes = listOf(Change(0, 0, offers)), place = null)), orders)
         compose.setContent { Theme { ConversationScreen(phone, session, null, {}, {}, {}, {}) } }
         compose.waitForIdle()
-        val rows = phone.conversation(session).rows
-        val offers = rows.filter { it.content is Content.Undo }
         val (whole, first, other, asked) = offers.map { it.id }
-        val list = compose.onNode(hasScrollToNodeAction())
-        fun tap(name: String) {
-            list.performScrollToNode(hasContentDescription(name) or hasText(name))
-            compose.onNode(hasContentDescription(name) or hasText(name) and hasClickAction()).performClick()
+        for (name in listOf("Take back the other change", "Put back the change at line 43", "Take back the change at line 97")) {
+            compose.onNodeWithContentDescription(name).performClick()
         }
-        tap("Take back the other change")
-        tap("Put back the change at line 43")
-        tap("Take back the change at line 97")
         // The host has asked whether they want it all the same. So its button is gone, and nobody takes it by mistake.
-        tap("Take it back")
-        tap("Cancel")
+        compose.onNodeWithContentDescription("Take back the change at line 7").assertDoesNotExist()
+        for (answer in listOf("Take it back", "Cancel")) compose.onNodeWithText(answer).performClick()
         val wanted = listOf(whole to null, first to null, other to null, asked to true, asked to false)
         assertEquals(
             wanted.map { (row, answer) -> Order.Undo(session, row, answer) },
             orders.filterIsInstance<Order.Undo>(),
         )
-        compose.onNodeWithText("Take back").assertDoesNotExist()
 
         // While the host is at it, a second tap doesn't count.
-        val at = rows.indexOfFirst { it.id == whole }
-        val busy = rows[at].copy(content = (rows[at].content as Content.Undo).copy(isUnderWay = true))
-        compose.runOnIdle { phone.take(Show.Rows(session, false, listOf(Change(at, 1, listOf(busy))), null)) }
-        list.performScrollToNode(hasText("Take back the other change"))
-        compose.onNodeWithText("Take back the other change").assertIsNotEnabled()
+        val busy = offers[0].copy(content = (offers[0].content as Content.Undo).copy(isUnderWay = true))
+        compose.runOnIdle { phone.take(Show.Rows(session, false, listOf(Change(0, 1, listOf(busy))), null)) }
+        compose.onNodeWithContentDescription("Take back the other change").assertIsNotEnabled()
     }
 
     /**

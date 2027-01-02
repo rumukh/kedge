@@ -9,14 +9,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -39,6 +42,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -658,14 +662,15 @@ private fun Undo(undo: Content.Undo, act: (Boolean?) -> Unit) {
     val look = look
     // In a box, it's above the code, and the sign is where it has its own ones.
     val start = if (isInBox) space(0.5f) else 0.dp
+    val hasGap = undo.edge?.hasGap == true
     Column(Modifier.fillMaxWidth()) {
-        if (isInBox || undo.done != null || !undo.asks) {
+        if (hasGap || undo.done != null || !undo.asks) {
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 36.dp).padding(start = start),
                 Arrangement.spacedBy(space(0.5f)),
                 Alignment.CenterVertically,
             ) {
-                if (undo.edge?.hasGap == true) Text("⋯", style = look.mono.copy(color = look.quiet))
+                if (hasGap) Text("⋯", style = look.mono.copy(color = look.quiet))
                 val fill = Modifier.weight(1f)
                 if (undo.done != null) RichText(undo.done, look.small, fill)
                 else if (isInBox) Spacer(fill)
@@ -679,12 +684,18 @@ private fun Undo(undo: Content.Undo, act: (Boolean?) -> Unit) {
             }
         }
         val problem = undo.problem ?: return@Column
-        Column(Modifier.padding(start = start, end = start, bottom = space(0.5f))) {
-            Signed(Icon.Warning, look.warning) { RichText(problem, look.small) }
-            if (undo.asks) {
-                Row(horizontalArrangement = Arrangement.spacedBy(space(0.3f))) {
-                    TextButton({ act(true) }) { Text("Take it back") }
-                    TextButton({ act(false) }) { Text("Cancel") }
+        Box(Modifier.padding(start = start, top = space(0.3f), end = start, bottom = space(0.5f))) {
+            Signed(Icon.Warning, look.warning) {
+                Column {
+                    RichText(problem, look.small)
+                    // Their words begin where the text does.
+                    if (undo.asks) {
+                        val padding = ButtonDefaults.TextButtonContentPadding
+                        Row(Modifier.offset(-padding.calculateStartPadding(LocalLayoutDirection.current))) {
+                            TextButton({ act(true) }) { Text("Take it back") }
+                            TextButton({ act(false) }) { Text("Cancel") }
+                        }
+                    }
                 }
             }
         }

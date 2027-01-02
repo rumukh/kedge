@@ -10,7 +10,7 @@ use std::{error::Error, fs, path::Path};
 use sepulkit_desktop::key::{HostId, SessionKey};
 use sepulkit_link::{changes::Undid, extension::NOT_FOUND};
 use sepulkit_mobile::{
-    message::{Change, Show, Talk},
+    message::{Change, Place, Show, Talk},
     rows,
 };
 use sepulkit_transcript::{
@@ -140,7 +140,7 @@ fn draw(scene: &Scene) -> [Show; 2] {
         document.drawn(&order, drawings::make(&order.subject, &json));
     }
     for title in scene.open {
-        for key in with_title(&document, title) {
+        for key in with_title(&document, title, false) {
             document.toggle(key);
             for read in document.take_wanted() {
                 if let Some(content) = outcome::content(&read.uri) {
@@ -167,6 +167,10 @@ fn draw(scene: &Scene) -> [Show; 2] {
         is_there: true,
         ..Talk::default()
     };
+    // It's long, and what matters is at its start.
+    let start = with_title(&document, "4 files changed", true);
+    let start = start.first().filter(|_| scene.name == "taken-back");
+    let start = start.and_then(|key| document.find(*key));
     let changes = vec![Change {
         at: 0,
         remove: 0,
@@ -181,7 +185,11 @@ fn draw(scene: &Scene) -> [Show; 2] {
             session,
             is_new: true,
             changes,
-            place: None,
+            place: start.map(|row| Place {
+                row: row as u32,
+                share: 0.0,
+                is_found: false,
+            }),
             opened: None,
         },
     ]
@@ -199,11 +207,11 @@ fn ask(document: &mut Document) {
     document.undone(&order.expect("its button counts"), Ok(answer));
 }
 
-/// The rows that can be opened and have this in their titles.
-fn with_title(document: &Document, title: &str) -> Vec<Key> {
+/// The rows that can be opened or closed and have this in their titles.
+fn with_title(document: &Document, title: &str, is_open: bool) -> Vec<Key> {
     let rows = document.rows().iter();
     let rows = rows.filter(|row| match &*row.content {
-        Content::Line(line) => line.is_open == Some(false) && line.title.text().contains(title),
+        Content::Line(line) => line.is_open == Some(is_open) && line.title.text().contains(title),
         _ => false,
     });
     rows.map(|row| row.key).collect()
