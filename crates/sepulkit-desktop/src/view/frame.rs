@@ -121,6 +121,8 @@ pub struct Frame {
     picker: Option<picker::Picker>,
     viewer: Option<viewer::Open>,
     renaming: Option<session::Renaming>,
+    /// It's finding out what the user has to know before something is deleted.
+    asking: Option<Task<()>>,
     /// Why nothing gets to the disk.
     not_saved: Option<String>,
     /// It's taking the place of another window, and nobody sees it yet.
@@ -220,6 +222,7 @@ impl Frame {
             picker: None,
             viewer: None,
             renaming: None,
+            asking: None,
             not_saved: None,
             is_coming: false,
             is_leaving: false,

@@ -766,6 +766,8 @@ data class About(
     val project: String? = null,
     /** It isn't about a project. */
     val isChat: Boolean = false,
+    /** The folder isn't there any more. */
+    val lacksFolder: Boolean = false,
     val place: String = "",
     val folder: String? = null,
     val isTrusted: Boolean? = null,

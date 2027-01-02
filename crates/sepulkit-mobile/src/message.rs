@@ -816,6 +816,8 @@ pub struct Talk {
     pub project: Option<String>,
     /// It isn't about a project.
     pub is_chat: bool,
+    /// The folder isn't there any more.
+    pub lacks_folder: bool,
     /// The device where the agent works.
     pub place: String,
     /// Where it works there, the way in which people write it.

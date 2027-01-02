@@ -137,8 +137,8 @@ pub struct Files {
     /// The latest come first. Some may be missing.
     names: Vec<String>,
     count: usize,
-    /// Their folder, if it's only one.
-    pub folder: Option<Uri>,
+    /// Their folders, and the devices that they're on. If the user says yes, these go.
+    folders: Vec<(HostId, Uri)>,
     /// A device hasn't said it in time.
     is_unsure: bool,
 }
@@ -149,40 +149,65 @@ const PATIENCE: Duration = Duration::from_secs(1);
 impl Files {
     /// Asks the hosts of these sessions. If there's nobody to ask, the result is already there.
     pub fn find(all: &[Known]) -> Result<Self, impl Future<Output = Self> + Send + use<>> {
-        let mut hosts: BTreeMap<&HostId, (Link, Vec<Uri>)> = BTreeMap::new();
-        for (host, entry) in all {
-            let asked = hosts.entry(&host.id);
-            let (_, sessions) = asked.or_insert_with(|| (host.link.clone(), Vec::new()));
-            sessions.push(entry.key.session.clone());
+        struct Asked {
+            link: Link,
+            sessions: Vec<Uri>,
+            /// The folders that the list knows.
+            folders: Vec<Uri>,
         }
-        let has_any = |id: &HostId| {
-            let has_one = |(host, entry): &Known| host.id == *id && entry.chat_folder.is_some();
-            all.iter().any(has_one)
-        };
-        let asked = hosts.into_iter().filter(|(id, _)| has_any(id));
-        let asked: Vec<_> = asked.map(|(_, asked)| asked).collect();
-        if asked.is_empty() {
+        let mut hosts: BTreeMap<HostId, Asked> = BTreeMap::new();
+        for (host, entry) in all {
+            let asked = hosts.entry(host.id.clone()).or_insert_with(|| Asked {
+                link: host.link.clone(),
+                sessions: Vec::new(),
+                folders: Vec::new(),
+            });
+            asked.sessions.push(entry.key.session.clone());
+            asked.folders.extend(entry.chat_folder.clone());
+        }
+        hosts.retain(|_, asked| !asked.folders.is_empty());
+        if hosts.is_empty() {
             return Ok(Self::default());
         }
         Err(async move {
-            let answers = asked.into_iter().map(|(link, sessions)| async move {
-                let asked = async { timeout(PATIENCE, link.goes_along(sessions)).await };
-                link.with_tokio(asked).await
+            let answers = hosts.into_iter().map(|(id, asked)| async move {
+                let Asked { link, sessions, .. } = asked;
+                let along = async { timeout(PATIENCE, link.goes_along(sessions)).await };
+                (id, asked.folders, link.with_tokio(along).await)
             });
             let mut files = Self::default();
-            let mut folders = Vec::new();
-            for answer in join_all(answers).await {
-                let Ok(Ok(along)) = answer else {
-                    files.is_unsure = true;
-                    continue;
+            for (id, known, answer) in join_all(answers).await {
+                let folders = match answer {
+                    Ok(Ok(along)) => {
+                        files.names.extend(along.names);
+                        files.count += along.count;
+                        along.folders
+                    }
+                    // Then the user hears that all of them go.
+                    _ => {
+                        files.is_unsure = true;
+                        known
+                    }
                 };
-                files.names.extend(along.names);
-                files.count += along.count;
-                folders.extend(along.folders);
+                let folders = folders.into_iter().map(|folder| (id.clone(), folder));
+                files.folders.extend(folders);
             }
-            files.folder = folders.pop().filter(|_| folders.is_empty());
             files
         })
+    }
+
+    /// Their folder, if it's only one.
+    pub fn only_folder(&self) -> Option<&Uri> {
+        match &self.folders[..] {
+            [(_, folder)] => Some(folder),
+            _ => None,
+        }
+    }
+
+    /// The folders on this device.
+    pub fn folders_on(&self, host: &HostId) -> Vec<Uri> {
+        let folders = self.folders.iter().filter(|(id, _)| id == host);
+        folders.map(|(_, folder)| folder.clone()).collect()
     }
 
     /// Such as `a.txt, b.png and 3 more`. `None` if there's nothing.

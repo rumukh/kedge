@@ -72,7 +72,14 @@ const STARTS_AGENTS: &str = "It runs again and again and uses Sepulkit itself. S
 /// Whether a command that looks first uses `sepulkit` for more than to look. An agent that runs it once
 /// could do that, too, but then somebody knows what comes of it.
 fn may_start_agents(command: &str) -> bool {
-    const WORDS: [&str; 5] = ["new", "prompt", "resume", "automation", "automations"];
+    const WORDS: [&str; 6] = [
+        "new",
+        "chat",
+        "prompt",
+        "resume",
+        "automation",
+        "automations",
+    ];
     let command = command.to_lowercase();
     let mut words = command.split(|letter: char| !letter.is_alphanumeric());
     command.contains("sepulkit") && words.any(|word| WORDS.contains(&word))

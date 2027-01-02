@@ -22,7 +22,8 @@ mod work;
 
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    iter,
+    path::PathBuf,
     sync::{
         Arc,
         mpsc::{self, Receiver, RecvTimeoutError},
@@ -96,6 +97,8 @@ pub enum Job {
     },
     Delete {
         name: String,
+        /// The folders of chats that may go along with everything in them.
+        with_folders: Vec<PathBuf>,
         reply: Reply,
     },
     /// Sends the state, and from then on everything that changes it.
@@ -419,10 +422,18 @@ enum Ending {
     Stop,
     Delete {
         name: String,
-        replies: Vec<Reply>,
-        /// Who wants that, see [`Job::By`].
-        by: Vec<Option<GrantId>>,
+        /// Everybody who wants that.
+        wishes: Vec<Deletion>,
     },
+}
+
+struct Deletion {
+    /// See [`Job::By`].
+    by: Option<GrantId>,
+    /// See [`Job::Delete`].
+    with_folders: Vec<PathBuf>,
+    /// `None` if nobody waits for that.
+    reply: Option<Reply>,
 }
 
 pub struct Actor {
@@ -557,13 +568,18 @@ impl Actor {
         let devices = &self.host.devices;
         let is_lost = |(ending, _): &mut (Ending, Instant)| match ending {
             Ending::Stop => false,
-            Ending::Delete { by, .. } => by.iter().all(|by| devices.check(*by).is_err()),
+            Ending::Delete { wishes, .. } => {
+                let mut wishes = wishes.iter();
+                wishes.all(|wish| devices.check(wish.by).is_err())
+            }
         };
-        if let Some((Ending::Delete { replies, by, .. }, _)) = self.ending.take_if(is_lost) {
+        if let Some((Ending::Delete { wishes, .. }, _)) = self.ending.take_if(is_lost) {
             // It was still waiting for something that runs. The agent has stopped for that.
             open.look_at_change();
-            for (reply, by) in replies.into_iter().zip(by) {
-                reply.send(devices.check(by));
+            for Deletion { by, reply, .. } in wishes {
+                if let Some(reply) = reply {
+                    reply.send(devices.check(by));
+                }
             }
         }
     }
@@ -682,7 +698,11 @@ impl Actor {
                 });
                 reply.send(created.map(|()| Value::Null));
             }
-            Job::Delete { name, reply } => self.delete(name, reply),
+            Job::Delete {
+                name,
+                with_folders,
+                reply,
+            } => self.delete(name, with_folders, Some(reply)),
             Job::Subscribe {
                 connection,
                 part,
@@ -808,8 +828,8 @@ impl Actor {
             }
             Job::TidyUp { is_outdated } => self.tidy_up(is_outdated),
             Job::Forget(name) => {
-                if self.is_forgettable() {
-                    self.delete_for(name, None);
+                if self.is_forgettable() && !self.host.has_last_files(self.id) {
+                    self.delete(name, Vec::new(), None);
                 }
             }
             Job::Outdated => {
@@ -1048,8 +1068,6 @@ impl Actor {
         }
         // For the first list of models, that can take long.
         let model = model.map_or_else(|| host.default_model(), Ok)?;
-        // Otherwise, the folder of a chat could go in this moment.
-        let _held = host.chats.hold();
         let chat = match &folder {
             None => Some(host.new_chat_folder()?),
             Some(_) => None,
@@ -1071,7 +1089,13 @@ impl Actor {
             folder: folder.clone(),
             model,
         };
+        // Until others can see that this one has the folder.
+        let kept = match may_lack_folder {
+            true => None,
+            false => host.chats.keep(&folder)?,
+        };
         let created = host.store.create(new, host.setup(None), now());
+        drop(kept);
         let sent_from = match &started_by {
             Some(agent) => host.sent_from(agent.session.as_deref(), &folder),
             None => sent_from,
@@ -1090,7 +1114,7 @@ impl Actor {
             allow_all_in_run: like.in_run,
             ..Marks::default()
         };
-        host.chats.mark(&mut marks, &folder);
+        host.chats.mark(&mut marks, &folder, Vec::new());
         if matches!(created, Err(StoreError::AlreadyExists)) {
             self.mark_again(marks)?;
             return Err(StoreError::AlreadyExists.into());
@@ -1170,17 +1194,15 @@ impl Actor {
         }
     }
 
-    fn delete(&mut self, name: String, reply: Reply) {
-        if let Some((Ending::Delete { replies, by, .. }, _)) = &mut self.ending {
-            replies.push(reply);
-            by.push(self.by);
-            return;
+    fn delete(&mut self, name: String, with_folders: Vec<PathBuf>, reply: Option<Reply>) {
+        let wish = Deletion {
+            by: self.by,
+            with_folders,
+            reply,
+        };
+        if let Some((Ending::Delete { wishes, .. }, _)) = &mut self.ending {
+            return wishes.push(wish);
         }
-        self.delete_for(name, Some(reply));
-    }
-
-    /// `None` if nobody waits for that.
-    fn delete_for(&mut self, name: String, reply: Option<Reply>) {
         if let Some(open) = &mut self.open {
             // If deleting fails, the agent mustn't go on as if nothing had happened.
             open.report(Input::Hold);
@@ -1191,8 +1213,7 @@ impl Actor {
         }
         let ending = Ending::Delete {
             name,
-            replies: reply.into_iter().collect(),
-            by: vec![self.by],
+            wishes: vec![wish],
         };
         self.ending = Some((ending, Instant::now() + LONGEST_END));
     }
@@ -1216,30 +1237,28 @@ impl Actor {
         if let Some(open) = self.open.take() {
             open.changes.close();
         }
-        let Ending::Delete { name, replies, .. } = ending else {
+        let Ending::Delete { name, wishes } = ending else {
             return;
         };
         let info = self.host.store.read(self.id).and_then(|it| it.info()).ok();
         self.host.ongoing.release_build_servers(self.id);
         let host = self.host.clone();
-        let held = host.chats.hold();
-        let has_one = info.as_ref().is_some_and(|it| host.chats.of(it).is_some());
-        let chat_folder = match has_one {
-            true => host.chat_folders_to_delete(&[self.id]).pop(),
-            false => None,
-        };
+        // Whoever can't decide anything here any more can't agree to this either.
+        let agree = wishes.iter().filter(|it| host.devices.check(it.by).is_ok());
+        let agreed: Vec<&PathBuf> = agree.flat_map(|it| &it.with_folders).collect();
+        let leave = host.take_leave(self.id, &agreed);
         // They can have something open in there, also those of other sessions.
         #[cfg(windows)]
         {
             let scratch = host.store.scratch_path(self.id);
-            let folders = [Some(&*scratch), chat_folder.as_deref()];
-            host.ongoing.free(folders.into_iter().flatten());
+            let folders = iter::once(&*scratch).chain(leave.folders());
+            host.ongoing.free(folders);
         }
-        let deleted = self.delete_now(chat_folder.as_deref());
-        drop(held);
+        let deleted = leave.prepare().and_then(|()| self.delete_now());
+        leave.end(deleted.is_ok());
         let lost = info.map(|info| Lost {
             sent_from: Marks::of(&info).sent_from,
-            is_chat: Marks::of(&info).is_chat,
+            is_chat: host.chats.find(&info.folder).is_some(),
             folder: Some(info.folder).filter(|folder| !folder.as_os_str().is_empty()),
         });
         if let Some(coming) = self.coming.take() {
@@ -1251,22 +1270,13 @@ impl Actor {
             self.tell_deleted(&name, lost.unwrap_or_default());
             self.host.extensions.forget_session(&self.host.hub, &name);
         }
-        for reply in replies {
+        for reply in wishes.into_iter().filter_map(|it| it.reply) {
             reply.send(deleted.clone().map(|()| Value::Null));
         }
     }
 
-    /// `folder` goes, too. Nobody else has it.
-    fn delete_now(&self, folder: Option<&Path>) -> Result<(), Fault> {
+    fn delete_now(&self) -> Result<(), Fault> {
         let (store, imports) = (&self.host.store, &self.host.imports);
-        if let Some(folder) = folder {
-            store.delete_folder(folder).map_err(|error| {
-                let folder = folder.display();
-                let problem =
-                    format!("Can't delete {folder}, and it belongs to this session: {error}");
-                Fault::internal(problem)
-            })?;
-        }
         // This comes first. Otherwise the next import could bring the session back.
         let is_known = imports.leave_out(store, self.id);
         let is_known = is_known.map_err(|error| Fault::internal(error.to_string()))?;

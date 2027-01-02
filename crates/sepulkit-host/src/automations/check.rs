@@ -50,6 +50,10 @@ impl Automations for Check {
                 sepulkit_paths::other_computer(folder, &[call.session_folder]).is_none()
                     && files::real_path(folder).is_ok_and(|it| host.is_trusted(&it))
             },
+            own_folder: &|automation| {
+                let id = automation.and_then(names::automation_id);
+                host.chats.of_automation(id.unwrap_or_default())
+            },
             counts: &|place| match place {
                 Place::Session(name) => host.find_called(name).there,
                 Place::Runs(automation) => {
@@ -85,6 +89,8 @@ struct World<'a> {
     /// In the time zone of the user.
     now: Zoned,
     is_trusted: &'a dyn Fn(&Path) -> bool,
+    /// The folder of the automation with this URI, if it isn't about a project. For a new one, it's one like that.
+    own_folder: &'a dyn Fn(Option<&str>) -> PathBuf,
     /// Whether anything asks the user there.
     counts: &'a dyn Fn(&Place) -> There,
 }
@@ -110,6 +116,8 @@ enum Elsewhere {
 /// Where the command looks that comes first.
 enum Folder {
     Here(PathBuf),
+    /// The one of the automation itself. Maybe it isn't there yet.
+    Own(PathBuf),
     /// Somewhere that can't be checked from here, in words.
     Elsewhere(String),
 }
@@ -209,7 +217,7 @@ impl World<'_> {
                     quote(&it.definition.title)
                 );
                 let details = Details::default();
-                let folder = self.folder(call, &details, false, Some(&it.definition));
+                let folder = self.folder(call, &details, false, Some(it));
                 let place = self.place(call, &details, Some(it));
                 self.of_repeating(&start, &it.definition, place)
                     .with(self.of_look(&it.definition, folder))
@@ -279,6 +287,7 @@ impl World<'_> {
             Some(Elsewhere::Device(_)) => Some(Place::Device),
             _ => self.place(call, details, known),
         };
+        let entry = known;
         let known = known.map(|it| &it.definition);
         let zone = details.zone.as_deref().map(when::zone);
         let zone = zone.unwrap_or_else(|| Ok(self.now.time_zone().clone()));
@@ -307,7 +316,7 @@ impl World<'_> {
             }
             None => {
                 let is_here = known.is_none() && call.session.is_some() && details.is_here(&new);
-                self.folder(call, details, is_here, known)
+                self.folder(call, details, is_here, entry)
             }
         };
         effect.with(self.of_look(&new, folder))
@@ -387,14 +396,19 @@ impl World<'_> {
         let Some(look) = DefinitionExtra::of(definition).look else {
             return AutomationEffect::default();
         };
+        let is_fine = match &folder {
+            Folder::Here(folder) => (self.is_trusted)(folder),
+            Folder::Own(_) => true,
+            Folder::Elsewhere(_) => false,
+        };
         ask(match folder {
-            Folder::Here(folder) if (self.is_trusted)(&folder) => {
+            Folder::Here(folder) | Folder::Own(folder) if is_fine => {
                 return AutomationEffect {
                     why_ask: None,
                     look: Some((look, folder)),
                 };
             }
-            Folder::Here(folder) => format!(
+            Folder::Here(folder) | Folder::Own(folder) => format!(
                 "The command that looks first would run in {}, and you don't trust that folder.",
                 quote(&folder.to_string_lossy())
             ),
@@ -409,7 +423,7 @@ impl World<'_> {
         call: &AutomationCall,
         details: &Details,
         is_here: bool,
-        known: Option<&AutomationDefinition>,
+        known: Option<&AutomationEntry>,
     ) -> Folder {
         let of_session = |session: &str| match is_own(call, session) {
             true => Folder::Here(call.session_folder.to_owned()),
@@ -425,19 +439,21 @@ impl World<'_> {
         if let Some(folder) = &details.folder {
             return Folder::Here(sepulkit_paths::absolute(current, folder));
         }
-        let Some(known) = known.filter(|_| !details.chat) else {
-            let home = details
-                .chat
-                .then(|| std::env::home_dir().unwrap_or_default());
-            return Folder::Here(home.unwrap_or_else(|| current.to_owned()));
+        let own = || Folder::Own((self.own_folder)(known.map(|it| &*it.resource)));
+        if details.chat {
+            return own();
+        }
+        let Some(known) = known.map(|it| &it.definition) else {
+            return Folder::Here(current.to_owned());
         };
         // What's there already stays where it is.
         if let Some(session) = DefinitionExtra::of(known).session {
             return of_session(&session);
         }
-        let folders = known.session.working_directories.iter().flatten();
-        let folder = folders.filter_map(|uri| files::path(uri)).next();
-        Folder::Here(folder.or_else(std::env::home_dir).unwrap_or_default())
+        let mut folders = known.session.working_directories.iter().flatten();
+        folders.next().map_or_else(own, |uri| {
+            Folder::Here(files::path(uri).unwrap_or_else(|| uri.into()))
+        })
     }
 }
 
@@ -468,6 +484,10 @@ mod tests {
             known: known.to_vec(),
             now: "2026-12-29T18:53:36+01:00[Europe/Berlin]".parse().unwrap(),
             is_trusted: &|folder| folder.starts_with(PROJECT),
+            own_folder: &|automation| {
+                let name = automation.unwrap_or("new").rsplit('/').next();
+                Path::new("/chats").join(name.unwrap_or_default())
+            },
             counts: &|place| {
                 let allows_all = match place {
                     Place::Session(name) => name.ends_with(FREE),
@@ -570,6 +590,11 @@ mod tests {
                 "automation|add|CI|--when|every 2 minutes|--once|--if|gh x|--folder|/other|x",
                 "The command that looks first would run in `/other`, and you don't trust that folder.",
             ),
+            // That one doesn't belong to anybody else.
+            (
+                "automation|add|CI|--when|every 2 minutes|--once|--if|gh x|--chat|x",
+                "|/chats/new: gh x",
+            ),
             (
                 "automation|add|CI|--when|every 2 minutes|--once|--if|gh x|--session|other|x",
                 "The command that looks first would run in the folder of another session, so Sepulkit \
@@ -645,6 +670,10 @@ mod tests {
         let known = [
             entry("News", "every hour", look),
             entry("Later", "tomorrow at 9:00", |_| {}),
+            entry("Chats", "every minute, until it has run once", |entry| {
+                look(entry);
+                entry.definition.session.working_directories = None;
+            }),
         ];
         let ask = |line: &str| effect(session, &known, line);
         let news = |start: &str, end: &str| {
@@ -673,6 +702,14 @@ mod tests {
             ),
             ("automation|change|News|--once", String::new()),
             ("automation|change|Later|Look again", String::new()),
+            (
+                "automation|change|Chats|--if|gh y",
+                "|/chats/chats: gh y".into(),
+            ),
+            (
+                "automation|change|News|--once|--chat",
+                "|/chats/news: gh x".into(),
+            ),
             (
                 "automation|resume|News",
                 news(

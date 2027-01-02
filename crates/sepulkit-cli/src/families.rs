@@ -5,6 +5,7 @@ use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
     iter::successors,
+    ops::Deref,
 };
 
 use ahp_types::{common::ROOT_RESOURCE_URI, state::SessionSummary};
@@ -192,19 +193,22 @@ impl Chosen {
         text
     }
 
-    /// What goes, too: what's in the folders of chats.
-    pub async fn files(&self, link: &mut Link) -> Result<Option<String>> {
+    pub fn is_single(&self) -> bool {
+        self.rows.len() == 1
+    }
+
+    /// What goes, too, if the user wants that: what's in the folders of chats.
+    pub async fn files(&self, link: &mut Link) -> Result<Files> {
         let has_folder = |(_, it): &Row| work::extra(it).chat_folder.is_some();
         if !self.rows.iter().any(has_folder) {
-            return Ok(None);
+            return Ok(Files::default());
         }
         let sessions = self.rows.iter().map(|(_, it)| it.resource.clone());
         let params = GoesAlong {
             channel: ROOT_RESOURCE_URI.into(),
             sessions: sessions.collect(),
         };
-        let along = link.request(GOES_ALONG, params).await?;
-        Ok(describe_files(&along, self.rows.len() == 1))
+        link.request(GOES_ALONG, params).await.map(Files)
     }
 
     /// What the user should know if these are gone, and what's below them isn't.
@@ -226,21 +230,36 @@ impl Chosen {
     }
 }
 
-fn describe_files(along: &Along, is_single: bool) -> Option<String> {
-    /// So that it's still a sentence.
-    const MOST: usize = 5;
-    let mut names: Vec<_> = along.names.iter().take(MOST).cloned().collect();
-    let more = along.count.saturating_sub(names.len());
-    names.extend((more > 0).then(|| format!("{more} more")));
-    let last = names.pop()?;
-    let names = match names.is_empty() {
-        true => last,
-        false => format!("{} and {last}", names.join(", ")),
-    };
-    Some(match is_single {
-        true => format!("What's in its folder goes with it: {names}."),
-        false => format!("What's in the folders of chats goes with them: {names}."),
-    })
+/// What goes together with sessions.
+#[derive(Default)]
+pub struct Files(Along);
+
+impl Deref for Files {
+    type Target = Along;
+
+    fn deref(&self) -> &Along {
+        &self.0
+    }
+}
+
+impl Files {
+    /// What the user should know before that. `None` if there's nothing.
+    pub fn describe(&self, is_single: bool) -> Option<String> {
+        /// So that it's still a sentence.
+        const MOST: usize = 5;
+        let mut names: Vec<_> = self.names.iter().take(MOST).cloned().collect();
+        let more = self.count.saturating_sub(names.len());
+        names.extend((more > 0).then(|| format!("{more} more")));
+        let last = names.pop()?;
+        let names = match names.is_empty() {
+            true => last,
+            false => format!("{} and {last}", names.join(", ")),
+        };
+        Some(match is_single {
+            true => format!("What's in its folder goes with it: {names}."),
+            false => format!("What's in the folders of chats goes with them: {names}."),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -291,12 +310,12 @@ mod tests {
     fn the_user_knows_which_files_go_with_a_chat() {
         let say = |names: &str, count| {
             let names = names.split_whitespace().map(str::to_owned).collect();
-            let along = Along {
+            let along = Files(Along {
                 names,
                 count,
                 ..Along::default()
-            };
-            describe_files(&along, true).unwrap_or_default()
+            });
+            along.describe(true).unwrap_or_default()
         };
         assert_eq!(say("", 0), "");
         assert_eq!(say("a", 1), "What's in its folder goes with it: a.");

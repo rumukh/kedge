@@ -113,7 +113,8 @@ struct Taking {
 impl EventEmitter<Picked> for FolderPicker {}
 
 /// Asks where the agent should work from now on. If the folder from before isn't there any more, the user starts
-/// next to it. Without a folder, it's a chat from then on, unless it `is_chat` already.
+/// next to it. Without a folder, it's a chat from then on. If it `is_chat` already, that's only for one whose own folder
+/// isn't there any more.
 pub fn ask_for_another<T: 'static>(
     hosts: Entity<Hosts>,
     host: HostId,
@@ -126,7 +127,7 @@ pub fn ask_for_another<T: 'static>(
     let on = hosts.read(cx).get(&host).on();
     let title = format!("Where should the agent work now{on}?");
     let picker = cx.new(|cx| FolderPicker::new(hosts, host, window, cx));
-    if !is_chat {
+    if !is_chat || missing.is_some() {
         picker.update(cx, |picker, cx| picker.offer_chat(cx));
     }
     // It ends with the picker.
@@ -155,7 +156,8 @@ pub fn ask_for_another<T: 'static>(
         dialog.title(title).width(width).child(shown.clone())
     });
     // This moves the keys, and the dialog has to know by then where they were before it.
-    if let Some(missing) = missing {
+    // Next to the folder of a chat, there are only those of others.
+    if let Some(missing) = missing.filter(|_| !is_chat) {
         picker.update(cx, |picker, cx| picker.look_beside(&missing, window, cx));
     }
 }
@@ -220,6 +222,13 @@ impl FolderPicker {
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
         self.look_at(host, cx);
+    }
+
+    /// The user has decided. A folder that's only found after that doesn't count any more.
+    pub fn stop_looking(&mut self, cx: &mut Context<Self>) {
+        if self.taking.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// Starts next to this folder, which may have got another name.

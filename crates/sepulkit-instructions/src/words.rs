@@ -142,7 +142,7 @@ if you change something here, keep to the conventions that it describes.
 /// for the user in there.
 const CHAT: &str = "\
 The user has started this without a project, mostly to ask something or to have something small made. Your folder \
-was made only for this chat. It was empty at first, so nothing of theirs is in it. If they talk about a project or \
+was made only for this. It was empty at first, so nothing of theirs is in it. If they talk about a project or \
 a file of theirs and you don't know where it is, ask them where, instead of looking for it. What you make for them \
 belongs in your folder and not in the scratch folder, and your answer says where it is.
 ";

@@ -236,13 +236,13 @@ impl sepulkit_extensions::Host for Outlet {
     fn project(&self, session: SessionId) -> Option<PathBuf> {
         let host = self.host()?;
         let open = host.sessions.summary(session);
-        let summary = open.or_else(|| summary::of_closed(&host.store, session));
+        let summary = open.or_else(|| summary::of_closed(&host, session));
         files::path(&summary?.project?.uri)
     }
 
     fn costs(&self, since: Timestamp) -> Result<Vec<Cost>, String> {
         let host = self.host().ok_or("The host is about to end.")?;
-        let costs = self.costs.since(&host.store, since);
+        let costs = self.costs.since(&host.store, &host.chats, since);
         costs.map_err(|error| format!("Sepulkit can't find out what agents have cost: {error}"))
     }
 

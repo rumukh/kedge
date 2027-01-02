@@ -44,6 +44,7 @@ use tokio::time::sleep;
 mod allowed;
 mod archive;
 mod beside;
+mod chats;
 mod gone;
 mod later;
 mod others;

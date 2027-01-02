@@ -13,7 +13,7 @@ use crate::{
     driver::{Driver, Part, Test, play as play_with},
     families::{DELETE, until_names},
     rig::Rig,
-    tests::{draft, project},
+    tests::{draft, project, tell_the_rig, until_told},
 };
 
 pub const ALL: &[Test] = &[
@@ -26,7 +26,24 @@ pub const ALL: &[Test] = &[
     }),
     ("a_chat_can_become_work_on_a_project", || {
         let rig = with_real_tools();
-        Part::start(&rig, "chats/move").finish();
+        let part = Part::start(&rig, "chats/move");
+        let chats = rig.place.folder.join("chats");
+        let tidy_up = || {
+            let chats = fs::read_dir(&chats).unwrap();
+            let chats: Vec<_> = chats.map(|folder| folder.unwrap().path()).collect();
+            fs::remove_dir_all(&chats[0]).unwrap();
+            assert_eq!(chats.len(), 1);
+            chats[0].clone()
+        };
+        rig.wait_for_file("back");
+        let folder = tidy_up();
+        rig.tell("tidy");
+        rig.wait_for_file("again");
+        assert!(folder.join("more.txt").exists());
+        rig.kill_host();
+        fs::write(tidy_up(), "").unwrap();
+        rig.start_host_with(&[(REAL_TOOLS, "1")]);
+        part.finish();
     }),
 ];
 
@@ -155,4 +172,27 @@ async fn become_work(app: &mut Driver) {
     app.until_gone(("trust-it", 0_usize)).await;
     assert!(!is_there(app));
     app.picture("back");
+
+    // If somebody has tidied up there, it has its folder again.
+    tell_the_rig("back");
+    until_told(app, "tidy").await;
+    app.write(&prompt("Go on", &written("more.txt")));
+    app.press("enter");
+    app.until_turns(2).await;
+    until_done(app).await;
+    assert!(!app.is_there(("folder", 0_usize)));
+    // And if that's impossible, it can get another one.
+    let before = app.look(|pane, cx| pane.folder(cx));
+    tell_the_rig("again");
+    app.until_there(("folder", 0_usize)).await;
+    app.picture("gone");
+    app.click(("folder", 0_usize));
+    app.until_dialog(true).await;
+    app.until_there(("found", 0_usize)).await;
+    app.picture("without");
+    app.write("chat");
+    app.press("enter");
+    app.until_dialog(false).await;
+    app.until_gone(("folder", 0_usize)).await;
+    assert_ne!(app.look(|pane, cx| pane.folder(cx)), before);
 }

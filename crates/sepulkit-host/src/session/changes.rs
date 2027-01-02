@@ -252,7 +252,7 @@ impl Open {
                 id,
                 at: super::now(),
                 folder: self.agent.info().folder.clone(),
-                is_chat: self.marks.is_chat,
+                is_chat: self.is_chat(),
                 goes_on: true,
             }),
             unsaid,
@@ -274,7 +274,7 @@ impl Open {
             id,
             at,
             folder: self.agent.info().folder.clone(),
-            is_chat: self.marks.is_chat,
+            is_chat: self.is_chat(),
             goes_on: is_woken || self.changes.was_steered,
         };
         let name = prompts::name(id, extra);

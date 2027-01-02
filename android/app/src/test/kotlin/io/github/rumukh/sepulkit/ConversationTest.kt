@@ -479,6 +479,24 @@ class ConversationTest {
         assertEquals("", orders.filterIsInstance<Order.WorkIn>().single().folder)
     }
 
+    /** One that works without a project already only needs that if its own folder is gone. */
+    @Test
+    fun `a chat without its folder can go on in a new one`() {
+        val session = SessionKey("server", "ahp-session:/chat")
+        val orders = mutableListOf<Order>()
+        val phone = phone(orders = orders)
+        phone.take(Show.Talk(session, About(isChat = true)))
+        compose.setContent { Theme { FolderScreen(phone, session, {}) { _, _ -> } } }
+        compose.runOnIdle { phone.take(recentFolders) }
+        val chat = compose.onNodeWithText("No folder")
+        compose.onNodeWithText("website").assertExists()
+        chat.assertDoesNotExist()
+        compose.runOnIdle { phone.take(Show.Talk(session, About(isChat = true, lacksFolder = true))) }
+        chat.performClick()
+        val order = orders.filterIsInstance<Order.WorkIn>().single()
+        assertEquals("" to session, order.folder to order.session)
+    }
+
     /** One screen comes, and the other one fades out for a moment. It's the last to say something. */
     @Test
     fun `a conversation is open for as long as any screen shows it`() {

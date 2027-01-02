@@ -6,7 +6,6 @@
 //! made once more.
 
 use std::{
-    env,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -25,7 +24,10 @@ use sepulkit_link::{
     extension::{Chain, from_meta},
     files, when,
 };
-use tokio::{sync::oneshot, task::spawn_blocking};
+use tokio::{
+    sync::oneshot,
+    task::{JoinError, spawn_blocking},
+};
 
 use super::{
     LONGEST_LOOK, NEEDS_PLACE, Refused, folder_of,
@@ -69,20 +71,29 @@ pub async fn change(
         work,
     };
     host.devices.check(who.by)?;
-    match action {
-        StateAction::AutomationCreateRequested(new) => who.create(host, new).await,
-        StateAction::AutomationUpdateRequested(update) => who.update(host, update).await,
-        StateAction::AutomationRemoved(old) => {
-            let id = automation_id(&old.resource)?.to_owned();
-            let event = Event::Remove(id);
-            host.automations.ask(event, None).await.map_err(fault)?;
-            Ok(ChangedAutomation {
-                automation: None,
-                printed: None,
-            })
+    let (automation, done) = match action {
+        StateAction::AutomationCreateRequested(new) => (&new.resource, who.create(host, new).await),
+        StateAction::AutomationUpdateRequested(update) => {
+            (&update.resource, who.update(host, update).await)
         }
-        _ => Err(Fault::invalid("Clients can't change this.")),
+        StateAction::AutomationRemoved(old) => (&old.resource, remove(host, &old.resource).await),
+        _ => return Err(Fault::invalid("Clients can't change this.")),
+    };
+    // Maybe it has had a folder, and doesn't need that any more. Or it isn't even set up.
+    if let Ok(id) = automation_id(automation) {
+        let (host, id) = (host.clone(), id.to_owned());
+        spawn_blocking(move || host.tidy_up_after(&id));
     }
+    done
+}
+
+async fn remove(host: &Host, automation: &str) -> Result<ChangedAutomation, Fault> {
+    let event = Event::Remove(automation_id(automation)?.to_owned());
+    host.automations.ask(event, None).await.map_err(fault)?;
+    Ok(ChangedAutomation {
+        automation: None,
+        printed: None,
+    })
 }
 
 /// Whoever has started the agent answers for it. If it works for a run, that's still so while no turn is
@@ -164,9 +175,11 @@ pub async fn look_again(
         return Ok(Ok(String::new()));
     };
     let (here, place, once) = (host.clone(), plan.place.clone(), plan.once);
+    let id = it.id.clone();
     let folder = spawn_blocking(move || match place {
         Place::Session(name) => folder_of(&here, &name, once),
-        Place::New(folder) => Ok(Ok(folder.or_else(env::home_dir).unwrap_or_default())),
+        Place::New(Some(folder)) => Ok(Ok(folder)),
+        Place::New(None) => Ok(own_folder(&here, &id)),
     });
     let folder = match folder.await {
         Ok(folder) => folder.map_err(NotLooked::Never)?,
@@ -184,6 +197,14 @@ pub async fn look_again(
         )));
     }
     Ok(look_in(host, look.clone(), folder).await)
+}
+
+/// The one of an automation that isn't about a project. Blocks.
+fn own_folder(host: &Host, automation: &str) -> Result<PathBuf, String> {
+    let folder = host.chats.of_automation(automation);
+    let made = host.chats.make_again(&folder);
+    made.map_err(|error| format!("Can't make a folder for this automation: {error}."))?;
+    Ok(folder)
 }
 
 async fn look_in(host: &Host, command: String, folder: PathBuf) -> Result<String, String> {
@@ -227,7 +248,7 @@ impl Who {
         self.add_zone(&mut definition);
         name_session(host, &mut definition).await?;
         let plan = Plan::read(&definition).map_err(Fault::invalid)?;
-        let folder = self.check(host, &plan).await?;
+        let folder = self.check(host, id, &plan).await?;
         let sent_from = self.sent_from(host, &plan, &folder).await;
         // Once more after a lost connection, there's no need to look again. That may have been because of a
         // restart, and the host only answers this once it has read all of them.
@@ -307,7 +328,7 @@ impl Who {
                 return Err(Fault::invalid(NEEDS_PLACE));
             }
             let folder = match has_place && (looks_anew || has_new_model || starts) {
-                true => Some(self.check(host, &plan).await?),
+                true => Some(self.check(host, id, &plan).await?),
                 false => None,
             };
             let sent_from = match &folder {
@@ -412,7 +433,7 @@ impl Who {
     }
 
     /// Whether what the automation needs is there now. Returns the folder in which it works.
-    async fn check(&self, host: &Arc<Host>, plan: &Plan) -> Result<PathBuf, Fault> {
+    async fn check(&self, host: &Arc<Host>, id: &str, plan: &Plan) -> Result<PathBuf, Fault> {
         if let Some(model) = plan.model.clone() {
             let host = host.clone();
             let chosen = spawn_blocking(move || host.choose_model(&model, None)).await;
@@ -427,7 +448,13 @@ impl Who {
                 }
                 about.folder
             }
-            Place::New(folder) => folder.clone().or_else(env::home_dir).unwrap_or_default(),
+            Place::New(Some(folder)) => folder.clone(),
+            Place::New(None) => {
+                let (host, id) = (host.clone(), id.to_owned());
+                let made = spawn_blocking(move || own_folder(&host, &id)).await;
+                let crashed = |crash: JoinError| Fault::internal(crash.to_string());
+                made.map_err(crashed)?.map_err(Fault::internal)?
+            }
         };
         let there = folder.clone();
         match spawn_blocking(move || there.is_dir()).await {

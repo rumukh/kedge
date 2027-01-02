@@ -462,7 +462,7 @@ impl Chatting {
             return;
         };
         if self.link.chat(&talk).is_ok_and(is_empty) {
-            let _ = timeout(MOMENT, self.link.delete(&talk)).await;
+            let _ = timeout(MOMENT, self.link.delete(&talk, &[])).await;
         }
     }
 
@@ -897,14 +897,15 @@ impl Chatting {
             "delete" => {
                 let this = [talk.session.clone()];
                 let chosen = Chosen::find(link, &this, false).await?;
+                let along = chosen.files(link).await?;
                 if rest != "yes"
-                    && let Some(files) = chosen.files(link).await?
+                    && let Some(files) = along.describe(true)
                 {
                     let note = format!("{files} `/delete yes` does that.");
                     self.console.note(&note);
                     return Ok(Flow::GoOn);
                 }
-                let mut notes = automations::delete_session(link, talk).await?;
+                let mut notes = automations::delete_session(link, talk, &along.folders).await?;
                 notes.extend(chosen.about_the_rest());
                 let talk = latest(link).await?;
                 self.open(talk).await?;

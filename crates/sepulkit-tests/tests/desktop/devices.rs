@@ -114,9 +114,12 @@ pub const ALL: &[Test] = &[
             pair.laptop.wait_for_file("arrived");
             let home = pair.server.project().with_file_name("home");
             fs::create_dir(home.join("work/website/src")).unwrap();
-            pair.line.set(Weather::Gone);
-            pair.laptop.wait_for_file("elsewhere");
-            pair.line.set(Weather::Fine);
+            for (before, after) in [("arrived", "elsewhere"), ("again", "without")] {
+                pair.laptop.wait_for_file(before);
+                pair.line.set(Weather::Gone);
+                pair.laptop.wait_for_file(after);
+                pair.line.set(Weather::Fine);
+            }
             part.finish();
             assert_eq!(pair.server.ledger()["later"], (1, 1));
             assert!(pair.laptop.ledger().is_empty());
@@ -940,6 +943,27 @@ async fn see_it_begin(app: &mut Driver) {
     app.press("escape");
     app.until_dialog(false).await;
     app.until_editor().await;
+
+    // If they do without a folder by then, that one doesn't count any more.
+    tell_the_rig("again");
+    app.until_it("lost connection", |frame, cx| !is_there(frame, cx))
+        .await;
+    app.press("ctrl-shift-n");
+    app.until_there(("found", 0_usize)).await;
+    app.write("~/work/website/src");
+    app.until_gone(("found", 0_usize)).await;
+    app.press("enter");
+    app.press("ctrl-t");
+    app.until_pane("a new chat", |pane, cx| pane.is_new_chat(cx))
+        .await;
+    tell_the_rig("without");
+    app.until_it("the server", is_there).await;
+    app.wait(Duration::from_secs(1)).await;
+    assert!(app.look(Pane::is_new_chat));
+    app.until_editor().await;
+    send(app, "Only a question", &[say("Fine")]).await;
+    app.until_turns(1).await;
+    assert!(app.look(is_on("server")));
 }
 
 /// The folder of the session is in another one now.

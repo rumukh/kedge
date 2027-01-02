@@ -22,7 +22,7 @@ use sepulkit_core::{
 use crate::{
     Listed, NewSession, Reader, Session, SessionInfo, StoreError,
     blobs::BlobFiles,
-    disk::{Safety, remove_database, retry, sync_folder},
+    disk::{Safety, remove_database, remove_folder, retry, sync_folder},
     extensions::Extensions,
     file::{SessionFile, parse_session_id},
     index::{Index, Listing},
@@ -253,11 +253,6 @@ impl Store {
         }
     }
 
-    /// Deletes a folder that only one session has, before that one goes.
-    pub fn delete_folder(&self, folder: &Path) -> Result<(), StoreError> {
-        remove_folder(folder)
-    }
-
     /// Whether the session has a file here. Somebody may be about to delete it.
     pub fn has(&self, id: SessionId) -> bool {
         self.path(id).exists()
@@ -456,13 +451,6 @@ fn lock(path: &Path, patience: Duration) -> Result<File, StoreError> {
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
     }
-}
-
-fn remove_folder(folder: &Path) -> Result<(), StoreError> {
-    if folder.exists() {
-        retry(|| fs::remove_dir_all(folder))?;
-    }
-    Ok(())
 }
 
 fn remove_file(file: &Path) -> Result<(), StoreError> {

@@ -1082,8 +1082,8 @@ pub struct AutomationHow {
     /// another device, you have to say it, and it starts in your home folder there.
     #[arg(short, long)]
     pub folder: Option<PathBuf>,
-    /// Each run is a chat that isn't about a project, with an empty folder of its own. The command of `--if`
-    /// then runs in your home folder.
+    /// Each run is a chat that isn't about a project. All of them work in one folder that's only for this
+    /// automation, and the command of `--if` runs there, too.
     #[arg(long, conflicts_with_all = ["here", "session", "folder"])]
     pub chat: bool,
     /// The model for new sessions, for example `name` or `name:high`. Otherwise it's the one that you've
@@ -1238,7 +1238,8 @@ pub struct PanelAction {
 }
 
 /// How to send a prompt. `sepulkit_link::work` reads the same for the check of commands, so whatever is added here, to
-/// `new`, `prompt` or `open`, has to be there, too.
+/// `new`, `chat`, `prompt` or `open`, has to be there, too. The rules in `sepulkit-tools` have to know which options have
+/// a value.
 #[derive(Clone, Debug, Default, clap::Args)]
 pub struct How {
     /// Use this model from now on, for example `name` or `name:high`. `sepulkit model --help` says
@@ -1279,8 +1280,9 @@ mod tests {
     /// agent could get around the questions with somebody who doesn't ask any.
     #[test]
     fn the_check_of_commands_finds_the_same_agent() {
-        const NAMES: [&[&str]; 6] = [
+        const NAMES: [&[&str]; 7] = [
             &["new"],
+            &["chat"],
             &["prompt"],
             &["prompt"],
             &["open"],
@@ -1320,7 +1322,7 @@ mod tests {
             &["-V"],
         ];
         crate::with_large_stack(|| {
-            let mut counts = [0; 5];
+            let mut counts = [0; 6];
             let mut command = Arguments::command();
             // Every so-and-so-many-th way to put four of these around a command.
             for way in (0..NAMES.len() * PARTS.len().pow(4)).step_by(127) {
@@ -1352,6 +1354,7 @@ mod tests {
                     Some(Command::New { how, prompt, .. }) if !prompt.is_empty() => {
                         (0, Some(Whom::New(how.id)))
                     }
+                    Some(Command::Chat { how, .. }) => (5, Some(Whom::New(how.id))),
                     Some(Command::Prompt { session, .. }) => (1, Some(Whom::Of(session))),
                     Some(Command::Open { session }) => (2, Some(Whom::Of(session))),
                     None => (3, Some(Whom::Of("last".into()))),

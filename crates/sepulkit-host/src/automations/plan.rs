@@ -72,7 +72,8 @@ pub struct Times {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {
-    /// A new session in this folder for each run. Without one, each is a [chat](crate::chats).
+    /// A new session in this folder for each run. Without one, each is a [chat](crate::chats), and all of them are in
+    /// the folder of this automation.
     New(Option<PathBuf>),
     /// The session with this name.
     Session(String),

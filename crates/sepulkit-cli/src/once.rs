@@ -452,7 +452,8 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             yes,
         } => {
             let chosen = Chosen::find(link, &sessions, recursive).await?;
-            let files = chosen.files(link).await?;
+            let along = chosen.files(link).await?;
+            let files = along.describe(chosen.is_single());
             if (chosen.has_others() || files.is_some()) && !yes {
                 let lines = chosen.describe(link);
                 lines.iter().for_each(|it| Script.note(it));
@@ -464,7 +465,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
                 }
             }
             for talk in chosen.talks() {
-                let lost = automations::delete_session(link, &talk).await?;
+                let lost = automations::delete_session(link, &talk, &along.folders).await?;
                 lost.iter().for_each(|it| Script.note(it));
             }
             let rest = chosen.about_the_rest();

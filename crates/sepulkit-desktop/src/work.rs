@@ -34,9 +34,9 @@ use sepulkit_link::{
         Rights, STOP_PAIRING, StartPairing, StopPairing, TakenBack,
     },
     extension::{
-        self, ALLOW_ALL, AllowAll, Along, BackgroundOutput, FindFiles, FoundFiles, FoundText,
-        GoesAlong, HOST, ImportSessions, MoveSession, ReadBackground, ReadImage, SmallerImage,
-        StartSignIn, StillTrusted, StopBackground, TrustFolder, UseModel,
+        self, ALLOW_ALL, AllowAll, Along, BackgroundOutput, DeleteSession, FindFiles, FoundFiles,
+        FoundText, GoesAlong, HOST, ImportSessions, MoveSession, ReadBackground, ReadImage,
+        SmallerImage, StartSignIn, StillTrusted, StopBackground, TrustFolder, UseModel,
     },
     files,
     remote::key::DeviceId,
@@ -159,8 +159,10 @@ impl Link {
         }
     }
 
-    pub async fn delete(&self, session: &str) -> Done {
-        let params = json!({ "channel": session });
+    /// `with_folders` are the ones of chats that go along with everything in them, because the user knows that.
+    pub async fn delete(&self, session: &str, with_folders: Vec<Uri>) -> Done {
+        let extra = extension::to_meta(&DeleteSession { with_folders });
+        let params = json!({ "channel": session, "_meta": extra });
         match self.request::<Value>("disposeSession", params).await {
             Err(failure) if failure.code() == Some(SESSION_NOT_FOUND) => Ok(()),
             done => done.map(drop),
@@ -180,6 +182,15 @@ impl Link {
     pub async fn mark_read(&self, session: &str, is_read: bool) -> Done {
         let change = json!({ "type": "session/isReadChanged", "isRead": is_read });
         self.dispatch(session, &action(change)).await.map(drop)
+    }
+
+    /// Whether a session can go without a folder there. An older host would take the user's home folder for that.
+    pub async fn has_chats(&self) -> Result<bool, Failure> {
+        // That's the one thing that it doesn't know.
+        match self.goes_along(Vec::new()).await {
+            Err(failure) if failure.code() == Some(METHOD_NOT_FOUND) => Ok(false),
+            asked => asked.map(|_| true),
+        }
     }
 
     /// What would be deleted together with these sessions.

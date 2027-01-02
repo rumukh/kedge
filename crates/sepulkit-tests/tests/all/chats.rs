@@ -1,8 +1,17 @@
 //! Sessions that aren't about a project.
 
-use std::{fs, path::PathBuf, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
-use sepulkit_link::{AGENT_MARK, SESSION_MARK, extension::SessionExtra, files};
+use sepulkit_link::{
+    AGENT_MARK, SESSION_MARK,
+    client::Failure,
+    extension::{DeleteSession, SessionExtra, to_meta},
+    files,
+};
 use sepulkit_tests::{
     REAL_TOOLS,
     script::{call, prompt, say},
@@ -11,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::{
     cli::{Done, end, fine, json as json_of, new_session, sepulkit, start, talk},
-    rig::{Rig, Talk},
+    rig::{Follower, Rig, Talk, eventually},
 };
 
 fn with_real_tools() -> Rig {
@@ -49,6 +58,15 @@ fn folder(session: &Value) -> PathBuf {
 
 fn extra(session: &Value) -> SessionExtra {
     serde_json::from_value(session["_meta"]["sepulkit"].clone()).unwrap_or_default()
+}
+
+/// Another client deletes the one with this ID. It has told the user about these folders.
+async fn delete(client: &Follower, id: &str, folders: &[&Path]) -> Result<(), Failure> {
+    let with_folders = folders.iter().map(|folder| files::uri(folder)).collect();
+    let extra = to_meta(&DeleteSession { with_folders });
+    let params = json!({ "channel": Talk::named(id).session, "_meta": extra });
+    let deleted = client.client.request::<Value>("disposeSession", params);
+    deleted.await.map(drop)
 }
 
 /// Each has a folder of its own, and that goes with it.
@@ -134,6 +152,92 @@ fn the_folder_of_a_chat_goes_with_the_last_one_who_needs_it() {
     assert!(!place.exists());
 }
 
+/// A client that knows nothing of chats says that all files stay. And while somebody reads what goes, there can be more.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_file_goes_unseen() {
+    let rig = with_real_tools();
+    for id in ["old", "first", "second"] {
+        chat(&rig, id);
+    }
+    let client = rig.client().await;
+    let [old, first] = ["old", "first"].map(|id| folder(&listed(&rig, id)));
+    delete(&client, "old", &[]).await.unwrap();
+    assert!(old.join("poem.txt").exists());
+    // These are about another one.
+    delete(&client, "second", &[&first, rig.place.folder.as_path()])
+        .await
+        .unwrap();
+    assert_eq!(fs::read_dir(old.parent().unwrap()).unwrap().count(), 3);
+
+    let helper = ["new", "--id", "helper", "--folder", first.to_str().unwrap()];
+    fine(&rig, &helper);
+    // Neither of them needs it any more if both go.
+    let agreed = [&*first];
+    let (one, other) = tokio::join!(
+        delete(&client, "first", &agreed),
+        delete(&client, "helper", &agreed)
+    );
+    one.and(other).unwrap();
+    assert!(!first.exists());
+    assert_eq!(fine(&rig, &["list", "--archived"]), "");
+}
+
+/// Half a folder is worse than all of it or nothing.
+#[cfg(windows)]
+#[test]
+fn nothing_goes_as_long_as_a_program_uses_a_file() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let rig = with_real_tools();
+    chat(&rig, "report");
+    let folder = folder(&listed(&rig, "report"));
+    for name in ["a.txt", "z.txt"] {
+        fs::write(folder.join(name), name).unwrap();
+    }
+    // That's how Word does it.
+    let mut open = fs::OpenOptions::new();
+    let open = open.read(true).share_mode(1).open(folder.join("poem.txt"));
+    let refused = sepulkit(&rig, &["delete", "--yes", "report"]);
+    let why = "Another program is using “poem.txt” in its folder, so nothing was deleted.";
+    assert!(refused.err.contains(why), "{refused:?}");
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);
+    assert_eq!(
+        fine(
+            &rig,
+            &["prompt", "report", &prompt("Go on", &[say("Fine.")])]
+        ),
+        "Fine.\n\n"
+    );
+    drop(open);
+    fine(&rig, &["delete", "--yes", "report"]);
+    assert!(!folder.exists() && !folder.with_extension("deleted").exists());
+}
+
+/// The host can die between the end of a chat and the end of its folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_host_goes_on_with_what_the_last_one_has_deleted() {
+    let rig = with_real_tools();
+    chat(&rig, "kept");
+    let kept = folder(&listed(&rig, "kept"));
+    let chats = kept.parent().unwrap();
+    let [gone, other] = ["2026-01-01", "2026-01-02"].map(|name| chats.join(name));
+    for folder in [&gone, &other] {
+        fs::create_dir(folder).unwrap();
+        fs::write(folder.join("a.txt"), "a").unwrap();
+    }
+    rig.kill_host();
+    let marks = [&kept, &gone].map(|folder| folder.with_extension("deleted"));
+    for mark in &marks {
+        fs::write(mark, "").unwrap();
+    }
+    rig.start_host_with(&[(REAL_TOOLS, "1")]);
+    let is_done = async || (!marks.iter().any(|mark| mark.exists())).then_some(());
+    eventually("the end of the folder", is_done).await;
+    assert!(!gone.exists());
+    assert!(kept.join("poem.txt").exists(), "its session is still there");
+    assert!(other.join("a.txt").exists(), "nobody has deleted that one");
+}
+
 #[test]
 fn a_chat_becomes_work_on_a_project_and_back() {
     let rig = with_real_tools();
@@ -163,11 +267,17 @@ fn a_chat_becomes_work_on_a_project_and_back() {
     fine(&rig, &["delete", "--yes", "idea"]);
     assert!(!before.exists() && project.exists());
 
-    // For the folder of a project that's gone, a chat is another way out.
-    let own = new_session(&rig);
-    fine(&rig, &["move", &own, "--chat"]);
-    let own = folder(&listed(&rig, &own));
-    assert!(own.starts_with(rig.place.folder.join("chats")), "{own:?}");
+    // For the folder of a project that's gone, a chat is another way out. And if that one is gone as well, it gets
+    // another one.
+    let session = new_session(&rig);
+    for _ in 0..2 {
+        fine(&rig, &["move", &session, "--chat"]);
+        let now = listed(&rig, &session);
+        let own = folder(&now);
+        assert!(own.starts_with(rig.place.folder.join("chats")), "{own:?}");
+        assert!(own.exists() && extra(&now).chat_folder == Some(files::uri(&own)));
+        fs::remove_dir(own).unwrap();
+    }
 }
 
 /// Whoever opens one only to close it again doesn't find it in the list.

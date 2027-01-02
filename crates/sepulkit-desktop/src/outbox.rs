@@ -724,6 +724,11 @@ impl Destination {
         } = self;
         let NewSession { place, is_trusted } = start;
         let uri = match place {
+            Workplace::Chat if !link.has_chats().await? => {
+                let on = self.place.as_ref().map(|place| format!(" on {place}"));
+                let text = host::too_old_for_chats(&on.unwrap_or_default());
+                return Err(NotSent::Refused(text));
+            }
             Workplace::Chat => None,
             Workplace::Folder(folder) => {
                 let uri = folder.uri().ok_or_else(|| {

@@ -120,8 +120,9 @@ fun FolderScreen(
         if (hosts.size > 1 && session == null) Devices(hosts, host) { chosen = it.id }
         SearchField(search, "Find a folder")
         val words = search.text.split(' ').filter(String::isNotBlank)
-        val isChat = session?.let { phone.conversation(it).about?.isChat } == true
-        val offersChat = host?.hasChats == true && !isChat
+        val about = session?.let { phone.conversation(it).about }
+        // If its own folder is gone, a chat can go on in a new one.
+        val offersChat = host?.hasChats == true && (about?.isChat != true || about.lacksFolder)
         val fits = { folder: Folder -> words.all { folder.shown.contains(it, ignoreCase = true) } }
         LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
             when (folders) {

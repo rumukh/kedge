@@ -406,12 +406,15 @@ impl Open {
     }
 
     fn become_chat(&mut self) -> Result<Accepted, Trouble> {
-        if self.marks.is_chat && self.agent.info().folder.is_dir() {
-            return Ok(Accepted::Already);
+        if self.is_chat() {
+            self.update_instructions();
+            if !self.is_folder_missing {
+                return Ok(Accepted::Already);
+            }
         }
         // It may have been one before.
-        let before = self.marks.chat_folder.clone();
-        if let Some(folder) = before.filter(|folder| folder.is_dir()) {
+        let mut before = self.host.chats.of(self.agent.info()).into_iter();
+        if let Some(folder) = before.find(|folder| folder.is_dir()) {
             return self.enter(folder);
         }
         let new = self.host.new_chat_folder()?;

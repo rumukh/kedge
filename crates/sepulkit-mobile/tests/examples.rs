@@ -620,6 +620,7 @@ fn shows() -> Vec<Show> {
         title: "Fix the build".into(),
         project: some("example"),
         is_chat: true,
+        lacks_folder: true,
         place: "Server".into(),
         folder: some("/home/example/code"),
         is_trusted: Some(true),

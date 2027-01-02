@@ -41,6 +41,7 @@ use sepulkit_desktop::{
     notice::{self, Notice as Hurdle},
     outbox::{self, Destination, Ended, NewSession, Outcome},
     sessions::Entry,
+    several,
     store::{self, Start as NewStart, State, Store},
     waiting::{usual, waits_for},
     words,
@@ -167,6 +168,7 @@ impl Phone {
             offers: HashMap::new(),
             unsure: HashMap::new(),
             questions: 0,
+            goes_along: several::Files::default(),
             emptied: HashSet::new(),
             locked_out: HashSet::new(),
             panels: Vec::new(),
@@ -276,6 +278,8 @@ struct Core {
     unsure: HashMap<u64, Unsure>,
     /// How many of these questions there were since the start.
     questions: u64,
+    /// What else goes, if the user says yes to the last question before something is deleted.
+    goes_along: several::Files,
     /// Nothing of what's on these stays here, because the phone may be lost, see [`Core::empty`].
     emptied: HashSet<HostId>,
     /// These didn't let the phone in the last time, see [`Core::lock_out`].
@@ -1604,6 +1608,7 @@ fn about(
         title: title.cloned().unwrap_or_default(),
         project: entry.map(|entry| entry.about().to_owned()),
         is_chat: entry.is_some_and(Entry::is_chat),
+        lacks_folder: extra.folder_missing,
         place: host.place().unwrap_or_default().to_owned(),
         folder: folder.map(|folder| host.paths.show(folder)),
         is_trusted: extra.trusted,

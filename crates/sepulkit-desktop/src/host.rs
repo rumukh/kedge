@@ -615,7 +615,8 @@ impl Host {
 
     /// Whether a session can go without a folder there. `None` if nobody knows that yet.
     pub fn has_chats(&self) -> Option<bool> {
-        // On this computer, both are from the same version. And nobody goes back to one without them.
+        // On this computer, both are from the same version. Another one may have gone back to an older version, but
+        // whoever creates one there makes sure of that.
         let is_certain = (self.id.is_here() || self.had_chats).then_some(true);
         let about = self.about.as_ref();
         about.map(|about| about.has_chats).or(is_certain)
@@ -626,10 +627,7 @@ impl Host {
         let place = self.place().unwrap_or("the host");
         match self.has_chats() {
             Some(true) => None,
-            Some(false) => Some(format!(
-                "Sepulkit{} is too old for a chat without a folder. Update it first, or choose a folder.",
-                self.on()
-            )),
+            Some(false) => Some(too_old_for_chats(&self.on())),
             None => Some(format!(
                 "Wait until {place} is there. It knows whether it can do that without a folder."
             )),
@@ -655,6 +653,13 @@ impl Host {
             None => self.about.as_ref()?.model.clone(),
         }
     }
+}
+
+/// `on` says where, such as ` on server`.
+pub fn too_old_for_chats(on: &str) -> String {
+    format!(
+        "Sepulkit{on} is too old for a chat without a folder. Update it first, or choose a folder."
+    )
 }
 
 fn has_ended(run: &AutomationRunSummary) -> bool {

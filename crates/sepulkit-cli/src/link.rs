@@ -12,7 +12,7 @@ use std::{
 use ahp_types::{
     actions::{SessionIsReadChangedAction, StateAction},
     commands::ListSessionsResult,
-    common::ROOT_RESOURCE_URI,
+    common::{ROOT_RESOURCE_URI, Uri},
     errors::ahp_error_codes::{CONFLICT, NOT_FOUND, SESSION_ALREADY_EXISTS, SESSION_NOT_FOUND},
     state::{ChatState, SessionModelInfo, SessionState, SessionSummary, ToolInput, Turn},
 };
@@ -20,8 +20,8 @@ use sepulkit_link::{
     client::{Client, Event, Failure, HostProgram, NOT_WELCOME, Options, Patience, Target},
     devices::{DEVICES, DevicesState},
     extension::{
-        self, Dispatched, FromAgent, HOST, HostState, ListExtra, NewSession, STOP_HOST, StopHost,
-        Welcome,
+        self, DeleteSession, Dispatched, FromAgent, HOST, HostState, ListExtra, NewSession,
+        STOP_HOST, StopHost, Welcome,
     },
     extensions::{Confirmation, confirmation},
     files,
@@ -651,8 +651,12 @@ impl Link {
         }
     }
 
-    pub async fn delete(&mut self, talk: &Talk) -> Result<()> {
-        let params = json!({ "channel": talk.session });
+    /// `with_folders` are the ones of chats that go along with everything in them, because the user knows that.
+    pub async fn delete(&mut self, talk: &Talk, with_folders: &[Uri]) -> Result<()> {
+        let extra = DeleteSession {
+            with_folders: with_folders.to_vec(),
+        };
+        let params = json!({ "channel": talk.session, "_meta": extension::to_meta(&extra) });
         let client = self.client.clone();
         match self.hear(client.request("disposeSession", params)).await? {
             // It was there a moment ago. The connection may have broken after it was deleted.

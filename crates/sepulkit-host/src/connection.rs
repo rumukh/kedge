@@ -49,10 +49,11 @@ use sepulkit_link::{
     choices::{CHOOSE, Choose},
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{
-        self, AddFile, AllowAll, AskBuildServers, BuildServer, BuildServers, Dispatched, FindCalls,
-        FindFiles, FindPrompts, FindText, FoundFiles, FoundText, GiveWork, GoesAlong,
-        ImportSessions, Introduction, MoveSession, NewSession, ReadBackground, ReadImage, Resume,
-        StartSignIn, StopBackground, StopHost, TrustFolder, UseModel, Welcome, ZoneChanged,
+        self, AddFile, AllowAll, AskBuildServers, BuildServer, BuildServers, DeleteSession,
+        Dispatched, FindCalls, FindFiles, FindPrompts, FindText, FoundFiles, FoundText, GiveWork,
+        GoesAlong, ImportSessions, Introduction, MoveSession, NewSession, ReadBackground,
+        ReadImage, Resume, StartSignIn, StopBackground, StopHost, TrustFolder, UseModel, Welcome,
+        ZoneChanged,
     },
     files::STYLE,
     frugal::Frugal,
@@ -768,8 +769,19 @@ impl Client {
                 let params: DisposeSessionParams = rpc::params(params)?;
                 let name = session_name(&params.channel)?;
                 let (id, name) = (names::session_id(name), name.to_owned());
+                let extra: DeleteSession =
+                    extension::from_meta(params.meta.as_ref()).unwrap_or_default();
+                let with_folders = extra.with_folders.iter();
+                let with_folders = with_folders
+                    .filter_map(|uri| sepulkit_link::files::path(uri))
+                    .collect();
                 if let Some(reply) = reply.take() {
-                    self.give(id, Job::Delete { name, reply });
+                    let delete = Job::Delete {
+                        name,
+                        with_folders,
+                        reply,
+                    };
+                    self.give(id, delete);
                 }
             }
             // Clients ask this before they create a session. There's nothing to choose.

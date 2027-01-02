@@ -669,7 +669,9 @@ impl Host {
                 return Err(Fault::invalid(message));
             }
         };
-        if !trusted && self.chats.find(&real).is_some() {
+        // An earlier version may have asked about it.
+        let was_asked = self.remembered.is_trusted(&real);
+        if !trusted && self.chats.find(&real).is_some() && !was_asked {
             return Err(Fault::invalid(
                 "This folder is only for a chat. What's in there comes from its agent, so it always counts as trusted.",
             ));

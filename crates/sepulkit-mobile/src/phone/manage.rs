@@ -10,7 +10,7 @@ use sepulkit_desktop::{
     host::Host,
     key::{HostId, SessionKey},
     link::Link,
-    several::{self, Fate, Question, meant},
+    several::{Fate, Files, Question, meant},
 };
 use sepulkit_link::client::Failure;
 
@@ -63,33 +63,33 @@ impl Core {
     }
 
     /// Tells what the user should know before this happens to these sessions.
-    pub(super) fn ask(&self, fate: Fate, sessions: &[SessionKey]) {
+    pub(super) fn ask(&mut self, fate: Fate, sessions: &[SessionKey]) {
         if self.hosts_of(sessions).is_none() {
             return;
         }
         let all = meant(fate, sessions, |id| self.host(id));
         let files = match fate {
-            Fate::Delete => several::Files::find(&all),
-            Fate::Archive | Fate::TakeBack => Ok(several::Files::default()),
+            Fate::Delete => Files::find(&all),
+            Fate::Archive | Fate::TakeBack => Ok(Files::default()),
         };
         match files {
-            Ok(files) => self.ask_with(fate, sessions, &files),
+            Ok(files) => self.ask_with(fate, sessions, files),
             Err(find) => {
                 let sessions = sessions.to_vec();
                 self.spawn(find, move |core, files| {
-                    core.ask_with(fate, &sessions, &files)
+                    core.ask_with(fate, &sessions, files)
                 });
             }
         }
     }
 
-    fn ask_with(&self, fate: Fate, sessions: &[SessionKey], files: &several::Files) {
+    fn ask_with(&mut self, fate: Fate, sessions: &[SessionKey], files: Files) {
         let all = meant(fate, sessions, |id| self.host(id));
         // Somebody else has just deleted them.
         if all.is_empty() {
             return;
         }
-        let question = Question::new(fate, &all, sessions, files, Timestamp::now());
+        let question = Question::new(fate, &all, sessions, &files, Timestamp::now());
         let about = question.all.into_iter().map(|it| About {
             state: it.state.into(),
             title: it.title,
@@ -108,6 +108,7 @@ impl Core {
                 is_harmless: question.is_harmless,
             },
         });
+        self.goes_along = files;
     }
 
     pub(super) fn decide(&mut self, fate: Fate, sessions: &[SessionKey]) {
@@ -250,7 +251,7 @@ impl Core {
             self.manage(session, |link| async move {
                 // The host may just be creating it for the first prompt. That has to come first.
                 end.await;
-                link.delete(&name).await
+                link.delete(&name, Vec::new()).await
             });
         }
     }
@@ -264,7 +265,8 @@ impl Core {
         let mut levels: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (host, key) in hosts.zip(sessions) {
             let level = Reverse(host.sessions.level(&key.session));
-            let one = (host.link.clone(), key.session.clone());
+            let folders = self.goes_along.folders_on(&key.host);
+            let one = (host.link.clone(), key.session.clone(), folders);
             levels.entry(level).or_default().push(one);
         }
         let ends: Vec<_> = sessions.iter().map(|key| self.let_go(key)).collect();
@@ -273,7 +275,8 @@ impl Core {
             let mut result = Ok(());
             for level in levels.into_values() {
                 let level = level.iter();
-                let all = level.map(|(link, session)| link.delete(session));
+                let all =
+                    level.map(|(link, session, folders)| link.delete(session, folders.clone()));
                 result = result.and(join_all(all).await.into_iter().collect());
             }
             result

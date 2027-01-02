@@ -158,6 +158,10 @@ impl Start {
     }
 
     fn choose(&mut self, place: Workplace, cx: &mut Context<Self>) {
+        if self.is_locked {
+            return;
+        }
+        self.picker.update(cx, |picker, cx| picker.stop_looking(cx));
         self.place = Some(place);
         self.has_declined = false;
         self.has_trusted = false;

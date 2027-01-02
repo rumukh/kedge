@@ -11,6 +11,7 @@ use ahp_types::{
         StateAction,
     },
     commands::{RunAutomationParams, RunAutomationResult},
+    common::Uri,
     state::{
         AutomationDefinition, AutomationDefinitionPatch, AutomationEntry, AutomationRunLifecycle,
         AutomationRunSummary,
@@ -716,13 +717,17 @@ fn has_place(link: &Link, entry: &AutomationEntry) -> Result<()> {
     }
 }
 
-/// Deletes a session. What goes on in there loses its place with it, so this returns what the user has to know
-/// about that.
-pub async fn delete_session(link: &mut Link, talk: &Talk) -> Result<Vec<String>> {
+/// Deletes a session, and these folders together with it. What goes on in there loses its place with it, so this returns
+/// what the user has to know about that.
+pub async fn delete_session(
+    link: &mut Link,
+    talk: &Talk,
+    with_folders: &[Uri],
+) -> Result<Vec<String>> {
     let all = all_soon(link).await;
     let lost = going_on_in(&all, &talk.session, Timestamp::now());
     let lost: Vec<String> = lost.map(|it| it.definition.title.clone()).collect();
-    link.delete(talk).await?;
+    link.delete(talk, with_folders).await?;
     let program = link.program();
     let say = |name| {
         format!(

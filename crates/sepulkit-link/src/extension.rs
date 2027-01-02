@@ -20,7 +20,7 @@
 //! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
 //! | [`ALLOW_ALL`] | AHP only knows an answer to each single question, not that a session needn't ask any |
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
-//! | [`GOES_ALONG`] | Chats have folders that are deleted together with them. The user should know before that what's in there |
+//! | [`GOES_ALONG`], and [`DeleteSession`] in the parameters of `disposeSession` | Chats have folders that are deleted together with them. The user should know before that what's in there, and the host that they know it |
 //! | [`STOP_BACKGROUND`] and [`READ_BACKGROUND`] | In AHP, a chat says what goes on in the background. But nobody can stop it, or look at it without a terminal |
 //! | [`BUILD_SERVERS`] | Servers of build tools stay after the commands that have started them. AHP doesn't know anything like that |
 //! | [`GIVE_WORK`], and [`NewSession`] in the parameters of `createSession` | An agent can start another one or send it a prompt, and that one can do the same. Nothing says where that ends |
@@ -507,8 +507,9 @@ pub struct MoveSession {
     pub folder: Option<Uri>,
 }
 
-/// A request with [`GoesAlong`], answered with [`Along`]: what would be deleted together with these sessions. That's
-/// what is in their [folders](SessionExtra::chat_folder), if nobody else needs those. Changes nothing.
+/// A request with [`GoesAlong`], answered with [`Along`]: what would be deleted together with these sessions, if the
+/// user [agrees](DeleteSession) to that. That's what is in their [folders](SessionExtra::chat_folder), if nobody else
+/// needs those. Changes nothing.
 pub const GOES_ALONG: &str = "x-sepulkit/goesAlong";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -528,6 +529,17 @@ pub struct Along {
     pub names: Vec<String>,
     /// How many there are.
     pub count: usize,
+}
+
+/// Under [`META`] in the parameters of `disposeSession`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteSession {
+    /// The folders that may go together with the session, with everything in them, because the user has heard that.
+    /// Others stay, unless they're empty. So nobody loses anything because of a client that doesn't know chats, or
+    /// because of what has happened since the question.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with_folders: Vec<Uri>,
 }
 
 /// A request with [`StopBackground`], answered with [`Dispatched`] at once. When it has ended,
@@ -1021,8 +1033,8 @@ pub struct SessionExtra {
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_chat: bool,
     /// The folder that the host has made for a chat. It's this one, or the one whose agent has started this, and it
-    /// may have moved to a project since then. The folder is deleted with the last session that has it, unless an
-    /// automation works there.
+    /// may have moved to a project since then. The folder can go with the last session that has it, see
+    /// [`GOES_ALONG`], unless an automation works there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_folder: Option<Uri>,
     /// Missing if it's from Sepulkit.
