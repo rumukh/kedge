@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, ops::Range, sync::Arc, time::Instant};
 
-use sepulkit_link::changes::Undid;
+use sepulkit_link::changes::{Summary, Undid};
 
 use super::*;
 use crate::{
@@ -10,7 +10,7 @@ use crate::{
     drawings::{Painter, Painters},
     random::{Random, Talk, any_list, any_view},
     recording::{Heard, State},
-    undo,
+    sample::outcome,
 };
 
 /// Knows what the user has seen of each question, but finds it out in another way than the
@@ -446,10 +446,11 @@ fn follow(
                     1 => Undid::Stopped { text, lines: None },
                     _ => Undid::Done { text, list: None },
                 };
-                let list = format!("x:/list/{}?{}", random.below(3), random.below(9));
-                user.change(|chat| {
-                    undo::has_new_list(&mut chat.state, order.turn(), &list, None);
-                });
+                let new = Summary {
+                    list: format!("x:/list/{}?{}", random.below(3), random.below(9)),
+                    ..outcome::summary("1 file changed", "a part of `a.rs` was taken back")
+                };
+                user.change(|chat| _ = new.put_into(&mut chat.state));
                 user.update(|transcript, cx| transcript.undone(&order, Ok(answer), cx));
             }
             Want::Open(_) | Want::SignIn => {}

@@ -963,31 +963,23 @@ impl Pane {
                 .detach();
             }
             Want::Undo(order) => {
-                let (host, session) = (self.key.host.clone(), self.key.session.clone());
+                let session = self.key.session.clone();
                 let done = {
-                    let (order, chat) = (order.clone(), chat.clone());
+                    let order = order.clone();
                     cx.background_spawn(async move { link.undo(&order, &session, &chat).await })
                 };
-                cx.spawn(async move |this, cx| {
-                    let answer = match done.await {
-                        Ok(Undone { answer, list }) => {
-                            if let Some(mut list) = list {
-                                if let Some(content) = list.content.take() {
-                                    let _ = transcript.update(cx, |transcript, cx| {
-                                        transcript.loaded(&list.read, Ok(content), cx);
-                                    });
-                                }
-                                let _ = this.update(cx, |this, cx| {
-                                    this.hosts.update(cx, |hosts, cx| {
-                                        hosts.has_new_list(&host, &chat, order.turn(), &list, cx);
-                                    });
-                                });
-                            }
-                            Ok(answer)
-                        }
-                        Err(problem) => Err(problem.to_string()),
-                    };
+                cx.spawn(async move |_, cx| {
+                    let done = done.await;
                     let _ = transcript.update(cx, |transcript, cx| {
+                        let answer = match done {
+                            Ok(Undone { answer, list }) => {
+                                if let Some((read, content)) = list {
+                                    transcript.loaded(&read, Ok(content), cx);
+                                }
+                                Ok(answer)
+                            }
+                            Err(problem) => Err(problem.to_string()),
+                        };
                         transcript.undone(&order, answer, cx);
                     });
                 })

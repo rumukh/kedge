@@ -242,6 +242,17 @@ impl Turn {
         index.is_some_and(|index| self.items[index].update(&view.parts[index], false))
     }
 
+    /// Whether somebody has taken something back in it since the last time.
+    pub fn take_new_list(&mut self) -> bool {
+        let item = self.outcome.and_then(|index| self.items.get_mut(index));
+        item.is_some_and(|item| std::mem::take(&mut item.has_new_list))
+    }
+
+    /// Lists that are open have to be made again. Returns whether there are any.
+    pub fn forget_lists(&mut self) -> bool {
+        self.forget_items(|item| item.outcome().is_some() && !item.used().is_empty())
+    }
+
     /// What the user can decide has to be made again. Returns whether there can be anything.
     pub fn forget_decisions(&mut self) -> bool {
         // In all other turns, everything is decided.
@@ -381,6 +392,7 @@ impl Turn {
             is_view_only: around.is_view_only,
             offers_all: around.offers_all,
             undos: &around.undos,
+            version: around.version.as_deref(),
         };
         let moved = std::mem::replace(&mut self.moved, usize::MAX);
         let old = std::mem::take(&mut self.chunks);

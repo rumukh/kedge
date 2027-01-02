@@ -198,8 +198,8 @@ fn draw(scene: &Scene) -> [Show; 2] {
 /// Somebody has pressed the last button that takes something back, and the host isn't certain that it was the agent.
 fn ask(document: &mut Document) {
     let rows = document.rows().iter();
-    let offers = rows.filter(|row| matches!(&*row.content, Content::Detail(Detail::Undo(_))));
-    let last = offers.last().expect("something can be taken back").key;
+    let mut offers = rows.filter(|row| matches!(&*row.content, Content::Detail(Detail::Undo(_))));
+    let last = offers.next_back().expect("something can be taken back").key;
     let (order, _) = document.undo(last, false);
     let text = "`Cargo.lock` has changed while `cargo update -p image` ran, or just before that. So some of this can \
                 be from somebody else, and that would be taken back, too.";

@@ -155,7 +155,7 @@ pub enum Detail {
         has_copy: bool,
     },
     /// Takes something back, or puts it back again. If it's about a single change, that's below it, in the same box.
-    Undo(Offer),
+    Undo(Box<Offer>),
     /// Stands for lines that aren't shown. A click shows them.
     Fold(Rich),
     Note(Rich),

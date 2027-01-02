@@ -27,7 +27,7 @@ use sepulkit_core::id::PromptId;
 use sepulkit_editor::{Part, Prompt};
 use sepulkit_link::{
     automations::{AUTOMATIONS, CHANGE_AUTOMATION, ChangeAutomation},
-    changes::{Changes, Summary, UNDO, Undid},
+    changes::{UNDO, Undid},
     choices::{CHOOSE, Choose, What},
     client::Failure,
     devices::{
@@ -47,7 +47,7 @@ use sepulkit_link::{
     },
 };
 use sepulkit_transcript::{
-    contents::{Read, whole_text},
+    contents::Read,
     gallery::{self, Order},
     undo,
 };
@@ -127,17 +127,9 @@ type Done = Result<(), Failure>;
 #[derive(Debug)]
 pub struct Undone {
     pub answer: Undid,
-    /// The new list of that turn. `None` if nothing has changed, or if the turn is still running.
-    pub list: Option<NewList>,
-}
-
-#[derive(Debug)]
-pub struct NewList {
-    pub read: Read,
-    /// `None` if it couldn't be loaded. Whoever wants to see it has to try that again.
-    pub content: Option<ResourceReadResult>,
-    /// What it says about the turn.
-    pub summary: Option<Summary>,
+    /// The new list of that turn, so that nobody sees the old one go before this one is there. `None` if nothing has
+    /// changed, or if it couldn't be loaded.
+    pub list: Option<(Read, ResourceReadResult)>,
 }
 
 /// Goes on with something until the host has saved it or doesn't want it. Tells `trouble` why that
@@ -426,28 +418,17 @@ impl Link {
     ) -> Result<Undone, Failure> {
         let wish = order.params(session.to_owned());
         let answer: Undid = self.request_now(UNDO, wish).await?;
-        let Undid::Done {
+        let mut undone = Undone { answer, list: None };
+        if let Undid::Done {
             list: Some(list), ..
-        } = &answer
-        else {
-            return Ok(Undone { answer, list: None });
-        };
-        let read = Read::whole(list, None);
-        let params = read.params(chat.to_owned());
-        // It's done, also if this doesn't work.
-        let content: Option<ResourceReadResult> =
-            self.request_now("resourceRead", params).await.ok();
-        let text = content.as_ref().and_then(|it| whole_text(it).ok());
-        let changes = text.and_then(|it| serde_json::from_str::<Changes>(&it).ok());
-        let list = NewList {
-            read,
-            content,
-            summary: changes.and_then(|it| it.summary),
-        };
-        Ok(Undone {
-            answer,
-            list: Some(list),
-        })
+        } = &undone.answer
+        {
+            let read = Read::whole(list, None);
+            let content = self.request_now("resourceRead", read.params(chat.to_owned()));
+            // It's done, also if this doesn't work.
+            undone.list = content.await.ok().map(|content| (read, content));
+        }
+        Ok(undone)
     }
 
     /// All of a content that isn't text, such as a recording. It comes in pieces, because everything else on

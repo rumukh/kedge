@@ -3,14 +3,8 @@
 //!
 //! [`UNDO`]: sepulkit_link::changes::UNDO
 
-use ahp_types::{
-    common::Uri,
-    state::{ChatState, ResponsePart},
-};
-use sepulkit_link::{
-    changes::{ChangedFile, Part, Summary, Undid, Undo, Undone},
-    extension::{META, NoteExtra},
-};
+use ahp_types::common::Uri;
+use sepulkit_link::changes::{ChangedFile, Part, Undid, Undo, Undone};
 
 use crate::{document::Key, rich::Rich, safe, sentence, words};
 
@@ -68,11 +62,6 @@ pub struct Order {
 }
 
 impl Order {
-    /// The turn that it's about.
-    pub fn turn(&self) -> &str {
-        self.undo.turn.as_deref().unwrap_or_default()
-    }
-
     /// What the host gets to know. `session` is its channel.
     pub fn params(&self, session: Uri) -> Undo {
         Undo {
@@ -112,6 +101,12 @@ impl Offer {
         })
     }
 
+    /// Otherwise, it would only be an empty line.
+    pub(crate) fn says_something(&self) -> bool {
+        let has_gap = self.edge.is_some_and(|edge| edge.has_gap);
+        has_gap || self.done.is_some() || self.button.is_some()
+    }
+
     /// What the host has to do if somebody presses the button, or if they say that they want it all the same.
     pub(crate) fn order(&self, is_sure: bool) -> Option<Undo> {
         let can_press = match self.state {
@@ -124,32 +119,6 @@ impl Offer {
             ..self.undo.clone()
         })
     }
-}
-
-/// Tells a client's own copy of a chat that there's another list for this turn now. The host doesn't say that by
-/// itself, because for AHP, a turn that has ended never changes. `summary` is what the new list says about itself, if it
-/// has been loaded. Returns whether the chat has this turn.
-pub fn has_new_list(
-    chat: &mut ChatState,
-    turn: &str,
-    list: &str,
-    summary: Option<Summary>,
-) -> bool {
-    let turn = chat.turns.iter_mut().rev().find(|it| it.id == turn);
-    let parts = turn.into_iter().flat_map(|turn| &mut turn.response_parts);
-    let notes = parts.filter_map(|part| match part {
-        ResponsePart::SystemNotification(note) => note.meta.as_mut()?.get_mut(META),
-        _ => None,
-    });
-    let Some(about) = notes.filter(|about| about.get("list").is_some()).last() else {
-        return false;
-    };
-    let new = summary.and_then(|it| serde_json::to_value(NoteExtra::Changes(it)).ok());
-    match new {
-        Some(new) => *about = new,
-        None => about["list"] = list.into(),
-    }
-    true
 }
 
 /// A file of the list, for somebody who wants to take something back in it.
@@ -190,8 +159,7 @@ impl File<'_> {
     }
 
     pub fn is_undone(&self, part: &Part) -> bool {
-        let mut undone = self.file.undone.iter();
-        undone.any(|it| it.parts.is_empty() || it.parts.contains(part))
+        self.file.undone.iter().any(|it| it.parts.contains(part))
     }
 
     /// For a single change.
@@ -210,6 +178,18 @@ impl File<'_> {
         offer
     }
 
+    /// For what was taken back in this file and isn't in any of its differences. That's so if nobody can compare it, or if
+    /// the turn has gone on since. `has_others` says whether there's something else to see of the file.
+    pub fn earlier(&self, has_others: bool) -> Option<Offer> {
+        let mut undone = self.file.undone.iter().rev();
+        let undone = undone.find(|it| it.parts.is_empty())?;
+        let done = match has_others {
+            true => "An earlier change is taken back",
+            false => "Taken back",
+        };
+        Some(self.offer(None, Some((undone, done.into())), Some(PUT_BACK.into())))
+    }
+
     /// For everything that the agent has changed in it. `changes` are those that have a row of their own, and
     /// `has_more` says whether there are others. `None` if nobody needs it, because there's only one. Otherwise it stays
     /// there, whatever somebody takes back, so nothing below it moves.
@@ -222,13 +202,18 @@ impl File<'_> {
             _ => format!("the other {} changes", words::grouped(count)),
         };
         let are_back = |count: usize| match count {
-            0 | 1 => "Taken back".to_owned(),
+            1 => "Taken back".to_owned(),
             2 if all == 2 => "Both changes are taken back".to_owned(),
             _ if count == all => format!("All {} changes are taken back", words::grouped(count)),
             _ => format!("{} changes are taken back", words::grouped(count)),
         };
-        let has_own_row = |it: &&Undone| matches!(&it.parts[..], [only] if changes.contains(only));
-        if let Some(undone) = self.file.undone.iter().rev().find(|it| !has_own_row(it)) {
+        // One of them alone has its own row.
+        let has_no_row = |it: &&Undone| match &it.parts[..] {
+            [] => false,
+            [only] => !changes.contains(only),
+            _ => true,
+        };
+        if let Some(undone) = self.file.undone.iter().rev().find(has_no_row) {
             let done = are_back(undone.parts.len());
             return Some(self.offer(None, Some((undone, done)), Some(PUT_BACK.into())));
         }
@@ -243,7 +228,7 @@ impl File<'_> {
         };
         let mut offer = self.offer(None, None, button.filter(|_| self.file.can_undo));
         offer.done = done;
-        (offer.done.is_some() || self.file.can_undo).then_some(offer)
+        offer.says_something().then_some(offer)
     }
 }
 

@@ -129,6 +129,9 @@ struct Around {
     offers_all: bool,
     /// How it goes with what they have wanted to take back, or to put back again.
     undos: HashMap<Key, undo::State>,
+    /// How often a turn got another list since this was opened, and the same as a name for a version.
+    lists: usize,
+    version: Option<String>,
 }
 
 /// How much is shown of the name of a device, in characters. Sepulkit never gives them longer ones.
@@ -374,6 +377,7 @@ impl Document {
         let mut waiting = Vec::new();
         // How many rows are gone with the turns before which one.
         let mut gone = Vec::new();
+        let mut has_new_list = false;
         for (index, view) in ended.chain(active).enumerate() {
             if self.turns.get(index).is_none_or(|turn| turn.id != view.id) {
                 waiting.extend(self.turns.drain(index..).rev());
@@ -383,6 +387,15 @@ impl Document {
             let turn = &mut self.turns[index];
             let has_changed = turn.update(&view, index + 1 == last);
             turn.is_stale |= has_changed || turn.is_live() && is_active_elsewhere;
+            has_new_list |= has_changed && turn.take_new_list();
+        }
+        if has_new_list {
+            // What's in the list of the session may be in any other one, too.
+            self.around.lists += 1;
+            self.around.version = Some(self.around.lists.to_string());
+            for turn in &mut self.turns {
+                turn.is_stale |= turn.forget_lists();
+            }
         }
         waiting.extend(self.turns.drain(last..).rev());
         gone.extend(waiting.iter().rev().map(|turn| (last, turn.count)));

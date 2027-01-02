@@ -53,6 +53,8 @@ pub struct Context<'a> {
     pub offers_all: bool,
     /// How it goes with what the user has wanted to take back.
     pub undos: &'a HashMap<Key, undo::State>,
+    /// Another one as soon as somebody has taken something back. `None` if nobody has.
+    pub version: Option<&'a str>,
 }
 
 #[derive(Clone, Copy)]
@@ -101,6 +103,8 @@ pub struct Item {
     group: Group,
     /// What the host has found for this text, each with what it calls it.
     found: Vec<(String, Found)>,
+    /// Somebody has taken something back in its turn, and the document hasn't heard of that yet.
+    pub has_new_list: bool,
 }
 
 /// The group that it's in. That shows all images of its calls. As long as it's closed, it also shows their
@@ -321,6 +325,7 @@ impl Item {
             is_newest: false,
             group: Group::None,
             found: Vec::new(),
+            has_new_list: false,
         }
     }
 
@@ -492,7 +497,12 @@ impl Item {
             (kind, _) => {
                 let new = Kind::new(part, can_grow);
                 (!kind.says_the_same(&new)).then(|| {
-                    *kind = new;
+                    match (kind, new) {
+                        (Kind::Outcome { outcome, .. }, Kind::Outcome { outcome: new, .. }) => {
+                            self.has_new_list |= outcome.replace(new.summary);
+                        }
+                        (kind, new) => *kind = new,
+                    }
                     0
                 })
             }
@@ -812,6 +822,7 @@ impl Item {
                 let made = outcome.rows(&mut outcome::Surroundings {
                     turn: context.turn_id,
                     contents: context.contents,
+                    version: context.version,
                     is_open: &|place| open.contains(&self.key(turn, place)),
                     undo: &|place| undos.get(&self.key(turn, place)).cloned(),
                     is_view_only: context.is_view_only,
@@ -946,7 +957,7 @@ impl Kind {
                 let extra = extension::from_meta(part.meta.as_ref()).unwrap_or(NoteExtra::Other);
                 if let NoteExtra::Changes(summary) = extra {
                     return Self::Outcome {
-                        outcome: Outcome { summary },
+                        outcome: Outcome::new(summary),
                         is_outdated: false,
                     };
                 }
@@ -1102,7 +1113,7 @@ impl Kind {
             (Self::Found { found, .. }, Self::Found { found: other, .. }) => found == other,
             // The turns after it say whether it's outdated.
             (Self::Outcome { outcome, .. }, Self::Outcome { outcome: other, .. }) => {
-                outcome == other
+                outcome.summary == other.summary
             }
             _ => false,
         }

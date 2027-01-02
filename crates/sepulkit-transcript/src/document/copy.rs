@@ -123,6 +123,7 @@ impl Piece {
             is_view_only: true,
             offers_all: false,
             undos: &HashMap::new(),
+            version: None,
         };
         let rows = item.rows(context).0;
         // Where an extension has drawn some code, people read that instead.

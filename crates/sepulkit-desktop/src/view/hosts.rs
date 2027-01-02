@@ -29,7 +29,6 @@ use crate::{
     memory::Notebook,
     sessions::Entry,
     store::Store,
-    work::NewList,
 };
 
 /// The window waits no longer than this for updates, however many there are.
@@ -180,19 +179,6 @@ impl Hosts {
         let news = self.get_mut(&key.host).mark_read(&key.session);
         Self::tell(&key.host, news, cx);
         self.tell_seen(&key.host, cx);
-    }
-
-    /// See [`Host::has_new_list`].
-    pub fn has_new_list(
-        &mut self,
-        id: &HostId,
-        chat: &str,
-        turn: &str,
-        list: &NewList,
-        cx: &mut Context<Self>,
-    ) {
-        let news = self.get_mut(id).has_new_list(chat, turn, list);
-        Self::tell(id, news, cx);
     }
 
     /// Lets a host know what the user has seen there, unless they may only watch.

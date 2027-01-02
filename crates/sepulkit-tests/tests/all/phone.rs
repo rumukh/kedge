@@ -1022,6 +1022,61 @@ async fn a_turn_on_the_phone_ends_with_what_it_has_changed() {
             let is_it = |content: &Content| matches!(content, Content::Diff { text, .. } if text.text.contains("new();"));
             rows.iter().any(|row| is_it(&row.content)).then_some(())
         });
+    }
+
+    // One of them takes it back. Whoever watches sees that, too, without asking for anything.
+    let undo = |screen: &Screen| {
+        let rows = screen.talks[&talk.session].rows.iter();
+        let mut undos = rows.filter_map(|row| match &row.content {
+            Content::Undo { button, done, .. } => {
+                let done = done.as_ref().map(|done| done.text.clone());
+                Some((row.id, button.clone(), done.unwrap_or_default()))
+            }
+            _ => None,
+        });
+        undos.next()
+    };
+    assert_eq!(
+        undo(&watching.screen),
+        None,
+        "there's nothing that they could do"
+    );
+    for (button, text, done) in [
+        (
+            "Take back",
+            "fn main() {}\n",
+            "Took back everything that this turn had changed in main.rs.",
+        ),
+        (
+            "Put back",
+            after,
+            "Put back what was taken back in main.rs.",
+        ),
+    ] {
+        let row = app.until(button, |screen| {
+            let (row, offered, _) = undo(screen)?;
+            (offered.as_deref() == Some(button)).then_some(row)
+        });
+        app.order(Order::Undo {
+            session: app.key(&talk),
+            row,
+            answer: None,
+        });
+        app.until(done, |screen| (undo(screen)?.2 == done).then_some(()));
+        let file = fs::read_to_string(server.project().join("main.rs")).unwrap();
+        assert_eq!(file, text);
+        let is_back = button == "Take back";
+        watching.until("what's different in the list", |screen| {
+            let rows = &screen.talks[&talk.session].rows;
+            let has_note = rows
+                .iter()
+                .any(|row| words(&row.content).contains("main.rs was taken back"));
+            let says_it = undo(screen)
+                .is_some_and(|(_, button, done)| button.is_none() && done == "Taken back");
+            (has_note == is_back && says_it == is_back).then_some(())
+        });
+    }
+    for app in [&app, &watching] {
         assert_eq!(app.screen.problems, [""; 0]);
     }
 }

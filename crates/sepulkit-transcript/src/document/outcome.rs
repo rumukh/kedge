@@ -4,7 +4,10 @@
 
 use std::borrow::Cow;
 
-use ahp_types::state::{ContentRef, ResponsePart};
+use ahp_types::{
+    common::Uri,
+    state::{ContentRef, ResponsePart},
+};
 use sepulkit_link::{
     changes::{ChangedFile, Changes, Check, Part, Summary, Tone, WholeSession},
     extension::META,
@@ -17,7 +20,7 @@ use crate::{
     diff,
     rich::Rich,
     safe, sentence,
-    undo::{self, Edge},
+    undo::{self, Edge, Offer},
     words,
 };
 
@@ -38,9 +41,15 @@ const FOLD: u32 = u32::MAX;
 /// number.
 const WHOLE: u32 = FOLD - 1;
 
-#[derive(Clone, PartialEq)]
+/// The same for the one that puts back what was taken back before the turn has gone on.
+const EARLIER: u32 = WHOLE - 1;
+
+#[derive(Clone)]
 pub struct Outcome {
     pub summary: Summary,
+    /// Where the lists were before somebody has taken something back, the latest last. The one that's there stays until
+    /// the new one has come.
+    earlier: Vec<Uri>,
 }
 
 /// A row without its key: where it is, the space above it, and how far it's indented.
@@ -53,8 +62,7 @@ enum List {
 }
 
 impl List {
-    fn read(address: &str, contents: &mut Contents) -> Self {
-        let content = contents.get(address, None, None);
+    fn of(content: &contents::Content) -> Self {
         if *content == contents::Content::Coming {
             return Self::Coming;
         }
@@ -75,6 +83,8 @@ pub(super) struct Surroundings<'a> {
     /// The ID of the turn.
     pub turn: &'a str,
     pub contents: &'a mut Contents,
+    /// Another one as soon as something is different in any list. The one of the whole session has the same address then.
+    pub version: Option<&'a str>,
     /// Whether the user has opened this row.
     pub is_open: &'a dyn Fn(Place) -> bool,
     /// How it goes with what the user has wanted to take back in this row.
@@ -95,6 +105,23 @@ pub(super) fn list_of(part: &ResponsePart) -> Option<&str> {
 }
 
 impl Outcome {
+    pub(super) fn new(summary: Summary) -> Self {
+        Self {
+            summary,
+            earlier: Vec::new(),
+        }
+    }
+
+    /// Takes what the host says now about the same turn. Returns whether that has another list.
+    pub(super) fn replace(&mut self, new: Summary) -> bool {
+        let old = std::mem::replace(&mut self.summary, new);
+        let has_new_list = old.list != self.summary.list;
+        if has_new_list {
+            self.earlier.push(old.list);
+        }
+        has_new_list
+    }
+
     pub(super) fn rows(&self, around: &mut Surroundings) -> Vec<Made> {
         let is_open = around.is_open;
         let line = |summary: &Summary| Line {
@@ -113,7 +140,15 @@ impl Outcome {
             is_open: (!summary.is_looking).then_some(is_open(Place::Line)),
         };
         let is_wanted = is_open(Place::Line) || self.summary.is_looking;
-        let list = is_wanted.then(|| List::read(&self.summary.list, around.contents));
+        let list = is_wanted.then(|| List::of(around.contents.get(&self.summary.list, None, None)));
+        let (list, is_old) = match list {
+            Some(List::Coming) => {
+                let mut earlier = self.earlier.iter().rev();
+                let before = earlier.find_map(|it| around.contents.known(it));
+                (before.map(List::of).or(list), before.is_some())
+            }
+            list => (list, false),
+        };
         // By then, nobody is looking any more, whatever the turn or the list says.
         let found = |title: &str, tone| Summary {
             title: title.into(),
@@ -123,14 +158,14 @@ impl Outcome {
             ..self.summary.clone()
         };
         let line = match &list {
-            Some(List::There(changes)) => match [changes.summary.as_ref(), Some(&self.summary)]
-                .into_iter()
-                .flatten()
-                .find(|summary| !summary.is_looking)
-            {
-                Some(summary) => line(summary),
-                None => line(&found("What has changed", Tone::Quiet)),
-            },
+            Some(List::There(changes)) => {
+                let own = changes.summary.as_ref().filter(|_| !is_old);
+                let mut known = [own, Some(&self.summary)].into_iter().flatten();
+                match known.find(|summary| !summary.is_looking) {
+                    Some(summary) => line(summary),
+                    None => line(&found("What has changed", Tone::Quiet)),
+                }
+            }
             Some(List::Missing(_)) if self.summary.is_looking => line(&found(
                 "Sepulkit couldn't find out what has changed",
                 Tone::Warning,
@@ -241,7 +276,7 @@ impl Rows<'_, '_> {
             turn: self.around.turn,
             is_view_only: self.around.is_view_only,
         };
-        let can_open = !file.differences.is_empty() || about.whole(&[], false).is_some();
+        let can_open = !file.differences.is_empty() || file.can_undo || !file.undone.is_empty();
         let is_open = self.add_line(section, level, |is_open| Line {
             what: What::Outcome {
                 tone: file.tone,
@@ -281,8 +316,15 @@ impl Rows<'_, '_> {
                 }
             }
         }
-        if let Some(whole) = about.whole(&changes, has_more) {
-            self.add_detail(section, WHOLE, level + 1, Detail::Undo(whole));
+        let has_others = !file.differences.is_empty();
+        let rows = [
+            (EARLIER, about.earlier(has_others)),
+            (WHOLE, about.whole(&changes, has_more)),
+        ];
+        for (number, offer) in rows {
+            if let Some(offer) = offer {
+                self.add_detail(section, number, level + 1, Detail::Undo(offer.into()));
+            }
         }
         self.add_details(section, level + 1, details);
     }
@@ -347,7 +389,8 @@ impl Rows<'_, '_> {
         if !is_open {
             return;
         }
-        match List::read(&session.list, self.around.contents) {
+        let (contents, version) = (&mut self.around.contents, self.around.version);
+        match List::of(contents.get(&session.list, version, None)) {
             List::There(changes) => self.add_list(&changes, Section::EntryOfSession, level + 1),
             List::Coming => self.add_details(Section::Rest, level + 1, vec![call::note(LOADING)]),
             List::Missing(instead) => self.add_details(Section::Rest, level + 1, vec![instead]),
@@ -370,12 +413,14 @@ fn rows_of(changes: Vec<(Part, &str)>, file: &undo::File) -> Vec<Detail> {
             digits: pieces.first().map_or(0, diff::Piece::digits),
             line: changed.and_then(|line| line.new.or(line.old)),
         };
-        rows.push(Detail::Undo(file.change(part, edge)));
+        let offer = Some(file.change(part, edge)).filter(Offer::says_something);
+        let has_edge = offer.is_some();
+        rows.extend(offer.map(|offer| Detail::Undo(offer.into())));
         let end = pieces.len().saturating_sub(1);
         let pieces = pieces.into_iter().enumerate();
         rows.extend(pieces.map(|(number, piece)| Detail::Diff {
             piece,
-            is_first: false,
+            is_first: !has_edge && (index, number) == (0, 0),
             is_last: (index, number) == (last, end),
             is_undone,
             has_copy: (index, number) == (0, 0),

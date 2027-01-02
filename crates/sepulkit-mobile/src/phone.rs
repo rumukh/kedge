@@ -1356,9 +1356,7 @@ impl Core {
                         (order.clone(), session.session.clone(), chat.clone());
                     async move { link.undo(&order, &name, &chat).await }
                 };
-                self.begin(work, move |core, done| {
-                    core.undone(&session, &chat, &order, done);
-                });
+                self.begin(work, move |core, done| core.undone(&session, &order, done));
             }
             // Kotlin asks for images, and it opens links by itself.
             // It can't look for anything yet, and it can't play anything.
@@ -1411,27 +1409,14 @@ impl Core {
     }
 
     /// What has come of it if the user wanted to take something back.
-    fn undone(
-        &mut self,
-        session: &SessionKey,
-        chat: &str,
-        order: &undo::Order,
-        done: Result<Undone, Failure>,
-    ) {
-        let answer = match done {
-            Ok(Undone { answer, list }) => {
-                if let Some(mut list) = list {
-                    if let (Some(content), Some(talk)) = (list.content.take(), self.talk(session)) {
-                        talk.loaded(&list.read, Ok(content));
-                    }
-                    if let Some(host) = self.host_mut(&session.host) {
-                        host.has_new_list(chat, order.turn(), &list);
-                    }
-                }
-                Ok(answer)
-            }
-            Err(problem) => Err(problem.to_string()),
+    fn undone(&mut self, session: &SessionKey, order: &undo::Order, done: Result<Undone, Failure>) {
+        let (answer, list) = match done {
+            Ok(Undone { answer, list }) => (Ok(answer), list),
+            Err(problem) => (Err(problem.to_string()), None),
         };
+        if let (Some((read, content)), Some(talk)) = (list, self.talk(session)) {
+            talk.loaded(&read, Ok(content));
+        }
         if let Some(talk) = self.looked_at(session) {
             talk.undone(order, answer);
         }
