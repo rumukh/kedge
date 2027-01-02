@@ -182,6 +182,7 @@ impl Changes {
                 is_looking: false,
                 is_silent: says_nothing && !is_late,
                 is_empty: says_nothing && is_late,
+                times_undone: 0,
             }),
             is_late,
             all: found.report,
@@ -352,6 +353,18 @@ struct Shown {
     /// See [`Changed::from`], as clients call it.
     #[serde(skip_serializing_if = "Option::is_none")]
     from: Option<String>,
+    /// How often somebody has taken something back since, or put it back again. Each time, the list has another address,
+    /// because clients may keep what they've read.
+    #[serde(skip_serializing_if = "is_zero")]
+    times_undone: usize,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde wants it like this"
+)]
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 impl Shown {
@@ -379,7 +392,32 @@ fn summary_with(talk: Talk, turn: PromptId, shown: Shown) -> Summary {
         is_looking: shown.is_looking,
         is_empty: shown.is_empty,
         from: shown.from,
-        list: list.uri(),
+        list: address(&list, shown.times_undone),
+    }
+}
+
+/// What comes after the `?` is only there to make it another one.
+pub fn address(list: &Content, times_undone: usize) -> String {
+    match times_undone {
+        0 => list.uri(),
+        times => format!("{}?{times}", list.uri()),
+    }
+}
+
+/// The same turn after somebody has taken something back in it. The report says that already.
+pub fn after_undo(before: &Changed, report: &Report) -> Changed {
+    let line = words::line(&report.evidence).unwrap_or_else(nothing);
+    Changed {
+        extra: json!(Shown {
+            title: line.title,
+            note: line.note,
+            has_failed: line.has_failed,
+            times_undone: report.evidence.undone.len(),
+            ..Shown::of(before)
+        }),
+        is_late: true,
+        all: serde_json::to_string(report).unwrap_or_default().into(),
+        ..before.clone()
     }
 }
 
@@ -424,7 +462,7 @@ pub fn list(
         let is_known = !all.known.is_empty();
         return Ok(is_known.then(|| {
             let whole = together(&all, None);
-            let mut list = list_of(&whole, talk);
+            let mut list = list_of(&whole, talk, false);
             list.summary = Some(summary_of(&whole, &content));
             list
         }));
@@ -432,23 +470,24 @@ pub fn list(
     let Some(changed) = reader.changed(turn)? else {
         return Ok(None);
     };
-    let mut list = list_of(&report_in(&changed).unwrap_or_default(), talk);
+    let mut list = list_of(&report_in(&changed).unwrap_or_default(), talk, true);
     list.summary = Some(summary_with(talk, turn, Shown::of(&changed)));
     let has_others = all.known.iter().filter_map(report_in).count() > 1;
     list.session = has_others.then(|| {
         let total = words::total(&together(&all, None).evidence);
+        let undone = all.known.iter().map(|it| Shown::of(it).times_undone);
         WholeSession {
             files: total.files,
             added: total.added,
             removed: total.removed,
-            list: content.uri(),
+            list: address(&content, undone.sum()),
         }
     });
     Ok(Some(list))
 }
 
 /// `None` if there was nothing to look at.
-fn report_in(changed: &Changed) -> Option<Report> {
+pub fn report_in(changed: &Changed) -> Option<Report> {
     serde_json::from_str(&changed.all).ok()
 }
 
@@ -470,7 +509,7 @@ fn together(all: &AllChanged, running: Option<Report>) -> Report {
 }
 
 /// The same without a summary.
-fn list_of(report: &Report, talk: Talk) -> changes::Changes {
+fn list_of(report: &Report, talk: Talk, can_undo: bool) -> changes::Changes {
     let output = |call: &str| {
         let call = ExecutionId(uuid::Uuid::try_parse(call).ok()?);
         Some(reference(
@@ -480,11 +519,21 @@ fn list_of(report: &Report, talk: Talk) -> changes::Changes {
         ))
     };
     let around = Surroundings {
-        top: &report.top,
-        folder: &report.folder,
         output: &output,
+        can_undo,
+        ..around(report)
     };
     words::list(&report.evidence, &around)
+}
+
+/// What it takes to know how people call the files in there.
+pub fn around(report: &Report) -> Surroundings<'_> {
+    Surroundings {
+        top: &report.top,
+        folder: &report.folder,
+        output: &|_| None,
+        can_undo: false,
+    }
 }
 
 /// Waits until everything is known about this turn. Blocks.
@@ -509,23 +558,14 @@ pub fn latest(
     call: Option<ExecutionId>,
 ) -> Result<changes::Changes, Fault> {
     let talk = Talk::from(session);
-    let (answer, found) = mpsc::channel();
-    let job = Job::ShowChanges { call, answer };
-    host.sessions.send(host, session, job);
-    let found = match found.recv_timeout(LONGEST_WAIT) {
-        Ok(found) => found,
-        // Nothing is running.
-        Err(RecvTimeoutError::Disconnected) => return saved(host, talk, is_whole),
-        Err(RecvTimeoutError::Timeout) => None,
-    };
-    let Some(UntilNow { from, mut report }) = found else {
-        return Err(unseen("Sepulkit couldn't look at what has changed."));
+    let Some(UntilNow { from, mut report }) = running(host, session, call)? else {
+        return saved(host, talk, is_whole);
     };
     if is_whole {
         // Whatever somebody has said before about the turns from there on is in the report, too.
         report = together(&talk.read(&host.store)?.all_changed(..from)?, Some(report));
     }
-    let mut list = list_of(&report, talk);
+    let mut list = list_of(&report, talk, false);
     let content = Content::LatestChanges {
         session,
         is_whole,
@@ -533,6 +573,24 @@ pub fn latest(
     };
     list.summary = Some(summary_of(&report, &content));
     Ok(list)
+}
+
+/// What has come of the turn that's running. `None` if nothing is. Blocks.
+pub fn running(
+    host: &Arc<Host>,
+    session: SessionId,
+    call: Option<ExecutionId>,
+) -> Result<Option<UntilNow>, Fault> {
+    let (answer, found) = mpsc::channel();
+    let job = Job::ShowChanges { call, answer };
+    host.sessions.send(host, session, job);
+    let found = match found.recv_timeout(LONGEST_WAIT) {
+        Ok(found) => found,
+        Err(RecvTimeoutError::Disconnected) => return Ok(None),
+        Err(RecvTimeoutError::Timeout) => None,
+    };
+    let found = found.ok_or_else(|| unseen("Sepulkit couldn't look at what has changed."))?;
+    Ok(Some(found))
 }
 
 /// The same if everything is on the disk.

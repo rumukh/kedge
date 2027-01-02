@@ -25,8 +25,10 @@ use sepulkit_instructions::{Situation, SystemPrompt, UserFolders, on_the_way_to}
 use sepulkit_link::{
     extension::{AboutDevice, HostState, Identity, SignIn, StillTrusted, Welcome},
     files,
+    place::saved_in,
     remote::{address::PORT, pairing::own_name},
 };
+use sepulkit_saved::Store as Saved;
 use sepulkit_store::Store;
 use sepulkit_tools::Ongoing;
 use tokio::{
@@ -114,6 +116,10 @@ pub struct Host {
     pub others: Others,
     /// Only for looking at what has changed.
     pub git: Git,
+    /// What agents have thrown away, and what was in files before somebody has taken something back there.
+    pub saved: Saved,
+    /// Locked while somebody does that.
+    pub undoing: Mutex<()>,
     /// See [`Parts::linger`].
     pub linger: Duration,
     /// See [`Parts::forget`].
@@ -239,6 +245,8 @@ impl Host {
             sessions: Sessions::default(),
             others: Others::default(),
             git: Arc::new(move || commands.program("git")),
+            saved: Saved::new(saved_in(folder)),
+            undoing: Mutex::default(),
             linger: parts.linger,
             forget: parts.forget,
             silence: parts.silence,

@@ -46,6 +46,7 @@ use sepulkit_core::{
 use sepulkit_link::{
     ask::{ASK, Ask},
     automations::{CHANGE_AUTOMATION, ChangeAutomation},
+    changes::{UNDO, Undo},
     choices::{CHOOSE, Choose},
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{
@@ -96,6 +97,7 @@ use crate::{
     session::{
         Answer, Job, Part, Subscriber,
         chain::{Giver, Wish},
+        undo::undo,
     },
     take_back::take_back,
     updates, web,
@@ -957,6 +959,14 @@ impl Client {
                 if let Some(reply) = reply.take() {
                     self.give(session, Job::ReadBackground(call, reply));
                 }
+            }
+            UNDO => {
+                let params: Undo = rpc::params(params)?;
+                let session = names::session_id(session_name(&params.channel)?);
+                let call = params.call.as_deref().map(call_id).transpose()?;
+                answer_later(&self.host, reply, move || {
+                    undo(&host, session, &params, call, by)
+                });
             }
             extension::BUILD_SERVERS => {
                 let params: AskBuildServers = rpc::params(params)?;

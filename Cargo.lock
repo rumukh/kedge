@@ -6993,6 +6993,7 @@ dependencies = [
  "sepulkit-link",
  "sepulkit-models",
  "sepulkit-paths",
+ "sepulkit-saved",
  "sepulkit-store",
  "sepulkit-supervisor",
  "sepulkit-text",
