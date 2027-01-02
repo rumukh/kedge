@@ -53,6 +53,12 @@ This builds everything and makes the first version of Sepulkit from it, in the s
 
    Open the address on any device and enter the code. If the server has no keyring, `sepulkit` asks whether it may save the token as plain text, in a file that only you can read. If you use the Copilot CLI or the GitHub CLI there, you don't need this.
 
+   Or use models of Anthropic or OpenRouter, with a key that you've made there. Then the server doesn't need Copilot at all:
+
+   ```sh
+   sepulkit source add anthropic
+   ```
+
 3. **Let your PC in:**
 
    ```sh
@@ -136,5 +142,5 @@ Sepulkit tries the new version, and then changes to it. The agents go on in it, 
 
 3. If nothing else of your user should run while you aren't logged in: `sudo loginctl disable-linger $USER`.
 4. If you've let it through the firewall: `sudo ufw delete allow from 192.168.0.0/16 to any port 7373 proto tcp`.
-5. If you've signed in with `sepulkit sign-in`: GitHub accepts the token until you revoke it in [your settings](https://github.com/settings/applications), under "GitHub Copilot CLI".
+5. If you've signed in with `sepulkit sign-in`: GitHub accepts the token until you revoke it in [your settings](https://github.com/settings/applications), under "GitHub Copilot CLI". The same goes for a key of Anthropic or OpenRouter: it works until you delete it there.
 6. If you only needed Rust for this: `rustup self uninstall`.

@@ -23,7 +23,7 @@ The name comes from the [sepulki](https://en.wikipedia.org/wiki/Sepulka) in Stan
 - **Remote.** The desktop app and your phone can control sessions on your other machines over the open [Agent Host Protocol](https://microsoft.github.io/agent-host-protocol/).
 - **Small.** Four agent tools: shell, read, edit and write.
 
-So far, it uses GitHub Copilot as its model provider and can import sessions from the Copilot app and CLI. Other providers and import sources come later.
+It uses the models of GitHub Copilot, and with a key of your own also those of Anthropic and OpenRouter. It can import sessions from the Copilot app and CLI. Others come later.
 
 The full design is in [docs/design.md](docs/design.md).
 
@@ -97,6 +97,7 @@ sepulkit find "rate limit"        # in which of them something was said, and whe
 sepulkit web "What's new in Go?"  # search the web, or print a page as text
 sepulkit ask --attach a.ogg "…"   # ask a model about a recording, an image or a text
 sepulkit automation               # what starts by itself, and what has come of it
+sepulkit source add anthropic     # use models of another company, with a key of your own
 sepulkit pair                     # let another device work with the sessions here
 sepulkit --on server list         # do the same with the sessions on another device
 sepulkit --help
@@ -108,12 +109,13 @@ sepulkit --help
 - **What costs something is up to you:** copying all of Copilot's sessions, and keeping long conversations ready while you're away. The first time that you talk to an agent, `sepulkit` asks for both, one after the other, or you just write your prompt. `sepulkit settings` shows what they cost and changes them. Until you say yes, both are off.
 - **On other devices:** `sepulkit pair` shows a command to run on your PC or laptop, and a code to enter there. From then on, each command there also works with `--on NAME`. The first time, Windows asks whether others may connect to Sepulkit. Everything is encrypted. If the network is down, what you've asked for waits, and then happens once. [docs/server.md](docs/server.md) explains how to have your agents on a server.
 - **Signing in** isn't necessary if you use the Copilot CLI or the GitHub CLI. Otherwise `sepulkit sign-in` shows a code to enter on any device.
+- **Models of other companies:** `sepulkit source add anthropic` or `openrouter` asks for a key that you've made there. Then their models are in every list, next to those of Copilot or instead of them, and the window has them, too. You pay that company for what you use, so say there what the key may cost at most. `sepulkit source` shows what you have, and `sepulkit models --all` has all the models of OpenRouter. An agent stays with the company that you've chosen for it, and asks before it uses another one. Nobody gets the key back from Sepulkit, and if a command prints it, neither you nor the agent sees it.
 - **Trust:** an agent asks before it changes anything, until you say `sepulkit trust` in the folder. Then it only asks before things that can't be undone, and it follows the project's own instructions, such as `AGENTS.md` or `CLAUDE.md`. That also counts for an agent that's already at work.
 - **Allow all:** if you're tired of saying yes, `sepulkit --allow-all` or `/allow-all` lets the agent do everything in this session without asking, also what can't be undone. `sepulkit allow-all on` does that for all sessions, with the name of an automation for all of its runs, and `off` takes it back. No agent can switch it on.
 - **What has come of it:** `sepulkit changes SESSION` says what the last turn has changed, which tests, lints and builds have run, and what has changed since then. `--diff` shows the changes themselves, and `--all` those of the whole session. Agents use it, too, for example to look through the work of another one.
 - **Deleted files come back:** if an agent deletes or replaces a file that nobody has anywhere else, Sepulkit saves it for 14 days. `sepulkit saved` lists all of that, and `sepulkit saved --restore ID` brings it back.
 - **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments". It's there a moment later, and it stays. While you talk to an agent, `/panel` shows one, `/extensions` all of them, and `/back` returns to an earlier version. `sepulkit extension --help` has everything else.
-- **Automations:** tell an agent what you want, such as "Look at the new issues every weekday at 9" or "Go on as soon as the build is through". It sets that up with `sepulkit automation`, and asks you first if it repeats. A command can look first, so nothing costs anything as long as there's nothing to do. Each has a limit for a day, 200 credits unless you change it. An agent with nothing to report doesn't disturb you.
+- **Automations:** tell an agent what you want, such as "Look at the new issues every weekday at 9" or "Go on as soon as the build is through". It sets that up with `sepulkit automation`, and asks you first if it repeats. A command can look first, so nothing costs anything as long as there's nothing to do. Each has a limit for a day, 200 credits unless you change it. If a model costs dollars, each of them counts as 100 credits. An agent with nothing to report doesn't disturb you.
 - **Servers and long jobs** go on in the background when an agent starts them, also after it's done or was stopped, and while Sepulkit changes to another version. So does a command that takes longer than expected, as long as it's still at work. The window and the phone show them above the prompt, with what they print and a button that stops them. `sepulkit running` lists those of all sessions, and with `--stop ID`, it ends one. What .NET, Gradle, Kotlin and Bazel leave running so that the next build is fast stays, too, until nobody has built anything for a while or the session is over.
 - **Images:** `sepulkit show` names each one in a conversation, and `sepulkit image` saves it as a file.
 - **Files go along** with `--attach`, in `new`, `prompt` and `ask`. `ask` only answers one question: there's no session afterwards, and the model has no tools.
