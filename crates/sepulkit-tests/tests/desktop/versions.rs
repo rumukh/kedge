@@ -258,11 +258,12 @@ pub fn a_window_changes_with_the_host() {
     run(async {
         let mut test = Test::new().await;
         let first = test.window_of("first");
-        let area = [120, 90, 940, 660];
-        windows::move_to(first.window, area);
+        // If everything is very large on this screen, the window may not be as small as this.
+        windows::move_to(first.window, [120, 90, 940, 660]);
         windows::press(first.window, b'T');
         let before = windows::place(first.window);
-        assert_eq!((before.now, before.is_maximized), (area, false));
+        let area = before.now;
+        assert_eq!((&area[..2], before.is_maximized), (&[120, 90][..], false));
 
         let second = test.change_to("second").await;
         assert_ne!(second.process, first.process);
