@@ -6,7 +6,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{SendError, Sender, channel},
+        mpsc::{Receiver, SendError, Sender, channel},
     },
     thread,
     time::{Duration, Instant},
@@ -41,6 +41,17 @@ pub struct Inbox {
 }
 
 impl Inbox {
+    /// What's sent to it comes out at the other end.
+    pub fn new() -> (Self, Receiver<Job>) {
+        let (jobs, received) = channel();
+        let inbox = Self {
+            jobs,
+            sent: Arc::new(AtomicU64::new(0)),
+            brake: Arc::default(),
+        };
+        (inbox, received)
+    }
+
     /// Returns false if the thread is gone, and so is the job. Whoever waits for a reply is told.
     pub fn send(&self, job: Job) -> bool {
         self.give(job).is_none()
@@ -329,12 +340,7 @@ fn reset(host: &Host, gone: Option<Thread>) {
 }
 
 fn start(host: &Arc<Host>, id: SessionId) -> Thread {
-    let (jobs, received) = channel();
-    let inbox = Inbox {
-        jobs,
-        sent: Arc::new(AtomicU64::new(0)),
-        brake: Arc::default(),
-    };
+    let (inbox, received) = Inbox::new();
     let pulse = Arc::new(Pulse::new());
     let thread = Thread {
         inbox: inbox.clone(),
