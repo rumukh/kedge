@@ -89,5 +89,9 @@ pub const SERVER_MARK: &str = "SEPULKIT_SERVER";
 /// yet. The same in `sepulkit-tools`.
 pub const IMAGES_MARK: &str = "SEPULKIT_IMAGES";
 
+/// Set for `sepulkit web` of an agent in a folder that the user doesn't trust. Then it only goes to addresses that
+/// aren't in the user's own network, as what's locked in does. The same in `sepulkit-tools`.
+pub const FAR_MARK: &str = "SEPULKIT_ONLY_FAR";
+
 /// Set for `sepulkit update` if the host runs it for another device, see [`versions::Asked`].
 pub const UPDATE_MARK: &str = "SEPULKIT_UPDATE";
