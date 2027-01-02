@@ -1252,10 +1252,19 @@ pub fn is_about_automations(arguments: &[String]) -> bool {
 /// Whether `sepulkit` may give work to an agent, or choose a model. Who gets it, what the user has allowed there,
 /// and where the model is from, only the host can say.
 pub fn may_give_work(arguments: &[String], input: &[String]) -> bool {
-    match words("sepulkit", arguments).first() {
-        // A conversation gets its prompts through the pipe.
-        Some(&"open") | None => !input.is_empty(),
+    let words = words("sepulkit", arguments);
+    // `-m`, `--model` or `-sm`. Whoever reads it exactly finds out if it's something else.
+    let may_choose = || {
+        let mut options = arguments.iter().filter(|it| it.starts_with('-'));
+        options.any(|option| option.contains('m'))
+    };
+    match words.first() {
+        // It can begin with another model, also if nobody says anything yet.
+        Some(&"chat") if may_choose() => true,
+        // It gets its prompts through the pipe.
+        _ if is_talk(&words) => !input.is_empty(),
         Some(word) => ["new", "chat", "prompt", "ask", "model", "models"].contains(word),
+        None => false,
     }
 }
 

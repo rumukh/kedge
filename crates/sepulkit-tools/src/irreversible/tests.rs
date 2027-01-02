@@ -1649,6 +1649,14 @@ fn giving_work_to_other_agents() {
         ("echo Go | sepulkit", "here:  < Go"),
         ("sepulkit chat 'Look it up'", "here: chat|Look it up <"),
         ("echo Go | sepulkit chat --id 1", "here: chat|--id|1 < Go"),
+        // These also choose a model.
+        ("sepulkit chat -m x/opus", "here: chat|-m|x/opus <"),
+        (
+            "sepulkit chat --model=opus --id 1",
+            "here: chat|--model=opus|--id|1 <",
+        ),
+        ("sepulkit ask 'Why?'", "here: ask|Why? <"),
+        ("sepulkit model x/opus", "here: model|x/opus <"),
         (
             "cargo run -q -p sepulkit-cli -- prompt abc Go",
             "here: prompt|abc|Go <",
