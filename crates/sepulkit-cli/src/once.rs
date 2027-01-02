@@ -260,7 +260,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             let wish = Undo {
                 channel: talk.session,
                 puts_back,
-                is_sure: sure && !work::is_agent(),
+                is_sure: sure,
                 call: call.map(|call| call.to_string()),
                 ..Undo::default()
             };
@@ -789,7 +789,7 @@ async fn take_back(link: &mut Link, wish: &Undo, files: &[String], json: bool) -
             Undid::Done { text, .. } if wish.puts_back => line(text),
             Undid::Done { text, .. } => line(&format!("{text} `--redo` puts it back.")),
             Undid::Asks { text } if work::is_agent() => screen::note(&format!(
-                "{text} Only the user can say whether that's fine. So ask them, or change the file yourself."
+                "{text} Only the user can say whether that's fine. With `--sure`, this asks them."
             )),
             Undid::Asks { text } => {
                 screen::note(&format!("{text} `--sure` takes it back all the same."))

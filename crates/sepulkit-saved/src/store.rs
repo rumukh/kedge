@@ -395,6 +395,12 @@ impl Store {
         path: &Path,
         is_right: impl FnOnce(&[u8]) -> bool,
     ) -> io::Result<Option<Entry>> {
+        // Otherwise, a program of a stranger could turn it into a link, and then it's about somebody else's file.
+        #[cfg(windows)]
+        let _held = {
+            let above = path.parent().ok_or(io::ErrorKind::NotFound)?;
+            patiently(|| paths::held::hold(above))?
+        };
         let now = fs::symlink_metadata(path)?;
         if !now.is_file() {
             return Err(io::Error::other("this isn't an ordinary file"));

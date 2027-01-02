@@ -436,14 +436,9 @@ fn is_harmless(line: &[String], language: Language) -> bool {
         "git" if words("git", arguments).first() == Some(&"commit") => return false,
         // What another agent does because of it isn't its own work.
         "sepulkit" => {
-            return match words("sepulkit", arguments).first().copied() {
-                Some("saved" | "handover") => false,
-                Some("changes") => {
-                    let mut all = arguments.iter();
-                    !all.any(|it| it.starts_with("--undo") || it.starts_with("--redo"))
-                }
-                _ => true,
-            };
+            // What `changes --undo` does to a file, it says itself.
+            let verb = words("sepulkit", arguments).first().copied();
+            return !matches!(verb, Some("saved" | "handover"));
         }
         "find" if has(&["-delete", "-exec", "-execdir", "-ok"]) => return false,
         "fd" if has(&["-x", "-X", "--exec", "--exec-batch"]) => return false,
@@ -769,10 +764,7 @@ mod tests {
             ),
             ("find . -name '*.orig'", "=find . -name '*.orig'"),
             ("sepulkit changes --diff", "=sepulkit changes --diff"),
-            (
-                "sepulkit changes --undo a.txt",
-                "sepulkit changes --undo a.txt",
-            ),
+            ("echo > a; sepulkit changes --undo a", "echo > a"),
             ("sepulkit prompt Parser go", "=sepulkit prompt Parser go"),
             ("rg -l a | xargs sed -i s/a/b/", "xargs sed -i s/a/b/"),
             ("/usr/bin/env python x.py", "env python x.py"),

@@ -118,8 +118,9 @@ fn undo_now(
         )));
     }
     let what = what(params, evidence, &name)?;
-    if call.is_some() {
-        may_change(host, session, &path_of(&name, report.top.as_ref()))?;
+    let mut is_sure = params.is_sure;
+    if let Some(call) = call {
+        is_sure &= may_change(host, session, call, &path_of(&name, report.top.as_ref()))?;
     }
     // All of that may have taken a while.
     host.devices.check(by)?;
@@ -137,7 +138,7 @@ fn undo_now(
         at,
         name: &name,
         what,
-        is_sure: params.is_sure && call.is_none(),
+        is_sure,
         session: session.to_string(),
         command: format!("sepulkit changes --{does} {file}{line}"),
     });
@@ -325,15 +326,20 @@ fn what(params: &Undo, evidence: &Evidence, name: &Name) -> Result<What, Stop> {
     spot.ok_or_else(|| Stop::Because(missing()))
 }
 
-/// Some files are only changed by an agent if the user agrees. So it can't do that here either, because here, nobody asks
-/// them.
-fn may_change(host: &Arc<Host>, session: SessionId, file: &Path) -> Result<(), Stop> {
+/// Whether the user has agreed to what the agent does with this call. If they haven't, there are files that it can't change,
+/// because here, nobody asks them.
+fn may_change(
+    host: &Arc<Host>,
+    session: SessionId,
+    call: ExecutionId,
+    file: &Path,
+) -> Result<bool, Stop> {
     let (answer, place) = mpsc::channel();
-    host.sessions.send(host, session, Job::Place(answer));
-    let (place, allows_all) = place.recv().map_err(|_| gone())?;
-    // In a folder that isn't trusted, they've agreed to this very command.
-    if allows_all || !place.trusted {
-        return Ok(());
+    host.sessions
+        .send(host, session, Job::Place { call, answer });
+    let (place, is_allowed) = place.recv().map_err(|_| gone())?;
+    if is_allowed {
+        return Ok(true);
     }
     let arguments = json!({ "path": file, "content": "" });
     let write = host.tools.get("write").ok_or_else(gone)?;
@@ -345,7 +351,7 @@ fn may_change(host: &Arc<Host>, session: SessionId, file: &Path) -> Result<(), S
         Some(why) => Err(Stop::Because(format!(
             "{why} So change it with `edit`, which asks the user."
         ))),
-        None => Ok(()),
+        None => Ok(false),
     }
 }
 

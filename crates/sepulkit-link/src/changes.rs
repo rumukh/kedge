@@ -297,7 +297,7 @@ pub struct Undo {
     #[serde(skip_serializing_if = "is_false")]
     pub is_sure: bool,
     /// The call of the agent in this session that wants it. Then the agent knows it already, and nobody has to tell it.
-    /// But it can't be [sure](Self::is_sure), because that's for the user to say.
+    /// But it can only be [sure](Self::is_sure) if the user has agreed to this call.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
 }

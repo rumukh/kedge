@@ -255,6 +255,18 @@ fn a_file_that_a_program_needs_stays() {
     assert!(world.store().list().is_empty());
 }
 
+/// A program of a stranger can turn a folder into a link at any moment.
+#[cfg(windows)]
+#[test]
+fn nothing_is_taken_through_a_link() {
+    let world = World::new();
+    world.write("theirs/a.txt", "a");
+    link_folder(&world.path("theirs"), &world.path("shop"));
+    let path = world.path("shop/a.txt");
+    assert!(world.store().take(about(1), &path, |_| true).is_err());
+    assert!(path.exists() && world.store().list().is_empty());
+}
+
 /// `index.ts` is only the one that's here, although others have the same name.
 #[test]
 fn a_name_means_the_file_that_it_leads_to() {

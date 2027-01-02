@@ -75,6 +75,7 @@ impl Changes {
             git: host.git.clone(),
             elsewhere: Arc::new(move |job| drop(work.spawn_blocking(job))),
             log: host.store.looks_path(id),
+            scratch: host.store.scratch_path(id),
             others: host.others.clone(),
             tell: Arc::new(move |found| _ = reports.send(Job::Found(found))),
         });

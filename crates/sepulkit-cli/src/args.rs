@@ -428,7 +428,8 @@ pub enum Command {
         /// Put back what was taken back in this file the last time.
         #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "diff"])]
         redo: Vec<String>,
-        /// Take it back although it isn't certain that all of it was the agent. Only the user can say that.
+        /// Take it back although it isn't certain that all of it was the agent. Only the user can say that. So if an
+        /// agent wants it, they're asked first.
         #[arg(long, requires = "undo")]
         sure: bool,
     },
