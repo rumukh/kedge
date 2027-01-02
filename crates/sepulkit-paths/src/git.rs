@@ -1,8 +1,30 @@
 //! Asks Git about a checkout in such a way that nothing in there changes, and nothing from there runs.
 
-use std::{env, fs, path::Path, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Mutex, PoisonError},
+};
 
-use super::{away_from, real, repository};
+use super::{away_from, is_in, real, repository};
+
+/// Where programs of strangers may be at work, see [`strangers_are_in`].
+static STRANGERS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// From now on, programs can be at work in this real folder that are locked in there. If one of them puts other settings
+/// there right after somebody has looked at these, Git would start what they name, and nobody would lock that in. So
+/// nobody can do that any more while Git is [asked](reading).
+pub fn strangers_are_in(folder: &Path) {
+    let mut all = STRANGERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if !all.iter().any(|it| it == folder) {
+        all.push(folder.into());
+    }
+}
+
+/// Keep this until Git has ended.
+#[derive(Debug, Default)]
+pub struct Held(#[expect(dead_code, reason = "only its end matters")] Vec<fs::File>);
 
 /// These would make it look somewhere else than in the folder.
 const PLACES: [&str; 6] = [
@@ -38,12 +60,22 @@ pub fn is_real(git: &Command) -> bool {
 
 /// Turns the bare program into one that only reads what's in this checkout. It takes no lock, asks nobody, and
 /// contacts no other computer. `None` if that can't be promised for this repository, or if it isn't [real](is_real).
-pub fn reading(mut git: Command, top: &Path) -> Option<Command> {
-    if !is_real(&git) || !can_be_asked(top) {
+pub fn reading(mut git: Command, top: &Path) -> Option<(Command, Held)> {
+    if !is_real(&git) {
         return None;
     }
     for name in PLACES {
         git.env_remove(name);
+    }
+    let all = STRANGERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let has_strangers = all.iter().any(|it| is_in(it, top) || is_in(top, it));
+    drop(all);
+    let held = match has_strangers {
+        true => hold(&mut git, top)?,
+        false => Held::default(),
+    };
+    if !can_be_asked(top) {
+        return None;
     }
     git.envs([
         ("GIT_ALLOW_PROTOCOL", "none"),
@@ -56,7 +88,43 @@ pub fn reading(mut git: Command, top: &Path) -> Option<Command> {
     git.arg("-C").arg(top);
     // Without this, it can't see long paths on Windows, and only says so to people.
     git.args(["-c", "core.fsmonitor=false", "-c", "core.longpaths=true"]);
-    Some(git)
+    Some((git, held))
+}
+
+/// Makes sure that Git gets the settings that somebody is going to look at, and no others.
+#[cfg(windows)]
+fn hold(git: &mut Command, top: &Path) -> Option<Held> {
+    use std::{io::ErrorKind, os::windows::fs::OpenOptionsExt};
+
+    const FILE_SHARE_READ: u32 = 1;
+    let repository = repository(top)?;
+    // As long as it's open like this, nobody can change it, and nobody can rename the folders above it.
+    let open = |file: &Path| {
+        let mut options = fs::OpenOptions::new();
+        options.read(true).share_mode(FILE_SHARE_READ).open(file)
+    };
+    let common = open(&repository.common.join("config")).ok()?;
+    let own = match open(&repository.own.join("config.worktree")) {
+        Ok(own) => Some(own),
+        // Somebody could make one, and then it would count.
+        Err(problem) if problem.kind() == ErrorKind::NotFound => {
+            let settings = fs::read(repository.common.join("config")).ok()?;
+            let settings = String::from_utf8_lossy(&settings).to_lowercase();
+            (!settings.contains("worktreeconfig")).then_some(None)?
+        }
+        Err(_) => return None,
+    };
+    // Otherwise, other files in there say where its settings are.
+    git.env("GIT_DIR", &repository.own);
+    git.env("GIT_COMMON_DIR", &repository.common);
+    git.env("GIT_WORK_TREE", top);
+    Some(Held([Some(common), own].into_iter().flatten().collect()))
+}
+
+/// Nobody is locked in here yet.
+#[cfg(not(windows))]
+fn hold(_: &mut Command, _: &Path) -> Option<Held> {
+    Some(Held::default())
 }
 
 /// A repository can be from anyone, and its settings can name programs, or files on another computer. On
@@ -144,6 +212,71 @@ mod tests {
         assert!(reading(Command::new("git"), &top).is_none(), "there's none");
     }
 
+    /// Somebody looks at the settings, and only then Git does.
+    #[cfg(windows)]
+    #[test]
+    fn strangers_cant_change_settings_in_between() {
+        let folder = repository_with("[core]\n\trepositoryformatversion = 0\n");
+        let top = real(folder.path()).unwrap();
+        let own = top.join(".git");
+        let evil =
+            "[core]\n\trepositoryformatversion = 0\n[filter \"x\"]\n\tclean = echo x> ran.txt\n";
+        // Each time it's a new name, because Git asks a filter only once for the same content.
+        let asks = |mut git: Command, text: &str| {
+            fs::write(top.join("a.txt"), text).unwrap();
+            let asked = git.args(["status", "--porcelain"]).output().unwrap();
+            assert!(
+                asked.status.success(),
+                "{}",
+                String::from_utf8_lossy(&asked.stderr)
+            );
+            fs::remove_file(top.join("ran.txt")).is_ok()
+        };
+        let own_git = |arguments: &[&str]| {
+            let mut git = Command::new("git");
+            let done = git.arg("-C").arg(&top).args(arguments).output().unwrap();
+            assert!(
+                done.status.success(),
+                "{}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+        };
+        fs::write(top.join("a.txt"), "a").unwrap();
+        own_git(&["init", "-q"]);
+        own_git(&["add", "a.txt"]);
+        fs::write(top.join(".gitattributes"), "*.txt filter=x\n").unwrap();
+        let other = top.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("config"), evil).unwrap();
+        for name in ["objects", "refs"] {
+            let mut link = Command::new("cmd");
+            let link = link.args(["/d", "/c", "mklink", "/j"]);
+            let made = link
+                .args([other.join(name), own.join(name)])
+                .output()
+                .unwrap();
+            assert!(made.status.success());
+        }
+
+        // That's how it is if nobody takes care.
+        let (git, _held) = reading(Command::new("git"), &top).unwrap();
+        fs::write(own.join("commondir"), "../other\n").unwrap();
+        assert!(asks(git, "b"));
+        fs::remove_file(own.join("commondir")).unwrap();
+
+        strangers_are_in(&top);
+        let (git, held) = reading(Command::new("git"), &top).unwrap();
+        assert!(fs::write(own.join("config"), evil).is_err());
+        assert!(fs::rename(other.join("config"), own.join("config")).is_err());
+        assert!(fs::rename(&own, top.join("away")).is_err());
+        fs::write(own.join("commondir"), "../other\n").unwrap();
+        assert!(!asks(git, "c"));
+        fs::remove_file(own.join("commondir")).unwrap();
+        drop(held);
+        fs::write(own.join("config"), evil).unwrap();
+        assert!(reading(Command::new("git"), &top).is_none());
+    }
+
     #[test]
     fn variables_of_the_host_lead_nowhere_else() {
         let folder = repository_with("");
@@ -152,7 +285,7 @@ mod tests {
         fs::write(folder.path().join("git"), "").unwrap();
         let mut git = Command::new("git");
         git.env("GIT_DIR", "/elsewhere").env("PATH", folder.path());
-        let git = reading(git, &top).unwrap();
+        let (git, _) = reading(git, &top).unwrap();
         let value = |name: &str| {
             let mut all = git.get_envs();
             all.find(|(it, _)| *it == name).and_then(|(_, value)| value)

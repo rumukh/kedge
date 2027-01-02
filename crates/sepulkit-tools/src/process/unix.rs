@@ -32,8 +32,8 @@ use libc::{c_char, c_int, pid_t};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    A_LOT, Channels, End, Finished, GATHER, Input, LAST_OUTPUT, Launch, Next, Outcome, PATIENCE,
-    PAUSE, Paused, Stays, Talk, Watch, keep,
+    A_LOT, Channels, End, Finished, GATHER, Input, LAST_OUTPUT, Launch, Next, NoLock, Outcome,
+    PATIENCE, PAUSE, Paused, Rights, Stays, Talk, Watch, keep,
 };
 
 mod left;
@@ -42,6 +42,17 @@ pub use left::{Left, LeftParts, Overview, origin};
 
 /// How long processes have to clean up after being asked to end. Then they're killed.
 const GRACE: Duration = Duration::from_millis(500);
+
+/// There's none yet. On Linux, a program could still ask Docker or systemd to start something outside, unless the
+/// kernel is 7.1 or newer.
+#[derive(Clone)]
+pub enum Lock {}
+
+impl Lock {
+    pub fn new(_rights: &Rights) -> Result<Self, NoLock> {
+        Err(NoLock::Unknown)
+    }
+}
 
 /// Dropping this ends the program and everything it has started.
 pub struct Running {
@@ -104,6 +115,9 @@ const RECORD: usize = 5;
 
 impl Running {
     pub fn start(launch: &Launch) -> io::Result<Running> {
+        if let Some(lock) = launch.lock {
+            match *lock {}
+        }
         Guardian::clean_up();
         let input = File::open("/dev/null")?;
         let (their_message, message) = pipe()?;

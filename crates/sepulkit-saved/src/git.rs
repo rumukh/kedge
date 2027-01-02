@@ -32,7 +32,7 @@ pub fn changes(
     wanted: &[PathBuf],
     until: Instant,
 ) -> Option<Vec<Change>> {
-    let mut git = paths::git::reading(git, top)?;
+    let (mut git, _held) = paths::git::reading(git, top)?;
     git.args([
         "status",
         "--porcelain",

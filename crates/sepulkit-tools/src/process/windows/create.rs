@@ -41,8 +41,10 @@ use windows_sys::Win32::{
 };
 
 use super::{
+    super::Channels,
     Attributes, check,
     job::{Job, is_alive},
+    lock::{self, Lock},
     open, wide,
 };
 
@@ -74,6 +76,10 @@ pub struct Order {
     pub priority: u32,
     /// Whether to keep another one of the same program asleep if it's from the Store.
     pub keeps_one: bool,
+    pub lock: Option<Lock>,
+    /// In a lock, a process only inherits the usual three. If it needs its second and its third handle as well, they
+    /// get these numbers.
+    pub late: Option<Channels>,
 }
 
 /// A process that sleeps until somebody wakes it up. If nobody wants it, it ends without ever having run.
@@ -161,6 +167,9 @@ impl Order {
         // for their own programs.
         let handles: Vec<_> = self.handles.iter().map(|it| it.as_raw_handle()).collect();
         let mut attributes = Attributes::new(&handles)?;
+        if let Some(lock) = &self.lock {
+            attributes.set(lock::ATTRIBUTE, lock.handle())?;
+        }
         // SAFETY: Plain C structs for which all zeroes is a valid start.
         let (mut startup, mut started): (STARTUPINFOEXW, PROCESS_INFORMATION) =
             unsafe { (zeroed(), zeroed()) };
@@ -173,6 +182,9 @@ impl Order {
         startup.StartupInfo.dwXCountChars = CONSOLE_SIZE.0;
         startup.StartupInfo.dwYCountChars = CONSOLE_SIZE.1;
         startup.lpAttributeList = attributes.list();
+        if let Some(lock) = &self.lock {
+            startup.StartupInfo.lpDesktop = lock.desktop().as_ptr().cast_mut();
+        }
         // SAFETY: All texts end in a zero and outlive the call, and the command line is
         // writable, as required. So do the attributes.
         check(unsafe {
@@ -195,10 +207,17 @@ impl Order {
         })?;
         // SAFETY: The call succeeded, so both handles are valid and ours.
         let own = |handle| unsafe { OwnedHandle::from_raw_handle(handle) };
-        Ok(Created {
+        let created = Created {
             process: Some(own(started.hProcess)),
             thread: own(started.hThread),
-        })
+        };
+        if self.lock.is_some() {
+            Lock::count(created.process());
+        }
+        if let Some(late) = self.late {
+            lock::hand_over(created.process(), [handles[1], handles[2]], late)?;
+        }
+        Ok(created)
     }
 }
 
@@ -232,6 +251,8 @@ impl Keeper {
             usual: [0; 3],
             priority: 0,
             keeps_one: false,
+            lock: None,
+            late: None,
         }
         .create()?;
         let job = Job::new()?;
@@ -414,6 +435,8 @@ mod tests {
             usual: [0; 3],
             priority: 0,
             keeps_one: true,
+            lock: None,
+            late: None,
         };
         let mut keeper = None;
         let number = |keeper: &Option<Keeper>| {

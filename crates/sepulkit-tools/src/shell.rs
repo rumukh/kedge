@@ -47,6 +47,9 @@ use crate::{
 
 mod commands;
 mod folders;
+#[cfg(windows)]
+#[cfg_attr(not(test), expect(dead_code))]
+mod locked;
 pub mod meaning;
 mod ongoing;
 mod output;
