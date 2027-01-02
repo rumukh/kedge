@@ -20,7 +20,7 @@ needs for that is in [Sepulkit on a server](server.md).
 ## Use it
 
 - **What needs you comes first,** in the list and in the notifications. A tap leads straight to the
-  question. "Allow" only works once you've seen all of it.
+  question, or to the list if there are several. "Allow" only works once you've seen all of it.
 - **The field above the list** finds sessions by their titles and by what was said in them, on all computers that
   are there. A tap on what was said leads to that place. If a sub-agent has said it, you see its conversation,
   and the button below that leads back to yours.
@@ -62,6 +62,8 @@ needs for that is in [Sepulkit on a server](server.md).
   because Android ends such an app otherwise. No push service of anybody is involved. Some phones, such
   as those from vivo, stop all apps while they're locked, until you allow this one to use the battery in
   the background. The app says what to choose there, and tells you if it was stopped.
+- **A notification stays** until you've seen in the app what it's about, or until you swipe it away. While
+  you're in a panel or in the settings, you hear from your agents, too.
 - **Your fingerprint** or your PIN is needed before a computer does something, unless the phone was
   unlocked in the last five minutes. That's in the settings, too.
 - **A later version:** the settings can look for one, and only do that when you want it. If a computer

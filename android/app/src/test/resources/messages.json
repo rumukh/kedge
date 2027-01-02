@@ -5,6 +5,28 @@
       "isVisible": true
     },
     {
+      "do": "front",
+      "isInFront": true
+    },
+    {
+      "do": "at",
+      "rows": [
+        {
+          "host": "3k9q-example",
+          "session": "ahp-session:/example"
+        }
+      ],
+      "session": null
+    },
+    {
+      "do": "at",
+      "rows": [],
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      }
+    },
+    {
       "do": "touched"
     },
     {
