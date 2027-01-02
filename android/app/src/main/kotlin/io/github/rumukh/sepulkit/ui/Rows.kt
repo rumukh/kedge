@@ -199,7 +199,11 @@ private fun ContentView(item: Item, conversation: Conversation, gap: Dp) {
             }
         is Content.Undo -> {
             val edge = content.edge
-            val act = { answer: Boolean? -> conversation.undo(item.id, answer) }
+            val gate = LocalGate.current
+            val act = { answer: Boolean? ->
+                val undo = { conversation.undo(item, answer) }
+                if (answer == false) undo() else gate.pass(undo)
+            }
             if (edge == null) Undo(content, act)
             else CodeBox(edge.isFirst, isLast = false, hasHead = true) { Undo(content, act) }
         }

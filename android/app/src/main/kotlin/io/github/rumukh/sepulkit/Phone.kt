@@ -463,9 +463,11 @@ class Conversation(
     fun tryAgain(row: Int) = send(Order.TryAgain(key, row))
 
     /** Takes back what this row is about, or puts it back again. The [answer] is for a question of the host. */
-    fun undo(row: Int, answer: Boolean? = null) {
-        tapped = row
-        send(Order.Undo(key, row, answer))
+    fun undo(row: Item, answer: Boolean? = null) {
+        // While the phone asked for a fingerprint, somebody else may have done it. Then the button says something else.
+        if (row !in rows) return
+        tapped = row.id
+        send(Order.Undo(key, row.id, answer))
     }
 
     fun copy(row: Int) = send(Order.Copy(key, row))
