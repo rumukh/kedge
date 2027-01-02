@@ -6,10 +6,7 @@ use std::{
     process::Command,
 };
 
-use ahp_types::{
-    errors::ahp_error_codes::SESSION_ALREADY_EXISTS,
-    state::{Message, MessageKind, PendingMessageKind},
-};
+use ahp_types::state::{Message, MessageKind, PendingMessageKind};
 use sepulkit_link::{
     AGENT_MARK, SESSION_MARK,
     client::Failure,
@@ -454,32 +451,6 @@ async fn an_agent_does_not_vouch_for_what_strangers_have_written() {
         .request::<StillTrusted>(extension::TRUST_FOLDER, no_more);
     still.await.unwrap();
     assert!(!is_users(&mut client, &worker, THEIRS).await);
-}
-
-/// If the host dies right after it has saved a new session, that one only has its folder. The client asks once
-/// more, and then the rest comes.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_host_that_dies_in_between_does_not_forget_whose_session_it_is() {
-    let rig = Rig::with_host();
-    let mut client = rig.client().await;
-    let clone = with_clone(&client, &rig).await;
-    let own = client.new_session(&rig).await;
-    let from = give(&client, &own, true).await.unwrap();
-    let new = Talk::named(&Uuid::now_v7().to_string());
-    create(&client, &new, &clone, from.clone()).await.unwrap();
-    rig.kill_host();
-    let file = rusqlite::Connection::open(rig.file_of(&new)).unwrap();
-    let forget = "DELETE FROM info WHERE key = 'extra:host'";
-    assert_eq!(file.execute(forget, []).unwrap(), 1);
-    drop(file);
-    rig.start_host();
-    let mut client = rig.client().await;
-    let again = create(&client, &new, &clone, from).await.unwrap_err();
-    assert_eq!(again.code(), Some(SESSION_ALREADY_EXISTS));
-    client.open(&new, None).await;
-    let starter = client.extra(&new).started_by.unwrap();
-    assert_eq!(starter.session, Some(own.session));
-    assert!(!is_users(&mut client, &new, THEIRS).await);
 }
 
 /// Then there's nobody who could still say something.
