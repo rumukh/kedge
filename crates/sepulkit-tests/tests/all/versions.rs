@@ -580,10 +580,6 @@ async fn a_command_can_reach_its_limit_while_the_version_changes() {
 /// again, it would stay forever.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_everybody_has_forgotten_ends_in_the_next_version_too() {
-    // On macOS, nobody can say how much a command computes.
-    if cfg!(target_os = "macos") {
-        return;
-    }
     let rig = Rig::supervised();
     rig.add_version("second", Flavour::Good);
     let variables = [(FORGET, "24000")];

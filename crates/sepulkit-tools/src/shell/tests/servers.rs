@@ -410,10 +410,6 @@ async fn a_command_that_has_to_be_stopped_takes_servers_along() {
         run(&mut session, &shell, &idle.start()).await;
         pause().await;
         for (command, asks) in [(SLEEP.to_owned(), false), (server.wait_for_it(), true)] {
-            // On macOS, nobody knows what such a command could ask.
-            if !asks && cfg!(target_os = "macos") {
-                continue;
-            }
             let command = || {
                 server.tell("compute");
                 command.clone()
@@ -433,7 +429,6 @@ async fn a_command_that_has_to_be_stopped_takes_servers_along() {
 
 /// `gradlew` says nothing and does nothing while its daemon builds. But whoever can't ask that daemon may hang all the
 /// same.
-#[cfg(any(windows, target_os = "linux"))]
 #[tokio::test]
 async fn a_command_is_at_work_as_long_as_its_build_server_is() {
     let _turn = turn().await;

@@ -2426,7 +2426,6 @@ async fn a_session_cant_have_any_number_of_them() {
 }
 
 /// Something that computes for days without a word isn't forgotten.
-#[cfg(any(windows, target_os = "linux"))]
 #[tokio::test]
 async fn somebody_can_see_how_much_a_command_computes() {
     let _turn = turn().await;
@@ -2455,6 +2454,47 @@ async fn somebody_can_see_how_much_a_command_computes() {
         let look = shell.ongoing().look(call).unwrap();
         assert_eq!(look.command, command);
         assert!(look.silence > Duration::from_secs(1), "{look:?}");
+    }
+}
+
+/// Most builds are many short programs. The shell waits for them, and knows what they've used.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_has_ended_by_now_has_computed_too() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        let compute = "bash -c 'i=0; while [ $i -lt 200000 ]; do i=$((i + 1)); done'";
+        let command =
+            format!("export LC_ALL=C; for n in 1 2 3; do {compute}; done; times; sleep 600");
+        let arguments = json!({ "command": command, "background": "task" });
+        let (call, outcome) = start(&shell, &session, arguments).await;
+        assert!(outcome.background.is_some(), "{}", text(&outcome));
+        let look = || shell.ongoing().look(call).unwrap();
+        // Two lines with two times each, such as `0m1.204s`. The second line is about the others.
+        let said = || {
+            let times = look().output.replace('m', " ").replace('s', "");
+            let numbers = times.split_whitespace().map(|it| it.parse::<f64>());
+            numbers.collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        let begun = Instant::now();
+        while said().len() < 8 {
+            assert!(begun.elapsed() < Duration::from_secs(60), "{:?}", look());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let said: f64 = said().chunks(2).map(|it| it[0] * 60.0 + it[1]).sum();
+        // Somebody measures it again soon.
+        let begun = Instant::now();
+        let used = || look().used.unwrap_or_default().as_secs_f64();
+        while used() < said - 0.2 {
+            assert!(
+                begun.elapsed() < Duration::from_secs(60),
+                "{} instead of {said}",
+                used()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(used() < said + 1.0, "{} instead of {said}", used());
     }
 }
 
