@@ -47,7 +47,7 @@ use sepulkit_desktop::{
     store::{self, Start as NewStart, State, Store},
     waiting::{usual, waits_for},
     words,
-    work::When,
+    work::{Undone, When},
 };
 use sepulkit_link::{
     automations::AUTOMATIONS,
@@ -61,7 +61,7 @@ use sepulkit_link::{
     },
 };
 use sepulkit_text::find::Words;
-use sepulkit_transcript::{document::Mention, want::Want};
+use sepulkit_transcript::{document::Mention, undo, want::Want};
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -664,6 +664,16 @@ impl Core {
                 if let Some(talk) = self.talk(&session) {
                     talk.try_again(row);
                 }
+            }
+            Order::Undo {
+                session,
+                row,
+                answer,
+            } => {
+                if let Some(talk) = self.looked_at(&session) {
+                    talk.undo(row, answer);
+                }
+                self.carry_out_all(&session);
             }
             Order::Copy { session, row } => {
                 let text = self.talk(&session).and_then(|talk| talk.copy(row));
@@ -1325,6 +1335,16 @@ impl Core {
                 });
             }
             Want::Draw(order) => self.draw(&session, order),
+            Want::Undo(order) => {
+                let work = {
+                    let (order, name, chat) =
+                        (order.clone(), session.session.clone(), chat.clone());
+                    async move { link.undo(&order, &name, &chat).await }
+                };
+                self.begin(work, move |core, done| {
+                    core.undone(&session, &chat, &order, done);
+                });
+            }
             // Kotlin asks for images, and it opens links by itself.
             // It can't look for anything yet, and it can't play anything.
             Want::ReadForSearch(_)
@@ -1372,6 +1392,33 @@ impl Core {
                     }
                 });
             }
+        }
+    }
+
+    /// What has come of it if the user wanted to take something back.
+    fn undone(
+        &mut self,
+        session: &SessionKey,
+        chat: &str,
+        order: &undo::Order,
+        done: Result<Undone, Failure>,
+    ) {
+        let answer = match done {
+            Ok(Undone { answer, list }) => {
+                if let Some(mut list) = list {
+                    if let (Some(content), Some(talk)) = (list.content.take(), self.talk(session)) {
+                        talk.loaded(&list.read, Ok(content));
+                    }
+                    if let Some(host) = self.host_mut(&session.host) {
+                        host.has_new_list(chat, order.turn(), &list);
+                    }
+                }
+                Ok(answer)
+            }
+            Err(problem) => Err(problem.to_string()),
+        };
+        if let Some(talk) = self.looked_at(session) {
+            talk.undone(order, answer);
         }
     }
 

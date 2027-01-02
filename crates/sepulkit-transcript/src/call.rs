@@ -24,7 +24,9 @@ use crate::{
     link::Target,
     recording::Recording,
     rich::Rich,
-    safe, sentence, words,
+    safe, sentence,
+    undo::Offer,
+    words,
 };
 
 pub(crate) mod files;
@@ -147,7 +149,13 @@ pub enum Detail {
         piece: diff::Piece,
         is_first: bool,
         is_last: bool,
+        /// Somebody has taken it back.
+        is_undone: bool,
+        /// It has the button that copies all of the box. That's only so for one of them.
+        has_copy: bool,
     },
+    /// Takes something back, or puts it back again. If it's about a single change, that's below it, in the same box.
+    Undo(Offer),
     /// Stands for lines that aren't shown. A click shows them.
     Fold(Rich),
     Note(Rich),
@@ -165,6 +173,38 @@ pub enum Detail {
     Quote(Rich),
     /// What it adds up to. Sepulkit says that.
     Means(Rich),
+}
+
+impl Detail {
+    /// The box with everything that's different in a file.
+    pub fn of_diff(pieces: Vec<diff::Piece>) -> impl Iterator<Item = Self> {
+        let last = pieces.len().saturating_sub(1);
+        let pieces = pieces.into_iter().enumerate();
+        pieces.map(move |(index, piece)| Self::Diff {
+            piece,
+            is_first: index == 0,
+            is_last: index == last,
+            is_undone: false,
+            has_copy: index == 0,
+        })
+    }
+
+    /// Whether the box of the row above it goes on here. `None` if this isn't in a box.
+    pub fn goes_on(&self) -> Option<bool> {
+        match self {
+            Self::Code { is_first, .. } | Self::Diff { is_first, .. } => Some(!is_first),
+            Self::Undo(offer) => offer.edge.map(|edge| !edge.is_first),
+            Self::Fold(_) => Some(true),
+            Self::Caption(_)
+            | Self::Note(_)
+            | Self::Problem(_)
+            | Self::Want(..)
+            | Self::Change(_)
+            | Self::Toggle { .. }
+            | Self::Quote(_)
+            | Self::Means(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -886,13 +926,7 @@ impl Body {
     }
 
     fn add_diff(&mut self, section: Section, pieces: Vec<diff::Piece>) {
-        let last = pieces.len().saturating_sub(1);
-        for (index, piece) in pieces.into_iter().enumerate() {
-            let diff = Detail::Diff {
-                piece,
-                is_first: index == 0,
-                is_last: index == last,
-            };
+        for diff in Detail::of_diff(pieces) {
             self.add(section, diff);
         }
     }

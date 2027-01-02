@@ -12,6 +12,7 @@ use std::{
 
 use ahp_types::{commands::ResourceReadResult, common::Uri, state::ChatState};
 use sepulkit_desktop::{folder::Folder, key::SessionKey};
+use sepulkit_link::changes::Undid;
 use sepulkit_text::find::Words;
 use sepulkit_transcript::{
     contents::Read,
@@ -20,7 +21,7 @@ use sepulkit_transcript::{
     gallery::Source,
     guard::{self, Guard, Visible},
     parts::{Picture, Sheet},
-    select,
+    select, undo,
     want::Want,
 };
 
@@ -731,6 +732,28 @@ impl Talk {
             return self.load_older();
         }
         let changes = self.document.try_again(key);
+        self.apply(&changes);
+    }
+
+    /// See [`message::Order::Undo`].
+    pub fn undo(&mut self, row: u32, answer: Option<bool>) {
+        let Some(key) = self.names.key(row) else {
+            return;
+        };
+        let changes = match answer {
+            Some(false) => self.document.leave(key),
+            _ => {
+                let (order, changes) = self.document.undo(key, answer == Some(true));
+                self.wants.extend(order.map(Want::Undo));
+                changes
+            }
+        };
+        self.apply(&changes);
+    }
+
+    /// What has come of it. By then, the chat should say where the new list is, so call [`Self::look`] before this.
+    pub fn undone(&mut self, order: &undo::Order, answer: Result<Undid, String>) {
+        let changes = self.document.undone(order, answer);
         self.apply(&changes);
     }
 

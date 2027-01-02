@@ -1,0 +1,265 @@
+//! What an agent has changed in a file can be taken back, and put back again. The host does that, see [`UNDO`]. In here is
+//! what somebody can want, and what has come of it.
+//!
+//! [`UNDO`]: sepulkit_link::changes::UNDO
+
+use ahp_types::{
+    common::Uri,
+    state::{ChatState, ResponsePart},
+};
+use sepulkit_link::{
+    changes::{ChangedFile, Part, Summary, Undid, Undo, Undone},
+    extension::{META, NoteExtra},
+};
+
+use crate::{document::Key, rich::Rich, safe, sentence, words};
+
+const TAKE_BACK: &str = "Take back";
+const PUT_BACK: &str = "Put back";
+
+/// A row where somebody can take something back, or put it back again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Offer {
+    /// It's the upper edge of the change that it's about. `None` if it's about the whole file.
+    pub edge: Option<Edge>,
+    /// What's taken back at the moment.
+    pub done: Option<String>,
+    /// What the button says. `None` if there's nothing that this user could do here.
+    pub button: Option<String>,
+    /// What stays as it is.
+    pub hint: &'static str,
+    pub state: State,
+    undo: Undo,
+}
+
+/// Where a change begins, in the box with all changes of the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Edge {
+    /// The box begins here, too.
+    pub is_first: bool,
+    /// The file has more lines before this one.
+    pub has_gap: bool,
+    /// How many digits the numbers of the lines below it have.
+    pub digits: usize,
+    /// The first line that's different.
+    pub line: Option<u32>,
+}
+
+/// How it goes with what somebody has wanted there.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum State {
+    #[default]
+    Ready,
+    /// The host is at it.
+    UnderWay,
+    /// The host has done it, and says this.
+    Done(Rich),
+    /// It isn't certain that all of it was the agent. So somebody has to want it all the same.
+    Asks(Rich),
+    /// Nothing has happened, and this is why.
+    Stopped(Rich),
+}
+
+/// What the host has to do, and for which row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Order {
+    pub(crate) key: Key,
+    pub(crate) undo: Undo,
+}
+
+impl Order {
+    /// The turn that it's about.
+    pub fn turn(&self) -> &str {
+        self.undo.turn.as_deref().unwrap_or_default()
+    }
+
+    /// What the host gets to know. `session` is its channel.
+    pub fn params(&self, session: Uri) -> Undo {
+        Undo {
+            channel: session,
+            ..self.undo.clone()
+        }
+    }
+}
+
+impl State {
+    pub(crate) fn of(answer: Result<Undid, String>) -> Self {
+        let says = |text: &str| Rich::sentence(&sentence::with_clear_quotes(&safe::message(text)));
+        match answer {
+            Ok(Undid::Done { text, .. }) => Self::Done(says(&text)),
+            Ok(Undid::Asks { text }) => Self::Asks(says(&text)),
+            Ok(Undid::Stopped { text, .. }) => Self::Stopped(says(&text)),
+            Err(problem) => Self::Stopped(Rich::literal(&safe::message(&problem))),
+        }
+    }
+
+    /// What the host says about it.
+    pub fn text(&self) -> Option<&Rich> {
+        match self {
+            Self::Done(text) | Self::Asks(text) | Self::Stopped(text) => Some(text),
+            Self::Ready | Self::UnderWay => None,
+        }
+    }
+}
+
+impl Offer {
+    /// What the button is called for people who can't see what's around it.
+    pub fn name(&self) -> Option<String> {
+        let button = self.button.as_ref()?;
+        Some(match self.edge.and_then(|edge| edge.line) {
+            Some(line) => format!("{button} the change at line {line}"),
+            None => button.clone(),
+        })
+    }
+
+    /// What the host has to do if somebody presses the button, or if they say that they want it all the same.
+    pub(crate) fn order(&self, is_sure: bool) -> Option<Undo> {
+        let can_press = match self.state {
+            State::UnderWay => false,
+            State::Asks(_) => is_sure,
+            State::Ready | State::Done(_) | State::Stopped(_) => !is_sure,
+        };
+        (can_press && self.button.is_some()).then(|| Undo {
+            is_sure,
+            ..self.undo.clone()
+        })
+    }
+}
+
+/// Tells a client's own copy of a chat that there's another list for this turn now. The host doesn't say that by
+/// itself, because for AHP, a turn that has ended never changes. `summary` is what the new list says about itself, if it
+/// has been loaded. Returns whether the chat has this turn.
+pub fn has_new_list(
+    chat: &mut ChatState,
+    turn: &str,
+    list: &str,
+    summary: Option<Summary>,
+) -> bool {
+    let turn = chat.turns.iter_mut().rev().find(|it| it.id == turn);
+    let parts = turn.into_iter().flat_map(|turn| &mut turn.response_parts);
+    let notes = parts.filter_map(|part| match part {
+        ResponsePart::SystemNotification(note) => note.meta.as_mut()?.get_mut(META),
+        _ => None,
+    });
+    let Some(about) = notes.filter(|about| about.get("list").is_some()).last() else {
+        return false;
+    };
+    let new = summary.and_then(|it| serde_json::to_value(NoteExtra::Changes(it)).ok());
+    match new {
+        Some(new) => *about = new,
+        None => about["list"] = list.into(),
+    }
+    true
+}
+
+/// A file of the list, for somebody who wants to take something back in it.
+#[derive(Clone, Copy)]
+pub(crate) struct File<'a> {
+    pub file: &'a ChangedFile,
+    pub turn: &'a str,
+    pub is_view_only: bool,
+}
+
+impl File<'_> {
+    fn offer(
+        &self,
+        edge: Option<Edge>,
+        undone: Option<(&Undone, String)>,
+        button: Option<String>,
+    ) -> Offer {
+        let id = undone.as_ref().map(|(undone, _)| undone.id.clone());
+        Offer {
+            edge,
+            hint: match undone {
+                Some(_) => "What others have changed in the meantime stays.",
+                None => {
+                    "What was there before this turn stays, and so does what others have changed since."
+                }
+            },
+            done: undone.map(|(_, done)| done),
+            button: button.filter(|_| !self.is_view_only),
+            state: State::Ready,
+            undo: Undo {
+                turn: Some(self.turn.to_owned()),
+                file: self.file.name.clone(),
+                puts_back: id.is_some(),
+                undone: id,
+                ..Undo::default()
+            },
+        }
+    }
+
+    pub fn is_undone(&self, part: &Part) -> bool {
+        let mut undone = self.file.undone.iter();
+        undone.any(|it| it.parts.is_empty() || it.parts.contains(part))
+    }
+
+    /// For a single change.
+    pub fn change(&self, part: Part, edge: Edge) -> Offer {
+        let all = &self.file.undone;
+        let undone = all.iter().rev().find(|it| it.parts.contains(&part));
+        let taken_back = |undone| (undone, "Taken back".to_owned());
+        // Changes that have gone together only come back together.
+        let can_put_back = undone.is_some_and(|it| it.parts.len() == 1);
+        let button = match undone {
+            Some(_) => can_put_back.then_some(PUT_BACK),
+            None => (self.file.can_undo && !self.is_undone(&part)).then_some(TAKE_BACK),
+        };
+        let mut offer = self.offer(Some(edge), undone.map(taken_back), button.map(Into::into));
+        offer.undo.part = undone.is_none().then_some(part);
+        offer
+    }
+
+    /// For everything that the agent has changed in it. `changes` are those that have a row of their own, and
+    /// `has_more` says whether there are others. `None` if nobody needs it, because there's only one.
+    pub fn whole(&self, changes: &[Part], has_more: bool) -> Option<Offer> {
+        let has_own_row = |it: &&Undone| matches!(&it.parts[..], [only] if changes.contains(only));
+        let all = changes.len();
+        if let Some(undone) = self.file.undone.iter().rev().find(|it| !has_own_row(it)) {
+            let done = match undone.parts.len() {
+                0 | 1 => "Taken back".to_owned(),
+                2 if all == 2 => "Both changes are taken back".to_owned(),
+                many if many == all => {
+                    format!("All {} changes are taken back", words::grouped(many))
+                }
+                many => format!("{} changes are taken back", words::grouped(many)),
+            };
+            return Some(self.offer(None, Some((undone, done)), Some(PUT_BACK.into())));
+        }
+        let left = changes.iter().filter(|it| !self.is_undone(it)).count();
+        let button = match left {
+            _ if !self.file.can_undo => return None,
+            _ if has_more => "Take back all changes".to_owned(),
+            0 if all == 0 => TAKE_BACK.to_owned(),
+            // That one has a row of its own.
+            0 | 1 => return None,
+            2 if all == 2 => "Take back both changes".to_owned(),
+            many if many == all => format!("Take back all {} changes", words::grouped(many)),
+            many => format!("Take back the other {} changes", words::grouped(many)),
+        };
+        Some(self.offer(None, None, Some(button)))
+    }
+}
+
+/// The changes of a difference, each with its lines. They begin with the one that says where it is.
+pub(crate) fn changes(difference: usize, diff: &str) -> Vec<(Part, &str)> {
+    let mut starts = Vec::new();
+    let mut at = 0;
+    for line in diff.split_inclusive('\n') {
+        // No other line starts with that, because all of them have a sign before them.
+        if line.starts_with("@@ ") {
+            starts.push(at);
+        }
+        at += line.len();
+    }
+    let ends = starts.iter().skip(1).copied().chain([diff.len()]);
+    let texts = starts
+        .iter()
+        .zip(ends)
+        .map(|(start, end)| &diff[*start..end]);
+    let change = |text: &'_ str| Part {
+        difference,
+        head: text.split('\n').next().unwrap_or_default().to_owned(),
+    };
+    texts.map(|text| (change(text), text)).collect()
+}

@@ -31,7 +31,7 @@ use sepulkit_link::{
     memory,
     remote::known,
 };
-use sepulkit_transcript::document::Document;
+use sepulkit_transcript::{document::Document, undo};
 
 use crate::{
     folder::{Folder, Paths},
@@ -39,6 +39,7 @@ use crate::{
     link::{Connection, Link, Update},
     sessions::{Moment, Sessions},
     update::{Progress, Step},
+    work::NewList,
 };
 
 /// A host that was restarted is back within this time, and so is a connection that breaks. Nobody
@@ -566,6 +567,19 @@ impl Host {
 
     pub fn chat(&self, chat: &str) -> Option<&ChatState> {
         self.chats.get(chat)
+    }
+
+    /// Somebody has taken something back that an agent had done in this turn, or has put it back again. So there's
+    /// another list, and the chat should say so.
+    pub fn has_new_list(&mut self, chat: &str, turn: &str, list: &NewList) -> Vec<News> {
+        let state = self.chats.get_mut(chat);
+        let has_turn = state.is_some_and(|state| {
+            undo::has_new_list(state, turn, &list.read.uri, list.summary.clone())
+        });
+        has_turn
+            .then(|| News::Chat(chat.to_owned()))
+            .into_iter()
+            .collect()
     }
 
     /// How a chat looked when it was opened. It's only there once.

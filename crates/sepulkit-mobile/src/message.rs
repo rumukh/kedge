@@ -138,6 +138,13 @@ pub enum Order {
     Toggle { session: SessionKey, row: u32 },
     /// Loads once more what a row is about.
     TryAgain { session: SessionKey, row: u32 },
+    /// The user has pressed the button of a [row](crate::rows::Content::Undo) that takes something back, or puts it back
+    /// again. If the host has asked whether they want it all the same, `answer` is what they say.
+    Undo {
+        session: SessionKey,
+        row: u32,
+        answer: Option<bool>,
+    },
     /// The user wants to have all of the code that starts with this row. If the row is the last one of a
     /// turn, it's what the agent has said there. [`Show::Copied`] follows.
     Copy { session: SessionKey, row: u32 },

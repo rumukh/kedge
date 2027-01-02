@@ -51,7 +51,7 @@ use crate::{
     outbox::{OnItsWay, Outbox, PATIENCE, Packed},
     settings::Settings,
     store::{self, Saved, Store},
-    work::When,
+    work::{Undone, When},
 };
 
 mod asks;
@@ -958,6 +958,37 @@ impl Pane {
                     let content = content.await.map_err(|problem| problem.to_string());
                     let _ = transcript.update(cx, |transcript, cx| {
                         transcript.image_loaded(&order, content, cx);
+                    });
+                })
+                .detach();
+            }
+            Want::Undo(order) => {
+                let (host, session) = (self.key.host.clone(), self.key.session.clone());
+                let done = {
+                    let (order, chat) = (order.clone(), chat.clone());
+                    cx.background_spawn(async move { link.undo(&order, &session, &chat).await })
+                };
+                cx.spawn(async move |this, cx| {
+                    let answer = match done.await {
+                        Ok(Undone { answer, list }) => {
+                            if let Some(mut list) = list {
+                                if let Some(content) = list.content.take() {
+                                    let _ = transcript.update(cx, |transcript, cx| {
+                                        transcript.loaded(&list.read, Ok(content), cx);
+                                    });
+                                }
+                                let _ = this.update(cx, |this, cx| {
+                                    this.hosts.update(cx, |hosts, cx| {
+                                        hosts.has_new_list(&host, &chat, order.turn(), &list, cx);
+                                    });
+                                });
+                            }
+                            Ok(answer)
+                        }
+                        Err(problem) => Err(problem.to_string()),
+                    };
+                    let _ = transcript.update(cx, |transcript, cx| {
+                        transcript.undone(&order, answer, cx);
                     });
                 })
                 .detach();

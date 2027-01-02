@@ -12,7 +12,7 @@ use super::{
     Around, Models, Sent, Wish,
     copy::{Copy, Piece},
     item::{self, About, Context, Group, Item, Kind, Opened},
-    outcome::Outcome,
+    outcome::{self, Outcome},
     prompt,
     row::{Content, End, Footer, Frame, Gap, Key, Line, Place, Row, Time, What, Working},
 };
@@ -229,12 +229,15 @@ impl Turn {
         has_changed || items.has_changed
     }
 
-    /// Whoever comes back later gets to know what Sepulkit was still looking for when the turn was over.
-    /// Returns whether that's so.
+    /// Whoever comes back later gets to know what Sepulkit was still looking for when the turn was over, and what
+    /// somebody has taken back since then. Returns whether something is different.
     fn look_again(&mut self, view: &View) -> bool {
         let index = self.outcome.filter(|index| {
             let outcome = self.items[*index].outcome();
-            outcome.is_some_and(|outcome| outcome.summary.is_looking)
+            outcome.is_some_and(|outcome| {
+                let list = outcome::list_of(&view.parts[*index]);
+                outcome.summary.is_looking || list != Some(&outcome.summary.list)
+            })
         });
         index.is_some_and(|index| self.items[index].update(&view.parts[index], false))
     }
@@ -254,6 +257,11 @@ impl Turn {
     fn forget_ends(&mut self) {
         let is_end = |item: &&mut Item| item.is_failure() || item.outcome().is_some();
         self.items.iter_mut().filter(is_end).for_each(Item::forget);
+    }
+
+    /// The rows that say what has come of it have to be made again. Returns whether there are any.
+    pub fn forget_outcome(&mut self) -> bool {
+        self.forget_items(|item| item.outcome().is_some())
     }
 
     /// What has come of it, if it says that.
@@ -372,6 +380,7 @@ impl Turn {
             device: around.device.as_deref(),
             is_view_only: around.is_view_only,
             offers_all: around.offers_all,
+            undos: &around.undos,
         };
         let moved = std::mem::replace(&mut self.moved, usize::MAX);
         let old = std::mem::take(&mut self.chunks);

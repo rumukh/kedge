@@ -1,7 +1,10 @@
 //! What a search has to know about a chat, see [`find`](crate::find), and how what it has found
 //! becomes visible.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use ahp_types::{common::Uri, state::Message};
 
@@ -119,6 +122,7 @@ impl Piece {
             device: None,
             is_view_only: true,
             offers_all: false,
+            undos: &HashMap::new(),
         };
         let rows = item.rows(context).0;
         // Where an extension has drawn some code, people read that instead.

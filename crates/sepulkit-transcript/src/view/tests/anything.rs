@@ -2,12 +2,15 @@
 
 use std::{collections::HashMap, ops::Range, sync::Arc, time::Instant};
 
+use sepulkit_link::changes::Undid;
+
 use super::*;
 use crate::{
     document::Content,
     drawings::{Painter, Painters},
     random::{Random, Talk, any_list, any_view},
     recording::{Heard, State},
+    undo,
 };
 
 /// Knows what the user has seen of each question, but finds it out in another way than the
@@ -436,6 +439,19 @@ fn follow(
                 });
                 transcript.set_heard(heard, cx);
             }),
+            Want::Undo(order) => {
+                let text = "Somebody has changed `a.rs` since.".to_owned();
+                let answer = match random.below(3) {
+                    0 => Undid::Asks { text },
+                    1 => Undid::Stopped { text, lines: None },
+                    _ => Undid::Done { text, list: None },
+                };
+                let list = format!("x:/list/{}?{}", random.below(3), random.below(9));
+                user.change(|chat| {
+                    undo::has_new_list(&mut chat.state, order.turn(), &list, None);
+                });
+                user.update(|transcript, cx| transcript.undone(&order, Ok(answer), cx));
+            }
             Want::Open(_) | Want::SignIn => {}
         }
     }

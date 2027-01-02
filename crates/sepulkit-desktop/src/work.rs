@@ -27,6 +27,7 @@ use sepulkit_core::id::PromptId;
 use sepulkit_editor::{Part, Prompt};
 use sepulkit_link::{
     automations::{AUTOMATIONS, CHANGE_AUTOMATION, ChangeAutomation},
+    changes::{Changes, Summary, UNDO, Undid},
     choices::{CHOOSE, Choose, What},
     client::Failure,
     devices::{
@@ -46,8 +47,9 @@ use sepulkit_link::{
     },
 };
 use sepulkit_transcript::{
-    contents::Read,
+    contents::{Read, whole_text},
     gallery::{self, Order},
+    undo,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -120,6 +122,23 @@ fn action(action: Value) -> StateAction {
 }
 
 type Done = Result<(), Failure>;
+
+/// What has come of it if somebody wanted to take something back.
+#[derive(Debug)]
+pub struct Undone {
+    pub answer: Undid,
+    /// The new list of that turn. `None` if nothing has changed, or if the turn is still running.
+    pub list: Option<NewList>,
+}
+
+#[derive(Debug)]
+pub struct NewList {
+    pub read: Read,
+    /// `None` if it couldn't be loaded. Whoever wants to see it has to try that again.
+    pub content: Option<ResourceReadResult>,
+    /// What it says about the turn.
+    pub summary: Option<Summary>,
+}
 
 /// Goes on with something until the host has saved it or doesn't want it. Tells `trouble` why that
 /// takes a while.
@@ -395,6 +414,40 @@ impl Link {
 
     pub async fn read(&self, params: ResourceReadParams) -> Result<ResourceReadResult, Failure> {
         self.request("resourceRead", params).await
+    }
+
+    /// Takes back something that an agent has done, or puts it back again. Nobody wants that to happen hours later, so
+    /// this doesn't wait for a connection.
+    pub async fn undo(
+        &self,
+        order: &undo::Order,
+        session: &str,
+        chat: &str,
+    ) -> Result<Undone, Failure> {
+        let wish = order.params(session.to_owned());
+        let answer: Undid = self.request_now(UNDO, wish).await?;
+        let Undid::Done {
+            list: Some(list), ..
+        } = &answer
+        else {
+            return Ok(Undone { answer, list: None });
+        };
+        let read = Read::whole(list, None);
+        let params = read.params(chat.to_owned());
+        // It's done, also if this doesn't work.
+        let content: Option<ResourceReadResult> =
+            self.request_now("resourceRead", params).await.ok();
+        let text = content.as_ref().and_then(|it| whole_text(it).ok());
+        let changes = text.and_then(|it| serde_json::from_str::<Changes>(&it).ok());
+        let list = NewList {
+            read,
+            content,
+            summary: changes.and_then(|it| it.summary),
+        };
+        Ok(Undone {
+            answer,
+            list: Some(list),
+        })
     }
 
     /// All of a content that isn't text, such as a recording. It comes in pieces, because everything else on

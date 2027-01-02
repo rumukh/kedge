@@ -74,3 +74,8 @@ pub fn line(name: &str, note: String, is_open: Option<bool>) -> Line {
 pub fn difference(name: &str, diff: &str) -> Vec<diff::Piece> {
     diff::read(diff, Maker::Unknown, Language::of_file(name))
 }
+
+/// The same for a single change, see [`diff::read_change`].
+pub fn change(name: &str, diff: &str) -> (bool, Vec<diff::Piece>) {
+    diff::read_change(diff, Language::of_file(name))
+}

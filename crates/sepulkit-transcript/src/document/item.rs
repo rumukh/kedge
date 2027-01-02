@@ -15,7 +15,7 @@ use sepulkit_link::extension::{self, ImageInText, NoteExtra, StretchReason};
 use super::{
     Sent, Wish,
     drawing::{self, Drawable, HEAD, count_pieces, first_to_show},
-    outcome::Outcome,
+    outcome::{self, Outcome},
     row::{
         Choice, Content, Drawn, Failure, Frame, Gap, Key, Line, Note, Place, Question, Row, Time,
         Tone, Way, What,
@@ -29,7 +29,7 @@ use crate::{
     markdown::{self, Markdown},
     recording::Recording,
     rich::Rich,
-    safe, sentence, words,
+    safe, sentence, undo, words,
 };
 
 /// Thinking without a text is only worth a line if it took as long as this, in milliseconds.
@@ -51,6 +51,8 @@ pub struct Context<'a> {
     pub device: Option<&'a str>,
     pub is_view_only: bool,
     pub offers_all: bool,
+    /// How it goes with what the user has wanted to take back.
+    pub undos: &'a HashMap<Key, undo::State>,
 }
 
 #[derive(Clone, Copy)]
@@ -806,9 +808,15 @@ impl Item {
                 is_outdated: true, ..
             } => Vec::new(),
             Kind::Outcome { outcome, .. } => {
-                let open = context.open;
-                let is_open = |place| open.contains(&self.key(turn, place));
-                let made = outcome.rows(context.contents, &is_open, context.is_last);
+                let (open, undos) = (context.open, context.undos);
+                let made = outcome.rows(&mut outcome::Surroundings {
+                    turn: context.turn_id,
+                    contents: context.contents,
+                    is_open: &|place| open.contains(&self.key(turn, place)),
+                    undo: &|place| undos.get(&self.key(turn, place)).cloned(),
+                    is_view_only: context.is_view_only,
+                    is_last: context.is_last,
+                });
                 made.into_iter()
                     .map(|(place, gap, level, content)| row(place, gap, level, content))
                     .collect()
@@ -1175,22 +1183,12 @@ fn detail_rows(
             continue;
         };
         let gap = match detail {
-            Detail::Code { is_first, .. } | Detail::Diff { is_first, .. } if *is_first => {
-                Gap::Small
-            }
-            Detail::Code { .. } | Detail::Diff { .. } | Detail::Fold(_) => Gap::None,
+            _ if detail.goes_on() == Some(true) => Gap::None,
             // It's about what's above it.
             Detail::Quote(_) if was_want => Gap::Tiny,
             // What it could do is the point. The rest only says why.
             Detail::Quote(_) | Detail::Caption(_) if was_means => Gap::Medium,
-            Detail::Caption(_)
-            | Detail::Note(_)
-            | Detail::Problem(_)
-            | Detail::Want(..)
-            | Detail::Change(_)
-            | Detail::Toggle { .. }
-            | Detail::Quote(_)
-            | Detail::Means(_) => Gap::Small,
+            _ => Gap::Small,
         };
         was_means = matches!(detail, Detail::Means(_));
         was_want = match detail {

@@ -218,12 +218,28 @@ fn any_outcome(chat: &Chat, random: &mut Random) -> Summary {
 
 /// The list behind that.
 pub fn any_list(random: &mut Random) -> Value {
-    let differences =
-        json!([{ "diff": "@@ -1 +1 @@\n-a\n+b\n" }, { "content": { "uri": "x:/1" } }]);
+    let (first, other) = ("@@ -1 +1 @@", "@@ -20,2 +20 @@");
+    let differences = json!([
+        { "diff": format!("{first}\n-a\n+b\n{other}\n-c\n d\n"), "canUndo": true },
+        { "content": { "uri": "x:/1" }, "canUndo": random.below(2) == 0 },
+    ]);
     let files = (0..random.below(40)).map(|number| {
+        let part = |head: &str| json!({ "difference": 0, "head": head });
+        let parts = match random.below(5) {
+            0 => json!([part(first)]),
+            1 => json!([part(first), part(other)]),
+            2 => json!([]),
+            _ => Value::Null,
+        };
+        let undone = if parts.is_null() {
+            json!([])
+        } else {
+            json!([{ "id": "1", "parts": parts }])
+        };
         json!({
             "name": format!("src/{number}.rs"), "added": number, "note": "by somebody else",
             "differences": if number % 3 == 0 { json!([]) } else { differences.clone() },
+            "canUndo": random.below(2) == 0, "undone": undone,
         })
     });
     let files: Vec<Value> = files.collect();

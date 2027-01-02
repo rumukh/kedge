@@ -41,6 +41,7 @@ use crate::{
     rich::Rich,
     select::Place,
     spot::Spot,
+    undo::{self, Edge, Offer},
     words,
 };
 
@@ -122,6 +123,9 @@ impl Shared {
 
 /// The space between a sign and its text.
 const REMARK: f32 = 0.5;
+
+/// How much is left to see of a change that somebody has taken back.
+const UNDONE: f32 = 0.45;
 
 /// What the button does that allows everything.
 const ABOUT_ALL: &str = "Allows this, and nothing in this session asks any more. You can switch that \
@@ -650,7 +654,7 @@ impl RowView {
         .children(self.copy_button().filter(|_| is_first))
     }
 
-    fn boxed(&self, is_first: bool, is_last: bool) -> Div {
+    pub(super) fn boxed(&self, is_first: bool, is_last: bool) -> Div {
         let palette = self.palette();
         div()
             .w_full()
@@ -977,7 +981,21 @@ impl RowView {
                 piece,
                 is_first,
                 is_last,
-            } => self.diff(piece, 0, *is_first, *is_last),
+                is_undone,
+                has_copy,
+            } => {
+                let opacity = if *is_undone { UNDONE } else { 1.0 };
+                self.boxed(*is_first, *is_last)
+                    .group("code")
+                    .child(self.diff(piece, 0, *is_last).opacity(opacity))
+                    .children(self.copy_button().filter(|_| *has_copy))
+            }
+            Detail::Undo(offer) => match offer.edge {
+                Some(edge) => self
+                    .boxed(edge.is_first, false)
+                    .child(self.offer(offer, Some(edge))),
+                None => self.offer(offer, None),
+            },
             Detail::Fold(text) => {
                 let label = SharedString::from(text.text().to_owned());
                 let button = Button::new("fold").label(label).small().ghost();
@@ -990,21 +1008,80 @@ impl RowView {
         }
     }
 
-    pub(super) fn diff(
-        &self,
-        piece: &diff::Piece,
-        start: usize,
-        is_first: bool,
-        is_last: bool,
-    ) -> Div {
+    /// A row where somebody can take something back. The upper edge of a change has the sign for lines that are left
+    /// out, and its button is at the end of the line.
+    fn offer(&self, offer: &Offer, edge: Option<Edge>) -> Div {
+        let palette = self.palette();
+        let space = palette.space(0.6);
+        let sign = edge.map(|edge| {
+            let sign = if edge.has_gap { "⋯" } else { "" };
+            let text = format!("{:>digits$} {sign}", "", digits = edge.digits);
+            self.label(text, Class::Code).text_color(palette.muted)
+        });
+        let says = match &offer.state {
+            undo::State::Done(text) => Some(self.text(text, Class::Small)),
+            _ => offer
+                .done
+                .clone()
+                .map(|done| self.label(done, Class::Small)),
+        };
+        let is_asked = matches!(offer.state, undo::State::Asks(_));
+        let button = offer.button.clone().filter(|_| !is_asked).map(|label| {
+            let button = Button::new("undo").label(label).tooltip(offer.hint);
+            let button = button.accessibility_label(offer.name().unwrap_or_default());
+            let button = match edge {
+                Some(_) => button.xsmall().ghost(),
+                None => button.small().outline(),
+            };
+            let is_ready = offer.state != undo::State::UnderWay;
+            self.button(button, Spot::Undo, is_ready).flex_none()
+        });
+        let line = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(space)
+            .children(sign)
+            .children(says.map(|says| match edge {
+                Some(_) => div().flex_1().min_w_0().child(says),
+                None => div().min_w_0().child(says),
+            }))
+            .when(edge.is_some() && offer.done.is_none(), |line| {
+                line.child(div().flex_1())
+            })
+            .children(button);
+        let problem = match &offer.state {
+            undo::State::Asks(text) | undo::State::Stopped(text) => {
+                Some(self.remark(Icon::Warning, palette.warning, text, Class::Small))
+            }
+            _ => None,
+        };
+        let buttons = is_asked.then(|| {
+            let sure = Button::new("undo-anyway").label("Take it back");
+            let leave = Button::new("leave").label("Cancel");
+            div()
+                .flex()
+                .gap(palette.space(0.3))
+                .pl(palette.space(1.0 + REMARK) - px(2.0))
+                .child(self.button(sure.small().outline(), Spot::UndoAnyway, true))
+                .child(self.button(leave.small().ghost(), Spot::Leave, true))
+        });
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(palette.space(0.3))
+            .when(!is_asked || edge.is_some(), |row| row.child(line))
+            .children(problem)
+            .children(buttons)
+            .when(is_asked, |row| row.pb(palette.space(0.4)))
+    }
+
+    /// What's in a box with changes.
+    pub(super) fn diff(&self, piece: &diff::Piece, start: usize, is_last: bool) -> Div {
         let palette = self.palette();
         let look = self.look(Class::Code);
-        let largest = piece
-            .lines
-            .iter()
-            .filter_map(|line| line.old.max(line.new))
-            .max();
-        let digits = largest.map_or(0, |number| number.to_string().len().max(3));
+        let digits = piece.digits();
         let lines = piece.lines.iter().enumerate().map(|(index, line)| {
             let is_start = index > 0 || !piece.continues;
             let number = line.new.or(line.old).filter(|_| is_start);
@@ -1050,10 +1127,7 @@ impl RowView {
             passage = passage.mark(changed, color.opacity(0.22));
         }
         let passage = self.marked(passage);
-        self.boxed(is_first, is_last)
-            .group("code")
-            .child(sized(&look).w_full().pl(width).cursor_text().child(passage))
-            .children(self.copy_button().filter(|_| is_first))
+        sized(&look).w_full().pl(width).cursor_text().child(passage)
     }
 
     /// Whatever comes below this can look like anything, so it says who has drawn that.

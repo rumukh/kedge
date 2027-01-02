@@ -4,15 +4,21 @@
 
 use std::borrow::Cow;
 
-use ahp_types::state::ContentRef;
-use sepulkit_link::changes::{ChangedFile, Changes, Check, Summary, Tone, WholeSession};
+use ahp_types::state::{ContentRef, ResponsePart};
+use sepulkit_link::{
+    changes::{ChangedFile, Changes, Check, Part, Summary, Tone, WholeSession},
+    extension::META,
+};
 
 use super::row::{Content, Gap, Line, Place, Time, What};
 use crate::{
     call::{self, Detail, LOADING, Section, Tool, files},
     contents::{self, Contents},
+    diff,
     rich::Rich,
-    safe, sentence, words,
+    safe, sentence,
+    undo::{self, Edge},
+    words,
 };
 
 /// If there are many files, only so many of them are visible without a click. Otherwise, nobody would find the checks
@@ -27,6 +33,10 @@ const LONGEST: usize = 1_000;
 
 /// The number of the row that stands for the middle of a long output. All others count from 0.
 const FOLD: u32 = u32::MAX;
+
+/// The same for the one that takes back everything in a file. It comes and goes, and then no other row gets another
+/// number.
+const WHOLE: u32 = FOLD - 1;
 
 #[derive(Clone, PartialEq)]
 pub struct Outcome {
@@ -60,14 +70,33 @@ impl List {
     }
 }
 
+/// What the rows depend on, besides the list.
+pub(super) struct Surroundings<'a> {
+    /// The ID of the turn.
+    pub turn: &'a str,
+    pub contents: &'a mut Contents,
+    /// Whether the user has opened this row.
+    pub is_open: &'a dyn Fn(Place) -> bool,
+    /// How it goes with what the user has wanted to take back in this row.
+    pub undo: &'a dyn Fn(Place) -> Option<undo::State>,
+    pub is_view_only: bool,
+    /// No turn has come after this one.
+    pub is_last: bool,
+}
+
+/// Where the list of this turn is, as the host says it now. After somebody has taken something back, it's elsewhere.
+pub(super) fn list_of(part: &ResponsePart) -> Option<&str> {
+    match part {
+        ResponsePart::SystemNotification(note) => {
+            note.meta.as_ref()?.get(META)?.get("list")?.as_str()
+        }
+        _ => None,
+    }
+}
+
 impl Outcome {
-    /// `is_open` says whether the user has opened a row. `is_last` says whether no turn has come after this one.
-    pub(super) fn rows(
-        &self,
-        contents: &mut Contents,
-        is_open: &dyn Fn(Place) -> bool,
-        is_last: bool,
-    ) -> Vec<Made> {
+    pub(super) fn rows(&self, around: &mut Surroundings) -> Vec<Made> {
+        let is_open = around.is_open;
         let line = |summary: &Summary| Line {
             what: What::Outcome {
                 tone: summary.tone,
@@ -84,7 +113,7 @@ impl Outcome {
             is_open: (!summary.is_looking).then_some(is_open(Place::Line)),
         };
         let is_wanted = is_open(Place::Line) || self.summary.is_looking;
-        let list = is_wanted.then(|| List::read(&self.summary.list, contents));
+        let list = is_wanted.then(|| List::read(&self.summary.list, around.contents));
         // By then, nobody is looking any more, whatever the turn or the list says.
         let found = |title: &str, tone| Summary {
             title: title.into(),
@@ -109,9 +138,7 @@ impl Outcome {
             _ => line(&self.summary),
         };
         let mut rows = Rows {
-            contents,
-            is_open,
-            is_last,
+            around,
             made: vec![(Place::Line, Gap::Medium, 0, Content::Line(line))],
         };
         if is_open(Place::Line) {
@@ -128,18 +155,16 @@ impl Outcome {
     }
 }
 
-struct Rows<'a> {
-    contents: &'a mut Contents,
-    is_open: &'a dyn Fn(Place) -> bool,
-    is_last: bool,
+struct Rows<'a, 'b> {
+    around: &'a mut Surroundings<'b>,
     made: Vec<Made>,
 }
 
-impl Rows<'_> {
+impl Rows<'_, '_> {
     /// Returns whether it's open.
     fn add_line(&mut self, section: Section, level: u8, line: impl FnOnce(bool) -> Line) -> bool {
         let place = Place::Detail(section, 0);
-        let is_open = (self.is_open)(place);
+        let is_open = (self.around.is_open)(place);
         let line = Content::Line(line(is_open));
         self.made.push((place, Gap::Tiny, level, line));
         is_open
@@ -148,16 +173,24 @@ impl Rows<'_> {
     /// What's behind the line of this section.
     fn add_details(&mut self, section: Section, level: u8, details: Vec<Detail>) {
         for (number, detail) in (1..).zip(details) {
-            let (number, gap) = match &detail {
-                Detail::Fold(_) => (FOLD, Gap::None),
-                Detail::Code { is_first, .. } | Detail::Diff { is_first, .. } if !is_first => {
-                    (number, Gap::None)
-                }
-                _ => (number, Gap::Small),
+            let number = match detail {
+                Detail::Fold(_) => FOLD,
+                _ => number,
             };
-            let place = Place::Detail(section, number);
-            self.made.push((place, gap, level, Content::Detail(detail)));
+            self.add_detail(section, number, level, detail);
         }
+    }
+
+    fn add_detail(&mut self, section: Section, number: u32, level: u8, mut detail: Detail) {
+        let place = Place::Detail(section, number);
+        if let Detail::Undo(offer) = &mut detail {
+            offer.state = (self.around.undo)(place).unwrap_or_default();
+        }
+        let gap = match detail.goes_on() {
+            Some(true) => Gap::None,
+            _ => Gap::Small,
+        };
+        self.made.push((place, gap, level, Content::Detail(detail)));
     }
 
     fn add_list(&mut self, changes: &Changes, section: fn(u32) -> Section, level: u8) {
@@ -203,7 +236,12 @@ impl Rows<'_> {
     fn add_file(&mut self, file: &ChangedFile, tool: Tool, section: Section, level: u8) {
         let count = |count: Option<u64>| count.and_then(|count| usize::try_from(count).ok());
         let note = files::note(count(file.added), count(file.removed), &plain(&file.note));
-        let can_open = !file.differences.is_empty();
+        let about = undo::File {
+            file,
+            turn: self.around.turn,
+            is_view_only: self.around.is_view_only,
+        };
+        let can_open = !file.differences.is_empty() || about.whole(&[], false).is_some();
         let is_open = self.add_line(section, level, |is_open| Line {
             what: What::Outcome {
                 tone: file.tone,
@@ -217,7 +255,9 @@ impl Rows<'_> {
             return;
         }
         let mut details = Vec::new();
-        for difference in &file.differences {
+        // Those that somebody can take back one by one, and whether there are others.
+        let (mut changes, mut has_more) = (Vec::new(), false);
+        for (index, difference) in file.differences.iter().enumerate() {
             if !difference.by.is_empty() {
                 details.push(Detail::Caption(said(&difference.by)));
             }
@@ -227,18 +267,22 @@ impl Rows<'_> {
                 (None, None) => continue,
             };
             match diff {
-                Ok(diff) => {
-                    let pieces = files::difference(&file.name, &diff);
-                    let last = pieces.len().saturating_sub(1);
-                    let pieces = pieces.into_iter().enumerate();
-                    details.extend(pieces.map(|(index, piece)| Detail::Diff {
-                        piece,
-                        is_first: index == 0,
-                        is_last: index == last,
-                    }));
+                Ok(diff) if difference.can_undo => {
+                    let all = undo::changes(index, &diff);
+                    changes.extend(all.iter().map(|(part, _)| part.clone()));
+                    details.extend(rows_of(all, &about));
                 }
-                Err(instead) => details.push(*instead),
+                Ok(diff) => {
+                    details.extend(Detail::of_diff(files::difference(&file.name, &diff)));
+                }
+                Err(instead) => {
+                    has_more |= difference.can_undo;
+                    details.push(*instead);
+                }
             }
+        }
+        if let Some(whole) = about.whole(&changes, has_more) {
+            self.add_detail(section, WHOLE, level + 1, Detail::Undo(whole));
         }
         self.add_details(section, level + 1, details);
     }
@@ -264,7 +308,7 @@ impl Rows<'_> {
         }
         let details = check.details.iter();
         let mut details: Vec<_> = details.map(|it| Detail::Note(said(it))).collect();
-        let is_unfolded = (self.is_open)(Place::Detail(section, FOLD));
+        let is_unfolded = (self.around.is_open)(Place::Detail(section, FOLD));
         match check.output.as_ref().map(|it| self.load(it, "The output")) {
             Some(Ok(text)) => {
                 let output = call::output(&text, |_| is_unfolded);
@@ -285,14 +329,14 @@ impl Rows<'_> {
 
     fn load(&mut self, content: &ContentRef, what: &str) -> Result<Cow<'_, str>, Box<Detail>> {
         let (nonce, size) = (content.nonce.as_deref(), content.size_hint);
-        call::loaded(self.contents.get(&content.uri, nonce, size), what)
+        call::loaded(self.around.contents.get(&content.uri, nonce, size), what)
     }
 
     fn add_session(&mut self, session: &WholeSession, level: u8) {
         let count = |count: u64| usize::try_from(count).unwrap_or(usize::MAX);
         let title = format!(
             "{}: {}  {}",
-            match self.is_last {
+            match self.around.is_last {
                 true => "All changes of this session",
                 false => "All changes of this session up to here",
             },
@@ -303,12 +347,41 @@ impl Rows<'_> {
         if !is_open {
             return;
         }
-        match List::read(&session.list, self.contents) {
+        match List::read(&session.list, self.around.contents) {
             List::There(changes) => self.add_list(&changes, Section::EntryOfSession, level + 1),
             List::Coming => self.add_details(Section::Rest, level + 1, vec![call::note(LOADING)]),
             List::Missing(instead) => self.add_details(Section::Rest, level + 1, vec![instead]),
         }
     }
+}
+
+/// The box with changes that somebody can take back, each below the row for that.
+fn rows_of(changes: Vec<(Part, &str)>, file: &undo::File) -> Vec<Detail> {
+    let mut rows = Vec::new();
+    let last = changes.len().saturating_sub(1);
+    for (index, (part, text)) in changes.into_iter().enumerate() {
+        let (has_gap, pieces) = files::change(&file.file.name, text);
+        let is_undone = file.is_undone(&part);
+        let mut lines = pieces.iter().flat_map(|piece| &piece.lines);
+        let changed = lines.find(|line| line.change != diff::Change::Same);
+        let edge = Edge {
+            is_first: index == 0,
+            has_gap,
+            digits: pieces.first().map_or(0, diff::Piece::digits),
+            line: changed.and_then(|line| line.new.or(line.old)),
+        };
+        rows.push(Detail::Undo(file.change(part, edge)));
+        let end = pieces.len().saturating_sub(1);
+        let pieces = pieces.into_iter().enumerate();
+        rows.extend(pieces.map(|(number, piece)| Detail::Diff {
+            piece,
+            is_first: false,
+            is_last: (index, number) == (last, end),
+            is_undone,
+            has_copy: (index, number) == (0, 0),
+        }));
+    }
+    rows
 }
 
 /// A line that stands for several others.

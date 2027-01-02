@@ -30,6 +30,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
@@ -39,6 +40,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.buildAnnotatedString
@@ -184,7 +186,17 @@ private fun ContentView(item: Item, conversation: Conversation, gap: Dp) {
             }
         }
         is Content.Diff ->
-            CodeBox(content.isFirst, content.isLast) { DiffText(content, space(0.5f)) }
+            CodeBox(content.isFirst, content.isLast) {
+                Box(Modifier.alpha(if (content.isUndone) UNDONE else 1f)) {
+                    DiffText(content, space(0.5f))
+                }
+            }
+        is Content.Undo -> {
+            val edge = content.edge
+            val act = { answer: Boolean? -> conversation.undo(item.id, answer) }
+            if (edge == null) Undo(content, act)
+            else CodeBox(edge.isFirst, isLast = false, hasHead = true) { Undo(content, act) }
+        }
         is Content.Fold ->
             CodeBox(isFirst = false, isLast = false) {
                 val middle = Modifier.align(Alignment.CenterHorizontally)
@@ -633,6 +645,49 @@ fun Signed(icon: Icon, color: Color, content: @Composable () -> Unit) {
     Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(space(0.5f))) {
         Picture(icon, null, Modifier.padding(top = space(0.15f)), space(1.1f), color)
         Box(Modifier.weight(1f)) { content() }
+    }
+}
+
+/** How much is left to see of a change that somebody has taken back. */
+private const val UNDONE = 0.45f
+
+/** What's taken back of a file or of a single change, and the button for that. */
+@Composable
+private fun Undo(undo: Content.Undo, act: (Boolean?) -> Unit) {
+    val isInBox = undo.edge != null
+    val look = look
+    // In a box, it's above the code, and the sign is where it has its own ones.
+    val start = if (isInBox) space(0.5f) else 0.dp
+    Column(Modifier.fillMaxWidth()) {
+        if (isInBox || undo.done != null || !undo.asks) {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 36.dp).padding(start = start),
+                Arrangement.spacedBy(space(0.5f)),
+                Alignment.CenterVertically,
+            ) {
+                if (undo.edge?.hasGap == true) Text("⋯", style = look.mono.copy(color = look.quiet))
+                val fill = Modifier.weight(1f)
+                if (undo.done != null) RichText(undo.done, look.small, fill)
+                else if (isInBox) Spacer(fill)
+                if (undo.button != null && !undo.asks) {
+                    val name = undo.name ?: undo.button
+                    val described = Modifier.semantics { contentDescription = name }
+                    TextButton({ act(null) }, described, enabled = !undo.isUnderWay) {
+                        Text(undo.button)
+                    }
+                }
+            }
+        }
+        val problem = undo.problem ?: return@Column
+        Column(Modifier.padding(start = start, end = start, bottom = space(0.5f))) {
+            Signed(Icon.Warning, look.warning) { RichText(problem, look.small) }
+            if (undo.asks) {
+                Row(horizontalArrangement = Arrangement.spacedBy(space(0.3f))) {
+                    TextButton({ act(true) }) { Text("Take it back") }
+                    TextButton({ act(false) }) { Text("Cancel") }
+                }
+            }
+        }
     }
 }
 

@@ -33,7 +33,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use sepulkit_link::memory;
+use sepulkit_link::{changes::Undid, memory};
 
 use crate::{
     contents::{self, Read},
@@ -46,6 +46,7 @@ use crate::{
     scroll::{Item, Scroll},
     select::{Selected, Selection},
     spot::{self, Spot},
+    undo,
     want::Want,
 };
 
@@ -731,11 +732,27 @@ impl Transcript {
             Want::ReadForSearch(read) => return self.read_for_search(read, Err(problem), cx),
             Want::Image(order) => return self.image_loaded(order, Err(problem), cx),
             Want::Draw(order) => return self.made(order, Err(problem), cx),
+            Want::Undo(order) => return self.undone(order, Err(problem), cx),
             want => match want.wish() {
                 Some((id, wish)) => self.document.sent(id, wish, Some(problem)),
                 None => return,
             },
         };
+        self.apply(&changes, cx);
+    }
+
+    /// What has come of it if somebody wanted to take something back, see [`Want::Undo`]. If the host has done it, the
+    /// chat has to say where the new list is, see [`Document::undone`]. That list should be [loaded](Self::loaded)
+    /// before that, or the old one is gone until the new one is there.
+    pub fn undone(
+        &mut self,
+        order: &undo::Order,
+        answer: Result<Undid, String>,
+        cx: &mut Context<Self>,
+    ) {
+        // By now, the chat may say where the new list is.
+        self.look(cx);
+        let changes = self.document.undone(order, answer);
         self.apply(&changes, cx);
     }
 
@@ -1046,6 +1063,18 @@ impl Transcript {
             (Spot::Resume, Content::Failure(failure)) => {
                 let turn = failure.turn.clone();
                 self.decide(Want::Resume { turn }, cx);
+            }
+            (Spot::Undo | Spot::UndoAnyway, _) => {
+                let is_sure = spot == Spot::UndoAnyway;
+                let (order, changes) = self.document.undo(key, is_sure);
+                self.apply(&changes, cx);
+                if let Some(order) = order {
+                    cx.emit(Want::Undo(order));
+                }
+            }
+            (Spot::Leave, _) => {
+                let changes = self.document.leave(key);
+                self.apply(&changes, cx);
             }
             (Spot::Stop, _) => self.stop(cx),
             (Spot::SignIn, _) => cx.emit(Want::SignIn),

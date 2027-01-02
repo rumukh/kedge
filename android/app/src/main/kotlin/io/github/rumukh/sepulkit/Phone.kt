@@ -445,6 +445,8 @@ class Conversation(
 
     fun tryAgain(row: Int) = send(Order.TryAgain(key, row))
 
+    fun undo(row: Int, answer: Boolean? = null) = send(Order.Undo(key, row, answer))
+
     fun copy(row: Int) = send(Order.Copy(key, row))
 
     fun resume(turn: String) = send(Order.Resume(key, turn))
