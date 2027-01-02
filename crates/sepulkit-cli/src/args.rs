@@ -193,7 +193,7 @@ See what has changed since the last prompt, by you or by others, and what was ch
   sepulkit changes --undo src/main.rs      takes back what you've changed in this file the last time. What
                                     was there before stays, and so does what others have changed since
   sepulkit changes --undo src/main.rs:42   only takes back the change with this line in `--diff`
-  sepulkit changes --redo src/main.rs      puts it back again
+  sepulkit changes --redo src/main.rs      puts it back again, also with a line
 
 Do something later or regularly, or as soon as something has happened. This starts an agent by
 itself, so it's also how to remind or warn the user:
@@ -425,7 +425,8 @@ pub enum Command {
         /// is saved before that.
         #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "diff", "redo"])]
         undo: Vec<String>,
-        /// Put back what was taken back in this file the last time.
+        /// Put back what was taken back in this file the last time. `FILE:LINE` is only the change that has this
+        /// line in `--diff`.
         #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "diff"])]
         redo: Vec<String>,
         /// Take it back although it isn't certain that all of it was the agent. Only the user can say that. So if an

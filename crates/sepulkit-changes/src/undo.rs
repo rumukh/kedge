@@ -171,6 +171,25 @@ pub fn spot_at(evidence: &Evidence, name: &str, line: u64) -> Option<Spot> {
         .map(|part| part.spot)
 }
 
+/// What was taken back with the change that has this line, as [`spot_at`] counts them, and how many changes that were. If
+/// the turn has gone on since, none of its differences has that change any more. So then, the lines count as they were
+/// right before somebody took it back.
+pub fn undone_at<'a>(evidence: &'a Evidence, name: &str, line: u64) -> Option<(&'a Undone, usize)> {
+    let at = usize::try_from(line.checked_sub(1)?).ok()?;
+    let spot = spot_at(evidence, name, line);
+    let changes = |it: &Undone| {
+        if !it.is_within {
+            let is_it = it.spots.contains(spot.as_ref()?);
+            return is_it.then_some(it.spots.len());
+        }
+        let all = sections(it.difference.as_ref()?.text.as_deref()?)?;
+        let is_it = all.iter().any(|it| it.old.contains(&at));
+        is_it.then_some(all.len())
+    };
+    let all = undone(&evidence.undone, name).filter_map(|it| Some((it, changes(it)?)));
+    all.last()
+}
+
 /// What has to become of a file. `now` is what's in it, and `None` if it isn't there. Everything about this turn has to be
 /// in `contents` already.
 pub fn decide(

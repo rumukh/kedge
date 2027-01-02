@@ -164,11 +164,24 @@ fn undo_now(
         ..undone
     };
 
+    let is_more = params.turn.is_none()
+        && turns.iter().enumerate().any(|(index, turn)| {
+            let Ok(Some(name)) = find(turn, &params.file) else {
+                return false;
+            };
+            // What an agent has only tried in an earlier turn is nobody's business any more.
+            let counts = |it: &Undone| !it.is_detour() || call.is_some() && index == at;
+            let mut all = undo::undone(&turn.report.evidence.undone, &name);
+            all.any(|it| counts(it) && Some(&it.id) != undone.puts_back.as_ref())
+        });
     let turn = turns.into_iter().nth(at).ok_or_else(gone)?;
     let project = PathBuf::from(&turn.report.top);
     let mut after = turn.report.evidence.clone();
     after.undone.push(undone.clone());
     let mut text = words::done(&after, &undone, params.turn.is_none());
+    if params.puts_back && is_more {
+        text += " Something else there is still taken back, and `--redo` puts that back as well.";
+    }
     let list = turn.changed.as_ref().map(|changed| {
         let content = Content::Changes {
             talk: session.into(),
@@ -251,37 +264,46 @@ fn turns(
     Ok(saved.chain(now).collect())
 }
 
+/// What the file is called in this turn. `None` if it isn't in there.
+fn find(turn: &Turn, file: &str) -> Result<Option<Name>, Stop> {
+    let found = words::find(&turn.report.evidence, &around(&turn.report), file);
+    match found {
+        Ok(name) => Ok(Some(name.clone())),
+        Err(several) if several.is_empty() => Ok(None),
+        Err(several) => {
+            let several: Vec<String> = several.iter().map(|it| words::code(it)).collect();
+            Err(Stop::Because(format!(
+                "{} can be several files: {}.",
+                words::code(file),
+                several.join(", ")
+            )))
+        }
+    }
+}
+
 /// Which turn it's about, and what the file is called there.
 fn choose(turns: &[Turn], params: &Undo) -> Result<(usize, Name), Stop> {
     let file = words::code(&params.file);
-    let find = |turn: &Turn| -> Result<Option<Name>, Stop> {
-        let found = words::find(&turn.report.evidence, &around(&turn.report), &params.file);
-        match found {
-            Ok(name) => Ok(Some(name.clone())),
-            Err(several) if several.is_empty() => Ok(None),
-            Err(several) => {
-                let several: Vec<String> = several.iter().map(|it| words::code(it)).collect();
-                Err(Stop::Because(format!(
-                    "{file} can be several files: {}.",
-                    several.join(", ")
-                )))
-            }
-        }
-    };
     if let Some(id) = &params.turn {
         let id = names::prompt_id(id);
         let is_it = |turn: &Turn| turn.changed.as_ref().is_some_and(|it| it.turn == id);
         let at = turns.iter().position(is_it).ok_or_else(gone)?;
-        let name = find(&turns[at])?;
+        let name = find(&turns[at], &params.file)?;
         let missing = || Stop::Because(format!("{file} isn't in the list of this turn."));
         return Ok((at, name.ok_or_else(missing)?));
     }
     let mut last = None;
     for (at, turn) in turns.iter().enumerate().rev() {
-        let Some(name) = find(turn)? else { continue };
+        let Some(name) = find(turn, &params.file)? else {
+            continue;
+        };
         let evidence = &turn.report.evidence;
         let undone = undo::undone(&evidence.undone, &name).last();
         if params.puts_back {
+            let is_there = |line| undo::undone_at(evidence, &name, line).is_some();
+            if params.line.is_some_and(is_there) {
+                return Ok((at, name));
+            }
             let when = undone.map(|it| it.at);
             last = last.max(when.map(|when| (when, at, name)));
             continue;
@@ -306,6 +328,18 @@ fn choose(turns: &[Turn], params: &Undo) -> Result<(usize, Name), Stop> {
 /// What of this file it's about.
 fn what(params: &Undo, evidence: &Evidence, name: &Name) -> Result<What, Stop> {
     let file = words::code(&params.file);
+    if let Some(line) = params.line.filter(|_| params.puts_back) {
+        return match undo::undone_at(evidence, name, line) {
+            Some((undone, 1)) => Ok(What::Undone(undone.id.clone())),
+            Some(_) => Err(Stop::Because(format!(
+                "This change was taken back together with others, so it only comes back with them: `--redo {}`.",
+                params.file
+            ))),
+            None => Err(Stop::Because(format!(
+                "Nothing is taken back at line {line} of {file}."
+            ))),
+        };
+    }
     if params.puts_back {
         let last = || undo::undone(&evidence.undone, name).last();
         let id = params.undone.as_deref().map(Into::into);

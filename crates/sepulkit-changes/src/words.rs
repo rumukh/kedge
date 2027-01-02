@@ -526,15 +526,22 @@ fn part(spot: &Spot) -> changes::Part {
 pub fn done(evidence: &Evidence, undone: &Undone, is_last: bool) -> String {
     let file = code(Names::of(evidence).short(&undone.name));
     let is_there = |state: &State| state.is_some();
+    let is_one = || {
+        let mut all = evidence.undone.iter();
+        let original = all.find(|it| Some(&it.id) == undone.puts_back.as_ref());
+        original.is_some_and(|it| it.spots.len() == 1)
+    };
     match (is_there(&undone.before), is_there(&undone.after)) {
         (true, false) if undone.puts_back.is_none() => {
             format!("Took back {file}. It was new, so it's gone now.")
         }
         (true, false) => format!("{file} is gone again."),
         (false, _) => format!("{file} is back."),
-        _ if undone.puts_back.is_some() => {
-            format!("Put back what was taken back in {file}.")
-        }
+        _ if undone.puts_back.is_some() => match is_last {
+            true if is_one() => format!("Put back one change in {file}."),
+            true => format!("Put back what was taken back in {file} the last time."),
+            false => format!("Put back what was taken back in {file}."),
+        },
         _ if back(evidence, &undone.name) == Back::Everything => match is_last {
             true => format!("Took back what the agent had changed in {file} the last time."),
             false => format!("Took back everything that this turn had changed in {file}."),
