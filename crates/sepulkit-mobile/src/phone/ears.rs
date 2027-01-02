@@ -177,7 +177,7 @@ impl Core {
     /// Whether they really look at it, as far as a phone can know that.
     fn is_attentive(&self, now: Instant) -> bool {
         let is_near = |touched: Instant| now < touched + STILL_THERE;
-        self.is_visible && self.touched.is_some_and(is_near)
+        self.is_in_front && self.touched.is_some_and(is_near)
     }
 
     /// Decides which connections somebody needs at the moment. Returns when that's different, if
@@ -359,7 +359,7 @@ impl Core {
         let now = Instant::now();
         self.is_visible = is_visible;
         if is_visible {
-            (self.leaves, self.touched) = (None, Some(now));
+            self.leaves = None;
             self.forget_old();
             for host in self.hosts.iter_mut().filter(|host| !host.is_connected()) {
                 // Its connection was only resting. Nobody has to see that.
@@ -376,6 +376,18 @@ impl Core {
             self.works = Some(now + LONGEST_WORK);
             self.keep_all();
         }
+    }
+
+    pub(super) fn come_to_front(&mut self, is_in_front: bool) {
+        if self.is_in_front != is_in_front {
+            // If somebody asks why their phone was silent, this helps.
+            tracing::info!("the app is in front: {is_in_front}");
+        }
+        self.is_in_front = is_in_front;
+        // It also comes when somebody has closed a menu.
+        if is_in_front {
+            self.touched = Some(Instant::now());
+        }
         self.has_seen();
     }
 
@@ -388,38 +400,41 @@ impl Core {
         }
     }
 
-    /// They look at something else now.
+    /// They look at something else now, or there's something else to see.
     pub(super) fn has_seen(&mut self) {
         self.mark_open_as_read();
         self.ring_all();
     }
 
+    /// The conversation that somebody looks at, if it's as new as its host. What a sub-agent has done doesn't say
+    /// what's new in it.
+    fn looks_at(&self) -> Option<SessionKey> {
+        let looks = self.is_attentive(Instant::now());
+        let key = self.at.as_ref().filter(|_| looks)?;
+        let mut talks = self.talks.iter();
+        let talk = talks.find(|talk| talk.key == *key && talk.is_open && talk.is_main())?;
+        let host = self.host(&key.host).filter(|host| host.is_connected())?;
+        let is_there = talk.trouble.is_some() || host.chat(&key.chat()).is_some();
+        is_there.then(|| key.clone())
+    }
+
     /// Somebody who looks at a conversation has seen what's new in it.
-    pub(super) fn mark_open_as_read(&mut self) {
-        if !self.is_attentive(Instant::now()) {
+    fn mark_open_as_read(&mut self) {
+        let Some(key) = self.looks_at() else { return };
+        if self.talk(&key).is_none_or(|talk| talk.stays_new) {
             return;
         }
-        let open = self.talks.iter();
-        let open = open.filter(|talk| talk.is_open && talk.is_main() && !talk.stays_new);
-        let open = open.map(|talk| (talk.key.clone(), talk.trouble.is_some()));
-        let open: Vec<(SessionKey, bool)> = open.collect();
-        for (key, is_unshowable) in open {
-            let Some(host) = self.host_mut(&key.host) else {
-                continue;
-            };
-            // What's there from the last time doesn't have what's new.
-            if !is_unshowable && host.chat(&key.chat()).is_none() {
-                continue;
-            }
-            let entry = host.sessions.get(&key.session);
-            if entry.is_none_or(|entry| entry.is_read || entry.is_busy()) {
-                continue;
-            }
-            // Everything that follows from it is about the list. It isn't news for whoever has done it.
-            host.mark_read(&key.session);
-            self.list_news.note();
-            self.tell_seen(&key.host);
+        let Some(host) = self.host_mut(&key.host) else {
+            return;
+        };
+        let entry = host.sessions.get(&key.session);
+        if entry.is_none_or(|entry| entry.is_read || entry.is_busy()) {
+            return;
         }
+        // Everything that follows from it is about the list. It isn't news for whoever has done it.
+        host.mark_read(&key.session);
+        self.list_news.note();
+        self.tell_seen(&key.host);
     }
 
     /// Lets a host know what the user has seen there, unless they may only watch.
@@ -456,10 +471,9 @@ impl Core {
     /// Says what needs the user on a device, unless they know it already.
     fn ring(&mut self, id: &HostId) {
         let now = Instant::now();
-        let is_attentive = self.is_attentive(now);
-        let open = self.talks.iter();
-        let open = open.filter(|talk| talk.is_open && talk.is_main());
-        let open: Vec<&SessionKey> = open.map(|talk| &talk.key).collect();
+        // Without a connection, what's on the screen can be older than this.
+        let sees = self.is_attentive(now) && self.host(id).is_some_and(Host::is_connected);
+        let looks_at = self.looks_at();
         let Some(ear) = self.ears.iter_mut().find(|ear| ear.host == *id) else {
             return;
         };
@@ -475,10 +489,9 @@ impl Core {
         watch.is_complete |= attention.is_complete;
         let answers = &ear.answers;
         let eyes = |need: &Need| {
-            let is_it = |key: &&SessionKey| key.host == *id && key.session == need.session;
-            // Without a conversation, there's the list, and that says it, too.
-            let looks = is_attentive && (open.is_empty() || open.iter().any(is_it));
-            let is_there = is_late || looks;
+            let is_it = |key: &SessionKey| key.host == *id && key.session == need.session;
+            let is_in_list = sees && self.rows.iter().any(is_it);
+            let is_there = is_late || is_in_list || looks_at.as_ref().is_some_and(is_it);
             match answers.get(&need.session) {
                 Some(since) if is_there || now < *since + LONGEST_ANSWER => Eyes::Answered,
                 _ if is_there => Eyes::There,
@@ -540,8 +553,18 @@ impl Core {
         was_there
     }
 
+    /// The user knows this now, so nothing has to say it any more.
+    fn withdraw(&mut self, session: &SessionKey) {
+        if self.put_away(session) {
+            self.end_notice(session.clone());
+        }
+    }
+
     /// Something that the user wants is on its way to a device.
     pub(super) fn begin_work(&mut self, session: &SessionKey, want: &Want) {
+        if is_answer(want) {
+            self.withdraw(session);
+        }
         let Some(ear) = self.ear_mut(&session.host) else {
             return;
         };
@@ -565,14 +588,10 @@ impl Core {
         ear.work = ear.work.saturating_sub(1);
         if is_answer(want) {
             ear.answers.remove(&session.session);
-            let attention = ear
-                .watch
-                .as_ref()
-                .and_then(|watch| watch.attention.as_ref());
-            let mut needs = attention.into_iter().flat_map(|attention| &attention.needs);
-            // The device only says a bit later that it doesn't need the user any more.
-            if let Some(need) = needs.find(|need| is_done && need.session == session.session) {
-                ear.heard.know(need);
+            let watch = ear.watch.as_ref().filter(|_| is_done);
+            let attention = watch.and_then(|watch| watch.attention.as_ref());
+            if attention.is_some_and(|it| ear.heard.settle(&session.session, want, it)) {
+                self.end_notice(session.clone());
             }
             self.save_heard(&session.host);
             self.ring(&session.host);

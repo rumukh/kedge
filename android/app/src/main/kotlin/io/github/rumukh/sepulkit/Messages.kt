@@ -30,6 +30,12 @@ val json = Json {
 sealed interface Order {
     @Serializable @SerialName("look") data class Look(val isVisible: Boolean) : Order
 
+    @Serializable @SerialName("front") data class Front(val isInFront: Boolean) : Order
+
+    @Serializable
+    @SerialName("at")
+    data class At(val rows: kotlin.collections.List<SessionKey>, val session: SessionKey?) : Order
+
     @Serializable @SerialName("touched") data object Touched : Order
 
     @Serializable @SerialName("listen") data class Listen(val always: Boolean) : Order

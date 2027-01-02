@@ -82,9 +82,14 @@ import io.github.rumukh.sepulkit.Section
 import io.github.rumukh.sepulkit.Session
 import io.github.rumukh.sepulkit.SessionKey
 import io.github.rumukh.sepulkit.State
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 
 /** So many sessions are in the list at first, besides those that need the user. */
 private const val STEP = 60
+
+/** What's on the screen for so long has been seen, in milliseconds. */
+private const val SEEN = 300L
 
 /** In [Order.List.full], the sessions that have what the user looks for in their title. */
 private const val TITLES = "titles"
@@ -112,7 +117,24 @@ fun Session.standsFor(): List<SessionKey> {
     return all.map { SessionKey(key.host, it) }
 }
 
-/** The sessions of all devices. Those that need the user come first. */
+private val NEWS = setOf(State.Asks, State.Failed, State.New)
+
+/**
+ * The sessions that need the user, as far as the rows with these [keys] say so. A row speaks for what's below it,
+ * unless that has a row of its own.
+ */
+fun List<Session>.told(keys: Set<Any>): List<SessionKey> {
+    val says = { it: Session -> it.state in NEWS || it.below?.state in NEWS || (it.runs?.new ?: 0) > 0 }
+    val rows = filter { says(it) && rowKey(it) in keys }
+    if (rows.isEmpty()) return emptyList()
+    val own = mapTo(HashSet()) { it.key }
+    return rows.filter { it.state in NEWS }.map { it.key } + rows.flatMap { it.standsFor() }.filter { it !in own }
+}
+
+/**
+ * The sessions of all devices. Those that need the user come first. It says which of those they [see]. If they want
+ * all of them from the top on, it says when it [isAtTop].
+ */
 @Composable
 fun SessionsScreen(
     phone: Phone,
@@ -123,6 +145,9 @@ fun SessionsScreen(
     start: () -> Unit,
     /** Gets a chat that's just been begun here. */
     begun: (SessionKey, String) -> Unit = { _, _ -> },
+    see: (List<SessionKey>) -> Unit = {},
+    toTop: Boolean = false,
+    isAtTop: () -> Unit = {},
     openMention: (Mention) -> Unit = { open(it.session) },
     search: TextFieldState = rememberTextFieldState(),
     news: @Composable () -> Unit = {},
@@ -167,6 +192,25 @@ fun SessionsScreen(
     val begin = beginning(phone, begun)
     // Each of them stays where it was.
     val (usual, archive) = rememberLazyListState() to rememberLazyListState()
+    LaunchedEffect(phone) {
+        snapshotFlow {
+            val rows = (if (isArchive) archive else usual).layoutInfo.visibleItemsInfo
+            phone.sessions?.sessions.orEmpty().told(rows.mapTo(HashSet()) { it.key })
+        }
+            .collectLatest {
+                // With a new list, a row can be somewhere else one frame later.
+                delay(SEEN)
+                see(it)
+            }
+    }
+    LaunchedEffect(toTop) {
+        if (!toTop) return@LaunchedEffect
+        endSelecting()
+        leaveArchive()
+        search.clearText()
+        usual.scrollToItem(0)
+        isAtTop()
+    }
     // Whoever goes through what was found needs the room.
     val keyboard = LocalSoftwareKeyboardController.current
     LaunchedEffect(usual, archive) {

@@ -128,27 +128,19 @@ async fn take_back(app: &mut Driver) {
         long("new", "newest")
     );
 
+    // Closed, so that the next one is on the screen.
+    app.click_label(&main);
     let more = until_line(app, &["more.rs", "new"]).await;
     app.click_label(&more);
-    app.until_it("the new file", |frame, cx| {
-        frame
-            .pane()
-            .is_some_and(|pane| undos(pane.read(cx), cx).len() == 4)
-    })
-    .await;
+    until_undos(app, &["Take back"]).await;
     app.click_label("Take back the change at line 1");
     until_said(app, "It was new, so it's gone now.").await;
     assert!(!file("more.rs").exists());
 
     // It has changed while a command ran. So some of it could be from somebody else.
-    let notes = until_line(app, &["notes.txt", "while echo ran"]).await;
+    let notes = until_line(app, &["notes.txt", "ran"]).await;
     app.click_label(&notes);
-    app.until_it("the notes", |frame, cx| {
-        frame
-            .pane()
-            .is_some_and(|pane| undos(pane.read(cx), cx).len() == 5)
-    })
-    .await;
+    until_undos(app, &["Put back", "Take back"]).await;
     let before = fs::read_to_string(file("notes.txt")).unwrap();
     app.click_label("Take back the change at line 2");
     until_said(app, "So some of this can be from somebody else").await;

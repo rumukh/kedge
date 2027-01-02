@@ -90,6 +90,15 @@ fn orders() -> Vec<Order> {
     let session = session();
     let mut orders = vec![
         Order::Look { is_visible: true },
+        Order::Front { is_in_front: true },
+        Order::At {
+            rows: vec![session.clone()],
+            session: None,
+        },
+        Order::At {
+            rows: Vec::new(),
+            session: Some(session.clone()),
+        },
         Order::Touched,
         Order::Listen { always: true },
         Order::Check,
@@ -497,8 +506,10 @@ fn kind_of_order(order: &Order) -> usize {
         Order::AttachFile { .. } => 60,
         Order::Ask { .. } => 61,
         Order::Decide { .. } => 62,
-        Order::GoTo { .. } => 63,
-        Order::Undo { .. } => 64,
+        Order::Front { .. } => 63,
+        Order::At { .. } => 64,
+        Order::GoTo { .. } => 65,
+        Order::Undo { .. } => 66,
     }
 }
 
@@ -1625,7 +1636,7 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 64));
+    assert!(has_all(orders.iter().map(kind_of_order), 66));
     assert!(has_all(shows.iter().map(kind_of_show), 27));
     assert!(has_all(contents().iter().map(kind_of_content), 21));
     // The spacer is in a row.

@@ -94,11 +94,16 @@ class Places(private val all: MutableList<NavKey>) {
         }
     }
 
+    /** Back to the list, wherever they are. */
+    fun home() {
+        all.retainAll { it == Screen.Sessions || isWaiting(it) }
+    }
+
     /** The user wants to see this now, wherever they are. From there, it goes back to the list. */
     fun jump(next: Screen) {
         // If they share the same thing once more, it begins from the start.
         if (next is Screen.Share) given(next.shared)
-        all.retainAll { it == Screen.Sessions || isWaiting(it) }
+        home()
         // Hardly anybody ever has several long texts waiting. The oldest ones go, or all of them would.
         while (next is Screen.Share && shares.sumOf { it.shared.text.length } > LONGEST_TEXT) {
             given(shares.first().shared)
