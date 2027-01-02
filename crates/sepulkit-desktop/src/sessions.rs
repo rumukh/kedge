@@ -715,6 +715,20 @@ impl Row {
         }
     }
 
+    /// The sessions that it stands for. If it's closed, that's also everything in there.
+    pub fn sessions(&self) -> impl Iterator<Item = &SessionKey> {
+        let (first, others): (_, [&[SessionKey]; 2]) = match self {
+            Self::Session(member) | Self::Run(member) => {
+                (Some(&member.key), [member.hidden(), &[]])
+            }
+            Self::Talk(key, _) => (Some(key), [&[], &[]]),
+            Self::Runs(runs) => (None, [&runs.all, &runs.below]),
+            Self::Lost(lost) => (None, [&lost.all, &[]]),
+            _ => (None, [&[], &[]]),
+        };
+        first.into_iter().chain(others.into_iter().flatten())
+    }
+
     /// Whether this is the row of that session, or stands for it because the user hasn't opened it.
     pub fn is_of(&self, session: &SessionKey) -> bool {
         match self {

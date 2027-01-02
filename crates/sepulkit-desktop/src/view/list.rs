@@ -84,6 +84,9 @@ const SMALL_LINE: f32 = 1.05;
 /// About how wide a letter is, as a multiple of its size.
 const LETTER: f32 = 0.52;
 
+/// The row of what agents have started whose own sessions are gone.
+const LEFT_OVER: &str = "Left over from deleted sessions";
+
 /// What follows the name in a row needs about this much.
 const AFTER_A_NAME: f32 = 5.5;
 
@@ -503,7 +506,7 @@ impl List {
         // What doesn't belong here any more goes at once. Most of all, that's what the user has just archived.
         let hosts = self.hosts.read(cx);
         let belongs = |key| hosts.entry(key).is_some_and(|it| self.wish.shows(it));
-        !self.rows.is_empty() && self.rows.iter().filter_map(Row::target).all(belongs)
+        !self.rows.is_empty() && self.rows.iter().flat_map(Row::sessions).all(belongs)
     }
 
     /// The user wants to see something else, and that doesn't wait.
@@ -620,7 +623,7 @@ impl List {
                 // Nothing can be done with one that isn't there.
                 if items.len() > 2 {
                     let select = Choice::Select(Mark::Session(key.clone()));
-                    items.insert(1, ("Select", select));
+                    items.insert(items.len() - 1, ("Select", select));
                 }
                 items
             }
@@ -651,19 +654,22 @@ impl List {
         if host.is_none_or(|host| host.refusal(Instant::now()).is_some()) {
             return items;
         }
-        let select = Choice::Select(Mark::Shared(key.to_owned()));
         let (archive, fate) = match self.wish.shows_archived {
             true => ("Take all back from the archive…", Fate::TakeBack),
             false => ("Archive all…", Fate::Archive),
         };
         let ask = |fate| Choice::Want(Wanted::Ask(fate, lost.all.clone()));
-        items.push(("Select", select));
         let news = self.news_of(&lost.all, cx);
         if !news.is_empty() {
             let read = Choice::Want(Wanted::MarkRead(news, true));
             items.push(("Mark all as read", read));
         }
-        items.extend([(archive, ask(fate)), ("Delete all…", ask(Fate::Delete))]);
+        let select = Choice::Select(Mark::Shared(key.to_owned()));
+        items.extend([
+            (archive, ask(fate)),
+            ("Select", select),
+            ("Delete all…", ask(Fate::Delete)),
+        ]);
         items
     }
 
@@ -702,11 +708,10 @@ impl List {
         } else if !done.is_empty() {
             items.push(("Archive all", Choice::PutAway(done)));
         }
-        let select = Choice::Select(Mark::Shared(key.to_owned()));
-        items.insert(1, ("Select", select));
         let all = runs.all.iter().chain(&runs.below).cloned().collect();
         let delete = Choice::Want(Wanted::Ask(Fate::Delete, all));
-        items.push(("Delete all…", delete));
+        let select = Choice::Select(Mark::Shared(key.to_owned()));
+        items.extend([("Select", select), ("Delete all…", delete)]);
         items
     }
 
@@ -1329,8 +1334,15 @@ impl List {
                 _ => 0,
             };
             let is_cut = name != entry.title || !self.has_room_for(&name, level, cx);
+            let whole = match row {
+                Row::Runs(_) => name.clone(),
+                _ => entry.title.clone(),
+            };
             div()
                 .id(("name", index))
+                .test_support()
+                .role(Role::Label)
+                .aria_label(whole)
                 .max_w_full()
                 .truncate()
                 .when(is_cut && !matches!(row, Row::Runs(_)), |it| {
@@ -1555,10 +1567,14 @@ impl List {
             .child(boxed(Icon::Below.show(cx.space(0.95), cx.quiet()), cx))
             .child(
                 div()
+                    .id(("name", index))
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(LEFT_OVER)
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .child("Left over from deleted sessions"),
+                    .child(LEFT_OVER),
             )
             .child(button)
             .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {

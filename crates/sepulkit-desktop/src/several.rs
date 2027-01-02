@@ -58,26 +58,12 @@ impl Mark {
     }
 }
 
-/// The sessions that a row stands for. If it's closed, that's also everything in there.
-fn stands_for(row: &Row) -> Vec<&SessionKey> {
-    match row {
-        Row::Session(member) | Row::Run(member) => {
-            [&member.key].into_iter().chain(member.hidden()).collect()
-        }
-        Row::Talk(key, _) => vec![key],
-        Row::Runs(runs) => runs.all.iter().chain(&runs.below).collect(),
-        Row::Lost(lost) => lost.all.iter().collect(),
-        _ => Vec::new(),
-    }
-}
-
 impl Several {
     pub fn share_of(&self, row: &Row) -> Share {
-        let all = stands_for(row);
-        let selected = all.iter().filter(|key| self.all.contains(**key)).count();
-        match selected {
+        let is_selected = |key| self.all.contains(key);
+        match row.sessions().filter(|key| is_selected(*key)).count() {
             0 => Share::Nothing,
-            _ if selected == all.len() => Share::All,
+            _ if row.sessions().all(is_selected) => Share::All,
             _ => Share::Some,
         }
     }
@@ -96,10 +82,10 @@ impl Several {
 
     /// Selects what a row stands for, or nothing of it any more if all of it was selected.
     pub fn toggle(&mut self, row: &Row) {
-        let all = stands_for(row);
+        let all = row.sessions();
         match self.share_of(row) {
-            Share::All => all.into_iter().for_each(|key| _ = self.all.remove(key)),
-            Share::Nothing | Share::Some => self.all.extend(all.into_iter().cloned()),
+            Share::All => all.for_each(|key| _ = self.all.remove(key)),
+            Share::Nothing | Share::Some => self.all.extend(all.cloned()),
         }
         self.go_to(row);
     }
@@ -112,14 +98,14 @@ impl Several {
     }
 
     pub fn select_all(&mut self, rows: &[Row]) {
-        let all = rows.iter().flat_map(stands_for);
+        let all = rows.iter().flat_map(Row::sessions);
         self.all.extend(all.cloned());
     }
 
     /// From top to bottom. What has no row any more comes last, for example because its group is closed by now.
     pub fn in_order(&self, rows: &[Row]) -> Vec<SessionKey> {
         let mut rest = self.all.clone();
-        let shown = rows.iter().flat_map(stands_for);
+        let shown = rows.iter().flat_map(Row::sessions);
         let mut all: Vec<_> = shown.filter(|key| rest.remove(*key)).cloned().collect();
         let mut rest: Vec<_> = rest.into_iter().collect();
         rest.sort();
