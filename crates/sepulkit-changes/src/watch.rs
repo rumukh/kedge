@@ -104,6 +104,8 @@ pub struct Turn {
     pub at: Timestamp,
     /// Where the session works.
     pub folder: PathBuf,
+    /// It isn't about a project.
+    pub is_chat: bool,
     /// It goes on with what the turn before it has begun, because somebody has steered the agent, or something in the
     /// background has woken it up.
     pub goes_on: bool,
@@ -654,6 +656,7 @@ impl Desk {
         let checkout = Checkout::of(&folder, shared.around.git.clone(), Stop::default());
         let (top, blind) = match &checkout {
             Ok(checkout) => (Some(checkout.top().to_owned()), Blind::default()),
+            Err(Blind::NoRepository) if turn.is_chat => (None, Blind::Chat),
             Err(why) => (None, *why),
         };
         let begun = Begun {
@@ -832,6 +835,7 @@ impl Desk {
                 };
                 span.look(times, observer);
             }
+            Ok(Err(Blind::NoRepository)) if span.begun.blind == Blind::Chat => {}
             Ok(Err(why)) => _ = span.is_blind(why),
             // There's still something to find out.
             Err(Problem::Stopped) => return,

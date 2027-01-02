@@ -12,7 +12,7 @@ use sepulkit_extensions::Cost;
 use sepulkit_link::files;
 use sepulkit_store::{Listed, Store, StoreError};
 
-use crate::session::summary;
+use crate::{chats::Chats, session::summary};
 
 /// An extension has all of them in its memory.
 const MOST: usize = 10_000;
@@ -56,7 +56,12 @@ impl Costs {
     }
 
     /// The newest first. Turns that are still running are missing. Waits for the disk.
-    pub fn since(&self, store: &Store, since: Timestamp) -> Result<Vec<Cost>, StoreError> {
+    pub fn since(
+        &self,
+        store: &Store,
+        chats: &Chats,
+        since: Timestamp,
+    ) -> Result<Vec<Cost>, StoreError> {
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         for session in take(&mut *self.more()) {
             known.remove(&session);
@@ -72,7 +77,7 @@ impl Costs {
             let before = known.remove(&id);
             let oldest = before.as_ref().map_or(since, |it| it.since.min(since));
             let before = before.filter(|it| it.is_enough(changed, since));
-            let now = match before.map_or_else(|| read(store, session, oldest), Ok) {
+            let now = match before.map_or_else(|| read(store, chats, session, oldest), Ok) {
                 Ok(now) => now,
                 Err(error) => {
                     // The others are still worth knowing.
@@ -90,9 +95,14 @@ impl Costs {
     }
 }
 
-fn read(store: &Store, session: &Listed, since: Timestamp) -> Result<Known, StoreError> {
+fn read(
+    store: &Store,
+    chats: &Chats,
+    session: &Listed,
+    since: Timestamp,
+) -> Result<Known, StoreError> {
     let reader = store.read(session.info.id)?;
-    let project = summary::listed(session).project;
+    let project = summary::listed(chats, session).project;
     let project = project.and_then(|project| files::path(&project.uri));
     let project = project.unwrap_or_default().to_string_lossy().into_owned();
     let id = session.info.id.to_string();

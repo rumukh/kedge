@@ -90,6 +90,15 @@ fn orders() -> Vec<Order> {
     let session = session();
     let mut orders = vec![
         Order::Look { is_visible: true },
+        Order::Front { is_in_front: true },
+        Order::At {
+            rows: vec![session.clone()],
+            session: None,
+        },
+        Order::At {
+            rows: Vec::new(),
+            session: Some(session.clone()),
+        },
         Order::Touched,
         Order::Listen { always: true },
         Order::Check,
@@ -172,6 +181,11 @@ fn orders() -> Vec<Order> {
             host: host(),
             folder: "/srv/site".into(),
             session: Some(session.clone()),
+        },
+        Order::WorkIn {
+            host: host(),
+            folder: String::new(),
+            session: None,
         },
         Order::Open {
             session: session.clone(),
@@ -482,7 +496,9 @@ fn kind_of_order(order: &Order) -> usize {
         Order::AttachFile { .. } => 60,
         Order::Ask { .. } => 61,
         Order::Decide { .. } => 62,
-        Order::GoTo { .. } => 63,
+        Order::Front { .. } => 63,
+        Order::At { .. } => 64,
+        Order::GoTo { .. } => 65,
     }
 }
 
@@ -545,6 +561,7 @@ fn shows() -> Vec<Show> {
         name: "Server".into(),
         address: some("server.example:4750"),
         can_change: true,
+        has_chats: connection == Connection::There,
         connection,
         problem: (connection == Connection::Away).then(|| "Nobody answers.".into()),
         seen: Some(1_798_500_000_000),
@@ -632,6 +649,8 @@ fn shows() -> Vec<Show> {
     let talk = Talk {
         title: "Fix the build".into(),
         project: some("example"),
+        is_chat: true,
+        lacks_folder: true,
         place: "Server".into(),
         folder: some("/home/example/code"),
         is_trusted: Some(true),
@@ -1583,7 +1602,7 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 63));
+    assert!(has_all(orders.iter().map(kind_of_order), 65));
     assert!(has_all(shows.iter().map(kind_of_show), 27));
     assert!(has_all(contents().iter().map(kind_of_content), 20));
     // The spacer is in a row.

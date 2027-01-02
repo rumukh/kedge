@@ -327,6 +327,7 @@ mod tests {
             })
         };
         let mut host = HostState {
+            has_chats: true,
             identity: Identity {
                 instance: Uuid::nil(),
                 version: "1".into(),

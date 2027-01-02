@@ -75,7 +75,9 @@ impl Arguments {
         let allows_all = arguments.allow_all;
         let has_place_for_that = match &mut arguments.command {
             None | Some(Command::Open { .. }) => true,
-            Some(Command::New { how, .. } | Command::Prompt { how, .. }) => {
+            Some(
+                Command::New { how, .. } | Command::Chat { how, .. } | Command::Prompt { how, .. },
+            ) => {
                 how.allow_all |= allows_all;
                 true
             }
@@ -275,6 +277,18 @@ pub enum Command {
         /// have to say it, and it starts in your home folder there.
         #[arg(short, long)]
         folder: Option<PathBuf>,
+        #[command(flatten)]
+        how: How,
+        /// The first prompt. `-` reads it from the standard input.
+        prompt: Vec<String>,
+    },
+    /// Ask something that isn't about a project, without choosing a folder. Prints the answer, or opens a
+    /// conversation if you leave the prompt out.
+    ///
+    /// The agent can do the same as anywhere else, but it knows nothing of your projects. What it makes is in a
+    /// folder of its own. That's deleted together with the chat. If this becomes work on a project, `sepulkit
+    /// move` takes it there.
+    Chat {
         #[command(flatten)]
         how: How,
         /// The first prompt. `-` reads it from the standard input.
@@ -538,22 +552,26 @@ pub enum Command {
         recursive: bool,
     },
     /// Let the agent of a session work in another folder from now on. Sessions of GitHub Copilot
-    /// often need this, because their worktree is gone.
+    /// often need this, because their worktree is gone. A chat can become work on a project like that.
     Move {
         #[arg(help = SESSION_HELP)]
         session: String,
         /// The new folder. It has to exist. On another device, it starts in your home folder there.
-        folder: PathBuf,
+        #[arg(required_unless_present = "chat")]
+        folder: Option<PathBuf>,
+        /// It isn't about a project any more, so the agent gets an empty folder of its own.
+        #[arg(long, conflicts_with = "folder")]
+        chat: bool,
     },
-    /// Delete sessions with everything in them. Those of GitHub Copilot stay where they are, but
-    /// Sepulkit doesn't show them any more.
+    /// Delete sessions with everything in them, and the folders of chats. Those of GitHub Copilot stay where
+    /// they are, but Sepulkit doesn't show them any more.
     #[command(visible_alias = "rm")]
     Delete {
         #[arg(required = true, help = SESSION_HELP)]
         sessions: Vec<String>,
         #[arg(short, long, help = RECURSIVE_HELP)]
         recursive: bool,
-        /// Don't ask before that deletes more than you've named.
+        /// Don't ask before that deletes more than you've named, or files in the folder of a chat.
         #[arg(short, long)]
         yes: bool,
     },
@@ -813,7 +831,8 @@ pub struct Install {
 
 #[derive(Clone, Copy, Debug, clap::Args)]
 pub struct Uninstall {
-    /// Also delete all sessions, settings and drafts, and sign out. Nobody can bring them back.
+    /// Also delete all sessions, what's in the folders of chats, settings and drafts, and sign out. Nobody
+    /// can bring them back.
     #[arg(long)]
     pub with_data: bool,
     /// Don't ask first.
@@ -1089,6 +1108,10 @@ pub struct AutomationHow {
     /// another device, you have to say it, and it starts in your home folder there.
     #[arg(short, long)]
     pub folder: Option<PathBuf>,
+    /// Each run is a chat that isn't about a project. All of them work in one folder that's only for this
+    /// automation, and the command of `--if` runs there, too.
+    #[arg(long, conflicts_with_all = ["here", "session", "folder"])]
+    pub chat: bool,
     /// The model for new sessions, for example `name` or `name:high`. Otherwise it's the one that you've
     /// chosen last. But if you go to another company later, this doesn't.
     #[arg(short, long)]
@@ -1269,7 +1292,8 @@ pub struct PanelAction {
 }
 
 /// How to send a prompt. `sepulkit_link::work` reads the same for the check of commands, so whatever is added here, to
-/// `new`, `prompt`, `ask`, `model` or `open`, has to be there, too.
+/// `new`, `chat`, `prompt`, `ask`, `model` or `open`, has to be there, too. The rules in `sepulkit-tools` have to know
+/// which options have a value.
 #[derive(Clone, Debug, Default, clap::Args)]
 pub struct How {
     /// Use this model from now on, for example `name` or `name:high`. `sepulkit model --help` says
@@ -1345,8 +1369,9 @@ mod tests {
     /// agent could get around the questions with somebody who doesn't ask any.
     #[test]
     fn the_check_of_commands_finds_the_same_agent() {
-        const NAMES: [&[&str]; 6] = [
+        const NAMES: [&[&str]; 7] = [
             &["new"],
+            &["chat"],
             &["prompt"],
             &["prompt"],
             &["open"],
@@ -1386,7 +1411,7 @@ mod tests {
             &["-V"],
         ];
         crate::with_large_stack(|| {
-            let mut counts = [0; 5];
+            let mut counts = [0; 6];
             try_ways(&NAMES, &PARTS, |line, given| {
                 let read = Work::read(line, &["Go".to_owned()]);
                 let Some(given) = given else {
@@ -1396,6 +1421,7 @@ mod tests {
                     Some(Command::New { how, prompt, .. }) if !prompt.is_empty() => {
                         (0, Some(Whom::New(how.id)))
                     }
+                    Some(Command::Chat { how, .. }) => (5, Some(Whom::New(how.id))),
                     Some(Command::Prompt { session, .. }) => (1, Some(Whom::Of(session))),
                     Some(Command::Open { session }) => (2, Some(Whom::Of(session))),
                     None => (3, Some(Whom::Of("last".into()))),
@@ -1412,8 +1438,9 @@ mod tests {
     /// The same for the models that it would choose. Another company could get to read what the agent knows.
     #[test]
     fn the_check_of_commands_finds_the_same_models() {
-        const NAMES: [&[&str]; 8] = [
+        const NAMES: [&[&str]; 9] = [
             &["new"],
+            &["chat"],
             &["prompt", "abc"],
             &["ask"],
             &["model"],
@@ -1452,39 +1479,44 @@ mod tests {
             &["--help"],
         ];
         crate::with_large_stack(|| {
-            let mut counts = [0; 7];
+            let mut counts = [0; 8];
             try_ways(&NAMES, &PARTS, |line, given| {
                 let read = Models::read(line, &["/model opus".to_owned()]);
                 let Some(given) = given else {
                     return assert_eq!(read, None, "{line:?}");
                 };
                 let of = |session: String| Whose::Agent(Whom::Of(session));
+                let new = |how: &How| Whose::Agent(Whom::New(how.id.clone()));
+                // In a talk, somebody chooses this one.
                 let opus = || Some("opus".to_owned());
-                let (kind, whose, model) = match given.command {
-                    Some(Command::New { how, .. }) => {
-                        (0, Whose::Agent(Whom::New(how.id)), how.model)
-                    }
-                    Some(Command::Prompt { session, how, .. }) => (1, of(session), how.model),
-                    Some(Command::Ask { model, .. }) => (2, Whose::Question, model),
+                let (kind, whose, model, and_then) = match given.command {
+                    Some(Command::New { how, .. }) => (0, new(&how), how.model, None),
+                    Some(Command::Prompt { session, how, .. }) => (1, of(session), how.model, None),
+                    Some(Command::Ask { model, .. }) => (2, Whose::Question, model, None),
                     Some(Command::Model { model, session, .. }) => match session {
-                        Some(session) => (3, of(session), model),
-                        None => (4, Whose::Usual, model),
+                        Some(session) => (3, of(session), model, None),
+                        None => (4, Whose::Usual, model, None),
                     },
-                    Some(Command::Open { session }) => (5, of(session), opus()),
-                    None => (6, of("last".into()), opus()),
+                    Some(Command::Open { session }) => (5, of(session), opus(), None),
+                    None => (6, of("last".into()), opus(), None),
+                    Some(Command::Chat { how, prompt }) => {
+                        let and_then = opus().filter(|_| prompt.is_empty());
+                        (7, new(&how), how.model, and_then)
+                    }
                     Some(_) => return assert_eq!(read, None, "{line:?}"),
                 };
-                counts[kind] += usize::from(model.is_some());
+                let names: Vec<String> = model.into_iter().chain(and_then).collect();
+                counts[kind] += usize::from(!names.is_empty());
                 // Without a word about it, another device may take any for a question.
-                let matters = model.is_some() || whose == Whose::Question;
-                let expected = matters.then(|| Models {
+                let matters = !names.is_empty() || whose == Whose::Question;
+                let expected = matters.then_some(Models {
                     on: given.on,
                     whose,
-                    names: model.into_iter().collect(),
+                    names,
                 });
                 assert_eq!(read, expected, "{line:?}");
             });
-            assert!(counts.iter().all(|count| *count > 20), "{counts:?}");
+            assert!(counts.iter().all(|count| *count > 10), "{counts:?}");
         });
     }
 

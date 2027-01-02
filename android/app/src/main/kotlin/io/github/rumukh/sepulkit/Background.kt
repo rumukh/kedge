@@ -92,8 +92,11 @@ class Background(private val context: Context, private val core: Core, private v
     }
 
     /** The user has put a notification away. Without a session, it's the one that's always there. */
-    fun putAway(session: SessionKey?) =
-        if (session == null) Listening.putAway() else core.order(Order.PutAway(session))
+    fun putAway(session: SessionKey?) {
+        if (session == null) return Listening.putAway()
+        notices.forget(session)
+        core.order(Order.PutAway(session))
+    }
 
     /**
      * Returns whether somebody else has to know it, too. What Rust says comes in its order, and only

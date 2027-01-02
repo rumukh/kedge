@@ -22,7 +22,7 @@ use sepulkit_desktop::{
     host::Host,
     key::{HostId, SessionKey},
     mentions::{Mentions, Place},
-    sessions::{self, Background, Entry, Family, Row, Shared, Wish, families, shared_starts},
+    sessions::{self, Background, CHAT, Entry, Family, Row, Shared, Wish, families, shared_starts},
     several::LEFT_OVER,
 };
 use sepulkit_link::extension::SaidBy;
@@ -108,7 +108,6 @@ impl From<sessions::State> for State {
 
 /// A row that's alone.
 fn show(entry: &Entry, host: &Host, desks: &[&Desk], now: Instant) -> Session {
-    let project = Some(&entry.project.name).filter(|name| !name.is_empty());
     Session {
         key: entry.key.clone(),
         title: entry.title.clone(),
@@ -118,7 +117,7 @@ fn show(entry: &Entry, host: &Host, desks: &[&Desk], now: Instant) -> Session {
         below: None,
         section: section(entry),
         state: entry.state.into(),
-        project: project.cloned(),
+        project: Some(entry.about().to_owned()),
         place: host.place().unwrap_or_default().to_owned(),
         is_there: host.is_there(now),
         activity: entry.activity.clone(),
@@ -365,7 +364,9 @@ fn show_unsent(desk: &Desk, host: &Host, is_forgotten: bool, now: Instant) -> Op
     if desk.is_empty() || desk.start.is_none() && !is_missing() {
         return None;
     }
-    let folder = desk.start.as_ref().and_then(|start| start.folder.as_ref());
+    let start = desk.start.as_ref();
+    let folder = start.and_then(|start| start.folder.as_ref());
+    let chat = start.filter(|start| start.is_chat).map(|_| CHAT.to_owned());
     Some(Session {
         key: desk.session.clone(),
         title: desk.line(),
@@ -378,7 +379,7 @@ fn show_unsent(desk: &Desk, host: &Host, is_forgotten: bool, now: Instant) -> Op
             true => State::Draft,
             false => State::Waits,
         },
-        project: folder.map(|folder| folder.name().to_owned()),
+        project: folder.map(|folder| folder.name().to_owned()).or(chat),
         place: host.place().unwrap_or_default().to_owned(),
         is_there: host.is_there(now),
         activity: None,
@@ -534,11 +535,10 @@ fn show_mention(
     let hits: Vec<_> = hits
         .map(|hit| hit.start + label.len()..hit.end + label.len())
         .collect();
-    let project = Some(&entry.project.name).filter(|name| !name.is_empty());
     Some(Mention {
         session: entry.key.clone(),
         title: entry.title.clone(),
-        project: project.cloned(),
+        project: Some(entry.about().to_owned()),
         place: host.place().unwrap_or_default().to_owned(),
         is_there: host.is_there(now),
         is_archived: entry.is_archived,
@@ -650,15 +650,15 @@ mod tests {
         let mut host = host(
             HostId::here(),
             vec![
-                run("a1", IDLE | READ, 1, "a"),
-                run("a2", FAILED, 2, "a"),
-                run("a3", IDLE, 3, "a"),
+                run("a1", IDLE | READ, 1, "nightly"),
+                run("a2", FAILED, 2, "nightly"),
+                run("a3", IDLE, 3, "nightly"),
                 session("mine", IDLE, 4),
-                run("a5", IDLE, 5, "a"),
+                run("a5", IDLE, 5, "nightly"),
                 run("b", IDLE, 6, "b"),
-                run("a7", WORKS, 7, "a"),
-                run("a8", ASKS, 8, "a"),
-                run("a9", IDLE | READ | ARCHIVED, 9, "a"),
+                run("a7", WORKS, 7, "nightly"),
+                run("a8", ASKS, 8, "nightly"),
+                run("a9", IDLE | READ | ARCHIVED, 9, "nightly"),
             ],
         );
         let all = Wanted::default();
@@ -689,7 +689,7 @@ mod tests {
 
         // Whoever looks for something wants to find each of them.
         let search = Wanted {
-            search: "a".into(),
+            search: "nightly".into(),
             ..Wanted::default()
         };
         assert_eq!(

@@ -139,7 +139,7 @@ Sepulkit tries the new version, and then changes to it. The agents go on in it, 
 ## Remove it
 
 1. On the PC: `sepulkit devices forget server`.
-2. On the server: `sepulkit uninstall --with-data`. This ends all agents and deletes everything: all versions, sessions, keys and settings, the service and Sepulkit's own sign-in. Without `--with-data`, everything stays that you'd miss if you installed Sepulkit again. If you've built it yourself, delete `~/sepulkit`, too.
+2. On the server: `sepulkit uninstall --with-data`. This ends all agents and deletes everything: all versions, sessions, what's in the folders of chats, keys and settings, the service and Sepulkit's own sign-in. Without `--with-data`, everything stays that you'd miss if you installed Sepulkit again. If you've built it yourself, delete `~/sepulkit`, too.
 
 3. If nothing else of your user should run while you aren't logged in: `sudo loginctl disable-linger $USER`.
 4. If you've let it through the firewall: `sudo ufw delete allow from 192.168.0.0/16 to any port 7373 proto tcp`.

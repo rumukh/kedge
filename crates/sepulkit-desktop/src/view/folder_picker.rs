@@ -33,7 +33,7 @@ use super::{
     look::Look as _,
 };
 use crate::{
-    folder::{Folder, Paths},
+    folder::{Folder, Paths, Workplace},
     host::{Host, News},
     key::HostId,
     work::{NoFolder, find_folder_here},
@@ -49,11 +49,13 @@ const ROW: f32 = 2.5;
 /// would flicker.
 const PATIENCE: Duration = Duration::from_millis(400);
 
-/// The user has found this folder.
-pub struct Picked(pub Folder);
+/// The user has found this folder, or doesn't want any.
+pub struct Picked(pub Workplace);
 
 #[derive(Clone, Debug, PartialEq)]
 enum Row {
+    /// None at all.
+    Chat,
     /// Somebody has worked in it before.
     Recent(Folder),
     /// The folder that the user has entered.
@@ -91,8 +93,10 @@ pub struct FolderPicker {
     recent: Vec<Folder>,
     inside: Option<Inside>,
     rows: Vec<Row>,
-    /// The row that Enter takes.
-    selected: usize,
+    /// Whether the user can also do without a folder.
+    offers_chat: bool,
+    /// The row that Enter takes, if the user has gone there. Otherwise, see [`first_choice`].
+    selected: Option<usize>,
     /// Why what the user wanted isn't a folder.
     problem: Option<SharedString>,
     taking: Option<Taking>,
@@ -109,26 +113,36 @@ struct Taking {
 impl EventEmitter<Picked> for FolderPicker {}
 
 /// Asks where the agent should work from now on. If the folder from before isn't there any more, the user starts
-/// next to it.
+/// next to it. Without a folder, it's a chat from then on. If it `is_chat` already, that's only for one whose own folder
+/// isn't there any more.
 pub fn ask_for_another<T: 'static>(
     hosts: Entity<Hosts>,
     host: HostId,
     missing: Option<Folder>,
-    chosen: impl Fn(&mut T, Uri, &mut Window, &mut Context<T>) + 'static,
+    is_chat: bool,
+    chosen: impl Fn(&mut T, Option<Uri>, &mut Window, &mut Context<T>) + 'static,
     window: &mut Window,
     cx: &mut Context<T>,
 ) {
     let on = hosts.read(cx).get(&host).on();
     let title = format!("Where should the agent work now{on}?");
     let picker = cx.new(|cx| FolderPicker::new(hosts, host, window, cx));
+    if !is_chat || missing.is_some() {
+        picker.update(cx, |picker, cx| picker.offer_chat(cx));
+    }
     // It ends with the picker.
     cx.subscribe_in(
         &picker,
         window,
-        move |this, _, Picked(folder), window, cx| {
+        move |this, _, Picked(place), window, cx| {
             window.close_dialog(cx);
-            if let Some(folder) = folder.uri() {
-                chosen(this, folder, window, cx);
+            match place {
+                Workplace::Chat => chosen(this, None, window, cx),
+                Workplace::Folder(folder) => {
+                    if let Some(folder) = folder.uri() {
+                        chosen(this, Some(folder), window, cx);
+                    }
+                }
             }
         },
     )
@@ -142,7 +156,8 @@ pub fn ask_for_another<T: 'static>(
         dialog.title(title).width(width).child(shown.clone())
     });
     // This moves the keys, and the dialog has to know by then where they were before it.
-    if let Some(missing) = missing {
+    // Next to the folder of a chat, there are only those of others.
+    if let Some(missing) = missing.filter(|_| !is_chat) {
         picker.update(cx, |picker, cx| picker.look_beside(&missing, window, cx));
     }
 }
@@ -185,7 +200,8 @@ impl FolderPicker {
             recent: Vec::new(),
             inside: None,
             rows: Vec::new(),
-            selected: 0,
+            offers_chat: false,
+            selected: None,
             problem: None,
             taking: None,
             scroll: UniformListScrollHandle::new(),
@@ -195,11 +211,24 @@ impl FolderPicker {
         picker
     }
 
+    /// The user can also say that they don't want any folder.
+    pub fn offer_chat(&mut self, cx: &mut Context<Self>) {
+        self.offers_chat = true;
+        self.arrange(cx);
+    }
+
     /// Goes on with the folders of another host.
     pub fn set_host(&mut self, host: HostId, window: &mut Window, cx: &mut Context<Self>) {
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
         self.look_at(host, cx);
+    }
+
+    /// The user has decided. A folder that's only found after that doesn't count any more.
+    pub fn stop_looking(&mut self, cx: &mut Context<Self>) {
+        if self.taking.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// Starts next to this folder, which may have got another name.
@@ -232,7 +261,7 @@ impl FolderPicker {
     }
 
     fn entered(&mut self, cx: &mut Context<Self>) {
-        self.selected = 0;
+        self.selected = None;
         self.problem = None;
         self.taking = None;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -254,8 +283,21 @@ impl FolderPicker {
                 self.rows = fitting.cloned().map(Row::Recent).collect();
             }
         }
-        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        let has_chats = self.offers_chat && self.host(cx).has_chats() != Some(false);
+        self.rows.retain(|row| *row != Row::Chat);
+        if has_chats && is_about_chats(&text) {
+            self.rows.insert(0, Row::Chat);
+        }
+        let last = self.rows.len().saturating_sub(1);
+        self.selected = self.selected.map(|selected| selected.min(last));
         cx.notify();
+    }
+
+    /// The row that Enter takes, if there's one.
+    fn selected(&self, cx: &App) -> Option<usize> {
+        let first = || first_choice(&self.rows, &self.text(cx));
+        let selected = self.selected.unwrap_or_else(first);
+        (selected < self.rows.len()).then_some(selected)
     }
 
     /// Shows the folders in this one that start like this.
@@ -328,17 +370,19 @@ impl FolderPicker {
     }
 
     fn select(&mut self, is_next: bool, cx: &mut Context<Self>) {
-        self.selected = match is_next {
-            true => (self.selected + 1).min(self.rows.len().saturating_sub(1)),
-            false => self.selected.saturating_sub(1),
+        let selected = match (self.selected(cx), is_next) {
+            (None, _) => 0,
+            (Some(at), true) => (at + 1).min(self.rows.len().saturating_sub(1)),
+            (Some(at), false) => at.saturating_sub(1),
         };
+        self.selected = Some(selected);
         self.scroll
-            .scroll_to_item(self.selected, ScrollStrategy::Nearest);
+            .scroll_to_item(selected, ScrollStrategy::Nearest);
         cx.notify();
     }
 
     fn take_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let row = self.rows.get(self.selected).cloned();
+        let row = self.selected(cx).and_then(|it| self.rows.get(it)).cloned();
         match row.filter(|_| self.is_current()) {
             Some(row) => self.take_row(row, window, cx),
             None => self.take_text(&self.text(cx), cx),
@@ -347,6 +391,7 @@ impl FolderPicker {
 
     fn take_row(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
         match row {
+            Row::Chat => cx.emit(Picked(Workplace::Chat)),
             Row::Entered(path) => self.take_text(&path, cx),
             Row::Recent(folder) => {
                 let host = self.host(cx);
@@ -354,7 +399,7 @@ impl FolderPicker {
                     true => self.take_text(folder.as_str(), cx),
                     // Somebody has worked in it, so most likely it's still there. The device isn't,
                     // but that's no reason to wait.
-                    false => cx.emit(Picked(folder)),
+                    false => cx.emit(Picked(Workplace::Folder(folder))),
                 }
             }
             Row::Inside(name) => {
@@ -420,7 +465,7 @@ impl FolderPicker {
                 this.taking = None;
                 let paths = &this.host(cx).paths;
                 match found.and_then(|uri| paths.folder(&uri).ok_or(NoFolder::Nothing)) {
-                    Ok(folder) => cx.emit(Picked(folder)),
+                    Ok(folder) => cx.emit(Picked(Workplace::Folder(folder))),
                     Err(problem) => this.problem = Some(this.explain(problem, cx)),
                 }
                 cx.notify();
@@ -474,6 +519,20 @@ async fn patiently<T: 'static>(
             answer.await
         }
     }
+}
+
+/// Whether that could mean that they don't want any folder.
+fn is_about_chats(text: &str) -> bool {
+    const NAMES: [&str; 3] = ["no folder", "chat", "nothing"];
+    let text = text.trim().to_lowercase();
+    NAMES.iter().any(|name| name.starts_with(&text))
+}
+
+/// The row that Enter takes at first. Nobody should begin to work on a project without it by mistake, also not if its
+/// folder only comes a moment later. So it isn't "No folder", unless they've looked for that and nothing else fits.
+fn first_choice(rows: &[Row], text: &str) -> usize {
+    let is_chat = rows.first() == Some(&Row::Chat);
+    usize::from(is_chat && (rows.len() > 1 || text.is_empty()))
 }
 
 /// Whether all of these words are somewhere in the path.
@@ -561,6 +620,10 @@ impl FolderPicker {
             return div().into_any_element();
         };
         let line = match row {
+            Row::Chat => {
+                let about = "Only ask something. The agent gets an empty folder.";
+                line_with(Icon::Chats, "No folder", Some(about.to_owned()), cx)
+            }
             Row::Recent(folder) => line(folder.name(), Some(self.host(cx).paths.show(folder)), cx),
             Row::Entered(path) => {
                 let trimmed = path.trim_end_matches(['/', '\\']);
@@ -583,7 +646,7 @@ impl FolderPicker {
             .flex()
             .items_center()
             .rounded(theme.radius)
-            .map(|it| match index == self.selected {
+            .map(|it| match self.selected(cx) == Some(index) {
                 true => it.bg(theme.list_active),
                 false => it.hover(|it| it.bg(theme.list_hover)),
             })
@@ -624,13 +687,18 @@ impl FolderPicker {
 
 /// A folder in one line.
 pub fn line(name: &str, path: Option<String>, cx: &App) -> Div {
-    let path = path.map(|path| {
+    line_with(Icon::Folder, name, path, cx)
+}
+
+/// The same for something that isn't one. `about` is less important than its name.
+pub fn line_with(icon: Icon, name: &str, about: Option<String>, cx: &App) -> Div {
+    let about = about.map(|about| {
         div()
             .min_w_0()
             .truncate()
             .text_size(cx.small())
             .text_color(cx.quiet())
-            .child(path)
+            .child(about)
     });
     div()
         .flex_1()
@@ -638,14 +706,14 @@ pub fn line(name: &str, path: Option<String>, cx: &App) -> Div {
         .flex()
         .items_center()
         .gap(cx.space(0.6))
-        .child(Icon::Folder.show(cx.space(1.15), cx.quiet()))
+        .child(icon.show(cx.space(1.15), cx.quiet()))
         .child(
             div()
                 .flex_none()
                 .font_weight(FontWeight::MEDIUM)
                 .child(name.to_owned()),
         )
-        .children(path)
+        .children(about)
 }
 
 impl Render for FolderPicker {
@@ -737,7 +805,7 @@ mod tests {
         let describe = |row| match row {
             Row::Entered(path) => format!("in {path}"),
             Row::Inside(name) => name,
-            Row::Recent(_) => unreachable!("it isn't in a folder"),
+            Row::Recent(_) | Row::Chat => unreachable!("it isn't in a folder"),
         };
         rows.into_iter().map(describe).collect()
     }
@@ -762,6 +830,19 @@ mod tests {
         let windows = paths(PathStyle::Windows, r"C:\Users\me");
         assert_eq!(rows(r"D:\", "Infra", &windows), [r"in D:\infra", "infra"]);
         assert_eq!(rows(r"\", "", &windows)[0], "infra", "the drives");
+    }
+
+    #[test]
+    fn nobody_gets_a_chat_by_mistake() {
+        let folder = || Row::Recent(Folder::new("/srv/chatbot"));
+        // `None` if Enter does nothing.
+        let first = |rows: &[Row], text: &str| rows.get(first_choice(rows, text)).cloned();
+        assert_eq!(first(&[Row::Chat], ""), None);
+        assert_eq!(first(&[Row::Chat, folder()], ""), Some(folder()));
+        assert_eq!(first(&[Row::Chat, folder()], "chat"), Some(folder()));
+        assert_eq!(first(&[Row::Chat], "no f"), Some(Row::Chat));
+        assert_eq!(first(&[folder()], "bot"), Some(folder()));
+        assert!(is_about_chats("No fol") && !is_about_chats("/srv"));
     }
 
     #[test]

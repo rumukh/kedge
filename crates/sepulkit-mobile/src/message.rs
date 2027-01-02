@@ -20,8 +20,18 @@ use crate::rows::{Row, Text};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Order {
-    /// Somebody looks at the app now, or doesn't any more.
+    /// The app is on the screen now, or isn't any more. This is about its connections.
     Look { is_visible: bool },
+    /// Somebody has the app in front of them now, or doesn't any more. This is about what they've seen.
+    /// [`Order::Look`] can't say that: it comes late when they leave, and if something else ends while the phone
+    /// sleeps, Android starts the app for a moment.
+    Front { is_in_front: bool },
+    /// What's on the screen of the app, or will be there in a moment: `rows` of the list which say that these
+    /// sessions need somebody, or what's new in a conversation. In the settings or in a panel, it's neither.
+    At {
+        rows: Vec<SessionKey>,
+        session: Option<SessionKey>,
+    },
     /// Somebody has touched the phone, so they're still there. Once every few seconds is enough.
     Touched,
     /// Whether the user wants to hear from their agents while the app is closed. Without this, they
@@ -104,7 +114,8 @@ pub enum Order {
         folder: Option<String>,
     },
     /// The agent should work in this folder: in a new session, or in this one from now on. For a new
-    /// one, [`Show::Begun`] says what it's called.
+    /// one, [`Show::Begun`] says what it's called. Here and everywhere else, an empty one means that it's a
+    /// chat, which has none that anybody has chosen.
     WorkIn {
         host: HostId,
         folder: String,
@@ -548,6 +559,8 @@ pub struct Host {
     pub address: Option<String>,
     /// Whether the user may do more there than to watch.
     pub can_change: bool,
+    /// Whether a session can go without a folder there, as far as the phone knows.
+    pub has_chats: bool,
     pub connection: Connection,
     /// Why it isn't there, in a sentence.
     pub problem: Option<String>,
@@ -872,6 +885,10 @@ pub enum InBackground {
 pub struct Talk {
     pub title: String,
     pub project: Option<String>,
+    /// It isn't about a project.
+    pub is_chat: bool,
+    /// The folder isn't there any more.
+    pub lacks_folder: bool,
     /// The device where the agent works.
     pub place: String,
     /// Where it works there, the way in which people write it.

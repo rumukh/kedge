@@ -18,7 +18,10 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -31,6 +34,7 @@ import androidx.navigation3.ui.NavDisplay
 import io.github.rumukh.sepulkit.Attaching
 import io.github.rumukh.sepulkit.Background
 import io.github.rumukh.sepulkit.Hears
+import io.github.rumukh.sepulkit.Order
 import io.github.rumukh.sepulkit.Phone
 import io.github.rumukh.sepulkit.SessionKey
 import io.github.rumukh.sepulkit.Shared
@@ -50,11 +54,11 @@ fun Main(
     background: Background,
     hasLock: () -> Boolean,
     tryAgain: () -> Unit,
-    wanted: SessionKey?,
+    wanted: Screen?,
     shared: Shared?,
     hasShown: () -> Unit,
 ) {
-    val first = remember { listOfNotNull(Screen.Sessions, wanted?.let { Screen.Conversation(it) }) }
+    val first = remember { listOfNotNull(Screen.Sessions, wanted as? Screen.Conversation) }
     val stack = rememberNavBackStack(*first.toTypedArray())
     val places = remember(stack) { Places(stack) }
     val from = @Composable { place: Screen -> remember(place) { From(places, place) } }
@@ -71,15 +75,32 @@ fun Main(
                 phone.forgotten.removeAll(hosts)
             }
     }
+    var toTop by remember { mutableStateOf(false) }
     LaunchedEffect(wanted) {
-        if (wanted == null) return@LaunchedEffect
-        places.jump(wanted)
+        when (wanted) {
+            null -> return@LaunchedEffect
+            is Screen.Conversation -> places.jump(wanted.session)
+            else -> {
+                places.home()
+                toTop = true
+            }
+        }
         hasShown()
     }
     LaunchedEffect(shared) {
         if (shared == null) return@LaunchedEffect
         places.jump(Screen.Share(shared))
         hasShown()
+    }
+    val last = places.last
+    // Android doesn't say that somebody has touched the phone if they've only gone back.
+    LaunchedEffect(last) { phone.order(Order.Touched) }
+    var inList by remember { mutableStateOf(emptyList<SessionKey>()) }
+    val rows = if (last == Screen.Sessions) inList else emptyList()
+    LaunchedEffect(last, rows, wanted, shared) {
+        // Until that's there, `MainActivity` has said what comes.
+        if (wanted != null || shared != null) return@LaunchedEffect
+        phone.order(Order.At(rows, (last as? Screen.Conversation)?.session))
     }
     val suggested = phone.suggested
     LaunchedEffect(suggested) {
@@ -119,6 +140,10 @@ fun Main(
                                 pair = { from.to(Screen.Pair) },
                                 showSettings = showSettings,
                                 start = { from.to(Screen.Folder(null)) },
+                                begun = { session, folder -> from.to(Screen.Conversation(session, folder)) },
+                                see = { inList = it },
+                                toTop = toTop,
+                                isAtTop = { toTop = false },
                             ) {
                                 val chooseHow = { from.to(Screen.Hear) }
                                 News(phone, wishes, background.pulse, chooseHow, showDevices, showSettings)

@@ -11,6 +11,7 @@ use ahp_types::{
         StateAction,
     },
     commands::{RunAutomationParams, RunAutomationResult},
+    common::Uri,
     state::{
         AutomationDefinition, AutomationDefinitionPatch, AutomationEntry, AutomationRunLifecycle,
         AutomationRunSummary,
@@ -97,7 +98,7 @@ pub async fn run(link: &mut Link, what: Option<AutomationCommand>, json: bool) -
             let entry = find(link, &automation).await?;
             count_here(link).await?;
             let changed = change(link, &entry, name, when, &how, &prompt).await?;
-            let has_place = how.here || how.session.is_some() || how.folder.is_some();
+            let has_place = how.here || how.chat || how.session.is_some() || how.folder.is_some();
             say(link, &changed, has_place.then_some(how.here), json);
         }
         AutomationCommand::Pause { automation } => {
@@ -369,6 +370,7 @@ fn details(how: &AutomationHow, when: Option<String>) -> Details {
         keeps_once: true,
         look: how.look.clone(),
         here: how.here,
+        chat: how.chat,
         session: how.session.clone(),
         folder: how
             .folder
@@ -421,6 +423,10 @@ async fn set_place(
     if session.is_some() {
         extra.session = session;
         definition.session = Default::default();
+    } else if how.chat {
+        work::needs_chats(link)?;
+        extra.session = None;
+        definition.session.working_directories = None;
     } else if is_new || how.folder.is_some() {
         let folder = work::folder(link, how.folder.as_deref()).await?;
         extra.session = None;
@@ -685,19 +691,22 @@ fn describe_short(
 
 /// The command that helps if the session is gone where it goes on. Until then, it can only fail.
 fn way_out(link: &Link, entry: &AutomationEntry) -> Option<String> {
-    let folder = EntryExtra::of(entry).lost_session?.folder;
-    let folder = folder.map_or_else(|| "FOLDER".into(), |uri| link.path(&uri));
+    let lost = EntryExtra::of(entry).lost_session?;
+    let folder = lost.folder.as_ref().map(|uri| link.path(uri));
+    let folder = folder.unwrap_or_else(|| "FOLDER".into());
     let (program, name) = (link.program(), &entry.definition.title);
-    let place = match repeats(&entry.definition) {
-        true => "new sessions",
-        false => "a new session",
+    let (option, place) = match (lost.is_chat, repeats(&entry.definition)) {
+        (true, true) => ("--chat".into(), "new chats"),
+        (true, false) => ("--chat".into(), "a new chat"),
+        (false, true) => (format!("--folder \"{folder}\""), "new sessions"),
+        (false, false) => (format!("--folder \"{folder}\""), "a new session"),
     };
     let effect = match is_paused(entry) {
         true => format!("gives it {place}"),
         false => format!("lets it go on in {place}"),
     };
     Some(format!(
-        "`{program} automation change \"{name}\" --folder \"{folder}\"` {effect}."
+        "`{program} automation change \"{name}\" {option}` {effect}."
     ))
 }
 
@@ -708,13 +717,17 @@ fn has_place(link: &Link, entry: &AutomationEntry) -> Result<()> {
     }
 }
 
-/// Deletes a session. What goes on in there loses its place with it, so this returns what the user has to know
-/// about that.
-pub async fn delete_session(link: &mut Link, talk: &Talk) -> Result<Vec<String>> {
+/// Deletes a session, and these folders together with it. What goes on in there loses its place with it, so this returns
+/// what the user has to know about that.
+pub async fn delete_session(
+    link: &mut Link,
+    talk: &Talk,
+    with_folders: &[Uri],
+) -> Result<Vec<String>> {
     let all = all_soon(link).await;
     let lost = going_on_in(&all, &talk.session, Timestamp::now());
     let lost: Vec<String> = lost.map(|it| it.definition.title.clone()).collect();
-    link.delete(talk).await?;
+    link.delete(talk, with_folders).await?;
     let program = link.program();
     let say = |name| {
         format!(
@@ -772,7 +785,6 @@ fn describe_place(link: &Link, entry: &AutomationEntry) -> String {
     }
     let folders = definition.session.working_directories.iter().flatten();
     let folder = folders.map(|uri| link.path(uri)).next();
-    let folder = folder.unwrap_or_else(|| "your home folder".into());
     let model = definition.session.model.as_ref();
     let model = model.map(|model| format!(", with {}", model.id));
     let sources = &link.host().sources;
@@ -788,10 +800,12 @@ fn describe_place(link: &Link, entry: &AutomationEntry) -> String {
         true => " each time",
         false => "",
     };
-    format!(
-        "  A new session{each_time}, in {folder}{}",
-        model.or_else(any_model).unwrap_or_default()
-    )
+    let what = match folder {
+        Some(folder) => format!("session{each_time}, in {folder}"),
+        None => format!("chat{each_time}, without a project"),
+    };
+    let model = model.or_else(any_model).unwrap_or_default();
+    format!("  A new {what}{model}")
 }
 
 /// Everything about one.
@@ -899,7 +913,8 @@ mod tests {
     /// know. If it understood them differently, something could go on for ever without a question.
     #[test]
     fn the_check_of_commands_reads_the_same() {
-        const PARTS: [&[&str]; 33] = [
+        const PARTS: [&[&str]; 34] = [
+            &["--chat"],
             &["--when", "every hour"],
             &["--when", "every hour"],
             &["--when=in 5 minutes"],

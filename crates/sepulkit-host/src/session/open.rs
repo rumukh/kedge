@@ -132,7 +132,7 @@ pub struct Open {
     pub clients: HashMap<String, ConnectionId>,
     /// The folder without links, for asking whether it's trusted.
     folder: PathBuf,
-    is_folder_missing: bool,
+    pub is_folder_missing: bool,
     /// An import can name any folder, also one on another computer. Windows would sign in there as soon
     /// as anyone looks, so nobody does before somebody wants to work there.
     is_far: bool,
@@ -227,9 +227,11 @@ impl Open {
         let mut marks = Marks::of(info);
         let source = Source::of(info);
         // It's from an older version, or the host has died right after creating it.
-        let has_no_project = marks.project.is_none() && source.is_none();
+        let is_chat = host.chats.find(&info.folder).is_some();
+        let has_no_project = marks.project.is_none() && source.is_none() && !is_chat;
         if has_no_project {
-            marks.project = Some(summary::project_of(&info.folder));
+            let before = host.chats.of(info);
+            host.chats.mark(&mut marks, &info.folder, before);
         }
         let name = summary::name(info, &marks);
         let running = agent.running_turn()?;
@@ -288,7 +290,7 @@ impl Open {
             false => real_or_same(&info.folder),
         };
         let add = |extra: &mut SessionExtra| host.show_rest(&marks, source.as_ref(), extra);
-        let summary = summary::summary(info, &marks, source.as_ref(), None, add);
+        let summary = summary::summary(&host.chats, info, &marks, source.as_ref(), None, add);
         let branches = branches.iter().map(|branch| branches::show(&name, branch));
         let chats = [chat_summary(&chat)].into_iter();
         let chats = chats.chain(branches.map(|branch| chat_summary(&branch)));
@@ -714,7 +716,7 @@ impl Open {
             trusted: self.is_trusted(),
             time_zone: self.marks.zone.clone(),
             work: self.agent.agent().work_of_turn().flatten(),
-            trusted_folder: self.host.remembered.trusted_folder(&self.folder),
+            trusted_folder: self.host.trusted_folder(&self.folder),
             state: work.state.clone(),
             shell_folder: shell.and_then(sepulkit_tools::shell_folder),
             temporary: sepulkit_tools::temporary_folder(shell),
@@ -745,7 +747,7 @@ impl Open {
     }
 
     fn is_trusted(&self) -> bool {
-        self.host.remembered.is_trusted(&self.folder)
+        self.host.is_trusted(&self.folder)
     }
 
     fn scratch(&mut self) -> Result<PathBuf, StoreError> {
@@ -894,6 +896,13 @@ impl Open {
     /// starts. If the user trusts other folders than before, that's with the next request.
     fn read_instructions(&mut self) -> Vec<Customization> {
         self.has_old_instructions = false;
+        if self.host.chats.of(self.agent.info()).contains(&self.folder) {
+            // Somebody may have tidied up there. Then it's back, empty: the user has never chosen this folder, so they
+            // don't have to choose another one.
+            if let Err(error) = self.host.chats.make_again(&self.folder) {
+                tracing::warn!(session = %self.id, %error, "couldn't bring back the folder of a chat");
+            }
+        }
         self.is_folder_missing = !self.is_far && !self.folder.is_dir();
         let folder = (!self.is_far).then_some(&*self.folder);
         let sent_from = self.marks.sent_from.as_ref();
@@ -904,7 +913,7 @@ impl Open {
     }
 
     /// Any call that comes next is checked after this.
-    fn update_instructions(&mut self) {
+    pub fn update_instructions(&mut self) {
         self.host.protect_user_files();
         let customizations = self.read_instructions();
         self.show_customizations(customizations);
@@ -929,12 +938,17 @@ impl Open {
         if self.agent.agent().turn().is_some() {
             return Err(Refusal::Busy.into());
         }
-        let prompt = self.host.system_prompt(self.id, Some(&folder), None);
+        let host = self.host.clone();
+        let prompt = host.system_prompt(self.id, Some(&folder), None);
         let customizations = customizations::show(&prompt);
-        let setup = self.host.setup(Some(prompt));
+        let setup = host.setup(Some(prompt));
+        // Until others can see that this one is there.
+        let kept = host.chats.keep(&folder)?;
+        let before = host.chats.of(self.agent.info());
         let output = self.agent.move_to(now(), folder.clone(), setup);
+        drop(kept);
         // Even if it isn't saved yet, the agent is there from now on.
-        self.marks.project = Some(summary::project_of(&folder));
+        host.chats.mark(&mut self.marks, &folder, before);
         self.marks.sent_from = None;
         self.marks_have_changed();
         self.folder = folder;
@@ -1352,7 +1366,8 @@ impl Open {
             self.host.show_rest(&self.marks, source, extra);
         };
         let info = self.agent.info();
-        let mut summary = summary::summary(info, &self.marks, source, activity, add);
+        let chats = &self.host.chats;
+        let mut summary = summary::summary(chats, info, &self.marks, source, activity, add);
         for chat in summary.chats.iter_mut().flatten() {
             // The marks only follow at the end of the step.
             chat.status = Some(self.chat.status);
@@ -1639,12 +1654,15 @@ impl Open {
         let context = self.gauges.context.filter(|_| is_cached);
         let known = &self.host.remembered;
         let of_new_level = context.and_then(|it| known.cost_of_new_effort(&model.model, it.used));
+        let chat_folders = self.host.chats.of(self.agent.info());
         let mut extra = SessionExtra {
             trusted: Some(self.is_trusted()),
             model: Some(models::selection(&model)),
             damaged: None,
             model_missing: self.is_model_missing(),
             folder_missing: self.is_folder_missing,
+            is_chat: self.is_chat(),
+            chat_folder: chat_folders.first().map(|folder| files::uri(folder)),
             import,
             started_by: self.marks.started_by.clone(),
             held: self.held(),
@@ -1665,6 +1683,12 @@ impl Open {
         let source = self.source.as_ref();
         self.host.show_rest(&self.marks, source, &mut extra);
         extension::to_meta(&extra)
+    }
+
+    /// Whether it isn't about a project.
+    pub fn is_chat(&self) -> bool {
+        let folder = &self.agent.info().folder;
+        self.host.chats.find(folder).is_some()
     }
 
     /// The names of the prompts that only go on if the user wants that.

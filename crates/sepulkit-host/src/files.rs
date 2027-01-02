@@ -22,7 +22,9 @@ use ahp_types::{
 use base64::{Engine, prelude::BASE64_STANDARD};
 use sepulkit_link::{
     extension::{AddFile, AddedFile},
-    files, save,
+    files,
+    place::CHATS,
+    save,
     text::is_tricky,
 };
 
@@ -267,7 +269,7 @@ fn is_device(name: &str) -> bool {
 }
 
 /// Whoever has read Sepulkit's keys can pass for this device, also after somebody has locked them out.
-/// Only the files that agents leave for their sessions are fine.
+/// Only the files that agents leave for their sessions are fine, and what they make in chats.
 ///
 /// This keeps the keys from ending up on other devices by accident. It's no wall: whoever may do
 /// everything can also ask an agent for them. `path` has to be real, but a folder can have several
@@ -278,7 +280,8 @@ fn keep_out(sepulkit: &Path, path: &Path) -> Result<(), Fault> {
     let Some(folder) = path.ancestors().find(is_sepulkit) else {
         return Ok(());
     };
-    match path.starts_with(folder.join("scratch")) {
+    let is_open = |name: &&str| path.starts_with(folder.join(name));
+    match ["scratch", CHATS].iter().any(is_open) {
         true => Ok(()),
         false => Err(Fault::new(
             ahp::PERMISSION_DENIED,

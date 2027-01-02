@@ -127,13 +127,17 @@ impl Work {
         let mut words = words.into_iter();
         let whom = match (words.next(), words.next()) {
             // Without a prompt, it's only a new session.
-            (Some("new"), Some(_)) => Whom::New(id),
+            (Some("new" | "chat"), Some(_)) => Whom::New(id),
+            // Or a conversation that begins in a new one.
+            (Some("chat"), None) => Talk::read(Whom::New(id), input).prompted()?,
             // Without one, `sepulkit` refuses it. But this may stand for several words.
             (Some("prompt"), Some(session)) if session.contains(UNKNOWN) || words.len() > 0 => {
                 Whom::Of(session.into())
             }
-            (Some("open"), Some(session)) => Talk::read(session, input).prompted()?,
-            (None, _) => Talk::read(LATEST, input).prompted()?,
+            (Some("open"), Some(session)) => {
+                Talk::read(Whom::Of(session.into()), input).prompted()?
+            }
+            (None, _) => Talk::read(Whom::Of(LATEST.into()), input).prompted()?,
             _ => return None,
         };
         let whom = match is_unclear {
@@ -168,12 +172,19 @@ impl Models {
                 (whose, words.next().map(str::to_owned).into_iter().collect())
             }
             Some("new") => (Whose::Agent(Whom::New(id)), model.into_iter().collect()),
+            Some("chat") if words.next().is_some() => {
+                (Whose::Agent(Whom::New(id)), model.into_iter().collect())
+            }
+            Some("chat") => {
+                let (whose, names) = Talk::read(Whom::New(id), input).choices();
+                (whose, model.into_iter().chain(names).collect())
+            }
             Some("prompt") => {
                 let whom = Whom::Of(words.next()?.into());
                 (Whose::Agent(whom), model.into_iter().collect())
             }
-            Some("open") => Talk::read(words.next()?, input).choices(),
-            None => Talk::read(LATEST, input).choices(),
+            Some("open") => Talk::read(Whom::Of(words.next()?.into()), input).choices(),
+            None => Talk::read(Whom::Of(LATEST.into()), input).choices(),
             _ => return None,
         };
         let whose = match whose {
@@ -196,8 +207,8 @@ struct Talk {
 }
 
 impl Talk {
-    /// It begins in this session.
-    fn read(session: &str, input: &[String]) -> Self {
+    /// It begins with this one.
+    fn read(whom: Whom, input: &[String]) -> Self {
         let (mut has_prompt, mut moves_on, mut models) = (false, false, Vec::new());
         // Not every shell makes a line end of `\n` in a text.
         let lines = input.iter().flat_map(|text| text.split(['\n', '\r']));
@@ -212,10 +223,12 @@ impl Talk {
                 _ => has_prompt |= !first.starts_with('/'),
             }
         }
-        // Then nobody can say which of them gets what, and it hardly ever happens.
-        let session = if moves_on { "\0" } else { session };
         Self {
-            whom: Whom::Of(session.into()),
+            whom: match moves_on {
+                // Then nobody can say which of them gets what, and it hardly ever happens.
+                true => Whom::Of(UNKNOWN.into()),
+                false => whom,
+            },
             has_prompt,
             models,
         }
@@ -266,6 +279,8 @@ mod tests {
             ("prompt|--on|server|abc|Go", Some("server: abc")),
             ("--on=server|new|Go", Some("server: +")),
             ("new|Go", Some("+")),
+            ("chat|Go", Some("+")),
+            ("--on|server|chat|--id|abc|-", Some("server: +abc")),
             ("new|-f|../x|--no-wait|--id=abc|Go", Some("+abc")),
             ("prompt|--attach|a=b.ogg|abc|--attach=c|Go", Some("abc")),
             ("--allow-all|new|-", Some("+")),
@@ -282,6 +297,7 @@ mod tests {
             ("new|--id|\0|Go", Some("+\0")),
             // Nobody gets anything from these.
             ("new", None),
+            ("chat", None),
             ("new|--id|abc|-f|x", None),
             ("prompt|abc", None),
             ("prompt", None),
@@ -316,6 +332,10 @@ mod tests {
         for (line, input, expected) in [
             ("new|-m|opus|Go", &[][..], Some("+ = opus")),
             ("new|-m|opus|--id|abc", &[], Some("+abc = opus")),
+            ("chat|-m|opus|Go", &["/model x"], Some("+ = opus")),
+            ("chat|-m|opus", &["/model x"], Some("+ = opus, x")),
+            ("chat", &["/open other\n/model x"], Some("\0 = x")),
+            ("chat", &["Go"], None),
             ("new|Go|--model=x/opus:high", &[], Some("+ = x/opus:high")),
             ("prompt|abc|-smx/opus|Go", &[], Some("abc = x/opus")),
             ("prompt|-m=x|abc|Go", &[], Some("abc = x")),
@@ -362,6 +382,9 @@ mod tests {
             ("open|abc", &["\0"], Some("abc")),
             ("open|abc", &["/open other\nGo"], Some("\0")),
             ("open|abc", &["/new", "Go"], Some("\0")),
+            ("chat|--id|abc", &["Go"], Some("+abc")),
+            ("chat", &["/open other\nGo"], Some("\0")),
+            ("chat", &["/quit"], None),
             ("open|abc", &[r"/wait\nGo"], Some("abc")),
             ("", &["Go"], Some("last")),
             ("--json|--yolo", &["Go"], Some("last")),

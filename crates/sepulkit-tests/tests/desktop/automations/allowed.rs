@@ -71,19 +71,17 @@ fn on_page(app: &mut Driver, name: &str) -> Option<String> {
     app.is_there(line.clone()).then(|| app.label(line))
 }
 
-/// Runs it from the page. The last run is over a moment after its turn, and there's no such button before that.
-async fn run(app: &mut Driver, name: &str) {
-    let run = button(app, "run", name);
-    app.until_there(run.clone()).await;
-    app.click(run);
+/// Clicks on it once it's painted. That can be a moment after its automation is there, or its last run.
+async fn click(app: &mut Driver, what: &str, name: &str) {
+    let button = button(app, what, name);
+    app.until_there(button.clone()).await;
+    app.click(button);
 }
 
 /// Runs it from the page, and goes to its session once its agent asks there.
 async fn run_until_asked(app: &mut Driver, name: &str) {
-    run(app, name).await;
-    let show = button(app, "show", name);
-    app.until_there(show.clone()).await;
-    app.click(show);
+    click(app, "run", name).await;
+    click(app, "show", name).await;
     app.until_pane("a question", |pane, cx| pane.is_asking(cx))
         .await;
     app.until_dialog(false).await;
@@ -91,7 +89,7 @@ async fn run_until_asked(app: &mut Driver, name: &str) {
 
 /// Runs it from the page, and nothing asks there.
 async fn run_to_its_end(app: &mut Driver, number: usize) {
-    run(app, "Careful").await;
+    click(app, "run", "Careful").await;
     app.until_it("the end of another run", |frame, cx| {
         let runs = find(frame, "Careful", cx).unwrap().runs;
         runs.len() == number && matches!(runs[0].lifecycle, AutomationRunLifecycle::Completed(_))
@@ -111,9 +109,8 @@ async fn choose(app: &mut Driver, place: usize) {
 }
 
 async fn ask_again(app: &mut Driver, name: &str) {
-    let ask = button(app, "ask-again", name);
-    app.click(ask.clone());
-    app.until_gone(ask).await;
+    click(app, "ask-again", name).await;
+    app.until_gone(button(app, "ask-again", name)).await;
     assert_eq!(on_page(app, name), None);
 }
 
@@ -142,7 +139,9 @@ async fn say_it_once(app: &mut Driver) {
     until_focus(app, button(app, "change", "Careful")).await;
     app.picture("asks-again");
     // And the second click of two may hit what has come to the place of the button.
-    app.click_again(button(app, "last", "Careful"));
+    let last = button(app, "last", "Careful");
+    app.until_there(last.clone()).await;
+    app.click_again(last);
     app.wait(MOVE).await;
     run_until_asked(app, "Careful").await;
     app.until_label("trust", "Asks before changes").await;
@@ -191,9 +190,7 @@ async fn ask_only_in_its_runs(app: &mut Driver) {
     assert_eq!(on_page(app, "Here").as_deref(), Some(in_session));
     app.picture("page");
     run_to_its_end(app, 1).await;
-    let last = button(app, "last", "Careful");
-    app.until_there(last.clone()).await;
-    app.click(last);
+    click(app, "last", "Careful").await;
     app.until_pane("its session", |pane, cx| is_called(pane, "Careful", cx))
         .await;
     app.until_dialog(false).await;
@@ -212,10 +209,8 @@ async fn ask_only_in_its_runs(app: &mut Driver) {
     open_page(app).await;
     let in_its_run = "Allow all: nothing asks you in its run.";
     assert_eq!(on_page(app, "Once").as_deref(), Some(in_its_run));
-    app.click(button(app, "run", "Once"));
-    let last = button(app, "last", "Once");
-    app.until_there(last.clone()).await;
-    app.click(last);
+    click(app, "run", "Once").await;
+    click(app, "last", "Once").await;
     app.until_pane("its session", |pane, cx| is_called(pane, "Once", cx))
         .await;
     app.until_dialog(false).await;

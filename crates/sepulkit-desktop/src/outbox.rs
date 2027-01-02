@@ -50,7 +50,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::{
-    folder::Folder,
+    folder::Workplace,
     host,
     link::Link,
     message,
@@ -615,8 +615,8 @@ pub struct Destination {
 
 /// What the user has chosen for a new session.
 pub struct NewSession {
-    pub folder: Folder,
-    /// They trust it, but the host may not know that yet.
+    pub place: Workplace,
+    /// They trust the folder, but the host may not know that yet.
     pub is_trusted: bool,
 }
 
@@ -722,17 +722,28 @@ impl Destination {
             chat,
             ..
         } = self;
-        let NewSession { folder, is_trusted } = start;
-        let uri = folder.uri().ok_or_else(|| {
-            let folder = folder.as_str();
-            NotSent::Refused(format!(
-                "Sepulkit needs the whole path of the folder {folder}."
-            ))
-        })?;
-        if *is_trusted {
-            link.trust_with_prompt(folder).await?;
-        }
-        link.create(session, &uri).await?;
+        let NewSession { place, is_trusted } = start;
+        let uri = match place {
+            Workplace::Chat if !link.has_chats().await? => {
+                let on = self.place.as_ref().map(|place| format!(" on {place}"));
+                let text = host::too_old_for_chats(&on.unwrap_or_default());
+                return Err(NotSent::Refused(text));
+            }
+            Workplace::Chat => None,
+            Workplace::Folder(folder) => {
+                let uri = folder.uri().ok_or_else(|| {
+                    let folder = folder.as_str();
+                    NotSent::Refused(format!(
+                        "Sepulkit needs the whole path of the folder {folder}."
+                    ))
+                })?;
+                if *is_trusted {
+                    link.trust_with_prompt(folder).await?;
+                }
+                Some(uri)
+            }
+        };
+        link.create(session, uri.as_deref()).await?;
         link.subscribe(session, None).await?;
         link.subscribe(chat, Some(self.turns)).await?;
         Ok(())

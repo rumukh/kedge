@@ -926,8 +926,13 @@ impl Owner {
         let (Some(plan), Some(prompt)) = (&it.plan, prompt::of(it, run)) else {
             return;
         };
+        let chats = &self.host.chats;
         let (folder, sent_from) = match (&plan.place, &it.lost) {
-            (Place::New(folder), _) => (folder.clone(), it.sent_from.clone()),
+            (Place::New(folder), _) => {
+                let folder = folder.clone();
+                let folder = folder.unwrap_or_else(|| chats.of_automation(&it.id));
+                (Some(folder), it.sent_from.clone())
+            }
             // That one is gone, so the run has one of its own.
             (Place::Session(_), Some(lost)) => (lost.folder.clone(), lost.sent_from.clone()),
             (Place::Session(_), None) => (None, None),

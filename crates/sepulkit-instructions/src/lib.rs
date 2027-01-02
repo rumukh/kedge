@@ -34,6 +34,11 @@
 //! anyone. Trust covers everything in a folder, but not what's above it. So if the user only trusts
 //! a part of a repository, the instructions of the folders above it stay out.
 //!
+//! # Chats
+//!
+//! A session doesn't have to be about a project. Then the folder is only for what its agent makes, so nothing in there
+//! gets into the text, and the text says what that means.
+//!
 //! # Links
 //!
 //! What a project's file leads to has to be in a folder that the user trusts, too. Only the user's
@@ -147,9 +152,11 @@ pub struct Situation<'a> {
     /// The session's folder. It has to be absolute and without links, so that the folders above it
     /// are the ones that it's really in.
     pub folder: &'a Path,
+    /// The session isn't about a project, and nobody has chosen the folder. A program has made it for this.
+    pub is_chat: bool,
     /// The folder that the user has chosen, in the same form. What's written in its project is as good as
     /// their own words. It's `folder`, unless an agent has chosen that one and has left the project with it.
-    /// `None` if nobody knows it any more.
+    /// `None` if nobody knows it any more, or in a chat.
     ///
     /// Of all other projects, nothing gets into the [`SystemPrompt`], only that this is so. When it was in
     /// there, below a heading that said whose words these are, GPT-6 Luna still ran the script that they wanted,
@@ -306,7 +313,8 @@ pub fn on_the_way_to(
     instructions::on_the_way(user, situation, places, known)
 }
 
-/// The folders that can have something for this session.
+/// The folders that can have something for this session. In a chat, there are none.
+#[derive(Default)]
 struct Project<'a> {
     /// The root of the Git repository that the session's folder is in.
     repository: Option<&'a Path>,
@@ -323,6 +331,9 @@ struct Folder<'a> {
 
 impl<'a> Project<'a> {
     fn new(situation: &Situation<'a>) -> Self {
+        if situation.is_chat {
+            return Self::default();
+        }
         let repository = sepulkit_paths::checkout(situation.folder);
         let root = repository.unwrap_or(situation.folder);
         let above = situation.folder.ancestors();

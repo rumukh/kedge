@@ -20,6 +20,7 @@
 //! | [`USE_MODEL`] | AHP only has a model for each message, so a running agent can't be given another one |
 //! | [`ALLOW_ALL`] | AHP only knows an answer to each single question, not that a session needn't ask any |
 //! | [`MOVE_SESSION`] | AHP has an action for this, but only for agents that can work in several folders at once |
+//! | [`GOES_ALONG`], and [`DeleteSession`] in the parameters of `disposeSession` | Chats have folders that are deleted together with them. The user should know before that what's in there, and the host that they know it |
 //! | [`STOP_BACKGROUND`] and [`READ_BACKGROUND`] | In AHP, a chat says what goes on in the background. But nobody can stop it, or look at it without a terminal |
 //! | [`BUILD_SERVERS`] | Servers of build tools stay after the commands that have started them. AHP doesn't know anything like that |
 //! | [`GIVE_WORK`], and [`NewSession`] in the parameters of `createSession` | An agent can start another one or send it a prompt, and that one can do the same. Nothing says where that ends |
@@ -522,7 +523,7 @@ pub struct AddedFile {
 /// A request with [`MoveSession`]. From then on, the agent works in another folder. Only while it
 /// isn't working. Everyone who follows the session gets AHP's `session/workingDirectoryReplaced`.
 ///
-/// Old sessions often need this, because their folder doesn't exist any more.
+/// Old sessions often need this, because their folder doesn't exist any more. And a chat can become work on a project.
 pub const MOVE_SESSION: &str = "x-sepulkit/moveSession";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -530,7 +531,44 @@ pub const MOVE_SESSION: &str = "x-sepulkit/moveSession";
 pub struct MoveSession {
     /// The session.
     pub channel: Uri,
-    pub folder: Uri,
+    /// Without one, it's a chat from then on, if the host [has them](HostState::has_chats).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<Uri>,
+}
+
+/// A request with [`GoesAlong`], answered with [`Along`]: what would be deleted together with these sessions, if the
+/// user [agrees](DeleteSession) to that. That's what is in their [folders](SessionExtra::chat_folder), if nobody else
+/// needs those. Changes nothing.
+pub const GOES_ALONG: &str = "x-sepulkit/goesAlong";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoesAlong {
+    /// AHP's root channel.
+    pub channel: Uri,
+    pub sessions: Vec<Uri>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Along {
+    /// The folders that have anything in them.
+    pub folders: Vec<Uri>,
+    /// What's in there, the latest first. Only the first ones, if there are many.
+    pub names: Vec<String>,
+    /// How many there are.
+    pub count: usize,
+}
+
+/// Under [`META`] in the parameters of `disposeSession`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteSession {
+    /// The folders that may go together with the session, with everything in them, because the user has heard that.
+    /// Others stay, unless they're empty. So nobody loses anything because of a client that doesn't know chats, or
+    /// because of what has happened since the question.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with_folders: Vec<Uri>,
 }
 
 /// A request with [`StopBackground`], answered with [`Dispatched`] at once. When it has ended,
@@ -785,6 +823,11 @@ pub struct HostState {
     /// the host is from before that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allows_all: Option<bool>,
+    /// If a session has no folder when it's created, this host makes an empty one for it. Then it's a chat, so it
+    /// belongs to no project, and its agent may do everything there without a question. Earlier hosts take the home
+    /// folder of the user instead.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_chats: bool,
     /// How the last change has ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_change: Option<ChangeEnd>,
@@ -1030,6 +1073,15 @@ pub struct SessionExtra {
     /// lists.
     #[serde(default, skip_serializing_if = "is_false")]
     pub folder_missing: bool,
+    /// It belongs to no project, so it has no `project` either. But when it gives one up, only this says so, because in
+    /// AHP's `root/sessionSummaryChanged`, a project can't go.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_chat: bool,
+    /// The folder that the host has made for a chat. It's this one, or the one whose agent has started this, and it
+    /// may have moved to a project since then. The folder can go with the last session that has it, see
+    /// [`GOES_ALONG`], unless an automation works there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_folder: Option<Uri>,
     /// Missing if it's from Sepulkit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import: Option<ImportExtra>,
@@ -1900,6 +1952,7 @@ mod tests {
             choices: None,
             allows_all: Some(true),
             last_change: None,
+            has_chats: true,
         };
 
         let sent = serde_json::to_string(&state.changed()).unwrap();

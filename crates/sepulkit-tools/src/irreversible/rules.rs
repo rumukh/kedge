@@ -770,7 +770,7 @@ const GROUPS: &[Group] = &[
             ),
             (
                 "sepulkit",
-                "new --yes | new -y | prompt --yes | prompt -y | wait --yes | wait -y",
+                "new --yes | new -y | chat --yes | chat -y | prompt --yes | prompt -y | wait --yes | wait -y",
             ),
         ],
     },
@@ -891,7 +891,7 @@ const VALUES: &[(&str, &str)] = &[
         "-C -c --git-dir --work-tree --namespace --exec-path --config-env",
     ),
     ("gh glab", "-R --repo --hostname"),
-    ("sepulkit", "--on"),
+    ("sepulkit", "--on --id -m --model -f --folder --attach"),
     (
         "npm",
         "--prefix -C -w --workspace --registry --tag --userconfig --otp",
@@ -987,7 +987,8 @@ const RSYNC_VALUES: &str = "-e -f -M -T -B --rsh --rsync-path --exclude --includ
      --compress-level --compress-choice --skip-compress --info --debug --iconv --protocol";
 
 /// These take several short options at once, and the last one can have a value: `curl -so file`
-const WITH_LETTERS: &str = "curl curlie wget http https xh rsync scp gsutil make dropdb oras";
+const WITH_LETTERS: &str =
+    "curl curlie wget http https xh rsync scp gsutil make dropdb oras sepulkit";
 
 /// Programs whose arguments say which server they talk to. For all others, the address of one is about
 /// something else: `terraform apply -var origin=http://localhost`
@@ -1228,7 +1229,7 @@ pub fn look_up(
             let to = places.find(|to| is_on_server(to) && !is_harmless())?;
             Some((to, "deletes what's only on the server"))
         }
-        "sepulkit" if words.first().is_none_or(|word| *word == "open") => decision(around.input),
+        "sepulkit" if is_talk(&words) => decision(around.input),
         "format" => {
             let is_drive = |word: &&&str| word.len() == 2 && word.ends_with(':');
             let drive = words.iter().find(is_drive)?;
@@ -1252,11 +1253,15 @@ pub fn is_about_automations(arguments: &[String]) -> bool {
 /// and where the model is from, only the host can say.
 pub fn may_give_work(arguments: &[String], input: &[String]) -> bool {
     match words("sepulkit", arguments).first() {
-        Some(&("new" | "prompt" | "ask" | "model" | "models")) => true,
         // A conversation gets its prompts through the pipe.
         Some(&"open") | None => !input.is_empty(),
-        _ => false,
+        Some(word) => ["new", "chat", "prompt", "ask", "model", "models"].contains(word),
     }
+}
+
+/// Whether this opens a conversation with an agent.
+fn is_talk(words: &[&str]) -> bool {
+    matches!(words, [] | ["open", ..] | ["chat"])
 }
 
 /// Finds what only the user should decide in the lines that a conversation with an agent gets.

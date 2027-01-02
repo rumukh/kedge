@@ -49,10 +49,11 @@ use sepulkit_link::{
     choices::{CHOOSE, Choose},
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{
-        self, AddFile, AllowAll, AskBuildServers, BuildServer, BuildServers, Dispatched, FindCalls,
-        FindFiles, FindPrompts, FindText, FoundFiles, FoundText, GiveWork, ImportSessions,
-        Introduction, MoveSession, NewSession, ReadBackground, ReadImage, Resume, StartSignIn,
-        StopBackground, StopHost, TrustFolder, UseModel, Welcome, ZoneChanged,
+        self, AddFile, AllowAll, AskBuildServers, BuildServer, BuildServers, DeleteSession,
+        Dispatched, FindCalls, FindFiles, FindPrompts, FindText, FoundFiles, FoundText, GiveWork,
+        GoesAlong, ImportSessions, Introduction, MoveSession, NewSession, ReadBackground,
+        ReadImage, Resume, StartSignIn, StopBackground, StopHost, TrustFolder, UseModel, Welcome,
+        ZoneChanged,
     },
     files::STYLE,
     frugal::Frugal,
@@ -771,8 +772,19 @@ impl Client {
                 let params: DisposeSessionParams = rpc::params(params)?;
                 let name = session_name(&params.channel)?;
                 let (id, name) = (names::session_id(name), name.to_owned());
+                let extra: DeleteSession =
+                    extension::from_meta(params.meta.as_ref()).unwrap_or_default();
+                let with_folders = extra.with_folders.iter();
+                let with_folders = with_folders
+                    .filter_map(|uri| sepulkit_link::files::path(uri))
+                    .collect();
                 if let Some(reply) = reply.take() {
-                    self.give(id, Job::Delete { name, reply });
+                    let delete = Job::Delete {
+                        name,
+                        with_folders,
+                        reply,
+                    };
+                    self.give(id, delete);
                 }
             }
             // Clients ask this before they create a session. There's nothing to choose.
@@ -940,10 +952,19 @@ impl Client {
             extension::MOVE_SESSION => {
                 let params: MoveSession = rpc::params(params)?;
                 let session = names::session_id(session_name(&params.channel)?);
-                let folder = folder(&params.folder)?;
+                let folder = params.folder.as_deref().map(folder).transpose()?;
                 if let Some(reply) = reply.take() {
                     self.give(session, Job::MoveTo(folder, reply));
                 }
+            }
+            extension::GOES_ALONG => {
+                let params: GoesAlong = rpc::params(params)?;
+                let sessions = params.sessions.iter();
+                let sessions = sessions.map(|uri| session_name(uri).map(names::session_id));
+                let sessions = sessions.collect::<Result<Vec<_>, _>>()?;
+                answer_later(&self.host, reply, move || {
+                    Ok(host.what_goes_along(&sessions))
+                });
             }
             extension::STOP_BACKGROUND => {
                 let params: StopBackground = rpc::params(params)?;

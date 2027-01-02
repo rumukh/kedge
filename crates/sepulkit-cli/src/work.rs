@@ -186,7 +186,7 @@ pub fn on(link: &Link) -> String {
     name.map(|name| format!(" on {name}")).unwrap_or_default()
 }
 
-fn extra(summary: &SessionSummary) -> SessionExtra {
+pub fn extra(summary: &SessionSummary) -> SessionExtra {
     extension::from_meta(summary.meta.as_ref()).unwrap_or_default()
 }
 
@@ -333,7 +333,10 @@ pub fn describe_row(
         ""
     };
     let folder = summary.working_directories.iter().flatten().next();
-    let folder = folder.map(|uri| link.path(uri));
+    let folder = folder.map(|uri| match is_chat(summary) {
+        true => "chat".into(),
+        false => link.path(uri),
+    });
     let origin = extra.import.as_ref().map(|it| describe_origin(it).into());
     let archived = is_archived(summary).then(|| "archived".into());
     let running = extra.background.iter().filter(|it| it.ended.is_none());
@@ -419,8 +422,33 @@ fn folders_there(link: &Link, folder: &Path) -> Vec<(String, String)> {
     folders.collect()
 }
 
-/// With an ID, this can be repeated and still creates only one session.
-pub async fn create(link: &mut Link, folder: &str, id: Option<&str>) -> Result<Talk> {
+/// Without a folder, a session is a chat. Older hosts would take the user's home folder for it.
+pub fn needs_chats(link: &Link) -> Result<()> {
+    match link.host().has_chats {
+        true => Ok(()),
+        false => Err(format!(
+            "Sepulkit{} is too old for a chat without a folder. Update it first.",
+            on(link)
+        )),
+    }
+}
+
+/// Whether the session is about no project.
+fn is_chat(summary: &SessionSummary) -> bool {
+    summary.project.is_none()
+        && summary
+            .working_directories
+            .iter()
+            .flatten()
+            .next()
+            .is_some()
+}
+
+/// With an ID, this can be repeated and still creates only one session. Without a folder, it's a chat.
+pub async fn create(link: &mut Link, folder: Option<&str>, id: Option<&str>) -> Result<Talk> {
+    if folder.is_none() {
+        needs_chats(link)?;
+    }
     let id = id.map_or_else(|| Uuid::now_v7().to_string(), str::to_owned);
     let talk = Talk::new(&id);
     let from = giver(link, true).await?;
@@ -430,8 +458,9 @@ pub async fn create(link: &mut Link, folder: &str, id: Option<&str>) -> Result<T
     // The same command again is fine, but the agent mustn't work somewhere else than it says.
     let list = link.list().await?.items;
     let known = list.iter().find(|it| it.resource == talk.session);
+    let known = known.filter(|it| folder.is_some() || !is_chat(it));
     let known = known.and_then(|it| it.working_directories.as_ref()?.first());
-    match known.filter(|known| **known != folder) {
+    match known.filter(|known| Some(known.as_str()) != folder) {
         None => Ok(talk),
         Some(other) => {
             let other = link.path(other);
@@ -452,12 +481,22 @@ pub async fn archive(link: &mut Link, talk: &Talk, is_archived: bool) -> Result<
     link.act(&talk.session, action).await.map(drop)
 }
 
-/// Returns the folder without links.
-pub async fn move_to(link: &mut Link, talk: &Talk, folder: &Path) -> Result<String> {
+/// Returns the folder without links. Without one, it's a chat from then on.
+pub async fn move_to(
+    link: &mut Link,
+    talk: &Talk,
+    folder: Option<&Path>,
+) -> Result<Option<String>> {
     // The user may trust the new folder more than the old one.
     only_for_users()?;
-    let folder = self::folder(link, Some(folder)).await?;
-    let path = link.path(&folder);
+    let folder = match folder {
+        Some(folder) => Some(self::folder(link, Some(folder)).await?),
+        None => {
+            needs_chats(link)?;
+            None
+        }
+    };
+    let path = folder.as_ref().map(|folder| link.path(folder));
     let params = MoveSession {
         channel: talk.session.clone(),
         folder,
@@ -465,6 +504,14 @@ pub async fn move_to(link: &mut Link, talk: &Talk, folder: &Path) -> Result<Stri
     link.request::<Value>(extension::MOVE_SESSION, params)
         .await?;
     Ok(path)
+}
+
+/// What to say after that.
+pub fn describe_move(folder: Option<&str>) -> String {
+    match folder {
+        Some(folder) => format!("The agent works in {folder} now."),
+        None => "It's a chat without a project now.".into(),
+    }
 }
 
 /// The other chats of an open session. They can only be read.

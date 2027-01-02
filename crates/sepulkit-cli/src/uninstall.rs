@@ -52,7 +52,8 @@ pub async fn run(wish: Uninstall) -> Result<()> {
         let question = match with_data {
             true => format!(
                 "This ends Sepulkit with all of its agents, and deletes everything of it in {folder}, \
-                 with all sessions and settings. Nobody can bring them back. Go on? [y/N]"
+                 with all sessions, what's in the folders of chats, and all settings. Nobody can bring \
+                 them back. Go on? [y/N]"
             ),
             false => format!(
                 "This ends Sepulkit with all of its agents, and removes it from this computer. Your \

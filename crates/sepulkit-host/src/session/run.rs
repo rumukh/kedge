@@ -274,6 +274,12 @@ impl Actor {
         });
         let like = like.unwrap_or_default();
         if let Some(new) = new {
+            // If this is from a chat that's gone, or if somebody has tidied up, that's no reason to fail.
+            let folder = new.folder.as_deref();
+            let made = folder.map(|folder| self.host.chats.make_again(folder));
+            if let Err(error) = made.transpose() {
+                return vec![News::Trouble(format!("Its folder can't be made: {error}."))];
+            }
             let model = new.model.as_ref();
             let model = model.map(|model| self.host.choose_model(model, None));
             let model = match model.transpose() {

@@ -27,6 +27,7 @@ mod ask;
 mod automations;
 mod branches;
 mod catalogue;
+mod chats;
 mod choices;
 mod connection;
 mod content;

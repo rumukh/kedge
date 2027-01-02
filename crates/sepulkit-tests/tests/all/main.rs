@@ -11,6 +11,7 @@ mod boards;
 mod browser;
 mod chain;
 mod changes;
+mod chats;
 mod choices;
 mod cli;
 mod cli_automations;

@@ -38,6 +38,113 @@ fn is_in_use(error: &io::Error) -> bool {
             || error.kind() == io::ErrorKind::PermissionDenied)
 }
 
+pub fn remove_folder(folder: &Path) -> io::Result<()> {
+    if folder.exists() {
+        retry(|| fs::remove_dir_all(folder))?;
+    }
+    Ok(())
+}
+
+/// Something that can't be deleted now.
+#[derive(Debug)]
+pub struct Obstacle {
+    pub path: PathBuf,
+    pub problem: io::Error,
+}
+
+/// Looks for something in this folder that can't be deleted now, for example because a program has it open. That may
+/// only be for a moment, so this waits a little. If there's nothing, all of it can go. Otherwise, half of it would be
+/// gone before [`remove_folder`] notices that. What's behind a link doesn't count, because it stays.
+pub fn look_for_obstacle(folder: &Path) -> Result<(), Obstacle> {
+    let start = Instant::now();
+    loop {
+        match look_once(folder) {
+            Err(found) if is_in_use(&found.problem) && start.elapsed() < PATIENCE => {
+                thread::sleep(PAUSE);
+            }
+            result => return result,
+        }
+    }
+}
+
+fn look_once(folder: &Path) -> Result<(), Obstacle> {
+    let mut rest = vec![folder.to_owned()];
+    while let Some(path) = rest.pop() {
+        let looked = look_at(&path, folder).and_then(|is_folder| {
+            let before = rest.len();
+            if is_folder {
+                for entry in fs::read_dir(&path)? {
+                    rest.push(entry?.path());
+                }
+            }
+            match rest.len() > before {
+                true => can_take_from(&path),
+                false => Ok(()),
+            }
+        });
+        match looked {
+            // Somebody else has just deleted it.
+            Err(problem) if problem.kind() == io::ErrorKind::NotFound => {}
+            Err(problem) => return Err(Obstacle { path, problem }),
+            Ok(()) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Fails if this can't be deleted now. Returns whether it's a folder.
+#[cfg(windows)]
+fn look_at(path: &Path, _: &Path) -> io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    const DELETE: u32 = 0x0001_0000;
+    const WRITE: u32 = 2;
+    const SHARE_ALL: u32 = 7;
+    const ALSO_FOLDERS: u32 = 0x0200_0000;
+    const LINKS_THEMSELVES: u32 = 0x0020_0000;
+    const IN_USE: i32 = 32;
+    let open = |access| {
+        let mut options = OpenOptions::new();
+        options.access_mode(access).share_mode(SHARE_ALL);
+        options.custom_flags(ALSO_FOLDERS | LINKS_THEMSELVES);
+        options.open(path)
+    };
+    let is_folder = open(DELETE)?.metadata()?.is_dir();
+    // A program that runs can't be deleted either, or a library that's loaded. But Windows only says so to whoever wants
+    // to write into it.
+    match open(WRITE) {
+        Err(problem) if !is_folder && problem.raw_os_error() == Some(IN_USE) => Err(problem),
+        _ => Ok(is_folder),
+    }
+}
+
+/// Fails if nothing in this folder can be deleted. On Windows, that depends on each file.
+#[cfg(windows)]
+fn can_take_from(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// The same. `top` is the folder that all of it is in.
+#[cfg(unix)]
+fn look_at(path: &Path, top: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (found, top) = (fs::symlink_metadata(path)?, fs::symlink_metadata(top)?);
+    // Somebody may have mounted the folder of a server there, and all that would be deleted as well.
+    if found.dev() != top.dev() {
+        return Err(io::Error::other("it's on another disk"));
+    }
+    Ok(found.is_dir())
+}
+
+/// The same. It may be from a container, or from a tool that protects its cache.
+#[cfg(unix)]
+fn can_take_from(folder: &Path) -> io::Result<()> {
+    use rustix::fs::{Access, access};
+
+    Ok(access(folder, Access::WRITE_OK | Access::EXEC_OK)?)
+}
+
 /// Makes sure that new names in a folder survive a power cut. Windows has no such call, and NTFS
 /// takes care of it.
 pub(crate) fn sync_folder(folder: &Path) -> io::Result<()> {
@@ -245,5 +352,82 @@ impl From<rusqlite::types::FromSqlError> for StoreError {
 impl From<io::Error> for StoreError {
     fn from(error: io::Error) -> Self {
         Self::Disk(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_goes_if_something_is_in_the_way() {
+        let root = tempfile::tempdir().unwrap();
+        let (folder, other) = (root.path().join("chat"), root.path().join("other"));
+        for folder in [folder.join("deep/er"), other.clone()] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let file = folder.join("deep/er/report.txt");
+        for file in [file.clone(), other.join("mine.txt")] {
+            fs::write(file, "text").unwrap();
+        }
+        let link = folder.join("link");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            symlink(&other, &link).unwrap();
+            let protect = |folder: &Path, mode: u32| {
+                fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+            };
+            let inner = folder.join("deep/er");
+            protect(&inner, 0o555);
+            // Nothing keeps root from it.
+            if let Err(found) = look_for_obstacle(&folder) {
+                assert_eq!(found.path, inner);
+            }
+            protect(&inner, 0o755);
+            fs::create_dir(inner.join("empty")).unwrap();
+            protect(&inner.join("empty"), 0o555);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::{fs::OpenOptionsExt as _, process::CommandExt as _};
+            let mut make = std::process::Command::new("cmd");
+            make.raw_arg(format!(
+                "/d /c mklink /J \"{}\" \"{}\"",
+                link.display(),
+                other.display()
+            ));
+            assert!(make.output().unwrap().status.success());
+
+            // Others can read it, but nobody can delete it.
+            let open = |path: &Path, share: u32| {
+                let mut options = OpenOptions::new();
+                options.read(true).share_mode(share);
+                options.custom_flags(0x0200_0000).open(path).unwrap()
+            };
+            let held = open(&file, 3);
+            let found = look_for_obstacle(&folder).unwrap_err();
+            assert_eq!(found.path, file);
+            drop(held);
+            let program = folder.join("deep/ping.exe");
+            fs::copy(r"C:\Windows\System32\ping.exe", &program).unwrap();
+            let mut runs = std::process::Command::new(&program);
+            runs.args(["-n", "60", "127.0.0.1"])
+                .creation_flags(0x0800_0000);
+            let mut runs = runs.stdout(std::process::Stdio::null()).spawn().unwrap();
+            let found = look_for_obstacle(&folder).unwrap_err();
+            assert_eq!(found.path, program);
+            runs.kill().unwrap();
+            runs.wait().unwrap();
+            // Whoever only watches what changes in there isn't in the way.
+            let _watched = open(&folder.join("deep"), 7);
+            look_for_obstacle(&folder).unwrap();
+        }
+        look_for_obstacle(&folder).unwrap();
+        assert!(file.exists());
+        remove_folder(&folder).unwrap();
+        assert!(!folder.exists());
+        assert!(other.join("mine.txt").exists(), "only the link goes");
     }
 }

@@ -32,6 +32,7 @@ import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.Button
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -81,9 +82,14 @@ import io.github.rumukh.sepulkit.Section
 import io.github.rumukh.sepulkit.Session
 import io.github.rumukh.sepulkit.SessionKey
 import io.github.rumukh.sepulkit.State
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 
 /** So many sessions are in the list at first, besides those that need the user. */
 private const val STEP = 60
+
+/** What's on the screen for so long has been seen, in milliseconds. */
+private const val SEEN = 300L
 
 /** In [Order.List.full], the sessions that have what the user looks for in their title. */
 private const val TITLES = "titles"
@@ -111,7 +117,24 @@ fun Session.standsFor(): List<SessionKey> {
     return all.map { SessionKey(key.host, it) }
 }
 
-/** The sessions of all devices. Those that need the user come first. */
+private val NEWS = setOf(State.Asks, State.Failed, State.New)
+
+/**
+ * The sessions that need the user, as far as the rows with these [keys] say so. A row speaks for what's below it,
+ * unless that has a row of its own.
+ */
+fun List<Session>.told(keys: Set<Any>): List<SessionKey> {
+    val says = { it: Session -> it.state in NEWS || it.below?.state in NEWS || (it.runs?.new ?: 0) > 0 }
+    val rows = filter { says(it) && rowKey(it) in keys }
+    if (rows.isEmpty()) return emptyList()
+    val own = mapTo(HashSet()) { it.key }
+    return rows.filter { it.state in NEWS }.map { it.key } + rows.flatMap { it.standsFor() }.filter { it !in own }
+}
+
+/**
+ * The sessions of all devices. Those that need the user come first. It says which of those they [see]. If they want
+ * all of them from the top on, it says when it [isAtTop].
+ */
 @Composable
 fun SessionsScreen(
     phone: Phone,
@@ -120,6 +143,11 @@ fun SessionsScreen(
     pair: () -> Unit,
     showSettings: () -> Unit,
     start: () -> Unit,
+    /** Gets a chat that's just been begun here. */
+    begun: (SessionKey, String) -> Unit = { _, _ -> },
+    see: (List<SessionKey>) -> Unit = {},
+    toTop: Boolean = false,
+    isAtTop: () -> Unit = {},
     openMention: (Mention) -> Unit = { open(it.session) },
     search: TextFieldState = rememberTextFieldState(),
     news: @Composable () -> Unit = {},
@@ -161,8 +189,28 @@ fun SessionsScreen(
         snapshotFlow { Order.List(words(), most, isArchive, openRuns, open, hasMentions = true, fullParts()) }
             .collect(phone::order)
     }
+    val begin = beginning(phone, begun)
     // Each of them stays where it was.
     val (usual, archive) = rememberLazyListState() to rememberLazyListState()
+    LaunchedEffect(phone) {
+        snapshotFlow {
+            val rows = (if (isArchive) archive else usual).layoutInfo.visibleItemsInfo
+            phone.sessions?.sessions.orEmpty().told(rows.mapTo(HashSet()) { it.key })
+        }
+            .collectLatest {
+                // With a new list, a row can be somewhere else one frame later.
+                delay(SEEN)
+                see(it)
+            }
+    }
+    LaunchedEffect(toTop) {
+        if (!toTop) return@LaunchedEffect
+        endSelecting()
+        leaveArchive()
+        search.clearText()
+        usual.scrollToItem(0)
+        isAtTop()
+    }
     // Whoever goes through what was found needs the room.
     val keyboard = LocalSoftwareKeyboardController.current
     LaunchedEffect(usual, archive) {
@@ -194,7 +242,8 @@ fun SessionsScreen(
         val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         val isSearching = search.text.isNotBlank()
         Box(Modifier.fillMaxSize().imePadding()) {
-            val space = PaddingValues(bottom = bottom + 96.dp)
+            val forChats = forChats(phone)
+            val space = PaddingValues(bottom = bottom + (if (forChats == null) 96 else 152).dp)
             LazyColumn(Modifier.fillMaxSize(), if (isArchive) archive else usual, space) {
                 item("search") { SearchField(search, "Find a session or what was said") }
                 if (!isArchive) {
@@ -268,13 +317,24 @@ fun SessionsScreen(
             }
             if (!isArchive && !isSearching && !isSelecting && hosts.any { it.canChange }) {
                 OnFloor(Modifier.align(Alignment.BottomEnd).padding(bottom = bottom)) {
-                    FloatingActionButton(
-                        start,
+                    Column(
                         Modifier.padding(end = 16.dp, bottom = 16.dp),
-                        containerColor = look.accent,
-                        contentColor = look.onAccent,
+                        Arrangement.spacedBy(12.dp),
+                        Alignment.CenterHorizontally,
                     ) {
-                        Picture(Icon.Add, "New session", size = 26.dp, color = look.onAccent)
+                        // There's nothing to choose first, so it's only one tap.
+                        if (forChats != null) {
+                            SmallFloatingActionButton(
+                                { begin(Order.WorkIn(forChats.id, "", session = null)) },
+                                containerColor = look.surface,
+                                contentColor = look.accent,
+                            ) {
+                                Picture(Icon.Chats, "New chat", size = 22.dp, color = look.accent)
+                            }
+                        }
+                        FloatingActionButton(start, containerColor = look.accent, contentColor = look.onAccent) {
+                            Picture(Icon.Add, "New session", size = 26.dp, color = look.onAccent)
+                        }
                     }
                 }
             }
@@ -283,10 +343,10 @@ fun SessionsScreen(
     chosen?.let { session ->
         val it = chosen(session, hosts?.find { it.id == session.key.host }, isArchive)
         val close = { chosen = null }
-        val begin = { select(session.standsFor()) }
+        val several = { select(session.standsFor()) }
         when (val runs = session.runs) {
-            null -> SessionMenu(it, phone, leave = {}, begin, close)
-            else -> RunsMenu(it, runs, phone, { toggle(session) }, begin, close)
+            null -> SessionMenu(it, phone, leave = {}, several, close = close)
+            else -> RunsMenu(it, runs, phone, { toggle(session) }, several, close)
         }
     }
     BeforeDialog(phone, endSelecting)

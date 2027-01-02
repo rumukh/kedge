@@ -412,6 +412,10 @@ fn run(
         work.spawn_blocking(remove_left);
         work.spawn_blocking({
             let host = host.clone();
+            move || host.finish_leaves()
+        });
+        work.spawn_blocking({
+            let host = host.clone();
             move || host.notices.complete(&host)
         });
         work.spawn(automations::run(host.clone()));

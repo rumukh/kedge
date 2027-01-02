@@ -369,7 +369,7 @@ impl View {
                 let (marks, source) = (Marks::of(&info), Source::of(&info));
                 let source = source.as_ref();
                 let add = |extra: &mut SessionExtra| host.show_rest(&marks, source, extra);
-                let summary = summary::summary(&info, &marks, source, None, add);
+                let summary = summary::summary(&host.chats, &info, &marks, source, None, add);
                 (summary, marks)
             }
             None => {

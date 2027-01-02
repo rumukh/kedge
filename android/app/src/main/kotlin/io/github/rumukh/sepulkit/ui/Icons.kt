@@ -59,6 +59,10 @@ enum class Icon(private val lines: String, private val isFilled: Boolean = false
     Start("M5.4 3.6v8.8L12.2 8z"),
     Clock("M2.6 8a5.4 5.4 0 1 0 10.8 0a5.4 5.4 0 1 0-10.8 0M8 5v3.2l2.1 1.3"),
     Folder("M2.5 12.5v-9h4L8 5.2h5.5v7.3z"),
+    Chats(
+        "M2.6 9.4V4.2c0-.6.4-1 1-1h6c.6 0 1 .4 1 1v3.4c0 .6-.4 1-1 1H5.4z" +
+            "M12 6.4h.4c.6 0 1 .4 1 1v5.4l-2.6-1.8H7.6c-.5 0-.9-.3-1-.7"
+    ),
     Share("M8 10V2.8M5 5.6l3-3 3 3M4.6 7.5H3.2v5.8h9.6V7.5h-1.4"),
     Photo("M2.5 3.5h11v9h-11zM2.5 10.6l3-2.8 2.6 2.3 2.2-1.9 3.2 2.8M9.6 6.2v.1"),
     Camera("M2.5 5h2.6l1-1.7h3.8l1 1.7h2.6v7.5h-11zM5.8 8.6a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0-4.4 0"),

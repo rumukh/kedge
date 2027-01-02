@@ -17,6 +17,18 @@ use crate::key::HostId;
 #[serde(transparent)]
 pub struct Folder(String);
 
+/// Where a new session works.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Workplace {
+    Folder(Folder),
+    /// It has nothing to do with any of them. The host makes an empty one for it.
+    Chat,
+}
+
+/// What nobody would expect of a folder that they don't see.
+pub const ABOUT_CHATS: &str = "The agent can do the same as anywhere else, but it knows nothing of your projects. What it \
+                               makes is in a folder of its own, and goes together with the chat when you delete it.";
+
 impl Folder {
     pub fn new(path: impl Into<String>) -> Self {
         Self(path.into())

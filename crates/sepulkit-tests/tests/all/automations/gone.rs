@@ -56,7 +56,8 @@ async fn what_has_lost_its_session_goes_on_in_new_ones() {
     assert_eq!(
         place(&client),
         Some(Some(LostSession {
-            folder: Some(folder.clone())
+            folder: Some(folder.clone()),
+            is_chat: false,
         }))
     );
 
@@ -83,7 +84,7 @@ async fn what_has_lost_its_session_goes_on_in_new_ones() {
     };
     update(&client, "daily", name).await.unwrap();
 
-    let elsewhere = goes_on(&client, "daily", |it| set_folder(it, folder.clone()));
+    let elsewhere = goes_on(&client, "daily", |it| set_folder(it, Some(folder.clone())));
     update(&client, "daily", elsewhere).await.unwrap();
     let entry = client.until("the automation", |it| {
         find(it, "daily")
@@ -118,7 +119,8 @@ async fn a_new_command_does_not_need_a_place_yet() {
     client.until("the loss of its session", is_lost).await;
     fs::remove_file(&news).unwrap();
     let folder = files::uri(&rig.project());
-    let place = |client: &Follower| goes_on(client, "daily", |it| set_folder(it, folder.clone()));
+    let place =
+        |client: &Follower| goes_on(client, "daily", |it| set_folder(it, Some(folder.clone())));
     let refused = update(&client, "daily", place(&client)).await.unwrap_err();
     let refused = refused.to_string();
     assert!(refused.contains("looks first doesn't work"), "{refused}");
@@ -183,7 +185,7 @@ async fn a_run_without_its_folder_says_so_like_any_other_failure() {
     fs::create_dir(&folder).unwrap();
     let look = prompt("Look", &[say("Two new issues.")]);
     let mut daily = define(&rig, "Issues", "every day at 9:00", &look);
-    set_folder(&mut daily, files::uri(&folder));
+    set_folder(&mut daily, Some(files::uri(&folder)));
     add(&client, "issues", daily).await.unwrap();
     fs::remove_dir(&folder).unwrap();
     set_clock(&rig, &at("08:59:59"));
@@ -259,7 +261,7 @@ async fn what_could_not_begin_does_so_in_another_folder() {
         "at 9:00",
         &prompt("Anna", &[say("Call Anna.")]),
     );
-    set_folder(&mut once, files::uri(&folder));
+    set_folder(&mut once, Some(files::uri(&folder)));
     add(&client, "anna", once).await.unwrap();
     fs::remove_dir(&folder).unwrap();
     set_clock(&rig, &at("08:59:59"));
@@ -271,7 +273,7 @@ async fn what_could_not_begin_does_so_in_another_folder() {
     );
 
     let here = files::uri(&rig.project());
-    let elsewhere = goes_on(&client, "anna", |it| set_folder(it, here.clone()));
+    let elsewhere = goes_on(&client, "anna", |it| set_folder(it, Some(here.clone())));
     update(&client, "anna", elsewhere).await.unwrap();
     let is_over = |it: &Follower| find(it, "anna").is_none().then_some(());
     client.until("the reminder", is_over).await;

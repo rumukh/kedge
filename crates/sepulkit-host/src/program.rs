@@ -12,7 +12,7 @@ use sepulkit_core::{agent::Limits, blob::Blobs, model::ModelErrorKind};
 use sepulkit_extensions::{KEY_FILES, SECRET_FILES};
 use sepulkit_instructions::UserFolders;
 use sepulkit_link::{
-    place::{CHANGES, DATA, Own, PRICES, PROGRAMS, Place},
+    place::{CHANGES, CHATS, DATA, Own, PRICES, PROGRAMS, Place},
     web::{Found, FoundPage},
 };
 use sepulkit_models::{
@@ -123,10 +123,10 @@ pub fn offers(place: &Place, blobs: &Arc<dyn Blobs>, server: Option<&str>) -> Ve
     .into()
 }
 
-/// Everything in the folder, except the logs and `scratch`, where agents may write.
+/// Everything in the folder, except the logs and where agents may write.
 fn own_files(folder: &Path) -> Vec<PathBuf> {
     let all = PROGRAMS.iter().chain(&DATA);
-    let all = all.filter(|own| !matches!(own, Own::Folder("logs" | "scratch")));
+    let all = all.filter(|own| !matches!(own, Own::Folder("logs" | "scratch" | CHATS)));
     all.flat_map(Own::names)
         .map(|name| folder.join(name))
         .collect()
