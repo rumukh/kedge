@@ -40,8 +40,14 @@ pub async fn turn(client: &mut Follower, talk: &Talk, number: usize) -> String {
 }
 
 /// By now, whatever mustn't happen would have happened. That's longer than the agent and the notices wait.
+///
+/// The host has to answer each time. So if the computer stands still for a while, that's only one of these steps, and
+/// there's still enough time for what a test expects after this.
 pub async fn settle(client: &mut Follower) {
-    sleep(Duration::from_secs(4)).await;
+    for _ in 0..40 {
+        sleep(Duration::from_millis(100)).await;
+        client.list().await;
+    }
     client.until("anything", |_| Some(())).await;
 }
 
@@ -248,6 +254,7 @@ async fn whatever_a_run_has_left_still_belongs_to_it() {
     assert_eq!(running(&client, &talk), 1, "somebody has stopped the build");
     let shown = summary_of(&client, &talk).await;
     assert!(is(&shown, SessionStatus::IsRead) && !is(&shown, SessionStatus::IsArchived));
+    has_result(&client, &talk, Some((RunEnd::Completed, NOTHING))).await;
     let cost = |rig: &Rig| saved(rig, "once").map(|it| it["runs"][0]["cost"].as_u64().unwrap());
     assert_eq!(cost(&rig), Some(3 * REPLY));
 
@@ -258,12 +265,16 @@ async fn whatever_a_run_has_left_still_belongs_to_it() {
         (cost(&rig) == Some(4 * REPLY)).then_some(())
     })
     .await;
+    has_result(&client, &talk, None).await;
     rig.release("again");
     assert_eq!(turn(&mut client, &talk, 3).await, "The build has failed.");
     eventually("the end of all of it", || async {
         saved(&rig, "once").is_none().then_some(())
     })
     .await;
+    // Whoever comes now can only find it in the session.
+    let said = "The build has failed.";
+    has_result(&client, &talk, Some((RunEnd::Completed, said))).await;
     let shown = summary_of(&client, &talk).await;
     assert!(!is(&shown, SessionStatus::IsRead) && !is(&shown, SessionStatus::IsArchived));
 }

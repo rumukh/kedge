@@ -13,7 +13,7 @@ use std::{
         io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle},
     },
     path::Path,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use serde::{Deserialize, Serialize};
@@ -101,7 +101,7 @@ impl Left {
 
     /// How much processor time all of it has used so far.
     pub fn used(&self, _: &Overview) -> Duration {
-        self.jobs.iter().map(Job::used).sum()
+        self.jobs.iter().map(|job| job.effort().time).sum()
     }
 
     fn processes(&self) -> impl Iterator<Item = OwnedHandle> {
@@ -172,6 +172,15 @@ pub fn is_server(process: &OwnedHandle) -> bool {
     what_is(process).is_some()
 }
 
+/// The servers that may be at work for this process.
+pub fn asks(process: &OwnedHandle) -> &'static [&'static str] {
+    let program = path(process).unwrap_or_default();
+    match known::asks(&program) {
+        all if all.is_empty() || is_server(process) => &[],
+        all => all,
+    }
+}
+
 fn what_is(process: &OwnedHandle) -> Option<&'static str> {
     known::server(&path(process)?, || line_of(process))
 }
@@ -180,14 +189,27 @@ fn what_is(process: &OwnedHandle) -> Option<&'static str> {
 /// build something, so for those, it's the one that they work for. When they're done, it's mostly the first one.
 fn call_of(info: &PROCESS_BASIC_INFORMATION) -> Option<String> {
     let process = open(info.UniqueProcessId, READING)?;
-    let variables = variables_of(&process, info)?;
-    let (units, _) = variables.as_chunks();
-    let units: Vec<u16> = units.iter().map(|unit| u16::from_ne_bytes(*unit)).collect();
-    let mut all = units.split(|unit| *unit == 0).map(String::from_utf16_lossy);
-    all.find_map(|variable| {
+    texts_of(&process, info)?.into_iter().find_map(|variable| {
         let (name, call) = variable.split_once('=')?;
         (name == crate::CALL_MARK).then(|| call.to_owned())
     })
+}
+
+/// Its variables, each like `NAME=value`.
+fn texts_of(process: &OwnedHandle, info: &PROCESS_BASIC_INFORMATION) -> Option<Vec<String>> {
+    let variables = variables_of(process, info)?;
+    let (units, _) = variables.as_chunks();
+    let units: Vec<u16> = units.iter().map(|unit| u16::from_ne_bytes(*unit)).collect();
+    let all = units.split(|unit| *unit == 0).map(String::from_utf16_lossy);
+    Some(all.collect())
+}
+
+/// See [`Origin`](super::super::Origin).
+pub fn origin(id: u32) -> Option<(SystemTime, Vec<String>)> {
+    // As long as this is open, nobody else gets its number.
+    let process = open(id as usize, READING)?;
+    let variables = texts_of(&process, &basic_information(&process)?)?;
+    Some((when(created(&process)?), variables))
 }
 
 pub fn end_one(process: &OwnedHandle) {

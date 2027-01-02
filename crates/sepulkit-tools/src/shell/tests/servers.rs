@@ -53,21 +53,22 @@ impl BuildServer {
     }
 
     fn with_program(self) -> Self {
-        let own = env::current_exe().unwrap();
-        #[cfg(windows)]
-        fs::copy(own, &self.program).unwrap();
-        // If we wrote it ourselves, a process that another test starts at this moment would have it open for
-        // writing, too, and until that ends, nobody could run it.
-        #[cfg(unix)]
-        assert!(
-            Command::new("cp")
-                .arg(own)
-                .arg(&self.program)
-                .status()
-                .unwrap()
-                .success()
-        );
+        copy_own_program(&self.program);
         self
+    }
+
+    /// A command that can ask this server, and does nothing itself.
+    fn wait_for_it(&self) -> String {
+        let client = self.hearts.file(on("dotnet.exe", "dotnet"));
+        if !client.exists() {
+            copy_own_program(&client);
+        }
+        let (client, arguments) = (client.display(), ROLE.join(" "));
+        let role = format!("beat {}", self.hearts.file("client").display());
+        match cfg!(windows) {
+            true => format!("$env:SEPULKIT_ROLE = '{role}'; & '{client}' {arguments} | Out-Null"),
+            false => format!("SEPULKIT_ROLE='{role}' '{client}' {arguments} > /dev/null 2>&1"),
+        }
     }
 
     /// A command that starts it. As with a real one, whoever has started it is gone by then.
@@ -144,6 +145,23 @@ impl BuildServer {
         #[cfg(windows)]
         process::settle();
     }
+}
+
+fn copy_own_program(to: &Path) {
+    let own = env::current_exe().unwrap();
+    #[cfg(windows)]
+    fs::copy(own, to).unwrap();
+    // If we wrote it ourselves, a process that another test starts at this moment would have it open for writing,
+    // too, and until that ends, nobody could run it.
+    #[cfg(unix)]
+    assert!(
+        Command::new("cp")
+            .arg(own)
+            .arg(to)
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 /// Whoever sees the file sees all of it.
@@ -224,12 +242,18 @@ pub fn serve(folder: &Path) {
                 let code = check.status().unwrap().code().unwrap();
                 send(folder, "result", &code.to_string());
             }
-            _ => {
-                let end = Instant::now() + Duration::from_millis(500);
-                while Instant::now() < end {}
-            }
+            Some(("compute", seconds)) => compute(seconds.parse().unwrap()),
+            // On a busy computer, a single thread gets so little that this wouldn't count as work.
+            _ => thread::scope(|scope| {
+                (0..4).for_each(|_| drop(scope.spawn(|| compute(0.5))));
+            }),
         }
     }
+}
+
+fn compute(seconds: f64) {
+    let end = Instant::now() + Duration::from_secs_f64(seconds);
+    while Instant::now() < end {}
 }
 
 fn names(ongoing: &Ongoing, session: Option<SessionId>) -> Vec<&'static str> {
@@ -385,14 +409,47 @@ async fn a_command_that_has_to_be_stopped_takes_servers_along() {
         run(&mut session, &shell, &server.start()).await;
         run(&mut session, &shell, &idle.start()).await;
         pause().await;
-        server.tell("compute");
-        let arguments = json!({ "command": SLEEP, "timeout": 3 });
-        let outcome = session.call(&shell, arguments).await;
-        assert_eq!(outcome.details["ended"], "timed_out");
-        server
-            .hearts
-            .assert_all_stop("the command may have waited for it");
-        assert!(idle.is_there());
+        for (command, asks) in [(SLEEP.to_owned(), false), (server.wait_for_it(), true)] {
+            let command = || {
+                server.tell("compute");
+                command.clone()
+            };
+            until_stopped(&shell, &session, command).await;
+            if asks {
+                server
+                    .hearts
+                    .assert_all_stop("the command may have waited for it");
+            }
+            pause().await;
+            assert_eq!(server.is_there(), !asks);
+            assert!(idle.is_there());
+        }
+    }
+}
+
+/// `gradlew` says nothing and does nothing while its daemon builds. But whoever can't ask that daemon may hang all the
+/// same.
+#[tokio::test]
+async fn a_command_is_at_work_as_long_as_its_build_server_is() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let (mut session, other) = (Session::new(), Session::new());
+        let server = BuildServer::new();
+        run(&mut session, &shell, &server.start()).await;
+        pause().await;
+        server.tell("compute 15");
+        let ask = json!({ "command": server.wait_for_it(), "timeout": 8 });
+        let hang = json!({ "command": SLEEP, "timeout": 8 });
+        let (asks, hangs) = tokio::join!(start(&shell, &session, ask), start(&shell, &other, hang));
+        let (call, outcome) = asks;
+        let said = text(&outcome);
+        assert!(said.contains(" (build servers: "), "{said}");
+        assert_eq!(outcome.background, Some(Background::Task), "{said}");
+        let (_, outcome) = hangs;
+        assert_eq!(outcome.details["ended"], "timed_out", "{}", text(&outcome));
+        assert!(server.is_there());
+        shell.ongoing().stop(call);
+        end_of(&shell, call).await;
     }
 }
 

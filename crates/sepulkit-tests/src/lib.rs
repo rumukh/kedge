@@ -49,6 +49,12 @@ pub const FORGET: &str = "SEPULKIT_TEST_FORGET";
 /// The same for something that the agent waits for, until the agent has to look at it.
 pub const SILENCE: &str = "SEPULKIT_TEST_SILENCE";
 
+/// The same for something that goes on after its limit, whatever it does.
+pub const OVERTIME: &str = "SEPULKIT_TEST_OVERTIME";
+
+/// A limit below so many milliseconds is kept, also if the command is still at work.
+pub const SHORT_LIMIT: &str = "SEPULKIT_TEST_SHORT_LIMIT";
+
 /// How many milliseconds a call waits for a server that doesn't say when it's ready.
 pub const FIRST_LOOK: &str = "SEPULKIT_TEST_FIRST_LOOK";
 
@@ -181,9 +187,10 @@ pub fn is_signed_in() -> bool {
 }
 
 /// An account that signs in after a moment, like a user who's quick.
-#[derive(Default)]
 pub struct FakeAccount {
     is_busy: AtomicBool,
+    /// See [`script::asks_github`].
+    log: PathBuf,
 }
 
 /// Like the real one, it can only do one thing at a time.
@@ -205,6 +212,13 @@ impl Drop for Busy<'_> {
 }
 
 impl FakeAccount {
+    pub fn new(log: PathBuf) -> Self {
+        Self {
+            is_busy: AtomicBool::new(false),
+            log,
+        }
+    }
+
     fn own() -> SignedIn {
         SignedIn {
             account: Some("octocat".into()),
@@ -216,6 +230,7 @@ impl FakeAccount {
 #[async_trait]
 impl Account for FakeAccount {
     async fn find(&self) -> Result<Option<SignedIn>, String> {
+        script::asks_github(&self.log, "account");
         if IS_SIGNED_IN.load(Ordering::Relaxed) {
             return Ok(Some(Self::own()));
         }

@@ -132,7 +132,7 @@ impl Checkout {
         };
         // Its settings may have changed since the last time.
         let git = git::reading((self.git)(), &self.top);
-        let mut git = git.ok_or_else(|| failed(&"its repository has strange settings"))?;
+        let (mut git, _held) = git.ok_or_else(|| failed(&"its repository has strange settings"))?;
         let stdin = if input.is_empty() {
             Stdio::null()
         } else {

@@ -24,6 +24,8 @@ actions!(
         PreviousSession,
         LastSession,
         NextUrgent,
+        /// To archive or delete them at once.
+        SelectSessions,
         ToggleList,
         /// Opens the panels, goes there, and closes them again.
         TogglePanels,
@@ -67,6 +69,12 @@ actions!(
         Previous,
         Next,
         Choose,
+        /// The one that the keys are at.
+        SelectThis,
+        /// The next one, too.
+        SelectNext,
+        SelectPrevious,
+        SelectAll,
         MoveUp,
         MoveDown,
         Remove,
@@ -103,6 +111,8 @@ const ROOT: &str = "Root";
 pub const WINDOW: &str = "Sepulkit";
 /// The list of sessions with its search.
 pub const LIST: &str = "SessionList";
+/// The same while the user selects several of them.
+pub const SELECTING: &str = "SelectingSessions";
 /// A chat with its prompt.
 pub const CHAT: &str = "Chat";
 /// Prompts that wait.
@@ -166,6 +176,8 @@ pub const COMMANDS: &[Command] = commands! {
         "Go to the one from before" LastSession ["ctrl-tab"],
         "Go to the next one in the list" NextSession ["ctrl-pagedown"],
         "Go to the previous one in the list" PreviousSession ["ctrl-pageup"],
+        "Select several" ["archive delete many multiple all at once"]
+            SelectSessions [],
         "Show or hide the list" ToggleList ["ctrl-shift-l"],
         "Show or hide the panels" TogglePanels ["f9"],
     ],
@@ -283,6 +295,21 @@ pub const HINTS: &[Hint] = &[
         "Left, Right",
     ),
     hint("Copy what's selected", "In the conversation", "Ctrl+C"),
+    hint(
+        "Select several sessions",
+        "In the list",
+        "Ctrl or Shift and a click",
+    ),
+    hint("Select one, or don't", "While you select", "Space"),
+    hint("Select the next one, too", "While you select", "Shift+Down"),
+    hint("Select all", "While you select", "Ctrl+A"),
+    hint("Have a look at one", "While you select", "Enter"),
+    hint(
+        "Show or hide what's below one",
+        "While you select",
+        "Right, Left",
+    ),
+    hint("Delete them", "While you select", "Delete"),
     hint("Find the next one", "In the search", "Enter"),
     hint("Find the one before", "In the search", "Shift+Enter"),
     hint("Go to another image", "In a large image", "Left, Right"),
@@ -314,7 +341,7 @@ pub fn bind(cx: &mut App) {
         let keys = command.keys.iter();
         cx.bind_keys(keys.map(|keys| (command.bind)(lasting(keys), place)));
     }
-    for list in [LIST, CHOICES, WAITING, START] {
+    for list in [LIST, SELECTING, CHOICES, WAITING, START] {
         cx.bind_keys([
             KeyBinding::new("up", Previous, Some(list)),
             KeyBinding::new("down", Next, Some(list)),
@@ -329,6 +356,16 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("escape", Leave, Some(FIND)),
         KeyBinding::new("escape", Leave, Some(READ_ONLY)),
         KeyBinding::new("escape", Interrupt, Some(CHAT)),
+        KeyBinding::new("space", SelectThis, Some(SELECTING)),
+        KeyBinding::new("enter", Choose, Some(SELECTING)),
+        KeyBinding::new("right", GoRight, Some(SELECTING)),
+        KeyBinding::new("left", GoLeft, Some(SELECTING)),
+        KeyBinding::new("shift-down", SelectNext, Some(SELECTING)),
+        KeyBinding::new("shift-up", SelectPrevious, Some(SELECTING)),
+        KeyBinding::new(lasting("ctrl-a"), SelectAll, Some(SELECTING)),
+        KeyBinding::new("delete", Remove, Some(SELECTING)),
+        // That's what most keyboards for a Mac have instead.
+        KeyBinding::new("backspace", Remove, Some(SELECTING)),
         KeyBinding::new("enter", Choose, Some(CHOICES)),
         KeyBinding::new("enter", Choose, Some(WAITING)),
         KeyBinding::new("alt-up", MoveUp, Some(WAITING)),

@@ -71,9 +71,16 @@ fn on_page(app: &mut Driver, name: &str) -> Option<String> {
     app.is_there(line.clone()).then(|| app.label(line))
 }
 
+/// Runs it from the page. The last run is over a moment after its turn, and there's no such button before that.
+async fn run(app: &mut Driver, name: &str) {
+    let run = button(app, "run", name);
+    app.until_there(run.clone()).await;
+    app.click(run);
+}
+
 /// Runs it from the page, and goes to its session once its agent asks there.
 async fn run_until_asked(app: &mut Driver, name: &str) {
-    app.click(button(app, "run", name));
+    run(app, name).await;
     let show = button(app, "show", name);
     app.until_there(show.clone()).await;
     app.click(show);
@@ -84,7 +91,7 @@ async fn run_until_asked(app: &mut Driver, name: &str) {
 
 /// Runs it from the page, and nothing asks there.
 async fn run_to_its_end(app: &mut Driver, number: usize) {
-    app.click(button(app, "run", "Careful"));
+    run(app, "Careful").await;
     app.until_it("the end of another run", |frame, cx| {
         let runs = find(frame, "Careful", cx).unwrap().runs;
         runs.len() == number && matches!(runs[0].lifecycle, AutomationRunLifecycle::Completed(_))

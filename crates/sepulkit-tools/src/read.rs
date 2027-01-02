@@ -41,6 +41,7 @@ const LARGEST_COUNTED: u64 = 1 << 30;
 
 pub struct Read {
     spec: ToolSpec,
+    earlier: [ToolSpec; 1],
 }
 
 #[derive(Deserialize)]
@@ -53,34 +54,44 @@ struct Arguments {
 
 impl Read {
     pub fn new() -> Self {
-        Self {
-            spec: ToolSpec {
-                name: "read".into(),
-                description: format!(
-                    "Returns the text of a file, shows you an image, or lets you hear a recording, if \
-                     you can. At most {} KB of text come at once, and a note says how to go on.",
-                    LARGEST / 1000
-                ),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Relative to the session's folder, or absolute.",
-                        },
-                        "offset": {
-                            "type": "integer",
-                            "description": "The first line to return. The file starts with line 1.",
-                        },
-                        "limit": {
-                            "type": "integer",
-                            "description": "How many lines to return at most.",
-                        },
+        let spec = ToolSpec {
+            name: "read".into(),
+            description: format!(
+                "Returns the text of a file, shows you an image, or lets you hear a recording, if \
+                 you can. At most {} KB of text come at once, and a note says how to go on.",
+                LARGEST / 1000
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative to the session's folder, or absolute.",
                     },
-                    "required": ["path"],
-                    "additionalProperties": false,
-                }),
-            },
+                    "offset": {
+                        "type": "integer",
+                        "description": "The first line to return. The file starts with line 1.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "How many lines to return at most.",
+                    },
+                },
+                "required": ["path"],
+                "additionalProperties": false,
+            }),
+        };
+        // Until 0.8.
+        let before_recordings = ToolSpec {
+            description:
+                "Returns the text of a file, or shows you an image. At most 50 KB of text \
+                          come at once, and a note says how to go on."
+                    .into(),
+            ..spec.clone()
+        };
+        Self {
+            spec,
+            earlier: [before_recordings],
         }
     }
 }
@@ -89,6 +100,10 @@ impl Read {
 impl Tool for Read {
     fn spec(&self) -> &ToolSpec {
         &self.spec
+    }
+
+    fn earlier(&self) -> &[ToolSpec] {
+        &self.earlier
     }
 
     fn check(&self, arguments_: &Value, place: &Workplace) -> Result<CallCheck, String> {

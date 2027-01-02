@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::{
-    message::{AssistantMessage, Cost, Message},
+    message::{AssistantMessage, Cost, Message, Usage},
     tool::ToolSpec,
 };
 
@@ -179,12 +179,25 @@ impl ModelInfo {
     /// [`new_effort_price`](Self::new_effort_price).
     pub fn cost_of_new_effort(&self, tokens: u64) -> Option<Cost> {
         let price = self.new_effort_price?;
-        let step = self.price_step.filter(|step| tokens > step.tokens);
-        let times = step.map_or(1.0, |step| step.input);
+        Some(price.times(tokens as f64 * self.input_step(tokens)))
+    }
+
+    /// What the cache has saved for this request. Without it, the server would have had to read and keep all of
+    /// that once more.
+    pub fn saved_by_cache(&self, used: &Usage) -> Option<Cost> {
+        let CachePrices { found, forgotten } = self.cache_prices?;
+        let price = forgotten.saturating_sub(found);
+        let saved = price.times(used.cache_read as f64 * self.input_step(used.input));
         Some(Cost {
-            nanos: (tokens as f64 * price.nanos as f64 * times) as u64,
-            ..price
+            is_estimate: true,
+            ..saved
         })
+    }
+
+    /// How many times as much an input token costs in a request with so many of them.
+    fn input_step(&self, tokens: u64) -> f64 {
+        let step = self.price_step.filter(|step| tokens > step.tokens);
+        step.map_or(1.0, |step| step.input)
     }
 }
 

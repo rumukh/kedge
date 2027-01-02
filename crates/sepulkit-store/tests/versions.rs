@@ -22,13 +22,13 @@ use sepulkit_core::{
     agent::{
         Action, CallEnd, CallState, Changed, Decision, Delivery, Event, FailureKind, Input, Item,
         Limits, ModelChoice, NoteReason, Output, Prompt, Record, Setup, Stopped, Stretch,
-        StretchReason, TurnEnd, Work,
+        StretchReason, TimesKept, TurnEnd, Work,
     },
     blob::BlobId,
     id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
     message::{
-        AssistantMessage, AssistantPart, Author, Cost, CostUnit, Message, NativeReply, Part,
-        Picture, StopReason, ToolCall, Usage, UserMessage,
+        AssistantMessage, AssistantPart, Author, Cost, Message, NativeReply, Part, Picture,
+        StopReason, ToolCall, Usage, UserMessage,
     },
     model::{ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
@@ -209,13 +209,20 @@ impl Player {
         native: Option<&str>,
         stop: StopReason,
     ) {
+        let model = self.session.agent().model().model.clone();
+        // That's another company, which takes dollars.
+        let is_elsewhere = model.starts_with("elsewhere/");
+        let api = match is_elsewhere {
+            true => "openai-responses@elsewhere",
+            false => "anthropic-messages",
+        };
         let native = native.map(|body| NativeReply {
-            api: "anthropic-messages".into(),
+            api: api.into(),
             body: Arc::from(RawValue::from_string(body.into()).unwrap()),
         });
         let is_estimate = stop.is_made_way();
         let reply = AssistantMessage {
-            model: self.session.agent().model().model.clone(),
+            model,
             parts,
             native,
             stop,
@@ -225,9 +232,9 @@ impl Player {
                 cache_write: 50,
                 output: 70,
                 cost: Some(Cost {
-                    nanos: 5,
-                    unit: CostUnit::CopilotAiCredit,
+                    in_dollars: if is_elsewhere { 5 } else { 0 },
                     is_estimate,
+                    ..Cost::credits(5)
                 }),
             }),
         };
@@ -493,11 +500,7 @@ fn write_everything(folder: &Path) -> Vec<String> {
         usage: Usage {
             input: 300,
             output: 20,
-            cost: Some(Cost {
-                nanos: 7,
-                unit: CostUnit::CopilotAiCredit,
-                is_estimate: false,
-            }),
+            cost: Some(Cost::credits(7)),
             ..Usage::default()
         },
     });
@@ -528,7 +531,7 @@ fn write_everything(folder: &Path) -> Vec<String> {
         max_input_tokens: 1_000_000,
         // Otherwise, the words that stand for a recording could never change any more.
         accepts_audio: true,
-        ..ModelChoice::unknown("gpt-6-luna")
+        ..ModelChoice::unknown("elsewhere/gpt-6-luna")
     }));
 
     // The user moves the session, and comes back when no server has it in its cache any more. Here,
@@ -724,6 +727,15 @@ fn files_of_earlier_versions_open() {
 
         player.reply(vec![says("Fine.")], None);
         check_everything(folder.path(), &player);
+        drop(player);
+
+        // Many of them have only saved the end of a request that kept the conversation in the cache.
+        let store = Store::open(folder.path(), Duration::from_secs(5)).unwrap();
+        let reader = store.read(SESSION).unwrap();
+        let mut times = TimesKept::default();
+        let log = reader.log(1).unwrap();
+        log.iter().for_each(|entry| times.see(entry));
+        assert_eq!(reader.times_kept().unwrap(), times.all());
     }
     assert!(versions > 0);
 }

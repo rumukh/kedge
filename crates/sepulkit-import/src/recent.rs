@@ -506,6 +506,7 @@ mod tests {
             copy_of: None,
             project: None,
             is_chat: false,
+            started_by: Default::default(),
             is_uncertain: false,
         };
         let task = Task {

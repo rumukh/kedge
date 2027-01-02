@@ -26,7 +26,7 @@ use ahp_types::state::{MessageKind, ResponsePart, ToolCallState, Turn, TurnState
 use sepulkit_link::{
     client::{HostProgram, Options, Target},
     devices::Rights,
-    extension::{self, CallEnding, CallExtra, NoteExtra, UsageExtra},
+    extension::{self, CallEnding, CallExtra, UsageExtra},
     remote::reach::Way,
 };
 use sepulkit_supervisor::{start::host_program, state::Version};
@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 use crate::{
     cli,
     pair::{self, Line, Weather},
-    rig::{Follower, HOST, PATIENCE, Proxy, Rig, Talk, options, output_within},
+    rig::{Follower, HOST, PATIENCE, Proxy, Rig, Talk, options, output_within, with_old_notes},
 };
 
 const SESSIONS: usize = 3;
@@ -474,30 +474,6 @@ impl Witness {
 
 fn talks() -> impl Iterator<Item = Talk> {
     (0..SESSIONS).map(|number| Talk::named(&format!("kills-{number}")))
-}
-
-/// When a turn ends, the host may still be looking at the files. What it finds out takes the place of the note about
-/// that, but clients that were there only see it when they open the session again. So here, `turn` gets those notes back.
-/// There can be several, because a turn can go on after a failure.
-fn with_old_notes(turn: &Turn, seen: &Turn) -> Turn {
-    let mut turn = turn.clone();
-    for (now, seen) in turn.response_parts.iter_mut().zip(&seen.response_parts) {
-        if is_looking(seen) == Some(true) && is_looking(now).is_some() {
-            now.clone_from(seen);
-        }
-    }
-    turn
-}
-
-/// `None` if this isn't about what has changed.
-fn is_looking(part: &ResponsePart) -> Option<bool> {
-    let ResponsePart::SystemNotification(note) = part else {
-        return None;
-    };
-    match extension::from_meta(note.meta.as_ref())? {
-        NoteExtra::Changes(summary) => Some(summary.is_looking),
-        _ => None,
-    }
 }
 
 fn calls_of(parts: &[ResponsePart]) -> impl Iterator<Item = &ToolCallState> {

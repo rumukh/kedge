@@ -1,0 +1,118 @@
+[
+  {
+    "name": "shell",
+    "description": "Runs a command in {shell} and returns its output, including errors, and its exit code. The current folder and environment variables carry over to the next call, nothing else does. When a command ends, everything it has started is stopped. Nobody can answer prompts. The middle of long output is left out, and all of it is in a file.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "timeout": {
+          "type": "integer",
+          "description": "Seconds until the command is stopped. 600 if left out, and no limit with `background`. It doesn't count for a `server`."
+        },
+        "background": {
+          "type": "string",
+          "enum": [
+            "task",
+            "server"
+          ],
+          "description": "The call returns after 5 seconds, and the command goes on. `task` is for something that ends, such as a build, while you do something else: you go on when it has ended, even if your turn is over by then. `server` is for something that should stay. In all other cases, leave this out: waiting for a command costs nothing."
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "read",
+    "description": "Returns the text of a file, or shows you an image. At most 50 KB of text come at once, and a note says how to go on.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Relative to the session's folder, or absolute."
+        },
+        "offset": {
+          "type": "integer",
+          "description": "The first line to return. The file starts with line 1."
+        },
+        "limit": {
+          "type": "integer",
+          "description": "How many lines to return at most."
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "edit",
+    "description": "Replaces text in a file. `old_text` must match exactly one place, including indentation, so give it as much context as that takes. Line ends don't matter.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Relative to the session's folder, or absolute."
+        },
+        "old_text": {
+          "type": "string"
+        },
+        "new_text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "old_text",
+        "new_text"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "write",
+    "description": "Creates a file, or replaces all of its content. Missing folders are created. To change a part of a file, use `edit`.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Relative to the session's folder, or absolute."
+        },
+        "content": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "ext",
+    "description": "Extends Sepulkit, the program that you run in and that the user sees. If they want something new there, such as a panel, a command, a theme or a tool for you, call `sepulkit.guide` and write it. It's live at once, while everything keeps running. This is also how you use the tools that extensions have added. They can come and go at any time. Without `tool`, this lists all of them with their arguments.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "tool": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "string",
+          "description": "A JSON object with the tool's arguments."
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+]

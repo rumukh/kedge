@@ -16,8 +16,8 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 use sepulkit_core::{
     agent::{
-        CallEnded, Changed, Ended, Entry, KnownPrompt, Record, Saved, Status, Stretch, Turn,
-        TurnEnd, TurnHead,
+        CallEnded, Changed, Ended, Entry, Kept, KnownPrompt, Record, Saved, Status, Stretch,
+        TimesKept, Turn, TurnEnd, TurnHead,
     },
     id::{ExecutionId, GrantId, PromptId, SessionId},
     message::{AssistantPart, Cost, CostUnit, Part, Usage},
@@ -736,31 +736,35 @@ pub(crate) fn read_cost(db: &Connection) -> Result<Option<Spent>, StoreError> {
     let spent = db
         .prepare_cached(
             "SELECT ifnull(usage ->> '$.cost.unit', usage ->> '$.kept.cost.unit') AS unit,
-                 total(usage ->> '$.cost.nanos'), total(usage ->> '$.kept.cost.nanos'),
-                 total(usage ->> '$.cost.is_estimate') > 0
+                 total(usage ->> '$.cost.is_estimate') > 0,
+                 total(usage ->> '$.cost.nanos'), total(usage ->> '$.cost.in_dollars'),
+                 total(usage ->> '$.kept.cost.nanos'), total(usage ->> '$.kept.cost.in_dollars')
              FROM turns WHERE unit IS NOT NULL
              GROUP BY unit ORDER BY max(number) DESC LIMIT 1",
         )?
         .query_row([], |row| {
-            let (unit, turns, kept): (String, f64, f64) = (row.get(0)?, row.get(1)?, row.get(2)?);
-            Ok((unit, turns as u64, kept as u64, row.get(3)?))
+            let unit: String = row.get(0)?;
+            let cost = |nanos, in_dollars| {
+                Ok::<_, rusqlite::Error>(Cost {
+                    in_dollars: row.get::<_, f64>(in_dollars)? as u64,
+                    ..Cost::credits(row.get::<_, f64>(nanos)? as u64)
+                })
+            };
+            let turns = Cost {
+                is_estimate: row.get(1)?,
+                ..cost(2, 3)?
+            };
+            Ok((unit, turns, cost(4, 5)?))
         })
         .optional()?;
-    // Only a newer version knows other units.
-    Ok(
-        spent.and_then(|(unit, turns, kept, is_estimate): (_, _, _, bool)| {
-            let unit: CostUnit = serde_json::from_value(unit.into()).ok()?;
-            let cost = |nanos, is_estimate| Cost {
-                nanos,
-                unit,
-                is_estimate,
-            };
-            Some(Spent {
-                all: cost(turns + kept, is_estimate),
-                kept: (kept > 0).then(|| cost(kept, false)),
-            })
-        }),
-    )
+    Ok(spent.and_then(|(unit, turns, kept)| {
+        // Only a newer version knows other units.
+        let unit: CostUnit = serde_json::from_value(unit.into()).ok()?;
+        Some(Spent {
+            all: Cost { unit, ..turns } + kept,
+            kept: (kept.nanos > 0).then_some(kept),
+        })
+    }))
 }
 
 /// What came after turns only to keep the conversation in the server's cache.
@@ -778,6 +782,65 @@ pub(crate) fn read_kept(db: &Connection) -> Result<HashMap<PromptId, Cost>, Stor
         }
     }
     Ok(kept)
+}
+
+/// See [`Reader::times_kept`](crate::Reader::times_kept). A log can be very long, and this is asked after many
+/// replies. So it only reads what's close to each of these times.
+pub(crate) fn read_times_kept(db: &Connection) -> Result<Vec<Kept>, StoreError> {
+    let mut turns = db.prepare_cached(
+        "SELECT usage ->> '$.kept.input' AS tokens,
+             (SELECT first FROM turns AS next WHERE next.number = turns.number + 1)
+         FROM turns WHERE tokens > 0 ORDER BY number",
+    )?;
+    let mut log = db.prepare_cached(
+        "SELECT seq, at, kind, body, NULL FROM log
+         WHERE seq >= ?1 AND kind IN ('refreshed', 'asked', 'replied', 'cut_short', 'request_failed',
+             'stretch_started')
+         ORDER BY seq",
+    )?;
+    let (mut times, mut seen) = (TimesKept::default(), 0);
+    let mut turns = turns.query([])?;
+    while let Some(turn) = turns.next()? {
+        let end = turn.get::<_, Option<i64>>(1)?.unwrap_or(i64::MAX);
+        let Some((first, last)) = find_kept(db, turn.get(0)?, end)? else {
+            continue;
+        };
+        if last <= seen {
+            continue;
+        }
+        let mut rows = log.query([first.max(seen + 1)])?;
+        while let Some(row) = rows.next()? {
+            seen = row.get(0)?;
+            if let Some(entry) = whole_entry(row)? {
+                times.see(&entry);
+            }
+            if seen >= last && !times.is_open() {
+                break;
+            }
+        }
+    }
+    Ok(times.all())
+}
+
+/// The first and the last of the requests that only kept the conversation after a turn. Together, they have as many
+/// tokens as that turn knows of. They're mostly close to this `end`. If the turn has gone on after them, they're
+/// further up.
+fn find_kept(db: &Connection, tokens: i64, end: i64) -> Result<Option<(i64, i64)>, StoreError> {
+    let mut log = db.prepare_cached(
+        "SELECT seq, body ->> '$.refreshed.usage.input' AS input FROM log
+         WHERE seq < ?1 AND turn IS NULL AND kind = 'refreshed' AND input > 0
+         ORDER BY seq DESC",
+    )?;
+    let mut rows = log.query([end])?;
+    let (mut left, mut found) = (tokens, None);
+    while left > 0
+        && let Some(row) = rows.next()?
+    {
+        let seq = row.get(0)?;
+        found.get_or_insert((seq, seq)).0 = seq;
+        left -= row.get::<_, i64>(1)?;
+    }
+    Ok(found)
 }
 
 pub(crate) fn read_heads(

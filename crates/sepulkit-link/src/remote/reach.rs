@@ -487,8 +487,11 @@ mod tests {
     /// As if the host was just being restarted.
     #[tokio::test]
     async fn an_address_where_nobody_listens_is_tried_until_somebody_does() {
-        let (gone, address) = listener().await;
-        drop(gone);
+        // It's taken, so nobody else can listen there in the meantime. But it doesn't listen either until it's told to.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let address = Address::new("127.0.0.1", port);
         let (pair, way) = Pair::new(vec![address.clone()]);
         let me = DeviceKey::load(&way.folder).unwrap();
         let (them, now) = (pair.server.public(), Instant::now());
@@ -496,11 +499,10 @@ mod tests {
         assert_eq!(once.err(), Some(Miss::Closed));
 
         let later = now + Duration::from_secs(600);
-        let there = (address.host.clone(), address.port);
         let trying = async move { knock_until(later, &address, &me, them).await.is_ok() };
         let trying = tokio::spawn(trying);
         sleep(Duration::from_millis(500)).await;
-        pair.listen(TcpListener::bind(there).await.unwrap());
+        pair.listen(socket.listen(8).unwrap());
         assert!(trying.await.unwrap());
     }
 

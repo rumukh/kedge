@@ -116,7 +116,8 @@ pub fn kill_newest(folder: &Path, program: &Path) {
     assert!(kill(number, Some(start), program), "it's gone already");
 }
 
-fn read(folder: &Path) -> Vec<(u32, u64)> {
+/// The numbers of all that were ever started in this folder, and when that was.
+pub fn read(folder: &Path) -> Vec<(u32, u64)> {
     let hosts = fs::read_to_string(folder.join(NUMBERS)).unwrap_or_default();
     let hosts = hosts.lines().filter_map(|line| {
         let (number, start) = line.split_once(' ')?;

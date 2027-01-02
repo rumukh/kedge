@@ -1,6 +1,6 @@
 //! IDs for things that have other IDs in Copilot.
 
-use sepulkit_core::{blob::BlobId, time::Timestamp};
+use sepulkit_core::{blob::BlobId, id::SessionId, time::Timestamp};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -66,6 +66,11 @@ pub(crate) fn session_id(name: &str, copy: u32) -> Uuid {
             uuid::Builder::from_custom_bytes(bytes).into_uuid()
         }
     }
+}
+
+/// The one that it has unless the user has gone on with it in both programs.
+pub(crate) fn first_id(name: &str) -> SessionId {
+    SessionId(session_id(name, 0))
 }
 
 #[cfg(test)]

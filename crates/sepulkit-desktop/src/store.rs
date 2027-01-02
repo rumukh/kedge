@@ -123,6 +123,8 @@ pub struct List {
     pub by: By,
     /// The groups that the user has closed.
     pub closed: Vec<String>,
+    /// The sessions of which the user sees what's below them.
+    pub open: Vec<SessionKey>,
 }
 
 impl Default for List {
@@ -132,6 +134,7 @@ impl Default for List {
             width: 280.0,
             by: By::default(),
             closed: Vec::new(),
+            open: Vec::new(),
         }
     }
 }

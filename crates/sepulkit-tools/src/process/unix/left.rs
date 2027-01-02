@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     super::{
-        AboutCalls, Call, PATIENCE,
+        AboutCalls, Call, Effort, PATIENCE,
         known::{self, Crowd, Member, Server, sort_out},
     },
     GRACE, Guardian, read,
@@ -95,7 +95,8 @@ impl Left {
 
     /// How much processor time all of it has used so far.
     pub fn used(&self, overview: &Overview) -> Duration {
-        self.rest.used(overview)
+        let all = overview.counted_in(self.rest.place);
+        all.iter().map(|it| it.used).sum()
     }
 
     /// Once the guardian is gone, somebody else can have its number.
@@ -140,9 +141,19 @@ impl Left {
     }
 }
 
+/// Where everything is that belongs to a program: on Linux below its guardian, and elsewhere in a group of processes
+/// that has the number of the program.
+pub(super) fn place_of(guardian: pid_t, program: pid_t) -> pid_t {
+    if cfg!(target_os = "linux") {
+        guardian
+    } else {
+        program
+    }
+}
+
 /// Everything that's left of a program.
 pub(super) struct Rest {
-    /// On Linux, it's below the guardian with this number, and elsewhere in the group with this number.
+    /// See [`place_of`].
     place: pid_t,
     /// Those that were asked to end, and when.
     asked: Vec<(Process, Instant)>,
@@ -169,11 +180,7 @@ struct Found {
 impl Rest {
     pub fn new(guardian: pid_t, program: pid_t) -> Self {
         Self {
-            place: if cfg!(target_os = "linux") {
-                guardian
-            } else {
-                program
-            },
+            place: place_of(guardian, program),
             asked: Vec::new(),
         }
     }
@@ -244,30 +251,9 @@ impl Rest {
     }
 
     fn all(&self, overview: &Overview) -> Vec<Found> {
-        let mut all = self.with_ended(overview);
+        let mut all = overview.all_in(self.place);
         all.retain(|it| !it.is_over);
         all
-    }
-
-    #[cfg(target_os = "linux")]
-    fn with_ended(&self, overview: &Overview) -> Vec<Found> {
-        overview.below(self.place)
-    }
-
-    /// With everything that has ended by now.
-    #[cfg(target_os = "linux")]
-    fn used(&self, overview: &Overview) -> Duration {
-        overview.used_below(self.place)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn with_ended(&self, _: &Overview) -> Vec<Found> {
-        apple::group(self.place)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn used(&self, overview: &Overview) -> Duration {
-        self.with_ended(overview).iter().map(|it| it.used).sum()
     }
 }
 
@@ -280,6 +266,15 @@ fn call_of(id: pid_t) -> Option<String> {
         let (name, call) = variable.split_once('=')?;
         (name == crate::CALL_MARK).then(|| call.to_owned())
     })
+}
+
+/// See [`Origin`](super::super::Origin).
+pub fn origin(id: u32) -> Option<(SystemTime, Vec<String>)> {
+    let id = pid_t::try_from(id).ok()?;
+    let found = find(id).filter(|it| !it.is_over)?;
+    let variables = variables_of(id)?;
+    // In the meantime, another one may have got its number.
+    (find(id)?.process == found.process).then_some((found.since, variables))
 }
 
 #[cfg(target_os = "linux")]
@@ -327,9 +322,9 @@ impl Overview {
         Self { all, children }
     }
 
-    fn below(&self, process: pid_t) -> Vec<Found> {
+    fn all_in(&self, guardian: pid_t) -> Vec<Found> {
         let mut found: Vec<Found> = Vec::new();
-        let mut parents = vec![process];
+        let mut parents = vec![guardian];
         while let Some(parent) = parents.pop() {
             for at in self.children.get(&parent).into_iter().flatten() {
                 parents.push(self.all[*at].process.id);
@@ -339,15 +334,13 @@ impl Overview {
         found
     }
 
-    /// How much processor time a process and everything below it have used, also what has ended by now.
-    pub fn used_below(&self, process: pid_t) -> Duration {
-        let own = self.all.iter().find(|it| it.process.id == process);
-        let own = own.map_or(Duration::ZERO, |own| own.used);
-        own + self
-            .below(process)
-            .iter()
-            .map(|it| it.used)
-            .sum::<Duration>()
+    /// The guardian has waited for whatever had nobody else, so that's in its own numbers.
+    fn counted_in(&self, guardian: pid_t) -> Vec<Found> {
+        let own = self.all.iter().find(|it| it.process.id == guardian);
+        self.all_in(guardian)
+            .into_iter()
+            .chain(own.copied())
+            .collect()
     }
 }
 
@@ -360,6 +353,54 @@ impl Overview {
     pub fn now() -> Self {
         Self
     }
+
+    fn all_in(&self, group: pid_t) -> Vec<Found> {
+        apple::group(group)
+    }
+
+    /// If something has ended whose parent was gone by then, nobody knows any more what it has used.
+    fn counted_in(&self, group: pid_t) -> Vec<Found> {
+        self.all_in(group)
+    }
+}
+
+impl Overview {
+    /// How much a program has done with everything that belongs to it, also what has ended by now. For where that is,
+    /// see [`place_of`].
+    pub fn effort_in(&self, place: pid_t) -> Effort {
+        let all = self.counted_in(place);
+        let bytes = all.iter().filter_map(|it| bytes_of(it.process.id));
+        Effort {
+            time: all.iter().map(|it| it.used).sum(),
+            bytes: bytes.fold(0, u64::saturating_add),
+        }
+    }
+
+    /// The servers of build tools that may be at work for something in there.
+    pub fn asks_in(&self, place: pid_t) -> Vec<&'static str> {
+        let all = self.all_in(place).into_iter().map(|it| it.process.id);
+        let asks = all.filter_map(|id| match known::asks(&program_of(id)?) {
+            all if all.is_empty() || what_is(id).is_some() => None,
+            all => Some(all),
+        });
+        let mut all: Vec<_> = asks.flatten().copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+}
+
+/// How much a process has read and written, and those that it has waited for. What it only gets from the network
+/// isn't there, but nearly everybody writes that to a file.
+#[cfg(target_os = "linux")]
+fn bytes_of(id: pid_t) -> Option<u64> {
+    let io = fs::read_to_string(format!("/proc/{id}/io")).ok()?;
+    let of = |name: &str| {
+        let mut lines = io.lines();
+        let bytes = lines.find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok());
+        bytes.unwrap_or(0)
+    };
+    Some(of("rchar:").saturating_add(of("wchar:")))
 }
 
 #[cfg(target_os = "linux")]
@@ -399,7 +440,7 @@ fn since_boot() -> Option<Duration> {
 }
 
 #[cfg(not(target_os = "linux"))]
-use apple::{find, line_of, program_of, variables_of};
+use apple::{bytes_of, find, line_of, program_of, variables_of};
 
 /// The same for macOS. It has no `/proc`, but functions for all of that.
 #[cfg(not(target_os = "linux"))]
@@ -452,21 +493,36 @@ mod apple {
         })
     }
 
+    /// With the children in it that it has waited for.
     fn used_by(id: pid_t) -> Duration {
-        // SAFETY: A plain C struct of numbers.
-        let mut task: libc::proc_taskinfo = unsafe { zeroed() };
-        let size = size_of::<libc::proc_taskinfo>() as c_int;
-        // SAFETY: Pointer and size describe `task`.
-        let length = unsafe {
-            let task = (&raw mut task).cast();
-            libc::proc_pidinfo(id, libc::PROC_PIDTASKINFO, 0, task, size)
-        };
-        if length != size {
+        let Some(usage) = usage_of(id) else {
             return Duration::ZERO;
-        }
+        };
+        let own = usage.ri_user_time + usage.ri_system_time;
+        let of_children = usage.ri_child_user_time + usage.ri_child_system_time;
         let (times, by) = in_nanoseconds();
-        let time = u128::from(task.pti_total_user + task.pti_total_system);
+        let time = u128::from(own + of_children);
         Duration::from_nanos((time * u128::from(times) / u128::from(by)) as u64)
+    }
+
+    /// How much it has read from the disk, and written to files. What its children have done isn't there once they've
+    /// ended, and nothing of the network is. But nearly everybody writes what comes from there to a file.
+    pub fn bytes_of(id: pid_t) -> Option<u64> {
+        let usage = usage_of(id)?;
+        // It takes a while until something gets from the memory to the disk.
+        let written = usage.ri_logical_writes.max(usage.ri_diskio_byteswritten);
+        Some(usage.ri_diskio_bytesread.saturating_add(written))
+    }
+
+    fn usage_of(id: pid_t) -> Option<libc::rusage_info_v4> {
+        // SAFETY: A plain C struct of numbers.
+        let mut usage: libc::rusage_info_v4 = unsafe { zeroed() };
+        // SAFETY: There's a place for what this version of it has.
+        let result = unsafe {
+            let usage = (&raw mut usage).cast();
+            libc::proc_pid_rusage(id, libc::RUSAGE_INFO_V4, usage)
+        };
+        (result == 0).then_some(usage)
     }
 
     /// How long a tick of its clock is. That depends on the processor.

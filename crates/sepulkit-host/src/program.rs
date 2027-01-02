@@ -23,8 +23,8 @@ use sepulkit_supervisor::run::own_folder;
 use sepulkit_tools::Tools;
 
 use crate::{
-    Account, FORGET, KEEP_CONTENT, LINGER, LOOK_AT_CLOCK, PATIENCE, Parts, Programs, SILENCE,
-    Search, SignedIn, User, start,
+    Account, FORGET, KEEP_CONTENT, LINGER, LOOK_AT_CLOCK, OVERTIME, PATIENCE, Parts, Programs,
+    SILENCE, Search, SignedIn, User, start,
 };
 
 pub fn main() -> ExitCode {
@@ -60,6 +60,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         clock: Box::new(jiff::Timestamp::now),
         look_at_clock: LOOK_AT_CLOCK,
         models: Arc::new(models.map_err(|error| error.message)?),
+        sources: Vec::new(),
         account: Arc::new(CopilotAccount(copilot)),
         search: Arc::new(CopilotSearch(search.map_err(|error| error.message)?)),
         first_use: FIRST_USE,
@@ -82,6 +83,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         patience: PATIENCE,
         forget: FORGET,
         silence: SILENCE,
+        overtime: OVERTIME,
         keep_content: KEEP_CONTENT,
     })
 }

@@ -59,8 +59,10 @@ mod shared;
 #[doc(hidden)]
 pub mod show;
 mod sign_in;
+mod sources;
 mod start;
 mod take_back;
+mod tools;
 mod updates;
 mod web;
 mod websocket;
@@ -75,13 +77,18 @@ use sepulkit_tools::{Access, Commands, Ongoing};
 pub use self::{
     program::main,
     sign_in::{Account, SignedIn, User},
+    sources::Source,
     start::{main_with, main_with_check},
     web::Search,
 };
 
 /// What a host works with. Tests use others.
 pub struct Parts {
+    /// Those of GitHub Copilot.
     pub models: Arc<dyn ModelProvider>,
+    /// Where else models come from.
+    pub sources: Vec<Source>,
+    /// The user's account at GitHub.
     pub account: Arc<dyn Account>,
     pub search: Arc<dyn Search>,
     /// What users should know while they wait for the first list of models.
@@ -128,6 +135,8 @@ pub struct Parts {
     /// If the agent waits for a command in the background that has done hardly anything for this long,
     /// it has to look whether that still works, and doesn't wait for it any longer.
     pub silence: Duration,
+    /// The same if it still goes on this long after its limit, whatever it does.
+    pub overtime: Duration,
     /// How long images and the like stay on the disk after the last session that had them.
     pub keep_content: Duration,
 }
@@ -137,6 +146,7 @@ pub const LINGER: Duration = Duration::from_secs(60);
 pub const PATIENCE: Duration = Duration::from_secs(60);
 pub const FORGET: Duration = Duration::from_secs(24 * 3600);
 pub const SILENCE: Duration = Duration::from_secs(15 * 60);
+pub const OVERTIME: Duration = Duration::from_secs(3600);
 pub const KEEP_CONTENT: Duration = Duration::from_secs(24 * 3600);
 pub const LOOK_AT_CLOCK: Duration = Duration::from_secs(5);
 

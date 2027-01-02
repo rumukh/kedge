@@ -9,16 +9,19 @@ use std::{
 };
 
 use sepulkit_core::agent::Limits;
-use sepulkit_host::{Parts, Programs};
+use sepulkit_host::{Parts, Programs, Source};
 use sepulkit_instructions::UserFolders;
 use sepulkit_link::place::Place;
 use sepulkit_supervisor::run::own_folder;
 use sepulkit_tests::{
-    COPILOT, FIRST_LOOK, FORGET, FakeAccount, FakeSearch, Flavour, KEEP_CONTENT, LINGER, PATIENCE,
-    REAL_TOOLS, RETRIES, SILENCE, allocated, hosts, leaks::Leak, needs_a_folder,
-    script::ScriptedModel, tools,
+    COPILOT, FIRST_LOOK, FORGET, FakeAccount, FakeSearch, Flavour, KEEP_CONTENT, LINGER, OVERTIME,
+    PATIENCE, REAL_TOOLS, RETRIES, SHORT_LIMIT, SILENCE, allocated, hosts,
+    leaks::Leak,
+    needs_a_folder,
+    script::{OTHER, OTHER_SOURCE, ScriptedModel},
+    tools,
 };
-use sepulkit_tools::Tools;
+use sepulkit_tools::{Tools, keep_limits_up_to};
 
 fn number(name: &str) -> Option<u32> {
     let number = std::env::var(name).ok()?;
@@ -86,14 +89,24 @@ fn main() -> ExitCode {
     if Flavour::own() == Flavour::TakesNoCommands {
         block_the_way();
     }
+    // It takes over commands long before it has its own tools.
+    duration(SHORT_LIMIT)
+        .into_iter()
+        .for_each(keep_limits_up_to);
     let stay_in_background = hosts::stay_in_background();
     sepulkit_host::main_with_check(check, |place, _| {
         stay_in_background();
         hosts::write_down(&place.folder).map_err(|error| error.to_string())?;
         let flavour = Flavour::own();
         misbehave(flavour);
-        let mut models = ScriptedModel::new(place.folder.join("requests.jsonl"));
+        let log = place.folder.join("requests.jsonl");
+        let mut models = ScriptedModel::new(log.clone());
         models.is_misunderstood = flavour == Flavour::CantTalkToModels;
+        let other = std::env::var_os(OTHER_SOURCE).map(|_| {
+            let mut models = ScriptedModel::new(log.clone());
+            models.is_other = true;
+            Source::new(OTHER.0, OTHER.1, Arc::new(models))
+        });
         let own = own_folder().map_err(|error| error.to_string())?;
         let probe = own.join(format!(
             "sepulkit-test-probe{}",
@@ -136,7 +149,8 @@ fn main() -> ExitCode {
             clock: clock(place.folder.join(sepulkit_tests::CLOCK)),
             look_at_clock: Duration::from_millis(100),
             models: Arc::new(models),
-            account: Arc::new(FakeAccount::default()),
+            sources: other.into_iter().collect(),
+            account: Arc::new(FakeAccount::new(log)),
             search: Arc::new(FakeSearch {
                 waiting: place.folder.join("searching"),
             }),
@@ -175,6 +189,7 @@ fn main() -> ExitCode {
             patience: duration(PATIENCE).unwrap_or(sepulkit_host::PATIENCE),
             forget: duration(FORGET).unwrap_or(sepulkit_host::FORGET),
             silence: duration(SILENCE).unwrap_or(sepulkit_host::SILENCE),
+            overtime: duration(OVERTIME).unwrap_or(sepulkit_host::OVERTIME),
             keep_content: duration(KEEP_CONTENT).unwrap_or(sepulkit_host::KEEP_CONTENT),
         })
     })

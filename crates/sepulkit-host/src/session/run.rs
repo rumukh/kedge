@@ -26,7 +26,7 @@ use sepulkit_core::{
     tool::Background,
 };
 use sepulkit_link::{
-    automations::{Waits, is_nothing},
+    automations::{RunEnd, RunResult, Waits, is_nothing},
     extension::Chain,
 };
 use sepulkit_store::{Reader, Store, StoreError};
@@ -40,6 +40,7 @@ use super::{
     open::Open,
     sent::SentFrom,
     summary::{self, RunOf, Unseen},
+    together,
 };
 use crate::{
     automations::{
@@ -160,20 +161,14 @@ impl Phase {
 
 impl Cost {
     /// What this turn has cost until now, in this session.
-    fn new(session: SessionId, turn: PromptId, usage: &Usage) -> Self {
-        Self {
-            session,
-            turn,
-            cost: usage.cost.map_or(0, |cost| cost.nanos),
-            is_estimate: usage.cost.is_some_and(|cost| cost.is_estimate),
-        }
+    fn of_turn(session: SessionId, turn: PromptId, usage: &Usage) -> Self {
+        Self::new(session, turn, usage.cost.unwrap_or(together::NOTHING))
     }
 
     fn into_news(self, is_late: bool) -> News {
         News::Cost {
             turn: self.turn,
-            cost: self.cost,
-            is_estimate: self.is_estimate,
+            cost: self.price(),
             is_late,
         }
     }
@@ -237,6 +232,10 @@ impl Actor {
                 Err(news) => news,
             },
         };
+        // The last host may have died before it could save that.
+        if let Some(open) = &mut self.open {
+            open.note_result(&news);
+        }
         news.into_iter().for_each(|news| reporter.send(news));
     }
 
@@ -399,7 +398,23 @@ impl Open {
 
     /// Whether an automation has made this session, and the user hasn't done anything with it.
     pub fn is_only_for_run(&self) -> bool {
-        self.marks.run.is_some() && !self.marks.taken
+        self.marks.is_only_for_run()
+    }
+
+    /// What comes of the run that this session was made for stays with it, because its automation may be gone right
+    /// after that. Nobody waits until it's saved. If the host dies at that very moment, clients only know when the run
+    /// was.
+    fn note_result(&mut self, news: &[News]) {
+        let result = news.iter().find_map(|news| match news {
+            News::Ended { how, said, .. } => result_of(how, said),
+            News::TakenBack => result_of(&End::Cancelled, ""),
+            _ => None,
+        });
+        let is_new = result.is_some() && result != self.marks.run_result;
+        if is_new && self.is_only_for_run() {
+            self.marks.run_result = result;
+            self.marks_have_changed();
+        }
     }
 
     /// There's more in here now than the run that it was made for. So nothing of it goes by itself.
@@ -842,7 +857,11 @@ impl Open {
     fn goes_on(&mut self, work: PromptId) {
         let run = self.find_run(work);
         run.told = Some(Phase::Works);
-        let news = match run.is_home {
+        let is_home = run.is_home;
+        if is_home && self.marks.run_result.take().is_some() {
+            self.marks_have_changed();
+        }
+        let news = match is_home {
             true => self.news_of(work, Phase::Works),
             false => vec![News::Leaves(true)],
         };
@@ -892,7 +911,7 @@ impl Open {
         let Some(work) = self.work else { return };
         match event {
             Event::UsageChanged { turn, usage } => {
-                let cost = Cost::new(self.id, *turn, usage);
+                let cost = Cost::of_turn(self.id, *turn, usage);
                 self.tell(work, cost.clone().into_news(false));
                 self.new_cost = Some((work, cost));
             }
@@ -924,6 +943,7 @@ impl Open {
                     true => self.news_of(run.work, phase),
                     false => vec![News::Leaves(phase.goes_on())],
                 };
+                self.note_result(&news);
                 news.into_iter().for_each(|news| self.tell(run.work, news));
             }
             works.contains(&run.work)
@@ -1014,7 +1034,7 @@ pub fn costs_of(
     work: PromptId,
 ) -> Result<Vec<Cost>, StoreError> {
     let turns = turns_of(&store.read(session)?, work)?.into_iter();
-    let costs = turns.map(|head| Cost::new(session, head.id, &head.usage));
+    let costs = turns.map(|head| Cost::of_turn(session, head.id, &head.usage));
     Ok(costs.collect())
 }
 
@@ -1049,6 +1069,20 @@ fn gone() -> News {
     }
 }
 
+/// `None` after an outage. Mostly, the run goes on by itself then, and only the automation knows whether it does.
+fn result_of(how: &End, said: &str) -> Option<RunResult> {
+    let (how, said) = match how {
+        End::Completed => (RunEnd::Completed, said.to_owned()),
+        End::Cancelled => (RunEnd::Cancelled, String::new()),
+        End::Failed { why, message } => match why {
+            Why::Outage => return None,
+            Why::Limit => (RunEnd::AtLimit, String::new()),
+            Why::Other => (RunEnd::Failed, first_line(message)),
+        },
+    };
+    Some(RunResult { how, said })
+}
+
 fn ended_with(end: &TurnEnd, turn: &Turn) -> News {
     let mut parts = turn.response_parts.iter().rev();
     let said = parts.find_map(|part| match part {
@@ -1070,5 +1104,47 @@ fn ended_with(end: &TurnEnd, turn: &Turn) -> News {
             _ => first_line(said),
         },
         how,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sepulkit_core::message::Author;
+
+    use super::{
+        super::{
+            summary::Marks,
+            testing::{Testing, prompt},
+        },
+        *,
+    };
+
+    /// What only runs once is gone when it's over. After that, only its session knows what has come of it.
+    #[test]
+    fn a_session_keeps_the_result_of_the_run_that_it_was_made_for() {
+        let mut testing = Testing::new();
+        testing.open.marks.run = Some(RunOf {
+            automation: "once".into(),
+            id: Uuid::new_v4(),
+        });
+        let first = prompt(Author::Sepulkit, Delivery::Queue);
+        let work = Some(first.id);
+        testing.turn_of(Prompt { work, ..first });
+        assert!(testing.open.save_marks());
+        let Open { host, id, .. } = &testing.open;
+        let saved = host.store.read(*id).unwrap().info().unwrap();
+        let expected = RunResult {
+            how: RunEnd::Completed,
+            said: "Nothing.".into(),
+        };
+        assert_eq!(Marks::of(&saved).result_of_run(), Some(expected.clone()));
+
+        // Something has ended that it had left in the background, so its agent goes on.
+        let next = prompt(Author::Sepulkit, Delivery::Queue);
+        let next = testing.open.pass_on(Input::Prompt(Prompt { work, ..next }));
+        assert!(next.is_ok());
+        assert_eq!(testing.open.marks.result_of_run(), None, "it isn't over");
+        testing.finish();
+        assert_eq!(testing.open.marks.result_of_run(), Some(expected));
     }
 }

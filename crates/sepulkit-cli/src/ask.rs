@@ -72,10 +72,13 @@ fn show(answer: &Answered, json: bool) {
     let cost = extra.map(|extra| extra.cost);
     if json {
         let mut shown = json!(answer);
-        shown["cost"] = json!(cost.as_ref().map(|cost| json!({
-            "amount": cost.nanos as f64 / 1e9,
-            "unit": cost.unit,
-        })));
+        shown["cost"] = json!(cost.as_ref().map(|cost| {
+            let mut shown = json!({ "amount": cost.nanos as f64 / 1e9, "unit": cost.unit });
+            if cost.in_dollars > 0 {
+                shown["dollars"] = json!(cost.in_dollars as f64 / 1e11);
+            }
+            shown
+        }));
         return print_json(&shown);
     }
     line(&answer.text);

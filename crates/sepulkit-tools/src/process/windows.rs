@@ -56,15 +56,18 @@ use super::{
 };
 
 mod create;
-use create::{Order, create};
+pub use create::is_from_store;
 #[cfg(test)]
-pub use create::{is_from_store, stuck};
+pub use create::stuck;
+use create::{Order, create};
 mod job;
 mod programs;
 pub use job::MARK;
 use job::{Family, is_alive};
 mod left;
-pub use left::{Left, LeftParts, Overview, Places};
+pub use left::{Left, LeftParts, Overview, Places, origin};
+mod lock;
+pub use lock::Lock;
 
 /// How often to look for processes that have left the job of a program. Tests do it more often,
 /// because looking at the wrong moment once kept programs from starting.
@@ -110,6 +113,24 @@ enum Start {
 
 impl Running {
     pub fn start(launch: &Launch) -> io::Result<Running> {
+        if launch.lock.is_none() {
+            return Self::start_with(launch, None);
+        }
+        if is_from_store(launch.program) {
+            let problem = "a program from the Store doesn't fit into a lock";
+            return Err(io::Error::new(io::ErrorKind::Unsupported, problem));
+        }
+        let late = lock::late_channels();
+        match Self::start_with(launch, Some(late)) {
+            // Now it's known which ones they get.
+            Err(_) if lock::late_channels() != late => {
+                Self::start_with(launch, Some(lock::late_channels()))
+            }
+            result => result,
+        }
+    }
+
+    fn start_with(launch: &Launch, late: Option<Channels>) -> io::Result<Running> {
         let mut variables = launch.variables.clone();
         let mut family = Family::new(&mut variables)?;
         let input = open(&wide(OsStr::new("NUL")), GENERIC_READ)?;
@@ -123,7 +144,7 @@ impl Running {
             message: their_message.as_raw_handle() as usize,
             notes: their_notes.as_raw_handle() as usize,
         };
-        let arguments = (launch.arguments)(channels);
+        let arguments = (launch.arguments)(late.unwrap_or(channels));
         let (program, mut line) = match launch.is_plain && is_script_of_cmd(launch.program) {
             true => script_line(launch.program, &arguments)?,
             false => (
@@ -154,6 +175,8 @@ impl Running {
             },
             priority,
             keeps_one: !launch.is_plain,
+            lock: launch.lock.cloned(),
+            late: late.filter(|_| !launch.is_plain),
         };
         // It sleeps until it's in the job, so it can't have started anything before. If we're killed in the
         // meantime, whoever has started us ends it, see `sepulkit_contain::sleepers`.
@@ -237,9 +260,10 @@ impl Running {
     ) -> io::Result<Outcome> {
         let Watch {
             limit,
+            goes_on,
             stop,
             output,
-            used,
+            effort,
             interests: _,
             talk,
             stays,
@@ -288,7 +312,7 @@ impl Running {
                 self.family.look_for_strays(true);
                 next_look = Instant::now() + LOOK_INTERVAL;
                 if measure_at <= now {
-                    used(self.family.used());
+                    effort(self.family.effort(), &self.family.asks());
                     measure_at = next_measure(started, now);
                 }
             }
@@ -325,8 +349,20 @@ impl Running {
             let message_at = add(outgoing.and_then(Outgoing::event));
             let output_at = add(self.output.event());
             add(input.map(|input| input.bell.handle()));
-            match wait_for_any(&handles, wait)? {
-                None if is_over => break End::TimedOut,
+            let ready = wait_for_any(&handles, wait)?;
+            // Maybe it has ended just before that, or said so.
+            let has_news = ready.is_some_and(|at| at <= 1 || Some(at) == notes_at);
+            if is_over && !has_news {
+                let runs = matches!(start, Start::At(_));
+                if let Some(goes_on) = goes_on.filter(|_| runs) {
+                    effort(self.family.effort(), &self.family.asks());
+                    if goes_on() {
+                        continue;
+                    }
+                }
+                break End::TimedOut;
+            }
+            match ready {
                 None => {}
                 Some(0) => {
                     let mut code = 0;
@@ -335,7 +371,6 @@ impl Running {
                     break End::Exited(code.cast_signed());
                 }
                 Some(1) => break End::Stopped,
-                at if at == pause_at && is_over => break End::TimedOut,
                 at if at == pause_at => {
                     // The next pause needs another call.
                     stop.pause.silence();
@@ -373,7 +408,6 @@ impl Running {
                     }
                     self.notes.start();
                 }
-                Some(_) if is_over => break End::TimedOut,
                 at if at == message_at => message.iter_mut().for_each(Outgoing::is_through),
                 at if at == output_at => {
                     let length = self.output.take(|bytes| output(Some(bytes)));
@@ -778,14 +812,16 @@ impl<'a> Attributes<'a> {
         // and ours. For other programs this changes nothing. The number is Microsoft's
         // PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE.
         static KEEP_CHILDREN: u32 = 2;
+        /// These two, and maybe a [lock](lock::ATTRIBUTE).
+        const MOST: u32 = 3;
 
         let mut size = 0;
         // SAFETY: Without a list, the call only reports the size it needs.
-        unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut size) };
+        unsafe { InitializeProcThreadAttributeList(null_mut(), MOST, 0, &mut size) };
         let mut list = vec![0usize; size.div_ceil(size_of::<usize>())];
         // SAFETY: The buffer has the requested size and the alignment of a pointer.
         check(unsafe {
-            InitializeProcThreadAttributeList(list.as_mut_ptr().cast(), 2, 0, &mut size)
+            InitializeProcThreadAttributeList(list.as_mut_ptr().cast(), MOST, 0, &mut size)
         })?;
         let mut attributes = Attributes {
             list,

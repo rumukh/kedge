@@ -63,9 +63,9 @@
 //! [task](crate::tool::Background::Task) starts one, a [moment](Limits::gather) later, so that others
 //! can come along. The end of a [server](crate::tool::Background::Server) waits for the next prompt.
 //!
-//! Some tasks never end, because they hang, or because the model has taken a server for one. So the
-//! agent hears once that a task is [silent](Input::BackgroundSilent). From then on, it doesn't wait for
-//! that one any more.
+//! Some tasks never end, because they hang or run in circles, or because the model has taken a server for one. So the
+//! agent hears once that a task is [silent](Input::BackgroundSilent), or that it goes on for much too long. From then
+//! on, it doesn't wait for that one any more.
 //!
 //! After a turn that was stopped or has failed, no end of the same work starts another one. Stopping a
 //! turn doesn't stop what goes on in the background, only [somebody](Stopped) who doesn't want that any
@@ -188,6 +188,7 @@ mod context;
 mod ids;
 mod input;
 mod keep;
+mod kept;
 mod machine;
 mod output;
 mod record;
@@ -206,6 +207,7 @@ pub use self::{
     input::{
         BackgroundEnd, Decision, Delivery, Input, ModelChoice, Prompt, Refusal, Stopped, Taken,
     },
+    kept::{Kept, NextRequest, TimesKept},
     machine::{Agent, MOST_REMINDERS, NoBeginning, Saved, UnderWay},
     output::{Action, DoneCall, Event, Matter, Moment, Output, Step, Work},
     record::{

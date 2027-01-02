@@ -175,10 +175,13 @@ impl Frame {
                                 list.update(cx, |list, cx| list.show_archived(!shows_archived, cx));
                         })
                 };
+                let select = Box::new(commands::SelectSessions);
                 menu.item(group("By project", By::Project))
                     .item(group("By time", By::Time))
                     .separator()
                     .item(archived)
+                    .separator()
+                    .menu("Select several", select)
             })
     }
 

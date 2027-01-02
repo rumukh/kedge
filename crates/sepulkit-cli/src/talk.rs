@@ -4,7 +4,7 @@
 //! without a terminal: then each line of the standard input counts as one that was typed.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::pending,
     io::{self, IsTerminal},
     path::Path,
@@ -37,7 +37,9 @@ use uuid::Uuid;
 use crate::{
     allow_all,
     args::{Allow, PanelAction},
-    automations, calls, changes, choices, editor, extensions, images,
+    automations, calls, changes, choices, editor, extensions,
+    families::{self, Chosen},
+    images,
     link::{IMPORTING, LOOKING, Link, NOT_ALL, Result, Sessions, Talk},
     once::{
         self, DONE, INTERRUPTED, NEEDS_APPROVAL, NO_KEYRING, TOO_SOON, describe_answer, read_answer,
@@ -786,12 +788,14 @@ impl Chatting {
             }
             "sessions" => {
                 let Sessions { items, is_looking } = link.list().await?;
+                let all: HashSet<_> = items.iter().map(|it| it.resource.clone()).collect();
                 let mut list = items;
                 list.retain(|it| !work::is_archived(it));
-                let latest = list.iter().take(LATEST_SESSIONS);
-                let lines = latest.map(|it| work::describe_session(link, it));
-                let mut lines: Vec<String> = lines.collect();
-                if list.len() > lines.len() {
+                let has_more = list.len() > LATEST_SESSIONS;
+                list.truncate(LATEST_SESSIONS);
+                let all = (!is_looking).then_some(&all);
+                let mut lines = families::describe_list(link, list, all);
+                if has_more {
                     lines.push(format!("`{} list` shows all of them.", link.program()));
                 }
                 lines.extend(is_looking.then(|| NOT_ALL.to_owned()));
@@ -843,10 +847,13 @@ impl Chatting {
                 self.describe_folder();
             }
             "delete" => {
-                let lost = automations::delete_session(link, talk).await?;
+                let this = [talk.session.clone()];
+                let chosen = Chosen::find(link, &this, false).await?;
+                let mut notes = automations::delete_session(link, talk).await?;
+                notes.extend(chosen.about_the_rest());
                 let talk = latest(link).await?;
                 self.open(talk).await?;
-                lost.iter().for_each(|it| self.console.note(it));
+                self.note_all(notes.iter().map(String::as_str));
             }
             "trust" | "untrust" => {
                 let folder = link.path(&session_folder(link, talk)?);

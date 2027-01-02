@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
@@ -59,14 +59,18 @@ impl Memory {
         if content == self.content {
             return Ok(());
         }
-        // Replaced in one step, so that a crash leaves the old one or the new one.
-        let new = self.file.with_extension("new");
-        let mut file = File::create(&new)?;
-        file.write_all(&serde_json::to_vec(&content)?)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&new, &self.file)?;
+        replace_file(&self.file, &serde_json::to_vec(&content)?)?;
         self.content = content;
         Ok(())
     }
+}
+
+/// In one step, so that a crash leaves the old one or the new one.
+pub(crate) fn replace_file(path: &Path, content: &[u8]) -> io::Result<()> {
+    let new = path.with_extension("new");
+    let mut file = File::create(&new)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&new, path)
 }

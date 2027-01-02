@@ -20,6 +20,7 @@ use sepulkit_core::{
 use sepulkit_import::{COPILOT, Client, Found, Project, Source};
 use sepulkit_link::{
     attention::Need,
+    automations::RunResult,
     extension::{self, Chain, ImportClient, ImportExtra, SessionExtra, Starter},
     files,
 };
@@ -33,7 +34,7 @@ use super::{
     sent::SentFrom,
     together::Used,
 };
-use crate::{models::PROVIDER, names};
+use crate::{host::Host, models::PROVIDER, names};
 
 /// The title of the chat with the agent of a session. It never changes, because AHP can't tell the
 /// subscribers of a chat about a new title. Clients should show the one of the session.
@@ -66,6 +67,9 @@ pub struct Marks {
     /// it was the user who has gone on with it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub taken: bool,
+    /// What has come of that run, see [`SessionExtra::run_result`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_result: Option<RunResult>,
     /// While a run is going on: whether the user had read everything before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_before_run: Option<bool>,
@@ -171,6 +175,16 @@ impl Marks {
 
     pub fn to_json(&self) -> serde_json::Value {
         json!(self)
+    }
+
+    /// Whether an automation has made it for a run, and nothing else has happened there.
+    pub fn is_only_for_run(&self) -> bool {
+        self.run.is_some() && !self.taken
+    }
+
+    /// What clients may say about that run.
+    pub fn result_of_run(&self) -> Option<RunResult> {
+        self.run_result.clone().filter(|_| self.is_only_for_run())
     }
 
     /// The ID of the automation by whose runs this session goes in what's allowed there.
@@ -305,7 +319,8 @@ pub fn summary(
         started_by: marks.started_by.clone(),
         for_agents: marks.for_agents,
         allows_all: marks.allow_all.map(|said| said.on),
-        only_run: marks.run.is_some() && !marks.taken,
+        only_run: marks.is_only_for_run(),
+        run_result: marks.result_of_run(),
         ..SessionExtra::default()
     };
     add(&mut extra);
@@ -329,6 +344,16 @@ pub fn summary(
         // its state.
         chats: source.is_none().then(chats),
         default_chat: Some(chat),
+    }
+}
+
+/// What clients learn about who has started a session of another program.
+pub fn starter(starter: &sepulkit_import::Starter) -> Starter {
+    let id = || starter.session.to_string();
+    let name = starter.name.clone().unwrap_or_else(id);
+    Starter {
+        session: Some(names::session_uri(&name)),
+        title: starter.title.clone(),
     }
 }
 
@@ -358,25 +383,46 @@ pub fn of_closed(store: &Store, session: SessionId) -> Option<SessionSummary> {
     Some(summary(&info, &marks, source.as_ref(), None, |_| {}))
 }
 
+/// What the store says about it. That's not all, see [`listed_in`].
 pub fn listed(listed: &Listed) -> SessionSummary {
-    listed_with(listed, |_, _| {})
+    listed_with(listed, |_, _, _| {})
 }
 
-/// `add` is for what isn't in the store.
-pub fn listed_with(listed: &Listed, add: impl FnOnce(&Marks, &mut SessionExtra)) -> SessionSummary {
+/// What clients should see of it.
+pub fn listed_in(host: &Host, listed: &Listed) -> SessionSummary {
+    listed_with(listed, |marks, source, extra| {
+        host.show_rest(marks, source, extra)
+    })
+}
+
+fn listed_with(
+    listed: &Listed,
+    add: impl FnOnce(&Marks, Option<&Source>, &mut SessionExtra),
+) -> SessionSummary {
     let info = &listed.info;
     let (marks, source) = (Marks::of(info), Source::of(info));
-    let add = |extra: &mut SessionExtra| add(&marks, extra);
+    let add = |extra: &mut SessionExtra| add(&marks, source.as_ref(), extra);
     let mut summary = summary(info, &marks, source.as_ref(), None, add);
     if let Some(problem) = &listed.damaged {
+        let known: SessionExtra = extension::from_meta(summary.meta.as_ref()).unwrap_or_default();
         summary.status = SessionStatus::Error.bits();
         summary.meta = extension::to_meta(&SessionExtra {
             damaged: Some(problem.clone()),
-            import: source.map(|source| import(info, &source)),
+            import: known.import,
+            started_by: known.started_by,
             ..SessionExtra::default()
         });
     }
     summary
+}
+
+impl Host {
+    /// Adds to what clients see of a session what isn't in the store, because it can change without it.
+    pub fn show_rest(&self, marks: &Marks, source: Option<&Source>, extra: &mut SessionExtra) {
+        self.show_allow_all_in(marks, extra);
+        let started_by = source.and_then(|source| self.imports.starter(source));
+        extra.started_by = extra.started_by.take().or(started_by);
+    }
 }
 
 /// A session of another program that isn't in the store yet. `problem` says why the import didn't
@@ -412,6 +458,7 @@ pub fn found(found: &Found, problem: Option<String>) -> SessionSummary {
                 is_coming: true,
                 problem,
             }),
+            started_by: found.started_by.as_ref().map(starter),
             ..SessionExtra::default()
         }),
         chats: None,

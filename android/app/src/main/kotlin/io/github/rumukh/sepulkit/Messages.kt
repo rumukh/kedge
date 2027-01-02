@@ -79,6 +79,19 @@ sealed interface Order {
     @SerialName("readAll")
     data class ReadAll(val host: String, val sessions: kotlin.collections.List<String>) : Order
 
+    /**
+     * The user wants this to happen to these sessions. If it's only one, it's also about everything below it.
+     * [Show.Before] is the answer.
+     */
+    @Serializable
+    @SerialName("ask")
+    data class Ask(val fate: Fate, val sessions: kotlin.collections.List<SessionKey>) : Order
+
+    /** They know what it means, and it happens now. */
+    @Serializable
+    @SerialName("decide")
+    data class Decide(val fate: Fate, val sessions: kotlin.collections.List<SessionKey>) : Order
+
     /** If the user has only heard that this [isUnsent], nothing else goes. */
     @Serializable
     @SerialName("delete")
@@ -86,7 +99,8 @@ sealed interface Order {
 
     /**
      * With [isArchive], it's what the user has put away, instead of everything else. [openRuns] are the keys
-     * of the [Runs] of which they want to see each one.
+     * of the [Runs] of which they want to see each one, and [open] the sessions of which they want to see what's
+     * below them.
      */
     @Serializable
     @SerialName("list")
@@ -95,6 +109,7 @@ sealed interface Order {
         val most: Int,
         val isArchive: Boolean,
         val openRuns: kotlin.collections.List<String>,
+        val open: kotlin.collections.List<SessionKey>,
     ) : Order
 
     @Serializable
@@ -336,6 +351,10 @@ sealed interface Show {
     data class Pairing(val state: io.github.rumukh.sepulkit.Pairing) : Show
 
     @Serializable @SerialName("list") data class List(val list: Sessions) : Show
+
+    @Serializable
+    @SerialName("before")
+    data class Before(val before: io.github.rumukh.sepulkit.Before) : Show
 
     @Serializable
     @SerialName("models")
@@ -592,6 +611,41 @@ sealed interface Pairing {
     @Serializable @SerialName("failed") data class Failed(val problem: String) : Pairing
 }
 
+/** What should happen to sessions. */
+@Serializable
+enum class Fate {
+    @SerialName("delete") Delete,
+    @SerialName("archive") Archive,
+    @SerialName("takeBack") TakeBack,
+}
+
+/** What the user should know before something happens to sessions. */
+@Serializable
+data class Before(
+    val fate: Fate,
+    /** If the user has chosen only one, that's the first, and the others are below it. */
+    val sessions: List<SessionKey>,
+    val title: String,
+    val text: String,
+    val all: List<One> = emptyList(),
+    /** What the button says for all of them. */
+    val yes: String,
+    /** They can also choose only the first one. */
+    val canSpare: Boolean = false,
+    /** Nobody has to ask this, because they can take all of it back. */
+    val isHarmless: Boolean = false,
+) {
+    @Serializable
+    data class One(
+        val state: State,
+        val title: String,
+        /** How many of the others are above it. */
+        val level: Int = 0,
+        /** What still goes on there. */
+        val note: String? = null,
+    )
+}
+
 /** The list of sessions. */
 @Serializable
 data class Sessions(
@@ -605,6 +659,13 @@ data class Sessions(
 data class Session(
     val key: SessionKey,
     val title: String,
+    /** What the row says instead, because the titles next to it begin with the same words. */
+    val short: String? = null,
+    /** What the session is called whose agent has started this one, unless a row above says it. */
+    val from: String? = null,
+    /** How many rows it's below: the one of the session whose agent has started it, and so on. */
+    val level: Int = 0,
+    val below: Below? = null,
     val section: Section,
     val state: State,
     val project: String?,
@@ -628,7 +689,21 @@ data class Session(
     val inRuns: InRuns? = null,
 )
 
-/** Several runs of an automation. Their row looks like the one that the user needs most, and leads there. */
+/** What a session's agent has started, what their agents have started, and so on. */
+@Serializable
+data class Below(
+    /** From top to bottom. */
+    val all: List<String>,
+    /** The one of those without a row that the user needs most, if they need any. */
+    val state: State? = null,
+    /** Their rows come next. */
+    val isOpen: Boolean = false,
+)
+
+/**
+ * Several runs of an automation. Their row looks like the one that the user needs most, and leads there. What
+ * agents have started whose own sessions are gone shares a row in the same way.
+ */
 @Serializable
 data class Runs(
     val key: String,
@@ -639,6 +714,10 @@ data class Runs(
     /** In how many of them something still goes on in the background. Those don't go into the archive. */
     val goingOn: Int,
     val isOpen: Boolean,
+    /** They aren't runs, but left over from deleted sessions. */
+    val areLeftOver: Boolean = false,
+    /** What's below them. */
+    val below: List<String> = emptyList(),
 )
 
 /** What the row of a single run says, as the one above has the name of the automation. */
@@ -690,6 +769,8 @@ data class About(
     val scope: Scope = Scope.Session,
     val isNew: Boolean = false,
     val isArchived: Boolean = false,
+    /** Its agent has started others. */
+    val hasBelow: Boolean = false,
     val model: String? = null,
     val choice: Choice? = null,
     val price: String? = null,
