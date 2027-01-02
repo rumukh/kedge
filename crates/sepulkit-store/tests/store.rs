@@ -821,19 +821,28 @@ fn a_session_can_move_to_another_folder() {
     let store = open(folder.path());
     let mut session = create(&store, 1);
     let move_to = |session: &mut Session, folder: &str| {
-        let moved = session.move_to(NOW, folder.into(), setup()).unwrap();
-        moved.answer
+        let extra = BTreeMap::from([("moved to".to_owned(), json!(folder))]);
+        let moved = session.move_to(NOW, folder.into(), setup(), extra);
+        moved.unwrap().answer
+    };
+    let moved_to = || {
+        let saved = store.read(session_id(1)).unwrap().info().unwrap();
+        assert_eq!(saved.extra["moved to"], json!(saved.folder));
+        saved.folder
     };
     // Also before the first prompt, when there's nothing to save but the folder.
     assert_eq!(move_to(&mut session, "/new"), Ok(Taken::Done));
+    assert_eq!(moved_to(), Path::new("/new"));
     assert_eq!(store.list().unwrap()[0].info.folder, Path::new("/new"));
 
     let output = session.handle(NOW, prompt(1, "go")).unwrap();
     assert_eq!(move_to(&mut session, "/other"), Err(Refusal::Busy));
     assert_eq!(session.info().folder, Path::new("/new"));
+    assert_eq!(moved_to(), Path::new("/new"));
     let (request, _) = the_request(&output);
     answer(&mut session, request, say("Done."));
     assert_eq!(move_to(&mut session, "/other"), Ok(Taken::Done));
+    assert_eq!(moved_to(), Path::new("/other"));
     assert_eq!(store.list().unwrap()[0].info.folder, Path::new("/other"));
     assert!(store.unfinished().unwrap().is_empty());
     drop(session);
@@ -863,7 +872,8 @@ fn only_going_on_with_a_turn_takes_its_end_back() {
     let failed = Input::ReplyFailed { request, error };
     session.handle(NOW, failed).unwrap();
     // A fresh stretch starts, although no turn is running.
-    session.move_to(NOW, "/other".into(), setup()).unwrap();
+    let moved = session.move_to(NOW, "/other".into(), setup(), BTreeMap::new());
+    assert_eq!(moved.unwrap().answer, Ok(Taken::Done));
     assert!(matches!(ended(), Some(TurnEnd::Failed(_))));
     let turn = prompt_id(1);
     session.handle(NOW, Input::Resume { turn }).unwrap();

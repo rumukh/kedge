@@ -242,6 +242,7 @@ impl SessionFile {
             set_now(db, info, unfinished)?;
             if has_moved {
                 set(db, "folder", &info.folder)?;
+                set_extra(db, info)?;
             }
             Ok(())
         })?;
@@ -569,10 +570,15 @@ fn set_info(db: &Connection, info: &SessionInfo, unfinished: bool) -> Result<(),
     set(db, "created", &info.created)?;
     set(db, "folder", &info.folder)?;
     set(db, "title", &info.title)?;
+    set_extra(db, info)?;
+    set_now(db, info, unfinished)
+}
+
+fn set_extra(db: &Connection, info: &SessionInfo) -> Result<(), StoreError> {
     for (key, value) in &info.extra {
         set(db, &format!("{EXTRA}{key}"), value)?;
     }
-    set_now(db, info, unfinished)
+    Ok(())
 }
 
 fn set_now(db: &Connection, info: &SessionInfo, unfinished: bool) -> Result<(), StoreError> {
