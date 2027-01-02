@@ -29,7 +29,8 @@ pub trait Tool: Send + Sync {
     fn spec(&self) -> &ToolSpec;
 
     /// How earlier versions have described it, as far as all of that still holds. A session that has started with one
-    /// of these keeps it. With another description, it would have to start a fresh stretch.
+    /// of these keeps it. With another description, it would have to start a fresh stretch. A test in `sepulkit-host`
+    /// knows what each release has said, and fails if something of it is missing here.
     fn earlier(&self) -> &[ToolSpec] {
         &[]
     }

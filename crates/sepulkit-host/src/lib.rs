@@ -61,6 +61,7 @@ pub mod show;
 mod sign_in;
 mod start;
 mod take_back;
+mod tools;
 mod updates;
 mod web;
 mod websocket;
