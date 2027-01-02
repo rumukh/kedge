@@ -4,10 +4,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -308,6 +305,8 @@ fn nothing_comes_back_through_a_link() {
 #[cfg(windows)]
 #[test]
 fn nobody_leads_a_file_elsewhere_at_the_last_moment() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let world = World::new();
     for number in 0..300 {
         world.write(&format!("shop/a/{number}.txt"), "made up");

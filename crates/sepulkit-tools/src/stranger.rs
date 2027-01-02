@@ -456,9 +456,12 @@ pub fn clean(all: &Path, now: SystemTime, is_used: impl Fn(&Path) -> bool) {
     let is_old = |time: io::Result<SystemTime>| {
         time.is_ok_and(|time| now.duration_since(time).is_ok_and(|age| age > KEEP))
     };
+    // The user can have moved Sepulkit's folder somewhere else, and left a link there.
+    let real = paths::real(all).unwrap_or_else(|_| all.to_owned());
     for entry in fs::read_dir(all).into_iter().flatten().flatten() {
         // It may also be the mark of one.
-        let folder = entry.path().with_extension("");
+        let name = Path::new(&entry.file_name()).with_extension("");
+        let folder = all.join(&name);
         let mark = mark_of(&folder);
         let about = fs::metadata(&mark).or_else(|_| entry.metadata());
         if is_old(about.and_then(|about| about.modified())) && !is_used(&folder) {
@@ -470,7 +473,7 @@ pub fn clean(all: &Path, now: SystemTime, is_used: impl Fn(&Path) -> bool) {
             continue;
         }
         // Windows gives each lock a folder of its own in there, and some programs keep something in it.
-        let locks = folder.join(r"home\AppData\Local\Packages");
+        let locks = real.join(name).join(r"home\AppData\Local\Packages");
         // A stranger could have turned it into a link to the user's files.
         let Ok(_held) = paths::held::hold(&locks) else {
             continue;

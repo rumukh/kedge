@@ -70,6 +70,8 @@ impl Session {
         self.place.folder = folder.into();
     }
 
+    /// For what's locked in where the user doesn't. Only Windows has that.
+    #[cfg(windows)]
     pub fn trust(&mut self, is_trusted: bool) {
         self.place.trusted = is_trusted;
     }
@@ -133,6 +135,7 @@ impl Session {
     }
 
     /// The same with a user who agrees to everything. Also returns what they were asked.
+    #[cfg(windows)]
     pub async fn ask(
         &mut self,
         tool: &dyn Tool,

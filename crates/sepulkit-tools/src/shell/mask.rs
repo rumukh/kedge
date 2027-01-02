@@ -45,9 +45,13 @@ fn everything() -> Vec<(String, String)> {
 /// Tests never look at the real ones.
 #[cfg(test)]
 fn everything() -> Vec<(String, String)> {
+    let path = match cfg!(windows) {
+        true => r"C:\made up\bin;%USERPROFILE%\bin",
+        false => "/made up/bin;%HOME%/bin",
+    };
     let all = [
         ("MADE_UP_KEY", "made-up-0123456789"),
-        ("Path", r"C:\made up\bin;%USERPROFILE%\bin"),
+        ("Path", path),
         ("MODE", "development"),
     ];
     all.map(|(name, value)| (name.into(), value.into())).into()

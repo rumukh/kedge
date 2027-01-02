@@ -278,7 +278,9 @@ fn nothing_is_written_through_a_link() {
 #[test]
 fn caches_go_when_nobody_needs_them() {
     let folder = tempfile::tempdir().unwrap();
-    let all = folder.path();
+    let [real, all, other] = ["real", "all", "other"].map(|it| folder.path().join(it));
+    fs::create_dir(&real).unwrap();
+    crate::testing::link_folder(&real, &all);
     let day = Duration::from_secs(24 * 60 * 60);
     let now = SystemTime::now();
     for (name, days) in [("new", 1), ("old", 15), ("used", 15)] {
@@ -289,28 +291,27 @@ fn caches_go_when_nobody_needs_them() {
     }
     fs::create_dir(all.join("half")).unwrap();
     let left = || {
-        let entries = fs::read_dir(all).unwrap();
+        let entries = fs::read_dir(&all).unwrap();
         let mut names: Vec<_> = entries.map(|it| it.unwrap().file_name()).collect();
         names.sort();
         names
     };
     // That's what Windows makes for each lock of a project.
-    let other = tempfile::tempdir().unwrap();
     let local = |name: &str| all.join(name).join(r"home\AppData\Local");
     let (locks, link) = (local("used").join("Packages"), local("new"));
-    for folder in [&locks.join("1"), &link, &other.path().join("2")] {
+    for folder in [&locks.join("1"), &link, &other.join("2")] {
         fs::create_dir_all(folder).unwrap();
     }
-    crate::testing::link_folder(other.path(), &link.join("Packages"));
-    clean(all, now, |it| it.ends_with("used"));
+    crate::testing::link_folder(&other, &link.join("Packages"));
+    clean(&all, now, |it| *it == all.join("used"));
     assert_eq!(left(), ["half", "new", "new.txt", "used", "used.txt"]);
     assert!(locks.join("1").exists());
-    clean(all, now + day * 15, |it| !it.ends_with("half"));
+    clean(&all, now + day * 15, |it| *it != all.join("half"));
     assert_eq!(left(), ["new", "new.txt", "used", "used.txt"]);
     assert!(!locks.join("1").exists());
-    clean(all, now + day * 15, |_| false);
+    clean(&all, now + day * 15, |_| false);
     assert_eq!(left(), [""; 0]);
-    assert!(other.path().join("2").exists(), "it was behind a link");
+    assert!(other.join("2").exists(), "it was behind a link");
 }
 
 #[test]
