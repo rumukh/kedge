@@ -149,6 +149,15 @@ async fn run(arguments: Arguments) -> Result<u8> {
             return web::run(on, &what, all, json).await.map(|()| once::DONE);
         }
         Some(Command::Browser { what }) => return browser::run(on, &what, json).await,
+        Some(Command::Find {
+            words,
+            limit,
+            everywhere: true,
+            within: _,
+        }) => {
+            let found = find::everywhere(&words.join(" "), limit, json).await;
+            return found.map(|()| once::DONE);
+        }
         Some(Command::Ask {
             model,
             attach,

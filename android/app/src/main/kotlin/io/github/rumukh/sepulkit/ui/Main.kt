@@ -135,6 +135,7 @@ fun Main(
                             SessionsScreen(
                                 phone,
                                 open = { from.to(Screen.Conversation(it)) },
+                                openMention = { from.to(Screen.Conversation(it.session, chat = it.spot.chat)) },
                                 showDevices = showDevices,
                                 pair = { from.to(Screen.Pair) },
                                 showSettings = showSettings,
@@ -157,6 +158,8 @@ fun Main(
                                 chooseFolder = { from.to(Screen.Folder(place.session)) },
                                 showPanel = { from.to(Screen.Panel(it)) },
                                 giveAway = { from.to(Screen.Share(it)) },
+                                chat = place.chat,
+                                showMain = { from.to(Screen.Conversation(place.session)) },
                             )
                         }
                         // What's shared can be long, and Android doesn't save much of it.

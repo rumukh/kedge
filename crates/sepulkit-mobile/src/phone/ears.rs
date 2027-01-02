@@ -406,12 +406,13 @@ impl Core {
         self.ring_all();
     }
 
-    /// The conversation that somebody looks at, if it's as new as its host.
+    /// The conversation that somebody looks at, if it's as new as its host. What a sub-agent has done doesn't say
+    /// what's new in it.
     fn looks_at(&self) -> Option<SessionKey> {
         let looks = self.is_attentive(Instant::now());
         let key = self.at.as_ref().filter(|_| looks)?;
         let mut talks = self.talks.iter();
-        let talk = talks.find(|talk| talk.key == *key && talk.is_open)?;
+        let talk = talks.find(|talk| talk.key == *key && talk.is_open && talk.is_main())?;
         let host = self.host(&key.host).filter(|host| host.is_connected())?;
         let is_there = talk.trouble.is_some() || host.chat(&key.chat()).is_some();
         is_there.then(|| key.clone())

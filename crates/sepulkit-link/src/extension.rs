@@ -52,6 +52,7 @@ use ahp_types::{
     common::Uri,
     state::{ContentRef, ModelSelection},
 };
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -309,6 +310,27 @@ pub struct FoundSession {
     pub places: Vec<FoundPlace>,
     /// How many places there are, also those that aren't among these.
     pub count: u32,
+}
+
+/// Decides about the order of [`FoundText::sessions`]. The greatest one comes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Rank {
+    is_from_user: bool,
+    is_in_main_chat: bool,
+    at: Timestamp,
+}
+
+impl FoundSession {
+    /// For whoever puts the sessions of several hosts into one order.
+    pub fn rank(&self) -> Option<Rank> {
+        let place = self.places.first()?;
+        let name = |channel: &str| Some(channel.split_once(":/")?.1.to_owned());
+        Some(Rank {
+            is_from_user: place.by == SaidBy::User,
+            is_in_main_chat: name(&place.chat) == name(&self.session),
+            at: place.at.parse().unwrap_or(Timestamp::UNIX_EPOCH),
+        })
+    }
 }
 
 /// A prompt or a text of an answer that has all of the words.

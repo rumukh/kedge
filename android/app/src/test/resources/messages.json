@@ -132,6 +132,10 @@
           "host": "3k9q-example",
           "session": "ahp-session:/example"
         }
+      ],
+      "hasMentions": true,
+      "full": [
+        "titles"
       ]
     },
     {
@@ -185,7 +189,8 @@
         "host": "3k9q-example",
         "session": "ahp-session:/example"
       },
-      "folder": null
+      "folder": null,
+      "chat": "ahp-chat:/example/1"
     },
     {
       "do": "open",
@@ -193,7 +198,21 @@
         "host": "3k9q-example",
         "session": "ahp-session:/example"
       },
-      "folder": "/srv/site"
+      "folder": "/srv/site",
+      "chat": null
+    },
+    {
+      "do": "goTo",
+      "session": {
+        "host": "3k9q-example",
+        "session": "ahp-session:/example"
+      },
+      "spot": {
+        "chat": "ahp-chat:/example/1",
+        "turn": "turn-1",
+        "part": "part-2",
+        "words": "two words"
+      }
     },
     {
       "do": "close",
@@ -1173,7 +1192,50 @@
         ],
         "more": 12,
         "archived": 3,
-        "isComing": true
+        "isComing": true,
+        "mentions": [
+          {
+            "title": "In answers",
+            "all": [
+              {
+                "session": {
+                  "host": "3k9q-example",
+                  "session": "ahp-session:/example"
+                },
+                "title": "An old one",
+                "project": "site",
+                "place": "Server",
+                "isThere": true,
+                "isArchived": true,
+                "at": 1780000000000,
+                "isOwn": true,
+                "text": {
+                  "text": "🎉 …in two words.",
+                  "styles": [
+                    7,
+                    10,
+                    65280,
+                    11,
+                    16,
+                    65280
+                  ]
+                },
+                "spot": {
+                  "chat": "ahp-chat:/example/1",
+                  "turn": "turn-1",
+                  "part": "part-2",
+                  "words": "two words"
+                }
+              }
+            ],
+            "more": 4,
+            "key": "answers"
+          }
+        ],
+        "isLooking": true,
+        "gaps": [
+          "Still looking on Laptop…"
+        ]
       }
     },
     {
@@ -1295,6 +1357,7 @@
         "allowsAll": "here",
         "scope": "allRuns",
         "isNew": true,
+        "branch": "A sub-agent has done this: Look for dead links",
         "isArchived": true,
         "hasBelow": true,
         "model": "Example Large, high",
@@ -1396,6 +1459,7 @@
         "allowsAll": "everywhere",
         "scope": "run",
         "isNew": false,
+        "branch": null,
         "isArchived": false,
         "hasBelow": false,
         "model": null,
@@ -1431,6 +1495,7 @@
         "allowsAll": "no",
         "scope": "session",
         "isNew": false,
+        "branch": null,
         "isArchived": false,
         "hasBelow": false,
         "model": null,
@@ -2438,7 +2503,8 @@
       ],
       "place": {
         "row": 3,
-        "share": 0.5
+        "share": 0.5,
+        "isFound": true
       }
     },
     {

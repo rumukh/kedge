@@ -353,6 +353,7 @@ impl Core {
             .retain(|_, unsure| unsure.command.session.host != *id);
         self.panels.retain(|panel| panel.key.session.host != *id);
         self.talks.retain(|talk| talk.key.host != *id);
+        self.mentions.forget(id);
         self.forget_ear(id);
         for desk in self.desks.iter_mut().filter(|it| it.session.host == *id) {
             desk.outbox.begin_again();
@@ -427,7 +428,8 @@ impl Core {
         let Some((host, talk)) = host.zip(talk) else {
             return;
         };
-        let chat = host.chat(&talk.chat).filter(|_| !talk.is_kept);
+        let chat = host.chat(&talk.chat);
+        let chat = chat.filter(|_| talk.is_main() && !talk.is_kept);
         if let Some(chat) = chat {
             let at = since.unwrap_or_else(Timestamp::now);
             self.shelf.keep(session, chat.clone(), at);
@@ -450,7 +452,8 @@ impl Core {
         });
         self.spawn(find, move |core, found| {
             let host = core.hosts.iter().find(|host| host.id == session.host);
-            let talk = core.talks.iter_mut().find(|talk| talk.key == session);
+            let mut talks = core.talks.iter_mut();
+            let talk = talks.find(|talk| talk.key == session && talk.is_main());
             let (Some(Some((document, kept))), Some((host, talk))) = (found, host.zip(talk)) else {
                 return;
             };

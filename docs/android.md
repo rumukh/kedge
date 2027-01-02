@@ -21,6 +21,9 @@ needs for that is in [Sepulkit on a server](server.md).
 
 - **What needs you comes first,** in the list and in the notifications. A tap leads straight to the
   question, or to the list if there are several. "Allow" only works once you've seen all of it.
+- **The field above the list** finds sessions by their titles and by what was said in them, on all computers that
+  are there. A tap on what was said leads to that place. If a sub-agent has said it, you see its conversation,
+  and the button below that leads back to yours.
 - **"Allow all in this session"** is below the other two answers, for whoever is tired of saying yes. Then
   nothing in this session asks you any more, not even before something that can't be undone. As long as
   that's so, "Allow all" is above the prompt, and a tap on it leads back. In a session that an automation has

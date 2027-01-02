@@ -15,6 +15,8 @@ use crate::{
     cli::{self, end, fine, sepulkit, start},
     copilot::Copilot,
     imports::{ONLY_WHEN_OPENED, is_copied, new_log, talk_of},
+    pair::{Pair, Weather},
+    remote,
     rig::{Follower, Rig, Talk, eventually, in_time},
 };
 
@@ -492,4 +494,94 @@ fn people_and_agents_find_what_was_said_with_a_command() {
         "  sepulkit show mine --turn mine",
     ];
     assert_eq!(lines, expected);
+}
+
+/// Each place says on which device it is, and its command leads there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_can_ask_all_devices_at_once() {
+    let pair = Pair::new().await;
+    let (laptop, server) = (&pair.laptop, &pair.server);
+    fine(laptop, &["new", "--id", "sale", "Pearls for sale"]);
+    fine(server, &["new", "--id", "there", "Hello"]);
+    fine(server, &["prompt", "there", "Is a pearl in the oyster?"]);
+    fine(laptop, &["new", "--id", "mine", "Good morning"]);
+    fine(laptop, &["prompt", "mine", "Where is the pearl?"]);
+
+    let here = sepulkit(laptop, &["find", "pearl"]);
+    assert!(!here.out.contains("oyster"), "{here:?}");
+    let hint = "This is only from this computer. `--everywhere` also looks on server.";
+    assert!(here.err.contains(hint), "{here:?}");
+    let there = remote::fine(&mut pair.sepulkit(&["find", "pearl", "-n", "1"]));
+    assert!(there.starts_with("Hello  (there)\n"), "{there}");
+
+    // First those with a title like that, and then the user's own words, the newest first.
+    let heads = |out: &str| -> Vec<String> {
+        let lines = out.lines().filter(|line| !line.starts_with(' '));
+        lines.map(str::to_owned).collect()
+    };
+    let all = fine(laptop, &["find", "--everywhere", "pearl"]);
+    let expected = [
+        "Pearls for sale  (sale)",
+        "Good morning  (mine)",
+        "Hello  (there, on server)",
+    ];
+    assert_eq!(heads(&all), expected);
+    fine(server, &["prompt", "there", "One more pearl!"]);
+    let all = fine(laptop, &["find", "--everywhere", "pearl"]);
+    assert_eq!(
+        heads(&all),
+        [
+            expected[0],
+            "Hello  (there, on server, 2 more places)",
+            expected[1]
+        ]
+    );
+    let command = all.lines().find(|line| line.contains("--on server"));
+    let command: Vec<&str> = command.unwrap().split_whitespace().collect();
+    assert_eq!(
+        fine(laptop, &command[1..]),
+        "> One more pearl!\n\nDeterministic echo: One more pearl!\n\n"
+    );
+    let first = sepulkit(laptop, &["find", "-e", "pearl", "-n", "1"]);
+    assert_eq!(heads(&first.out), [expected[0]]);
+    assert!(
+        first.err.contains("It's in 2 other sessions, too."),
+        "{first:?}"
+    );
+    let both = sepulkit(laptop, &["--on", "server", "find", "-e", "pearl"]);
+    assert_eq!(both.code, 2, "{both:?}");
+
+    let found = as_agent(laptop, "mine", &["find", "--everywhere", "pearl", "--json"]);
+    let found: Value = serde_json::from_str(&found.out).unwrap();
+    let sessions = found["sessions"].as_array().unwrap();
+    let sessions: Vec<_> = sessions
+        .iter()
+        .map(|it| (&it["device"], &it["session"]))
+        .collect();
+    let (sale, there) = (json!("sale"), json!("there"));
+    assert_eq!(
+        sessions,
+        [(&Value::Null, &sale), (&json!("server"), &there)]
+    );
+    assert_eq!(
+        (&found["isComplete"], &found["missing"]),
+        (&json!(true), &json!([]))
+    );
+
+    // Nobody waits for long for one that isn't there, and it's named.
+    pair.line.set(Weather::Gone);
+    let found = cli::json(laptop, &["find", "--everywhere", "pearl"]);
+    assert_eq!(found["sessions"].as_array().unwrap().len(), 2);
+    let missing = &found["missing"][0];
+    assert_eq!(
+        (&found["isComplete"], &missing["device"]),
+        (&json!(false), &json!("server"))
+    );
+    let problem = missing["problem"].as_str().unwrap();
+    assert!(problem.contains("It doesn't answer."), "{problem}");
+    pair.line.set(Weather::Fine);
+    fine(server, &["devices", "revoke", "laptop"]);
+    let found = sepulkit(laptop, &["find", "--everywhere", "pearl"]);
+    assert_eq!((found.code, heads(&found.out).len()), (0, 2), "{found:?}");
+    assert!(found.err.contains("This is without server. "), "{found:?}");
 }

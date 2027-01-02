@@ -12,9 +12,13 @@ import kotlinx.serialization.Serializable
 sealed interface Screen : NavKey {
     @Serializable data object Sessions : Screen
 
-    /** If it's new and there's nothing in it, only [folder] says what it is. */
+    /**
+     * If it's new and there's nothing in it, only [folder] says what it is. With a [chat], it's another one of
+     * the same session, such as what a sub-agent has done.
+     */
     @Serializable
-    data class Conversation(val session: SessionKey, val folder: String? = null) : Screen
+    data class Conversation(val session: SessionKey, val folder: String? = null, val chat: String? = null) :
+        Screen
 
     /** Another app has this for an agent. Its [number] is always the same. */
     @Serializable
@@ -109,7 +113,8 @@ class Places(private val all: MutableList<NavKey>) {
 
     fun jump(session: SessionKey) {
         // If the session was started here, its place also has a folder.
-        if ((last as? Screen.Conversation)?.session != session) jump(Screen.Conversation(session))
+        val isThere = (last as? Screen.Conversation)?.let { it.session == session && it.chat == null }
+        if (isThere != true) jump(Screen.Conversation(session))
     }
 
     private fun isWaiting(place: NavKey) =

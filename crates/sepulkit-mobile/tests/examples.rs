@@ -17,9 +17,9 @@ use sepulkit_mobile::{
     message::{
         About, Alerts, AllowsAll, Answer, Attached, Before, Below, Change, Choice, Command,
         CommandName, Connection, Context, Did, Field, Folder, Folders, Host, InBackground, InRuns,
-        List, Model, Need, Note, Notice, NoticeKind, Opened, Order, Page, Pairing, Panel, PanelKey,
-        PanelName, Picture, Piece, Place, Question, Ready, Runs, Scope, Section, Seen, Session,
-        Show, State, Strip, Talk, Waiting, Way, WayOut,
+        List, Mention, Mentions, Model, Need, Note, Notice, NoticeKind, Opened, Order, Page,
+        Pairing, Panel, PanelKey, PanelName, Picture, Piece, Place, Question, Ready, Runs, Scope,
+        Section, Seen, Session, Show, Spot, State, Strip, Talk, Waiting, Way, WayOut,
     },
     parts::{Board, Cell, Choice as PartChoice, Form, Lines, Node, Shape, Style, Tone},
     pictures::Image,
@@ -66,6 +66,16 @@ fn invitation() -> Invitation {
 
 fn some(text: &str) -> Option<String> {
     Some(text.into())
+}
+
+/// A search has found something there.
+fn spot() -> Spot {
+    Spot {
+        chat: some("ahp-chat:/example/1"),
+        turn: "turn-1".into(),
+        part: some("part-2"),
+        words: "two words".into(),
+    }
 }
 
 fn panel() -> PanelKey {
@@ -143,6 +153,8 @@ fn orders() -> Vec<Order> {
             is_archive: true,
             open_runs: vec!["the key of some runs".into()],
             open: vec![session.clone()],
+            has_mentions: true,
+            full: vec!["titles".into()],
         },
         Order::Ask {
             fate: Fate::Archive,
@@ -173,10 +185,16 @@ fn orders() -> Vec<Order> {
         Order::Open {
             session: session.clone(),
             folder: None,
+            chat: some("ahp-chat:/example/1"),
         },
         Order::Open {
             session: session.clone(),
             folder: some("/srv/site"),
+            chat: None,
+        },
+        Order::GoTo {
+            session: session.clone(),
+            spot: spot(),
         },
         Order::Close {
             session: session.clone(),
@@ -475,6 +493,7 @@ fn kind_of_order(order: &Order) -> usize {
         Order::Decide { .. } => 62,
         Order::Front { .. } => 63,
         Order::At { .. } => 64,
+        Order::GoTo { .. } => 65,
     }
 }
 
@@ -630,6 +649,7 @@ fn shows() -> Vec<Show> {
         allows_all: AllowsAll::Here,
         scope: Scope::AllRuns,
         is_new: true,
+        branch: some("A sub-agent has done this: Look for dead links"),
         is_archived: true,
         has_below: true,
         model: some("Example Large, high"),
@@ -729,6 +749,25 @@ fn shows() -> Vec<Show> {
                 more: 12,
                 archived: 3,
                 is_coming: true,
+                mentions: vec![Mentions {
+                    title: "In answers".into(),
+                    all: vec![Mention {
+                        session: session.clone(),
+                        title: "An old one".into(),
+                        project: some("site"),
+                        place: "Server".into(),
+                        is_there: true,
+                        is_archived: true,
+                        at: 1_780_000_000_000,
+                        is_own: true,
+                        text: Text::with_hits("🎉 …in two words.".into(), &[11..14, 15..20]),
+                        spot: spot(),
+                    }],
+                    more: 4,
+                    key: "answers".into(),
+                }],
+                is_looking: true,
+                gaps: vec!["Still looking on Laptop…".into()],
             },
         },
         Show::Before {
@@ -817,7 +856,11 @@ fn shows() -> Vec<Show> {
                 remove: 0,
                 rows: rows.collect(),
             }],
-            place: Some(Place { row: 3, share: 0.5 }),
+            place: Some(Place {
+                row: 3,
+                share: 0.5,
+                is_found: true,
+            }),
             opened: None,
         },
         Show::Rows {
@@ -1551,7 +1594,7 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 64));
+    assert!(has_all(orders.iter().map(kind_of_order), 65));
     assert!(has_all(shows.iter().map(kind_of_show), 27));
     assert!(has_all(contents().iter().map(kind_of_content), 20));
     // The spacer is in a row.

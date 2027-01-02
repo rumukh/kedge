@@ -2,7 +2,7 @@
 
 use sepulkit_text::find::Words;
 
-use super::Document;
+use super::{Change, Content, Document, Key};
 use crate::{
     contents::Contents,
     find::{self, Hit},
@@ -43,4 +43,26 @@ impl Document {
             (Hit { key, at: 0..0 }, String::new())
         }))
     }
+
+    /// Opens what hides this word. That's one step, and there can be several, as in [`Self::uncover`].
+    pub fn uncover_mention(
+        &mut self,
+        (hit, word): &(Hit, String),
+        opened: &mut Vec<Key>,
+    ) -> Option<Vec<Change>> {
+        self.uncover(hit.key, opened, |content| is_there(hit, word, content))
+    }
+
+    /// The row with this word, and how much of it is above that. If it isn't there, it's the nearest one.
+    pub fn place_of_mention(&self, (hit, word): &(Hit, String)) -> Option<(Key, f32)> {
+        let row = self.find(hit.key).map(|row| &self.rows[row].content);
+        match row.filter(|content| is_there(hit, word, content)) {
+            Some(content) => Some((hit.key, find::share_above(content, hit.at.start))),
+            None => Some((self.rows[self.nearest(hit.key)?].key, 0.0)),
+        }
+    }
+}
+
+fn is_there(hit: &Hit, word: &str, content: &Content) -> bool {
+    find::text_at(content, &hit.at) == Some(word)
 }
