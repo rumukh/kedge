@@ -15,8 +15,8 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use sepulkit_core::{id::SessionId, time::Timestamp};
 
 use crate::{
-    StoreError,
-    disk::{Safety, begin, open_database, set_aside},
+    Care, StoreError,
+    disk::{Safety, begin, open_database, set_aside, set_care},
 };
 
 // Later versions may only add columns with a default value and tables.
@@ -176,15 +176,6 @@ pub struct Change<'a> {
     pub after: &'a str,
 }
 
-/// How a state is saved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Care {
-    /// It's on the disk when this returns.
-    Sync,
-    /// It survives everything but a power cut. That's enough for a click, and much faster.
-    Quick,
-}
-
 impl Extensions {
     /// Everything else in Sepulkit works without extensions. So whatever is wrong with the file, this
     /// only fails if nothing works any more.
@@ -245,12 +236,7 @@ impl Extensions {
         act: impl FnOnce(&Transaction) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let mut db = self.db();
-        if self.safety == Safety::PowerCut {
-            db.execute_batch(match care {
-                Care::Sync => "PRAGMA synchronous = FULL",
-                Care::Quick => "PRAGMA synchronous = NORMAL",
-            })?;
-        }
+        set_care(&db, self.safety, care)?;
         let tx = begin(&mut db)?;
         let done = act(&tx)?;
         tx.commit()?;

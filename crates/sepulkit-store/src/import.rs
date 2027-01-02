@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    Reader, SessionInfo, Store, StoreError,
+    Care, Reader, SessionInfo, Store, StoreError,
     disk::{Safety, open_database, publish, remove_database, retry, sync_folder},
     file::{SessionFile, read_branches, read_info},
     store::Ticket,
@@ -323,7 +323,7 @@ impl Recording<'_> {
         file.set_import_state(state)?;
         if self.is_listed && self.path.exists() {
             // If Sepulkit dies now, somebody will look into it again.
-            store.index().mark(info.id)?;
+            store.index().mark(info.id, Care::Sync)?;
         }
         let mark = self.import.mark();
         let is_there = store.path(self.import.session).exists();

@@ -936,6 +936,12 @@ impl Follower {
         self.take(event.expect("the client goes on forever"));
     }
 
+    /// Takes the next thing that has already happened. Returns whether there was one.
+    pub fn try_next(&mut self) -> bool {
+        let event = self.incoming.try_recv().ok();
+        event.map(|event| self.take(event)).is_some()
+    }
+
     /// Waits until this finds something.
     pub async fn until<T>(&mut self, what: &str, look: impl Fn(&Self) -> Option<T>) -> T {
         let waiting = async {

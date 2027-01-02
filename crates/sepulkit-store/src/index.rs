@@ -7,6 +7,10 @@
 //! change is. The mark goes away only after the file says that nothing is left to do. So a crash
 //! can leave too many marks, but never too few. If the whole index is lost, every session counts
 //! as marked until someone has looked at it.
+//!
+//! What's [saved quickly](Care::Quick) doesn't wait for the disk here either, because it never leaves anything to do.
+//! So after a power cut, the list can say something else about such a value than the file, until somebody opens the
+//! session.
 
 use std::{collections::HashSet, path::Path};
 
@@ -14,8 +18,8 @@ use rusqlite::{Connection, params};
 use sepulkit_core::id::SessionId;
 
 use crate::{
-    SessionInfo, StoreError,
-    disk::{Safety, begin, open_database, set_aside},
+    Care, SessionInfo, StoreError,
+    disk::{Safety, begin, open_database, set_aside, set_care},
     file::parse_session_id,
 };
 
@@ -24,7 +28,7 @@ const SCHEMA: &str = "
     PRAGMA user_version = 1;
     CREATE TABLE sessions (
         id TEXT PRIMARY KEY,
-        -- It may have something left to do, and what's here may be outdated.
+        -- It may have something left to do, and what's here may be outdated. 2 if a power cut could undo this.
         marked INTEGER NOT NULL,
         -- Unknown until someone has looked into the file.
         info TEXT,
@@ -79,24 +83,30 @@ impl Index {
         Ok(Self { db, safety })
     }
 
-    /// Has to be called before the file changes. It's on the disk when this returns.
-    pub fn mark(&mut self, id: SessionId) -> Result<(), StoreError> {
+    /// Has to be called before the file changes, with the same care or more.
+    pub fn mark(&mut self, id: SessionId, care: Care) -> Result<(), StoreError> {
+        // If a row stays the same, SQLite writes nothing, and then it doesn't wait for the disk either. So these two
+        // have to be different.
+        let mark = match care {
+            Care::Sync => 1,
+            Care::Quick => 2,
+        };
         let is_marked = self
             .db
-            .prepare_cached("SELECT 1 FROM sessions WHERE id = ?1 AND marked AND damaged IS NULL")?
-            .exists([id.to_string()])?;
+            .prepare_cached(
+                "SELECT 1 FROM sessions WHERE id = ?1 AND marked IN (1, ?2) AND damaged IS NULL",
+            )?
+            .exists(params![id.to_string(), mark])?;
         if is_marked {
             return Ok(());
         }
-        if self.safety == Safety::PowerCut {
-            self.db.execute_batch("PRAGMA synchronous = FULL")?;
-        }
+        set_care(&self.db, self.safety, care)?;
         self.db
             .prepare_cached(
-                "INSERT INTO sessions (id, marked) VALUES (?1, 1)
-                 ON CONFLICT (id) DO UPDATE SET marked = 1, damaged = NULL",
+                "INSERT INTO sessions (id, marked) VALUES (?1, ?2)
+                 ON CONFLICT (id) DO UPDATE SET marked = excluded.marked, damaged = NULL",
             )?
-            .execute([id.to_string()])?;
+            .execute(params![id.to_string(), mark])?;
         Ok(())
     }
 
@@ -105,14 +115,13 @@ impl Index {
     pub fn update(&mut self, info: &SessionInfo, marked: bool) -> Result<(), StoreError> {
         let json =
             serde_json::to_string(info).map_err(|error| StoreError::Disk(error.to_string()))?;
-        if self.safety == Safety::PowerCut {
-            self.db.execute_batch("PRAGMA synchronous = NORMAL")?;
-        }
+        set_care(&self.db, self.safety, Care::Quick)?;
         self.db
             .prepare_cached(
-                "INSERT INTO sessions (id, marked, info) VALUES (?1, ?2, ?3)
+                "INSERT INTO sessions (id, marked, info) VALUES (?1, iif(?2, 2, 0), ?3)
                  ON CONFLICT (id) DO UPDATE
-                 SET marked = excluded.marked, info = excluded.info, damaged = NULL",
+                 SET marked = iif(excluded.marked AND marked, marked, excluded.marked),
+                     info = excluded.info, damaged = NULL",
             )?
             .execute(params![info.id.to_string(), marked, json])?;
         Ok(())
@@ -183,4 +192,44 @@ fn open_checked(path: &Path, safety: Safety) -> Result<Connection, StoreError> {
         |_| Ok(()),
     )?;
     Ok(db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::testing::{info, is_careful, written};
+
+    #[test]
+    fn a_mark_is_written_again_if_a_power_cut_could_undo_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("index.db");
+        let info = info();
+        let files = HashSet::from([info.id]);
+        let open = || Index::open(&path, &files, Safety::PowerCut).unwrap();
+        let writes = |index: &mut Index, care| {
+            let before = written(&path);
+            index.mark(info.id, care).unwrap();
+            let has_written = written(&path) > before;
+            assert!(!has_written || is_careful(&index.db) == (care == Care::Sync));
+            has_written
+        };
+        let mut index = open();
+        index.update(&info, false).unwrap();
+        assert!(writes(&mut index, Care::Quick));
+        assert!(!writes(&mut index, Care::Quick));
+        // There's still something to do. But that doesn't bring the mark to the disk.
+        index.update(&info, true).unwrap();
+
+        // Nor does a kill.
+        let mut next = open();
+        assert!(next.all().unwrap()[0].marked);
+        assert!(writes(&mut next, Care::Sync));
+        next.update(&info, true).unwrap();
+        assert!(!writes(&mut next, Care::Sync));
+        assert!(!writes(&mut next, Care::Quick));
+
+        next.update(&info, false).unwrap();
+        assert!(!next.all().unwrap()[0].marked);
+        assert!(writes(&mut next, Care::Sync));
+    }
 }
