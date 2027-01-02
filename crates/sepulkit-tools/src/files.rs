@@ -519,6 +519,12 @@ mod tests {
         }
     }
 
+    /// A [`Target`] always has a real path. On GitHub's Windows, `TEMP` is a short name for something else.
+    pub fn tempdir() -> tempfile::TempDir {
+        let all = crate::paths::real(&std::env::temp_dir()).unwrap();
+        tempfile::tempdir_in(all).unwrap()
+    }
+
     fn names(folder: &Path) -> Vec<String> {
         let entries = fs::read_dir(folder).unwrap();
         let mut names: Vec<_> = entries
@@ -532,8 +538,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn nobody_can_put_another_folder_in_the_place_of_one() {
-        let folder = tempfile::tempdir().unwrap();
-        let root = crate::paths::real(folder.path()).unwrap();
+        let folder = tempdir();
+        let root = folder.path();
         let prepare = || {
             for name in [r"project\sub", r"project\old", "theirs"] {
                 let _ = fs::remove_dir(root.join(name));
@@ -591,7 +597,7 @@ mod tests {
 
     #[test]
     fn files_are_created_and_replaced() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = tempdir();
         let path = folder.path().join("new").join("grüße 日本.txt");
         replace(&path, b"one").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"one");
@@ -624,7 +630,7 @@ mod tests {
 
     #[test]
     fn a_killed_process_leaves_no_half_file() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = tempdir();
         let path = folder.path().join("a");
         let is_complete = |content: &[u8]| {
             let first = content.first().copied().unwrap_or_default();
@@ -688,7 +694,7 @@ mod tests {
     }
 
     fn with_numbers() -> tempfile::TempDir {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = tempdir();
         for name in NAMES {
             fs::write(folder.path().join(name), "0").unwrap();
         }
@@ -833,7 +839,7 @@ mod tests {
 
     #[test]
     fn nobody_elses_change_is_lost() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = tempdir();
         let path = folder.path().join("a");
         fs::write(&path, "0").unwrap();
         // While the new content is being made, an editor saves the file.
@@ -867,7 +873,7 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_permit_nothing_changes() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = tempdir();
         let path = folder.path().join("a");
         fs::write(&path, "old").unwrap();
         let permit = Permit::default();
@@ -895,7 +901,7 @@ mod tests {
     /// A call can also just disappear, together with the task that it's in.
     #[tokio::test]
     async fn a_dropped_call_changes_nothing() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = tempdir();
         let path = folder.path().join("a");
         let (started, mut begin) = tokio::sync::mpsc::unbounded_channel();
         let (finish, wait) = std::sync::mpsc::channel::<()>();
@@ -922,7 +928,7 @@ mod tests {
 
     #[test]
     fn a_slow_file_doesnt_hold_up_the_others() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = tempdir();
         let (slow, fast) = (folder.path().join("slow"), folder.path().join("fast"));
         let (started, begin) = std::sync::mpsc::channel();
         let (finish, wait) = std::sync::mpsc::channel::<()>();
@@ -948,7 +954,7 @@ mod tests {
 
     #[test]
     fn long_paths_and_names_work() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = tempdir();
         let mut path = folder.path().to_owned();
         for _ in 0..6 {
             path.push("a".repeat(60));
@@ -963,7 +969,7 @@ mod tests {
 
     #[test]
     fn a_protected_file_stays() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = tempdir();
         let path = folder.path().join("a");
         fs::write(&path, "old").unwrap();
         let mut permissions = fs::metadata(&path).unwrap().permissions();
@@ -987,7 +993,7 @@ mod tests {
 
     #[test]
     fn a_reader_never_sees_half_a_file() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = tempdir();
         let path = folder.path().join("a");
         let contents = [vec![b'a'; 300_000], vec![b'b'; 200_000]];
         replace(&path, &contents[0]).unwrap();
@@ -1012,7 +1018,7 @@ mod tests {
     fn permissions_stay() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-        let folder = tempfile::tempdir().unwrap();
+        let folder = tempdir();
         let path = folder.path().join("a");
         replace(&path, b"new").unwrap();
         let fresh = folder.path().join("fresh");
@@ -1045,7 +1051,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn permissions_stay() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = tempdir();
         let path = folder.path().join("a");
         fs::write(&path, "old").unwrap();
         let run = |program: &str, arguments: &[&str]| {
@@ -1083,7 +1089,7 @@ mod tests {
     fn a_locked_file_is_waited_for() {
         use std::os::windows::fs::OpenOptionsExt;
 
-        let folder = tempfile::tempdir().unwrap();
+        let folder = tempdir();
         let path = folder.path().join("a");
         fs::write(&path, "old").unwrap();
         // Nobody else may do anything with it in the meantime.

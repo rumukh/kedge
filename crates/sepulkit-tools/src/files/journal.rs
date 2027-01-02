@@ -174,7 +174,7 @@ pub fn finish(folder: &Path) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::tests::tempdir, *};
 
     /// Without the plan, nobody would know of it.
     pub fn assert_no_draft_is_left(plan: &Path) {
@@ -189,7 +189,7 @@ mod tests {
     /// that's decided, the first plan still counts, and it needs all of its drafts.
     #[test]
     fn a_plan_that_is_not_decided_takes_nothing_away() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = tempdir();
         let folder = folder.path();
         let plans = folder.join("plans");
         fs::create_dir(&plans).unwrap();
@@ -228,7 +228,7 @@ mod tests {
     #[test]
     fn what_others_have_changed_since_stays() {
         for has_begun in [false, true] {
-            let folder = tempfile::tempdir().unwrap();
+            let folder = tempdir();
             let folder = folder.path();
             let journal = Journal::default();
             journal.open(folder.join("plans"));
