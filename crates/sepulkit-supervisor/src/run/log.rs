@@ -1,30 +1,21 @@
 //! The supervisor's log. It says little, but it tells the whole story of a change.
 
-use std::{
-    fs::{self, OpenOptions},
-    io,
-    path::Path,
-    sync::Mutex,
-};
+use std::{io, path::Path, sync::Mutex};
 
+use sepulkit_link::logs::{LogFile, USUAL};
 use tracing_subscriber::{
     EnvFilter, Layer, fmt, layer::SubscriberExt, registry, util::SubscriberInitExt,
 };
 
-/// In bytes. A larger file is put aside at the next start.
+/// In bytes.
 const LARGEST: u64 = 2 * 1024 * 1024;
 
 /// `is_service` also sends everything to the system's log.
 pub fn start(folder: &Path, is_service: bool) -> io::Result<()> {
-    fs::create_dir_all(folder)?;
-    let path = folder.join("supervisor.log");
-    if fs::metadata(&path).is_ok_and(|file| file.len() > LARGEST) {
-        let _ = fs::rename(&path, folder.join("supervisor.old.log"));
-    }
-    let file = OpenOptions::new().create(true).append(true).open(&path)?;
+    let file = LogFile::open(folder, "supervisor", LARGEST)?;
     let filter = || {
         let wanted = EnvFilter::try_from_env("SEPULKIT_LOG");
-        wanted.unwrap_or_else(|_| EnvFilter::new("info"))
+        wanted.unwrap_or_else(|_| EnvFilter::new(USUAL))
     };
     let layer = fmt::layer().with_ansi(false).with_target(false);
     let to_file = layer.with_writer(Mutex::new(file)).with_filter(filter());

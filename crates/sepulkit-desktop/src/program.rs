@@ -3,14 +3,18 @@
 use std::{
     env,
     ffi::OsString,
-    fs,
     io::{self, Write as _},
     path::{Path, PathBuf},
     process::{self, ExitCode},
     sync::Arc,
 };
 
-use sepulkit_link::{extensions::pictures::DRAW, logs::is_discreet, memory, place::Place};
+use sepulkit_link::{
+    extensions::pictures::DRAW,
+    logs::{LogFile, USUAL, is_discreet},
+    memory,
+    place::Place,
+};
 use sepulkit_supervisor::{
     launch::{self, IN_THE_WAY, LAUNCHED, PROBLEM},
     platform::no_error_dialogs,
@@ -32,7 +36,7 @@ use crate::{
     },
 };
 
-/// The log starts anew when it has this size.
+/// In bytes.
 const LARGEST_LOG: u64 = 4 * 1024 * 1024;
 
 /// What other programs of Sepulkit can tell it. Users have no reason to do this.
@@ -198,16 +202,11 @@ fn draw() -> ExitCode {
 
 /// Without a log, the app works all the same.
 pub fn start_log(folder: &Path) {
-    let path = folder.join("desktop.log");
-    let _ = fs::create_dir_all(folder);
-    if fs::metadata(&path).is_ok_and(|log| log.len() > LARGEST_LOG) {
-        let _ = fs::rename(&path, folder.join("desktop.old.log"));
-    }
-    let Ok(log) = fs::File::options().create(true).append(true).open(path) else {
+    let Ok(log) = LogFile::open(folder, "desktop", LARGEST_LOG) else {
         return;
     };
     let filter = EnvFilter::try_from_env("SEPULKIT_LOG");
-    let filter = filter.unwrap_or_else(|_| EnvFilter::new("warn,sepulkit_desktop=info"));
+    let filter = filter.unwrap_or_else(|_| EnvFilter::new(USUAL));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_ansi(false)

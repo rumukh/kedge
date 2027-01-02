@@ -54,7 +54,8 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true
-tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "std"], optional = true }
+# With `tracing-log`, the log also says what's wrong in GPUI.
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "std", "tracing-log"], optional = true }
 uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
