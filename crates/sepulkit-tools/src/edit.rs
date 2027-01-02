@@ -30,22 +30,34 @@ use crate::{
     is_unclear,
     keeping::{Keeping, News, Taking},
     paths,
+    shell::Locks,
     text::{self, Encoding},
-    trust::{CurrentSettings, MOVED_AWAY, OWN, OwnSettings, UNTRUSTED, away as away_reason, quote},
+    trust::{
+        CurrentSettings, MOVED, MOVED_AWAY, OWN, OwnSettings, UNTRUSTED, away as away_reason,
+        is_own, quote,
+    },
 };
 
 pub struct Edit {
     spec: ToolSpec,
     earlier: [ToolSpec; 1],
-    own_settings: Arc<CurrentSettings>,
+    limits: Arc<Limits>,
     keeping: Arc<Keeping>,
     journal: Arc<Journal>,
 }
 
 pub struct Write {
     spec: ToolSpec,
-    own_settings: Arc<CurrentSettings>,
+    limits: Arc<Limits>,
     keeping: Arc<Keeping>,
+}
+
+/// What decides which files can change without a question.
+#[derive(Default)]
+pub struct Limits {
+    pub own_settings: Arc<CurrentSettings>,
+    /// Where commands are locked in, they can change the folder without asking anybody. So these tools can do that, too.
+    pub locks: Arc<Locks>,
 }
 
 #[derive(Deserialize)]
@@ -77,11 +89,7 @@ struct WriteArguments {
 }
 
 impl Edit {
-    pub fn new(
-        own_settings: Arc<CurrentSettings>,
-        keeping: Arc<Keeping>,
-        journal: Arc<Journal>,
-    ) -> Self {
+    pub fn new(limits: Arc<Limits>, keeping: Arc<Keeping>, journal: Arc<Journal>) -> Self {
         let path = json!({
             "type": "string",
             "description": "Relative to the session's folder, or absolute.",
@@ -133,7 +141,7 @@ impl Edit {
                     "additionalProperties": false,
                 }),
             )],
-            own_settings,
+            limits,
             keeping,
             journal,
         }
@@ -141,7 +149,7 @@ impl Edit {
 }
 
 impl Write {
-    pub fn new(own_settings: Arc<CurrentSettings>, keeping: Arc<Keeping>) -> Self {
+    pub fn new(limits: Arc<Limits>, keeping: Arc<Keeping>) -> Self {
         Self {
             spec: ToolSpec {
                 name: "write".into(),
@@ -161,7 +169,7 @@ impl Write {
                     "additionalProperties": false,
                 }),
             },
-            own_settings,
+            limits,
             keeping,
         }
     }
@@ -180,17 +188,18 @@ impl Tool for Edit {
     fn check(&self, arguments: &Value, place: &Workplace) -> Result<CallCheck, String> {
         let changes = changes(arguments)?.list;
         let paths: Vec<&str> = changes.iter().map(|change| &*change.path).collect();
-        check("Edit", &paths, place, &self.own_settings)
+        check("Edit", &paths, place, &self.limits)
     }
 
     async fn run(&self, arguments: Value, context: ToolContext) -> ToolOutcome {
         let cancel = context.cancel.clone();
         let (keeping, journal) = (self.keeping.clone(), self.journal.clone());
+        let limits = self.limits.clone();
         blocking(&cancel, move |permit| {
             let changes = changes(&arguments)?;
             let (mut targets, mut about) = (Vec::<Target>::new(), Vec::new());
             for change in &changes.list {
-                let target = find(&change.path, &context)?;
+                let target = find(&change.path, &context, &limits)?;
                 let known = targets.iter().position(|it| it.path == target.path);
                 about.push(known.unwrap_or(targets.len()));
                 if known.is_none() {
@@ -236,15 +245,15 @@ impl Tool for Write {
             None if absolute.exists() => "Replace",
             None => "Create",
         };
-        check(action, &[&path], place, &self.own_settings)
+        check(action, &[&path], place, &self.limits)
     }
 
     async fn run(&self, arguments_: Value, context: ToolContext) -> ToolOutcome {
         let cancel = context.cancel.clone();
-        let keeping = self.keeping.clone();
+        let (keeping, limits) = (self.keeping.clone(), self.limits.clone());
         blocking(&cancel, move |permit| {
             let WriteArguments { path, content } = arguments(&arguments_)?;
-            let targets = [find(&path, &context)?];
+            let targets = [find(&path, &context, &limits)?];
             let Target { path, name } = &targets[0];
             let place = &context.place;
             let taken = in_place(place, &OwnSettings::default(), |it| takes_file(path, it));
@@ -414,10 +423,11 @@ fn check(
     action: &str,
     paths: &[&str],
     place: &Workplace,
-    own_settings: &CurrentSettings,
+    limits: &Limits,
 ) -> Result<CallCheck, String> {
     let (mut names, mut reasons) = (Vec::<String>::new(), Vec::<String>::new());
-    let own_settings = own_settings.get();
+    let own_settings = limits.own_settings.get();
+    let temporary = limits.locks.temporary(place);
     let is_alone = paths.iter().all(|path| path == &paths[0]);
     for path in paths {
         let absolute = paths::absolute(&place.folder, path);
@@ -434,7 +444,7 @@ fn check(
             }
             None => {
                 let target = target(path, place)?;
-                let reason = why_ask(&target, place, &own_settings);
+                let reason = why_ask(&target, place, &own_settings, temporary.as_deref());
                 (name(&target, place), reason)
             }
         };
@@ -479,18 +489,32 @@ fn still_own<T>(
     changed
 }
 
-/// Why the user has to approve a change to a file. `target` is where the path really leads.
-fn why_ask(target: &Path, place: &Workplace, own_settings: &OwnSettings) -> Option<String> {
+/// Why the user has to approve a change to a file. `target` is where the path really leads. `temporary` is from
+/// [`Locks::temporary`](crate::Locks::temporary).
+fn why_ask(
+    target: &Path,
+    place: &Workplace,
+    own_settings: &OwnSettings,
+    temporary: Option<&Path>,
+) -> Option<String> {
     if own_settings.contain(target) {
         return Some(OWN.into());
     }
-    if !place.trusted {
+    if !place.trusted && temporary.is_none() {
         return Some(UNTRUSTED.into());
     }
-    let may_change = in_place(place, own_settings, |it| may_change(target, it));
+    let may_change = match temporary {
+        // Elsewhere, even a new file can do harm, such as one that runs at the next start.
+        Some(temporary) => is_own(target, place, temporary),
+        None => in_place(place, own_settings, |it| may_change(target, it)),
+    };
     (!may_change).then(|| {
+        let trust = match place.trusted {
+            true => String::new(),
+            false => format!("{UNTRUSTED} "),
+        };
         let target = quote(&target.display().to_string());
-        format!("{target} is outside the project.")
+        format!("{trust}{target} is outside the project.")
     })
 }
 
@@ -567,13 +591,21 @@ fn is_in_wsl(path: &Path) -> bool {
 }
 
 /// The same for a call that may run now.
-fn find(path: &str, context: &ToolContext) -> Result<Target, String> {
+fn find(path: &str, context: &ToolContext, limits: &Limits) -> Result<Target, String> {
     let place = &context.place;
     let absolute = paths::absolute(&place.folder, path);
     if context.approved.is_none() && paths::away_from(&place.folder, &absolute).is_some() {
         return Err(format!("{path}: {MOVED_AWAY}"));
     }
     let target = target(path, place)?;
+    // Programs of strangers could have put a link there since it was checked.
+    if place.locks && !place.trusted && context.approved.is_none() {
+        let temporary = limits.locks.temporary(place);
+        let own_settings = limits.own_settings.get();
+        if why_ask(&target, place, &own_settings, temporary.as_deref()).is_some() {
+            return Err(format!("{path}: {MOVED}"));
+        }
+    }
     let name = match is_unclear(path, place) {
         true => target.display().to_string(),
         false => name(&target, place),
@@ -1858,7 +1890,7 @@ mod tests {
         let tools: [(&dyn Tool, Value); 3] = [
             (&write, json!({ "path": "a.txt", "content": "one" })),
             (&edit, edits.clone()),
-            (&Read::new(), json!({ "path": "a.txt" })),
+            (&Read::new(Arc::default()), json!({ "path": "a.txt" })),
         ];
         for (tool, arguments) in tools {
             let outcome = session.call(tool, arguments).await;
@@ -1960,9 +1992,12 @@ mod tests {
         let settings = session.folder().join("settings");
         fs::create_dir(&settings).unwrap();
         link_folder(session.scratch(), &session.folder().join("way out"));
-        let own = Arc::new(CurrentSettings::new(vec![settings.join("trust.json")]));
-        let edit = Edit::new(own.clone(), Arc::default(), Arc::default());
-        let write = Write::new(own, Arc::default());
+        let limits = Arc::new(Limits {
+            own_settings: CurrentSettings::new(vec![settings.join("trust.json")]).into(),
+            ..Limits::default()
+        });
+        let edit = Edit::new(limits.clone(), Arc::default(), Arc::default());
+        let write = Write::new(limits, Arc::default());
 
         let mut place = session.place(&edit);
         let ask = |path: &str, place: &Workplace| {
@@ -2046,9 +2081,8 @@ mod tests {
     async fn nobody_looks_at_another_computer_first() {
         let session = Session::new();
         let path = r"\\sepulkit.invalid\share\a";
-        let own = Arc::new(CurrentSettings::new(Vec::new()));
-        let edit = Edit::new(own.clone(), Arc::default(), Arc::default());
-        let write = Write::new(own, Arc::default());
+        let edit = tool();
+        let write = Write::new(Arc::default(), Arc::default());
         let change = json!({ "path": path, "old_text": "a", "new_text": "b" });
         let content = json!({ "path": path, "content": "b" });
         let tools: [(&dyn Tool, Value, &str); 2] =

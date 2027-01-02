@@ -4,8 +4,8 @@ use std::{fs, time::Duration};
 
 use sepulkit_core::{id::SessionId, time::Timestamp};
 use sepulkit_store::{
-    Store,
-    extensions::{Care, Change, Code, Extensions, NewVersion, SavedState, Term},
+    Care, Store,
+    extensions::{Change, Code, Extensions, NewVersion, SavedState, Term},
 };
 use tempfile::TempDir;
 

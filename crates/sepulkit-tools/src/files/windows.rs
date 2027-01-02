@@ -1,12 +1,12 @@
 #![allow(unsafe_code)]
 
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs::{self, File, Metadata, OpenOptions},
     io,
     mem::{offset_of, size_of},
     os::windows::{
-        ffi::{OsStrExt, OsStringExt},
+        ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     },
@@ -22,15 +22,14 @@ use windows_sys::Win32::{
     Security::{DACL_SECURITY_INFORMATION, GetKernelObjectSecurity, SetKernelObjectSecurity},
     Storage::FileSystem::{
         DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_SYSTEM,
-        FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_INFO_BY_HANDLE_CLASS, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_TRAVERSE, FileBasicInfo, FileDispositionInfo, FileRenameInfo,
-        FileRenameInfoEx, GetFinalPathNameByHandleW, READ_CONTROL, SetFileInformationByHandle,
-        WRITE_DAC,
+        FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_RENAME_INFO,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FileBasicInfo, FileDispositionInfo, FileRenameInfo,
+        FileRenameInfoEx, READ_CONTROL, SetFileInformationByHandle, WRITE_DAC,
     },
 };
 
 use crate::paths;
+pub use crate::paths::held::check_place;
 
 /// Flags of `FILE_RENAME_INFO`. With the second one, it doesn't matter that others still have the
 /// old file open, as long as they've agreed to it being deleted.
@@ -212,44 +211,6 @@ impl Drop for Draft {
     }
 }
 
-/// Fails if an open file isn't what's at this path without links. Somebody may have turned a folder into a link after it
-/// was checked where the path leads. Programs of strangers can do that while they run, and then the file could be any
-/// other one.
-pub fn check_place(file: &File, path: &Path) -> io::Result<()> {
-    let real = place_of(file)?;
-    match paths::is_in(&real, path) && paths::is_in(path, &real) {
-        true => Ok(()),
-        false => Err(io::Error::other(
-            "this leads somewhere else since a moment ago",
-        )),
-    }
-}
-
-/// Where an open file or folder really is.
-fn place_of(file: &File) -> io::Result<PathBuf> {
-    let mut name = vec![0; 300];
-    loop {
-        // SAFETY: The handle is open. Pointer and size describe `name`.
-        let length = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                name.as_mut_ptr(),
-                name.len() as u32,
-                0,
-            )
-        };
-        match length as usize {
-            0 => return Err(io::Error::last_os_error()),
-            length if length < name.len() => {
-                let name = OsString::from_wide(&name[..length]);
-                return Ok(paths::without_prefix(name.into()));
-            }
-            // It didn't fit, and this is how much it needs.
-            length => name.resize(length, 0),
-        }
-    }
-}
-
 /// Makes a folder and those above it that are missing. What's there of the path must be real.
 pub fn create_folders(folder: &Path) -> io::Result<()> {
     let missing = folder.ancestors().take_while(|it| !it.is_dir());
@@ -259,6 +220,7 @@ pub fn create_folders(folder: &Path) -> io::Result<()> {
     }
     let there = folder.ancestors().nth(missing.len());
     let there = there.ok_or(io::ErrorKind::NotFound)?;
+    let hold = |folder| super::patiently(|| paths::held::hold(folder));
     // None of them can become a link before the next one is made.
     let mut _held = hold(there)?;
     for folder in missing.into_iter().rev() {
@@ -270,19 +232,6 @@ pub fn create_folders(folder: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// As long as this is open, nobody can rename or delete the folder, and none of those above it either.
-pub fn hold(folder: &Path) -> io::Result<File> {
-    let held = super::patiently(|| {
-        OpenOptions::new()
-            // The least that counts as using it.
-            .access_mode(FILE_TRAVERSE)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(folder)
-    })?;
-    check_place(&held, folder)?;
-    Ok(held)
-}
 /// Makes sure that these are still in their places after a power failure.
 pub fn settle<'a>(drafts: impl Iterator<Item = &'a Draft>) {
     // Windows writes down in one list what happens to names, and this takes along all of it so far.

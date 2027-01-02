@@ -154,12 +154,34 @@ pub(crate) fn sync_folder(folder: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// How long a change waits if something else has the file locked.
+pub(crate) const LOCK_PATIENCE: Duration = Duration::from_secs(5);
+
 /// What a saved change survives.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Safety {
     PowerCut,
     /// Not even that, because nobody waits for the disk. Only for simulations.
     None,
+}
+
+/// How a change is saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Care {
+    /// It's on the disk when this returns.
+    Sync,
+    /// It survives everything but a power cut. That's enough for a click, and much faster. The next change of the same
+    /// file with [`Care::Sync`] takes it along.
+    Quick,
+}
+
+/// From now on, changes of this database are saved like this. Doesn't work in the middle of one.
+pub(crate) fn set_care(db: &Connection, safety: Safety, care: Care) -> rusqlite::Result<()> {
+    match (safety, care) {
+        (Safety::None, _) => Ok(()),
+        (Safety::PowerCut, Care::Sync) => db.execute_batch("PRAGMA synchronous = FULL"),
+        (Safety::PowerCut, Care::Quick) => db.execute_batch("PRAGMA synchronous = NORMAL"),
+    }
 }
 
 /// Opens a database for writing.
@@ -192,7 +214,7 @@ fn try_open(path: &Path, flags: OpenFlags, safety: Safety) -> Result<Connection,
     if db.is_readonly("main")? {
         return Err(StoreError::Disk("the file can't be written".into()));
     }
-    db.busy_timeout(Duration::from_secs(5))?;
+    db.busy_timeout(LOCK_PATIENCE)?;
     // The small cache is for the many sessions that can be open at once. The system caches the
     // files anyway. What SQLite only needs for a moment stays in memory, because it would put it
     // into the user's temporary folder.
@@ -352,6 +374,40 @@ impl From<rusqlite::types::FromSqlError> for StoreError {
 impl From<io::Error> for StoreError {
     fn from(error: io::Error) -> Self {
         Self::Disk(error.to_string())
+    }
+}
+
+/// To see what really gets to the disk.
+#[cfg(test)]
+pub(crate) mod testing {
+    use sepulkit_core::{agent::Status, id::SessionId, time::Timestamp};
+
+    use super::*;
+    use crate::SessionInfo;
+
+    /// How much there is in the log of a database. SQLite waits for the disk after it has written something there, and
+    /// only then.
+    pub fn written(path: &Path) -> u64 {
+        fs::metadata(path.with_extension("db-wal")).map_or(0, |log| log.len())
+    }
+
+    /// Whether it does so after each change.
+    pub fn is_careful(db: &Connection) -> bool {
+        let level = db.query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0));
+        level.unwrap() == 2
+    }
+
+    pub fn info() -> SessionInfo {
+        SessionInfo {
+            id: SessionId::new(),
+            title: String::new(),
+            folder: "somewhere".into(),
+            created: Timestamp(1),
+            changed: Timestamp(1),
+            status: Status::Idle,
+            grants: Vec::new(),
+            extra: Default::default(),
+        }
     }
 }
 

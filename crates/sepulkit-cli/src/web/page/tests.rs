@@ -8,7 +8,7 @@ use std::{
     thread,
 };
 
-use super::*;
+use super::{super::network::have_same_start, *};
 use flate2::{Compression, write::GzEncoder};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
@@ -468,6 +468,18 @@ fn the_own_network_is_known() {
         let url = Url::parse(&format!("http://{host}/")).unwrap();
         assert_eq!(is_near(&url), expected, "{host}");
     }
+    for (other, bits, expected) in [
+        ("2001:db8:7:8::1", 64, true),
+        ("2001:db8:7:9::1", 64, false),
+        ("2001:db8:7:9::1", 63, true),
+        ("2001:db8:7:8:9::1", 128, true),
+        ("2001:db8:7:8:9::2", 128, false),
+        ("2606:4700::1111", 0, false),
+    ] {
+        let own = "2001:db8:7:8:9::1".parse().unwrap();
+        let found = have_same_start(own, other.parse().unwrap(), bits);
+        assert_eq!(found, expected, "{other}/{bits}");
+    }
 }
 
 /// Gives these answers, one after the other.
@@ -549,6 +561,7 @@ async fn a_name_cant_lead_into_the_own_network_later() {
         let network = Network {
             names: names.clone(),
             is_near,
+            only_far: false,
         };
         let page = read_in(
             &network,
@@ -559,5 +572,31 @@ async fn a_name_cant_lead_into_the_own_network_later() {
         .await;
         assert_eq!(page.map(|page| page.text), expected, "{answers:?}");
         assert!(names.0.lock().unwrap().is_empty(), "{answers:?}");
+    }
+}
+
+/// An agent that's locked in can't get there on its own.
+#[tokio::test]
+async fn an_agent_of_a_stranger_stays_out_of_the_own_network() {
+    let site = Site::new(|_, stream| say(stream, HTML, b"Hello"));
+    let named = site.address.replace("127.0.0.1", "router.example");
+    for (address, answers, is_near, is_fine) in [
+        (&site.address, vec![], true, false),
+        (&named, vec![vec!["127.0.0.1"]], true, false),
+        (&named, vec![vec!["127.0.0.1"]], false, true),
+    ] {
+        let network = Network {
+            names: Arc::new(Stranger(Mutex::new(answers.into()))),
+            is_near: if is_near { |_| true } else { |_| false },
+            only_far: true,
+        };
+        let page = read_in(&network, address, false, Limits::default()).await;
+        let refusal = format!("{address}/ is in the user's own network. That needs `outside`.");
+        let expected = if is_fine {
+            Ok("Hello".into())
+        } else {
+            Err(refusal)
+        };
+        assert_eq!(page.map(|page| page.text), expected, "{address}");
     }
 }

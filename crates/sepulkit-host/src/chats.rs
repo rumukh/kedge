@@ -17,7 +17,7 @@
 
 use std::{
     cmp::Reverse,
-    fs, io,
+    fs, io, iter,
     path::{Component, Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
 };
@@ -87,6 +87,12 @@ impl Chats {
     pub fn find(&self, folder: &Path) -> Option<PathBuf> {
         let of_copilot = || inside(self.copilot.as_ref()?, 2, folder);
         self.own(folder).or_else(of_copilot)
+    }
+
+    /// Whether programs in this folder could change one of these.
+    pub fn are_in(&self, folder: &Path) -> bool {
+        let mut all = iter::once(&self.own).chain(&self.copilot);
+        all.any(|all| is_in(all, folder) || is_in(folder, all))
     }
 
     /// Makes a new one. Its name says from when it is, to the second: nobody should get one with the name of another one
@@ -480,6 +486,11 @@ mod tests {
         let named = copilot.join("2026-12-31/a-question");
         assert_eq!(chats.own(&named), None, "Sepulkit never deletes that one");
         assert_eq!(chats.find(&named.join("x")), Some(named));
+        // Programs that are at work there could change one.
+        for folder in [&root, &own, &copilot.join("2026-12-31")] {
+            assert!(chats.are_in(folder), "{folder:?}");
+        }
+        assert!(!chats.are_in(&root.join("sessions")));
         let outside = own.join("../sessions");
         for folder in [root, own, copilot.join("2026-12-31"), copilot, outside] {
             assert_eq!(chats.find(&folder), None, "{folder:?}");

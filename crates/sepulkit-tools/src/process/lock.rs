@@ -38,7 +38,7 @@ impl fmt::Display for NoLock {
         match self {
             Self::Unknown => f.write_str("this system can't lock programs in"),
             Self::TooMany => f.write_str("there were too many locks since the last start"),
-            Self::Refused(problem) => write!(f, "the system refuses the lock: {problem}"),
+            Self::Refused(problem) => write!(f, "there's a problem: {problem}"),
         }
     }
 }

@@ -25,6 +25,8 @@ tokio = { workspace = true, features = ["fs", "macros", "rt", "sync", "time"] }
 tokio-util.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+if-addrs.workspace = true
+windows-registry.workspace = true
 windows-sys = { version = "0.101.0", features = [
     "Wdk_Storage_FileSystem",
     "Wdk_System_Threading",

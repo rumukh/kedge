@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 
 mod known;
 pub use known::{AboutCalls, Call, Server, server};
+#[cfg(windows)]
 mod lock;
+#[cfg(windows)]
 pub use lock::{NoLock, Rights};
 mod variables;
 pub use variables::Variables;

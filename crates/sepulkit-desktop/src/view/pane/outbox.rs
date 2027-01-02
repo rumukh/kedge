@@ -32,7 +32,12 @@ impl Pane {
         let is_command = order.is_some();
         match order {
             Some(order) => drop(self.early.insert(outgoing.id, order)),
-            None => self.hidden.extend(self.trust.take().map(Note::Untrusted)),
+            None => {
+                let is_locked = self.extra(cx).locked;
+                let asked = self.trust.take();
+                let asked = asked.map(|folder| Note::Untrusted { folder, is_locked });
+                self.hidden.extend(asked);
+            }
         }
         if let Some(transcript) = &self.transcript
             && outgoing.replaces.is_none()

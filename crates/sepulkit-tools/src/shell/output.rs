@@ -13,6 +13,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use super::mask::Mask;
+
 /// How many bytes the model gets from the beginning, and the same number from the end.
 ///
 /// These are bytes and not characters, because that's closer to the number of tokens.
@@ -39,6 +41,7 @@ const LIVE_INTERVAL: Duration = Duration::from_millis(50);
 const LIVE_AMOUNT: usize = 32 * 1024;
 
 pub struct Output {
+    mask: Mask,
     cleaner: Cleaner,
     excerpt: Excerpt,
     file: Saved,
@@ -59,6 +62,9 @@ pub struct Packed {
     recent: String,
     silence: Duration,
     file: PackedFile,
+    /// If something is hidden, see [`Mask::going_on`].
+    #[serde(default)]
+    hides: Option<Vec<u8>>,
 }
 
 pub struct Collected {
@@ -83,6 +89,7 @@ impl Collected {
 impl Output {
     pub fn new(file: PathBuf, show: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
         Self {
+            mask: Mask::default(),
             cleaner: Cleaner::default(),
             excerpt: Excerpt::default(),
             file: Saved::new(file, LARGEST_FILE),
@@ -94,8 +101,14 @@ impl Output {
         }
     }
 
+    /// From now on, nobody sees what this hides, and it isn't in the file either.
+    pub fn hiding(self, mask: Mask) -> Self {
+        Self { mask, ..self }
+    }
+
     pub fn pack(&self) -> Packed {
         Packed {
+            hides: self.mask.held(),
             cleaner: self.cleaner.clone(),
             excerpt: self.excerpt.clone(),
             recent: self.recent.clone(),
@@ -107,6 +120,7 @@ impl Output {
     pub fn unpack(packed: Packed) -> Self {
         let now = Instant::now();
         Self {
+            mask: packed.hides.map(Mask::going_on).unwrap_or_default(),
             cleaner: packed.cleaner,
             excerpt: packed.excerpt,
             file: Saved::unpack(packed.file),
@@ -123,6 +137,14 @@ impl Output {
             return;
         }
         self.last = Instant::now();
+        let bytes = self.mask.hide(bytes, false);
+        self.take(&bytes);
+    }
+
+    fn take(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         self.file.write(bytes);
         let start = self.unseen.len();
         self.cleaner.push(bytes, &mut self.unseen);
@@ -192,6 +214,8 @@ impl Output {
     }
 
     pub fn finish(&mut self) -> Collected {
+        let rest = self.mask.hide(b"", true);
+        self.take(&rest);
         self.collect(Excerpt::default())
     }
 
@@ -674,6 +698,22 @@ mod tests {
         let mut excerpt = Excerpt::default();
         excerpt.push(text);
         excerpt.finish()
+    }
+
+    /// Not even while another host goes on with it.
+    #[test]
+    fn what_is_hidden_isnt_in_the_file_either() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("1.txt");
+        let mut output = Output::new(file.clone(), Arc::new(|_| {})).hiding(Mask::of_user());
+        output.push(b"one made-up-0123456789 KEY=made-up-0123");
+        assert_eq!(output.so_far().text, "one [hidden by Sepulkit] KEY=");
+        let packed = serde_json::to_string(&output.pack()).unwrap();
+        let mut output = Output::unpack(serde_json::from_str(&packed).unwrap());
+        output.push(b"456789 and made-up");
+        assert_eq!(output.finish().text, "[hidden by Sepulkit] and made-up");
+        let all = "one [hidden by Sepulkit] KEY=[hidden by Sepulkit] and made-up";
+        assert_eq!(fs::read_to_string(file).unwrap(), all);
     }
 
     #[test]

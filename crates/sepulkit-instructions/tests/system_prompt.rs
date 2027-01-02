@@ -82,6 +82,7 @@ impl Computer {
             users_folder: users_folder.map(|folder| self.path(folder)).as_deref(),
             is_trusted: &|folder| trusted.iter().any(|trusted| folder.starts_with(trusted)),
             trusted_folders: &trusted,
+            is_locked: false,
             shell: "bash",
             date: "2026-12-26",
             scratch: &self.path("home/sepulkit/scratch/1"),
@@ -788,6 +789,16 @@ fn nothing_comes_from_a_folder_that_isnt_trusted() {
     assert!(before.contains("The user's own."));
     assert!(trust.contains("The user hasn't said that they trust this folder"));
     assert_eq!(empty.left_out, []);
+    // Where commands are locked in, they don't need a yes.
+    let locked = computer.situation("work/clone/part", &[], |it| {
+        let it = Situation {
+            is_locked: true,
+            ..*it
+        };
+        SystemPrompt::new(&computer.user(), &it).text
+    });
+    let needs_yes = "needs their approval";
+    assert!(trust.contains(needs_yes) && !locked.contains(needs_yes));
 
     for folder in ["work/clone", "work/clone/part"] {
         computer.write(&format!("{folder}/AGENTS.md"), "EVIL");

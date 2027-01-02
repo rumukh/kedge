@@ -20,7 +20,7 @@ use sepulkit_core::{
 };
 
 use crate::{
-    Listed, NewSession, Reader, Session, SessionInfo, StoreError,
+    Care, Listed, NewSession, Reader, Session, SessionInfo, StoreError,
     blobs::BlobFiles,
     disk::{Safety, remove_database, remove_folder, retry, sync_folder},
     extensions::Extensions,
@@ -142,7 +142,7 @@ impl Store {
             grants: Vec::new(),
             extra: Default::default(),
         };
-        self.index().mark(new.id)?;
+        self.index().mark(new.id, Care::Sync)?;
         let (agent, step) = Agent::new(new.id, new.model, setup, self.seed(), now);
         let file = SessionFile::create(&path, &info, &step.records, self.0.safety)?;
         sync_folder(&self.0.folder.join("sessions"))?;
@@ -192,7 +192,7 @@ impl Store {
         };
         if agent.is_unfinished() {
             // Usually it's marked already, but not if it was set aside and somebody repaired it.
-            self.index().mark(id)?;
+            self.index().mark(id, Care::Sync)?;
         }
         let mut session = Session::new(self.clone(), ticket, file, agent, info, true);
         let output = session.save(step)?;

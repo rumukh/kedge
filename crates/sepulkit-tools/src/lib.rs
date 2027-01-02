@@ -30,9 +30,7 @@ mod process;
 mod read;
 mod recording;
 mod shell;
-// Nothing but tests uses it yet.
 #[cfg(windows)]
-#[cfg_attr(not(test), expect(dead_code))]
 mod stranger;
 #[cfg(test)]
 mod testing;
@@ -42,18 +40,20 @@ mod trust;
 pub use access::{Access, Ended, Kept, Over, Program, Reach};
 use automations::KnownAutomations;
 pub use automations::{AutomationCall, AutomationEffect, Automations, WorkCall};
-use edit::{Edit, Write};
+use edit::{Edit, Limits, Write};
 pub use edit::{file_at, paths_in};
 use files::{Journal, Permit};
 use keeping::Keeping;
-pub use process::{Lock, NoLock, Origin, Rights, Server, Thing, ThingRef};
+pub use process::{Origin, Server, Thing, ThingRef};
 use read::Read;
 pub use shell::{
     Commands, Held, Look, Offered, Ongoing, folder as shell_folder, keep_limits_up_to,
     temporary as temporary_folder,
 };
+pub use shell::{Locks, had_internet, knows_lock};
 use shell::{OwnPrograms, Shell};
 use trust::CurrentSettings;
+pub use trust::{ForStrangers, INTERNET};
 
 /// All the tools of an agent. One set is enough for all sessions.
 pub struct Tools {
@@ -63,6 +63,7 @@ pub struct Tools {
     own_settings: Arc<CurrentSettings>,
     keeping: Arc<Keeping>,
     journal: Arc<Journal>,
+    locks: Arc<Locks>,
 }
 
 impl Tools {
@@ -72,30 +73,43 @@ impl Tools {
     ///
     /// Fails if there's no shell.
     pub fn new(own_settings: Vec<PathBuf>) -> Result<Self, String> {
-        Self::with_programs(own_settings, &[], None)
+        Self::with_programs(own_settings, &[], None, None)
     }
 
     /// The same, but commands also find the programs in these folders. They come last in `PATH`, so
     /// they're only for computers that don't have them. If one isn't there, everything else works.
     ///
     /// `saved` is the folder for what agents throw away. Without one, nothing of it is saved.
+    ///
+    /// With `strangers`, commands are locked in where the user doesn't trust the folder, if the system can do that.
     pub fn with_programs(
         own_settings: Vec<PathBuf>,
         folders: &[PathBuf],
         saved: Option<PathBuf>,
+        strangers: Option<ForStrangers>,
     ) -> Result<Self, String> {
         let own_settings = Arc::new(CurrentSettings::new(own_settings));
         let own_programs = OwnPrograms::new(folders);
         let keeping = Arc::new(saved.map(Keeping::new).unwrap_or_default());
-        let shell = Shell::new(own_programs.clone(), own_settings.clone(), keeping.clone())?;
+        let locks = Arc::new(Locks::new(strangers, own_settings.clone()));
+        let shell = Shell::new(
+            own_programs.clone(),
+            own_settings.clone(),
+            keeping.clone(),
+            locks.clone(),
+        )?;
         let shell = Arc::new(shell);
         let journal = Arc::<Journal>::default();
-        let edit = Edit::new(own_settings.clone(), keeping.clone(), journal.clone());
+        let limits = Arc::new(Limits {
+            own_settings: own_settings.clone(),
+            locks: locks.clone(),
+        });
+        let edit = Edit::new(limits.clone(), keeping.clone(), journal.clone());
         let all: [Arc<dyn Tool>; 4] = [
             shell.clone(),
-            Arc::new(Read::new()),
+            Arc::new(Read::new(locks.clone())),
             Arc::new(edit),
-            Arc::new(Write::new(own_settings.clone(), keeping.clone())),
+            Arc::new(Write::new(limits, keeping.clone())),
         ];
         Ok(Self {
             shell,
@@ -104,6 +118,7 @@ impl Tools {
             own_settings,
             keeping,
             journal,
+            locks,
         })
     }
 
@@ -160,9 +175,16 @@ impl Tools {
         self.shell.ongoing()
     }
 
-    /// Deletes what agents have thrown away long ago. Call this now and then. It blocks.
+    /// Who knows which commands are locked in.
+    pub fn locks(&self) -> &Arc<Locks> {
+        &self.locks
+    }
+
+    /// Deletes what agents have thrown away long ago, and what was only for folders where nobody works any more. Call
+    /// this now and then. It blocks.
     pub fn clean(&self) {
         self.keeping.clean(|call| self.ongoing().has(call));
+        self.locks.clean();
     }
 
     /// Makes the next command start faster. Call this when one is likely to come soon, for example
@@ -190,6 +212,9 @@ pub const SERVER_MARK: &str = "SEPULKIT_SERVER";
 
 /// The file for images that a command wants to show. The same in `sepulkit-link`, which says more.
 pub const IMAGES_MARK: &str = "SEPULKIT_IMAGES";
+
+/// Keeps `sepulkit web` out of the user's own network. The same in `sepulkit-link`.
+pub const FAR_MARK: &str = "SEPULKIT_ONLY_FAR";
 
 /// Says that an agent runs this command. The same in `sepulkit-link`.
 pub const AGENT_MARK: &str = "SEPULKIT_AGENT";
@@ -318,6 +343,10 @@ mod tests {
             folder: folder.into(),
             scratch: folder.join("scratch"),
             trusted: true,
+            allows_all: false,
+            locks: false,
+            is_from_trusted: false,
+            internet: false,
             time_zone: None,
             work: None,
             trusted_folder: None,

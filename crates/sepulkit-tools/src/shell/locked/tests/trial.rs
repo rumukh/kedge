@@ -93,13 +93,13 @@ async fn on_this_computer() {
     }
     let mut place = Place::new();
     // The usual one may be from the Store, and then another one would have to be downloaded.
-    let usual = Interpreter::old(variables(&OwnPrograms::default())).unwrap();
+    let usual = || Interpreter::old(variables(&OwnPrograms::default())).unwrap();
     let project = place.project(&env::temp_dir());
     let plans = place.project(&env::temp_dir()).join("plans.txt");
     fs::write(&plans, "made up").unwrap();
 
-    let (mut session, shell) = place.lock_in(&usual, &project, false);
-    println!("The first lock is there. Now what has to work in it:");
+    let (mut session, shell) = place.session(usual(), &project, false);
+    println!("What has to work in the first lock:");
     let files = [
         "Set-Content a.txt x; Rename-Item a.txt b.txt -ErrorAction Stop; Remove-Item b.txt -ErrorAction Stop",
         "cmd /d /c 'echo x> a.txt && del a.txt && if exist a.txt exit /b 1'",
@@ -128,16 +128,16 @@ async fn on_this_computer() {
     }
 
     println!("How long it takes, in milliseconds:");
-    let mut locks = Vec::new();
+    let (usual, mut locks) = (usual(), Vec::new());
     for _ in 0..3 {
         let start = Instant::now();
         let wanted = Wanted {
             project: project.clone(),
-            more: &[],
+            is_from_trusted: false,
             internet: false,
         };
-        let stop = Stop::new().unwrap();
-        locks.push(lock_in(&usual, &place.folders, &wanted, &stop, &mut |_| {}).unwrap());
+        let (stop, say) = (Stop::new().unwrap(), &mut |_: &str| {});
+        locks.push(lock_in(&usual, &place.folders(), &wanted, &[], &stop, say).unwrap());
         println!("  to make a lock: {}", start.elapsed().as_millis());
     }
     for (name, shell) in [("with a lock", &locks[2]), ("without one", &usual)] {

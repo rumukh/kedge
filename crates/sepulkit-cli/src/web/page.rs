@@ -116,6 +116,13 @@ async fn read_in(network: &Network, address: &str, all: bool, limits: Limits) ->
         return Err("`sepulkit web` never signs in, so an address can't have a password.".into());
     }
     let mut guard = network.guard(&url);
+    if network.only_far {
+        let refusal = format!("{url} is in the user's own network. That needs `outside`.");
+        if is_near(&url) {
+            return Err(refusal);
+        }
+        guard.refuse_near(Some(refusal));
+    }
     let mut client = client_for(&url, &guard, limits)?;
     let until = Instant::now() + limits.all;
     let mut seen = HashSet::new();

@@ -25,7 +25,10 @@ use sepulkit_extension_messages::{
     NewState, Order, ProgramId, Reply, Saved, Session, Task, Thrown, Want, Wish, WishId, WorkId,
     parts::Part,
 };
-use sepulkit_store::extensions::{Care, Change, Term};
+use sepulkit_store::{
+    Care,
+    extensions::{Change, Term},
+};
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::{
     Semaphore,
