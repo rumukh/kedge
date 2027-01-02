@@ -415,6 +415,13 @@ impl Mentions {
                 _ => format!(" on {name}"),
             };
             match shown.and_then(|answer| answer.replies.get(&host.id)) {
+                // What it has said is still right if it goes away after that.
+                Some(Reply {
+                    left: 0,
+                    again: None,
+                    problem: None,
+                    ..
+                }) => {}
                 _ if !host.is_there(now) => away.push(name),
                 Some(Reply {
                     problem: Some(problem),
@@ -426,7 +433,6 @@ impl Mentions {
                     let left = count(*left, "conversation", "conversations");
                     gaps.push(format!("Still reading {left}{on}…"));
                 }
-                Some(Reply { again: None, .. }) => {}
                 _ => slow.push(name),
             }
         }
@@ -846,12 +852,23 @@ mod tests {
         let reading = "Still reading 2 conversations on server…";
         assert_eq!(search.gaps(), format!("{reading} {away}"));
         search.after(500);
+        // What's in the list isn't missing, even if nobody can ask for more.
+        search.take("server", "pearl", found(&[2], &[], 0, 0));
+        search.connect("server", false);
+        assert_eq!(
+            (search.rows(0), search.gaps()),
+            ("you: 1 s2".into(), away.into())
+        );
+
+        search.connect("server", true);
+        assert_eq!(search.look_for("old pearl"), both("old pearl"));
+        search.take("here", "old pearl", found(&[1], &[], 0, 0));
         let refused = JsonRpcError {
             code: METHOD_NOT_FOUND,
             message: "x".into(),
             data: None,
         };
-        search.fail("server", "pearl", Failure::Refused(refused));
+        search.fail("server", "old pearl", Failure::Refused(refused));
         let old = "What was said on server is missing. That needs a newer Sepulkit.";
         assert_eq!(search.gaps(), format!("{old} {away}"));
         assert!(search.mentions.is_known() && search.after(5_000).questions.is_empty());

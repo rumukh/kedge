@@ -14,7 +14,7 @@ use crate::{
     driver::{Driver, Part, Test, play as play_with},
     pair::Weather,
     rig::{Follower, Rig, Talk},
-    tests::{is_called, state_of, tell_the_rig},
+    tests::{is_called, state_of, tell_the_rig, until_told},
 };
 
 pub const PART: &str = "mentions";
@@ -55,6 +55,7 @@ pub const ALL: &[Test] = &[
             let part = Part::start(&pair.laptop, SERVER_PART);
             pair.laptop.wait_for_file("opened");
             pair.line.set(Weather::Gone);
+            pair.laptop.tell("gone");
             pair.laptop.wait_for_file("alone");
             pair.line.set(Weather::Fine);
             part.finish();
@@ -268,6 +269,7 @@ async fn find_it_everywhere(app: &mut Driver) {
     app.picture("opened");
 
     tell_the_rig("opened");
+    until_told(app, "gone").await;
     app.press("ctrl-k");
     app.type_at_once("pear");
     let missing = "What was said on server is missing, because there's no connection to it.";

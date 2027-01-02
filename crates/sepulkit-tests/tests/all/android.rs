@@ -717,7 +717,9 @@ async fn somebody_finds_what_was_said() {
         let is_over = |node: &Node| node.text != "In your prompts";
         nodes.iter().all(is_over).then_some(())
     });
+    // They were at that place the last time, so the app comes back to it.
     phone.tap("Oysters");
+    phone.tap("To the end");
     phone.find("Deterministic echo: Go on with 29");
 }
 
