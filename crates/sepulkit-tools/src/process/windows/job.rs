@@ -69,7 +69,8 @@ use windows_sys::{
                 GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION,
                 PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
                 PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_READ,
-                QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+                QueryFullProcessImageNameW, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                TerminateProcess, WaitForSingleObject,
             },
         },
     },
@@ -1017,7 +1018,9 @@ pub fn folder_of(id: usize) -> Option<PathBuf> {
 /// Whether nobody reads any more what a process prints. When somebody behind it in a pipe has seen enough, such as
 /// `Select-Object -First`, PowerShell only closes the pipe since version 7.7, and leaves the process alone.
 fn is_unheard(id: usize) -> bool {
-    /// Usually, it takes a few microseconds.
+    /// Until a new thread gets its turn. That can take long if the computer is busy with something else.
+    const LONGEST_START: Duration = Duration::from_secs(10);
+    /// From then on. Usually, it takes a few microseconds.
     const LONGEST: Duration = Duration::from_millis(50);
     let Some(output) = output_of(id) else {
         return false;
@@ -1025,9 +1028,17 @@ fn is_unheard(id: usize) -> bool {
     // As long as the process waits for somebody to take what it has written, Windows lets everybody wait who asks
     // about that pipe. So another thread does it, which goes on once the process has ended.
     let (sender, answer) = mpsc::channel();
-    let ask = move || _ = sender.send(has_no_reader(&output));
-    let asked = thread::Builder::new().name("pipe".into()).spawn(ask);
-    asked.is_ok() && answer.recv_timeout(LONGEST) == Ok(true)
+    let ask = move || {
+        let _ = sender.send(None);
+        let _ = sender.send(Some(has_no_reader(&output)));
+    };
+    let Ok(asks) = thread::Builder::new().name("pipe".into()).spawn(ask) else {
+        return false;
+    };
+    // It goes ahead of other programs, because whoever wants to know this waits for it.
+    // SAFETY: The handle is open, and the call is only about this thread.
+    unsafe { SetThreadPriority(asks.as_raw_handle(), THREAD_PRIORITY_HIGHEST) };
+    answer.recv_timeout(LONGEST_START).is_ok() && answer.recv_timeout(LONGEST) == Ok(Some(true))
 }
 
 /// The standard output of another process.
@@ -1117,11 +1128,14 @@ mod tests {
     use std::{
         os::windows::process::CommandExt,
         process::{Child, Command, Stdio},
+        sync::atomic::{AtomicBool, AtomicUsize},
     };
 
-    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentThread, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
 
-    use super::*;
+    use super::{super::Ahead, *};
 
     #[test]
     fn a_line_is_divided_as_its_program_does_it() {
@@ -1174,6 +1188,7 @@ mod tests {
         assert!(!is_unheard(id));
         drop(talks.stdout.take());
         assert!(is_unheard(id));
+        assert!(while_others_are_busy(|| is_unheard(id)));
 
         // Nobody takes what this one writes, so it soon waits for that. Then there's no answer.
         let mut waits = start(Command::new("cmd").raw_arg("/d /c for /l %i in (1,0,2) do @echo x"));
@@ -1190,6 +1205,31 @@ mod tests {
             child.kill().unwrap();
             child.wait().unwrap();
         }
+    }
+
+    /// Does something while others need all processors, and go ahead of every new thread.
+    fn while_others_are_busy<T>(work: impl FnOnce() -> T) -> T {
+        let others = thread::available_parallelism().unwrap().get();
+        let (busy, is_done) = (AtomicUsize::new(0), AtomicBool::new(false));
+        thread::scope(|scope| {
+            for _ in 0..others {
+                scope.spawn(|| {
+                    // SAFETY: It's only about this thread.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+                    busy.fetch_add(1, Ordering::Relaxed);
+                    while !is_done.load(Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                });
+            }
+            let _ahead = Ahead::new();
+            while busy.load(Ordering::Relaxed) < others {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let result = work();
+            is_done.store(true, Ordering::Relaxed);
+            result
+        })
     }
 
     /// It has ended, and has left another one behind.
