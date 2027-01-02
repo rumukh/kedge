@@ -30,10 +30,13 @@ use sepulkit_store::{
     extensions::{Change, Term},
 };
 use serde_json::{Value, json, value::RawValue};
-use tokio::sync::{
-    Semaphore,
-    mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-    oneshot,
+use tokio::{
+    sync::{
+        Semaphore,
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+        oneshot,
+    },
+    time::timeout,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -57,6 +60,10 @@ const TO_ANSWER: Patience = Patience {
     cpu: Duration::from_secs(3),
     total: Duration::from_secs(30),
 };
+
+/// How long the next version waits until the last one knows about it. Only code that keeps its process busy takes longer
+/// than a moment, and that isn't allowed for longer than this.
+const TO_RETIRE: Duration = TO_ANSWER.cpu;
 
 const REFRESH: Duration = Duration::from_secs(30);
 /// How much an extension can do at once through the host.
@@ -196,8 +203,8 @@ pub enum Command {
         /// name of that, and nothing was saved.
         done: oneshot::Sender<Result<(), String>>,
     },
-    /// Another one has taken over. This one still ends what it has begun.
-    Retire,
+    /// Another one has taken over. This one still ends what it has begun. As soon as it knows that, the sender fires.
+    Retire(oneshot::Sender<()>),
 }
 
 #[derive(Clone)]
@@ -235,7 +242,13 @@ pub struct Rest {
 }
 
 impl Runner {
-    pub fn start(owner: &Arc<Inner>, version: Arc<Version>) -> Self {
+    /// It begins once `last` has fired, which comes from the one before it. Until then, that one could still have a
+    /// program that both of them need, and nobody would know that it's about to end.
+    pub fn start(
+        owner: &Arc<Inner>,
+        version: Arc<Version>,
+        last: Option<oneshot::Receiver<()>>,
+    ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = RunnerId(NEXT.fetch_add(1, Ordering::Relaxed));
         let (commands, inbox) = unbounded_channel();
@@ -246,6 +259,9 @@ impl Runner {
         };
         let owner = owner.clone();
         owner.runtime.clone().spawn(async move {
+            if let Some(last) = last {
+                let _ = timeout(TO_RETIRE, last).await;
+            }
             let (end, rest) = match Actor::start(owner.clone(), id, version.clone()).await {
                 Ok(actor) => actor.run(inbox).await,
                 Err(end) => {
@@ -544,8 +560,9 @@ impl Actor {
                 let _ = done.send(refused.or(not_saved).map_or(Ok(()), Err));
                 Ok(())
             }
-            Command::Retire => {
+            Command::Retire(done) => {
                 self.retire();
+                let _ = done.send(());
                 Ok(())
             }
         }

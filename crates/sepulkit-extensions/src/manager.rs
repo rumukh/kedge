@@ -287,6 +287,8 @@ struct Entry {
     /// See [`Programs::fingerprint`].
     checked: String,
     runner: Option<Runner>,
+    /// Fires once the runner before this one knows that it was replaced.
+    last: Option<oneshot::Receiver<()>>,
     /// The times of the last ones.
     failures: VecDeque<Instant>,
     log: VecDeque<String>,
@@ -869,6 +871,7 @@ impl Entry {
             author: read(&installed.author),
             checked: installed.checked,
             runner: None,
+            last: None,
             failures: VecDeque::new(),
             log: VecDeque::new(),
         }
@@ -896,11 +899,14 @@ impl Entry {
         now().since(self.created) < TRIAL
     }
 
-    /// Whoever counts next takes over. This one ends what it has begun.
-    fn retire(&mut self) {
-        if let Some(runner) = self.runner.take() {
-            runner.send(Command::Retire);
-        }
+    /// Whoever counts next takes over. This one ends what it has begun. Returns what the next one has to wait for.
+    fn retire(&mut self) -> Option<oneshot::Receiver<()>> {
+        let Some(runner) = self.runner.take() else {
+            return self.last.take();
+        };
+        let (done, is_done) = oneshot::channel();
+        runner.send(Command::Retire(done));
+        Some(is_done)
     }
 }
 
@@ -1254,9 +1260,9 @@ impl Inner {
     /// The process of the version that counts. A new one first hears about all panels that somebody
     /// sees. The next thing that comes may be a click, and without the panel, that would do nothing.
     fn runner<'a>(self: &Arc<Self>, entry: &'a mut Entry, panels: &Panels) -> &'a Runner {
-        let version = &entry.version;
+        let (version, last) = (&entry.version, &mut entry.last);
         entry.runner.get_or_insert_with(|| {
-            let runner = Runner::start(self, version.clone());
+            let runner = Runner::start(self, version.clone(), last.take());
             for (key, watched) in panels.iter().filter(|(key, _)| version.has_panel(key)) {
                 runner.send(show_command(key, watched, version));
             }
@@ -1767,8 +1773,9 @@ impl Inner {
                 }
                 entry.log = std::mem::take(&mut before.log);
             }
-            if let Some(before) = &mut before {
-                before.retire();
+            let last = before.as_mut().and_then(Entry::retire);
+            if let Some(entry) = &mut entry {
+                entry.last = last;
             }
             state
                 .entries
