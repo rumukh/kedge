@@ -387,7 +387,13 @@ impl Document {
             let turn = &mut self.turns[index];
             let has_changed = turn.update(&view, index + 1 == last);
             turn.is_stale |= has_changed || turn.is_live() && is_active_elsewhere;
-            has_new_list |= has_changed && turn.take_new_list();
+            if has_changed && turn.take_new_list() {
+                has_new_list = true;
+                // What the host has said was about the old one. Only what it still has to say is about this one.
+                let number = turn.number;
+                let undos = &mut self.around.undos;
+                undos.retain(|it, state| it.turn != number || *state == undo::State::UnderWay);
+            }
         }
         if has_new_list {
             // What's in the list of the session may be in any other one, too.

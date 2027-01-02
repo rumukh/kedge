@@ -1044,12 +1044,9 @@ impl RowView {
             .items_center()
             .gap(space)
             .children(sign)
-            .children(says.map(|says| match edge {
-                Some(_) => div().flex_1().min_w_0().child(says),
-                None => div().min_w_0().child(says),
-            }))
-            .when(edge.is_some() && offer.done.is_none(), |line| {
-                line.child(div().flex_1())
+            .children(match edge {
+                Some(_) => Some(div().flex_1().min_w_0().children(says)),
+                None => says.map(|says| div().min_w_0().child(says)),
             })
             .children(button);
         let problem = match &offer.state {

@@ -745,6 +745,8 @@ fn taking_something_back_has_an_answer() {
     follower.apply(changes);
     assert!(new.clone().put_into(&mut chat.state));
     follower.update(&chat);
+    // What the host says about it is still on its way.
+    assert_eq!(follower.undos()[1], "Taken back [Put back] UnderWay");
     let done = Undid::Done {
         text: "Took back one change in `a.rs`.".into(),
         list: Some(new.list),
@@ -776,13 +778,16 @@ fn taking_something_back_has_an_answer() {
     follower.click(".  > quiet: b.rs (+1 −0)");
     assert_eq!(follower.undos()[1], "Taken back [Put back]");
 
-    // Somebody else has put it back. What's there stays until the new list has come, but the line is new at once.
+    // Somebody else has put it back. What's there stays until the new list has come, but the line is new at once, and
+    // nobody has to answer a question about the old one.
+    let before = show(&follower.document);
+    let order = follower.undo(1, false).unwrap();
+    follower.undone(&order, Ok(asks()));
     let newest = Summary {
         list: "x:/Some files changed?2".into(),
         ..summary("Some files changed", "no check seen")
     };
     assert!(newest.clone().put_into(&mut chat.state));
-    let before = show(&follower.document);
     follower.update(&chat);
     let after = show(&follower.document);
     assert_eq!(after[1], "#v quiet: Some files changed (no check seen)");

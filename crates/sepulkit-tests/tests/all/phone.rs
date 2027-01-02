@@ -1075,6 +1075,12 @@ async fn a_turn_on_the_phone_ends_with_what_it_has_changed() {
                 .is_some_and(|(_, button, done)| button.is_none() && done == "Taken back");
             (has_note == is_back && says_it == is_back).then_some(())
         });
+        // Whoever comes now gets the same.
+        let mut later = server.client().await;
+        later.open(&talk, Some(20)).await;
+        let turns = &later.chat(&talk).turns;
+        let has_same = |it: &Follower| (it.chat(&talk).turns == *turns).then_some(());
+        there.until("the new line", has_same).await;
     }
     for app in [&app, &watching] {
         assert_eq!(app.screen.problems, [""; 0]);
