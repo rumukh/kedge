@@ -23,7 +23,7 @@ use sepulkit_link::{
     attention::{Attention, MOST_NEEDS, Need, NeedKind},
     extension::{self, SessionExtra},
 };
-use sepulkit_store::{Listed, Store, StoreError};
+use sepulkit_store::{Listed, StoreError};
 use tokio::time::sleep;
 
 use crate::{
@@ -119,7 +119,7 @@ impl Notices {
         // There may be thousands of them, so what's most urgent has to come first here, too.
         let known = listed.iter().filter(|listed| listed.damaged.is_none());
         let mut waiting: Vec<(NeedKind, &Listed)> = known
-            .filter_map(|listed| Some((kind(summary::listed(listed).status)?, listed)))
+            .filter_map(|listed| Some((kind(summary::listed(&host.chats, listed).status)?, listed)))
             .collect();
         waiting.sort_by_key(|(kind, listed)| (*kind, Reverse(listed.info.changed)));
         let mut found = 0;
@@ -127,7 +127,7 @@ impl Notices {
             if found == MOST_NEEDS || host.stop.is_cancelled() {
                 break;
             }
-            let need = need_of(&host.store, listed).unwrap_or_else(|error| {
+            let need = need_of(host, listed).unwrap_or_else(|error| {
                 tracing::warn!(session = %listed.info.id, %error, "couldn't read a session");
                 None
             });
@@ -160,14 +160,14 @@ fn kind(status: u32) -> Option<NeedKind> {
 }
 
 /// The one of a session that isn't open. Asks the disk.
-fn need_of(store: &Store, listed: &Listed) -> Result<Option<Need>, StoreError> {
+fn need_of(host: &Host, listed: &Listed) -> Result<Option<Need>, StoreError> {
     let id = listed.info.id;
-    let reader = store.read(id)?;
+    let reader = host.store.read(id)?;
     let head = reader.heads(None, 1)?.pop();
     let Some(turn) = head.map(|head| reader.turn(head.id)).transpose()?.flatten() else {
         return Ok(None);
     };
-    let summary = summary::listed(listed);
+    let summary = summary::listed(&host.chats, listed);
     let unseen = Marks::of(&listed.info).unseen;
     Ok(match turn.head.ended {
         Some(_) => {

@@ -77,6 +77,7 @@ fn measure(user: &Path, folder: &Path, mut work: impl FnMut(&UserFolders, &Situa
     };
     let situation = Situation {
         folder,
+        is_chat: false,
         users_folder: Some(folder),
         is_trusted: &|_| true,
         trusted_folders: &[],

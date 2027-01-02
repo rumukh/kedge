@@ -168,19 +168,29 @@ async fn run(arguments: Arguments) -> Result<u8> {
         }
         _ => {}
     }
-    let is_talk = matches!(arguments.command, None | Some(Command::Open { .. }));
-    if is_talk && terminal::has_keys() {
+    if is_talk(&arguments) && terminal::has_keys() {
         terminal::keep_keys();
     }
     match or_ctrl_c(start(arguments)).await? {
         None => Ok(once::INTERRUPTED),
         Some(Next::End(code)) => Ok(code),
         // There, Ctrl+C is for the agent first.
-        Some(Next::Talk(link, talk)) if talk::has_terminal() => talk::run(*link, talk).await,
-        Some(Next::Talk(link, talk)) => {
-            let code = or_ctrl_c(talk::run(*link, talk)).await?;
+        Some(Next::Talk(link, talk, new_chat)) if talk::has_terminal() => {
+            talk::run(*link, talk, new_chat).await
+        }
+        Some(Next::Talk(link, talk, new_chat)) => {
+            let code = or_ctrl_c(talk::run(*link, talk, new_chat)).await?;
             Ok(code.unwrap_or(once::INTERRUPTED))
         }
+    }
+}
+
+/// Whether this is for a conversation, and not only for a single thing.
+fn is_talk(arguments: &Arguments) -> bool {
+    match &arguments.command {
+        None | Some(Command::Open { .. }) => true,
+        Some(Command::Chat { prompt, .. }) => prompt.is_empty() && !arguments.json,
+        _ => false,
     }
 }
 
@@ -202,7 +212,8 @@ async fn change(work: impl Future<Output = Result<()>>) -> Result<u8> {
 
 enum Next {
     End(u8),
-    Talk(Box<Link>, Talk),
+    /// The last part says whether it's a chat that was just created for this.
+    Talk(Box<Link>, Talk, bool),
 }
 
 async fn start(arguments: Arguments) -> Result<Next> {
@@ -220,8 +231,11 @@ async fn start(arguments: Arguments) -> Result<Next> {
     if allows_all {
         allow_all::check(&link)?;
     }
+    let is_talk = is_talk(&arguments);
+    let is_new_chat = is_talk && matches!(arguments.command, Some(Command::Chat { .. }));
     let talk = match arguments.command {
         None => talk::latest(&mut link).await?,
+        Some(Command::Chat { how, .. }) if is_talk => talk::new_chat(&mut link, &how).await?,
         Some(Command::StopHost) => {
             return once::stop_host_there(&mut link).await.map(Next::End);
         }
@@ -234,7 +248,7 @@ async fn start(arguments: Arguments) -> Result<Next> {
     if allows_all {
         allow_all::change_in(&mut link, &talk, Some(true)).await?;
     }
-    Ok(Next::Talk(Box::new(link), talk))
+    Ok(Next::Talk(Box::new(link), talk, is_new_chat))
 }
 
 /// Ctrl+C only ends this program. Then the result is `None`.

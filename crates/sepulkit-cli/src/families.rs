@@ -5,9 +5,11 @@ use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
     iter::successors,
+    ops::Deref,
 };
 
-use ahp_types::state::SessionSummary;
+use ahp_types::{common::ROOT_RESOURCE_URI, state::SessionSummary};
+use sepulkit_link::extension::{Along, GOES_ALONG, GoesAlong};
 
 use crate::{
     link::{Link, Result, Talk},
@@ -114,6 +116,8 @@ pub struct Chosen {
     rows: Vec<Row>,
     /// What else is below them.
     rest: Vec<SessionSummary>,
+    /// How many of them the user has named. They can name one twice, for example with its ID and its title.
+    named: usize,
 }
 
 impl Chosen {
@@ -127,7 +131,10 @@ impl Chosen {
             true => link.complete_list().await?,
             false => link.list().await?,
         };
-        let mut chosen = Self::default();
+        let mut chosen = Self {
+            named: named.len(),
+            ..Self::default()
+        };
         // The level of the one that's named, as long as the next ones are below it.
         let mut top = None;
         for (level, summary) in in_families(sessions.items) {
@@ -157,8 +164,8 @@ impl Chosen {
     }
 
     /// Whether the user hasn't named all of them.
-    pub fn has_more_than(&self, names: &[String]) -> bool {
-        self.rows.len() > names.len()
+    pub fn has_others(&self) -> bool {
+        self.rows.len() > self.named
     }
 
     pub fn describe(&self, link: &Link) -> Vec<String> {
@@ -170,6 +177,7 @@ impl Chosen {
         let all = self.rows.len();
         let copies = self.rows.iter().filter(|(_, it)| !work::was_used_here(it));
         let mut text = match copies.count() {
+            0 if all == 1 => "This deletes it for good.".to_owned(),
             0 => format!("This deletes all {all} for good."),
             copies if copies == all => {
                 "They stay in GitHub Copilot, but Sepulkit won't show them any more.".to_owned()
@@ -183,6 +191,24 @@ impl Chosen {
             text.push_str(" What's still at work stops.");
         }
         text
+    }
+
+    pub fn is_single(&self) -> bool {
+        self.rows.len() == 1
+    }
+
+    /// What goes, too, if the user wants that: what's in the folders of chats.
+    pub async fn files(&self, link: &mut Link) -> Result<Files> {
+        let has_folder = |(_, it): &Row| work::extra(it).chat_folder.is_some();
+        if !self.rows.iter().any(has_folder) {
+            return Ok(Files::default());
+        }
+        let sessions = self.rows.iter().map(|(_, it)| it.resource.clone());
+        let params = GoesAlong {
+            channel: ROOT_RESOURCE_URI.into(),
+            sessions: sessions.collect(),
+        };
+        link.request(GOES_ALONG, params).await.map(Files)
     }
 
     /// What the user should know if these are gone, and what's below them isn't.
@@ -201,6 +227,38 @@ impl Chosen {
             )
         };
         (!ids.is_empty()).then(text)
+    }
+}
+
+/// What goes together with sessions.
+#[derive(Default)]
+pub struct Files(Along);
+
+impl Deref for Files {
+    type Target = Along;
+
+    fn deref(&self) -> &Along {
+        &self.0
+    }
+}
+
+impl Files {
+    /// What the user should know before that. `None` if there's nothing.
+    pub fn describe(&self, is_single: bool) -> Option<String> {
+        /// So that it's still a sentence.
+        const MOST: usize = 5;
+        let mut names: Vec<_> = self.names.iter().take(MOST).cloned().collect();
+        let more = self.count.saturating_sub(names.len());
+        names.extend((more > 0).then(|| format!("{more} more")));
+        let last = names.pop()?;
+        let names = match names.is_empty() {
+            true => last,
+            false => format!("{} and {last}", names.join(", ")),
+        };
+        Some(match is_single {
+            true => format!("What's in its folder goes with it: {names}."),
+            false => format!("What's in the folders of chats goes with them: {names}."),
+        })
     }
 }
 
@@ -246,6 +304,23 @@ mod tests {
         // Somebody has deleted that one.
         assert_eq!(arranged("b<a c<b"), "b -c");
         assert_eq!(arranged("a<b x b<a"), "a -b x");
+    }
+
+    #[test]
+    fn the_user_knows_which_files_go_with_a_chat() {
+        let say = |names: &str, count| {
+            let names = names.split_whitespace().map(str::to_owned).collect();
+            let along = Files(Along {
+                names,
+                count,
+                ..Along::default()
+            });
+            along.describe(true).unwrap_or_default()
+        };
+        assert_eq!(say("", 0), "");
+        assert_eq!(say("a", 1), "What's in its folder goes with it: a.");
+        assert!(say("a b c", 3).ends_with(": a, b and c."));
+        assert!(say("a b c d e f", 9).ends_with(": a, b, c, d, e and 4 more."));
     }
 
     #[test]

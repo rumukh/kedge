@@ -37,7 +37,9 @@ use tokio::sync::oneshot;
 
 use crate::{
     AGENT_MARK, AutomationCall, CALL_MARK, FAR_MARK, IMAGES_MARK, KnownAutomations, SERVER_MARK,
-    SESSION_MARK, WORK_MARK, WorkCall, ZONE_MARK, arguments, call_check,
+    SESSION_MARK, WORK_MARK, WorkCall, ZONE_MARK, arguments,
+    automations::STARTS_AGENTS,
+    call_check,
     checks::{self, About, Run, Seen},
     failure, in_one_line,
     irreversible::{
@@ -153,7 +155,7 @@ struct State {
 }
 
 impl State {
-    /// These two are in the lock that they're from. A version before 0.10 doesn't look there. Otherwise, the `PATH` that a
+    /// These two are in the lock that they're from. A version before 0.11 doesn't look there. Otherwise, the `PATH` that a
     /// stranger has left behind would count outside after somebody has gone back to one.
     const FROM_LOCK: [&str; 2] = ["folder", "variables"];
 
@@ -1081,7 +1083,10 @@ impl Check {
             knows_other: false,
             may_look: true,
         };
-        self.why_ask(command, &at)
+        self.with_situation(command, &at, |it| {
+            let work = |_: bool, _: &[String], _: &[String]| Some(STARTS_AGENTS.to_owned());
+            why_ask(command, &Situation { work: &work, ..*it })
+        })
     }
 
     /// Why `sepulkit automation` may do something else than what was checked.

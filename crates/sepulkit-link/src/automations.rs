@@ -157,6 +157,9 @@ pub const DELETED: &str = "Its session was deleted.";
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LostSession {
+    /// It was a chat, so it had no folder but its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_chat: bool,
     /// Where its agent has worked. Missing if nobody knows it any more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<Uri>,
@@ -381,14 +384,14 @@ pub fn message(prompt: &str) -> Message {
     }
 }
 
-/// From now on, each run gets a new session in this folder.
-pub fn set_folder(definition: &mut AutomationDefinition, folder: Uri) {
+/// From now on, each run gets a new session in this folder. Without one, each of them is a chat.
+pub fn set_folder(definition: &mut AutomationDefinition, folder: Option<Uri>) {
     let extra = DefinitionExtra {
         session: None,
         ..DefinitionExtra::of(definition)
     };
     extra.put_into(definition);
-    definition.session.working_directories = Some(vec![folder]);
+    definition.session.working_directories = folder.map(|folder| vec![folder]);
 }
 
 /// Those that go on in this session, so they'd lose their place with it.

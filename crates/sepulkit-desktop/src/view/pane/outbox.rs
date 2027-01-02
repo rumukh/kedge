@@ -11,6 +11,7 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use super::{Event, Pane, TURNS};
 use crate::{
+    note::Note,
     outbox::{Delay, Destination, Ended, NewSession, Outcome, Sending, Wish},
     store::Store,
 };
@@ -31,7 +32,12 @@ impl Pane {
         let is_command = order.is_some();
         match order {
             Some(order) => drop(self.early.insert(outgoing.id, order)),
-            None => self.hidden.extend(self.trust.take()),
+            None => {
+                let is_locked = self.extra(cx).locked;
+                let asked = self.trust.take();
+                let asked = asked.map(|folder| Note::Untrusted { folder, is_locked });
+                self.hidden.extend(asked);
+            }
         }
         if let Some(transcript) = &self.transcript
             && outgoing.replaces.is_none()
@@ -91,7 +97,7 @@ impl Pane {
         let start = self.start.as_ref().and_then(|start| {
             let start = start.read(cx);
             Some(NewSession {
-                folder: start.folder()?.clone(),
+                place: start.place()?.clone(),
                 is_trusted: start.has_trusted(),
             })
         });

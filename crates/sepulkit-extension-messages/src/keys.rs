@@ -24,7 +24,7 @@ const NAMED: [&str; 14] = [
 const TAKEN: &str = "\
     ctrl-a ctrl-shift-a alt-a ctrl-b ctrl-c alt-c ctrl-shift-d ctrl-e ctrl-shift-e ctrl-f ctrl-h ctrl-i \
     ctrl-shift-i ctrl-k ctrl-shift-l ctrl-m ctrl-n ctrl-shift-n alt-n ctrl-o ctrl-shift-p ctrl-q \
-    ctrl-shift-r ctrl-shift-u ctrl-v ctrl-shift-v ctrl-x ctrl-shift-x ctrl-y alt-y ctrl-z ctrl-shift-z \
+    ctrl-shift-r ctrl-t ctrl-shift-u ctrl-v ctrl-shift-v ctrl-x ctrl-shift-x ctrl-y alt-y ctrl-z ctrl-shift-z \
     ctrl-0 ctrl-= ctrl-[ ctrl-] ctrl-, ctrl-. ctrl-enter alt-enter alt-escape \
     alt-shift-escape alt-space alt-shift-space ctrl-tab alt-tab alt-shift-tab ctrl-backspace \
     ctrl-shift-backspace ctrl-delete ctrl-up ctrl-shift-up alt-up alt-shift-up ctrl-down \
@@ -37,7 +37,7 @@ const TAKEN: &str = "\
 const TAKEN_ON_MAC: &str = "\
     ctrl-a ctrl-shift-a ctrl-b ctrl-c ctrl-shift-d ctrl-e ctrl-shift-e ctrl-f ctrl-shift-f ctrl-h \
     ctrl-shift-h ctrl-i ctrl-j ctrl-k ctrl-shift-l ctrl-m ctrl-shift-m ctrl-n ctrl-shift-n ctrl-o \
-    ctrl-shift-p ctrl-q ctrl-shift-r ctrl-shift-u ctrl-v ctrl-shift-v ctrl-w ctrl-shift-w ctrl-x \
+    ctrl-shift-p ctrl-q ctrl-shift-r ctrl-t ctrl-shift-u ctrl-v ctrl-shift-v ctrl-w ctrl-shift-w ctrl-x \
     ctrl-shift-x ctrl-z ctrl-shift-z ctrl-0 ctrl-shift-3 ctrl-shift-4 ctrl-shift-5 ctrl-= ctrl-[ \
     ctrl-] ctrl-, ctrl-. ctrl-` ctrl-shift-` ctrl-enter alt-enter ctrl-space ctrl-shift-space \
     ctrl-tab ctrl-shift-tab ctrl-backspace ctrl-shift-backspace alt-backspace ctrl-delete \

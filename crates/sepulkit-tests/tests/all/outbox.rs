@@ -4,7 +4,7 @@ use std::future::ready;
 
 use sepulkit_core::id::PromptId;
 use sepulkit_desktop::{
-    folder::Folder,
+    folder::{Folder, Workplace},
     link::Engine,
     outbox::{Destination, Ended, NewSession, Outbox, Wish},
     work::When,
@@ -29,7 +29,7 @@ fn an_app_without_a_window_sends_each_prompt_once() {
             session: talk.session.clone(),
             chat: talk.chat.clone(),
             start: Some(NewSession {
-                folder: Folder::from_path(&rig.project()),
+                place: Workplace::Folder(Folder::from_path(&rig.project())),
                 is_trusted: true,
             }),
             turns: 10,

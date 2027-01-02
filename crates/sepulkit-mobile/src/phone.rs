@@ -40,10 +40,10 @@ use sepulkit_desktop::{
     memory::Notebook,
     mentions::Mentions,
     message as prompts,
-    note::Note,
     notice::{self, Notice as Hurdle},
     outbox::{self, Destination, Ended, NewSession, Outcome},
-    sessions::Wish,
+    sessions::{Entry, Wish},
+    several,
     store::{self, Start as NewStart, State, Store},
     waiting::{usual, waits_for},
     words,
@@ -163,6 +163,9 @@ impl Phone {
             ears: Vec::new(),
             talks: Vec::new(),
             is_visible: false,
+            is_in_front: false,
+            rows: Vec::new(),
+            at: None,
             leaves: None,
             touched: None,
             listens: false,
@@ -178,6 +181,7 @@ impl Phone {
             offers: HashMap::new(),
             unsure: HashMap::new(),
             questions: 0,
+            goes_along: several::Files::default(),
             emptied: HashSet::new(),
             locked_out: HashSet::new(),
             panels: Vec::new(),
@@ -260,6 +264,11 @@ struct Core {
     /// The ones that were open lately. The last one comes first.
     talks: Vec<Talk>,
     is_visible: bool,
+    is_in_front: bool,
+    /// The list on the screen says that these need somebody.
+    rows: Vec<SessionKey>,
+    /// This conversation is on the screen. The ones before it can still be open.
+    at: Option<SessionKey>,
     /// Whoever has left the app a moment ago may be back until then.
     leaves: Option<Instant>,
     /// When somebody has touched the phone for the last time.
@@ -289,6 +298,8 @@ struct Core {
     unsure: HashMap<u64, Unsure>,
     /// How many of these questions there were since the start.
     questions: u64,
+    /// What else goes, if the user says yes to the last question before something is deleted.
+    goes_along: several::Files,
     /// Nothing of what's on these stays here, because the phone may be lost, see [`Core::empty`].
     emptied: HashSet<HostId>,
     /// These didn't let the phone in the last time, see [`Core::lock_out`].
@@ -513,6 +524,11 @@ impl Core {
     fn obey(&mut self, order: Order) {
         match order {
             Order::Look { is_visible } => self.look(is_visible),
+            Order::Front { is_in_front } => self.come_to_front(is_in_front),
+            Order::At { rows, session } => {
+                (self.rows, self.at) = (rows, session);
+                self.has_seen();
+            }
             Order::Touched => self.touch(),
             Order::Listen { always } => self.listens = always,
             Order::Check => self.check(),
@@ -739,7 +755,11 @@ impl Core {
                 name,
             } => self.attach_file(session, file, name),
             Order::Detach { session, id } => self.detach(&session, &id),
-            Order::Write { session, text } => self.write(&session, &text),
+            Order::Write { session, text } => {
+                // The keyboard is another window, so Android doesn't say that they've touched the phone.
+                self.touch();
+                self.write(&session, &text);
+            }
             Order::MoveDraft { from, to } => self.move_draft(&from, &to),
             Order::Send {
                 session,
@@ -976,6 +996,7 @@ impl Core {
             self.tell_seen(id);
             self.deliver_all(id);
             self.follow_automations(id);
+            self.has_seen();
         }
     }
 
@@ -1029,7 +1050,7 @@ impl Core {
                     self.tell_scopes(id);
                     self.note_talks(id);
                     self.settle(id);
-                    self.mark_open_as_read();
+                    self.has_seen();
                 }
                 // The device says that in another way, see `ears`.
                 News::Moment(..) => {}
@@ -1156,9 +1177,6 @@ impl Core {
             self.remember(&session);
         }
         self.has_seen();
-        if self.put_away(&session) {
-            self.tell(Show::NoticeOver { session });
-        }
         self.tidy_up();
     }
 
@@ -1247,7 +1265,7 @@ impl Core {
                 false => Trouble::NotShown(problem.to_string()),
             });
             talk.about.note();
-            core.mark_open_as_read();
+            core.has_seen();
         });
     }
 
@@ -1273,7 +1291,7 @@ impl Core {
             talk.about.note();
         }
         self.settle(id);
-        self.mark_open_as_read();
+        self.has_seen();
     }
 
     /// Lets go of conversations that nobody has looked at for a while.
@@ -1424,6 +1442,9 @@ impl Core {
         let usual = host.map(|host| usual(host, &session.session, chat.as_ref()));
         let desk = self.desk(session);
         desk.send(text, when, usual.unwrap_or_default(), chat.as_ref());
+        if let Some(talk) = self.talk(session) {
+            talk.moved_to = None;
+        }
         self.desk_changed(session);
         self.tell_attached(session, None);
         // It only gets a word if it takes a while.
@@ -1485,7 +1506,7 @@ impl Core {
         };
         let start = desk.start.as_ref().and_then(|start| {
             Some(NewSession {
-                folder: start.folder.clone()?,
+                place: start.place()?,
                 is_trusted: start.has_trusted,
             })
         });
@@ -1599,6 +1620,7 @@ fn show_host(host: &Host, ear: Option<&Ear>, is_locked_out: bool, now: Instant) 
         name: host.place().unwrap_or_default().to_owned(),
         address: device.and_then(|device| device.address.clone()),
         can_change: host.can_change(),
+        has_chats: host.has_chats() == Some(true),
         connection,
         problem,
         seen: seen.map(|seen| seen.as_millisecond()),
@@ -1672,12 +1694,13 @@ fn about(
     // If somebody has just deleted it, the user still knows what it was.
     let title = title.or_else(|| Some(&talk.told.as_ref()?.title));
     let folder = entry.and_then(|entry| entry.folder.as_ref());
-    let project = entry.map(|entry| entry.project.name.clone());
+    let project = entry.map(|entry| entry.about().to_owned());
     if !talk.is_main() {
         // Everything else is about the agent.
         return message::Talk {
             title: title.cloned().unwrap_or_default(),
-            project: project.filter(|name| !name.is_empty()),
+            project,
+            is_chat: entry.is_some_and(Entry::is_chat),
             place: host.place().unwrap_or_default().to_owned(),
             folder: folder.map(|folder| host.paths.show(folder)),
             branch: Some(describe_branch(chat)),
@@ -1694,7 +1717,7 @@ fn about(
     let can_change = host.can_change();
     // This one can be different from all others, so before it's there, nobody knows.
     let allows_all = state.map_or(AllowsAll::No, |_| start::allows_all(host, &extra));
-    let notes = Note::all(host, session, &talk.chat).into_iter();
+    let notes = start::notes(host, talk).into_iter();
     let notes = notes.filter(|note| can_change || !note.is_a_question());
     let notes = notes.filter(|note| !talk.hidden.contains(&note.text(host.place())));
     let notes = notes.map(|note| message::Note {
@@ -1705,7 +1728,9 @@ fn about(
     let choice = extra.model.as_ref();
     message::Talk {
         title: title.cloned().unwrap_or_default(),
-        project: project.filter(|name| !name.is_empty()),
+        project,
+        is_chat: entry.is_some_and(Entry::is_chat),
+        lacks_folder: extra.folder_missing,
         place: host.place().unwrap_or_default().to_owned(),
         folder: folder.map(|folder| host.paths.show(folder)),
         is_trusted: extra.trusted,
@@ -1753,8 +1778,12 @@ fn about_new(host: &Host, desk: &Desk, start: &NewStart, now: Instant) -> messag
     let choice = start.model.clone().or_else(|| host.chosen(None));
     let note = start::before_start(host, start).filter(|_| host.can_change());
     message::Talk {
-        title: "New session".into(),
+        title: match start.is_chat {
+            true => "New chat".into(),
+            false => "New session".into(),
+        },
         project: folder.map(|folder| folder.name().to_owned()),
+        is_chat: start.is_chat,
         place: host.place().unwrap_or_default().to_owned(),
         folder: folder.map(|folder| host.paths.show(folder)),
         is_trusted: folder.map(|folder| start.has_trusted || host.trusts(folder)),

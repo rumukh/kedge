@@ -10,7 +10,7 @@ use crate::{
     finder::{Finder, Found},
     folder::Folder,
     host::{self, Skill},
-    sessions::Entry,
+    sessions::{CHAT, Entry},
 };
 
 const MOST_FILES: usize = 20;
@@ -145,7 +145,10 @@ impl Pane {
         found
             .map(|entry| Suggestion {
                 label: entry.title.clone(),
-                detail: format!("Session in {}", entry.project.name),
+                detail: match entry.is_chat() {
+                    true => CHAT.to_owned(),
+                    false => format!("Session in {}", entry.project.name),
+                },
                 choice: Choice::Session(Session {
                     id: entry.key.id().to_owned(),
                     title: entry.title.clone(),

@@ -110,7 +110,7 @@ fn names(app: &mut Driver) -> Vec<String> {
     rows.iter().map(|row| app.label(("name", *row))).collect()
 }
 
-async fn until_names(app: &mut Driver, names: &[&str]) {
+pub async fn until_names(app: &mut Driver, names: &[&str]) {
     let start = Instant::now();
     loop {
         let found = self::names(app);
@@ -132,6 +132,15 @@ async fn until_shown(app: &mut Driver, title: &str) {
         .await;
 }
 
+/// The same, and the user has seen it. If they left before it was there, it would still be new.
+async fn until_read(app: &mut Driver, title: &str) {
+    until_shown(app, title).await;
+    app.until_it("a session that was read", |frame, cx| {
+        state_of(frame, title, cx) == Some(State::Quiet)
+    })
+    .await;
+}
+
 async fn open(app: &mut Driver) {
     until_names(app, &CLOSED).await;
     app.until_label(opener(2), "3 sessions below it: 3 are new")
@@ -145,14 +154,14 @@ async fn open(app: &mut Driver) {
     app.picture("open");
     // The keys go from row to row, whatever those are below.
     app.click(session(2));
-    until_shown(app, PLAN).await;
+    until_read(app, PLAN).await;
     app.press("ctrl-pagedown");
-    until_shown(app, DRUM).await;
+    until_read(app, DRUM).await;
     app.press("ctrl-pagedown");
-    until_shown(app, BELL).await;
+    until_read(app, BELL).await;
     // One without a row is still the next one that's new.
     app.press("f8");
-    until_shown(app, OLD).await;
+    until_read(app, OLD).await;
     app.press("f8");
     until_shown(app, CHECK).await;
     app.until_label(opener(3), "1 session below it").await;
@@ -279,7 +288,7 @@ const MOVE: Duration = Duration::from_millis(400);
 /// What's next to go, in the menu of a session and in the one of what's left over.
 const ARCHIVE: usize = 3;
 const ARCHIVE_BELOW: usize = 4;
-const DELETE: usize = 5;
+pub const DELETE: usize = 5;
 const DELETE_ALL: usize = 4;
 
 async fn go(app: &mut Driver) {

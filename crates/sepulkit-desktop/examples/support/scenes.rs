@@ -14,7 +14,7 @@ use image::RgbaImage;
 use sepulkit_desktop::{
     automations::Key,
     change::Versioned,
-    folder::Folder,
+    folder::{Folder, Workplace},
     host::Host,
     key::{HostId, SessionKey},
     link::{Connection, Link, Update},
@@ -574,7 +574,7 @@ const SCENES: &[Scene] = &[
         updates: new_user,
         there: nothing,
         then: |frame, window, cx| {
-            let folder = Folder::new(r"C:\work\recipes");
+            let folder = Workplace::Folder(Folder::new(r"C:\work\recipes"));
             frame.start(&HostId::here(), Some(folder), window, cx);
         },
         typed: "",
@@ -597,7 +597,7 @@ const SCENES: &[Scene] = &[
         there: || server("full", 1 | 32),
         then: |frame, window, cx| {
             let there = id_there(frame, cx);
-            let folder = Folder::new("/srv/monitoring");
+            let folder = Workplace::Folder(Folder::new("/srv/monitoring"));
             frame.start(&there, Some(folder), window, cx);
         },
         typed: "Tell me when the disk is nearly full",
@@ -608,7 +608,7 @@ const SCENES: &[Scene] = &[
         updates: host,
         there: nothing,
         then: |frame, window, cx| {
-            let folder = Folder::new(r"C:\work\website");
+            let folder = Workplace::Folder(Folder::new(r"C:\work\website"));
             frame.start(&HostId::here(), Some(folder), window, cx);
         },
         typed: "The menu should also work with the keyboard",
@@ -982,6 +982,24 @@ const SCENES: &[Scene] = &[
         there: nothing,
         then: open,
         typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "chats-where",
+        updates: families,
+        there: nothing,
+        then: |frame, window, cx| frame.start(&HostId::here(), None, window, cx),
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "chats-new",
+        updates: families,
+        there: nothing,
+        then: |frame, window, cx| {
+            frame.start(&HostId::here(), Some(Workplace::Chat), window, cx);
+        },
+        typed: "How long do lentils have to cook? I have the small green ones.",
         keys: &[],
     },
     Scene {

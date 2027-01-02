@@ -122,8 +122,8 @@ fn what_an_agent_has_started_goes_with_its_session() {
     fine(&rig, &["unarchive", "--recursive", &own]);
     assert_eq!(titles(&[]), all);
 
-    // Nobody has named all of them, so they say yes to that.
-    let unsure = sepulkit(&rig, &["delete", "--recursive", &own]);
+    // Nobody has named all of them, so they say yes to that. It's still one if they name it in several ways.
+    let unsure = sepulkit(&rig, &["delete", "--recursive", &own, top, &own]);
     assert_eq!(unsure.code, 1);
     for part in [
         top,

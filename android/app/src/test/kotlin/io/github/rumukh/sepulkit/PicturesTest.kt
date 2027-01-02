@@ -360,6 +360,10 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                         Screen({ phone(listOf(newSession)) }) {
                             ConversationScreen(it, newSession.session, null, {}, {}, {}, {})
                         },
+                    "new-chat" to
+                        Screen({ phone(listOf(newChat)) }) {
+                            ConversationScreen(it, newChat.session, null, {}, {}, {}, {})
+                        },
                     "attached" to
                         Screen(::phoneWithPictures) {
                             ConversationScreen(it, newSession.session, null, {}, {}, {}, {})
@@ -463,10 +467,11 @@ class PicturesTest(private val name: String, private val screen: Screen) {
                             val title = "Make the cache faster, and add a test for a damaged index"
                             val chosen = Chosen(key, title, "server", false, false, false, null)
                             Column(Modifier.background(look.background)) {
-                                SessionActions(chosen, {}, {}, null) {}
+                                SessionActions(chosen, {}, {}, null, {}) {}
                                 val away = "laptop isn't there, so nothing about this can be changed."
-                                SessionActions(chosen.copy(refusal = away), {}, {}, {}) {}
-                                SessionActions(chosen.copy(hasBelow = true, news = listOf("1")), {}, {}, {}) {}
+                                SessionActions(chosen.copy(refusal = away), {}, {}, {}, null) {}
+                                val above = chosen.copy(hasBelow = true, news = listOf("1"))
+                                SessionActions(above, {}, {}, {}, null) {}
                             }
                         },
                     "runs" to

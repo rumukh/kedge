@@ -30,6 +30,12 @@ val json = Json {
 sealed interface Order {
     @Serializable @SerialName("look") data class Look(val isVisible: Boolean) : Order
 
+    @Serializable @SerialName("front") data class Front(val isInFront: Boolean) : Order
+
+    @Serializable
+    @SerialName("at")
+    data class At(val rows: kotlin.collections.List<SessionKey>, val session: SessionKey?) : Order
+
     @Serializable @SerialName("touched") data object Touched : Order
 
     @Serializable @SerialName("listen") data class Listen(val always: Boolean) : Order
@@ -552,6 +558,8 @@ data class Host(
     val version: String?,
     val alerts: Alerts,
     val need: Need? = null,
+    /** Whether a session can go without a folder there. */
+    val hasChats: Boolean = false,
 )
 
 /** What a device needs before agents can work there, or what it's busy with. */
@@ -808,6 +816,10 @@ enum class InBackground {
 data class About(
     val title: String = "",
     val project: String? = null,
+    /** It isn't about a project. */
+    val isChat: Boolean = false,
+    /** The folder isn't there any more. */
+    val lacksFolder: Boolean = false,
     val place: String = "",
     val folder: String? = null,
     val isTrusted: Boolean? = null,

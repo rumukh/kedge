@@ -40,6 +40,7 @@ use crate::{
     Clean, Parts, Protect, WarmUp,
     ask::MOST_QUESTIONS,
     automations::Automations,
+    chats::Chats,
     choices::Choices,
     connection::Who,
     devices::Devices,
@@ -84,6 +85,7 @@ pub struct Host {
     pub imports: Imports,
     pub extensions: Extensions,
     pub automations: Automations,
+    pub chats: Chats,
     pub remembered: Remembered,
     pub handover: Handover,
     pub updates: Updates,
@@ -174,6 +176,7 @@ impl Host {
         remembered.set_sources(sources.ids());
         let memory = remembered.get();
         let imports = Imports::new(&store, folder, parts.copilot.as_deref(), &memory.models);
+        let chats = Chats::new(folder, parts.copilot.as_deref());
         let identity = Identity {
             instance: uuid::Uuid::new_v4(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -212,6 +215,7 @@ impl Host {
                 choices: Some(choices.show(&memory, None)),
                 allows_all: Some(allows_all),
                 locks_strangers: parts.locks.are_on(),
+                has_chats: true,
                 last_change: None,
             }),
             notices: Notices::new(),
@@ -223,6 +227,7 @@ impl Host {
             imports,
             extensions,
             automations: Automations::new(parts.commands, parts.clock, parts.look_at_clock),
+            chats,
             remembered,
             handover,
             updates: Updates::default(),
@@ -301,7 +306,10 @@ impl Host {
         // If they're off, nobody looks at anything for that.
         self.locks.are_on()
             && (!allows_all || self.settings.lock_with_allow_all)
-            && !self.remembered.trusts_part_of(folder)
+            && !self.chats.are_in(folder)
+            && !self
+                .remembered
+                .trusts_part_of(folder, |it| self.chats.find(it).is_some())
     }
 
     /// Whether it's possible at the moment.
@@ -321,8 +329,7 @@ impl Host {
     ) -> SystemPrompt {
         let date = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
         let may_lock = folder.is_some_and(|it| {
-            let is_trusted = self.remembered.is_trusted(it);
-            !is_trusted && self.locks.can(it) && self.locks(it, allows_all)
+            !self.is_trusted(it) && self.locks.can(it) && self.locks(it, allows_all)
         });
         let folder = folder.unwrap_or(&self.user_folders.sepulkit);
         let scratch = self.store.scratch_path(session);
@@ -344,13 +351,15 @@ impl Host {
         date: &str,
         look: impl FnOnce(&Situation) -> T,
     ) -> T {
+        let is_chat = self.chats.find(folder).is_some();
         look(&Situation {
             folder,
+            is_chat,
             users_folder: match sent_from {
                 Some(it) => it.folder.as_deref(),
-                None => Some(folder),
+                None => (!is_chat).then_some(folder),
             },
-            is_trusted: &|folder| self.remembered.is_trusted(folder),
+            is_trusted: &|folder| self.is_trusted(folder),
             trusted_folders: &self.remembered.trusted_folders(),
             is_locked: false,
             shell: self.shell,
@@ -368,7 +377,7 @@ impl Host {
         places: &[PathBuf],
         known: &BTreeSet<String>,
     ) -> Vec<Instructions> {
-        if !self.remembered.is_trusted(folder) {
+        if !self.is_trusted(folder) {
             return Vec::new();
         }
         let real = |place: &PathBuf| {
@@ -689,6 +698,13 @@ impl Host {
                 return Err(Fault::invalid(message));
             }
         };
+        // An earlier version may have asked about it.
+        let was_asked = self.remembered.is_trusted(&real);
+        if !trusted && self.chats.find(&real).is_some() && !was_asked {
+            return Err(Fault::invalid(
+                "This folder is only for a chat. What's in there comes from its agent, so it always counts as trusted.",
+            ));
+        }
         let (mut was_trusted, mut above) = (false, None);
         let changed = self.remembered.change(|memory| {
             was_trusted = memory.distrust(&real);
@@ -713,7 +729,7 @@ impl Host {
         }
         self.show_memory();
         self.sessions.tell_all(|| Job::TrustChanged);
-        let is_trusted = |folder: &Path| self.remembered.is_trusted(folder);
+        let is_trusted = |folder: &Path| self.is_trusted(folder);
         self.extensions.all.trust_changed(is_trusted);
         Ok(still)
     }

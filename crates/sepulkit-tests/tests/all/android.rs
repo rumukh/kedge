@@ -273,6 +273,22 @@ impl Phone {
         });
     }
 
+    /// Android doesn't let each notification ring, but it writes down what it has done.
+    fn wait_for_sound(&self, talk: &Talk) {
+        let alerts = "logcat -b events -d -v raw notification_alert:I '*:S'";
+        let start = Instant::now();
+        loop {
+            let alerts = self.shell([alerts]);
+            // Each line has the key of the notification, and whether it has vibrated and made a sound.
+            let mut its = alerts.lines().filter(|line| line.contains(&talk.session));
+            if its.any(|line| line.contains(",1,1,")) {
+                return;
+            }
+            assert!(start.elapsed() < PATIENCE, "it's silent: {alerts}");
+            sleep(Duration::from_millis(300));
+        }
+    }
+
     /// The user does something else, and Android needs the memory.
     fn end_app(&self) {
         self.shell(["input", "keyevent", "KEYCODE_HOME"]);
@@ -336,7 +352,10 @@ impl Phone {
         let start = Instant::now();
         loop {
             let nodes = self.nodes();
-            if let Some(found) = look(&nodes) {
+            if let Some((message, button)) = too_slow(&nodes) {
+                note(&*message.text);
+                self.tap_at(button.middle);
+            } else if let Some(found) = look(&nodes) {
                 return found;
             }
             let texts: Vec<_> = nodes.iter().map(|node| &node.text).collect();
@@ -455,6 +474,37 @@ impl Drop for Asleep<'_> {
     }
 }
 
+/// The home screen doesn't react, like on a slow phone. Until it's there, Android doesn't say that nobody sees the app
+/// any more. At the end, there's a new one, like after an update.
+struct SlowHome<'a> {
+    phone: &'a Phone,
+    package: String,
+}
+
+impl<'a> SlowHome<'a> {
+    const WHICH: &'static str = "-a android.intent.action.MAIN -c android.intent.category.HOME";
+
+    fn new(phone: &'a Phone) -> Self {
+        let which = ["cmd", "package", "resolve-activity", "--brief", Self::WHICH];
+        let found = phone.shell(which);
+        let activity = found.lines().last().unwrap_or_default();
+        let (package, _) = activity.split_once('/').expect("a home screen");
+        let process = phone.shell(["pidof", package]);
+        phone.shell(["su", "0", "kill", "-STOP", process.trim()]);
+        let package = package.to_owned();
+        Self { phone, package }
+    }
+}
+
+impl Drop for SlowHome<'_> {
+    fn drop(&mut self) {
+        self.phone.tidy_up(&[
+            &["am", "force-stop", &self.package],
+            &["am", "start", Self::WHICH],
+        ]);
+    }
+}
+
 /// If a tour fails, this says where it was, and what the phone knows about it.
 impl Drop for Phone {
     fn drop(&mut self) {
@@ -518,6 +568,17 @@ const SCREEN: [&str; 4] = ["exec-out", "uiautomator", "dump", "/dev/tty"];
 /// What the answer to [`SCREEN`] has in it.
 fn nodes_in(screen: &str) -> Vec<Node> {
     screen.split("<node ").skip(1).filter_map(read).collect()
+}
+
+/// On a busy computer, something of Android's own can be too slow. The message about that covers everything until
+/// somebody taps on "Wait", even if it works again by then. This returns both. If it's our app that doesn't respond,
+/// the message has to stay, because then the tour has found something.
+fn too_slow(nodes: &[Node]) -> Option<(&Node, &Node)> {
+    let is_message = |node: &&Node| {
+        node.text.ends_with(" isn't responding") && !node.text.starts_with("Sepulkit")
+    };
+    let message = nodes.iter().find(is_message)?;
+    Some((message, nodes.iter().find(|node| node.text == "Wait")?))
 }
 
 /// Reads one node from the XML of `uiautomator`. `None` if it has no words.
@@ -631,7 +692,7 @@ async fn somebody_starts_a_session() {
     assert_eq!(there.extra(&talk).trusted, Some(true));
 
     phone.shell(["input", "keyevent", "KEYCODE_HOME"]);
-    // Somebody who has just left is still there for a while, so it doesn't ring.
+    // On a slow phone, the conversation is still there for a moment, and then they'd have seen the answer.
     sleep(Duration::from_secs(8));
     there.ask(&talk, &prompt("Go on", &[say("One.")])).await;
     phone.wait_for_notice("One.");
@@ -843,7 +904,11 @@ async fn a_phone_in_a_pocket_rings() {
     let (server, line, mut there) = server().await;
     let phone = Phone::with_new_app(&limit);
     phone.allow_everything();
+    // Newer versions of Android become silent if there are many notifications in a short time, and each run has many.
+    phone.shell(["settings put system notification_cooldown_enabled 0"]);
     phone.pair(&there, &line, "At once").await;
+    // The first question comes while the app is still on the screen, but nobody looks at it any more.
+    let home = SlowHome::new(&phone);
     phone.shell(["input", "keyevent", "KEYCODE_HOME"]);
     let first = ask(&mut there, &server, "first").await;
     phone.wait_for_questions(&["first"]);
@@ -851,6 +916,10 @@ async fn a_phone_in_a_pocket_rings() {
     let asleep = Asleep::new(&phone);
     let second = ask(&mut there, &server, "second").await;
     phone.wait_for_questions(&["first", "second"]);
+    // If the app left it to Android to make a bundle of them, only the first one would ring on Android 16.
+    phone.wait_for_sound(&second);
+    // If what was on top of the app ends, Android 10 starts the app for a moment, although the screen is off.
+    drop(home);
     // The network has forgotten the connection, and nobody has told the phone. If Android changes to another
     // network at that moment, the app finds out by itself, and then this has to happen once more.
     let mut tries = 0;
@@ -870,8 +939,7 @@ async fn a_phone_in_a_pocket_rings() {
     phone.wait_for_questions(&["first", "second", "third"]);
     drop(asleep);
 
-    // Whoever is at the computer stops the first one. From four on, Android bundles them, and a tap
-    // on such a bundle only opens the app.
+    // Whoever is at the computer stops the first one.
     there.stop(&first, "first").await.unwrap();
     phone.wait_for_questions(&["second", "third"]);
     phone.kill_app();
@@ -888,6 +956,39 @@ async fn a_phone_in_a_pocket_rings() {
     let question = there.question(&fourth).await;
     there.answer(&fourth, &question, true, None).await.unwrap();
     phone.find("It's done.");
+
+    // Two of them make a bundle. Whether it's open is up to Android, so this is only what a tap on it does: it leads
+    // to the list, also if the app was somewhere else. In the settings, nothing says that an agent needs them.
+    phone.shell(["input", "keyevent", "KEYCODE_HOME"]);
+    ask(&mut there, &server, "fifth").await;
+    ask(&mut there, &server, "sixth").await;
+    phone.wait_for_questions(&["fifth", "sixth"]);
+    let activity = format!("{APP}/.MainActivity");
+    phone.shell(["am", "start", "-a", "all", "-n", &activity]);
+    phone.wait_for_questions(&[]);
+    // For a moment, the banner of a notification still covers the top of the screen, and gets the tap.
+    phone.until("the settings", |nodes| {
+        let find = |words: &str| nodes.iter().find(|node| node.text == words);
+        let is_there = find("Hear from your agents when this app is closed").is_some();
+        let button = find("Settings").filter(|_| !is_there);
+        button.inspect(|button| phone.tap_at(button.middle));
+        is_there.then_some(())
+    });
+    ask(&mut there, &server, "seventh").await;
+    phone.wait_for_questions(&["seventh"]);
+    phone.shell(["input", "keyevent", "KEYCODE_BACK"]);
+    phone.wait_for_questions(&[]);
+
+    // They lock the phone with the list in front of them, and Android ends the app. If another one is updated after
+    // that, Android 16 starts this one for a moment, and nobody sees it.
+    let _asleep = Asleep::new(&phone);
+    sleep(Duration::from_secs(3));
+    phone.kill_app();
+    ask(&mut there, &server, "eighth").await;
+    phone.wait_for_questions(&["eighth"]);
+    phone.shell(["am", "force-stop", "com.android.settings"]);
+    ask(&mut there, &server, "ninth").await;
+    phone.wait_for_questions(&["eighth", "ninth"]);
 }
 
 /// An agent wants to write a file, and somebody has to say whether it may.
@@ -990,6 +1091,22 @@ fn a_notification_can_be_read() {
             android.bigText=String (Needs you (now) and more)
         }";
     assert_eq!(texts_of(all, "our.app"), ["Needs you (now)"]);
+}
+
+#[test]
+fn only_android_itself_may_be_too_slow() {
+    let message = |name: &str| {
+        let texts = [&format!("{name} isn't responding"), "Close app", "Wait"];
+        texts.map(|text| Node {
+            text: text.to_owned(),
+            middle: (text.len() as i32, 0),
+            is_enabled: true,
+        })
+    };
+    let nodes = message("System UI");
+    let (_, button) = too_slow(&nodes).unwrap();
+    assert_eq!(button.middle, (4, 0));
+    assert!(too_slow(&message("Sepulkit")).is_none());
 }
 
 #[test]

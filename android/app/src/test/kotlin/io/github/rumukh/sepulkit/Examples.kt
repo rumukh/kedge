@@ -105,6 +105,7 @@ private val server =
         isForgotten = false,
         version = "0.3.0",
         alerts = Alerts.TooOld,
+        hasChats = true,
     )
 
 private val laptop =
@@ -200,6 +201,30 @@ val newSession =
                             "every change.",
                         isObstacle = true,
                         Way.Trust,
+                    )
+                ),
+        ),
+    )
+
+/** Somebody only wants to ask something. */
+val newChat =
+    Show.Talk(
+        SessionKey(server.id, "ahp-session:/new-chat"),
+        About(
+            title = "New chat",
+            isChat = true,
+            place = "server",
+            isNew = true,
+            model = "Example Large · high",
+            choice = Choice("large", "high", null),
+            isThere = true,
+            notes =
+                listOf(
+                    Note(
+                        "The agent can do the same as anywhere else, but it knows nothing of your projects. What it " +
+                            "makes is in a folder of its own, and goes together with the chat when you delete it.",
+                        isObstacle = false,
+                        Way.None,
                     )
                 ),
         ),
@@ -449,6 +474,7 @@ private fun sessions(): List<Session> {
             5 * HOUR,
             background = InBackground.Runs,
         ),
+        session("Which tyres fit a 622 rim?", Section.Rest, State.Quiet, server, 7 * HOUR).copy(project = "Chat"),
         session("Rename the settings page", Section.Rest, State.Quiet, laptop, 26 * HOUR, unsent = 1),
         session("An old experiment", Section.Rest, State.Damaged, server, 400 * HOUR),
         session("Try the new parser", Section.Rest, State.Quiet, laptop, 900 * HOUR),

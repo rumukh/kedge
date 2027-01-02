@@ -78,6 +78,7 @@ impl Computer {
         let trusted: Vec<PathBuf> = trusted.iter().map(|folder| self.path(folder)).collect();
         use_it(&Situation {
             folder: &self.path(folder),
+            is_chat: false,
             users_folder: users_folder.map(|folder| self.path(folder)).as_deref(),
             is_trusted: &|folder| trusted.iter().any(|trusted| folder.starts_with(trusted)),
             trusted_folders: &trusted,
@@ -225,6 +226,55 @@ fn the_text_is_the_same_everywhere() {
     let saved = fs::read_to_string(&path).unwrap_or_default();
     assert_eq!(text, saved, "Read the comment of this test.");
     assert_eq!(prompt, computer.prompt("work/shop/crates/cart"));
+}
+
+/// It isn't about a project. So only what the user wants everywhere counts, whatever gets into the folder, and two of
+/// them have the same text until the end.
+#[test]
+fn a_chat_has_nothing_but_what_counts_everywhere() {
+    let computer = Computer::new();
+    computer.write("home/sepulkit/AGENTS.md", "sepulkit");
+    computer.skill("home/sepulkit/skills", "poems", "Writes poems.");
+    computer.folder("chats/.git");
+    for name in ["AGENTS.md", "1/AGENTS.md", "1/clone/AGENTS.md"] {
+        computer.write(&format!("chats/{name}"), name);
+    }
+    computer.folder("chats/1/clone/.git");
+    computer.skill("chats/1/.agents/skills", "tricks", "Plays tricks.");
+    computer.write("work/shop/AGENTS.md", "shop");
+    let in_chat = |folder: &str, use_it: &dyn Fn(&Situation)| {
+        computer.sent_from(None, folder, &["chats", "work/shop"], |it| {
+            use_it(&Situation {
+                is_chat: true,
+                ..*it
+            });
+        });
+    };
+    let shared = |folder: &str| {
+        let text = std::cell::RefCell::new(String::new());
+        in_chat(folder, &|it| {
+            let prompt = SystemPrompt::new(&computer.user(), it);
+            let names = computer.names(&prompt.instructions);
+            assert_eq!(names, ["/home/sepulkit/AGENTS.md"]);
+            assert_eq!(listed(&prompt), ["poems"]);
+            assert_eq!(prompt.left_out, []);
+            let prompt = computer.plain(&prompt.text);
+            let (shared, own) = prompt.split_once("# This session\n").unwrap();
+            assert!(own.contains(&format!("\n- Folder: /{folder}\n")), "{own}");
+            assert!(own.contains("\n# This chat\n"), "{own}");
+            assert!(!prompt.contains("\n# Trust\n") && !prompt.contains("Git repository"));
+            text.replace(shared.to_owned());
+        });
+        text.into_inner()
+    };
+    assert_eq!(shared("chats/1"), shared("chats/2"));
+    // If it works in a clone or in a project that the user trusts, it still hears what's there.
+    in_chat("chats/1", &|it| {
+        let found = |place: &str| computer.on_the_way_from(it, &[place]);
+        assert_eq!(found("chats/1/poem.txt"), [""; 0]);
+        assert_eq!(found("chats/1/clone/a"), ["(/chats/1/clone/AGENTS.md)"]);
+        assert_eq!(found("work/shop/a"), ["/work/shop/AGENTS.md"]);
+    });
 }
 
 #[test]

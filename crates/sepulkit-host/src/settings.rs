@@ -329,16 +329,16 @@ impl Remembered {
     }
 
     /// Whether the user trusts something that programs in this folder can change: a folder in it, or another worktree of
-    /// its repository. What they leave there runs without a lock later, such as a hook.
-    pub fn trusts_part_of(&self, folder: &Path) -> bool {
+    /// its repository. What they leave there runs without a lock later, such as a hook. Nobody has to trust a chat, but
+    /// it's the same for that.
+    pub fn trusts_part_of(&self, folder: &Path, is_chat: impl Fn(&Path) -> bool) -> bool {
         let worktrees = sepulkit_paths::worktrees(folder);
         let memory = self.lock();
+        let is_trusted = |it: &PathBuf| memory.trusted_folder(it).is_some() || is_chat(it);
         let mut inside = memory.trusted_folders.iter();
-        inside.any(|it| is_within(it, folder))
-            || worktrees
-                .iter()
-                .any(|it| memory.trusted_folder(it).is_some())
+        inside.any(|it| is_within(it, folder)) || worktrees.iter().any(is_trusted)
     }
+
     /// Those about which they've said that.
     pub fn trusted_folders(&self) -> Vec<PathBuf> {
         self.lock().trusted_folders.clone()
@@ -659,10 +659,16 @@ mod tests {
                 memory.trusted_folders = trusted.into_iter().cloned().collect();
             };
             remembered.change(trust).unwrap();
-            let found = [&all, &shop, &tree].map(|it| remembered.trusts_part_of(it));
+            let found = [&all, &shop, &tree].map(|it| remembered.trusts_part_of(it, |_| false));
             assert_eq!(found, expected, "{trusted:?}");
         }
+        remembered
+            .change(|memory| memory.trusted_folders.clear())
+            .unwrap();
+        // An agent can have made that worktree in the folder of a chat.
+        assert!(remembered.trusts_part_of(&shop, |it| it == tree));
     }
+
     /// A session from before could have read something private by then.
     #[test]
     fn a_yes_for_the_internet_counts_for_later_sessions() {

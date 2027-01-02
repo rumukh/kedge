@@ -19,7 +19,7 @@ pub enum Note {
     NoModel(String),
     /// This folder doesn't exist any more.
     NoFolder(Folder),
-    /// It's from another program, and the user has never said whether the folder is trusted.
+    /// The user has never said whether this folder is trusted.
     Untrusted {
         folder: Folder,
         /// Whether its commands are locked in then.
@@ -77,6 +77,21 @@ impl Note {
         Self::Untrusted {
             folder: folder.clone(),
             is_locked: host.locks_strangers(),
+        }
+    }
+
+    /// Adds the question about this folder, as long as the agent works there and nobody trusts it. The user has
+    /// chosen it, or has begun to go on there, but they haven't said anything about that yet.
+    pub fn ask_for_trust(notes: &mut Vec<Self>, folder: &Folder, host: &Host, session: &str) {
+        let entry = host.sessions.get(session);
+        let is_there = entry.is_some_and(|entry| entry.folder.as_ref() == Some(folder));
+        let Some(extra) = host.session(session).map(host::extra) else {
+            return;
+        };
+        let (folder, is_locked) = (folder.clone(), extra.locked);
+        let note = Self::Untrusted { folder, is_locked };
+        if is_there && extra.trusted == Some(false) && !notes.contains(&note) {
+            notes.push(note);
         }
     }
 

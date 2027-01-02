@@ -432,6 +432,12 @@ fn a_command_that_looks_first_is_checked_like_all_others() {
                 "The command that looks first: It runs again and again and uses Sepulkit itself. So it \
                  could start agents each time, and nobody would count that.",
             ),
+            (
+                "sepulkit automation change News 'echo New? | sepulkit open other'",
+                "The command that looks first: It runs again and again and uses Sepulkit itself. So it \
+                 could start agents each time, and nobody would count that.",
+            ),
+            ("sepulkit automation change News 'sepulkit open other'", ""),
         ] {
             assert_eq!(ask(command, &place), expected, "{command}");
         }

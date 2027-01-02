@@ -173,6 +173,8 @@ pub type Before = Option<BTreeMap<Name, Piece>>;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Blind {
+    /// It's the folder of a chat, without a repository. Nobody expects a check there, or misses other changes.
+    Chat,
     /// It's on another computer, or in the Linux on this one.
     FarAway,
     /// Its repository has settings that could start a program.

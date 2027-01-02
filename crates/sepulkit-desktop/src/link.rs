@@ -76,6 +76,7 @@ pub enum Update {
         paths: Option<Paths>,
         sessions: Vec<SessionSummary>,
         trusted: Vec<String>,
+        has_chats: bool,
     },
     /// Who has answered. [`Connection::Connected`] follows.
     Welcome(Box<Welcome>),
@@ -460,6 +461,7 @@ impl Follower {
                 sessions: memory.sessions(),
                 paths: memory.paths,
                 trusted: memory.trusted,
+                has_chats: memory.has_chats,
             });
         }
         let mut listing = Listing::default();

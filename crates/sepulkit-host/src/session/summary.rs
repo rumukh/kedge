@@ -24,7 +24,7 @@ use sepulkit_link::{
     extension::{self, Chain, ImportClient, ImportExtra, SessionExtra, Starter},
     files,
 };
-use sepulkit_store::{Listed, SessionInfo, Store};
+use sepulkit_store::{Listed, SessionInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -34,7 +34,7 @@ use super::{
     sent::SentFrom,
     together::Used,
 };
-use crate::{host::Host, models::PROVIDER, names};
+use crate::{chats::Chats, host::Host, models::PROVIDER, names};
 
 /// The title of the chat with the agent of a session. It never changes, because AHP can't tell the
 /// subscribers of a chat about a new title. Clients should show the one of the session.
@@ -57,12 +57,17 @@ pub struct Marks {
     /// A prompt that the user hasn't sent yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft: Option<Message>,
-    /// See [`project_of`]. `None` if that's the same as what the import says.
+    /// See [`project_of`]. `None` if that's the same as what the import says, or if it's a [chat](crate::chats). But
+    /// whether it's one only depends on its folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<Project>,
     /// The user has moved it, so it has done something in another folder before.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub moved: bool,
+    /// The folder that Sepulkit has made for it when it was a chat, or for the one whose agent has started it. It stays
+    /// the same if the session moves to another one. See [`Chats::of`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_folder: Option<PathBuf>,
     /// If it was made for a run of an automation, which one that was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<RunOf>,
@@ -277,10 +282,16 @@ fn repository(folder: &Path) -> Option<PathBuf> {
     }
 }
 
-fn project(info: &SessionInfo, marks: &Marks, source: Option<&Source>) -> Option<ProjectInfo> {
+fn project(
+    chats: &Chats,
+    info: &SessionInfo,
+    marks: &Marks,
+    source: Option<&Source>,
+) -> Option<ProjectInfo> {
     let imported = || source.and_then(|source| source.project.clone());
     let project = marks.project.clone().or_else(imported);
-    if project.is_none() && source.is_some_and(|source| source.is_chat) {
+    let was_chat = project.is_none() && source.is_some_and(|source| source.is_chat);
+    if was_chat || chats.find(&info.folder).is_some() {
         return None;
     }
     // The list of all sessions shouldn't wait for the disk. When somebody opens this one, the
@@ -296,6 +307,7 @@ fn project(info: &SessionInfo, marks: &Marks, source: Option<&Source>) -> Option
 
 /// `source` has to be what [`Source::of`] says about it. `add` is for what isn't in there.
 pub fn summary(
+    chats: &Chats,
     info: &SessionInfo,
     marks: &Marks,
     source: Option<&Source>,
@@ -305,7 +317,7 @@ pub fn summary(
     let name = name(info, marks);
     let chat = names::chat_uri(&name);
     let has_folder = !info.folder.as_os_str().is_empty();
-    let chats = || {
+    let own_chats = || {
         vec![SessionChatSummary {
             resource: chat.clone(),
             title: CHAT_TITLE.into(),
@@ -319,6 +331,8 @@ pub fn summary(
     let is_archived = marks.is_archived(info, source);
     let mut extra = SessionExtra {
         import: source.map(|source| import(info, source)),
+        is_chat: chats.find(&info.folder).is_some(),
+        chat_folder: chats.of(info).first().map(|folder| files::uri(folder)),
         started_by: marks.started_by.clone(),
         for_agents: marks.for_agents,
         allows_all: marks.allow_all.map(|said| said.on),
@@ -333,7 +347,7 @@ pub fn summary(
         status: status(info.status, marks.read, is_archived),
         activity,
         origin: marks.run.as_ref().map(RunOf::origin),
-        project: project(info, marks, source),
+        project: project(chats, info, marks, source),
         working_directories: has_folder.then(|| vec![files::uri(&info.folder)]),
         annotations: None,
         resource: names::session_uri(&name),
@@ -345,7 +359,7 @@ pub fn summary(
             .and_then(|extra| extension::to_meta(&extra)),
         // An imported session can have hundreds of them, one for each sub-agent. They're only in
         // its state.
-        chats: source.is_none().then(chats),
+        chats: source.is_none().then(own_chats),
         default_chat: Some(chat),
     }
 }
@@ -379,38 +393,43 @@ fn client(client: Client) -> ImportClient {
 }
 
 /// The one of a session that isn't open. Asks the disk.
-pub fn of_closed(store: &Store, session: SessionId) -> Option<SessionSummary> {
-    let info = store.read(session).and_then(|reader| reader.info()).ok()?;
+pub fn of_closed(host: &Host, session: SessionId) -> Option<SessionSummary> {
+    let info = host.store.read(session).and_then(|reader| reader.info());
+    let info = info.ok()?;
     let source = Source::of(&info);
     let marks = Marks::of(&info);
-    Some(summary(&info, &marks, source.as_ref(), None, |_| {}))
+    let source = source.as_ref();
+    Some(summary(&host.chats, &info, &marks, source, None, |_| {}))
 }
 
 /// What the store says about it. That's not all, see [`listed_in`].
-pub fn listed(listed: &Listed) -> SessionSummary {
-    listed_with(listed, |_, _, _| {})
+pub fn listed(chats: &Chats, listed: &Listed) -> SessionSummary {
+    listed_with(chats, listed, |_, _, _| {})
 }
 
 /// What clients should see of it.
 pub fn listed_in(host: &Host, listed: &Listed) -> SessionSummary {
-    listed_with(listed, |marks, source, extra| {
+    listed_with(&host.chats, listed, |marks, source, extra| {
         host.show_rest(marks, source, extra)
     })
 }
 
 fn listed_with(
+    chats: &Chats,
     listed: &Listed,
     add: impl FnOnce(&Marks, Option<&Source>, &mut SessionExtra),
 ) -> SessionSummary {
     let info = &listed.info;
     let (marks, source) = (Marks::of(info), Source::of(info));
     let add = |extra: &mut SessionExtra| add(&marks, source.as_ref(), extra);
-    let mut summary = summary(info, &marks, source.as_ref(), None, add);
+    let mut summary = summary(chats, info, &marks, source.as_ref(), None, add);
     if let Some(problem) = &listed.damaged {
         let known: SessionExtra = extension::from_meta(summary.meta.as_ref()).unwrap_or_default();
         summary.status = SessionStatus::Error.bits();
         summary.meta = extension::to_meta(&SessionExtra {
             damaged: Some(problem.clone()),
+            is_chat: known.is_chat,
+            chat_folder: known.chat_folder,
             import: known.import,
             started_by: known.started_by,
             ..SessionExtra::default()
@@ -430,7 +449,7 @@ impl Host {
 
 /// A session of another program that isn't in the store yet. `problem` says why the import didn't
 /// work.
-pub fn found(found: &Found, problem: Option<String>) -> SessionSummary {
+pub fn found(chats: &Chats, found: &Found, problem: Option<String>) -> SessionSummary {
     let info = SessionInfo {
         id: found.id,
         title: match found.title.trim() {
@@ -451,7 +470,7 @@ pub fn found(found: &Found, problem: Option<String>) -> SessionSummary {
         project: found.project.clone(),
         ..Marks::default()
     };
-    let listed = summary(&info, &marks, None, None, |_| {});
+    let listed = summary(chats, &info, &marks, None, None, |_| {});
     SessionSummary {
         meta: extension::to_meta(&SessionExtra {
             import: Some(ImportExtra {

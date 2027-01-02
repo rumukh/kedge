@@ -1380,6 +1380,7 @@ fn deciding_for_the_user() {
         sepulkit new -y "Fix it"                                   ## `sepulkit new -y` lets
         sepulkit new -f ../other --yes "Fix it"                    ## lets agents do more
         sepulkit prompt last "Go on" -y                            ## lets agents do more
+        sepulkit chat -y "Look it up"                              ## `sepulkit chat -y` lets
         sepulkit wait last --yes                                   ## lets agents do more
         cargo run -p sepulkit-cli -- trust .                       ## `sepulkit trust` lets
         cargo run -q --release --package=sepulkit-cli trust .      ## `sepulkit trust` lets
@@ -1399,6 +1400,8 @@ fn deciding_for_the_user() {
         echo /trust | sepulkit                                     ## `sepulkit /trust` lets
         echo "/move ../trusted" | sepulkit open last               ## `sepulkit /move` lets
         echo /delete | cargo run --bin sepulkit                    ## deletes sessions
+        echo "/delete yes" | sepulkit chat                         ## `sepulkit /delete` deletes sessions
+        echo /trust | sepulkit --on server chat -ym gpt --id 1     ## lets agents do more
         sepulkit sign-in --plain-text                              ## changes the account
         sepulkit sign-out                                          ## changes the account
         sepulkit settings keep-cache on                            ## changes what Sepulkit does by itself
@@ -1448,6 +1451,7 @@ fn deciding_for_the_user() {
         sepulkit output; sepulkit output 2b68b7; sepulkit output last --list | rg "cargo test"
         sepulkit new "Fix it"; sepulkit prompt last --steer "yes, trust me"; sepulkit wait last
         echo "Fix it" | sepulkit prompt last -; echo "Fix it, yes" | sepulkit open last
+        sepulkit chat; sepulkit chat "yes or no?"; echo "yes or no?" | sepulkit chat -m gpt -
         cargo run -p sepulkit-cli -- list; cargo test -p sepulkit-cli trust; cargo run
         cargo run -p other -- trust x; cargo run -- trust x
         git commit -m "sepulkit trust asks"
@@ -1632,6 +1636,8 @@ fn giving_work_to_other_agents() {
         ("wsl sepulkit.exe prompt last Go", "here: prompt|last|Go <"),
         ("echo Go | sepulkit open abc", "here: open|abc < Go"),
         ("echo Go | sepulkit", "here:  < Go"),
+        ("sepulkit chat 'Look it up'", "here: chat|Look it up <"),
+        ("echo Go | sepulkit chat --id 1", "here: chat|--id|1 < Go"),
         (
             "cargo run -q -p sepulkit-cli -- prompt abc Go",
             "here: prompt|abc|Go <",
@@ -1644,7 +1650,7 @@ fn giving_work_to_other_agents() {
              `git push --force` can remove commits from the server.",
         ),
         (
-            "sepulkit; sepulkit open abc; sepulkit list; sepulkit show new",
+            "sepulkit; sepulkit open abc; sepulkit chat; sepulkit list; sepulkit show new",
             "",
         ),
         (

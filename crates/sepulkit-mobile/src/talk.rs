@@ -11,7 +11,7 @@ use std::{
 };
 
 use ahp_types::{commands::ResourceReadResult, common::Uri, state::ChatState};
-use sepulkit_desktop::key::SessionKey;
+use sepulkit_desktop::{folder::Folder, key::SessionKey};
 use sepulkit_text::find::Words;
 use sepulkit_transcript::{
     contents::Read,
@@ -179,6 +179,8 @@ pub struct Talk {
     pub is_followed: bool,
     /// What the user doesn't want to read again.
     pub hidden: Vec<String>,
+    /// They've just chosen this folder for it. Before the next prompt, they're asked whether they trust that.
+    pub moved_to: Option<Folder>,
     /// The phone has saved it as it is.
     pub is_kept: bool,
     /// All that's here is from the last time. That's when it was, in milliseconds since 1970.
@@ -242,6 +244,7 @@ impl Talk {
             trouble: None,
             is_followed: false,
             hidden: Vec::new(),
+            moved_to: None,
             is_kept: false,
             since: None,
             stopped: Vec::new(),

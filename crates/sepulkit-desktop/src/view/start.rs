@@ -21,12 +21,12 @@ use super::{
     folder_picker::{self, FolderPicker, Picked},
     hosts::{Changed, Hosts},
     icon::Icon,
-    list::place,
+    list::place as device,
     look::{FIRST, Look as _},
     pane::WIDEST,
 };
 use crate::{
-    folder::Folder,
+    folder::{ABOUT_CHATS, Folder, Workplace},
     host::{Host, News},
     key::HostId,
     store,
@@ -55,7 +55,7 @@ enum Step {
 pub struct Start {
     hosts: Entity<Hosts>,
     host: HostId,
-    folder: Option<Folder>,
+    place: Option<Workplace>,
     picker: Entity<FolderPicker>,
     /// The user doesn't want to trust the folder, at least not now.
     has_declined: bool,
@@ -119,11 +119,12 @@ impl Start {
     pub fn new(
         hosts: Entity<Hosts>,
         host: HostId,
-        folder: Option<Folder>,
+        place: Option<Workplace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let picker = cx.new(|cx| FolderPicker::new(hosts.clone(), host.clone(), window, cx));
+        picker.update(cx, |picker, cx| picker.offer_chat(cx));
         let subscriptions = [
             cx.subscribe(&hosts, |this, _, changed: &Changed, cx| {
                 match changed.news {
@@ -136,19 +137,15 @@ impl Start {
                 }
                 cx.notify();
             }),
-            cx.subscribe(&picker, |this, _, Picked(folder), cx| {
-                this.folder = Some(folder.clone());
-                this.has_declined = false;
-                this.has_trusted = false;
-                cx.emit(Event::Chosen);
-                cx.notify();
+            cx.subscribe(&picker, |this, _, Picked(place), cx| {
+                this.choose(place.clone(), cx);
             }),
         ];
         let first_run = cx.new(|cx| FirstRun::new(hosts.clone(), host.clone(), cx));
         Self {
             hosts,
             host,
-            folder,
+            place,
             picker,
             has_declined: false,
             has_trusted: false,
@@ -161,8 +158,34 @@ impl Start {
         }
     }
 
+    /// `None` if the user hasn't chosen anything yet.
+    pub fn place(&self) -> Option<&Workplace> {
+        self.place.as_ref()
+    }
+
+    /// The user doesn't want any folder.
+    pub fn choose_chat(&mut self, cx: &mut Context<Self>) {
+        self.choose(Workplace::Chat, cx);
+    }
+
+    fn choose(&mut self, place: Workplace, cx: &mut Context<Self>) {
+        if self.is_locked {
+            return;
+        }
+        self.picker.update(cx, |picker, cx| picker.stop_looking(cx));
+        self.place = Some(place);
+        self.has_declined = false;
+        self.has_trusted = false;
+        cx.emit(Event::Chosen);
+        cx.notify();
+    }
+
+    /// `None` if the user hasn't chosen anything yet, or doesn't want any.
     pub fn folder(&self) -> Option<&Folder> {
-        self.folder.as_ref()
+        match self.place.as_ref()? {
+            Workplace::Folder(folder) => Some(folder),
+            Workplace::Chat => None,
+        }
     }
 
     pub fn has_declined(&self) -> bool {
@@ -201,7 +224,7 @@ impl Start {
     /// Once the host knows that the folder is trusted, only the host counts. Otherwise, this would
     /// give trust again that the user has taken back somewhere else.
     fn leave_it_to_the_host(&mut self, cx: &mut Context<Self>) {
-        let folder = self.folder.as_ref().filter(|_| self.has_trusted);
+        let folder = self.folder().filter(|_| self.has_trusted);
         if folder.is_some_and(|folder| self.host(cx).trusts(folder)) {
             self.has_trusted = false;
             cx.emit(Event::Changed);
@@ -210,7 +233,7 @@ impl Start {
 
     /// Whether nobody has said yet if the folder is trusted.
     fn is_open(&self, cx: &App) -> bool {
-        let folder = self.folder.as_ref();
+        let folder = self.folder();
         let has_answer = self.has_trusted || self.has_declined;
         folder.is_some_and(|folder| !has_answer && !self.host(cx).trusts(folder))
     }
@@ -221,8 +244,14 @@ impl Start {
         if let Some(watched) = host.only_watched() {
             return Some(watched);
         }
-        let Some(folder) = &self.folder else {
-            return Some("Choose the folder first in which the agent should work.".into());
+        let folder = match &self.place {
+            None => {
+                let text =
+                    "Choose the folder first in which the agent should work, or \"No folder\".";
+                return Some(text.into());
+            }
+            Some(Workplace::Chat) => return host.chat_obstacle(),
+            Some(Workplace::Folder(folder)) => folder,
         };
         self.is_open(cx).then(|| match self.is_asking(cx) {
             true => {
@@ -246,7 +275,7 @@ impl Start {
     /// The user has written the prompt first and wants to send it. They go on here, also if they've
     /// scrolled away.
     pub fn show_what_is_missing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.folder.is_none() {
+        if self.place.is_none() {
             self.focus(window, cx);
         }
         self.step = None;
@@ -258,8 +287,8 @@ impl Start {
         self.picker.update(cx, |picker, cx| picker.take(folder, cx));
     }
 
-    fn change_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.folder = None;
+    pub fn change_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.place = None;
         self.has_declined = false;
         self.has_trusted = false;
         self.problem = None;
@@ -270,7 +299,7 @@ impl Start {
 
     /// Counts at once. The first prompt makes sure that the host knows it before the agent starts.
     fn trust(&mut self, cx: &mut Context<Self>) {
-        let Some(folder) = self.folder.clone() else {
+        let Some(folder) = self.folder().cloned() else {
             return;
         };
         self.has_trusted = true;
@@ -370,10 +399,16 @@ impl Start {
         Some(row.children(buttons).child(more))
     }
 
-    fn chosen(&self, folder: &Folder, cx: &mut Context<Self>) -> AnyElement {
+    fn chosen(&self, place: &Workplace, cx: &mut Context<Self>) -> AnyElement {
         let host = self.host(cx);
-        let path = host.paths.show(folder);
-        let device = host.place().map(|name| place(name, cx));
+        let about = match place {
+            Workplace::Folder(folder) => {
+                let path = host.paths.show(folder);
+                folder_picker::line(folder.name(), Some(path), cx)
+            }
+            Workplace::Chat => folder_picker::line_with(Icon::Chats, "No folder", None, cx),
+        };
+        let device = host.place().map(|name| device(name, cx));
         let device = device.map(|device| device.max_w(cx.space(12.0)).text_size(cx.small()));
         let theme = cx.theme();
         let line = div()
@@ -382,7 +417,7 @@ impl Start {
             .flex()
             .items_center()
             .gap(cx.space(0.6))
-            .child(folder_picker::line(folder.name(), Some(path), cx))
+            .child(about)
             .children(device)
             .child(
                 Button::new("change")
@@ -399,10 +434,19 @@ impl Start {
             .border_color(theme.border)
             .overflow_hidden()
             .child(line);
-        let trust = self
-            .is_asking(cx)
-            .then(|| self.trust_question(folder, cx).into_any_element());
-        card.children(trust).into_any_element()
+        let folder = self.folder().filter(|_| self.is_asking(cx));
+        let trust = folder.map(|folder| self.trust_question(folder, cx).into_any_element());
+        let card = card.children(trust);
+        let note = (*place == Workplace::Chat).then(|| {
+            div()
+                .pt(cx.space(0.7))
+                .px(cx.space(0.9))
+                .text_size(cx.small())
+                .line_height(relative(1.5))
+                .text_color(cx.quiet())
+                .child(ABOUT_CHATS)
+        });
+        div().child(card).children(note).into_any_element()
     }
 
     fn trust_question(&self, folder: &Folder, cx: &mut Context<Self>) -> impl IntoElement {
@@ -473,29 +517,30 @@ impl Start {
 
 impl Render for Start {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = match self.folder {
+        let title = match self.place {
             None => "Where should the agent work?",
-            Some(_) => "New session",
+            Some(Workplace::Folder(_)) => "New session",
+            Some(Workplace::Chat) => "New chat",
         };
         let title = div()
             .pb(cx.space(0.9))
             .text_size(cx.space(1.45))
             .font_weight(FontWeight::SEMIBOLD)
             .child(title);
-        let devices = self.devices(cx).filter(|_| self.folder.is_none());
+        let devices = self.devices(cx).filter(|_| self.place.is_none());
         let devices = devices.map(|devices| devices.pb(cx.space(0.9)));
-        let (step, body) = match self.folder.clone() {
+        let (step, body) = match self.place.clone() {
             None => {
                 let has_rows = self.picker.read(cx).has_rows();
                 let picker = self.picker.clone().into_any_element();
                 (Step::Folder { has_rows }, picker)
             }
-            Some(folder) => {
+            Some(place) => {
                 let step = match self.is_asking(cx) {
                     true => Step::Trust,
                     false => Step::Prompt,
                 };
-                (step, self.chosen(&folder, cx))
+                (step, self.chosen(&place, cx))
             }
         };
         let sessions = &self.host(cx).sessions;
