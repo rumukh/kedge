@@ -10,7 +10,7 @@ use std::{
 
 use ahp_types::state::{MessageAttachment, ResponsePart, Turn, TurnState};
 use sepulkit_link::{
-    changes::Undid,
+    changes::{Undid, Undo},
     client::Event,
     devices::Rights,
     extension,
@@ -243,15 +243,29 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             sure,
             ..
         } if !undo.is_empty() || !redo.is_empty() => {
-            let talk = match (session, work::own_talk(link).await?) {
-                (None, Some(own)) => own,
+            let own = work::own_talk(link).await?;
+            let talk = match (session, &own) {
+                (None, Some(own)) => own.clone(),
                 (session, _) => work::find_session(link, &session.unwrap_or_default()).await?,
             };
-            let (files, puts_back) = match redo.is_empty() {
-                true => (undo, false),
-                false => (redo, true),
+            let is_own = own.is_some_and(|own| own == talk);
+            if work::is_agent() && !is_own {
+                return Err(
+                    "That's the work of another agent. Only that one can take it back, or the user."
+                        .into(),
+                );
+            }
+            let call = work::own_call().filter(|_| is_own);
+            let puts_back = !redo.is_empty();
+            let wish = Undo {
+                channel: talk.session,
+                puts_back,
+                is_sure: sure && !work::is_agent(),
+                call: call.map(|call| call.to_string()),
+                ..Undo::default()
             };
-            return take_back(link, &talk, &files, puts_back, sure, json).await;
+            let files = if puts_back { redo } else { undo };
+            return take_back(link, &wish, &files, json).await;
         }
         Command::Changes {
             session, all, diff, ..
@@ -745,17 +759,11 @@ async fn extension_command(
 }
 
 /// Takes back what the agent has done in these files, one after the other, or puts it back again.
-async fn take_back(
-    link: &mut Link,
-    talk: &Talk,
-    files: &[String],
-    puts_back: bool,
-    is_sure: bool,
-    json: bool,
-) -> Result<u8> {
+async fn take_back(link: &mut Link, wish: &Undo, files: &[String], json: bool) -> Result<u8> {
     let (mut all, mut code) = (Vec::new(), DONE);
     for file in files {
-        let mut done = changes::undo(link, talk, file, puts_back, is_sure).await?;
+        let mut wish = changes::about(wish, file)?;
+        let mut done = changes::undo(link, &wish).await?;
         if let Undid::Asks { text } = &done
             && !json
             && has_user()
@@ -765,7 +773,8 @@ async fn take_back(
                 code = code.max(NOT_DONE);
                 continue;
             }
-            done = changes::undo(link, talk, file, puts_back, true).await?;
+            wish.is_sure = true;
+            done = changes::undo(link, &wish).await?;
         }
         code = code.max(match &done {
             Undid::Done { .. } => DONE,
@@ -777,7 +786,7 @@ async fn take_back(
             continue;
         }
         match &done {
-            Undid::Done { text, .. } if puts_back => line(text),
+            Undid::Done { text, .. } if wish.puts_back => line(text),
             Undid::Done { text, .. } => line(&format!("{text} `--redo` puts it back.")),
             Undid::Asks { text } if work::is_agent() => screen::note(&format!(
                 "{text} Only the user can say whether that's fine. So ask them, or change the file yourself."

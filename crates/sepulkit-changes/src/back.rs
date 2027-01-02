@@ -7,6 +7,7 @@
 //! There's no disk in here. Everything follows from what's given.
 
 use std::{
+    collections::BTreeSet,
     iter,
     ops::Range,
     sync::Arc,
@@ -323,6 +324,36 @@ pub fn sections(difference: &str) -> Option<Vec<Section>> {
         })
     });
     sections.collect()
+}
+
+/// A difference without the parts that begin with these lines, and how many lines are new and gone in the rest. `None` if
+/// nothing is left.
+pub fn without_sections(difference: &str, heads: &BTreeSet<&str>) -> Option<(String, [u64; 2])> {
+    let (mut text, mut counts, mut shift) = (String::new(), [0, 0], 0_i64);
+    for (head, lines) in parts(difference) {
+        let (old, new) = ranges(head)?;
+        if heads.contains(head) {
+            shift += old.len() as i64 - new.len() as i64;
+            continue;
+        }
+        // In the new text, whatever comes after such a part is somewhere else now.
+        let (before, after) = head.split_once(" +")?;
+        let end = after.find([',', ' '])?;
+        let start = after[..end].parse::<i64>().ok()? + shift;
+        text += &format!("{before} +{start}{}\n", &after[end..]);
+        for (sign, line, is_last) in lines {
+            text += &format!("{sign}{line}\n");
+            if is_last {
+                text += "\\ No newline at end of file\n";
+            }
+            match sign {
+                '+' => counts[0] += 1,
+                '-' => counts[1] += 1,
+                _ => {}
+            }
+        }
+    }
+    (!text.is_empty()).then_some((text, counts))
 }
 
 /// What's different in two texts.

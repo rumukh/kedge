@@ -14,7 +14,7 @@ use crate::{
     compare::{Ends, add_ends, compare},
     log::{self, Begun, Entry, Log},
     look::{Learned, Look, Name, Observer, name_of, path_of},
-    rules::{Blind, Command, Edit, Evidence, Gap, Piece, Seen, Who, evidence},
+    rules::{Blind, Command, Edit, Evidence, Gap, Piece, Seen, Undone, Who, evidence},
     state::{File, State},
 };
 
@@ -117,7 +117,11 @@ impl Span {
         let Remembered::Nothing(path) = &self.remembered else {
             return;
         };
-        let begun = Entry::Begun(self.begun.clone());
+        // As long as that's all there is, nobody would know what has happened in the turns before this one.
+        let begun = Entry::Begun(Begun {
+            turn: self.last,
+            ..self.begun.clone()
+        });
         let left = Log::new(path).and_then(|mut log| log.write(&begun));
         left.unwrap_or_else(|problem| complain(&problem));
         self.remembered = Remembered::Begin(path.clone());
@@ -172,6 +176,7 @@ impl Span {
                 }
                 Entry::OtherEdit(edit) => span.seen.other_edits.push(edit),
                 Entry::OtherCommand(command) => add(&mut span.seen.other_commands, command),
+                Entry::Undone(undone) => span.seen.undone.push(undone),
                 Entry::ClockWasSetBack => span.seen.clock_was_set_back = true,
                 Entry::Found(top) => span.move_to(top),
                 Entry::Blind(why) => span.seen.blind = why,
@@ -252,6 +257,7 @@ impl Span {
         entries.extend(edits.map(Entry::OtherEdit));
         let commands = self.seen.other_commands.iter().cloned();
         entries.extend(commands.map(Entry::OtherCommand));
+        entries.extend(self.seen.undone.iter().cloned().map(Entry::Undone));
         let was_set_back = self.seen.clock_was_set_back;
         entries.extend(was_set_back.then_some(Entry::ClockWasSetBack));
         entries.into_iter().for_each(|entry| self.write(|| entry));
@@ -313,6 +319,29 @@ impl Span {
         }
     }
 
+    /// Somebody has taken back what the agent had done in a file, or has put it back again. `first` is the first one of the
+    /// turns that it was about. If it was the agent itself, the edit says so.
+    pub fn has_undone(&mut self, first: PromptId, edit: Edit, undone: Undone) {
+        let is_within = first == self.begun.turn;
+        if !is_within && edit.by.is_none() {
+            return self.others(vec![edit], Vec::new());
+        }
+        // If everything was saved already, it only matters if the agent goes on. So nobody has to remember it before that.
+        self.write(|| Entry::Edits {
+            call: Box::default(),
+            edits: vec![edit.clone()],
+        });
+        self.seen.edits.push(edit);
+        if is_within {
+            let undone = Undone {
+                is_within,
+                ..undone
+            };
+            self.write(|| Entry::Undone(undone.clone()));
+            self.seen.undone.push(undone);
+        }
+    }
+
     /// Until now, nobody could look, and now there's Git.
     pub fn found(&mut self, top: PathBuf) {
         self.write(|| Entry::Found(top.clone()));
@@ -326,6 +355,8 @@ impl Span {
         edits
             .chain(&mut self.seen.other_edits)
             .for_each(|edit| rename(&mut edit.name));
+        let undone = self.seen.undone.iter_mut();
+        undone.for_each(|undone| rename(&mut undone.name));
         self.begun.top = Some(top);
     }
 

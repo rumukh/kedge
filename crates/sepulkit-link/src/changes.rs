@@ -195,7 +195,8 @@ pub struct ChangedFile {
 pub struct Undone {
     /// With this, it can be put back, see [`Undo::undone`].
     pub id: String,
-    /// Empty if it was the whole file, and nobody can compare it.
+    /// Empty if nobody can compare the file, or if the agent has gone on since with what it had been about. Then, this
+    /// isn't in any of its differences any more.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<Part>,
 }
@@ -272,7 +273,9 @@ pub const UNDO: &str = "x-sepulkit/undo";
 pub struct Undo {
     /// Of the session.
     pub channel: Uri,
-    /// The turn that it's about. Without it, that's the last one in which the agent has changed this file.
+    /// The turn that it's about. Without it, that's the last one in which the agent has changed this file, or the one in
+    /// which something was taken back there the last time. As long as the agent is still at work on it, only the agent
+    /// itself can do that.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn: Option<String>,
     /// As in the list.

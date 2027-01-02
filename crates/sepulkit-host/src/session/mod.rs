@@ -45,6 +45,7 @@ use sepulkit_core::{
     agent::{Input, ModelChoice, NoteReason, Prompt, Stopped},
     id::{ExecutionId, GrantId, PromptId, RequestId, SessionId},
     message::UserMessage,
+    tool::Workplace,
 };
 use sepulkit_extensions as extensions;
 use sepulkit_link::{
@@ -245,6 +246,8 @@ pub enum Job {
         call: Option<ExecutionId>,
         answer: mpsc::Sender<Option<UntilNow>>,
     },
+    /// Where the agent works, and whether nobody is asked before its calls.
+    Place(mpsc::Sender<(Workplace, bool)>),
     /// Somebody has taken back something that the agent had done, or has put it back again. The answer is whether
     /// that's saved.
     Undone {
@@ -919,6 +922,12 @@ impl Actor {
                 if let Some(open) = self.open.as_ref().filter(is_running) {
                     let answer = move |found| _ = answer.send(found);
                     open.changes.watcher.show(call, answer);
+                }
+            }
+            Job::Place(answer) => {
+                if let Ok(open) = self.open() {
+                    let place = open.place(RequestId::new(), None);
+                    let _ = answer.send((place, open.allowed.is_some()));
                 }
             }
             Job::Undone { done, answer } => {

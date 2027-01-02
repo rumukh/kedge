@@ -57,7 +57,7 @@ impl After {
             Ok(done) => {
                 self.saved.push((id.into(), name.into(), before));
                 self.evidence.undone.push(done.clone());
-                words::done(&self.evidence, &done)
+                words::done(&self.evidence, &done, false)
             }
             Err(Problem::No(why)) => words::why_not(&self.evidence, name, &why),
             Err(Problem::Failed(why)) => panic!("{why}"),
@@ -179,7 +179,7 @@ fn people_hear_why_something_stays() {
     after.world.write(LIB, &text.replace("below\n", ""));
     assert_eq!(
         after.undo(LIB, What::File),
-        "`lib.rs` is as it was before this turn already."
+        "`lib.rs` is already as it was before the agent changed it."
     );
 }
 
@@ -210,4 +210,49 @@ fn a_session_only_has_what_is_left() {
         list.contains("lib.rs +1 −0\n") && !list.contains("parse.rs"),
         "{list}"
     );
+}
+
+/// Also if the user has been at the same file in between. Then nobody can say what its differences come to, but what was
+/// taken back still doesn't count.
+#[test]
+fn nothing_counts_twice_because_of_the_user() {
+    let mut after = After::new(|story| {
+        story.edit(LIB, &["below"]);
+        add_above(story, LIB);
+    });
+    let turn = PromptId::new();
+    let text = after.world.text(LIB).unwrap();
+    let changed = text.replace("lib.rs 9\n", "lib.rs nine\n");
+    after.world.write(LIB, &changed);
+    let session = |after: &After| {
+        let mut evidence = after.evidence.clone();
+        for it in &mut evidence.undone {
+            it.since = Some(turn);
+        }
+        let turns = vec![turn];
+        together(vec![Known { turns, evidence }])
+    };
+    let line = |all: &Evidence| show(all).0;
+    let first = What::Spot(Spot {
+        difference: 0,
+        head: "@@ -1,3 +1,4 @@".into(),
+    });
+    after.undo(LIB, first);
+    let all = session(&after);
+    let one = "1 file changed +1 −0 · no check seen";
+    assert_eq!(line(&all), one);
+    let left = all.files[LIB][0].differences[0].text.as_deref().unwrap();
+    // It had been one line further down before.
+    let head = "@@ -18,3 +18,4 @@\n";
+    assert!(
+        left.starts_with(head) && left.ends_with("+below\n"),
+        "{left}"
+    );
+    after.undo(LIB, What::File);
+    assert_eq!(line(&session(&after)), "");
+    after.undo(LIB, What::Undone("1".into()));
+    assert_eq!(line(&session(&after)), one);
+    after.undo(LIB, What::Undone("0".into()));
+    let both = "1 file changed +2 −0 · no check seen";
+    assert_eq!(line(&session(&after)), both);
 }

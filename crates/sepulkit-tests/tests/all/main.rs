@@ -56,6 +56,7 @@ mod site;
 mod sources;
 mod speed;
 mod terminal;
+mod undo;
 mod updates;
 mod versions;
 mod web;

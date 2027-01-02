@@ -14,10 +14,8 @@ use sepulkit_link::changes::{self, ChangedFile, Changes, Tone};
 use crate::{
     kinds::is_test,
     look::Name,
-    net::{net, seen},
-    rules::{
-        Blind, Check, Checked, Difference, Evidence, Gap, Piece, Place, Since, Spot, Undone, Who,
-    },
+    net::{seen, steps},
+    rules::{Blind, Check, Checked, Evidence, Gap, Piece, Place, Since, Spot, Undone, Who},
     state::{Hash, State, is_same},
     undo::{Back, No, back, undone},
 };
@@ -92,10 +90,11 @@ pub fn line(evidence: &Evidence) -> Option<Line> {
     let failed = evidence.failed.iter().filter(|it| !it.was_changed_later);
     let failed: Vec<&str> = failed.map(|it| &*it.name).collect();
     let latest = latest(evidence);
+    let about_undone = about_undone(evidence, &names);
     let mut misses_some = evidence.blind.is_none() && evidence.gaps.iter().any(Gap::hides_changes);
     if parts.is_empty() {
         let has_checks = !evidence.checks.is_empty() || !unfinished(evidence).is_empty();
-        if failed.is_empty() && !has_checks && !misses_some {
+        if failed.is_empty() && !has_checks && !misses_some && about_undone.is_none() {
             return None;
         }
         let nothing = match (evidence.blind, evidence.files.is_empty()) {
@@ -142,7 +141,7 @@ pub fn line(evidence: &Evidence) -> Option<Line> {
     if misses_some {
         parts.push("some changes may be missing".into());
     }
-    if let Some(about_undone) = about_undone(evidence, &names) {
+    if let Some(about_undone) = about_undone {
         parts.insert(1, about_undone);
     }
     if let Some(about_tests) = about_tests(own.len(), changed_tests(&own).len()) {
@@ -162,7 +161,7 @@ pub fn line(evidence: &Evidence) -> Option<Line> {
 /// The same, and a check that ran before somebody has taken something back says nothing about what's there now.
 fn after_undone(evidence: &Evidence) -> Cow<'_, Evidence> {
     let mut ends: BTreeMap<&Name, [&State; 2]> = BTreeMap::new();
-    for it in &evidence.undone {
+    for it in evidence.undone.iter().filter(|it| !it.is_within) {
         let ends = ends.entry(&it.name).or_insert([&it.before, &it.after]);
         ends[1] = &it.after;
     }
@@ -188,15 +187,16 @@ fn after_undone(evidence: &Evidence) -> Cow<'_, Evidence> {
 
 /// What somebody has taken back.
 fn about_undone(evidence: &Evidence, names: &Names) -> Option<String> {
+    let files: BTreeSet<&str> = evidence.undone.iter().map(|it| &*it.name).collect();
     let with = |wanted: Back| -> Vec<&str> {
-        let files = evidence.files.keys().map(|name| &**name);
+        let files = files.iter().copied();
         files
             .filter(|name| back(evidence, name) == wanted)
             .collect()
     };
     let called = |all: &[&str]| match all.len() {
         0..=MOST_NAMES => names.list(all, MOST_NAMES),
-        many => files(many),
+        many => self::files(many),
     };
     let (whole, some) = (with(Back::Everything), with(Back::Some));
     let was = |count: usize| if count == 1 { "was" } else { "were" };
@@ -385,7 +385,20 @@ pub fn list(evidence: &Evidence, around: &Surroundings) -> Changes {
     // What Git has brought comes before everything that's less certain.
     let mut others = (Vec::new(), Vec::new());
     let tests = changed_tests(&evidence.own());
-    for (name, pieces) in &evidence.files {
+    // If the turn has gone on after that, nothing may be left of what was taken back.
+    let gone = evidence.undone.iter().map(|it| (&it.name, &[][..]));
+    let mut files: BTreeMap<&Name, &[Piece]> = gone.collect();
+    files.extend(
+        evidence
+            .files
+            .iter()
+            .map(|(name, pieces)| (name, &pieces[..])),
+    );
+    for (name, pieces) in files {
+        let undone = shown_undone(evidence, name);
+        if pieces.is_empty() && undone.is_empty() {
+            continue;
+        }
         let is_own = pieces.iter().any(|piece| piece.who.is_own());
         let is_brought = pieces.iter().any(|piece| matches!(piece.who, Who::Git(_)));
         let mut file = changed_file(around.name(name), pieces, is_own);
@@ -411,17 +424,14 @@ pub fn list(evidence: &Evidence, around: &Surroundings) -> Changes {
         for it in file.differences.iter_mut().filter(|_| !around.can_undo) {
             it.can_undo = false;
         }
-        let undone = undone(&evidence.undone, name).map(|it| changes::Undone {
-            id: it.id.to_string(),
-            parts: it.spots.iter().map(part).collect(),
-        });
-        file.undone = undone.collect();
-        match (is_own, is_brought) {
+        file.undone = undone;
+        match (is_own || !file.undone.is_empty(), is_brought) {
             (true, _) => list.files.push(file),
             (false, true) => others.0.push(file),
             (false, false) => others.1.push(file),
         }
     }
+
     for (name, counts) in failed {
         list.files.push(ChangedFile {
             name: around.name(name),
@@ -488,6 +498,19 @@ pub fn list(evidence: &Evidence, around: &Surroundings) -> Changes {
     list
 }
 
+/// What somebody can put back in this file.
+fn shown_undone(evidence: &Evidence, name: &str) -> Vec<changes::Undone> {
+    let all = undone(&evidence.undone, name).filter(|it| !it.is_detour());
+    let all = all.map(|it| changes::Undone {
+        id: it.id.to_string(),
+        parts: match it.is_within {
+            true => Vec::new(),
+            false => it.spots.iter().map(part).collect(),
+        },
+    });
+    all.collect()
+}
+
 fn part(spot: &Spot) -> changes::Part {
     changes::Part {
         difference: spot.difference,
@@ -495,8 +518,9 @@ fn part(spot: &Spot) -> changes::Part {
     }
 }
 
-/// What people hear after somebody has taken something back. `name` is the file.
-pub fn done(evidence: &Evidence, undone: &Undone) -> String {
+/// What people hear after somebody has taken something back. If they haven't said which turn they mean, `is_last` lets
+/// them know which one it was.
+pub fn done(evidence: &Evidence, undone: &Undone, is_last: bool) -> String {
     let file = code(Names::of(evidence).short(&undone.name));
     let is_there = |state: &State| state.is_some();
     match (is_there(&undone.before), is_there(&undone.after)) {
@@ -508,9 +532,10 @@ pub fn done(evidence: &Evidence, undone: &Undone) -> String {
         _ if undone.puts_back.is_some() => {
             format!("Put back what was taken back in {file}.")
         }
-        _ if back(evidence, &undone.name) == Back::Everything => {
-            format!("Took back everything that this turn had changed in {file}.")
-        }
+        _ if back(evidence, &undone.name) == Back::Everything => match is_last {
+            true => format!("Took back what the agent had changed in {file} the last time."),
+            false => format!("Took back everything that this turn had changed in {file}."),
+        },
         _ => match undone.spots.len() {
             1 => format!("Took back one change in {file}."),
             many => format!("Took back {} changes in {file}.", number(many as u64)),
@@ -545,9 +570,15 @@ pub fn note(evidence: &Evidence, undone: &Undone, file: &str) -> String {
         }
         _ => {}
     }
+    let mut all = evidence.undone.iter();
+    let original = all.find(|it| Some(&it.id) == undone.puts_back.as_ref());
+    let who = match original.is_some_and(|it| it.by_agent) {
+        true => "you",
+        false => "they",
+    };
     let what = match back(evidence, &undone.name) {
         _ if puts_back => format!(
-            "The user has put back a change of yours in {file} that they had taken back before."
+            "The user has put back a change of yours in {file} that {who} had taken back before."
         ),
         Back::Everything => format!("The user has taken back what you've changed in {file}."),
         _ => format!("The user has taken back a part of what you've changed in {file}."),
@@ -585,7 +616,7 @@ pub fn why_not(evidence: &Evidence, name: &str, why: &No) -> String {
         ),
         No::NotThere => format!("There's no such change in {file}."),
         No::Done => "That's done already.".into(),
-        No::AsBefore => format!("{file} is as it was before this turn already."),
+        No::AsBefore => format!("{file} is already as it was before the agent changed it."),
         No::Ask(commands) => {
             let commands: Vec<String> = commands.iter().map(|name| code(name)).collect();
             format!(
@@ -628,20 +659,20 @@ pub fn find<'a>(
         false => called.into(),
     };
     let top = around.top.trim_end_matches('/');
+    let undone = evidence.undone.iter().map(|it| &it.name);
+    let names: BTreeSet<&Name> = evidence.files.keys().chain(undone).collect();
     let is_it = |name: &&Name| {
         let inside = called
             .strip_prefix(top)
             .and_then(|rest| rest.strip_prefix('/'));
         around.name(name) == called || ***name == *called || inside == Some(&**name)
     };
-    if let Some(name) = evidence.files.keys().find(is_it) {
+    if let Some(name) = names.iter().copied().find(is_it) {
         return Ok(name);
     }
     let end = format!("/{}", called.trim_start_matches("./"));
-    let ends = evidence
-        .files
-        .keys()
-        .filter(|name| format!("/{name}").ends_with(&end));
+    let ends = names.into_iter();
+    let ends = ends.filter(|name| format!("/{name}").ends_with(&end));
     let ends: Vec<&Name> = ends.collect();
     match ends[..] {
         [only] => Ok(only),
@@ -719,7 +750,7 @@ fn changed_file(name: String, pieces: &[Piece], is_own: bool) -> ChangedFile {
     let is_new = pieces.first().is_some_and(|piece| piece.before.is_none());
     let is_gone = pieces.last().is_some_and(|piece| piece.after.is_none());
     let mut notes: Vec<String> = Vec::new();
-    for piece in pieces {
+    for piece in pieces.iter().filter(|it| it.who != Who::Nobody) {
         let text = match (&piece.who, &piece.after) {
             (Who::Command(name), None) => format!("gone after {} ran", code(name)),
             (who, _) => by(who),
@@ -744,11 +775,18 @@ fn changed_file(name: String, pieces: &[Piece], is_own: bool) -> ChangedFile {
         (_, true, _) if !who.contains("gone after") => format!("gone, {who}"),
         _ => who,
     };
-    let counts = sum.known > 0 && sum.unknown == 0;
+    let counts = !pieces.is_empty() && sum.unknown == 0;
     let differences = seen(pieces).into_iter().map(|it| {
+        let mut who: Vec<String> = Vec::new();
+        for piece in &pieces[it.pieces.clone()] {
+            let by = by(&piece.who);
+            if who.last() != Some(&by) {
+                who.push(by);
+            }
+        }
         let by = match it.pieces.len() {
-            1 if pieces.len() > 1 => upper(&by(&pieces[it.pieces.start].who)),
-            _ => String::new(),
+            all if all == pieces.len() => String::new(),
+            _ => upper(&who.join(", then ")),
         };
         let diff = it.difference.text.as_ref().map(ToString::to_string);
         changes::Difference {
@@ -781,8 +819,9 @@ fn by(who: &Who) -> String {
             let name = code(name);
             format!("by somebody else after {name} ran, which may have changed it, too")
         }
-        Who::Between => "between two turns".into(),
+        Who::Between => "by somebody after a turn".into(),
         Who::Undone => "by somebody who has taken something back".into(),
+        Who::Nobody => "taken back later".into(),
         Who::Unknown => "nobody knows by whom".into(),
     }
 }
@@ -1057,15 +1096,10 @@ impl Sum {
                 continue;
             }
             sum.known += 1;
-            let net = net(pieces);
-            let each = counted().flat_map(|piece| &piece.differences);
-            let each: Vec<&Difference> = match &net {
-                Some(net) => vec![net],
-                None => each.collect(),
-            };
-            for difference in each {
-                sum.added += difference.added;
-                sum.removed += difference.removed;
+            let steps = steps(pieces).into_iter();
+            for it in steps.filter(|it| !only_own || it.is_own(pieces)) {
+                sum.added += it.difference.added;
+                sum.removed += it.difference.removed;
             }
         }
         sum
@@ -1091,8 +1125,9 @@ impl<'a> Names<'a> {
         let since = evidence.checks.iter().filter_map(|it| it.since.as_ref());
         let since = since.flat_map(BTreeMap::keys);
         let failed = evidence.failed.iter().map(|it| &it.name);
+        let undone = evidence.undone.iter().map(|it| &it.name);
         let all = evidence.files.keys().chain(since).chain(failed);
-        Self(all.map(|name| &**name).collect())
+        Self(all.chain(undone).map(|name| &**name).collect())
     }
 
     fn short<'b>(&self, name: &'b str) -> &'b str {

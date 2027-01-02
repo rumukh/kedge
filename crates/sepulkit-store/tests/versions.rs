@@ -822,6 +822,28 @@ fn a_file_of_a_newer_version_opens_and_keeps_what_it_has() {
     assert_eq!(count("SELECT count(*) FROM log WHERE mood IS NULL"), 0);
 }
 
+/// What was said about the third turn is about the first one as well. So if somebody has something late to say about the
+/// first one alone, that doesn't take its place.
+#[test]
+fn a_late_word_about_fewer_turns_replaces_nothing() {
+    let folder = temporary_folder();
+    write_everything(folder.path());
+    let store = Store::open(folder.path(), Duration::from_secs(5)).unwrap();
+    let all = || store.read(SESSION).unwrap().all_changed(..).unwrap();
+    let now = Timestamp(1_900_000_000_000);
+    let (mut session, _) = store.session(SESSION, setup(), now).unwrap();
+    let before = all();
+    let late = Changed {
+        extra: json!({ "title": "`a.rs` was taken back" }),
+        ..what_has_changed(id(1), true).unwrap()
+    };
+    let output = session.handle(now, Input::Changed(late.clone().into()));
+    output.unwrap().answer.unwrap();
+    assert_eq!(all(), before);
+    let first = store.read(SESSION).unwrap().changed(id(1)).unwrap();
+    assert_eq!(first, Some(late));
+}
+
 /// Everything that a turn can show is in the written files.
 #[test]
 fn the_written_session_has_everything_in_it() {

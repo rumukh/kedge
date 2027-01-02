@@ -35,29 +35,47 @@ impl Seen<'_> {
 
 /// What people see as different in a file, one after the other. What nobody can compare is missing.
 pub fn seen(pieces: &[Piece]) -> Vec<Seen<'_>> {
-    if let Some(net) = net(pieces) {
-        // Nobody wants to read each step of the same agent.
-        return vec![Seen {
-            difference: Cow::Owned(net),
-            pieces: 0..pieces.len(),
-        }];
-    }
-    let each = pieces.iter().enumerate().flat_map(|(at, piece)| {
-        let compared = piece.differences.iter().filter(|it| it.text.is_some());
-        compared.map(move |difference| Seen {
-            difference: Cow::Borrowed(difference),
-            pieces: at..at + 1,
-        })
-    });
-    each.collect()
+    let all = steps(pieces).into_iter();
+    all.filter(|it| it.difference.text.is_some()).collect()
 }
-/// Everything that the agent has done with a file, as one difference. `None` if somebody else was at it in between, or if
-/// there's nothing to put together.
-pub fn net(pieces: &[Piece]) -> Option<Difference> {
+
+/// The same with what nobody can compare.
+pub fn steps(pieces: &[Piece]) -> Vec<Seen<'_>> {
+    let (mut all, mut at) = (Vec::new(), 0);
+    while at < pieces.len() {
+        let end = end_of_work(pieces, at);
+        // Nobody wants to read each step of the same agent.
+        if let Some(net) = net(&pieces[at..end]) {
+            all.push(Seen {
+                difference: Cow::Owned(net),
+                pieces: at..end,
+            });
+            at = end;
+            continue;
+        }
+        for piece in &pieces[at..end] {
+            all.extend(piece.differences.iter().map(|difference| Seen {
+                difference: Cow::Borrowed(difference),
+                pieces: at..at + 1,
+            }));
+            at += 1;
+        }
+    }
+    all
+}
+
+/// Up to where the agent was the only one at the file, from this piece on.
+fn end_of_work(pieces: &[Piece], at: usize) -> usize {
     let is_known = |piece: &Piece| piece.who.is_own() && !piece.differences.is_empty();
     // For a file that Git ignores, nobody sees what has happened between two edits.
-    let has_no_gap = |it: &[Piece]| is_same(&it[0].after, &it[1].before);
-    if !pieces.iter().all(is_known) || !pieces.windows(2).all(has_no_gap) {
+    let goes_on = |it: &&[Piece]| it.iter().all(is_known) && is_same(&it[0].after, &it[1].before);
+    at + 1 + pieces[at..].windows(2).take_while(goes_on).count()
+}
+
+/// What all of this comes to, as one difference. `None` if it isn't all from the agent, or if there's nothing to put
+/// together.
+fn net(pieces: &[Piece]) -> Option<Difference> {
+    if !pieces.iter().all(|piece| piece.who.is_own()) {
         return None;
     }
     let all: Vec<&Difference> = pieces.iter().flat_map(|piece| &piece.differences).collect();
@@ -80,8 +98,8 @@ fn together(changes: &[&str]) -> Option<Difference> {
         added,
         removed,
     } = Diff::new(old.as_bytes(), new.as_bytes());
-    // Somebody may have changed nothing but the ends of lines, and those aren't in there.
-    let text = text.filter(|text| !text.is_empty() && !text.contains(UNSEEN))?;
+    // It's empty if somebody has changed nothing but the ends of lines, or if a new file is empty.
+    let text = text.filter(|text| !text.contains(UNSEEN))?;
     Some(Difference {
         added: added as u64,
         removed: removed as u64,
@@ -220,7 +238,8 @@ mod tests {
         let both = below.replace("\n5\n", "\n5\nmore\nand more\n");
         is_right(&[&many, &below, &both, &both.replace("ninety", "90!")]);
         // It's the same again in the end.
-        assert_eq!(all(&["a\n", "b\n", "a\n"]), None);
+        let nothing = all(&["a\n", "b\n", "a\n"]).unwrap();
+        assert_eq!(nothing.text.as_deref(), Some(""));
         // These don't follow each other.
         let (one, other) = (diff("a\nb\n", "a\nB\n"), diff("x\ny\n", "x\nY\n"));
         let texts = [one.text.unwrap(), other.text.unwrap()];

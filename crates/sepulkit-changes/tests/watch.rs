@@ -19,7 +19,8 @@ use sepulkit_changes::{
     git::Git,
     others::Others,
     report::Report,
-    undo::What,
+    rules::Undone,
+    undo::{What, undone},
     watch::{Around, Found, Left, Turn, Watcher},
     words::{self, Surroundings},
 };
@@ -239,6 +240,46 @@ impl Session<'_> {
         let (_, outcome) = self.call("shell", json!({ "command": command }));
         self.think();
         outcome
+    }
+
+    /// What's known about the turn that's still running.
+    fn until_now(&self) -> Report {
+        let (sender, answer) = mpsc::channel();
+        self.watcher.show(None, move |found| _ = sender.send(found));
+        let found = answer.recv_timeout(PATIENCE).unwrap();
+        found.unwrap().report
+    }
+
+    /// Takes something back on the disk, or puts it back again. `first` is the first turn that the report is about.
+    fn undo(
+        &self,
+        report: &Report,
+        first: PromptId,
+        name: &str,
+        what: What,
+        by_agent: bool,
+    ) -> Undone {
+        let disk = Disk {
+            git: Arc::new(git),
+            net: &Store::new(self.world.root.join("saved")),
+        };
+        let done = disk.undo(&Wish {
+            reports: std::slice::from_ref(report),
+            at: 0,
+            name,
+            what,
+            is_sure: false,
+            session: String::new(),
+            command: String::new(),
+        });
+        let done = Undone {
+            by_agent,
+            ..done.unwrap()
+        };
+        let (project, by) = (&self.world.project, by_agent.then_some(self.name));
+        self.watcher
+            .has_undone(&done, first, project.join(name), project.clone(), by);
+        done
     }
 
     /// The line, and the list behind it as text.
@@ -489,35 +530,14 @@ fn whoever_watches_hears_what_is_taken_back() {
     a.write("main.rs", "fn main() {\n    run();\n}\n");
     a.write("new.rs", "fn run() {}\n");
     let (found, ..) = a.finish(first);
-    let mut reports: Vec<Report> = vec![serde_json::from_str(&found.report).unwrap()];
-    let net = Store::new(world.root.join("saved"));
-    let undo = |reports: &[Report], at: usize, name: &str, by: Option<&Session>| {
-        let disk = Disk {
-            git: Arc::new(git),
-            net: &net,
-        };
-        let done = disk.undo(&Wish {
-            reports,
-            at,
-            name,
-            what: What::File,
-            is_sure: false,
-            session: String::new(),
-            command: String::new(),
-        });
-        let (done, project) = (done.unwrap(), &world.project);
-        let by = by.map(|it| it.name);
-        a.watcher
-            .has_undone(&done, project.join(name), project.clone(), by);
-        done
-    };
+    let mut report: Report = serde_json::from_str(&found.report).unwrap();
 
     // Both of them are at work when the user takes the first thing back.
     let (second, other) = (a.turn(false), b.turn(false));
     a.write("a.txt", "a\n");
     b.write("b.txt", "b\n");
-    let done = undo(&reports, 0, "main.rs", None);
-    reports[0].evidence.undone.push(done);
+    let done = a.undo(&report, first, "main.rs", What::File, false);
+    report.evidence.undone.push(done);
     for (session, turn) in [(&a, second), (&b, other)] {
         let (_, line, list) = session.finish(turn);
         assert_eq!(line, "1 file changed +1 −0 · no check seen");
@@ -528,8 +548,7 @@ fn whoever_watches_hears_what_is_taken_back() {
     // And now, the agent does it itself. So that's its own work in this turn.
     let (third, other) = (a.turn(false), b.turn(false));
     b.write("c.txt", "c\n");
-    let done = undo(&reports, 0, "new.rs", Some(&a));
-    reports[0].evidence.undone.push(done);
+    a.undo(&report, first, "new.rs", What::File, true);
     let (_, line, _) = a.finish(third);
     assert_eq!(line, "1 file changed +0 −1 · no check seen");
     let (_, line, list) = b.finish(other);
@@ -539,6 +558,74 @@ fn whoever_watches_hears_what_is_taken_back() {
         "{list}"
     );
 }
+
+/// The agent takes back something of the turn that it's still in. When that's over, the user does it, too. Then something
+/// wakes the agent up, and it goes on with this turn. All of it can be put back.
+#[test]
+fn a_turn_remembers_what_was_taken_back_in_it() {
+    let world = World::new(true);
+    let mut session = world.session("A");
+    let first = session.turn(false);
+    let changed = "fn main() {\n    run();\n}\n";
+    session.write("main.rs", changed);
+    session.write("new.rs", "fn run() {}\n");
+    session.undo(&session.until_now(), first, "main.rs", What::File, true);
+    let (found, line, list) = session.finish(first);
+    assert_eq!(line, "1 file changed +1 −0 · no check seen");
+    assert!(!list.contains("main.rs"), "{list}");
+
+    session.watcher.is_saved(first, false);
+    let report = serde_json::from_str(&found.report).unwrap();
+    session.undo(&report, first, "new.rs", What::File, false);
+    let last = session.turn(true);
+    session.write("last.rs", "fn last() {}\n");
+    (session.watcher, session.found) = world.watcher("A", Arc::new(git));
+    session.watcher.go_on(Left {
+        turn: Some(session.as_turn(last, true)),
+        ..Left::default()
+    });
+    session.think();
+    let (found, line, list) = session.finish(last);
+    assert_eq!(found.from, Some(first));
+    assert_eq!(
+        line,
+        "1 file changed +1 −0 · `new.rs` was taken back · no check seen"
+    );
+    assert!(list.contains("new.rs  (taken back)\n"), "{list}");
+
+    let report: Report = serde_json::from_str(&found.report).unwrap();
+    let again = |name: &str| {
+        let mut all = undone(&report.evidence.undone, name);
+        What::Undone(all.next().unwrap().id.clone())
+    };
+    for (name, text) in [("main.rs", changed), ("new.rs", "fn run() {}\n")] {
+        session.undo(&report, first, name, again(name), false);
+        assert_eq!(fs::read_to_string(world.project.join(name)).unwrap(), text);
+    }
+}
+
+/// Everything about a turn is saved. Then something wakes the agent up, and the host crashes before the agent does anything.
+/// So the next one only knows that this turn has begun.
+#[test]
+fn what_is_saved_already_stays_after_a_crash() {
+    let world = World::new(true);
+    let mut session = world.session("A");
+    let first = session.turn(false);
+    session.write("main.rs", "fn main() {\n    run();\n}\n");
+    session.finish(first);
+    session.watcher.is_saved(first, false);
+    let last = session.turn(true);
+    (session.watcher, session.found) = world.watcher("A", Arc::new(git));
+    session.watcher.go_on(Left {
+        turn: Some(session.as_turn(last, true)),
+        ..Left::default()
+    });
+    session.think();
+    let (found, line, _) = session.finish(last);
+    // Otherwise, it would take the place of what was saved.
+    assert_eq!((found.from, &*line), (None, ""));
+}
+
 /// A message steers the agent, and a check in the background wakes it up again.
 #[test]
 fn several_turns_can_be_about_one_prompt() {
@@ -652,6 +739,7 @@ fn somebody_can_ask_at_any_time() {
     let session = world.session("A");
     session.turn(false);
     session.write("main.rs", "fn main() {\n    run();\n}\n");
+    let report = session.until_now();
     let ask = |by| {
         let (sender, answer) = mpsc::channel();
         let answers = move |found| _ = sender.send(found);
@@ -659,7 +747,6 @@ fn somebody_can_ask_at_any_time() {
         let found = answer.recv_timeout(PATIENCE).unwrap();
         found.unwrap().report
     };
-    let report = ask(None);
     let list = as_text(&report);
     assert!(list.contains("main.rs +3 −1"), "{list}");
     assert!(

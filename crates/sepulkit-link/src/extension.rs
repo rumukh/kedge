@@ -39,7 +39,7 @@
 //! | [`ASK`](crate::ask::ASK) | One question to a model. AHP only has chats, and those stay in the user's list |
 //! | Everything in [`attention`](crate::attention) | What needs the user, without everything else that happens |
 //! | Everything in [`automations`](crate::automations) | What AHP doesn't have for prompts that start by themselves |
-//! | Everything in [`changes`](crate::changes) | What a turn has changed, and what was checked since then. AHP's changesets only know files |
+//! | Everything in [`changes`](crate::changes) | What a turn has changed, what was checked since then, and taking something back. AHP's changesets only know files |
 //! | Everything in [`devices`](crate::devices) | Pairing other devices, and what they may do |
 //! | Everything in [`extensions`](crate::extensions) | Programs that add tools, panels, commands and themes while Sepulkit runs |
 //! | Everything in [`versions`](crate::versions) | Changing Sepulkit itself while it runs |
