@@ -1,7 +1,8 @@
 //! Where models come from beside GitHub Copilot, and how the user adds such a source, tries it and removes it.
 //!
 //! What a host has is in [`HostState::sources`](crate::extension::HostState::sources), and what it could have in
-//! [`HostState::offers`](crate::extension::HostState::offers). Each of these requests needs full rights.
+//! [`HostState::offers`](crate::extension::HostState::offers). Each of these requests needs full rights. Which models
+//! somebody means with a part of a name is up to [`fitting`], for people and for the check of an agent's commands.
 //!
 //! **A key only goes in one direction.** It comes in with [`AddSource`], and after that, no request, no state and no
 //! error has it, not even a part of it. Whoever has lost it gets a new one where it's from.
@@ -107,6 +108,47 @@ pub struct FoundModels {
     pub models: Vec<SessionModelInfo>,
     /// How many others there are.
     pub more: u32,
+}
+
+/// Finds models by their name or a part of it. In front of that, there can be the source that they're from, such as
+/// `anthropic/opus`. Without one, it's those of Copilot if that has any with this name. So whoever adds another
+/// source still gets the same models as before.
+///
+/// `about` says the ID and the name of a model, and `sources` has the IDs of all sources beside Copilot.
+pub fn fitting<'a, M>(
+    models: &'a [M],
+    about: impl Fn(&M) -> (&str, &str),
+    sources: &[impl AsRef<str>],
+    name: &str,
+) -> Vec<&'a M> {
+    if let Some(exact) = models.iter().find(|it| about(it).0 == name) {
+        return vec![exact];
+    }
+    // Copilot isn't among them.
+    let split = |name: &str| {
+        let (source, rest) = name.split_once('/')?;
+        let source = sources.iter().position(|it| it.as_ref() == source)?;
+        Some((source, rest.to_lowercase()))
+    };
+    let (source, part) = match split(name) {
+        Some((source, part)) => (Some(source), part),
+        None => (None, name.to_lowercase()),
+    };
+    let fitting = |is_from: &dyn Fn(Option<usize>) -> bool| {
+        let found = models.iter().filter(|it| {
+            let (id, name) = about(it);
+            let (from, id) = match split(id) {
+                Some((source, rest)) => (Some(source), rest),
+                None => (None, id.to_lowercase()),
+            };
+            is_from(from) && (id.contains(&part) || name.to_lowercase().contains(&part))
+        });
+        found.collect::<Vec<_>>()
+    };
+    match fitting(&|from| from == source) {
+        found if found.is_empty() => fitting(&|_| source.is_none()),
+        found => found,
+    }
 }
 
 #[cfg(test)]

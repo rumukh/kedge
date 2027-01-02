@@ -148,6 +148,10 @@ pub struct EntryExtra {
     /// example [new sessions](set_folder) in the folder of that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost_session: Option<LostSession>,
+    /// Without a model in its definition, its new sessions get the one that the user has last chosen from this
+    /// [source](crate::extension::ModelSource). Missing if that's Copilot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Why it has stopped then, if it repeats.

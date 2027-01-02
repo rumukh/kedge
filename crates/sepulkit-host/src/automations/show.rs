@@ -267,6 +267,7 @@ fn entry(it: &Automation, all: &[Automation], now: Timestamp) -> AutomationEntry
             lost_session: it.lost.as_ref().map(|lost| LostSession {
                 folder: lost.folder.as_deref().map(files::uri),
             }),
+            source: it.source.clone(),
         }),
     }
 }

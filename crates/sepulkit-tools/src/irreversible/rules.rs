@@ -1248,11 +1248,11 @@ pub fn is_about_automations(arguments: &[String]) -> bool {
     names.any(|name| words.first() == Some(&name))
 }
 
-/// Whether `sepulkit` may give work to an agent. Who gets it, and what the user has allowed there, only the
-/// host can say.
+/// Whether `sepulkit` may give work to an agent, or choose a model. Who gets it, what the user has allowed there,
+/// and where the model is from, only the host can say.
 pub fn may_give_work(arguments: &[String], input: &[String]) -> bool {
     match words("sepulkit", arguments).first() {
-        Some(&("new" | "prompt")) => true,
+        Some(&("new" | "prompt" | "ask" | "model" | "models")) => true,
         // A conversation gets its prompts through the pipe.
         Some(&"open") | None => !input.is_empty(),
         _ => false,

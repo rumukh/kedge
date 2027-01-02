@@ -403,6 +403,14 @@ impl Host {
         self.wait_for_models(self.sources.all(), |memory| memory.next_model())
     }
 
+    /// The same for what an agent or an automation starts that began with this source, see
+    /// [`Memory::next_model_of`]. If that has no models any more, the user has gone somewhere else, and this goes
+    /// with them.
+    pub fn usual_model_of(&self, source: Option<&str>) -> Result<ModelChoice, Fault> {
+        let usual = self.remembered.get().next_model_of(source);
+        usual.map_or_else(|| self.default_model(), Ok)
+    }
+
     /// The one that somebody has chosen. This also blocks until there's a list, because without one, nobody can say
     /// that it doesn't exist. `long_context` counts if they don't say anything about it.
     pub fn choose_model(
@@ -525,7 +533,7 @@ impl Host {
             if model.has_long_context() {
                 memory.long_context = model.long_context.or(memory.long_context);
             }
-            memory.model = Some(model);
+            memory.prefer(model);
         });
         changed.map_err(not_saved)?;
         self.show_memory();

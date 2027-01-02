@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     env,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs,
     future::Future,
     path::{Path, PathBuf},
@@ -541,6 +541,18 @@ impl Rig {
     /// The folder in which the agents work.
     pub fn project(&self) -> PathBuf {
         self.folder.path().join("project")
+    }
+
+    /// For users, `sepulkit` is next to the host, so agents find it. Cargo doesn't put it there. With this `PATH`, they
+    /// find it in a test, too.
+    pub fn path_with_sepulkit(&self) -> OsString {
+        let folder = self.folder.path().join("bin");
+        fs::create_dir(&folder).unwrap();
+        let program = format!("sepulkit{}", env::consts::EXE_SUFFIX);
+        fs::copy(CLI, folder.join(program)).unwrap();
+        let path = env::var_os("PATH").unwrap_or_default();
+        let folders = [folder].into_iter().chain(env::split_paths(&path));
+        env::join_paths(folders).unwrap()
     }
 
     /// Where the programs of a test leave files for each other. Sepulkit's own folder is next to them.

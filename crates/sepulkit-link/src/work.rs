@@ -1,8 +1,10 @@
-//! Which agent would get a prompt from a call of `sepulkit`, read from its arguments.
+//! Which agent would get a prompt from a call of `sepulkit`, and which models it chooses, read from its
+//! arguments.
 //!
 //! The check of commands has to know that before the command runs: where the user is asked, no agent may
-//! get around that by letting another one do it where nothing asks them. So this reads the arguments like
-//! `sepulkit` itself, and a test there compares the two.
+//! get around that by letting another one do it where nothing asks them. And a model of another company has
+//! another price, and that company gets to read what it's told. So this reads the arguments like `sepulkit`
+//! itself, and tests there compare the two.
 
 /// Stands for a part of an argument that only running the command would tell.
 pub const UNKNOWN: char = '\0';
@@ -23,48 +25,93 @@ pub enum Whom {
     Of(String),
 }
 
-impl Work {
-    /// Reads everything that comes after `sepulkit`, and what it gets through a pipe. `None` if no agent
-    /// gets a prompt from that.
-    pub fn read(arguments: &[String], input: &[String]) -> Option<Self> {
-        let (mut words, mut on, mut id) = (Vec::new(), None, None);
-        let (mut ignored, mut is_unclear) = (None, false);
+/// The models that a call chooses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Models {
+    /// See [`Work::on`].
+    pub on: Option<String>,
+    /// As somebody writes them, such as `opus` or `anthropic/opus:high`. An [`UNKNOWN`] in there stands for
+    /// any text.
+    pub names: Vec<String>,
+}
+
+/// What the arguments say, as far as it matters here.
+#[derive(Default)]
+struct Line<'a> {
+    words: Vec<&'a str>,
+    on: Option<String>,
+    id: Option<String>,
+    model: Option<String>,
+    /// It has an option that isn't known here.
+    is_unclear: bool,
+}
+
+impl<'a> Line<'a> {
+    /// Reads everything that comes after `sepulkit`. `None` if it only shows something about itself.
+    fn read(arguments: &'a [String]) -> Option<Self> {
+        let mut line = Self::default();
+        let mut ignored = None;
         let mut arguments = arguments.iter().map(String::as_str);
         while let Some(argument) = arguments.next() {
             if argument == "--" {
-                words.extend(arguments.by_ref());
+                line.words.extend(arguments.by_ref());
                 break;
             }
             if argument == "-" || !argument.starts_with('-') {
-                words.push(argument);
+                line.words.push(argument);
                 continue;
             }
+            // There, `-s` is a session, and everywhere else, it's `--steer`.
+            let is_about_models = matches!(line.words.first(), Some(&("model" | "models")));
             let (name, given) = match argument.strip_prefix("--") {
                 Some(name) => match name.split_once('=') {
                     Some((name, given)) => (name, Some(given)),
                     None => (name, None),
                 },
-                // `-smgpt` is `-s -m gpt`.
+                // `-smgpt` is `-s -m gpt`, and so is `-sm=gpt`.
                 None => {
-                    let letters = argument[1..].trim_start_matches(['s', 'y']);
+                    let without_value: &[char] = match is_about_models {
+                        true => &['a'],
+                        false => &['s', 'y'],
+                    };
+                    let letters = argument[1..].trim_start_matches(without_value);
                     let first = letters.chars().next().map_or(0, char::len_utf8);
                     let (name, given) = letters.split_at(first);
+                    let given = given.strip_prefix('=').unwrap_or(given);
                     (name, Some(given).filter(|given| !given.is_empty()))
                 }
             };
             let place = match name {
-                "on" => &mut on,
-                "id" => &mut id,
-                "m" | "model" | "f" | "folder" | "attach" => &mut ignored,
+                "on" => &mut line.on,
+                "id" => &mut line.id,
+                "m" | "model" => &mut line.model,
+                "f" | "folder" | "attach" => &mut ignored,
+                "s" | "session" if is_about_models => &mut ignored,
+                "all" if is_about_models => continue,
                 "h" | "help" | "V" | "version" => return None,
                 "" | "json" | "no-wait" | "yes" | "steer" | "allow-all" | "yolo" => continue,
                 _ => {
-                    is_unclear = true;
+                    line.is_unclear = true;
                     continue;
                 }
             };
             *place = given.or_else(|| arguments.next()).map(str::to_owned);
         }
+        Some(line)
+    }
+}
+
+impl Work {
+    /// Reads everything that comes after `sepulkit`, and what it gets through a pipe. `None` if no agent
+    /// gets a prompt from that.
+    pub fn read(arguments: &[String], input: &[String]) -> Option<Self> {
+        let Line {
+            words,
+            on,
+            id,
+            is_unclear,
+            ..
+        } = Line::read(arguments)?;
         let mut words = words.into_iter();
         let whom = match (words.next(), words.next()) {
             // Without a prompt, it's only a new session.
@@ -86,14 +133,42 @@ impl Work {
     }
 }
 
-/// The session whose agent gets a prompt from a talk that begins in this one, if any does. What comes through
-/// the pipe are lines like those that a user writes. With a slash, they're for `sepulkit` itself.
-fn in_talk<'a>(session: &'a str, input: &[String]) -> Option<&'a str> {
+impl Models {
+    /// Like [`Work::read`]. `None` if it chooses none. What `sepulkit automation` does is
+    /// [somewhere else](crate::automations::Arguments).
+    pub fn read(arguments: &[String], input: &[String]) -> Option<Self> {
+        let Line {
+            words, on, model, ..
+        } = Line::read(arguments)?;
+        let mut words = words.into_iter();
+        let names: Vec<String> = match words.next() {
+            Some("new" | "prompt" | "ask") => model.into_iter().collect(),
+            Some("model" | "models") => words.next().map(str::to_owned).into_iter().collect(),
+            Some("open") | None => {
+                let commands = lines(input).filter_map(|line| line.trim().strip_prefix('/'));
+                let commands = commands.filter_map(|it| it.split_once(char::is_whitespace));
+                let chosen = commands.filter(|(name, _)| ["model", "models"].contains(name));
+                let chosen = chosen.map(|(_, model)| model.trim().to_owned());
+                chosen.collect()
+            }
+            _ => return None,
+        };
+        (!names.is_empty()).then_some(Self { on, names })
+    }
+}
+
+/// What comes through a pipe are lines like those that a user writes.
+fn lines(input: &[String]) -> impl Iterator<Item = &str> {
     // Not every shell makes a line end of `\n` in a text.
     let lines = input.iter().flat_map(|text| text.split(['\n', '\r']));
-    let lines = lines.flat_map(|line| line.split(r"\n"));
+    lines.flat_map(|line| line.split(r"\n"))
+}
+
+/// The session whose agent gets a prompt from a talk that begins in this one, if any does. With a slash, a line
+/// is for `sepulkit` itself.
+fn in_talk<'a>(session: &'a str, input: &[String]) -> Option<&'a str> {
     let (mut has_prompt, mut moves_on) = (false, false);
-    for line in lines {
+    for line in lines(input) {
         let mut words = line.split_whitespace();
         match words.next() {
             None => {}
@@ -166,6 +241,48 @@ mod tests {
             ("rename|prompt|abc|Go", None),
         ] {
             assert_eq!(read(line, &[]).as_deref(), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn it_finds_out_which_models_are_chosen() {
+        let read = |line: &str, input: &[&str]| {
+            let arguments = line.split('|').filter(|it| !it.is_empty());
+            let arguments: Vec<String> = arguments.map(str::to_owned).collect();
+            let input: Vec<String> = input.iter().map(ToString::to_string).collect();
+            let Models { on, names } = Models::read(&arguments, &input)?;
+            let on = on.map(|on| format!("{on}: ")).unwrap_or_default();
+            Some(format!("{on}{}", names.join(", ")))
+        };
+        for (line, input, expected) in [
+            ("new|-m|opus|Go", &[][..], Some("opus")),
+            ("new|Go|--model=x/opus:high", &[], Some("x/opus:high")),
+            ("prompt|abc|-smx/opus|Go", &[], Some("x/opus")),
+            ("prompt|abc|-m=x|Go", &[], Some("x")),
+            ("--on|server|ask|What?|-m|x", &[], Some("server: x")),
+            ("ask|-m|\0|What?", &[], Some("\0")),
+            ("new|--unheard-of|-m|x|Go", &[], Some("x")),
+            ("model|x/opus", &[], Some("x/opus")),
+            ("models|-s|abc|x", &[], Some("x")),
+            ("model|-as|abc|x", &[], Some("x")),
+            ("model|--session=abc|x|--all", &[], Some("x")),
+            (
+                "open|abc",
+                &["/model x\nGo", r"/models  y:low \n/model"],
+                Some("x, y:low"),
+            ),
+            ("", &["/model x"], Some("x")),
+            // These choose none, and after the two dashes, it's the prompt.
+            ("new|Go", &[], None),
+            ("new|Go|--|-m|x", &[], None),
+            ("ask|What?", &["/model x"], None),
+            ("model", &[], None),
+            ("models|-a|-s|abc", &[], None),
+            ("open|abc", &["/model", "Which model x?"], None),
+            ("list|-m|x", &[], None),
+            ("new|-m|x|--help", &[], None),
+        ] {
+            assert_eq!(read(line, input).as_deref(), expected, "{line} {input:?}");
         }
     }
 

@@ -29,7 +29,7 @@ use sepulkit_link::{
     files,
     mirror::Mirror,
     names::id_of,
-    sources::{FIND_MODELS, FindModels, FoundModels},
+    sources::{self, FIND_MODELS, FindModels, FoundModels},
 };
 use sepulkit_text::safe;
 use serde_json::{Value, json};
@@ -117,6 +117,7 @@ pub async fn giver(link: &mut Link, is_new: bool) -> Result<Option<FromAgent>> {
             level: from.chain.level,
             ..Chain::default()
         },
+        source: from.source,
     }))
 }
 
@@ -1023,6 +1024,9 @@ pub async fn wait_for_models(link: &mut Link, screen: &mut dyn Screen) -> Result
 /// How people call the two values of [`CONTEXT_TIER`].
 const CONTEXTS: [(&str, &str); 2] = [("normal", DEFAULT_CONTEXT), ("long", LONG_CONTEXT)];
 
+/// What people call the source that's always there.
+pub const COPILOT: &str = "GitHub Copilot";
+
 /// The source that a model is from, by its ID. `None` if that's Copilot.
 pub fn source_of<'a>(sources: &[ModelSource], model: &'a str) -> Option<&'a str> {
     let (source, _) = model.split_once('/')?;
@@ -1050,42 +1054,14 @@ pub async fn all_models(link: &mut Link, words: &str) -> Result<Vec<SessionModel
     Ok(found.models)
 }
 
-/// Finds models by their name or a part of it. In front of that, there can be the source that they're from,
-/// such as `anthropic/opus`. Without one, it's those of Copilot if that has any with this name. So whoever adds
-/// another source still gets the same models as before.
+/// See [`fitting`](sources::fitting).
 fn fitting_models<'a>(
     models: &'a [SessionModelInfo],
     sources: &[ModelSource],
     name: &str,
 ) -> Vec<&'a SessionModelInfo> {
-    if let Some(exact) = models.iter().find(|it| it.id == name) {
-        return vec![exact];
-    }
-    // Copilot isn't among them.
-    let split = |name: &str| {
-        let (source, rest) = name.split_once('/')?;
-        let source = sources.iter().position(|it| it.id == source)?;
-        Some((source, rest.to_lowercase()))
-    };
-    let (source, part) = match split(name) {
-        Some((source, part)) => (Some(source), part),
-        None => (None, name.to_lowercase()),
-    };
-    let fitting = |is_from: &dyn Fn(Option<usize>) -> bool| {
-        let found = models.iter().filter(|it| {
-            let from = split(&it.id);
-            let id = from
-                .as_ref()
-                .map_or(it.id.to_lowercase(), |(_, rest)| rest.clone());
-            is_from(from.map(|(source, _)| source))
-                && (id.contains(&part) || it.name.to_lowercase().contains(&part))
-        });
-        found.collect::<Vec<_>>()
-    };
-    match fitting(&|from| from == source) {
-        found if found.is_empty() => fitting(&|_| source.is_none()),
-        found => found,
-    }
+    let sources: Vec<_> = sources.iter().map(|it| it.id.as_str()).collect();
+    sources::fitting(models, |it| (&it.id, &it.name), &sources, name)
 }
 
 /// The same if it's only one.
@@ -1180,7 +1156,7 @@ pub fn describe_models(
     let own = of(None);
     let mut lines = Vec::new();
     if !own.is_empty() {
-        lines.push("GitHub Copilot".into());
+        lines.push(COPILOT.into());
         lines.extend(lines_of(own.into_iter(), current));
     }
     for source in sources {

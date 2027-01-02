@@ -192,12 +192,14 @@ pub struct Cost {
     /// When the agent began, in milliseconds since 1970.
     pub time: u64,
     pub model: String,
-    /// In AI credits.
+    /// In AI credits, and a dollar counts as a hundred of them.
     pub credits: f64,
     /// Nobody has said what a part of that really was.
     pub is_estimate: bool,
     /// What it has cost after that to keep the conversation in the model's cache.
     pub cache_credits: f64,
+    /// So much of both was paid in dollars.
+    pub dollars: f64,
     /// Its folder.
     pub project: String,
     pub session: String,

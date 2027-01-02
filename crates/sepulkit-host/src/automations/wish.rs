@@ -37,6 +37,7 @@ use crate::{
     names,
     rpc::Fault,
     session::{Job, chain::Wish, run::About, sent::SentFrom},
+    sources::origin,
 };
 
 const IN_ARCHIVE: &str = "Its session is archived. Take it out of the archive first.";
@@ -259,6 +260,7 @@ impl Who {
             from_runs_of,
             allow_all,
             sent_from,
+            source: self.source(host),
             needs_trust,
             printed: printed.clone(),
             pauses: false,
@@ -348,6 +350,7 @@ impl Who {
                 from_runs_of: None,
                 allow_all: None,
                 sent_from,
+                source: None,
                 needs_trust,
                 printed: printed.clone(),
                 pauses: update.changes.enabled == Some(false),
@@ -409,6 +412,15 @@ impl Who {
         let (host, folder) = (host.clone(), folder.to_owned());
         let found = spawn_blocking(move || host.sent_from(Some(&agent), &folder));
         found.await.unwrap_or_else(|_| Some(SentFrom::default()))
+    }
+
+    /// See [`Automation::source`].
+    fn source(&self, host: &Host) -> Option<String> {
+        let model = match &self.about {
+            Some(about) => about.model.clone(),
+            None => host.remembered.get().next_model()?.model,
+        };
+        origin(&model).map(str::to_owned)
     }
 
     /// Whether what the automation needs is there now. Returns the folder in which it works.

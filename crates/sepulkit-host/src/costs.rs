@@ -110,12 +110,15 @@ fn read(store: &Store, session: &Listed, since: Timestamp) -> Result<Known, Stor
         let is_wanted = |head: &&TurnHead| head.ended.is_some() && head.started >= since;
         costs.extend(heads.iter().filter(is_wanted).filter_map(|head| {
             let cost = head.usage.cost?;
+            let kept = kept.get(&head.id).copied();
+            let in_dollars = cost.in_dollars + kept.map_or(0, |kept| kept.in_dollars);
             Some(Cost {
                 time: head.started.0,
                 model: head.model.clone(),
                 credits: credits(cost),
                 is_estimate: cost.is_estimate,
-                cache_credits: kept.get(&head.id).copied().map_or(0.0, credits),
+                cache_credits: kept.map_or(0.0, credits),
+                dollars: in_dollars as f64 / 1e11,
                 project: project.clone(),
                 session: id.clone(),
             })
@@ -132,7 +135,7 @@ fn read(store: &Store, session: &Listed, since: Timestamp) -> Result<Known, Stor
     })
 }
 
-/// With a hundred of them for each dollar, if that's how it was paid.
+/// With a hundred of them for each dollar.
 fn credits(price: Price) -> f64 {
     price.nanos as f64 / 1e9
 }

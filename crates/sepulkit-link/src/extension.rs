@@ -628,6 +628,11 @@ pub struct FromAgent {
     #[serde(flatten)]
     pub starter: Starter,
     pub chain: Chain,
+    /// The ID of the [source](ModelSource) that its model is from. Missing if that's Copilot. If nobody says which
+    /// model a new session gets, it stays with that one: another source is another company, and only the user
+    /// goes there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// The agent that has started a session.
@@ -1551,7 +1556,15 @@ impl Cost {
     /// A limit in credits for something that has cost this: `200 credits`, or `$2.00` if all of it was paid in
     /// dollars.
     pub fn as_limit(&self, credits: u32) -> String {
-        match self.in_dollars > 0 && self.in_dollars >= self.nanos {
+        Self::limit(
+            credits,
+            self.in_dollars > 0 && self.in_dollars >= self.nanos,
+        )
+    }
+
+    /// The same for something that hasn't cost anything yet.
+    pub fn limit(credits: u32, in_dollars: bool) -> String {
+        match in_dollars {
             true => dollars(u64::from(credits) * 1_000_000_000),
             false => counted(credits as usize, "credit", "credits"),
         }

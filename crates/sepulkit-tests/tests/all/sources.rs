@@ -8,9 +8,10 @@ use sepulkit_link::{
     extension::{self, HOST, SignIn, UsageExtra},
 };
 use sepulkit_tests::{
-    OTHER_SIGN_IN, SIGN_IN_FIRST,
+    OTHER_SIGN_IN, REAL_TOOLS, SIGN_IN_FIRST,
     script::{
-        ASKED_GITHUB, DELAY, FEWER, Failure, OTHER, OTHER_FAILS, OTHER_SOURCE, Step, prompt, say,
+        ASKED_GITHUB, DELAY, FEWER, Failure, OTHER, OTHER_FAILS, OTHER_SOURCE, Step, call, prompt,
+        say,
     },
 };
 use serde_json::{Value, json};
@@ -420,6 +421,111 @@ async fn sepulkit_goes_nowhere_else_by_itself() {
     let expected = "The usual model other/scripted-small isn't there any more.";
     assert!(refused.err.contains(expected), "{refused:?}");
     assert_eq!(rig.requests().len(), asked);
+}
+
+/// Another company gets to read what an agent knows, and wants money of its own. So only the user goes there.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_stays_with_its_company() {
+    let (rig, client) = with_both().await;
+    rig.kill_host();
+    drop(client);
+    let path = rig.path_with_sepulkit();
+    start_host(&rig, &[(REAL_TOOLS, "1"), ("PATH", path.to_str().unwrap())]);
+    let hello = |title: &str| prompt(title, &[say("Hi.")]);
+    rig.file("go.txt", &hello("Go"));
+    fine(&rig, &["trust"]);
+    let runs = |command: &str| {
+        let steps = [call("shell", json!({ "command": command })), say("Done.")];
+        prompt("Give it away", &steps)
+    };
+    let model_of = |session: &str| {
+        let models = cli::json(&rig, &["model", "--session", session]);
+        models["current"].as_str().unwrap().to_owned()
+    };
+    let [copilots, others] = [("small", COPILOTS[1]), ("other/large", OTHERS[0])];
+
+    // Without a word about it, whatever an agent starts is from the same company as its own model, also if the user
+    // has just gone to another one.
+    for (agent, (name, _)) in [("one", copilots), ("two", others)] {
+        fine(&rig, &["new", "--id", agent, "-m", name, &hello(agent)]);
+    }
+    for (agent, helper, (_, expected)) in [("one", "three", copilots), ("two", "four", others)] {
+        let command = format!("cat go.txt | sepulkit new --id {helper} -");
+        fine(&rig, &["prompt", agent, &runs(&command)]);
+        assert_eq!(model_of(helper), expected);
+    }
+    let later = "sepulkit automation add Later --when 'tomorrow at 9:00' --folder . Look";
+    fine(&rig, &["prompt", "one", &runs(later)]);
+    let own = ["--when", "tomorrow at 9:00", "--folder", ".", "Look"];
+    fine(&rig, &[&["automation", "add", "Own"][..], &own].concat());
+    for (name, (_, expected), from) in [
+        ("Later", copilots, "GitHub Copilot"),
+        ("Own", others, "Another company"),
+    ] {
+        let shown = fine(&rig, &["automation", "show", name]);
+        assert!(
+            shown.contains(&format!(", with a model from {from}\n")),
+            "{shown}"
+        );
+        // Whatever new sessions get by now doesn't matter.
+        for next in ["large", "other/small"] {
+            fine(&rig, &["model", next]);
+        }
+        fine(&rig, &["automation", "run", name]);
+        let chosen = expected
+            .replace("small", "large")
+            .replace(OTHERS[0], OTHERS[1]);
+        assert_eq!(rig.requests().pop().unwrap().model, chosen, "{name}");
+    }
+
+    let to_others = "Another company, and the model of this agent is from GitHub Copilot. So another \
+                     company gets to read this, and you pay for it there.";
+    let to_copilot = "GitHub Copilot, and the model of this agent is from Another company. So another \
+                      company gets to read this, and you pay for it there.";
+    let go = |command: &str| format!("cat go.txt | sepulkit {command} -");
+    for (own, command, expected) in [
+        ("small", go("new -m other/small"), to_others),
+        ("small", go("prompt one -m other/small"), to_others),
+        ("small", go("ask -m other/small"), to_others),
+        ("small", "sepulkit model other/small".into(), to_others),
+        (
+            "small",
+            "echo '/model other/small' | sepulkit open one".into(),
+            to_others,
+        ),
+        (
+            "small",
+            "sepulkit automation add No --when 'in 5 minutes' -m other/small Look".into(),
+            to_others,
+        ),
+        ("other/small", go("new -m large"), to_copilot),
+        (
+            "small",
+            "sepulkit automation add No --when 'every hour' -m other/small Look".into(),
+            "It can use up to $2.00 a day.",
+        ),
+    ] {
+        let asked = rig.requests().len();
+        let done = sepulkit(&rig, &["new", "-m", own, &runs(&command)]);
+        assert_eq!(done.code, 3, "{command}: {done:?}");
+        assert!(done.err.contains(expected), "{command}: {done:?}");
+        assert_eq!(
+            rig.requests().len(),
+            asked + 1,
+            "only its own one: {command}"
+        );
+    }
+    // The user has gone there themselves, or has allowed everything.
+    for (arguments, command) in [
+        (&["-m", "small"][..], go("new -m large")),
+        (&["-m", "small"], go("ask -m large")),
+        (&["-m", "small"], go("prompt two")),
+        (&["-m", "other/small"], go("new -m other/large")),
+        (&["-m", "small", "--allow-all"], go("new -m other/large")),
+    ] {
+        let runs = runs(&command);
+        fine(&rig, &[&["new"], arguments, &[&*runs]].concat());
+    }
 }
 
 /// Whoever had two others without Copilot and removes one of them doesn't have to sign in to GitHub because of that.

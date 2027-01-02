@@ -938,6 +938,7 @@ impl Owner {
                 title: plan.name.clone(),
                 folder,
                 model: plan.model.clone(),
+                source: it.source.clone(),
                 run: run.id,
                 automation: it.id.clone(),
                 set_up_in: SetUpIn {

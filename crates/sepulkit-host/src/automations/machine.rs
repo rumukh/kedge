@@ -232,6 +232,11 @@ pub struct Automation {
     /// If an agent has chosen the folder for its runs, and it isn't in the user's project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_from: Option<SentFrom>,
+    /// Where the models of its new sessions are from, unless its definition has one: the same source as the one of the
+    /// agent that has set it up, or as the one that new sessions had by then. So it doesn't go to another company
+    /// only because the user has tried a model from there. `None` if that's Copilot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// Maybe nobody was asked about its command, because the user trusted the folder.
     #[serde(default)]
     pub needs_trust: bool,
@@ -617,6 +622,8 @@ pub struct New {
     pub chain: Option<Chain>,
     /// See [`Automation::sent_from`].
     pub sent_from: Option<SentFrom>,
+    /// See [`Automation::source`]. Only for a new one.
+    pub source: Option<String>,
     pub needs_trust: bool,
     /// What its command has printed just now. `None` if it didn't have to look.
     pub printed: Option<String>,
@@ -1015,6 +1022,7 @@ impl Machine {
             chain: new.chain,
             allow_all: InRuns::default(),
             sent_from: new.sent_from,
+            source: new.source,
             needs_trust: new.needs_trust,
             is_over: false,
             is_hidden: false,

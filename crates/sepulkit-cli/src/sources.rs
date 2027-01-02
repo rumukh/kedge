@@ -21,7 +21,7 @@ use crate::{
     link::{Link, Result},
     once::{DONE, FAILED, line, print_json, read_secret},
     screen::{has_user, note},
-    work::{self, only_for_users},
+    work::{self, COPILOT, only_for_users},
 };
 
 pub async fn run(link: &mut Link, what: Option<SourceCommand>, json: bool) -> Result<u8> {
@@ -130,7 +130,7 @@ fn named(link: &Link, name: Option<&str>) -> Result<ModelSource> {
     let found = all.iter().find(|it| is_it(name, &it.id, &it.name));
     found
         .cloned()
-        .ok_or_else(|| match is_it(name, "copilot", "GitHub Copilot") {
+        .ok_or_else(|| match is_it(name, "copilot", COPILOT) {
             true => of_copilot(link),
             false if all.is_empty() => format!("There's no source \"{}\".", shown(name)),
             false => {
@@ -289,7 +289,7 @@ async fn wanted(link: &Link, name: Option<&str>) -> Result<Wanted> {
         let found = all.iter().position(|it| is_it(name, &it.id, &it.name));
         return match found {
             Some(found) => Ok(all.swap_remove(found)),
-            None if is_it(name, "copilot", "GitHub Copilot") => Err(of_copilot(link)),
+            None if is_it(name, "copilot", COPILOT) => Err(of_copilot(link)),
             None if all.is_empty() => Err(link.too_old()),
             None => Err(format!(
                 "There's no source \"{name}\". It can be {all_ids}."

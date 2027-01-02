@@ -378,8 +378,7 @@ struct Create {
     client: Option<(SessionActiveClient, ConnectionId)>,
     /// Empty if the first prompt says what it's about.
     title: String,
-    /// `None` means the one that was chosen last.
-    model: Option<ModelChoice>,
+    model: Which,
     run: Option<RunOf>,
     /// See [`Marks::zone`].
     zone: Option<String>,
@@ -394,6 +393,17 @@ struct Create {
     may_lack_folder: bool,
 }
 
+/// The model for a new session.
+#[derive(Default)]
+enum Which {
+    /// The one that the user has chosen last.
+    #[default]
+    Last,
+    /// The one that they've chosen last from this source, see [`Host::usual_model_of`]. `None` is Copilot.
+    LastOf(Option<String>),
+    This(ModelChoice),
+}
+
 impl Create {
     fn new(name: String, folder: Option<PathBuf>) -> Self {
         Self {
@@ -401,7 +411,7 @@ impl Create {
             folder,
             client: None,
             title: String::new(),
-            model: None,
+            model: Which::default(),
             run: None,
             zone: None,
             started_by: None,
@@ -671,15 +681,16 @@ impl Actor {
                 from,
                 reply,
             } => {
-                let (started_by, chain) = from.map(|it| (it.starter, it.chain)).unzip();
-                let session = started_by.as_ref().and_then(|it| it.session.as_deref());
-                let created = self.create(Create {
+                let mut new = Create {
                     client,
-                    like: self.host.like_in(session, by),
-                    started_by,
-                    chain,
                     ..Create::new(name, folder)
-                });
+                };
+                if let Some(from) = from {
+                    new.like = self.host.like_in(from.starter.session.as_deref(), by);
+                    new.model = Which::LastOf(from.source);
+                    (new.started_by, new.chain) = (Some(from.starter), Some(from.chain));
+                }
+                let created = self.create(new);
                 reply.send(created.map(|()| Value::Null));
             }
             Job::Delete { name, reply } => self.delete(name, reply),
@@ -1061,7 +1072,11 @@ impl Actor {
             id: self.id,
             title,
             folder: folder.clone(),
-            model: model.map_or_else(|| host.default_model(), Ok)?,
+            model: match model {
+                Which::Last => host.default_model()?,
+                Which::LastOf(source) => host.usual_model_of(source.as_deref())?,
+                Which::This(model) => model,
+            },
         };
         let created = host.store.create(new, host.setup(None), now());
         let sent_from = match &started_by {

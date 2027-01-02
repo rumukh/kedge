@@ -125,8 +125,11 @@ impl Settings {
 #[serde(default)]
 pub struct Memory {
     pub trusted_folders: Vec<PathBuf>,
-    /// The model for new sessions.
+    /// The model for new sessions. [`Self::prefer`] changes it.
     pub model: Option<ModelChoice>,
+    /// The last one that the user has chosen from each of the other sources, see [`Self::next_model_of`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    models_before: Vec<ModelChoice>,
     /// Whether the user wanted a [long context](ModelChoice::long_context) the last time that there
     /// was a choice. Counts for new sessions and for those that don't know.
     pub long_context: Option<bool>,
@@ -373,7 +376,19 @@ impl Memory {
         self.sources.retain(|it| it != id);
         self.used_models.retain(|model| !is_its(model));
         self.more_models.remove(id);
-        self.model.take_if(|choice| is_its(&choice.model));
+        self.models_before.retain(|choice| !is_its(&choice.model));
+        if self.model.take_if(|choice| is_its(&choice.model)).is_some() {
+            self.model = self.models_before.pop();
+        }
+    }
+
+    /// From now on, new sessions get this one.
+    pub fn prefer(&mut self, model: ModelChoice) {
+        let is_beside = |it: &ModelChoice| origin(&it.model) == origin(&model.model);
+        self.models_before.retain(|before| !is_beside(before));
+        let before = self.model.take().filter(|before| !is_beside(before));
+        self.models_before.extend(before);
+        self.model = Some(model);
     }
 
     /// Somebody has chosen this one. Returns whether clients haven't had it in their list.
@@ -454,10 +469,7 @@ impl Memory {
         let Some(last) = &self.model else {
             return self.all_models().next().and_then(again);
         };
-        let last = ModelChoice {
-            long_context: None,
-            ..last.clone()
-        };
+        let last = with_usual_context(last);
         match self.models_beside(&last.model).first() {
             Some(first) if !self.has_lost_source_of(&last.model) => {
                 self.choose_again(&last).or_else(|| again(first))
@@ -465,6 +477,16 @@ impl Memory {
             // Nobody knows yet whether it still exists, or it doesn't.
             _ => Some(last),
         }
+    }
+
+    /// The same for what an agent or an automation starts that began with this source, because only the user goes from
+    /// one to another: the last one that they've chosen there. `None` if it has no models any more.
+    pub fn next_model_of(&self, source: Option<&str>) -> Option<ModelChoice> {
+        let first = self.models_of(source).first()?;
+        let mut chosen = self.model.iter().chain(&self.models_before);
+        let last = chosen.find(|it| origin(&it.model) == source);
+        let last = last.and_then(|last| self.choose_again(&with_usual_context(last)));
+        last.or_else(|| self.choose_again(&ModelChoice::new(first, None, None)))
     }
 
     /// The folder because of which the user trusts this one. If there are several, the topmost.
@@ -480,6 +502,14 @@ impl Memory {
         let is_another = |it: &PathBuf| !is_within(it, folder) || !is_within(folder, it);
         self.trusted_folders.retain(is_another);
         self.trusted_folders.len() < before
+    }
+}
+
+/// How long a conversation may get is the same for all new ones, whatever it was there.
+fn with_usual_context(choice: &ModelChoice) -> ModelChoice {
+    ModelChoice {
+        long_context: None,
+        ..choice.clone()
     }
 }
 
@@ -734,7 +764,7 @@ mod tests {
         let next = |it: &Remembered| it.get().next_model().map(|next| next.model);
         let choose = |it: &Remembered, id: &str| {
             let choice = ModelChoice::unknown(id);
-            it.change(|memory| memory.model = Some(choice)).unwrap();
+            it.change(|memory| memory.prefer(choice)).unwrap();
             next(it)
         };
         let remembered = open(&["one", "two"]);
@@ -809,8 +839,30 @@ mod tests {
         assert_eq!(shown(&again).len(), 3 + MOST_USED);
         assert_eq!(shown(&open(&["one", "two"])), shown(&again));
 
+        // What doesn't go to another source by itself gets the last one that the user has chosen there.
+        let next_of = |it: &Remembered, source: Option<&str>| {
+            let next = it.get().next_model_of(source);
+            next.map(|next| next.model)
+        };
+        let of_each = |it: &Remembered| {
+            let sources = [None, Some("one"), Some("two"), Some("three")];
+            sources.map(|source| next_of(it, source).unwrap_or_default())
+        };
+        let models = ["gpt", "opus"].map(info).to_vec();
+        let change = |memory: &mut Memory| memory.set_models(None, models);
+        again.change(change).unwrap();
+        for id in ["opus", "one/a", "two/3", "one/b", "two/7"] {
+            choose(&again, id);
+        }
+        assert_eq!(of_each(&again), ["opus", "one/b", "two/7", ""]);
+        assert_eq!(of_each(&open(&["one", "two"])), of_each(&again));
+        choose(&again, "gone");
+        assert_eq!(of_each(&again), ["gpt", "one/b", "two/7", ""]);
+        for id in ["gpt", "two/3"] {
+            choose(&again, id);
+        }
+
         // Somebody has removed a source. Nothing of it stays, and new sessions don't go there any more.
-        choose(&again, "two/3");
         let change = |memory: &mut Memory| {
             memory.add_source("one");
             memory.add_source("two");
@@ -818,6 +870,9 @@ mod tests {
         };
         again.change(change).unwrap();
         assert_eq!(next(&again).as_deref(), Some("gpt"));
+        assert_eq!(of_each(&again), ["gpt", "one/b", "", ""]);
+        let change = |memory: &mut Memory| memory.set_models(None, vec![info("gpt")]);
+        again.change(change).unwrap();
         assert_eq!(ids(&again), ["gpt", "one/a", "one/b"]);
         let path = folder.path().join("host.json");
         let saved = fs::read_to_string(&path).unwrap();
