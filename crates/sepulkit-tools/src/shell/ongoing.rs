@@ -74,9 +74,10 @@ const LAST_CHANCE: Duration = Duration::from_secs(1);
 /// next second.
 const YOUNG: Duration = Duration::from_secs(2);
 
-/// How long the thread of a command may take to let go of it. Usually it does that at once, but maybe
-/// it's just writing to a busy disk.
-const LONGEST_HOLD: Duration = Duration::from_secs(2);
+/// How long the thread of a command may take to let go of it. Usually it does that at once. But it can't as long as the
+/// shell is still starting, and on a busy computer, that can take many seconds. A command that nobody waits for ends with
+/// this host.
+const LONGEST_HOLD: Duration = Duration::from_secs(10);
 
 /// All commands that are running, for all sessions of a host. Those that go on without their calls stay
 /// in here after their end, until their session knows that.

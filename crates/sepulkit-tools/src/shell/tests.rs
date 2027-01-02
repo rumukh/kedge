@@ -2384,6 +2384,29 @@ async fn giving_up_too_early_does_no_harm() {
     }
 }
 
+/// On a busy computer, it can take seconds until PowerShell runs. If nobody waited for that, the command would end with its
+/// host.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_command_moves_although_its_shell_is_still_starting() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        shell.interpreter.delay(Duration::from_millis(3500));
+        let context = session.context(&shell);
+        let call = context.execution;
+        // So the call returns after a second.
+        context.detach.cancel();
+        let arguments = json!({ "command": "Start-Sleep 600" });
+        let outcome = shell.run(arguments, context).await;
+        assert_eq!(outcome.background, Some(Background::Task));
+        let next = Ongoing::default();
+        move_over(shell.ongoing(), &next, call).await;
+        next.stop(call);
+        assert_eq!(next.end_of(call).await.unwrap().details["ended"], "stopped");
+    }
+}
+
 /// The next host may not want it, or be gone.
 #[tokio::test]
 async fn a_command_that_cant_move_goes_on_where_it_is() {
