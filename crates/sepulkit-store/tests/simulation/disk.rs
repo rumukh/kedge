@@ -4,8 +4,8 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use sepulkit_core::{
     agent::{
-        Action, Agent, Changed, Entry, Input, KnownPrompt, ModelChoice, Output, Record, Saved,
-        Setup, Step, Turn,
+        Action, Agent, Changed, Entry, Input, Kept, KnownPrompt, ModelChoice, Output, Record,
+        Saved, Setup, Step, TimesKept, Turn,
     },
     id::{ExecutionId, GrantId, PromptId, SessionId},
     message::{Part, UserMessage},
@@ -63,11 +63,23 @@ pub trait Disk {
     /// A turn as someone sees it who opens the session now.
     fn turn(&self, id: PromptId) -> Turn;
 
+    /// The times in which the conversation was only kept.
+    fn times_kept(&self) -> Vec<Kept> {
+        times_kept(&self.log(0))
+    }
+
     /// What the list of sessions says without opening the session. Only while no host runs.
     fn may_be_unfinished(&self) -> bool;
 
     /// Everything it held is free again.
     fn host_died(&mut self);
+}
+
+/// The same, by looking at everything.
+pub fn times_kept(log: &[Entry]) -> Vec<Kept> {
+    let mut times = TimesKept::default();
+    log.iter().for_each(|entry| times.see(entry));
+    times.all()
 }
 
 pub trait SavedSession {
@@ -371,6 +383,10 @@ impl Disk for Files {
 
     fn turn(&self, id: PromptId) -> Turn {
         self.read(|reader| reader.turn(id).unwrap().expect("no such turn"))
+    }
+
+    fn times_kept(&self) -> Vec<Kept> {
+        self.read(|reader| reader.times_kept().unwrap())
     }
 
     fn may_be_unfinished(&self) -> bool {

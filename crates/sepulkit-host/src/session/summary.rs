@@ -20,6 +20,7 @@ use sepulkit_core::{
 use sepulkit_import::{COPILOT, Client, Found, Project, Source};
 use sepulkit_link::{
     attention::Need,
+    automations::RunResult,
     extension::{self, Chain, ImportClient, ImportExtra, SessionExtra, Starter},
     files,
 };
@@ -66,6 +67,9 @@ pub struct Marks {
     /// it was the user who has gone on with it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub taken: bool,
+    /// What has come of that run, see [`SessionExtra::run_result`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_result: Option<RunResult>,
     /// While a run is going on: whether the user had read everything before it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_before_run: Option<bool>,
@@ -171,6 +175,16 @@ impl Marks {
 
     pub fn to_json(&self) -> serde_json::Value {
         json!(self)
+    }
+
+    /// Whether an automation has made it for a run, and nothing else has happened there.
+    pub fn is_only_for_run(&self) -> bool {
+        self.run.is_some() && !self.taken
+    }
+
+    /// What clients may say about that run.
+    pub fn result_of_run(&self) -> Option<RunResult> {
+        self.run_result.clone().filter(|_| self.is_only_for_run())
     }
 
     /// The ID of the automation by whose runs this session goes in what's allowed there.
@@ -305,7 +319,8 @@ pub fn summary(
         started_by: marks.started_by.clone(),
         for_agents: marks.for_agents,
         allows_all: marks.allow_all.map(|said| said.on),
-        only_run: marks.run.is_some() && !marks.taken,
+        only_run: marks.is_only_for_run(),
+        run_result: marks.result_of_run(),
         ..SessionExtra::default()
     };
     add(&mut extra);

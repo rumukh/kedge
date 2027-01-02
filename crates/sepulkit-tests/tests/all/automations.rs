@@ -25,11 +25,13 @@ use sepulkit_link::{
     attention::NeedKind,
     automations::{
         self, AUTOMATION, AUTOMATIONS, CHANGE_AUTOMATION, ChangeAutomation, ChangedAutomation,
-        DefinitionExtra, EntryExtra, LeaveReason, NOTHING, RunExtra, Waits,
+        DefinitionExtra, EntryExtra, LeaveReason, NOTHING, RunEnd, RunExtra, RunResult, Waits,
     },
     client::{Event, Failure},
     devices::Rights,
-    extension::{HOST, MessageExtra, STOP_BACKGROUND, TRUST_FOLDER, TrustFolder, from_meta},
+    extension::{
+        HOST, MessageExtra, STOP_BACKGROUND, SessionExtra, TRUST_FOLDER, TrustFolder, from_meta,
+    },
     files, save,
     versions::Decision,
     when::When,
@@ -231,6 +233,21 @@ async fn summary_of(client: &Follower, talk: &Talk) -> SessionSummary {
     found.unwrap()
 }
 
+/// What a session says about the run that it was made for.
+fn result_in(session: &SessionSummary) -> Option<RunResult> {
+    from_meta::<SessionExtra>(session.meta.as_ref())?.run_result
+}
+
+/// Waits until the list says this about the run of a session. Its automation may hear of it a moment earlier.
+async fn has_result(client: &Follower, talk: &Talk, expected: Option<(RunEnd, &str)>) {
+    let said = expected.map(|(how, said)| (how, said.to_owned()));
+    let is_it = async || {
+        let found = result_in(&summary_of(client, talk).await);
+        (found.map(|it| (it.how, it.said)) == said).then_some(())
+    };
+    eventually(&format!("{expected:?} in the list"), is_it).await;
+}
+
 /// Everything that's saved about this automation.
 fn saved(rig: &Rig, id: &str) -> Option<serde_json::Value> {
     let saved = fs::read_to_string(rig.place.folder.join("automations.json")).unwrap();
@@ -374,6 +391,11 @@ async fn a_run_begins_once_whenever_the_host_is_killed() {
     let client = follow(&rig).await;
     let sessions = client.list().await;
     assert_eq!(sessions.len(), ids.len() * rounds as usize);
+    // Nobody waits until a result is saved. So a host that dies at that very moment takes it along.
+    let results: Vec<_> = sessions.iter().filter_map(result_in).collect();
+    let is_right = |it: &RunResult| (it.how, &*it.said) == (RunEnd::Completed, "Yes.");
+    assert!(results.iter().all(is_right), "{results:?}");
+    assert!(results.len() > sessions.len() / 2, "{}", results.len());
     for id in ids {
         let mut asked = rig.requests();
         asked.retain(|request| request.title == id);
@@ -600,7 +622,9 @@ async fn an_outage_disturbs_nobody() {
         })
         .await;
     }
-    assert!(!is(&client.list().await[0], SessionStatus::IsArchived));
+    let session = client.list().await.remove(0);
+    assert!(!is(&session, SessionStatus::IsArchived));
+    assert_eq!(result_in(&session), None, "it isn't over");
     set_clock(&rig, &at("09:50:00"));
     let run = ran(&mut client, "issues", 1).await;
     assert_eq!(about(&run).said, "Two new issues");
@@ -1194,12 +1218,14 @@ async fn a_run_stops_at_its_limit_and_goes_on_with_a_higher_one() {
 
     // The user sees why, and wants more.
     let talk = talk_of(&run);
+    has_result(&client, &talk, Some((RunEnd::AtLimit, ""))).await;
     client.open(&talk, None).await;
     assert_eq!(client.chat(&talk).turns[0].state, TurnState::Error);
     set_clock(&rig, &at("09:30:00"));
     update(&client, "much", higher).await.unwrap();
     let run = ran(&mut client, "much", 1).await;
     assert_eq!(about(&run).said, "Done with it.");
+    has_result(&client, &talk, Some((RunEnd::Completed, "Done with it."))).await;
     assert_eq!(about(&run).cost.unwrap().nanos, 61 * 20_000_000);
     assert_eq!(client.chat(&talk).turns.len(), 1);
     for index in 0..60 {
@@ -1401,6 +1427,7 @@ async fn the_user_can_put_an_end_to_a_run_that_waits() {
         let run = ran(&mut client, id, 1).await;
         let is_cancelled = matches!(run.lifecycle, AutomationRunLifecycle::Cancelled(_));
         assert!(is_cancelled && about(&run).said.is_empty(), "{run:?}");
+        has_result(&client, &talk_of(&run), Some((RunEnd::Cancelled, ""))).await;
     }
     waits_for(&mut client, "asked", Some(Waits::Command)).await;
     rig.release("asked");
@@ -1416,6 +1443,8 @@ async fn the_user_can_put_an_end_to_a_run_that_waits() {
     let run = ran(&mut client, "asked", 1).await;
     assert_eq!(about(&run).said, "It's through.");
     assert_eq!(about(&run).cost.unwrap().nanos, 3 * 20_000_000);
+    let session = summary_of(&client, asked).await;
+    assert_eq!(result_in(&session), None, "there's more in it than that");
 }
 
 /// A host that has just started may need a moment to read them, for example because another program has the

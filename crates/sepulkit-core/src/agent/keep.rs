@@ -43,6 +43,9 @@ struct Way {
 
 const MINUTE: Duration = Duration::from_secs(60);
 
+/// How long before the end of an hour it's time.
+pub(super) const EARLY: Duration = Duration::from_secs(3 * 60);
+
 impl Way {
     fn of(state: &State) -> Option<Self> {
         let model = &state.carried.model;
@@ -57,7 +60,7 @@ impl Way {
             },
             false => Self {
                 lasts: times(model.cache_minutes.filter(|_| model.cache_renews))?,
-                early: MINUTE * 3,
+                early: EARLY,
                 reserve: MINUTE,
                 // By then, the user probably doesn't come back that soon.
                 most: 4,
