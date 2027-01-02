@@ -151,6 +151,7 @@ fn file(name: &str, added: u64, removed: Option<u64>, note: &str) -> ChangedFile
             diff: Some(diff.into()),
             ..Difference::default()
         }],
+        ..ChangedFile::default()
     }
 }
 

@@ -34,6 +34,11 @@ pub const HOST_FOLDER: &str = "host";
 /// What agents have thrown away.
 const SAVED: &str = "saved";
 
+/// See [`Place::saved`].
+pub fn saved_in(folder: &Path) -> PathBuf {
+    folder.join(SAVED)
+}
+
 /// What's known about a version, in its folder.
 pub const ABOUT_VERSION: &str = "version.json";
 
@@ -196,7 +201,7 @@ impl Place {
 
     /// What agents have thrown away, for some days.
     pub fn saved(&self) -> PathBuf {
-        self.folder.join(SAVED)
+        saved_in(&self.folder)
     }
 
     /// Whether it's the folder that Sepulkit has if nobody wants another one, such as a test.

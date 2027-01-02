@@ -19,6 +19,7 @@ pub mod summary;
 #[cfg(test)]
 mod testing;
 mod together;
+pub mod undo;
 mod work;
 
 use std::{
@@ -244,6 +245,12 @@ pub enum Job {
         call: Option<ExecutionId>,
         answer: mpsc::Sender<Option<UntilNow>>,
     },
+    /// Somebody has taken back something that the agent had done, or has put it back again. The answer is whether
+    /// that's saved.
+    Undone {
+        done: Box<undo::Done>,
+        answer: mpsc::Sender<bool>,
+    },
     /// The agent may have something left to do. Counts how often that didn't work.
     GoOn {
         failures: u32,
@@ -282,6 +289,7 @@ impl Job {
             | Self::Prompt { .. }
             | Self::Run(_)
             | Self::WaitForChanges { .. }
+            | Self::Undone { .. }
             | Self::About(..) => true,
             _ => false,
         }
@@ -911,6 +919,11 @@ impl Actor {
                 if let Some(open) = self.open.as_ref().filter(is_running) {
                     let answer = move |found| _ = answer.send(found);
                     open.changes.watcher.show(call, answer);
+                }
+            }
+            Job::Undone { done, answer } => {
+                if let Ok(open) = self.open() {
+                    let _ = answer.send(open.has_undone(*done));
                 }
             }
             Job::TakeBack { grant, answer } => {

@@ -2,11 +2,12 @@
 
 use std::collections::BTreeMap;
 
+use sepulkit_core::id::PromptId;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     look::{Name, name_of, path_of},
-    rules::{self, Evidence},
+    rules::{self, Evidence, Known},
     span::Span,
 };
 
@@ -36,19 +37,23 @@ impl Report {
         }
     }
 
-    /// The same for several turns of a session, one after the other.
-    pub fn together(all: Vec<Self>) -> Self {
-        let Some(last) = all.last() else {
+    /// The same for several turns of a session, one after the other. With each of them come its own ID and those of the
+    /// turns after it that have no report.
+    pub fn together(all: Vec<(Vec<PromptId>, Self)>) -> Self {
+        let Some((_, last)) = all.last() else {
             return Self::default();
         };
         let (top, folder) = (last.top.clone(), last.folder.clone());
-        let turns = all.into_iter().map(|report| match report.top == top {
-            true => report.evidence,
-            // The session has moved, or there was no Git before.
-            false => renamed(report.evidence, &|name| {
-                let path = path_of(name, report.top.as_ref());
-                name_of(&path, top.as_ref())
-            }),
+        let turns = all.into_iter().map(|(turns, report)| Known {
+            turns,
+            evidence: match report.top == top {
+                true => report.evidence,
+                // The session has moved, or there was no Git before.
+                false => renamed(report.evidence, &|name| {
+                    let path = path_of(name, report.top.as_ref());
+                    name_of(&path, top.as_ref())
+                }),
+            },
         });
         Self {
             evidence: rules::together(turns.collect()),
@@ -71,6 +76,9 @@ fn renamed(evidence: Evidence, new: &dyn Fn(&str) -> Name) -> Evidence {
     }
     for failed in &mut evidence.failed {
         failed.name = new(&failed.name);
+    }
+    for undone in &mut evidence.undone {
+        undone.name = new(&undone.name);
     }
     evidence
 }

@@ -11,7 +11,7 @@ use std::{
 use sepulkit_core::{id::PromptId, time::Timestamp};
 
 use crate::{
-    compare::compare,
+    compare::{Ends, add_ends, compare},
     log::{self, Begun, Entry, Log},
     look::{Learned, Look, Name, Observer, name_of, path_of},
     rules::{Blind, Command, Edit, Evidence, Gap, Piece, Seen, Who, evidence},
@@ -27,6 +27,8 @@ pub struct Span {
     /// Sepulkit has ended in the middle of it, so what happened right before that may be missing.
     has_crashed: bool,
     remembered: Remembered,
+    /// Of all spans before this one, as long as nobody restarts Sepulkit. After that, a bit more is saved.
+    ends: Ends,
 }
 
 /// What a restart would know.
@@ -64,6 +66,7 @@ impl Span {
         let only_talked = is_same && !self.has_activity();
         let observer = std::mem::take(&mut self.observer);
         let between = self.seen.between.take().filter(|_| only_talked);
+        let ends = std::mem::take(&mut self.ends);
         let has_looked = observer.last_look().is_some();
         let after_gap = only_talked && has_looked && between.is_none();
         self.forget();
@@ -75,6 +78,9 @@ impl Span {
         };
         let mut span = Self::new(begun, observer, running, log);
         span.seen.between = between;
+        if is_same {
+            span.ends = ends;
+        }
         span
     }
 
@@ -129,6 +135,7 @@ impl Span {
             observer: Observer::default(),
             has_crashed: false,
             remembered: Remembered::Never,
+            ends: Ends::default(),
         }
     }
 
@@ -367,6 +374,7 @@ impl Span {
         self.seen.looks = vec![Look {
             begun: look.begun,
             ended: look.ended,
+            commit: look.commit,
             ..Look::default()
         }];
     }
@@ -420,7 +428,7 @@ impl Span {
     pub fn evidence(&self) -> Evidence {
         let mut evidence = evidence(&self.seen);
         evidence.between = evidence.between.filter(|_| !self.begun.after_gap);
-        compare(&mut evidence, &self.seen);
+        compare(&mut evidence, &self.seen, &self.ends);
         let misses_the_end = evidence.blind.is_none() && self.misses_the_end();
         let gaps = [
             self.begun.came_late.then_some(Gap::Start),
@@ -429,6 +437,11 @@ impl Span {
         ];
         evidence.gaps.extend(gaps.into_iter().flatten());
         evidence
+    }
+
+    /// What follows from it is on its way to the disk. So later ones don't have to save the same once more.
+    pub fn is_reported(&mut self, evidence: &Evidence) {
+        add_ends(&mut self.ends, evidence);
     }
 
     /// Somebody else goes on with it later, and nothing is missing.

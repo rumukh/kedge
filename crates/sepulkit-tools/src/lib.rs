@@ -20,7 +20,7 @@ mod automations;
 pub mod checks;
 pub mod diff;
 mod edit;
-mod files;
+pub mod files;
 mod image;
 mod irreversible;
 mod keeping;

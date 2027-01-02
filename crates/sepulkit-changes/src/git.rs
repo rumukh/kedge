@@ -23,7 +23,7 @@ use crate::{
     caches::{has_just_come, is_compiled, without_caches},
     look::{Commit, Name, OnDisk, Project, Status, Times, Written, path_of},
     rules::Blind,
-    state::{File, LARGEST_TEXT, State},
+    state::{File, LARGEST_TEXT, State, is_address},
     system,
 };
 
@@ -56,6 +56,16 @@ pub enum Problem {
     Stopped,
     /// In words for a log.
     Failed(String),
+}
+
+/// What Git knows about a file apart from its content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    /// Everybody can run it.
+    Program,
+    /// A link, or another repository.
+    Other,
 }
 
 /// Stops whoever looks. They've let go of everything as soon as they return.
@@ -133,6 +143,8 @@ impl Checkout {
         // Its settings may have changed since the last time.
         let git = git::reading((self.git)(), &self.top);
         let (mut git, _held) = git.ok_or_else(|| failed(&"its repository has strange settings"))?;
+        // Otherwise, it could load a file of any size from another computer.
+        git.env("GIT_LFS_SKIP_SMUDGE", "1");
         let stdin = if input.is_empty() {
             Stdio::null()
         } else {
@@ -207,7 +219,10 @@ impl Checkout {
             Some(bytes) => {
                 self.bytes = self.bytes.saturating_sub(bytes.len() as u64);
                 self.files -= 1;
-                File::on_disk(&bytes)
+                File {
+                    is_link,
+                    ..File::on_disk(&bytes)
+                }
             }
             None => File {
                 stamp: Some((size, written.unwrap_or_default())),
@@ -220,6 +235,30 @@ impl Checkout {
             written,
             is_too_new: !matches!(age, Some(Ok(age)) if age > TOO_NEW),
         }
+    }
+
+    /// What kind of file this is in a commit. `None` if it isn't there.
+    pub fn kind(&self, commit: &str, name: &str) -> Result<Option<Kind>, Problem> {
+        let name = format!(":(top,literal){name}");
+        let answer = self.ask_for_names(&["ls-tree", "-z", commit, "--", &name])?;
+        let mode = answer.split(|byte| *byte == b' ').next();
+        Ok(match mode {
+            Some(b"100644" | b"100664") => Some(Kind::File),
+            Some(b"100755") => Some(Kind::Program),
+            Some(b"" | b"040000") | None => None,
+            _ => Some(Kind::Other),
+        })
+    }
+
+    /// The same file as Git writes it to the disk, for example with other ends of lines. `None` if it's too large, or if
+    /// Git doesn't have it itself.
+    pub fn as_written(&self, commit: &str, name: &str) -> Result<Option<Vec<u8>>, Problem> {
+        let mut bytes = Vec::new();
+        let address = format!("{commit}:{name}");
+        self.ask(&["cat-file", "--filters", &address], &[], &mut |output| {
+            output.take(LARGEST + 1).read_to_end(&mut bytes).map(drop)
+        })?;
+        Ok((bytes.len() as u64 <= LARGEST && !is_address(&bytes)).then_some(bytes))
     }
 
     /// All files that Git knows.

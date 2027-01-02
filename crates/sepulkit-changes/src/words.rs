@@ -2,7 +2,11 @@
 //!
 //! All clients show the same sentences, so they're made here. Names of files and programs in them are in `` ` ``.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use ahp_types::state::ContentRef;
 use sepulkit_link::changes::{self, ChangedFile, Changes, Tone};
@@ -10,9 +14,12 @@ use sepulkit_link::changes::{self, ChangedFile, Changes, Tone};
 use crate::{
     kinds::is_test,
     look::Name,
-    net::net,
-    rules::{Blind, Check, Checked, Difference, Evidence, Gap, Piece, Place, Since, Who},
-    state::Hash,
+    net::{net, seen},
+    rules::{
+        Blind, Check, Checked, Difference, Evidence, Gap, Piece, Place, Since, Spot, Undone, Who,
+    },
+    state::{Hash, State, is_same},
+    undo::{Back, No, back, undone},
 };
 
 /// The line at the end of a turn.
@@ -34,6 +41,8 @@ pub struct Surroundings<'a> {
     pub folder: &'a str,
     /// Where the output of a call is.
     pub output: &'a dyn Fn(&str) -> Option<ContentRef>,
+    /// Whether somebody can take something of it back. That's only possible for a single turn.
+    pub can_undo: bool,
 }
 
 /// How many names a sentence has at most. All others are counted.
@@ -50,6 +59,7 @@ const MOST_FILES: usize = 1_000;
 
 /// `None` if there's nothing to say. What others have changed isn't worth a line.
 pub fn line(evidence: &Evidence) -> Option<Line> {
+    let evidence = &after_undone(evidence);
     let names = Names::of(evidence);
     let own = evidence.own();
     let maybe = evidence.maybe_own().count();
@@ -132,6 +142,9 @@ pub fn line(evidence: &Evidence) -> Option<Line> {
     if misses_some {
         parts.push("some changes may be missing".into());
     }
+    if let Some(about_undone) = about_undone(evidence, &names) {
+        parts.insert(1, about_undone);
+    }
     if let Some(about_tests) = about_tests(own.len(), changed_tests(&own).len()) {
         // With what's between them.
         let length = |part: &String| part.chars().count() + 3;
@@ -143,6 +156,61 @@ pub fn line(evidence: &Evidence) -> Option<Line> {
         title: parts.remove(0),
         note: parts.join(" · "),
         has_failed: !failed.is_empty() || one_has_failed,
+    })
+}
+
+/// The same, and a check that ran before somebody has taken something back says nothing about what's there now.
+fn after_undone(evidence: &Evidence) -> Cow<'_, Evidence> {
+    let mut ends: BTreeMap<&Name, [&State; 2]> = BTreeMap::new();
+    for it in &evidence.undone {
+        let ends = ends.entry(&it.name).or_insert([&it.before, &it.after]);
+        ends[1] = &it.after;
+    }
+    ends.retain(|_, [before, after]| !is_same(before, after));
+    if ends.is_empty() {
+        return Cow::Borrowed(evidence);
+    }
+    let mut now = evidence.clone();
+    let mut known = BTreeSet::new();
+    for Checked { check, since } in now.checks.iter_mut().rev() {
+        let is_last = known.insert((&check.name, &check.place));
+        let Some(since) = since.as_mut() else {
+            continue;
+        };
+        // Of all others, it only matters whether there was something.
+        if is_last || since.is_empty() {
+            let most = if is_last { usize::MAX } else { 1 };
+            since.extend(ends.keys().take(most).map(|name| ((*name).clone(), true)));
+        }
+    }
+    Cow::Owned(now)
+}
+
+/// What somebody has taken back.
+fn about_undone(evidence: &Evidence, names: &Names) -> Option<String> {
+    let with = |wanted: Back| -> Vec<&str> {
+        let files = evidence.files.keys().map(|name| &**name);
+        files
+            .filter(|name| back(evidence, name) == wanted)
+            .collect()
+    };
+    let called = |all: &[&str]| match all.len() {
+        0..=MOST_NAMES => names.list(all, MOST_NAMES),
+        many => files(many),
+    };
+    let (whole, some) = (with(Back::Everything), with(Back::Some));
+    let was = |count: usize| if count == 1 { "was" } else { "were" };
+    let parts = if some.len() == 1 { "a part" } else { "parts" };
+    Some(match (whole.len(), some.len()) {
+        (0, 0) => return None,
+        (count, 0) => format!("{} {} taken back", called(&whole), was(count)),
+        (0, count) => format!("{parts} of {} {} taken back", called(&some), was(count)),
+        (count, _) => format!(
+            "{} {} taken back, and {parts} of {}",
+            called(&whole),
+            was(count),
+            called(&some)
+        ),
     })
 }
 
@@ -307,6 +375,7 @@ pub fn total(evidence: &Evidence) -> Total {
 
 /// Everything behind the line.
 pub fn list(evidence: &Evidence, around: &Surroundings) -> Changes {
+    let evidence = &after_undone(evidence);
     let names = Names::of(evidence);
     let mut list = Changes::default();
     let mut failed: BTreeMap<&Name, bool> = BTreeMap::new();
@@ -324,11 +393,29 @@ pub fn list(evidence: &Evidence, around: &Surroundings) -> Changes {
             let after = if file.note.is_empty() { "" } else { ", " };
             file.note = format!("existing test{after}{}", file.note);
         }
-        if is_own && failed.remove(name) == Some(true) {
+        let mut add = |note: &str| {
             let before = if file.note.is_empty() { "" } else { ", " };
-            file.note += &format!("{before}an edit failed");
+            file.note += &format!("{before}{note}");
+        };
+        let back = back(evidence, name);
+        match back {
+            Back::Nothing => {}
+            Back::Some => add("a part was taken back"),
+            Back::Everything => add("taken back"),
+        }
+        if is_own && failed.remove(name) == Some(true) {
+            add("an edit failed");
             file.tone = Tone::Failed;
         }
+        file.can_undo = around.can_undo && is_own && back != Back::Everything;
+        for it in file.differences.iter_mut().filter(|_| !around.can_undo) {
+            it.can_undo = false;
+        }
+        let undone = undone(&evidence.undone, name).map(|it| changes::Undone {
+            id: it.id.to_string(),
+            parts: it.spots.iter().map(part).collect(),
+        });
+        file.undone = undone.collect();
         match (is_own, is_brought) {
             (true, _) => list.files.push(file),
             (false, true) => others.0.push(file),
@@ -399,6 +486,167 @@ pub fn list(evidence: &Evidence, around: &Surroundings) -> Changes {
         ));
     }
     list
+}
+
+fn part(spot: &Spot) -> changes::Part {
+    changes::Part {
+        difference: spot.difference,
+        head: spot.head.to_string(),
+    }
+}
+
+/// What people hear after somebody has taken something back. `name` is the file.
+pub fn done(evidence: &Evidence, undone: &Undone) -> String {
+    let file = code(Names::of(evidence).short(&undone.name));
+    let is_there = |state: &State| state.is_some();
+    match (is_there(&undone.before), is_there(&undone.after)) {
+        (true, false) if undone.puts_back.is_none() => {
+            format!("Took back {file}. It was new, so it's gone now.")
+        }
+        (true, false) => format!("{file} is gone again."),
+        (false, _) => format!("{file} is back."),
+        _ if undone.puts_back.is_some() => {
+            format!("Put back what was taken back in {file}.")
+        }
+        _ if back(evidence, &undone.name) == Back::Everything => {
+            format!("Took back everything that this turn had changed in {file}.")
+        }
+        _ => match undone.spots.len() {
+            1 => format!("Took back one change in {file}."),
+            many => format!("Took back {} changes in {file}.", number(many as u64)),
+        },
+    }
+}
+
+/// What the agent hears of it if the user has done that. `file` is the name that the agent knows.
+pub fn note(evidence: &Evidence, undone: &Undone, file: &str) -> String {
+    /// It can also read the file.
+    const LONGEST: usize = 2_000;
+    let file = code(file);
+    let puts_back = undone.puts_back.is_some();
+    match (&undone.before, &undone.after) {
+        (Some(_), None) if puts_back => {
+            return format!(
+                "The user has put back that you've deleted {file}, so it's gone again."
+            );
+        }
+        (Some(_), None) => {
+            return format!(
+                "You've made {file}, and the user has taken that back. So it's gone now."
+            );
+        }
+        (None, _) if puts_back => {
+            return format!("The user has put {file} back, so what you've made is there again.");
+        }
+        (None, _) => {
+            return format!(
+                "You've deleted {file}, and the user has taken that back. So it's there again."
+            );
+        }
+        _ => {}
+    }
+    let what = match back(evidence, &undone.name) {
+        _ if puts_back => format!(
+            "The user has put back a change of yours in {file} that they had taken back before."
+        ),
+        Back::Everything => format!("The user has taken back what you've changed in {file}."),
+        _ => format!("The user has taken back a part of what you've changed in {file}."),
+    };
+    let more = match puts_back {
+        true => "",
+        false => " Don't make the same change again unless they want that.",
+    };
+    let difference = undone.difference.as_ref().and_then(|it| it.text.as_deref());
+    match difference.filter(|text| text.len() <= LONGEST) {
+        Some(text) => format!(
+            "{what}{more} This is what's different now:\n\n{}",
+            text.trim_end()
+        ),
+        None => format!("{what}{more} So read it again before you go on with it."),
+    }
+}
+
+/// Why nobody has taken anything back in this file.
+pub fn why_not(evidence: &Evidence, name: &str, why: &No) -> String {
+    let file = code(Names::of(evidence).short(name));
+    let lines = |lines: &Range<usize>| match lines.len() {
+        0 if lines.start == 0 => "at its beginning".into(),
+        0 => format!("after line {}", number(lines.start as u64)),
+        1 => format!("in line {}", number(lines.end as u64)),
+        _ => format!(
+            "in lines {}–{}",
+            number(lines.start as u64 + 1),
+            number(lines.end as u64)
+        ),
+    };
+    match why {
+        No::NotOwn => format!(
+            "It isn't certain that the agent has changed {file} in this turn, so that can't be taken back."
+        ),
+        No::NotThere => format!("There's no such change in {file}."),
+        No::Done => "That's done already.".into(),
+        No::AsBefore => format!("{file} is as it was before this turn already."),
+        No::Ask(commands) => {
+            let commands: Vec<String> = commands.iter().map(|name| code(name)).collect();
+            format!(
+                "{file} has changed while {} ran, or just before that. So some of this can be from somebody else, and \
+                 that would be taken back, too.",
+                and(&commands)
+            )
+        }
+        No::Touched(at) => format!(
+            "Somebody has changed {file} {} since. So this can't be taken back without that.",
+            lines(at)
+        ),
+        No::Alike(at) => format!(
+            "{file} has changed since, and more than one place in it looks like the one {}. So nobody can tell which \
+             one it was.",
+            lines(at)
+        ),
+        No::IsGone => format!("{file} isn't there any more."),
+        No::IsThere => format!("Somebody has made another {file} since."),
+        No::IsLink => format!(
+            "{file} is a link, or it's in a folder that is one. So Sepulkit doesn't change it."
+        ),
+        No::NotText => format!(
+            "{file} has changed since, and Sepulkit doesn't know which lines are from the agent, because it isn't text \
+             or it's too large."
+        ),
+        No::Unknown => format!("Sepulkit doesn't know any more what was in {file}."),
+    }
+}
+
+/// The name of a file that people call like this: as in the list, with its whole path, or only with the end of it. If
+/// it isn't clear, these are all that it could be.
+pub fn find<'a>(
+    evidence: &'a Evidence,
+    around: &Surroundings,
+    called: &str,
+) -> Result<&'a Name, Vec<String>> {
+    let called = match cfg!(windows) {
+        true => called.replace('\\', "/"),
+        false => called.into(),
+    };
+    let top = around.top.trim_end_matches('/');
+    let is_it = |name: &&Name| {
+        let inside = called
+            .strip_prefix(top)
+            .and_then(|rest| rest.strip_prefix('/'));
+        around.name(name) == called || ***name == *called || inside == Some(&**name)
+    };
+    if let Some(name) = evidence.files.keys().find(is_it) {
+        return Ok(name);
+    }
+    let end = format!("/{}", called.trim_start_matches("./"));
+    let ends = evidence
+        .files
+        .keys()
+        .filter(|name| format!("/{name}").ends_with(&end));
+    let ends: Vec<&Name> = ends.collect();
+    match ends[..] {
+        [only] => Ok(only),
+        _ => Err(ends.iter().map(|name| around.name(name)).collect()),
+    }
 }
 
 /// One sentence for each thing that nobody knows.
@@ -497,37 +745,27 @@ fn changed_file(name: String, pieces: &[Piece], is_own: bool) -> ChangedFile {
         _ => who,
     };
     let counts = sum.known > 0 && sum.unknown == 0;
-    let shown = |by: String, difference: &Difference| {
-        let diff = difference.text.as_ref()?.to_string();
-        Some(changes::Difference {
+    let differences = seen(pieces).into_iter().map(|it| {
+        let by = match it.pieces.len() {
+            1 if pieces.len() > 1 => upper(&by(&pieces[it.pieces.start].who)),
+            _ => String::new(),
+        };
+        let diff = it.difference.text.as_ref().map(ToString::to_string);
+        changes::Difference {
             by,
-            diff: Some(diff),
+            diff,
             content: None,
-        })
-    };
-    let has_several = pieces.len() > 1;
-    let differences: Vec<changes::Difference> = match net(pieces) {
-        // Nobody wants to read each step of the same agent.
-        Some(net) => shown(String::new(), &net).into_iter().collect(),
-        None => {
-            let each = pieces.iter().flat_map(|piece| {
-                let by = match has_several {
-                    true => upper(&by(&piece.who)),
-                    false => String::new(),
-                };
-                let differences = piece.differences.iter();
-                differences.filter_map(move |it| shown(by.clone(), it))
-            });
-            each.collect()
+            can_undo: it.is_own(pieces),
         }
-    };
+    });
     ChangedFile {
         name,
         added: (counts && !is_gone).then_some(sum.added),
         removed: (counts && !is_new).then_some(sum.removed),
         note,
         tone: Tone::Quiet,
-        differences,
+        differences: differences.collect(),
+        ..ChangedFile::default()
     }
 }
 
@@ -544,13 +782,14 @@ fn by(who: &Who) -> String {
             format!("by somebody else after {name} ran, which may have changed it, too")
         }
         Who::Between => "between two turns".into(),
+        Who::Undone => "by somebody who has taken something back".into(),
         Who::Unknown => "nobody knows by whom".into(),
     }
 }
 
 impl Surroundings<'_> {
     /// From the folder of the session on. If it's outside of that, it's the whole path.
-    fn name(&self, name: &str) -> String {
+    pub fn name(&self, name: &str) -> String {
         let is_whole = name.starts_with('/') || name.get(1..3) == Some(":/");
         let name = in_one_line(name);
         if is_whole || self.folder.is_empty() {
@@ -905,7 +1144,7 @@ impl<'a> Names<'a> {
 }
 
 /// People see what's between two of these as a name, so there can't be any in it.
-fn code(name: &str) -> String {
+pub fn code(name: &str) -> String {
     format!("`{}`", in_one_line(name))
 }
 

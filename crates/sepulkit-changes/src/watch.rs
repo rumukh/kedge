@@ -35,7 +35,7 @@ use crate::{
     look::{Look, Observer, name_of},
     others::{Did, Neighbour, Others},
     report::Report,
-    rules::{Blind, Check, Command, Difference, Edit, Place},
+    rules::{Blind, Check, Command, Difference, Edit, Place, Undone},
     span::{Span, Wanted},
     state::{File, Hash, LARGEST_TEXT},
     system,
@@ -167,6 +167,12 @@ enum Job {
         call: ExecutionId,
         at: Timestamp,
         details: Value,
+    },
+    /// If it's by the agent of this session, the edit says so.
+    Undone {
+        edit: Edit,
+        path: PathBuf,
+        project: PathBuf,
     },
     Finish(PromptId),
     Show {
@@ -320,6 +326,29 @@ impl Watcher {
             call,
             at: state.now(),
             details: outcome.details.clone(),
+        };
+        self.0.push_with(state, job);
+    }
+
+    /// Somebody has taken back what an agent had done in this file, or has put it back again. `project` is its top.
+    /// `by` is the name of this session if its agent did that itself. Then it counts like any other edit.
+    pub fn has_undone(&self, undone: &Undone, path: PathBuf, project: PathBuf, by: Option<&str>) {
+        let mut state = self.0.state();
+        let edit = Edit {
+            name: undone.name.clone(),
+            begun: undone.at,
+            ended: state.now().max(undone.at),
+            has_worked: true,
+            before: undone.before.clone(),
+            after: undone.after.clone(),
+            difference: undone.difference.clone(),
+            by: by.map(Into::into),
+            ..Edit::default()
+        };
+        let job = Job::Undone {
+            edit,
+            path,
+            project,
         };
         self.0.push_with(state, job);
     }
@@ -602,6 +631,21 @@ impl Desk {
             }),
             Job::Ended(ended) => self.end(&ended),
             Job::BackgroundEnded { call, at, details } => self.end_background(call, at, &details),
+            Job::Undone {
+                edit,
+                path,
+                project,
+            } => {
+                // Nobody looks because of that. Between two turns, the first look of the next one has to find it.
+                self.neighbour.tell(&project, Did::Edit(edit.clone()));
+                let Some(span) = &mut self.span else { return };
+                let name = name_of(&path, span.begun.base());
+                let edit = Edit { name, ..edit };
+                match edit.by {
+                    Some(_) => span.edits("", vec![edit]),
+                    None => span.others(vec![edit], Vec::new()),
+                }
+            }
             Job::Finish(turn) => self.finish(shared, turn),
             Job::Show { by, answer } => {
                 self.look(shared, by);
@@ -776,6 +820,9 @@ impl Desk {
     /// See [`Found`].
     fn say(&mut self, shared: &Shared, turn: PromptId) {
         let report = self.span.as_ref().map(Report::of).unwrap_or_default();
+        if let Some(span) = &mut self.span {
+            span.is_reported(&report.evidence);
+        }
         let first = self.span.as_ref().map(|span| span.begun.turn);
         (shared.around.tell)(Found {
             turn,

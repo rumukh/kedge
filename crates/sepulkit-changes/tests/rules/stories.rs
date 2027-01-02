@@ -29,6 +29,7 @@ pub fn show(evidence: &Evidence) -> (String, String) {
         top: "/project",
         folder: "",
         output: &|_| None,
+        can_undo: true,
     };
     let list = words::list(evidence, &around).to_text(false);
     let line = words::line(evidence).map(|line| match &*line.note {

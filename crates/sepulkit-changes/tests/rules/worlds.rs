@@ -8,20 +8,28 @@ use std::{
 };
 
 use sepulkit_changes::{
+    back::sections,
     clock::Clock,
     log::Begun,
     look::{BLUR, Commit, Look, Name, Observer, OnDisk, Project, Status, Times, Written},
-    rules::{Blind, Check, Command, Edit, Evidence, Piece, Seen, Who, evidence, together},
+    rules::{
+        Blind, Check, Command, Difference, Edit, Evidence, Known, Piece, Seen, Spot, Undone, Who,
+        evidence, together,
+    },
     span::{Span, Wanted},
     state::{File, State},
+    undo::{No, What},
 };
 use sepulkit_core::{id::PromptId, time::Timestamp};
+use sepulkit_tools::diff::Diff;
 use tempfile::TempDir;
 
 use crate::{
     fake::is_compiled,
-    world::{Git, STEP, World},
+    world::{Git, STEP, Saved, World},
 };
+
+mod undo;
 
 /// SplitMix64. The same seed always gives the same world.
 pub struct Dice(u64);
@@ -60,6 +68,8 @@ enum Actor {
     Git,
     Other,
     User,
+    /// Somebody takes back what the agent has done, or puts it back again.
+    Undo,
 }
 
 /// What has really happened.
@@ -91,10 +101,16 @@ pub struct Random<W> {
     /// So much of that survives a power cut.
     safe: usize,
     restarts: usize,
-    /// What was found out about the turns before this one.
-    turns: Vec<Evidence>,
-    /// When each look has ended.
-    looks: Vec<Timestamp>,
+    /// What was found out about the turns before this one, and when each of them began, when nobody had looked any more
+    /// at its first look, and when it ended.
+    turns: Vec<Known>,
+    times: Vec<[Timestamp; 3]>,
+    /// When the last turn has ended.
+    ended: Timestamp,
+    /// What was in files before somebody has taken something back there, as the safety net has it.
+    kept: Vec<Saved>,
+    /// When each look has begun and ended.
+    looks: Vec<(Timestamp, Timestamp)>,
     /// When the first look was.
     first_look: (Timestamp, Timestamp),
     /// There was no time for one before the agent began with something.
@@ -142,6 +158,9 @@ impl<W: World> Random<W> {
             safe: 0,
             restarts: 0,
             turns: Vec::new(),
+            times: Vec::new(),
+            ended: Timestamp(0),
+            kept: Vec::new(),
             looks: Vec::new(),
             first_look: Default::default(),
             starts_late: false,
@@ -243,7 +262,8 @@ impl<W: World> Random<W> {
     fn lines(&mut self, count: usize) -> String {
         self.count += 1;
         let number = self.count;
-        let lines = (0..count).map(|_| format!("{number} {}\n", self.dice.below(100)));
+        // No line is there twice. So everybody can say whose it is.
+        let lines = (0..count).map(|line| format!("{number} {line}\n"));
         lines.collect()
     }
 
@@ -358,16 +378,28 @@ impl<W: World> Random<W> {
             ..Edit::default()
         };
         if !self.dice.chance(15) {
+            // Mostly, somebody has read the file right before that and right after it.
+            let is_read = self.dice.chance(50);
             let state = |it: &Self| -> State {
-                let text = it.world.text(&name)?;
-                File::on_disk(text.as_bytes()).hash.map(File::with_hash)
+                let file = File::on_disk(it.world.text(&name)?.as_bytes());
+                match is_read {
+                    true => Some(file),
+                    false => file.hash.map(File::with_hash),
+                }
             };
             edit.before = state(self);
             let found_at = |it: &mut Self| it.world.times(&name, false).changed;
             edit.found_at = edit.before.is_some().then(|| found_at(self)).flatten();
-            let text = self.changed(&name);
+            let (old, text) = (self.world.text(&name), self.changed(&name));
             self.note(who, |it| it.put(who, &name, Some(&text), true));
             edit.after = state(self);
+            let old = old.unwrap_or_default();
+            let diff = Diff::new(old.as_bytes(), text.as_bytes());
+            edit.difference = Some(Difference {
+                added: diff.added as u64,
+                removed: diff.removed as u64,
+                text: diff.text.map(Into::into),
+            });
             (edit.ended, edit.has_worked) = (self.now(), true);
         }
         match who {
@@ -537,7 +569,7 @@ impl<W: World> Random<W> {
         // If Sepulkit has ended in the middle of it, nobody knows what it has seen.
         if self.restarts == restarts {
             let ended = self.now();
-            self.looks.push(ended);
+            self.looks.push((begun, ended));
             let times = Look {
                 begun,
                 ended,
@@ -559,28 +591,44 @@ impl<W: World> Random<W> {
         // After a power cut, even the first look can be gone. Then nobody knows what was there before.
         let has_start = first.is_old || first.begun == self.first_look.0;
         assert!(has_start || starts_late || !self.span.seen().absences.is_empty());
-        let evidence = evidence(self.span.seen());
+        // If nobody knows what has changed since the turn before, there's nothing to compare.
+        let between = evidence(self.span.seen()).between;
+        let evidence = Evidence {
+            between,
+            ..self.span.evidence()
+        };
         let wrong = self.judge(tally, "", &evidence, self.first_look, has_start);
-        self.turns.push(evidence);
+        self.span.is_reported(&evidence);
+        let ended = self.now();
+        self.times.push([self.ended, self.first_look.1, ended]);
+        self.ended = ended;
+        self.turns.push(Known {
+            turns: vec![self.span.begun.turn],
+            evidence,
+        });
         wrong
     }
 
     /// The turn ends, and the next one begins. In between, the user does something. Sometimes, there are also turns in
     /// which the agent only says something.
     fn next_turn(&mut self, tally: &mut Tally) -> Vec<String> {
-        let wrong = self.end_turn(tally);
+        let mut wrong = self.end_turn(tally);
         // There are stories about that.
         self.may_be_set = false;
         let end = self.now();
         loop {
             for _ in 0..self.dice.below(3) {
                 self.meddle(60);
+                if self.dice.chance(40) {
+                    wrong.extend(self.undo(tally, false));
+                }
             }
             self.wait();
             if self.dice.chance(30) {
                 self.world.rest();
             }
             let begun = Begun {
+                turn: PromptId::new(),
                 at: self.now(),
                 ..self.span.begun.clone()
             };
@@ -589,6 +637,8 @@ impl<W: World> Random<W> {
             if !self.dice.chance(25) {
                 break;
             }
+            let turn = self.span.begun.turn;
+            self.turns.last_mut().unwrap().turns.push(turn);
         }
         self.may_be_set = true;
         let first = &self.span.seen().looks[0];
@@ -642,13 +692,27 @@ impl<W: World> Random<W> {
             self.wait();
             self.meddle(12);
             self.wait();
+            if self.dice.chance(15) {
+                wrong.extend(self.undo(tally, true));
+            }
+            if self.dice.chance(5) {
+                wrong.extend(self.undo_itself(tally));
+            }
         }
         self.wait();
         wrong.extend(self.end_turn(tally));
+        for _ in 0..self.dice.below(3) {
+            wrong.extend(self.undo(tally, false));
+        }
         if self.turns.len() > 1 {
             let all = together(self.turns.clone());
             let has_start = !self.starts_late;
             wrong.extend(self.judge(tally, "together: ", &all, start, has_start));
+        }
+        // From now on, nobody sees what others do.
+        for _ in 0..self.dice.below(5) {
+            self.meddle(40);
+            wrong.extend(self.undo(tally, false));
         }
         wrong
     }
@@ -685,7 +749,8 @@ impl<W: World> Random<W> {
             .filter(|name| has_start && !is_during(name));
         for name in names {
             // What has only changed between two turns has nothing to do with the agent.
-            let is_in_one = self.turns.iter().any(|turn| turn.files.contains_key(name));
+            let mut turns = self.turns.iter().map(|turn| &turn.evidence);
+            let is_in_one = turns.any(|turn| turn.files.contains_key(name));
             let was_between = !which.is_empty() && !is_in_one;
             match (
                 start.get(name) != end.get(name),
@@ -845,9 +910,11 @@ impl<W: World> Random<W> {
     ) -> bool {
         let is_by = |actors: &[Actor]| span.iter().all(|it| actors.contains(&it.who));
         match &piece.who {
-            Who::Edit => is_by(&[Actor::Agent]),
+            // Of several turns together, only what's left of it counts.
+            Who::Edit => is_by(&[Actor::Agent, Actor::Undo]),
+            Who::Undone => is_by(&[Actor::Undo]),
             Who::Agent(_) => is_by(&[Actor::Other]),
-            Who::Other => is_by(&[Actor::Other, Actor::User]),
+            Who::Other => is_by(&[Actor::Other, Actor::User, Actor::Undo]),
             // It may be as it was before that again.
             Who::OtherAfter(_) => [Actor::Other, Actor::User].into_iter().any(|it| {
                 let has_saved = self.saved_again.contains(&(it, name.clone()));
@@ -869,14 +936,14 @@ impl<W: World> Random<W> {
                 let mut others = span.iter().filter(|it| it.who >= Actor::Other);
                 others.all(|it| ran(it.at)) && self.names_all(&piece.who, span)
             }
-            Who::Between => is_by(&[Actor::Other, Actor::User]),
+            Who::Between => is_by(&[Actor::Other, Actor::User, Actor::Undo]),
             Who::Maybe(_) | Who::Unknown => true,
         }
     }
 
     /// Whether something else than checks ran since the last look before this one.
     fn others_ran_before(&self, check: &Check) -> bool {
-        let looks = self.looks.iter().copied();
+        let looks = self.looks.iter().map(|(_, ended)| *ended);
         let Some(last) = looks.filter(|ended| *ended <= check.begun).max() else {
             return true;
         };
@@ -960,6 +1027,7 @@ fn kind(who: &Who) -> &'static str {
         Who::Other => "somebody else",
         Who::OtherAfter(_) => "somebody else after a command",
         Who::Between => "between two turns",
+        Who::Undone => "taken back",
         Who::Unknown => "unknown",
     }
 }
