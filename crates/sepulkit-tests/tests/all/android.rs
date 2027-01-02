@@ -687,6 +687,42 @@ async fn nothing_gets_lost_if_android_ends_the_app() {
     assert_eq!(server.requests().len(), 2, "nothing was sent twice");
 }
 
+/// Somebody remembers a word, but not the conversation that it was in, and that has gone on for a while since then.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it needs an emulator with the app"]
+async fn somebody_finds_what_was_said() {
+    let limit = Limit::new();
+    let (server, line, mut there) = server().await;
+    let talk = there.new_session(&server).await;
+    there.ask(&talk, "Oysters").await;
+    there.ask(&talk, "Where is the pearl?").await;
+    // The phone only gets the last ones of these at first.
+    for number in 0..30 {
+        there.ask(&talk, &format!("Go on with {number}")).await;
+    }
+    let phone = Phone::with_new_app(&limit);
+    phone.pair(&there, &line, "Not at all").await;
+    phone.tap("Find a session");
+    phone.write("pearl");
+    phone.find("In your prompts");
+    phone.tap("Where is the pearl?");
+    phone.find("What should it do?");
+    phone.find("Deterministic echo: Where is the pearl?");
+
+    // The next one is only two taps away.
+    phone.tap("Back");
+    phone.find("In your prompts");
+    phone.tap("Clear");
+    phone.until("the usual list", |nodes| {
+        let is_over = |node: &Node| node.text != "In your prompts";
+        nodes.iter().all(is_over).then_some(())
+    });
+    // They were at that place the last time, so the app comes back to it.
+    phone.tap("Oysters");
+    phone.tap("To the end");
+    phone.find("Deterministic echo: Go on with 29");
+}
+
 /// Wi-Fi at home, mobile data outside, nothing at all in a lift, then mobile data and Wi-Fi again.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "it needs an emulator with the app"]

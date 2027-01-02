@@ -84,12 +84,13 @@ With [Tailscale](https://tailscale.com) on both, your PC also finds the server w
 
 ## Use it
 
-In the desktop app, the sessions of the server are in the list, with its name next to them. Ctrl+Shift+N starts a new one there. In a terminal on the PC, with the name that `sepulkit pair` has shown:
+In the desktop app, the sessions of the server are in the list, with its name next to them. Ctrl+K also finds what was said there, and Ctrl+Shift+N starts a new one there. In a terminal on the PC, with the name that `sepulkit pair` has shown:
 
 ```sh
 sepulkit --on server                                        # talk to the agent of the latest session
 sepulkit --on server new --folder ~/project "Fix the tests"
 sepulkit --on server list
+sepulkit find --everywhere "rate limit"                     # what was said, here and on all other devices
 sepulkit --on server trust ~/project
 sepulkit devices                                            # who's paired, and who's there
 ```

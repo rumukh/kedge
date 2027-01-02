@@ -487,23 +487,37 @@ mod tests {
     /// As if the host was just being restarted.
     #[tokio::test]
     async fn an_address_where_nobody_listens_is_tried_until_somebody_does() {
-        // It's taken, so nobody else can listen there in the meantime. But it doesn't listen either until it's told to.
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let port = socket.local_addr().unwrap().port();
-        let address = Address::new("127.0.0.1", port);
+        // Other tests can take it in the meantime. macOS has no way to keep an address where nobody listens yet.
+        let mut result = Ok(());
+        for _ in 0..5 {
+            result = try_until_somebody_listens().await;
+            if result.is_ok() {
+                break;
+            }
+        }
+        result.unwrap();
+    }
+
+    async fn try_until_somebody_listens() -> Result<(), String> {
+        let (gone, address) = listener().await;
+        drop(gone);
         let (pair, way) = Pair::new(vec![address.clone()]);
         let me = DeviceKey::load(&way.folder).unwrap();
         let (them, now) = (pair.server.public(), Instant::now());
-        let once = knock_until(now, &address, &me, them).await;
-        assert_eq!(once.err(), Some(Miss::Closed));
+        let once = knock_until(now, &address, &me, them).await.err();
+        if once != Some(Miss::Closed) {
+            return Err(format!("{once:?} instead of a closed door"));
+        }
 
         let later = now + Duration::from_secs(600);
+        let there = (address.host.clone(), address.port);
         let trying = async move { knock_until(later, &address, &me, them).await.is_ok() };
         let trying = tokio::spawn(trying);
         sleep(Duration::from_millis(500)).await;
-        pair.listen(socket.listen(8).unwrap());
+        let listener = TcpListener::bind(there).await;
+        pair.listen(listener.map_err(|problem| problem.to_string())?);
         assert!(trying.await.unwrap());
+        Ok(())
     }
 
     /// The server has many addresses, and maybe only the last one leads there from this network.

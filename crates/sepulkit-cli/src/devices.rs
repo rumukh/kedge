@@ -42,7 +42,10 @@ use crate::{
 };
 
 /// Whoever wants to know which devices are there doesn't want to wait for those that aren't.
-const LONGEST_LOOK: Duration = Duration::from_secs(5);
+pub const LONGEST_LOOK: Duration = Duration::from_secs(5);
+
+/// This device hasn't said anything for that long.
+pub const NO_ANSWER: &str = "It doesn't answer.";
 
 const LOST_DEVICE: &str =
     "https://github.com/rumukh/sepulkit/blob/main/docs/server.md#a-lost-device";
@@ -299,11 +302,17 @@ pub async fn list(link: &mut Link, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Asks all of them at the same time.
-async fn look_for_all() -> Result<Vec<There>> {
+/// All devices that can be controlled from here, whether they're there or not.
+pub fn all_known() -> Result<(Place, Vec<Device>)> {
     let place = Place::from_env().map_err(|error| error.to_string())?;
     let devices = Known::new(&place.folder).list();
     let devices = devices.map_err(|error| format!("Can't read the list of devices: {error}."))?;
+    Ok((place, devices))
+}
+
+/// Asks all of them at the same time.
+async fn look_for_all() -> Result<Vec<There>> {
+    let (place, devices) = all_known()?;
     let mut looking = JoinSet::new();
     for (index, device) in devices.into_iter().enumerate() {
         let way = Way {
@@ -312,7 +321,7 @@ async fn look_for_all() -> Result<Vec<There>> {
         };
         looking.spawn(async move {
             let look = timeout(LONGEST_LOOK, look_for(way)).await;
-            let welcome = look.unwrap_or_else(|_| Err("It doesn't answer.".into()));
+            let welcome = look.unwrap_or_else(|_| Err(NO_ANSWER.into()));
             (index, There { device, welcome })
         });
     }

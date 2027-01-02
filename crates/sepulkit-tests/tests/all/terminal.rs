@@ -27,6 +27,7 @@ use crate::{
     cli,
     copilot::Copilot,
     imports::{ONLY_WHEN_OPENED, new_log, write_a_lot},
+    pair::{Pair, Weather},
     rig::{CLI, PATIENCE, Proxy, Rig},
 };
 
@@ -650,6 +651,23 @@ async fn ctrl_c_leaves_a_host_that_doesnt_answer() {
     terminal.press(CTRL_C);
     assert_eq!(terminal.wait_for_end(), 0);
     terminal.ends_with(&["The host doesn't answer, so the agent may go on."]);
+}
+
+/// It's about more than one device, and not all of them answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_shows_what_a_search_has_found_by_then() {
+    let pair = Pair::new().await;
+    let prompt = "Where is the pearl?";
+    cli::fine(&pair.laptop, &["new", "--id", "mine", prompt]);
+    pair.line.set(Weather::Gone);
+    let mut terminal = Terminal::start(&pair.laptop, &["find", "--everywhere", "pearl"]);
+    terminal.ends_with(&["Still waiting for server."]);
+    terminal.press(CTRL_C);
+    assert_eq!(terminal.wait_for_end(), 0);
+    terminal.ends_with(&[
+        "  sepulkit show mine --turn mine",
+        "This is without server.",
+    ]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

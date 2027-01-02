@@ -10,6 +10,7 @@ use jiff::Timestamp;
 use sepulkit_desktop::key::HostId;
 use sepulkit_highlight::Kind;
 use sepulkit_link::changes;
+use sepulkit_text::find::Words;
 use sepulkit_transcript::{
     call::{self, Detail},
     diff::{self, Change},
@@ -392,6 +393,8 @@ pub mod looks {
     /// The other way round.
     pub const QUOTED: u32 = 64;
     pub const QUIET: u32 = 128;
+    /// What the user has looked for. No language has so many kinds.
+    pub const FOUND: u32 = 0xff00;
 }
 
 /// In the order of their numbers, which start at 1.
@@ -495,6 +498,45 @@ impl From<&Rich> for Text {
             styles,
             text: text.to_owned(),
         }
+    }
+}
+
+impl Text {
+    /// A text in which the user has found something, at these places.
+    pub fn with_hits(text: String, hits: &[Range<usize>]) -> Self {
+        let mut shown = Self {
+            text,
+            ..Self::default()
+        };
+        shown.mark(hits);
+        shown
+    }
+
+    fn mark(&mut self, places: &[Range<usize>]) {
+        let mut counter = Counter::new(&self.text);
+        for place in places {
+            let (start, end) = counter.range(place);
+            self.styles.extend([start, end, looks::FOUND]);
+        }
+    }
+}
+
+/// Marks what the user has looked for, wherever people can read it in this row.
+pub fn mark(content: &mut Content, words: &Words) {
+    let texts: Vec<&mut Text> = match content {
+        Content::Prompt { text, .. }
+        | Content::Text { text, .. }
+        | Content::Code { text, .. }
+        | Content::Line { title: text, .. }
+        | Content::Caption { text }
+        | Content::Box { text, .. }
+        | Content::Remark { text, .. } => vec![text],
+        Content::Table { rows, .. } => rows.iter_mut().flatten().collect(),
+        _ => Vec::new(),
+    };
+    for text in texts {
+        let (places, _) = words.places(&text.text);
+        text.mark(&places);
     }
 }
 
@@ -897,6 +939,32 @@ mod tests {
 
         let mut counter = Counter::new(text);
         assert_eq!((counter.at(6), counter.at(2)), (3, 1), "also backwards");
+    }
+
+    #[test]
+    fn what_the_user_looks_for_is_marked() {
+        let text = |text: &str| Text {
+            text: text.into(),
+            ..Text::default()
+        };
+        let mut table = Content::Table {
+            columns: Vec::new(),
+            rows: vec![
+                vec![text("🎉 pearl"), text("clam")],
+                vec![text("Pearls, pearls")],
+            ],
+            has_head: false,
+            nest: Nested::default(),
+            images: Vec::new(),
+        };
+        mark(&mut table, &Words::new("PEARL").unwrap());
+        let Content::Table { rows, .. } = table else {
+            unreachable!()
+        };
+        let marks = rows.iter().flatten().map(|text| &*text.styles);
+        let (first, second) = ([3, 8, looks::FOUND], [0, 5, looks::FOUND]);
+        let last = [second, [8, 13, looks::FOUND]].concat();
+        assert_eq!(marks.collect::<Vec<_>>(), [&first[..], &[], &last]);
     }
 
     #[test]

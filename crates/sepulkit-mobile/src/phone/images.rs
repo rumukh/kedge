@@ -38,6 +38,7 @@ pub(super) struct Added {
 impl Core {
     /// Kotlin is about to show this image, with so many pixels at most on its longer side.
     pub(super) fn load_image(&mut self, session: &SessionKey, name: String, most: Option<u32>) {
+        let chat = self.talk(session).map(|talk| talk.chat.clone());
         let source = match self.picture(session, &name) {
             Some(picture) => Some(Origin::Extension(picture)),
             None => {
@@ -62,7 +63,7 @@ impl Core {
         if !self.loading.insert(wish.clone()) {
             return;
         }
-        let chat = session.chat();
+        let chat = chat.unwrap_or_else(|| session.chat());
         let folder = self.start.pictures.clone();
         let file = folder.join(pictures::file_name(&name, most));
         let own = match &source {

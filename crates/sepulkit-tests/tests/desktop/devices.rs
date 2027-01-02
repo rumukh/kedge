@@ -423,7 +423,8 @@ fn is_there(frame: &Frame, cx: &App) -> bool {
     server(frame, cx).is_some_and(|host| host.is_there(Instant::now()))
 }
 
-fn place(pane: &Pane, cx: &App) -> Option<String> {
+/// The device that the session in the window is on. `None` if it's on this computer.
+pub fn place(pane: &Pane, cx: &App) -> Option<String> {
     pane.host(cx).place().map(str::to_owned)
 }
 
