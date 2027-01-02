@@ -806,11 +806,12 @@ fn describe_one(
     };
     // For a single run, a day's worth says nothing.
     let matters = repeats(definition) || extra.has_used_up(about.limit);
+    let month = extra.cost_of_month.clone();
+    let month = month.unwrap_or_else(|| sepulkit_link::extension::Cost::credits(0));
     let limit = match (&extra.paid_by, about.limit) {
         (Some(name), _) => format!(", and it shares the limit of \"{name}\""),
         (None, Some(_)) if !matters => String::new(),
-        (None, Some(1)) => ", at most 1 credit a day".into(),
-        (None, Some(limit)) => format!(", at most {limit} credits a day"),
+        (None, Some(limit)) => format!(", at most {} a day", month.as_limit(limit)),
         (None, None) => ", without a limit".into(),
     };
     lines.push(format!(

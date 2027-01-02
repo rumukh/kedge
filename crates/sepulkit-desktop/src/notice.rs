@@ -142,17 +142,17 @@ impl Notice {
         {
             return Some(change);
         }
-        if let Some(preparing) = &about.preparing {
-            return Some(Self::Preparing(preparing.clone()));
-        }
-        match &about.sign_in {
-            SignIn::Unknown | SignIn::SignedIn { .. } => None,
-            SignIn::SignedOut { problem } => Some(Self::SignedOut(problem.clone())),
-            SignIn::Waiting { address, code } => Some(Self::EnterCode {
+        match (&about.sign_in, &about.preparing) {
+            (SignIn::Waiting { address, code }, _) => Some(Self::EnterCode {
                 address: address.clone(),
                 code: safe::title(code),
             }),
-            SignIn::NoKeyring => Some(Self::NoKeyring),
+            (SignIn::NoKeyring, _) => Some(Self::NoKeyring),
+            (_, Some(preparing)) => Some(Self::Preparing(preparing.clone())),
+            (SignIn::Unknown | SignIn::SignedIn { .. }, None) => None,
+            // Whoever has other models doesn't need GitHub's.
+            (SignIn::SignedOut { problem: None }, None) if !about.sources.is_empty() => None,
+            (SignIn::SignedOut { problem }, None) => Some(Self::SignedOut(problem.clone())),
         }
     }
 
@@ -369,6 +369,47 @@ mod tests {
             ..device
         });
         assert_eq!(after(&host, 0), Some(Notice::NotPaired));
+    }
+
+    /// The user is waiting for it, and the other one goes by itself.
+    #[test]
+    fn a_code_comes_before_what_is_being_prepared() {
+        let mut host = Host::new(HostId::here(), Link::to_nowhere());
+        host.take(Update::Connection(Connection::Connected {
+            restarted: false,
+        }));
+        let waiting =
+            json!({ "state": "waiting", "address": "https://example.com", "code": "A-1" });
+        for (sign_in, expected) in [
+            (json!({ "state": "unknown" }), "Almost ready"),
+            (waiting, "Enter this code to sign in"),
+        ] {
+            tell(&mut host, sign_in, Some("Getting the models."));
+            assert_eq!(after(&host, 3).unwrap().text(&host).0, expected);
+        }
+    }
+
+    #[test]
+    fn whoever_has_other_models_does_not_have_to_sign_in() {
+        let mut host = Host::new(HostId::here(), Link::to_nowhere());
+        host.take(Update::Connection(Connection::Connected {
+            restarted: false,
+        }));
+        let other = json!([{ "id": "other", "name": "Another company" }]);
+        for (sources, problem, is_in_the_way) in [
+            (json!([]), None, true),
+            (other.clone(), None, false),
+            // They do want it, and it has worked before.
+            (other, Some("It has run out."), true),
+        ] {
+            let about = json!({
+                "instance": Uuid::nil(), "version": "1", "process": 1, "trustedFolders": [],
+                "signIn": { "state": "signedOut", "problem": problem }, "sources": sources,
+            });
+            host.take(Update::About(serde_json::from_value(about).unwrap()));
+            let expected = is_in_the_way.then(|| Notice::SignedOut(problem.map(str::to_owned)));
+            assert_eq!(after(&host, 3), expected);
+        }
     }
 
     /// Another version is there, or it's still being checked.

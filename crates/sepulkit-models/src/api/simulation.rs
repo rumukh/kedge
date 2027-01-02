@@ -12,12 +12,12 @@ use std::{
 
 use sepulkit_core::{
     message::{
-        AssistantMessage, AssistantPart, Author, Message, Part, StopReason, ToolCall, ToolResult,
-        UserMessage,
+        AssistantMessage, AssistantPart, Author, Message, NativeReply, Part, StopReason, ToolCall,
+        ToolResult, UserMessage,
     },
     model::{Asked, Expected, ModelInfo, ModelRequest, THIS_SESSION},
 };
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::to_raw_value};
 
 use super::{Api, Files, Input, prepare};
 use crate::access::{Endpoint, Model};
@@ -41,16 +41,18 @@ fn whatever_was_sent_before_is_found_in_the_cache() {
     }
 }
 
-/// One conversation of three models, of which one can't change its effort. At any time, the user may
-/// choose another model or effort. Requests may fail, or the user stops them before there's a reply.
+/// One conversation of four models. One of them can't change its effort, and one is from another source,
+/// although it has the same API. At any time, the user may choose another model or effort. Requests may
+/// fail, or the user stops them before there's a reply.
 fn converse(api: Api, seed: u64) {
-    let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut dice = Dice::new(seed);
     let mut efforts = vec![None, Some("low"), Some("medium"), Some("high")];
     if api == Api::Responses {
         efforts.push(Some("none"));
     }
-    let mut models = ["a", "b", "old"].map(|id| model(api, id, &efforts));
+    let mut models = ["a", "b", "old", "other/a"].map(|id| model(api, id, &efforts));
     models[2].can_change_effort = false;
+    models[3].origin = Some("other".into());
     let mut caches: HashMap<String, HashSet<u64>> = HashMap::new();
     let mut requests: HashMap<String, Vec<Known>> = HashMap::new();
     let mut talk = Talk::default();
@@ -58,7 +60,7 @@ fn converse(api: Api, seed: u64) {
     for step in 0..60 {
         // Often, the user has stopped the last request because of one of these.
         if dice.chance(if has_reply { 6 } else { 20 }) {
-            who = dice.roll(3);
+            who = dice.roll(models.len());
         }
         if dice.chance(if has_reply { 12 } else { 50 }) {
             effort = efforts[dice.roll(efforts.len())];
@@ -75,6 +77,12 @@ fn converse(api: Api, seed: u64) {
             effort.unwrap_or(DEFAULT),
             "{place}"
         );
+
+        // A thought that the model can't read would be refused, and one that's missing has to be paid again.
+        let readable = talk.thoughts.iter();
+        let readable = readable.filter(|(origin, _)| *origin == models[who].origin);
+        let readable: Vec<_> = readable.map(|(_, thought)| thought.clone()).collect();
+        assert_eq!(sent.thoughts, readable, "{place}");
 
         let before = requests.entry(request.model.clone()).or_default();
         let is_there = |known: &&Known| sent.prefixes.get(known.end) == Some(&known.prefix);
@@ -120,22 +128,26 @@ fn converse(api: Api, seed: u64) {
             has_reply,
         });
         if has_reply {
-            talk.answer(&mut dice);
+            talk.answer(&models[who], &mut dice);
         }
     }
 }
 
-struct Dice(u64);
+pub(super) struct Dice(u64);
 
 impl Dice {
-    fn roll(&mut self, sides: usize) -> usize {
+    pub fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    }
+
+    pub fn roll(&mut self, sides: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 >> 16) as usize % sides
     }
 
-    fn chance(&mut self, percent: usize) -> bool {
+    pub fn chance(&mut self, percent: usize) -> bool {
         self.roll(100) < percent
     }
 }
@@ -162,6 +174,8 @@ struct Talk {
     known: usize,
     calls: usize,
     open: Vec<String>,
+    /// All of them in their order, and where they're from.
+    thoughts: Vec<(Option<String>, String)>,
 }
 
 impl Talk {
@@ -229,30 +243,51 @@ impl Talk {
         }
     }
 
-    /// Mostly with calls, sometimes with many at the same time.
-    fn answer(&mut self, dice: &mut Dice) {
+    /// Mostly with calls, sometimes with many at the same time. Before that, the model often thinks.
+    fn answer(&mut self, model: &Model, dice: &mut Dice) {
         let count = match dice.roll(10) {
             0..=2 => 0,
             3 if dice.chance(50) => 25,
             _ => 1 + dice.roll(3),
         };
-        let mut parts = vec![AssistantPart::Text(format!("reply {}", self.history.len()))];
+        let text = format!("reply {}", self.history.len());
+        let is_claude = model.endpoint.api() == Api::Messages;
+        let mut native = Vec::new();
+        if dice.chance(70) {
+            let thought = format!("thought {}", self.history.len());
+            self.thoughts.push((model.origin.clone(), thought.clone()));
+            native.push(match is_claude {
+                true => json!({ "type": "thinking", "thinking": "", "signature": thought }),
+                false => json!({ "type": "reasoning", "encrypted_content": thought }),
+            });
+        }
+        native.push(match is_claude {
+            true => json!({ "type": "text", "text": text }),
+            false => json!({ "type": "message", "role": "assistant", "content": text }),
+        });
+        let mut parts = vec![AssistantPart::Text(text)];
         for _ in 0..count {
             self.calls += 1;
             let id = format!("call_{}", self.calls);
             self.open.push(id.clone());
+            native.push(match is_claude {
+                true => json!({ "type": "tool_use", "id": id, "name": "read", "input": {} }),
+                false => json!({ "type": "function_call", "call_id": id, "name": "read" }),
+            });
             parts.push(AssistantPart::ToolCall(ToolCall {
                 id,
                 name: "read".into(),
                 arguments: "{}".into(),
             }));
         }
-        let model = self.asked.last().unwrap().model.clone();
         self.history
             .push(Arc::new(Message::Assistant(AssistantMessage {
-                model,
+                model: model.info.id.clone(),
                 parts,
-                native: None,
+                native: Some(NativeReply {
+                    api: model.mark(),
+                    body: to_raw_value(&native).unwrap().into(),
+                }),
                 stop: StopReason::EndTurn,
                 usage: None,
             })));
@@ -284,7 +319,10 @@ fn model(api: Api, id: &str, efforts: &[Option<&str>]) -> Model {
             new_effort_price: None,
             cache_prices: None,
         },
+        name_there: id.into(),
+        origin: None,
         endpoint: Endpoint::new(api, "http://localhost", [], vec![]).unwrap(),
+        system_role: "developer",
         adaptive_thinking: true,
         default_effort: Some(DEFAULT.into()),
         can_change_effort: true,
@@ -312,6 +350,7 @@ struct Sent {
     looks: Vec<usize>,
     /// The one that counts in the end.
     effort: Option<String>,
+    thoughts: Vec<String>,
 }
 
 impl Sent {
@@ -331,6 +370,7 @@ impl Sent {
             has_note: false,
             looks: Vec::new(),
             effort: None,
+            thoughts: Vec::new(),
         };
         match api {
             Api::Messages => sent.read_claude(&body),
@@ -437,6 +477,9 @@ impl Sent {
     }
 
     fn add(&mut self, piece: &Value) {
+        let thought = piece.get("signature").or(piece.get("encrypted_content"));
+        self.thoughts
+            .extend(thought.and_then(Value::as_str).map(str::to_owned));
         let mut prefix = DefaultHasher::new();
         self.prefixes.last().hash(&mut prefix);
         piece.to_string().hash(&mut prefix);

@@ -94,9 +94,8 @@ mod tests {
     fn amounts_are_short() {
         let cost = |nanos, is_estimate| {
             let cost = Cost {
-                nanos,
-                unit: "copilot_ai_credit".into(),
                 is_estimate,
+                ..Cost::credits(nanos)
             };
             cost.words()
         };

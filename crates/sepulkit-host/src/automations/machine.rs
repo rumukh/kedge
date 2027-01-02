@@ -18,13 +18,17 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    ops::RangeBounds,
     path::PathBuf,
     sync::Arc,
 };
 
 use ahp_types::state::AutomationDefinition;
 use jiff::{SignedDuration, Timestamp, civil::Date};
-use sepulkit_core::id::{GrantId, PromptId, SessionId};
+use sepulkit_core::{
+    id::{GrantId, PromptId, SessionId},
+    message::Cost as Price,
+};
 use sepulkit_link::{
     automations::{LeaveReason, Waits},
     extension::Chain,
@@ -35,7 +39,7 @@ use uuid::Uuid;
 
 use super::{
     ARCHIVED, BROUGHT_BACK, DELETED, NOWHERE,
-    plan::{Place, Plan},
+    plan::{NANOS, Place, Plan},
 };
 use crate::{
     names,
@@ -43,6 +47,7 @@ use crate::{
         allow_all::{AllowAll, InRuns, Kind, Runs},
         sent::SentFrom,
     },
+    show,
 };
 
 /// Nobody has so many. If there are more, an agent has gone wild.
@@ -206,6 +211,9 @@ pub struct Automation {
     /// In billionths of a credit.
     #[serde(default)]
     pub costs: BTreeMap<Date, u64>,
+    /// So much of that was paid in dollars.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub in_dollars: BTreeMap<Date, u64>,
     /// On these days, a part of that was an estimate.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub estimated: BTreeSet<Date>,
@@ -325,6 +333,9 @@ pub struct Run {
     /// In billionths of a credit, all of them together.
     #[serde(default)]
     pub cost: u64,
+    /// So much of that was paid in dollars.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub in_dollars: u64,
     /// A part of that is an estimate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_estimate: bool,
@@ -381,9 +392,36 @@ pub struct Run {
 pub struct Cost {
     pub session: SessionId,
     pub turn: PromptId,
+    /// The same three as for the whole [`Run`].
     pub cost: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub in_dollars: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_estimate: bool,
+}
+
+fn is_zero(nanos: &u64) -> bool {
+    *nanos == 0
+}
+
+impl Cost {
+    pub fn new(session: SessionId, turn: PromptId, cost: Price) -> Self {
+        Self {
+            session,
+            turn,
+            cost: cost.nanos,
+            in_dollars: cost.in_dollars,
+            is_estimate: cost.is_estimate,
+        }
+    }
+
+    pub fn price(&self) -> Price {
+        Price {
+            in_dollars: self.in_dollars,
+            is_estimate: self.is_estimate,
+            ..Price::credits(self.cost)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,8 +472,9 @@ pub struct Reached {
 }
 
 impl Reached {
-    fn new(plan: &Plan, now: Timestamp) -> Self {
-        let (name, limit) = (&plan.name, credits(plan));
+    /// After it has cost so much today.
+    fn new(plan: &Plan, cost: Price, now: Timestamp) -> Self {
+        let (name, limit) = (&plan.name, limit(plan, cost));
         let message = format!("The automation \"{name}\" has reached its limit of {limit} a day.");
         Self {
             until: plan.end_of_day(now),
@@ -445,15 +484,15 @@ impl Reached {
     }
 
     /// The same for one that shares the limit of this payer.
-    fn shared(name: &str, payer: &Plan, now: Timestamp) -> Self {
-        let (whose, limit) = (&payer.name, credits(payer));
+    fn shared(name: &str, payer: &Plan, cost: Price, now: Timestamp) -> Self {
+        let (whose, limit) = (&payer.name, limit(payer, cost));
         let message = format!(
             "The automation \"{name}\" shares the limit of \"{whose}\" of {limit} a day, and that's used up."
         );
         Self {
             message: message.into(),
             way_out: "Give it one of its own, or wait until tomorrow.",
-            ..Self::new(payer, now)
+            ..Self::new(payer, cost, now)
         }
     }
 
@@ -463,11 +502,9 @@ impl Reached {
     }
 }
 
-fn credits(plan: &Plan) -> String {
-    match plan.limit.unwrap_or_default() / 1_000_000_000 {
-        1 => "1 credit".into(),
-        credits => format!("{credits} credits"),
-    }
+fn limit(plan: &Plan, cost: Price) -> String {
+    let credits = plan.limit.unwrap_or_default() / NANOS;
+    show::cost(cost).as_limit(credits.try_into().unwrap_or(u32::MAX))
 }
 
 #[derive(Clone)]
@@ -601,8 +638,7 @@ pub enum News {
     /// What this turn has cost until now, all in all.
     Cost {
         turn: PromptId,
-        cost: u64,
-        is_estimate: bool,
+        cost: Price,
         /// Some of it has only come after the end of the turn. So it doesn't say anything about how the run is.
         is_late: bool,
     },
@@ -690,23 +726,13 @@ impl Machine {
         let at_limit: HashSet<String> = at_limit.map(|it| it.id.clone()).collect();
         match event {
             Event::Started(costs) => {
-                for (
-                    run,
-                    Cost {
-                        session,
-                        turn,
-                        cost,
-                        is_estimate,
-                    },
-                ) in costs
-                {
+                for (run, cost) in costs {
                     let news = News::Cost {
-                        turn,
-                        cost,
-                        is_estimate,
+                        turn: cost.turn,
+                        cost: cost.price(),
                         is_late: false,
                     };
-                    self.hear(now, run, Some(session), news, &mut actions);
+                    self.hear(now, run, Some(cost.session), news, &mut actions);
                 }
                 self.all.iter().for_each(|it| it.go_on(&mut actions));
             }
@@ -808,19 +834,16 @@ impl Machine {
     ) {
         let found = self.all.iter_mut().find(|it| it.run(run).is_some());
         let Some(it) = found else { return };
-        let is_estimate = matches!(
-            news,
-            News::Cost {
-                is_estimate: true,
-                ..
-            }
-        );
-        let cost = |it: &Automation| it.run(run).map_or(0, |run| run.cost);
+        let is_estimate = matches!(&news, News::Cost { cost, .. } if cost.is_estimate);
+        let cost = |it: &Automation| it.run(run).map_or(Price::credits(0), Run::price);
         let before = cost(it);
         it.hear(now, run, from, news, actions);
-        let more = cost(it) - before;
-        if let Some(payer) = it.payer.clone().filter(|_| more > 0) {
-            self.charge(now, &payer, more, is_estimate);
+        let more = Price {
+            is_estimate,
+            ..cost(it).saturating_sub(before)
+        };
+        if let Some(payer) = it.payer.clone().filter(|_| more.nanos > 0) {
+            self.charge(now, &payer, more);
         }
     }
 
@@ -894,7 +917,8 @@ impl Machine {
             let payer = self.find(&it.payer.as_ref()?.automation)?;
             let (left, _) = payer.left(now)?;
             let name = it.definition.title.trim();
-            Some((left, Reached::shared(name, payer.plan.as_ref()?, now)))
+            let (plan, cost) = (payer.plan.as_ref()?, payer.cost_today(now));
+            Some((left, Reached::shared(name, plan, cost, now)))
         });
         let rests: Vec<_> = rests.collect();
         for (it, rest) in self.all.iter_mut().zip(rests) {
@@ -903,13 +927,12 @@ impl Machine {
     }
 
     /// Something that this run has set up has cost so much more.
-    fn charge(&mut self, now: Timestamp, payer: &Payer, more: u64, is_estimate: bool) {
+    fn charge(&mut self, now: Timestamp, payer: &Payer, more: Price) {
         if let Some(it) = self.all.iter_mut().find(|it| it.id == payer.automation) {
-            it.pay(now, more, is_estimate);
+            it.pay(now, more);
             let mut runs = it.runs.iter_mut();
             if let Some(run) = runs.find(|run| run.id == payer.run) {
-                run.cost += more;
-                run.is_estimate |= is_estimate;
+                run.pay(more);
             }
         }
     }
@@ -987,6 +1010,7 @@ impl Machine {
             look: None,
             runs: VecDeque::new(),
             costs: BTreeMap::new(),
+            in_dollars: BTreeMap::new(),
             estimated: BTreeSet::new(),
             chain: new.chain,
             allow_all: InRuns::default(),
@@ -1122,10 +1146,19 @@ impl Automation {
         self.look.is_some() || self.is_under_way()
     }
 
-    pub fn cost_of_day(&self, now: Timestamp) -> u64 {
-        let plan = self.plan.as_ref();
-        let day = plan.and_then(|plan| self.costs.get(&plan.day(now)));
-        day.copied().unwrap_or_default()
+    pub fn cost_today(&self, now: Timestamp) -> Price {
+        let today = self.plan.as_ref().map(|plan| plan.day(now));
+        today.map_or(Price::credits(0), |today| self.cost_of(today..=today))
+    }
+
+    /// What it has cost on these days.
+    pub fn cost_of(&self, days: impl RangeBounds<Date> + Clone) -> Price {
+        let sum = |all: &BTreeMap<Date, u64>| all.range(days.clone()).map(|(_, it)| it).sum();
+        Price {
+            in_dollars: sum(&self.in_dollars),
+            is_estimate: self.estimated.range(days.clone()).next().is_some(),
+            ..Price::credits(sum(&self.costs))
+        }
     }
 
     pub fn is_at_limit(&self, now: Timestamp) -> bool {
@@ -1148,8 +1181,9 @@ impl Automation {
     /// How much it may still use today, and what happens then. `None` if there's no limit.
     pub fn left(&self, now: Timestamp) -> Option<(u64, Reached)> {
         let own = self.plan.as_ref().and_then(|plan| {
-            let left = plan.limit?.saturating_sub(self.cost_of_day(now));
-            Some((left, Reached::new(plan, now)))
+            let cost = self.cost_today(now);
+            let left = plan.limit?.saturating_sub(cost.nanos);
+            Some((left, Reached::new(plan, cost, now)))
         });
         let rest = self.rest.clone().filter(|(_, limit)| now < limit.until);
         [own, rest]
@@ -1483,6 +1517,7 @@ impl Automation {
             printed,
             missing: None,
             cost: 0,
+            in_dollars: 0,
             is_estimate: false,
             costs: Vec::new(),
             again: None,
@@ -1699,16 +1734,9 @@ impl Automation {
             News::Cost {
                 turn,
                 cost,
-                is_estimate,
                 is_late,
             } => {
-                let session = from;
-                let cost = Cost {
-                    session,
-                    turn,
-                    cost,
-                    is_estimate,
-                };
+                let cost = Cost::new(from, turn, cost);
                 let is_alive = from == home && !is_late;
                 return self.count(now, id, cost, is_alive, actions);
             }
@@ -1902,21 +1930,16 @@ impl Automation {
         };
         let mut known = run.costs.iter_mut();
         let known = known.find(|it| (it.session, it.turn) == (new.session, new.turn));
-        let before = known.as_ref().map_or(0, |known| known.cost);
-        let more = new.cost.saturating_sub(before);
-        let is_estimate = new.is_estimate;
+        let before = known.as_ref().map_or(Price::credits(0), |it| it.price());
+        let more = new.price().saturating_sub(before);
         match known {
-            Some(known) => {
-                known.cost += more;
-                known.is_estimate |= is_estimate;
-            }
+            Some(known) => *known = Cost::new(new.session, new.turn, before + more),
             None => run.costs.push(new),
         }
-        run.cost += more;
-        run.is_estimate |= is_estimate;
+        run.pay(more);
         if is_alive {
             run.stuck_since = None;
-            if more > 0 {
+            if more.nanos > 0 {
                 run.started.get_or_insert(now);
                 // The model has answered.
                 (run.waits, run.trouble_since, run.missing) = (None, None, None);
@@ -1926,9 +1949,9 @@ impl Automation {
                 }
             }
         }
-        self.pay(now, more, is_estimate);
+        self.pay(now, more);
         let is_under_way = self.run(id).is_some_and(|run| run.ended.is_none());
-        if self.is_at_limit(now) && (more > 0 || is_under_way) {
+        if self.is_at_limit(now) && (more.nanos > 0 || is_under_way) {
             self.halt(id, actions);
         }
     }
@@ -1939,19 +1962,24 @@ impl Automation {
         (self.payer, self.rest) = (None, None);
     }
 
-    fn pay(&mut self, now: Timestamp, more: u64, is_estimate: bool) {
-        if more > 0
+    fn pay(&mut self, now: Timestamp, more: Price) {
+        if more.nanos > 0
             && let Some(plan) = &self.plan
         {
             let day = plan.day(now);
-            *self.costs.entry(day).or_default() += more;
-            if is_estimate {
+            *self.costs.entry(day).or_default() += more.nanos;
+            if more.in_dollars > 0 {
+                *self.in_dollars.entry(day).or_default() += more.in_dollars;
+            }
+            if more.is_estimate {
                 self.estimated.insert(day);
             }
             while self.costs.len() > MOST_DAYS {
                 self.costs.pop_first();
             }
             self.estimated.retain(|day| self.costs.contains_key(day));
+            self.in_dollars
+                .retain(|day, _| self.costs.contains_key(day));
         }
     }
 
@@ -2346,6 +2374,21 @@ impl Automation {
 }
 
 impl Run {
+    /// What all of it has cost.
+    pub fn price(&self) -> Price {
+        Price {
+            in_dollars: self.in_dollars,
+            is_estimate: self.is_estimate,
+            ..Price::credits(self.cost)
+        }
+    }
+
+    fn pay(&mut self, more: Price) {
+        let all = self.price() + more;
+        (self.cost, self.in_dollars, self.is_estimate) =
+            (all.nanos, all.in_dollars, all.is_estimate);
+    }
+
     /// Its session has only said why it can't begin, and by now, the user has done something about that.
     fn put_away_reason(&self, actions: &mut Vec<Action>) {
         if self.is_own && self.missing.is_some() {

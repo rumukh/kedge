@@ -12,7 +12,7 @@ use std::{collections::BTreeSet, mem, ops::Not};
 use sepulkit_core::{
     agent::Event,
     id::{PromptId, SessionId},
-    message::{Author, Cost, CostUnit},
+    message::{Author, Cost},
 };
 use sepulkit_link::extension::Together;
 use serde::{Deserialize, Serialize};
@@ -20,11 +20,7 @@ use serde::{Deserialize, Serialize};
 use super::{Job, open::Open};
 use crate::{prompts, show};
 
-pub const NOTHING: Cost = Cost {
-    nanos: 0,
-    unit: CostUnit::CopilotAiCredit,
-    is_estimate: false,
-};
+pub const NOTHING: Cost = Cost::credits(0);
 
 /// What a session hears of others that work for it.
 pub enum OfOthers {
@@ -43,6 +39,11 @@ pub struct Used {
     before: u64,
     #[serde(skip_serializing_if = "is_zero")]
     by_others: u64,
+    /// So much of these two was paid in dollars.
+    #[serde(skip_serializing_if = "is_zero")]
+    dollars_before: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    dollars_by_others: u64,
     #[serde(skip_serializing_if = "Not::not")]
     is_estimate: bool,
     /// Those that have used something.
@@ -57,10 +58,17 @@ fn is_zero(nanos: &u64) -> bool {
 }
 
 impl Used {
+    /// This doesn't count, because it was there before, or it was for others.
+    fn leave_out(&mut self, cost: Cost) {
+        self.before += cost.nanos;
+        self.dollars_before += cost.in_dollars;
+    }
+
     fn add(&mut self, news: OfOthers) {
         match news {
             OfOthers::Used(who, cost) => {
                 self.by_others += cost.nanos;
+                self.dollars_by_others += cost.in_dollars;
                 self.is_estimate |= cost.is_estimate;
                 self.others.insert(who);
             }
@@ -70,16 +78,21 @@ impl Used {
 
     /// `own` is what the session has cost by now. `None` if there's nothing to say that isn't there already.
     fn show(&self, own: Cost) -> Option<Together> {
-        let nanos = own.nanos.saturating_sub(self.before) + self.by_others;
-        if nanos == 0 || self.others.is_empty() && !self.is_more {
+        let before = Cost {
+            in_dollars: self.dollars_before,
+            ..Cost::credits(self.before)
+        };
+        let by_others = Cost {
+            in_dollars: self.dollars_by_others,
+            is_estimate: self.is_estimate,
+            ..Cost::credits(self.by_others)
+        };
+        let all = own.saturating_sub(before) + by_others;
+        if all.nanos == 0 || self.others.is_empty() && !self.is_more {
             return None;
         }
         Some(Together {
-            cost: show::cost(Cost {
-                nanos,
-                is_estimate: own.is_estimate || self.is_estimate,
-                ..own
-            }),
+            cost: show::cost(all),
             others: self.others.len(),
             is_more: self.is_more,
         })
@@ -92,10 +105,13 @@ impl Open {
         let before = self.marks.used.take();
         // What the agent waits for on another device goes on.
         let is_more = before.is_some_and(|it| it.is_more) && !self.agent.agent().is_done();
-        self.marks.used = self.cost_so_far().map(|cost| Used {
-            before: cost.nanos,
-            is_more,
-            ..Used::default()
+        self.marks.used = self.cost_so_far().map(|cost| {
+            let mut used = Used {
+                is_more,
+                ..Used::default()
+            };
+            used.leave_out(cost);
+            used
         });
     }
 
@@ -160,16 +176,15 @@ impl Open {
         let Some((now, asked_in)) = self.cost_so_far().zip(self.marks.asked_in) else {
             return;
         };
-        let nanos = now.nanos.saturating_sub(before.nanos);
-        if nanos == 0 {
+        let more = now.saturating_sub(before);
+        if more.nanos == 0 {
             return;
         }
         if let Some(used) = &mut self.marks.used {
             // It isn't for anything that the user has said here.
-            used.before += nanos;
+            used.leave_out(more);
             self.marks_have_changed();
         }
-        let more = Cost { nanos, ..now };
         self.tell_about_others(asked_in, OfOthers::Used(self.id, more));
     }
 

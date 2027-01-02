@@ -12,12 +12,13 @@ use std::{
 
 use ahp_types::state::ModelSelection;
 use async_trait::async_trait;
+use futures_util::future::join_all;
 use sepulkit_changes::{git::Git, others::Others};
 use sepulkit_contain::be_silent_if_ending;
 use sepulkit_core::{
     agent::{Limits, ModelChoice, Setup, Trust},
     id::{GrantId, SessionId},
-    model::{ModelErrorKind, ModelProvider},
+    model::{ModelErrorKind, ModelInfo, ModelProvider},
     tool::{Instructions, Tool, ToolSpec},
 };
 use sepulkit_extensions::Ext;
@@ -31,7 +32,7 @@ use sepulkit_store::Store;
 use sepulkit_tools::Ongoing;
 use tokio::{
     runtime::Handle,
-    sync::{Notify, Semaphore, watch},
+    sync::{Semaphore, watch},
     task::JoinHandle,
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -58,14 +59,18 @@ use crate::{
     settings::{Memory, Remembered, Settings},
     shared::{About, Root},
     sign_in::{Account, SignedIn, User},
+    sources::{Nobody, Source, Sources},
     updates::Updates,
     web::{MOST_PAGES, Search},
 };
 
-/// How often the host asks which models there are.
+/// How often the host asks each source which models there are.
 const MODELS_EVERY: Duration = Duration::from_secs(3600);
 const FIRST_RETRY: Duration = Duration::from_secs(5);
 const LONGEST_RETRY: Duration = Duration::from_secs(300);
+
+/// Why there are no models of Copilot.
+const SIGN_IN_FIRST: &str = "Sign in to get them.";
 
 /// The first time, much more may have to be downloaded than the list.
 const LONGEST_FIRST_LIST: Duration = Duration::from_secs(180);
@@ -90,7 +95,7 @@ pub struct Host {
     pub root: Root,
     pub about: About,
     pub notices: Notices,
-    pub models: Arc<dyn ModelProvider>,
+    pub sources: Sources,
     pub search: Arc<dyn Search>,
     /// For those that read a page.
     pub pages: Semaphore,
@@ -134,20 +139,6 @@ pub struct Host {
     signing_in: Mutex<Option<SigningIn>>,
     /// How often somebody has signed in or out. Only changed together with what `about` says.
     sign_ins: AtomicU64,
-    ask_for_models: Notify,
-    models_wanted: Mutex<ModelsWanted>,
-}
-
-/// For those who wait until there's a list of models.
-#[derive(Default)]
-struct ModelsWanted {
-    /// How often somebody has wanted one.
-    asked: u64,
-    /// How many of them have an answer. A list or a failure only counts for those who had asked
-    /// before the host did, because a moment later everything can be different.
-    answered: u64,
-    /// Why there are no models, as of the last answer.
-    problem: String,
 }
 
 /// What a host has found in its folder.
@@ -177,6 +168,8 @@ impl Host {
             handover,
         } = found;
         let sessions = store.list()?.len();
+        let sources = Sources::new(parts.models, parts.sources);
+        remembered.set_sources(sources.ids());
         let memory = remembered.get();
         let imports = Imports::new(&store, folder, parts.copilot.as_deref(), &memory.models);
         let identity = Identity {
@@ -202,15 +195,16 @@ impl Host {
         let allows_all = allows_all.is_some_and(|said| devices.check(said.by).is_ok());
         Ok(Self {
             root: Root::new(
-                models::agent(&memory.models, memory.long_context()),
+                models::agent(memory.all_models(), memory.long_context()),
                 sessions,
             ),
             about: About::new(HostState {
                 identity: identity.clone(),
                 sign_in: SignIn::Unknown,
+                sources: sources.show(),
                 trusted_folders: show_folders(&memory.trusted_folders),
                 model: memory.next_model().as_ref().map(models::selection),
-                preparing: preparing(&memory, parts.first_use),
+                preparing: preparing(&sources, &memory, parts.first_use),
                 importing: None,
                 running: handover.about(),
                 change: None,
@@ -234,7 +228,7 @@ impl Host {
             once: Arc::default(),
             finder: Finder::default(),
             said: Said::default(),
-            models: parts.models,
+            sources,
             search: parts.search,
             pages: Semaphore::new(MOST_PAGES),
             questions: Semaphore::new(MOST_QUESTIONS),
@@ -261,8 +255,6 @@ impl Host {
             protect: Mutex::new(parts.protect),
             signing_in: Mutex::default(),
             sign_ins: AtomicU64::new(0),
-            ask_for_models: Notify::new(),
-            models_wanted: Mutex::default(),
         })
     }
 
@@ -389,7 +381,7 @@ impl Host {
     /// The model for a new session. If nobody knows any, for example right after the first start,
     /// this blocks until there's a list.
     pub fn default_model(&self) -> Result<ModelChoice, Fault> {
-        self.wait_for_models(|memory| memory.next_model())
+        self.wait_for_models(self.sources.all(), |memory| memory.next_model())
     }
 
     /// The one that somebody has chosen. This also blocks until there's a list, because without one, nobody can say
@@ -399,35 +391,42 @@ impl Host {
         selection: &ModelSelection,
         long_context: Option<bool>,
     ) -> Result<ModelChoice, Fault> {
-        let memory =
-            self.wait_for_models(|memory| (!memory.models.is_empty()).then_some(memory))?;
+        let source = self.sources.of(&selection.id);
+        let memory = self.wait_for_models([source], |memory| {
+            memory.knows_source_of(&selection.id).then_some(memory)
+        })?;
         let long_context = long_context.or(memory.long_context());
-        models::choose(selection, &memory.models, long_context)
+        let known = memory.models_of(source.id.as_deref());
+        models::choose(selection, known, long_context)
     }
 
-    /// Returns what this finds in there, if need be once the list of models has come.
-    fn wait_for_models<T>(&self, find: impl Fn(Memory) -> Option<T>) -> Result<T, Fault> {
+    /// Returns what this finds in there, if need be once one of these sources has said what it has.
+    fn wait_for_models<'a, T>(
+        &self,
+        sources: impl IntoIterator<Item = &'a Arc<Source>>,
+        find: impl Fn(Memory) -> Option<T>,
+    ) -> Result<T, Fault> {
         if let Some(found) = find(self.remembered.get()) {
             return Ok(found);
         }
         let start = Instant::now();
-        let turn = {
-            let mut wanted = self.models_wanted();
-            wanted.asked += 1;
-            wanted.asked
+        let sources = sources.into_iter().map(|source| (source, source.want()));
+        let sources: Vec<_> = sources.collect();
+        let answer = |(source, turn): &(&Arc<Source>, u64)| {
+            let problem = source.answer(*turn)?;
+            Some(match sources.len() {
+                1 => problem,
+                _ => format!("{}: {problem}", source.name),
+            })
         };
-        self.ask_for_models.notify_one();
         loop {
             // In this order, because the list is saved before anyone learns that it's there.
-            let problem = {
-                let wanted = self.models_wanted();
-                (wanted.answered >= turn).then(|| wanted.problem.clone())
-            };
+            let problems: Option<Vec<String>> = sources.iter().map(answer).collect();
             if let Some(found) = find(self.remembered.get()) {
                 return Ok(found);
             }
-            let problem = match problem {
-                Some(problem) => problem,
+            let problem = match problems {
+                Some(problems) => problems.join(" "),
                 None if start.elapsed() > LONGEST_FIRST_LIST => {
                     "Sepulkit is still getting them, so try again in a moment.".into()
                 }
@@ -442,14 +441,27 @@ impl Host {
         }
     }
 
-    /// What's known about the models may not be true any more.
-    pub fn look_for_models(&self) {
-        self.ask_for_models.notify_one();
+    /// What's known about this one may not be true any more.
+    pub fn look_at_model(&self, id: &str) {
+        self.sources.of(id).ask.notify_one();
     }
 
-    fn models_wanted(&self) -> MutexGuard<'_, ModelsWanted> {
-        let wanted = self.models_wanted.lock();
-        wanted.unwrap_or_else(PoisonError::into_inner)
+    /// Who answers for this model.
+    pub fn provider_of(&self, model: &str) -> Arc<dyn ModelProvider> {
+        let source = self.sources.of(model);
+        if self.remembered.get().has_lost_source_of(model) {
+            Arc::new(Nobody::instead_of(model))
+        } else if source.is_copilot() && !self.wants_copilot() {
+            Arc::new(Nobody::without_sign_in())
+        } else {
+            source.models.clone()
+        }
+    }
+
+    /// For Copilot, GitHub's own program has to be downloaded. So that only happens if somebody wants it.
+    pub fn wants_copilot(&self) -> bool {
+        let is_signed_in = matches!(self.about.get().sign_in, SignIn::SignedIn { .. });
+        is_signed_in || wants_copilot(&self.sources, &self.remembered.get())
     }
 
     /// The model for the next new session. Blocks if it's another one.
@@ -493,7 +505,7 @@ impl Host {
         });
         self.root.set_agent(&self.hub, || {
             let memory = self.remembered.get();
-            models::agent(&memory.models, memory.long_context())
+            models::agent(memory.all_models(), memory.long_context())
         });
     }
 
@@ -505,80 +517,133 @@ impl Host {
         });
     }
 
-    /// Keeps the list of models up to date. Runs as long as the host, whatever crashes in there.
+    /// Keeps the lists of models up to date. Runs as long as the host, whatever crashes in there.
     pub async fn follow_models(self: Arc<Self>) {
-        while let Err(crash) = tokio::spawn(self.clone().keep_models_current()).await
+        let sources = self.sources.all().cloned();
+        join_all(sources.map(|source| self.clone().follow(source))).await;
+    }
+
+    async fn follow(self: Arc<Self>, source: Arc<Source>) {
+        while let Err(crash) = tokio::spawn(self.clone().keep_current(source.clone())).await
             && crash.is_panic()
         {
-            self.about.set_preparing(&self.hub, None);
-            {
-                let mut wanted = self.models_wanted();
-                wanted.answered = wanted.asked;
-                wanted.problem = "Something crashed. Sepulkit's log says more.".into();
-            }
+            let problem = "Something crashed. Sepulkit's log says more.";
+            source.has_answered(source.is_asked(), Some(problem.into()));
+            self.show_sources();
             tokio::time::sleep(FIRST_RETRY).await;
         }
     }
 
-    async fn keep_models_current(self: Arc<Self>) {
+    async fn keep_current(self: Arc<Self>, source: Arc<Source>) {
         let mut retry = FIRST_RETRY;
         loop {
-            let asked = self.models_wanted().asked;
+            let asked = source.is_asked();
+            if source.is_copilot() && !self.wants_copilot() {
+                source.has_answered(asked, Some(SIGN_IN_FIRST.into()));
+                self.show_sources();
+                source.ask.notified().await;
+                continue;
+            }
             let sign_in = self.sign_in_number();
-            let preparing = preparing(&self.remembered.get(), self.first_use);
-            self.about.set_preparing(&self.hub, preparing);
-            let answer = self.models.models().await;
-            let (problem, pause) = match answer {
+            self.show_sources();
+            let (problem, pause) = match source.models.models().await {
                 Ok(models) => {
                     retry = FIRST_RETRY;
-                    let host = self.clone();
-                    let saved = tokio::task::spawn_blocking(move || {
-                        let change = |memory: &mut Memory| memory.models.clone_from(&models);
-                        let saved = host.remembered.change(change);
-                        let long_context = host.remembered.get().long_context();
-                        let agent = || models::agent(&models, long_context);
-                        host.root.set_agent(&host.hub, agent);
-                        host.imports.set_models(&models);
-                        saved?;
-                        host.show_memory();
-                        // One of them may have a model that doesn't exist any more.
-                        host.sessions.tell_all(|| Job::ModelsChanged);
-                        Ok::<(), std::io::Error>(())
-                    });
-                    if let Ok(Err(error)) = saved.await {
-                        tracing::warn!(%error, "couldn't remember the models");
-                    }
-                    self.is_signed_in_after_all().await;
-                    (String::new(), MODELS_EVERY)
+                    self.remember_models(&source, models).await;
+                    (None, MODELS_EVERY)
                 }
                 Err(error) => {
                     be_silent_if_ending();
-                    tracing::warn!(%error, "couldn't get the list of models");
-                    if error.kind == ModelErrorKind::SignInNeeded {
-                        if self.about.get().sign_in != SignIn::Unknown {
-                            self.sign_in_has_ended(sign_in, &error.message);
+                    tracing::warn!(from = source.name, %error, "couldn't get the list of models");
+                    match error.kind {
+                        ModelErrorKind::SignInNeeded => {
+                            if self.forgets_copilot().await {
+                                continue;
+                            }
+                            if self.about.get().sign_in != SignIn::Unknown {
+                                self.sign_in_has_ended(sign_in, &error.message);
+                            }
+                            (Some(SIGN_IN_FIRST.into()), MODELS_EVERY)
                         }
-                        ("Sign in to get them.".into(), MODELS_EVERY)
-                    } else {
-                        let pause = retry;
-                        retry = (retry * 2).min(LONGEST_RETRY);
-                        (error.message, pause)
+                        // That's up to the user, too.
+                        ModelErrorKind::NotAllowed if !source.is_copilot() => {
+                            (Some(error.message), MODELS_EVERY)
+                        }
+                        _ => {
+                            let pause = retry;
+                            retry = (retry * 2).min(LONGEST_RETRY);
+                            (Some(error.message), pause)
+                        }
                     }
                 }
             };
-            self.about.set_preparing(&self.hub, None);
-            {
-                let mut wanted = self.models_wanted();
-                wanted.answered = asked;
-                wanted.problem = problem;
+            if source.is_copilot() && problem.is_none() {
+                self.is_signed_in_after_all().await;
             }
-            // Only now, because both need GitHub's runtime, and the models are more urgent.
-            self.find_account().await;
+            source.has_answered(asked, problem);
+            self.show_sources();
+            if source.is_copilot() {
+                // Only now, because both need GitHub's runtime, and the models are more urgent.
+                self.find_account().await;
+            }
             tokio::select! {
                 () = tokio::time::sleep(pause) => {}
-                () = self.ask_for_models.notified() => {}
+                () = source.ask.notified() => {}
             }
         }
+    }
+
+    /// Tells clients how it goes with the lists.
+    fn show_sources(&self) {
+        self.about.change(&self.hub, |state| {
+            state.preparing = preparing(&self.sources, &self.remembered.get(), self.first_use);
+            state.sources = self.sources.show();
+        });
+    }
+
+    async fn remember_models(self: &Arc<Self>, source: &Arc<Source>, models: Vec<ModelInfo>) {
+        let (host, source) = (self.clone(), source.clone());
+        let saved = tokio::task::spawn_blocking(move || {
+            let change = |memory: &mut Memory| {
+                memory.set_models(source.id.as_deref(), models.clone());
+            };
+            let saved = host.remembered.change(change);
+            // Clients get them, even if they couldn't be saved.
+            host.root.set_agent(&host.hub, || {
+                let mut memory = host.remembered.get();
+                change(&mut memory);
+                models::agent(memory.all_models(), memory.long_context())
+            });
+            if source.is_copilot() {
+                host.imports.set_models(&models);
+            }
+            saved?;
+            host.show_memory();
+            // One of them may have a model that doesn't exist any more.
+            host.sessions.tell_all(|| Job::ModelsChanged);
+            Ok::<(), std::io::Error>(())
+        });
+        if let Ok(Err(error)) = saved.await {
+            tracing::warn!(%error, "couldn't remember the models");
+        }
+    }
+
+    /// GitHub only answers after a sign-in. If the user has signed out, maybe before there was any other source,
+    /// Copilot's models are only left in the list from that time. So they go.
+    async fn forgets_copilot(self: &Arc<Self>) -> bool {
+        let is_wanted = !self.sources.has_others() || self.remembered.get().wants_copilot;
+        if is_wanted || !matches!(self.account.find().await, Ok(None)) {
+            return false;
+        }
+        let copilot = self.sources.copilot();
+        self.remember_models(copilot, Vec::new()).await;
+        // Whatever was wrong with the last sign-in doesn't matter any more.
+        self.about.change(&self.hub, |state| {
+            if let SignIn::SignedOut { problem } = &mut state.sign_in {
+                *problem = None;
+            }
+        });
+        !self.wants_copilot()
     }
 
     // Folders.
@@ -636,7 +701,7 @@ impl Host {
     // Signing in.
 
     /// Finds out who's signed in, unless that's known.
-    async fn find_account(&self) {
+    async fn find_account(self: &Arc<Self>) {
         let is_unknown = || self.about.get().sign_in == SignIn::Unknown;
         if is_unknown() {
             let sign_in = self.ask_who_is_signed_in().await;
@@ -647,9 +712,12 @@ impl Host {
         }
     }
 
-    async fn ask_who_is_signed_in(&self) -> SignIn {
+    async fn ask_who_is_signed_in(self: &Arc<Self>) -> SignIn {
         match self.account.find().await {
-            Ok(Some(who)) => signed_in(who),
+            Ok(Some(who)) => {
+                self.remember_copilot(true).await;
+                signed_in(who)
+            }
             Ok(None) => SignIn::SignedOut { problem: None },
             Err(problem) => {
                 be_silent_if_ending();
@@ -692,7 +760,10 @@ impl Host {
                 plain_text: answer,
             };
             match host.account.sign_in(&mut client).await {
-                Ok(who) => host.set_new_sign_in(signed_in(who)),
+                Ok(who) => {
+                    host.remember_copilot(true).await;
+                    host.set_new_sign_in(signed_in(who));
+                }
                 Err(problem) => {
                     be_silent_if_ending();
                     let problem = Some(problem);
@@ -702,7 +773,7 @@ impl Host {
                     host.show_who_is_signed_in().await;
                 }
             }
-            host.ask_for_models.notify_one();
+            host.sources.copilot().ask.notify_one();
         });
         *signing_in = Some(SigningIn {
             task,
@@ -712,7 +783,7 @@ impl Host {
         Ok(())
     }
 
-    pub async fn sign_out(&self) -> Result<(), Fault> {
+    pub async fn sign_out(self: &Arc<Self>) -> Result<(), Fault> {
         // This also ends an attempt to sign in. Until all of it is gone, it's in the way.
         let signing_in = self.signing_in().take();
         let had_begun = signing_in.as_ref().is_some_and(|it| !it.task.is_finished());
@@ -720,8 +791,17 @@ impl Host {
             signing_in.end().await;
         }
         let signed_out = self.account.sign_out().await;
+        if signed_out == Ok(true) {
+            self.remember_copilot(false).await;
+        }
         if signed_out == Ok(false) && !had_begun {
-            // Nothing has changed. Asking again could take long, see `Parts::first_use`.
+            // Nothing has changed. Asking again could take long, see `Parts::first_use`. But if the sign-in of
+            // another program has ended, they've just said that they don't need it any more.
+            let is_signed_in = matches!(self.about.get().sign_in, SignIn::SignedIn { .. });
+            if self.sources.has_others() && !is_signed_in {
+                self.remember_copilot(false).await;
+                self.look_who_is_signed_in().await;
+            }
             return Ok(());
         }
         // Also after a failure, because the attempt has ended.
@@ -746,9 +826,13 @@ impl Host {
         true
     }
 
-    /// After an attempt to sign in has ended, or somebody has signed out.
-    async fn look_who_is_signed_in(&self) {
-        let sign_in = self.ask_who_is_signed_in().await;
+    /// After an attempt to sign in has ended, or somebody has signed out. The sign-in of another program may
+    /// count again.
+    async fn look_who_is_signed_in(self: &Arc<Self>) {
+        let sign_in = match self.wants_copilot() {
+            true => self.ask_who_is_signed_in().await,
+            false => SignIn::SignedOut { problem: None },
+        };
         {
             let signing_in = self.signing_in();
             // Somebody may have started over in the meantime, and clients show that.
@@ -756,7 +840,19 @@ impl Host {
                 self.set_new_sign_in(sign_in);
             }
         }
-        self.ask_for_models.notify_one();
+        self.sources.copilot().ask.notify_one();
+    }
+
+    /// See [`Memory::wants_copilot`].
+    async fn remember_copilot(self: &Arc<Self>, is_wanted: bool) {
+        let host = self.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            let change = |memory: &mut Memory| memory.wants_copilot = is_wanted;
+            host.remembered.change(change)
+        });
+        if let Ok(Err(error)) = saved.await {
+            tracing::warn!(%error, "couldn't remember whether the user wants Copilot");
+        }
     }
 
     fn set_new_sign_in(&self, sign_in: SignIn) {
@@ -783,8 +879,8 @@ impl Host {
 
     /// The server doesn't accept the credentials of this sign-in any more.
     pub fn sign_in_has_ended(&self, number: u64, problem: &str) {
-        // Whoever signs in at the moment already knows.
-        if self.is_signing_in() {
+        // Whoever signs in at the moment already knows. And who has never wanted to has only met an old session.
+        if self.is_signing_in() || !self.wants_copilot() {
             return;
         }
         self.about.change(&self.hub, |state| {
@@ -797,7 +893,7 @@ impl Host {
     }
 
     /// The server has just accepted our credentials, wherever they come from.
-    async fn is_signed_in_after_all(&self) {
+    async fn is_signed_in_after_all(self: &Arc<Self>) {
         let is_wrong = matches!(self.about.get().sign_in, SignIn::SignedOut { .. });
         if is_wrong && !self.is_signing_in() {
             self.show_who_is_signed_in().await;
@@ -805,7 +901,10 @@ impl Host {
     }
 
     /// If somebody is.
-    async fn show_who_is_signed_in(&self) {
+    async fn show_who_is_signed_in(self: &Arc<Self>) {
+        if !self.wants_copilot() {
+            return;
+        }
         let sign_in = self.ask_who_is_signed_in().await;
         if matches!(sign_in, SignIn::SignedIn { .. }) {
             self.about.set_sign_in(&self.hub, sign_in);
@@ -813,9 +912,20 @@ impl Host {
     }
 }
 
-/// What the user should know while the host doesn't know any models.
-fn preparing(memory: &Memory, first_use: &str) -> Option<String> {
-    memory.models.is_empty().then(|| first_use.to_owned())
+/// What the user should know while the host doesn't know any models, and finds out which there are.
+fn preparing(sources: &Sources, memory: &Memory, first_use: &str) -> Option<String> {
+    if memory.all_models().next().is_some() {
+        return None;
+    }
+    let mut asked = sources.all().filter(|source| source.is_on_its_way());
+    asked.find_map(|source| match source.is_copilot() {
+        true => wants_copilot(sources, memory).then(|| first_use.to_owned()),
+        false => Some(format!("Getting the models from {}.", source.name)),
+    })
+}
+
+fn wants_copilot(sources: &Sources, memory: &Memory) -> bool {
+    !sources.has_others() || memory.wants_copilot || !memory.models.is_empty()
 }
 
 pub fn not_saved(error: std::io::Error) -> Fault {

@@ -18,8 +18,8 @@ use sepulkit_core::{
     blob::BlobId,
     id::{ExecutionId, PromptId, RequestId, SessionId},
     message::{
-        AssistantMessage, AssistantPart, Author, Cost, CostUnit, NativeReply, Part, Picture,
-        StopReason, ToolCall, Usage, UserMessage,
+        AssistantMessage, AssistantPart, Author, Cost, NativeReply, Part, Picture, StopReason,
+        ToolCall, Usage, UserMessage,
     },
     model::{ModelError, ModelErrorKind, ReplyEvent},
     time::Timestamp,
@@ -610,9 +610,8 @@ impl Conversation {
             input: 100 + self.dice.roll() % 1_000,
             output: self.dice.roll() % 1_000,
             cost: stop.is_made_way().then_some(Cost {
-                nanos: 7,
-                unit: CostUnit::CopilotAiCredit,
                 is_estimate: true,
+                ..Cost::credits(7)
             }),
             ..Usage::default()
         };

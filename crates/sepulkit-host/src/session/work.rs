@@ -68,7 +68,7 @@ pub fn ask(
     cancel: CancellationToken,
     reports: Inbox,
 ) -> Asking {
-    let models = host.models.clone();
+    let models = host.provider_of(&question.model);
     let mut pictures = Pictures::new(folder, host.store.blobs());
     let way = MakeWay::default();
     let wanted = way.clone();
@@ -165,7 +165,7 @@ pub fn refresh(
     left: Duration,
     reports: Inbox,
 ) -> Asking {
-    let models = host.models.clone();
+    let models = host.provider_of(&question.model);
     let task = host.work.spawn(async move {
         let asked = async {
             let mut reply = models.reply(question, MakeWay::default()).await?;

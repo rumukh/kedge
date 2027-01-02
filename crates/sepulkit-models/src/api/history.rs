@@ -13,17 +13,17 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 use super::{
-    Api, Input,
+    Input,
     effort::{Change, Efforts, is_reply},
 };
 
 /// An entry of the history as one API gets to see it.
 pub(super) enum Entry<'a> {
     User(Vec<Piece<'a>>),
-    /// A reply that came over the same API. It goes back exactly as it came.
+    /// A reply with the same [mark](crate::Model::mark). It goes back exactly as it came.
     Original(&'a RawValue),
-    /// A reply that came over another API, or whose original is gone. Its thinking is left out,
-    /// because only the original can carry it.
+    /// A reply with another one, or whose original is gone. Its thinking is left out, because only the
+    /// original can carry it.
     Rebuilt {
         text: String,
         calls: Vec<Call<'a>>,
@@ -62,6 +62,7 @@ pub(super) enum Piece<'a> {
 /// between two results go behind them, and a result that's missing is replaced by a note.
 pub(super) fn entries<'a>(input: &Input<'a>, efforts: &Efforts<'a>) -> Vec<Entry<'a>> {
     let (history, files) = (&input.request.history, input.files);
+    let mark = input.model.mark();
     let mut entries = Vec::with_capacity(history.len());
     let mut open = Open::default();
     let mut changes = efforts.changes.iter().copied().peekable();
@@ -86,9 +87,7 @@ pub(super) fn entries<'a>(input: &Input<'a>, efforts: &Efforts<'a>) -> Vec<Entry
                     entries.append(&mut open.waiting);
                 }
             }
-            Message::Assistant(reply) => {
-                entries.extend(open.reply(reply, input.model.endpoint.api));
-            }
+            Message::Assistant(reply) => entries.extend(open.reply(reply, &mark)),
             Message::ToolResult(result) => open.result(result, files, &mut entries),
         }
     }
@@ -107,11 +106,8 @@ struct Open<'a> {
 }
 
 impl<'a> Open<'a> {
-    fn reply(&mut self, reply: &'a AssistantMessage, api: Api) -> Option<Entry<'a>> {
-        let original = reply
-            .native
-            .as_ref()
-            .filter(|native| native.api == api.name());
+    fn reply(&mut self, reply: &'a AssistantMessage, mark: &str) -> Option<Entry<'a>> {
+        let original = reply.native.as_ref().filter(|native| native.api == mark);
         let mut texts = Vec::new();
         let mut calls = Vec::new();
         for part in &reply.parts {

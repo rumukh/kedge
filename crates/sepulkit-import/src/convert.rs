@@ -41,8 +41,8 @@ use sepulkit_core::{
     blob::BlobId,
     id::{ExecutionId, PromptId, RequestId, SessionId},
     message::{
-        self, AssistantMessage, AssistantPart, Author, Cost, CostUnit, InText, Part, Picture,
-        StopReason, ToolCall, UserMessage,
+        self, AssistantMessage, AssistantPart, Author, Cost, InText, Part, Picture, StopReason,
+        ToolCall, UserMessage,
     },
     time::Timestamp,
 };
@@ -1459,11 +1459,7 @@ fn usage(used: &event::Usage) -> message::Usage {
         cache_read: used.cache_read_tokens.0,
         cache_write: used.cache_write_tokens.0,
         output: used.output_tokens.0,
-        cost: cost.map(|nanos| Cost {
-            nanos: nanos.0,
-            unit: CostUnit::CopilotAiCredit,
-            is_estimate: false,
-        }),
+        cost: cost.map(|nanos| Cost::credits(nanos.0)),
     }
 }
 
