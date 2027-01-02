@@ -596,6 +596,8 @@ pub(super) struct Watched {
     folder: Option<PathBuf>,
     /// Whether it stays until somebody stops it.
     pub is_server: bool,
+    /// If it's locked in: what its agent has to know if it fails. The next host doesn't know that any more.
+    pub about_lock: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -644,6 +646,7 @@ impl Watched {
             place: None,
             folder,
             is_server: false,
+            about_lock: None,
         })
     }
 

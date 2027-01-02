@@ -66,7 +66,7 @@ impl Pane {
     pub(super) fn ask_for_trust(&mut self, cx: &App) {
         if self.trust.is_none() {
             let mut notes = self.all_notes(cx).into_iter();
-            self.trust = notes.find(|note| matches!(note, Note::Untrusted(_)));
+            self.trust = notes.find(|note| matches!(note, Note::Untrusted { .. }));
         }
     }
 
@@ -94,7 +94,7 @@ impl Pane {
         let theme = cx.theme();
         let (icon, color) = match &note {
             Note::Coming(_) => (Icon::Clock, cx.quiet()),
-            Note::Untrusted(_) => (Icon::Shield, theme.warning),
+            Note::Untrusted { .. } => (Icon::Shield, theme.warning),
             Note::Incomplete(_) | Note::Instructions(_) => (Icon::Warning, cx.quiet()),
             Note::NoModel(_) | Note::NoFolder(_) => (Icon::Warning, theme.warning),
             Note::Old(_) | Note::NotImported(_) | Note::Failed(_) => (Icon::Warning, theme.danger),
@@ -108,7 +108,20 @@ impl Pane {
                 note.text_without_questions(host.place(), host.allows_all()),
                 "Don't trust it",
             ),
-            false => (note.text(host.place()), "Ask me every time"),
+            false => {
+                let is_locked = matches!(
+                    note,
+                    Note::Untrusted {
+                        is_locked: true,
+                        ..
+                    }
+                );
+                let no = match is_locked {
+                    true => "Don't trust it",
+                    false => "Ask me every time",
+                };
+                (note.text(host.place()), no)
+            }
         };
         let buttons = match &note {
             Note::Old(_) | Note::NotImported(_) => vec![
@@ -123,7 +136,7 @@ impl Pane {
                 button("folder", "Choose a folder")
                     .on_click(cx.listener(|this, _, window, cx| this.choose_folder(window, cx))),
             ],
-            Note::Untrusted(_) => {
+            Note::Untrusted { .. } => {
                 let hidden = note.clone();
                 vec![
                     button("trust-it", "Trust this folder")

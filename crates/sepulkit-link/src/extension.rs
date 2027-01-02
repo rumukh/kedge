@@ -748,6 +748,10 @@ pub struct HostState {
     /// the host is from before that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allows_all: Option<bool>,
+    /// Whether commands are mostly locked in where the user doesn't trust the folder. Each session says itself whether
+    /// that's so [there](SessionExtra::locked).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locks_strangers: bool,
     /// How the last change has ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_change: Option<ChangeEnd>,
@@ -972,6 +976,10 @@ pub struct SessionExtra {
     /// Missing in lists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted: Option<bool>,
+    /// Whether its commands are locked in, because the user doesn't trust the folder. If not, each of them asks there. If
+    /// everything is allowed, it's how it would be otherwise. Never set in lists.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
     /// The model of the next question. Missing in lists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelSelection>,
@@ -1833,6 +1841,7 @@ mod tests {
             choices: None,
             allows_all: Some(true),
             last_change: None,
+            locks_strangers: false,
         };
 
         let sent = serde_json::to_string(&state.changed()).unwrap();

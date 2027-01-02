@@ -7,6 +7,7 @@ struct Computer {
     _folder: tempfile::TempDir,
     root: PathBuf,
     usual: Variables,
+    trusts_the_repository: bool,
 }
 
 const PROJECT: &str = r"home\src\app";
@@ -87,6 +88,7 @@ impl Computer {
             _folder: folder,
             root,
             usual: usual.into_iter().collect(),
+            trusts_the_repository: false,
         }
     }
 
@@ -103,7 +105,8 @@ impl Computer {
     }
 
     fn stranger(&self, project: &Path) -> Result<Stranger, NoLock> {
-        let mut stranger = Stranger::new(project, &self.own(), &[], &self.usual)?;
+        let (is_from_trusted, own) = (self.trusts_the_repository, self.own());
+        let mut stranger = Stranger::new(project, is_from_trusted, &own, &[], &self.usual)?;
         stranger.add_shell(&self.at(r"all\PowerShell\pwsh.exe"));
         Ok(stranger)
     }
@@ -212,7 +215,7 @@ fn not_every_folder_can_have_a_lock() {
 /// Whoever packs a project can write into its `.git` whatever they like.
 #[test]
 fn a_worktree_only_gets_a_repository_that_knows_it() {
-    let computer = Computer::new();
+    let mut computer = Computer::new();
     let write = |name: &str, text: String| {
         let file = computer.at(name);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -226,28 +229,47 @@ fn a_worktree_only_gets_a_repository_that_knows_it() {
         r"home\src\other\.git\worktrees\app\commondir",
         "../..\n".into(),
     );
-    let change = || {
-        computer
-            .stranger(&computer.at(PROJECT))
-            .unwrap()
-            .rights(false)
-            .change
+    let rights = |computer: &Computer| {
+        let stranger = computer.stranger(&computer.at(PROJECT)).unwrap();
+        let rights = stranger.rights(false);
+        (rights.change, rights.read.contains(&git))
     };
-    let alone = [computer.at(PROJECT), computer.own()];
+    let alone = vec![computer.at(PROJECT), computer.own()];
     for other in ["elsewhere", r"home\src\other"] {
         let place = computer.at(other).join(".git");
         write(
             r"home\src\other\.git\worktrees\app\gitdir",
             format!("{}\n", place.display()),
         );
-        assert_eq!(change(), alone, "{other}");
+        assert_eq!(rights(&computer), (alone.clone(), false), "{other}");
     }
     let place = computer.at(PROJECT).join(".git");
     write(
         r"home\src\other\.git\worktrees\app\gitdir",
         format!("{}\n", place.display()),
     );
-    assert_eq!(change(), [&alone[..], &[git]].concat());
+    // All worktrees share the rest, so that can only be read.
+    assert_eq!(rights(&computer), ([&alone[..], &[own]].concat(), true));
+    computer.trusts_the_repository = true;
+    assert_eq!(rights(&computer), (alone, false));
+}
+
+/// Where programs of strangers can make links.
+#[test]
+fn nothing_is_written_through_a_link() {
+    let computer = Computer::new();
+    let project = computer.at(PROJECT);
+    computer.stranger(&project).unwrap();
+    let (own, other) = (computer.own(), computer.at("work"));
+    fs::remove_dir_all(own.join("home")).unwrap();
+    crate::testing::link_folder(&other, &own.join("home"));
+    assert!(computer.stranger(&project).is_err());
+    assert!(!other.join("AppData").exists());
+    // And this one isn't made again.
+    fs::remove_dir(own.join("home")).unwrap();
+    fs::remove_file(own.join("modules")).unwrap();
+    computer.stranger(&project).unwrap();
+    assert!(!own.join("modules").exists());
 }
 
 #[test]
@@ -259,7 +281,7 @@ fn caches_go_when_nobody_needs_them() {
     for (name, days) in [("new", 1), ("old", 15), ("used", 15)] {
         let own = all.join(name);
         fs::create_dir_all(own.join("cargo")).unwrap();
-        let mark = File::create(own.join(MARK)).unwrap();
+        let mark = File::create(mark_of(&own)).unwrap();
         mark.set_modified(now - day * days).unwrap();
     }
     fs::create_dir(all.join("half")).unwrap();
@@ -270,7 +292,7 @@ fn caches_go_when_nobody_needs_them() {
         names
     };
     clean(all, now, |it| it.ends_with("used"));
-    assert_eq!(left(), ["half", "new", "used"]);
+    assert_eq!(left(), ["half", "new", "new.txt", "used", "used.txt"]);
     clean(all, now + day * 15, |_| false);
     assert_eq!(left(), [""; 0]);
 }

@@ -543,11 +543,14 @@ pub enum Command {
     SignOut,
     /// Let agents work in a folder and below it without asking, except for commands that can't be
     /// undone.
+    ///
+    /// In all other folders, Windows 11 locks their commands in. They can change the folder and nothing
+    /// else, and the agent asks you if one needs the internet or more. Elsewhere, every command asks.
     Trust {
         /// The current folder if you leave it out. On another device, you have to say it.
         folder: Option<PathBuf>,
     },
-    /// Take that back.
+    /// Take that back, and also that commands may use the internet in a folder that you don't trust.
     Untrust {
         /// The current folder if you leave it out. On another device, you have to say it.
         folder: Option<PathBuf>,
@@ -558,7 +561,8 @@ pub enum Command {
     /// no change to a file and no privilege of an extension. A question that's open is answered with yes.
     /// What the agent starts itself gets the same. It counts until you switch it off, also after a restart.
     ///
-    /// Whether an agent follows the instructions in a folder still depends on `sepulkit trust`.
+    /// Whether an agent follows the instructions in a folder still depends on `sepulkit trust`, and so does
+    /// whether its commands are locked in.
     #[command(visible_alias = "yolo")]
     AllowAll {
         /// `on` or `off`. For a session, there's also `reset`: then it's like all others again. If it's from

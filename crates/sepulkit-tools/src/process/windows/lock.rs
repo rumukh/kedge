@@ -18,6 +18,7 @@ use std::{
     ffi::{CStr, OsStr, c_void},
     io,
     mem::{size_of, transmute},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Component, Path, PathBuf, Prefix},
     ptr::null_mut,
@@ -27,6 +28,7 @@ use std::{
     },
 };
 
+use if_addrs::IfAddr;
 use windows_sys::Win32::{
     Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE},
     Security::{GetTokenInformation, TOKEN_QUERY, TokenAppContainerNumber},
@@ -82,6 +84,20 @@ const NO_WINDOWS: u32 = JOB_OBJECT_UILIMIT_DESKTOP
     | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
     | JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
 
+/// The addresses of computers nearby, and how many bits of them count. If a network is "public" for Windows, and most at
+/// home are, the router and everybody else in there would count as internet.
+const NEARBY: [(&str, u8); 9] = [
+    ("10.0.0.0", 8),
+    ("100.64.0.0", 10),
+    ("169.254.0.0", 16),
+    ("172.16.0.0", 12),
+    ("192.168.0.0", 16),
+    ("224.0.0.0", 4),
+    ("fc00::", 7),
+    ("fe80::", 10),
+    ("ff00::", 8),
+];
+
 /// Programs that are started with it only get what its [`Rights`] say. Any number of them can be in there, one after
 /// another or at once.
 #[derive(Clone)]
@@ -93,6 +109,8 @@ struct Container {
     desktop: &'static [u16],
     /// See [`open_drives`]. They're closed in there.
     drives: Vec<PathBuf>,
+    /// The same for [`networks`], if the internet is open.
+    networks: Option<Vec<(String, u8)>>,
 }
 
 // SAFETY: To us, it's only a number, and every thread may use it.
@@ -157,7 +175,9 @@ impl Lock {
         let drives = open_drives();
         let mut rights = rights.clone();
         rights.deny.extend(drives.iter().cloned());
-        let description = describe(&rights).map_err(NoLock::Refused)?;
+        let networks = rights.internet.then(networks).transpose();
+        let networks = networks.map_err(NoLock::Refused)?;
+        let description = describe(&rights, networks.as_deref()).map_err(NoLock::Refused)?;
         let Functions { create, close } = Functions::get().ok_or(NoLock::Unknown)?;
         let desktop = desktop::name().map_err(NoLock::Refused)?;
         count(&MADE)?;
@@ -179,13 +199,23 @@ impl Lock {
             close,
             desktop,
             drives,
+            networks,
         })))
     }
 
     /// Whether it still keeps to its [`Rights`]. If somebody has plugged in a USB stick since then, it may be open in there,
-    /// and nobody can change that any more. So whatever starts after that needs another lock.
+    /// and nobody can change that any more. So whatever starts after that needs another lock. The same goes for a computer
+    /// that somebody has taken to another network.
     pub fn holds(&self) -> bool {
-        open_drives().iter().all(|it| self.0.drives.contains(it))
+        let Container {
+            drives, networks, ..
+        } = &*self.0;
+        let knows_all = |known: &Vec<_>| {
+            let now = self::networks();
+            now.is_ok_and(|now| now.iter().all(|it| known.contains(it)))
+        };
+        open_drives().iter().all(|it| drives.contains(it))
+            && networks.as_ref().is_none_or(knows_all)
     }
 
     /// The name of the desktop for its programs.
@@ -292,14 +322,25 @@ fn problem(result: i32) -> io::Error {
 
 /// The names are from `ProcessSecurityEnvironment.fbs`, see above. Only additions are allowed there, so the places
 /// stay the same.
-fn describe(rights: &Rights) -> io::Result<Vec<u8>> {
+fn describe(rights: &Rights, networks: Option<&[(String, u8)]>) -> io::Result<Vec<u8>> {
     let mut capabilities = vec!["registryRead"];
     if rights.internet {
         capabilities.push("internetClient");
     }
+    let nearby = NEARBY.map(|(address, bits)| (address.to_owned(), bits));
+    let networks = networks.unwrap_or_default().iter().cloned();
+    let nearby = nearby.into_iter().chain(networks).map(|(address, bits)| {
+        let subnet = vec![Some(Value::Text(address)), Some(Value::Byte(bits))];
+        Value::Table(vec![Some(Value::Table(subnet))])
+    });
+    let to_nearby = Value::Table(vec![Some(Value::List(nearby.collect()))]);
     let egress: Fields = vec![
         // default_action
         Some(Value::Byte(u8::from(rights.internet))),
+        // allow
+        None,
+        // deny: that's what counts if both fit
+        Some(Value::List(vec![to_nearby])),
     ];
     let network_policy: Fields = vec![
         // proxy
@@ -328,6 +369,39 @@ fn describe(rights: &Rights) -> io::Result<Vec<u8>> {
     Ok(flat::write(*b"PSEC", &fields))
 }
 
+/// The networks that this computer is in, as in [`NEARBY`] and without those. With IPv6, everybody at home has an address
+/// in the internet, too.
+fn networks() -> io::Result<Vec<(String, u8)>> {
+    let is_nearby = |ip| {
+        let mut nearby = NEARBY.iter();
+        nearby.any(|(start, bits)| start_of(ip, *bits) == *start)
+    };
+    let all = if_addrs::get_if_addrs()?.into_iter().filter_map(|it| {
+        let (bits, most) = match &it.addr {
+            IfAddr::V4(it) => (it.prefixlen, 32),
+            IfAddr::V6(it) => (it.prefixlen, 128),
+        };
+        // With all bits, it's only this computer. And with a few, it's no network but the way to all others.
+        let counts = (8..most).contains(&bits) && !it.is_loopback() && !is_nearby(it.ip());
+        counts.then(|| (start_of(it.ip(), bits), bits))
+    });
+    Ok(all.collect())
+}
+
+/// The first address of a network, from any one in it.
+fn start_of(ip: IpAddr, bits: u8) -> String {
+    let bits = u32::from(bits);
+    match ip {
+        IpAddr::V4(ip) => {
+            let others = u32::MAX.checked_shr(bits).unwrap_or(0);
+            Ipv4Addr::from_bits(ip.to_bits() & !others).to_string()
+        }
+        IpAddr::V6(ip) => {
+            let others = u128::MAX.checked_shr(bits).unwrap_or(0);
+            Ipv6Addr::from_bits(ip.to_bits() & !others).to_string()
+        }
+    }
+}
 /// Drives that don't know any permissions, such as most USB sticks. Everybody in a container could use everything on
 /// them, so they're closed, except for what somebody has a right to.
 fn open_drives() -> Vec<PathBuf> {
@@ -361,9 +435,13 @@ fn has_permissions(top: &str) -> Option<bool> {
     };
     (is_there != 0).then_some(flags & PERSISTENT_ACLS != 0)
 }
+
 fn folders(all: &[PathBuf]) -> io::Result<Option<Value>> {
-    let all: Vec<_> = all.iter().map(|it| plain(it)).collect::<io::Result<_>>()?;
-    Ok((!all.is_empty()).then_some(Value::Texts(all)))
+    let all: Vec<_> = all
+        .iter()
+        .map(|it| plain(it).map(Value::Text))
+        .collect::<io::Result<_>>()?;
+    Ok((!all.is_empty()).then_some(Value::List(all)))
 }
 
 /// A whole path on a drive, in its usual form. Windows would take any other one for another place, or not count it.

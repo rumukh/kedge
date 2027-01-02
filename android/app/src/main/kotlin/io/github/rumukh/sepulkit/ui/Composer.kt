@@ -44,7 +44,6 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.rumukh.sepulkit.About
-import io.github.rumukh.sepulkit.AllowsAll
 import io.github.rumukh.sepulkit.Attaching
 import io.github.rumukh.sepulkit.Conversation
 import io.github.rumukh.sepulkit.Note
@@ -122,9 +121,7 @@ fun NoteView(
                     Way.Trust -> {
                         // From then on, the agent runs commands without asking.
                         TextButton({ gate.pass { conversation.trust(true) } }) { Text("Trust this folder") }
-                        val asks = conversation.about?.allowsAll == AllowsAll.No
-                        val no = if (asks) "Ask me every time" else "Don't trust it"
-                        TextButton({ conversation.trust(false) }) { Text(no) }
+                        TextButton({ conversation.trust(false) }) { Text("Don't trust it") }
                     }
                     Way.Model -> TextButton(chooseModel) { Text("Choose a model") }
                     Way.Folder -> TextButton(chooseFolder) { Text("Choose a folder") }

@@ -163,6 +163,8 @@ pub struct Situation<'a> {
     pub is_trusted: &'a dyn Fn(&Path) -> bool,
     /// Those about which they've said that.
     pub trusted_folders: &'a [PathBuf],
+    /// Whether commands are locked in, because they don't trust the session's folder.
+    pub is_locked: bool,
     /// What runs the agent's commands, such as `PowerShell 7`.
     pub shell: &'a str,
     /// Today, such as `2026-12-26`. Without the time, because then every text would be different.
@@ -193,6 +195,8 @@ pub struct SystemPrompt {
     pub skills: Vec<Skill>,
     /// What isn't in the text, although one might expect it.
     pub left_out: Vec<LeftOut>,
+    /// See [`Situation::is_locked`].
+    pub is_locked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,6 +275,7 @@ impl SystemPrompt {
             instructions: instructions.into_iter().map(|it| it.path).collect(),
             skills,
             left_out,
+            is_locked: situation.is_locked,
         }
     }
 }

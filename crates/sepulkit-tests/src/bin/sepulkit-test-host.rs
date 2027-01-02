@@ -11,17 +11,17 @@ use std::{
 use sepulkit_core::agent::Limits;
 use sepulkit_host::{Parts, Programs, Source};
 use sepulkit_instructions::UserFolders;
-use sepulkit_link::place::Place;
+use sepulkit_link::place::{POWERSHELL, Place, STRANGERS};
 use sepulkit_supervisor::run::own_folder;
 use sepulkit_tests::{
-    COPILOT, FIRST_LOOK, FORGET, FakeAccount, FakeSearch, Flavour, KEEP_CONTENT, LINGER, OVERTIME,
-    PATIENCE, REAL_TOOLS, RETRIES, SHORT_LIMIT, SILENCE, allocated, hosts,
+    COPILOT, FIRST_LOOK, FORGET, FakeAccount, FakeSearch, Flavour, KEEP_CONTENT, LINGER, LOCKS,
+    OVERTIME, PATIENCE, REAL_TOOLS, RETRIES, SHORT_LIMIT, SILENCE, allocated, hosts,
     leaks::Leak,
     needs_a_folder,
     script::{OTHER, OTHER_SOURCE, ScriptedModel},
     tools,
 };
-use sepulkit_tools::{Tools, keep_limits_up_to};
+use sepulkit_tools::{ForStrangers, Tools, keep_limits_up_to};
 
 fn number(name: &str) -> Option<u32> {
     let number = std::env::var(name).ok()?;
@@ -117,7 +117,11 @@ fn main() -> ExitCode {
         let crash = place.folder.join("crash");
         let leak = Leak::from_env(&probe).map(Arc::new);
         models.leak.clone_from(&leak);
-        let real = Tools::with_programs(Vec::new(), &[], Some(place.saved()))?;
+        let strangers = std::env::var_os(LOCKS).map(|_| ForStrangers {
+            projects: place.folder.join(STRANGERS),
+            powershell: place.folder.join(POWERSHELL),
+        });
+        let real = Tools::with_programs(Vec::new(), &[], Some(place.saved()), strangers)?;
         let real = Arc::new(real);
         let ongoing = real.ongoing().clone();
         let shell = real.all().iter().find(|it| it.spec().name == "shell");
@@ -157,6 +161,7 @@ fn main() -> ExitCode {
             first_use: "Making up some models.",
             tools,
             ongoing,
+            locks: real.locks().clone(),
             shell: "none",
             // Not the ones of whoever runs the tests.
             user_folders: UserFolders {

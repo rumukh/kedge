@@ -11,6 +11,8 @@ use sepulkit_extensions::{Ext, Extensions};
 pub struct Tools {
     by_name: HashMap<String, Arc<dyn Tool>>,
     specs: Arc<[ToolSpec]>,
+    /// The same where commands are locked in, see [`Tool::spec_in_lock`].
+    specs_in_lock: Arc<[ToolSpec]>,
     /// See [`Tool::earlier`].
     earlier: Arc<[ToolSpec]>,
 }
@@ -20,14 +22,21 @@ impl Tools {
     pub fn new(mut tools: Vec<Arc<dyn Tool>>, extensions: Extensions) -> Self {
         tools.push(Arc::new(Ext::new(extensions)));
         let specs = tools.iter().map(|tool| tool.spec().clone()).collect();
-        let earlier = tools.iter().flat_map(|tool| tool.earlier().to_vec());
-        let earlier = earlier.collect();
+        let in_lock = |tool: &Arc<dyn Tool>| tool.spec_in_lock().unwrap_or(tool.spec()).clone();
+        let specs_in_lock = tools.iter().map(in_lock).collect();
+        // A conversation also goes on as it is if its commands aren't locked in any more, or if they are from now on.
+        let others = |tool: &Arc<dyn Tool>| match tool.spec_in_lock() {
+            Some(in_lock) => [&[in_lock.clone(), tool.spec().clone()], tool.earlier()].concat(),
+            None => tool.earlier().to_vec(),
+        };
+        let earlier = tools.iter().flat_map(others).collect();
         let named = tools
             .into_iter()
             .map(|tool| (tool.spec().name.clone(), tool));
         Self {
             by_name: named.collect(),
             specs,
+            specs_in_lock,
             earlier,
         }
     }
@@ -37,11 +46,15 @@ impl Tools {
     }
 
     /// What an agent works with.
-    pub fn setup(&self, system: Arc<str>, trust: Trust, limits: Limits) -> Setup {
+    pub fn setup(&self, system: Arc<str>, trust: Trust, limits: Limits, is_locked: bool) -> Setup {
+        let specs = match is_locked {
+            true => &self.specs_in_lock,
+            false => &self.specs,
+        };
         Setup {
             system,
             trust,
-            tools: self.specs.clone(),
+            tools: specs.clone(),
             earlier: self.earlier.clone(),
             limits,
         }
@@ -131,7 +144,8 @@ mod tests {
     /// happened with 0.9.0.
     ///
     /// `tests/tools/*.json` is what earlier versions have said about their tools. There's a new one whenever that
-    /// changes, with the number of the next release. **Never change those of released versions.**
+    /// changes, with the number of the next release. **Never change those of released versions.** The ones that end in
+    /// `-locked` are for conversations whose commands are locked in.
     #[tokio::test]
     async fn conversations_go_on_after_an_update() {
         let how_to_write = |version: &str| {
@@ -140,25 +154,35 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let (tools, shell) = real_tools(folder.path());
         let versions = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tools");
+        let now = [("", &tools.specs), ("-locked", &tools.specs_in_lock)];
         if let Ok(version) = env::var("SEPULKIT_WRITE_VERSION") {
-            let text = serde_json::to_string_pretty(&tools.specs).unwrap() + "\n";
-            let file = versions.join(format!("{version}.json"));
-            fs::write(file, text.replace(shell, SHELL)).unwrap();
+            for (kind, specs) in now {
+                let text = serde_json::to_string_pretty(specs).unwrap() + "\n";
+                let file = versions.join(format!("{version}{kind}.json"));
+                fs::write(file, text.replace(shell, SHELL)).unwrap();
+            }
         }
 
-        let mut is_written = false;
+        let mut written = [false; 2];
         for file in fs::read_dir(&versions).unwrap() {
             let file = file.unwrap().path();
             let version = file.file_stem().unwrap().to_str().unwrap();
             let text = fs::read_to_string(&file).unwrap().replace(SHELL, shell);
             let known: Vec<ToolSpec> = serde_json::from_str(&text).unwrap();
-            is_written |= known == *tools.specs;
+            for (is_written, (_, specs)) in written.iter_mut().zip(now) {
+                *is_written |= *known == **specs;
+            }
 
-            let setup = tools.setup("Hi.".into(), Trust::new(), Limits::default());
-            if *next_request(&known, setup) == *known {
+            // It also goes on if its commands are locked in from now on, or if they aren't any more.
+            let goes_on = |is_locked| {
+                let (trust, limits) = (Trust::new(), Limits::default());
+                let setup = tools.setup("Hi.".into(), trust, limits, is_locked);
+                *next_request(&known, setup) == *known
+            };
+            if goes_on(false) && goes_on(true) {
                 continue;
             }
-            let all = [&*tools.specs, &*tools.earlier].concat();
+            let all = [&*tools.specs, &*tools.specs_in_lock, &*tools.earlier].concat();
             let unknown = known.iter().filter(|tool| !all.contains(tool));
             let unknown: Vec<&str> = unknown.map(|tool| &*tool.name).collect();
             let why = match unknown[..] {
@@ -179,7 +203,7 @@ mod tests {
             );
         }
         assert!(
-            is_written,
+            written == [true; 2],
             "No file in {} says about the tools what they say now. So nobody would notice it if a later version \
              changes that. Write one, with the number of the next release instead of NEXT: {}",
             versions.display(),

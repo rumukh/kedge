@@ -7,6 +7,8 @@
 //! - **They see all names on the drive,** but not what's in the files. PowerShell and Java ask for the names in each
 //!   folder above a file, and there's no way to allow that and nothing else.
 //! - **They only get the variables that they need.** Many people have keys in theirs.
+//! - **Where they can write, nobody else trusts a path.** In developer mode, they can turn whatever is in there into a
+//!   link to anything else.
 //!
 //! Whoever may read a folder can read everything below it, and that also goes for a whole drive. So a folder that has
 //! something else in it is never open. If a tool can't be found because of that, the agent hears it, and can ask.
@@ -22,7 +24,7 @@ use std::{
 use sha2::{Digest, Sha256};
 
 use crate::{
-    paths,
+    files, paths,
     process::{NoLock, Rights, Variables, is_from_store},
 };
 
@@ -145,6 +147,10 @@ const PLAIN: [&str; 16] = [
     "USERNAME",
 ];
 
+pub fn is_plain(name: &str) -> bool {
+    PLAIN.iter().any(|it| name.eq_ignore_ascii_case(it))
+}
+
 /// Where programs put what they download and build, in the project's own folder.
 const OWN: [(&str, &str); 16] = [
     ("ANDROID_USER_HOME", "android"),
@@ -173,9 +179,6 @@ const TEMPORARY: &str = "temp";
 /// ten seconds, and most of ours have ended by then. So strangers start with a copy of what the user has.
 const MODULES: &str = "PSModuleAnalysisCachePath";
 
-/// Has the path of the project in it. Its time says when it was last used.
-const MARK: &str = "project.txt";
-
 /// How long the caches of a project stay that nobody uses any more.
 const KEEP: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
@@ -188,11 +191,13 @@ pub struct Stranger {
 
 impl Stranger {
     /// `own` is what [`own_folder`] says, `more` are other folders that it may read, and `usual` are the variables that
-    /// commands get elsewhere. The project has to be real.
+    /// commands get elsewhere. The project has to be real. If it's a worktree, `is_from_trusted` says whether the user
+    /// trusts its repository.
     ///
     /// Fails if a lock would be worth nothing, because the home folder or something like it is in the project.
     pub fn new(
         project: &Path,
+        is_from_trusted: bool,
         own: &Path,
         more: &[PathBuf],
         usual: &Variables,
@@ -215,19 +220,21 @@ impl Stranger {
         let path = env::join_paths(path).map_err(|problem| refused(&problem.to_string()))?;
         let mut variables = open.variables(usual);
         variables.set("PATH", path);
-        for (name, place) in OWN {
-            let place = own.join(place);
-            fs::create_dir_all(&place).map_err(NoLock::Refused)?;
-            variables.set(name, place);
-        }
         let modules = own.join("modules");
-        if !modules.exists()
+        // Later, it could be a link.
+        if !own.exists()
             && let Some(known) = modules_of(usual)
         {
+            fs::create_dir_all(own).map_err(NoLock::Refused)?;
             // It isn't necessary.
             let _ = fs::copy(known, &modules);
         }
         variables.set(MODULES, modules);
+        for (name, place) in OWN {
+            let place = own.join(place);
+            files::create_folders(&place).map_err(NoLock::Refused)?;
+            variables.set(name, place);
+        }
         let java = format!("-Duser.home={}", own.join("home").display());
         let java = match java.contains(' ') {
             true => format!("\"{java}\""),
@@ -239,16 +246,21 @@ impl Stranger {
         // Git would open a window to sign in.
         variables.set("GCM_INTERACTIVE", "never");
         let mark = project.as_os_str().as_encoded_bytes();
-        fs::write(own.join(MARK), mark).map_err(NoLock::Refused)?;
+        fs::write(mark_of(own), mark).map_err(NoLock::Refused)?;
 
-        let change = [project, own].map(Path::to_owned).into_iter();
+        let (mut change, mut read) = ([project, own].map(Path::to_owned).to_vec(), open.all);
+        if !is_from_trusted && let Some((common, own)) = repository_of(project) {
+            // Other worktrees share the first one. A hook that somebody puts there would run for them, too.
+            read.push(common);
+            change.push(own);
+        }
         let mut names = [project, own].map(|it| it.ancestors().last().unwrap_or(it).to_owned());
         names.sort();
         // Settings of `npm` are in there, and they can have a key in them.
         let keys = Path::new(usual.get("APPDATA").unwrap_or_default()).join(r"npm\etc");
         let rights = Rights {
-            change: change.chain(repository_of(project)).collect(),
-            read: open.all,
+            change,
+            read,
             names: names[usize::from(names[0] == names[1])..].to_vec(),
             deny: on_a_drive(&keys).into_iter().collect(),
             internet: false,
@@ -324,8 +336,7 @@ impl Open<'_> {
     fn variables(&self, usual: &Variables) -> Variables {
         let is_fine = |(name, value): &(&OsStr, &OsStr)| {
             let leads_to = || on_a_drive(Path::new(value));
-            PLAIN.iter().any(|it| name.eq_ignore_ascii_case(it))
-                || leads_to().is_some_and(|it| self.has(&it))
+            name.to_str().is_some_and(is_plain) || leads_to().is_some_and(|it| self.has(&it))
         };
         let mut variables: Variables = usual.iter().filter(is_fine).collect();
         // They don't find it by themselves any more, because the home folder is another one.
@@ -362,7 +373,7 @@ fn refused(problem: &str) -> NoLock {
 }
 
 /// Where this really is, if it's there and on a drive of this computer.
-fn on_a_drive(path: &Path) -> Option<PathBuf> {
+pub fn on_a_drive(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() || paths::other_computer(path, &[]).is_some() {
         return None;
     }
@@ -411,12 +422,13 @@ fn modules_of(usual: &Variables) -> Option<PathBuf> {
     largest.map(|it| it.path())
 }
 
-/// The repository of a worktree, if that one knows it, too. Otherwise, a stranger could name any other one.
-fn repository_of(project: &Path) -> Option<PathBuf> {
+/// What a worktree shares with others, and what only this one has. `None` if the repository doesn't know it. Otherwise,
+/// a stranger could name any other one.
+fn repository_of(project: &Path) -> Option<(PathBuf, PathBuf)> {
     let repository = paths::repository(project).filter(|it| it.is_worktree)?;
     let common = on_a_drive(&repository.common)?;
     let is_known = paths::is_in_project(project, common.parent()?);
-    is_known.then_some(common)
+    is_known.then_some((common, on_a_drive(&repository.own)?))
 }
 
 /// Where a project has its own caches and temporary files. Everything that's in there gets a long path, and Windows
@@ -427,16 +439,31 @@ pub fn own_folder(all: &Path, project: &Path) -> PathBuf {
     all.join(name)
 }
 
+/// Has the path of the project in it. Its time says when it was last used.
+fn mark_of(own: &Path) -> PathBuf {
+    own.with_extension("txt")
+}
+
+/// See [`Stranger::temporary`].
+pub fn temporary(all: &Path, project: &Path) -> PathBuf {
+    own_folder(all, project).join(TEMPORARY)
+}
+
 /// Deletes the caches of projects that nobody has used for a while. It can take long.
 pub fn clean(all: &Path, now: SystemTime, is_used: impl Fn(&Path) -> bool) {
     for entry in fs::read_dir(all).into_iter().flatten().flatten() {
-        let folder = entry.path();
-        // If the last try didn't get through, the mark may be gone.
-        let about = fs::metadata(folder.join(MARK)).or_else(|_| fs::metadata(&folder));
+        // It may also be the mark of one.
+        let folder = entry.path().with_extension("");
+        let mark = mark_of(&folder);
+        let about = fs::metadata(&mark).or_else(|_| entry.metadata());
         let used = about.and_then(|about| about.modified());
         let is_old = used.is_ok_and(|used| now.duration_since(used).is_ok_and(|age| age > KEEP));
         if is_old && !is_used(&folder) {
             let _ = fs::remove_dir_all(&folder);
+            // If something is left, the next try has to know it.
+            if !folder.exists() {
+                let _ = fs::remove_file(mark);
+            }
         }
     }
 }

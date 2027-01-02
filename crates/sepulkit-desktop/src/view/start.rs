@@ -92,6 +92,15 @@ const WITH_QUESTIONS: Words = Words {
     about_no: "The agent asks before every change",
 };
 
+/// If commands are locked in where the user doesn't trust the folder.
+const IN_A_LOCK: Words = Words {
+    if_not: "If you don't, it doesn't follow what the folder says, and its commands are locked in: they can \
+             only change this folder, can't open your other files, and have no internet until you agree.",
+    no: "Don't trust it",
+    about_no: "Commands are locked in, and the agent asks before anything else",
+    ..WITH_QUESTIONS
+};
+
 /// If the user allows all in all sessions.
 const WITHOUT_QUESTIONS: Words = Words {
     if_so: "If you do, the agent follows the instructions and skills that it finds there.",
@@ -408,8 +417,10 @@ impl Start {
             true => "Trust this folder".into(),
             false => format!("Trust it{on}"),
         };
-        let words = match self.host(cx).allows_all() {
+        let host = self.host(cx);
+        let words = match host.allows_all() {
             true => &WITHOUT_QUESTIONS,
+            false if host.locks_strangers() => &IN_A_LOCK,
             false => &WITH_QUESTIONS,
         };
         div()

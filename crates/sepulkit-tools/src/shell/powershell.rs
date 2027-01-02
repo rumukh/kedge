@@ -73,6 +73,11 @@ const WHY: &str = concat!(
     way_out!()
 );
 
+/// In a lock, PowerShell can't find out where the letters of drives on other computers lead. It complains about that
+/// before it does anything else, each time that it starts. So ours says when that's over.
+const READY: u8 = 30;
+const SAY_READY: &str = "[Console]::Error.Write([char]30)\n";
+
 /// How many PowerShells wait for a command. They're for commands that come in quick succession.
 const SPARES: usize = 2;
 
@@ -161,9 +166,10 @@ impl Interpreter {
     }
 
     /// The one that commands run in at the moment, if it isn't this one. For the one that comes with Windows,
-    /// there's no other, whatever happens.
+    /// there's no other, whatever happens. And for one in a lock, the other one would be outside of that.
     fn other(&self) -> Option<&Self> {
-        if self.description == OLD || !self.launcher.is_stuck.load(Ordering::SeqCst) {
+        let is_stuck = self.launcher.is_stuck.load(Ordering::SeqCst);
+        if self.description == OLD || !is_stuck || self.launcher.lock.is_some() {
             return None;
         }
         let old = || Self::old(self.launcher.variables.clone()).map(Box::new);
@@ -200,6 +206,11 @@ impl Interpreter {
             description: self.description,
             other: OnceLock::new(),
         }
+    }
+
+    /// Whether its lock still keeps to its rights, see [`Lock::holds`].
+    pub fn holds(&self) -> bool {
+        self.launcher.lock.as_ref().is_none_or(Lock::holds)
     }
 
     /// Those that commands start with.
@@ -315,14 +326,19 @@ impl Interpreter {
             }
             // Its own complaints, such as those about the folder, aren't the command's output.
             let mut early = Vec::new();
+            let mut is_ready = self.launcher.lock.is_none();
             let mut show = |bytes: Option<&[u8]>| {
-                if is_running.get() {
+                if is_running.get() && is_ready {
                     if !early.is_empty() {
                         output(Some(&std::mem::take(&mut early)));
                     }
                     output(bytes);
                 } else {
                     early.extend_from_slice(bytes.unwrap_or_default());
+                    if !is_ready && let Some(at) = early.iter().position(|it| *it == READY) {
+                        early.drain(..=at);
+                        is_ready = true;
+                    }
                 }
             };
             // The limit is for the command, and not for PowerShell.
@@ -519,6 +535,10 @@ impl Launcher {
             is_plain: false,
             program: &self.program,
             arguments: &|channels| {
+                let mut script = start_script(channels);
+                if self.lock.is_some() {
+                    script.insert_str(0, SAY_READY);
+                }
                 [
                     "-NoLogo",
                     "-NoProfile",
@@ -529,7 +549,7 @@ impl Launcher {
                 ]
                 .map(OsString::from)
                 .into_iter()
-                .chain([start_script(channels).into()])
+                .chain([script.into()])
                 .collect()
             },
             folder: &self.folder,

@@ -60,6 +60,9 @@ pub struct Marks {
     /// See [`project_of`]. `None` if that's the same as what the import says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<Project>,
+    /// The user has moved it, so it has done something in another folder before.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub moved: bool,
     /// If it was made for a run of an automation, which one that was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<RunOf>,

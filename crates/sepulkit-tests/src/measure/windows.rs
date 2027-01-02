@@ -3,7 +3,6 @@
 #![allow(unsafe_code)]
 
 use std::{
-    arch::x86_64::_rdtsc,
     io, mem,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::OnceLock,
@@ -90,11 +89,21 @@ pub fn used(process: u32) -> io::Result<Used> {
 fn cycles_in_a_second() -> f64 {
     static CYCLES: OnceLock<f64> = OnceLock::new();
     *CYCLES.get_or_init(|| {
-        let now = || unsafe { _rdtsc() };
-        let (start, before) = (Instant::now(), now());
+        let (start, before) = (Instant::now(), cycles());
         thread::sleep(Duration::from_millis(100));
-        (now() - before) as f64 / start.elapsed().as_secs_f64()
+        (cycles() - before) as f64 / start.elapsed().as_secs_f64()
     })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn cycles() -> u64 {
+    unsafe { std::arch::x86_64::_rdtsc() }
+}
+
+/// On Arm, CI only tests what has nothing to do with speed.
+#[cfg(not(target_arch = "x86_64"))]
+fn cycles() -> u64 {
+    unimplemented!("nobody has measured anything there yet")
 }
 
 pub fn window_parts(process: u32) -> Option<u64> {

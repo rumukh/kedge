@@ -44,7 +44,7 @@ use crate::{
     },
     model::{Asked, Expected, ModelError, ModelErrorKind, ModelRequest, ReplyEvent},
     time::Timestamp,
-    tool::{Background, CallCheck, Instructions, ToolOutcome},
+    tool::{Background, CallCheck, Instructions, ToolOutcome, ToolSpec},
 };
 
 /// How often the context gets smaller because the server says it's too long.
@@ -539,6 +539,12 @@ impl Agent {
     /// What this tool has [returned](ToolOutcome::state) last time.
     pub fn tool_state(&self, tool: &str) -> Option<&Value> {
         self.state.carried.tool_states.get(tool)
+    }
+
+    /// As the model knows them. It hears of a change with its next stretch.
+    pub fn known_tools(&self) -> &[ToolSpec] {
+        let head = self.state.stretch.as_ref();
+        head.map_or(&[], |head| &head.tools)
     }
 
     /// Those that nobody has to look at again in this stretch, see [`CallEnded::instructions`].

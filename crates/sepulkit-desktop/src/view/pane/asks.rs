@@ -21,21 +21,22 @@ use gpui_kit::{
     },
     div,
 };
+use sepulkit_link::extension::SessionExtra;
 use sepulkit_transcript::view::Scope;
 use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Asks {
-    /// Before every change.
-    Often,
+    /// Before every change. Or, if commands are locked in, before something leaves the lock.
+    Often {
+        is_locked: bool,
+    },
     /// Before what can't be undone, because the user trusts the folder.
     Seldom,
     Never,
 }
 
 impl Asks {
-    const ALL: [Self; 3] = [Self::Often, Self::Seldom, Self::Never];
-
     /// Nothing before the host has said how it is.
     fn of(host: &Host, session: &str) -> Option<Self> {
         let extra = host::extra(host.session(session)?);
@@ -44,14 +45,24 @@ impl Asks {
         }
         extra.trusted.map(|is_trusted| match is_trusted {
             true => Self::Seldom,
-            false => Self::Often,
+            false => Self::often(host, &extra),
         })
+    }
+
+    /// As long as the user trusts the folder, nobody knows for sure what it's like if they don't.
+    fn often(host: &Host, extra: &SessionExtra) -> Self {
+        let is_locked = match extra.trusted {
+            Some(false) => extra.locked,
+            _ => host.locks_strangers(),
+        };
+        Self::Often { is_locked }
     }
 
     /// For the line below the prompt, where there's little room.
     fn label(self, host: &Host, scope: Scope) -> (Icon, &'static str) {
         match self {
-            Self::Often => (Icon::ShieldOff, "Asks before changes"),
+            Self::Often { is_locked: true } => (Icon::Shield, "Locked in"),
+            Self::Often { is_locked: false } => (Icon::ShieldOff, "Asks before changes"),
             Self::Seldom => (Icon::Shield, "Trusted"),
             Self::Never => (Icon::Warning, name_of_all(host, scope)),
         }
@@ -66,7 +77,14 @@ impl Asks {
             Scope::Session | Scope::Run => "",
         };
         match self {
-            Self::Often => (
+            Self::Often { is_locked: true } => (
+                "Locked in",
+                format!(
+                    "You don't trust this folder{on}, so its commands can only change that, and can't \
+                     open your other files. Whatever needs more asks you{since_when}."
+                ),
+            ),
+            Self::Often { is_locked: false } => (
                 "Asks before changes",
                 format!("Every change and every command{on} needs your yes{since_when}."),
             ),
@@ -139,7 +157,7 @@ impl Pane {
             false => {
                 let id = match asks {
                     Asks::Never => "allows-all",
-                    Asks::Often | Asks::Seldom => "asks",
+                    Asks::Often { .. } | Asks::Seldom => "asks",
                 };
                 let line = line(asks, host, self.scope(cx), cx);
                 line.id(id).test_support().into_any_element()
@@ -149,7 +167,8 @@ impl Pane {
 
     fn asks_button(&self, now: Asks, cx: &Context<Self>) -> impl IntoElement + use<> {
         let (host, scope) = (self.host(cx), self.scope(cx));
-        let mut choices = Asks::ALL.to_vec();
+        let often = Asks::often(host, &self.extra(cx));
+        let mut choices = vec![often, Asks::Seldom, Asks::Never];
         choices.retain(|choice| *choice != Asks::Never || host.can_allow_all());
         let choices: Vec<_> = choices
             .into_iter()
@@ -161,7 +180,7 @@ impl Pane {
             Asks::Never => button
                 .accessibility_label(label)
                 .child(line(now, host, scope, cx).px_0()),
-            Asks::Often | Asks::Seldom => button.icon(icon.in_button()).label(label),
+            Asks::Often { .. } | Asks::Seldom => button.icon(icon.in_button()).label(label),
         };
         let this = cx.entity().downgrade();
         // If it was above the button, a double click would choose something.
@@ -199,7 +218,7 @@ impl Pane {
     fn choose_asks(&mut self, asks: Asks, scope: Scope, cx: &mut Context<Self>) {
         let extra = self.extra(cx);
         let is_trusted = match asks {
-            Asks::Often => Some(false),
+            Asks::Often { .. } => Some(false),
             Asks::Seldom => Some(true),
             Asks::Never => None,
         };
@@ -291,7 +310,7 @@ fn line(asks: Asks, host: &Host, scope: Scope, cx: &App) -> Div {
     let (icon, label) = asks.label(host, scope);
     let color = match asks {
         Asks::Never => cx.theme().warning,
-        Asks::Often | Asks::Seldom => cx.quiet(),
+        Asks::Often { .. } | Asks::Seldom => cx.quiet(),
     };
     div()
         .flex_none()

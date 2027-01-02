@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use sepulkit_core::{agent::Limits, model::ModelErrorKind};
 use sepulkit_instructions::UserFolders;
 use sepulkit_link::{
-    place::{CHANGES, DATA, Own, PROGRAMS, Place},
+    place::{CHANGES, DATA, Own, POWERSHELL, PROGRAMS, Place, STRANGERS},
     web::{Found, FoundPage},
 };
 use sepulkit_models::{
@@ -20,11 +20,11 @@ use sepulkit_models::{
 };
 use sepulkit_store::Store;
 use sepulkit_supervisor::run::own_folder;
-use sepulkit_tools::Tools;
+use sepulkit_tools::{ForStrangers, Tools};
 
 use crate::{
     Account, FORGET, KEEP_CONTENT, LINGER, LOOK_AT_CLOCK, OVERTIME, PATIENCE, Parts, Programs,
-    SILENCE, Search, SignedIn, User, start,
+    SILENCE, Search, SignedIn, User, settings::Settings, start,
 };
 
 pub fn main() -> ExitCode {
@@ -33,7 +33,7 @@ pub fn main() -> ExitCode {
 
 /// Whatever else is broken, an agent can repair it if it can run commands and change files.
 fn check(_: &Place) -> Result<(), String> {
-    Tools::with_programs(Vec::new(), &own_programs(), None)?.try_out()
+    Tools::with_programs(Vec::new(), &own_programs(), None, None)?.try_out()
 }
 
 fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
@@ -47,7 +47,13 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     let protected = move |files: Vec<PathBuf>| own.iter().cloned().chain(files).collect();
     let user_folders = UserFolders::of_current_user(place.folder.clone());
     let own_settings = protected(user_folders.files());
-    let tools = Tools::with_programs(own_settings, &own_programs(), Some(place.saved()))?;
+    let settings = Settings::read(&place.folder).unwrap_or_default();
+    let strangers = settings.lock.then(|| ForStrangers {
+        projects: place.folder.join(STRANGERS),
+        powershell: place.folder.join(POWERSHELL),
+    });
+    let saved = Some(place.saved());
+    let tools = Tools::with_programs(own_settings, &own_programs(), saved, strangers)?;
     // Before any session opens. The store is open, so there's no other host.
     for note in tools.finish_changes(place.folder.join(CHANGES)) {
         tracing::warn!("the last host died while it changed files: {note}");
@@ -66,6 +72,7 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
         first_use: FIRST_USE,
         tools: tools.all().to_vec(),
         ongoing: tools.ongoing().clone(),
+        locks: tools.locks().clone(),
         shell: tools.shell(),
         copilot: sepulkit_import::home(),
         user_folders,
@@ -88,10 +95,10 @@ fn parts(place: &Place, store: &Store) -> Result<Parts, String> {
     })
 }
 
-/// Everything in the folder, except the logs and `scratch`, where agents may write.
+/// Everything in the folder, except the logs and where agents may write.
 fn own_files(folder: &Path) -> Vec<PathBuf> {
     let all = PROGRAMS.iter().chain(&DATA);
-    let all = all.filter(|own| !matches!(own, Own::Folder("logs" | "scratch")));
+    let all = all.filter(|own| !matches!(own, Own::Folder("logs" | "scratch" | STRANGERS)));
     all.flat_map(Own::names)
         .map(|name| folder.join(name))
         .collect()

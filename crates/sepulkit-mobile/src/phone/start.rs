@@ -256,7 +256,7 @@ impl Core {
         let notes = Note::all(host, &session.session, &talk.chat);
         let trust = notes
             .iter()
-            .filter(|note| matches!(note, Note::Untrusted(_)));
+            .filter(|note| matches!(note, Note::Untrusted { .. }));
         talk.hidden
             .extend(trust.map(|note| note.text(host.place())));
         talk.about.note();
@@ -433,7 +433,7 @@ pub(super) fn before_start(host: &Host, start: &Start) -> Option<message::Note> 
     }
     let (text, way) = match &host.about {
         Some(_) => {
-            let question = Note::Untrusted(folder.clone());
+            let question = Note::untrusted(host, folder);
             let allows_all = allows_all(host, &SessionExtra::default());
             (text(&question, host.place(), allows_all), Way::Trust)
         }
@@ -455,7 +455,7 @@ pub(super) fn before_start(host: &Host, start: &Start) -> Option<message::Note> 
 pub(super) fn way(note: &Note) -> Way {
     match note {
         Note::Coming(_) => Way::None,
-        Note::Untrusted(_) => Way::Trust,
+        Note::Untrusted { .. } => Way::Trust,
         Note::NoModel(_) => Way::Model,
         Note::NoFolder(_) => Way::Folder,
         Note::Old(_) | Note::NotImported(_) => Way::Again,

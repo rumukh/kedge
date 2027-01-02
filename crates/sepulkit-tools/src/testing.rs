@@ -43,6 +43,10 @@ impl Session {
                 folder,
                 scratch,
                 trusted: true,
+                allows_all: false,
+                locks: true,
+                is_from_trusted: false,
+                internet: false,
                 time_zone: None,
                 work: None,
                 trusted_folder: None,
@@ -66,6 +70,14 @@ impl Session {
         self.place.folder = folder.into();
     }
 
+    pub fn trust(&mut self, is_trusted: bool) {
+        self.place.trusted = is_trusted;
+    }
+
+    pub fn set_state(&mut self, tool: &dyn Tool, state: Value) {
+        self.states.insert(tool.spec().name.clone(), state);
+    }
+
     pub fn set_time_zone(&mut self, zone: &str) {
         self.place.time_zone = Some(zone.into());
     }
@@ -87,6 +99,7 @@ impl Session {
             state: self.state(tool).cloned(),
             shell_folder: self.states.get("shell").and_then(crate::shell_folder),
             temporary: crate::temporary_folder(self.states.get("shell")),
+            internet: self.states.get("shell").is_some_and(crate::had_internet),
             ..self.place.clone()
         }
     }
@@ -116,9 +129,34 @@ impl Session {
         if let Err(problem) = tool.check(&arguments, &self.place(tool)) {
             return crate::failure(problem);
         }
-        let outcome = tool.run(arguments, self.context(tool)).await;
+        self.run(tool, arguments, None).await
+    }
+
+    /// The same with a user who agrees to everything. Also returns what they were asked.
+    pub async fn ask(
+        &mut self,
+        tool: &dyn Tool,
+        arguments: Value,
+    ) -> (Option<String>, ToolOutcome) {
+        self.place.request = RequestId::new();
+        let check = tool.check(&arguments, &self.place(tool)).unwrap();
+        let asked = check.needs_approval;
+        (asked.clone(), self.run(tool, arguments, asked).await)
+    }
+
+    async fn run(
+        &mut self,
+        tool: &dyn Tool,
+        arguments: Value,
+        approved: Option<String>,
+    ) -> ToolOutcome {
+        let context = ToolContext {
+            approved,
+            ..self.context(tool)
+        };
+        let outcome = tool.run(arguments, context).await;
         if let Some(state) = &outcome.state {
-            self.states.insert(tool.spec().name.clone(), state.clone());
+            self.set_state(tool, state.clone());
         }
         outcome
     }

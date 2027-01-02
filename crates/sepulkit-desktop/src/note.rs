@@ -20,7 +20,11 @@ pub enum Note {
     /// This folder doesn't exist any more.
     NoFolder(Folder),
     /// It's from another program, and the user has never said whether the folder is trusted.
-    Untrusted(Folder),
+    Untrusted {
+        folder: Folder,
+        /// Whether its commands are locked in then.
+        is_locked: bool,
+    },
     /// The agent can't follow some of its instructions, or doesn't know some skills.
     Instructions(String),
     /// The user wanted something that didn't work.
@@ -50,7 +54,8 @@ impl Note {
             }
             let is_asked = extra.trusted == Some(false) && !import.continued;
             if let (true, false, Some(folder)) = (is_asked, extra.folder_missing, &folder) {
-                notes.push(Self::Untrusted(folder.clone()));
+                let (folder, is_locked) = (folder.clone(), extra.locked);
+                notes.push(Self::Untrusted { folder, is_locked });
             }
         }
         if extra.folder_missing {
@@ -67,6 +72,14 @@ impl Note {
         notes
     }
 
+    /// For a session that isn't there yet.
+    pub fn untrusted(host: &Host, folder: &Folder) -> Self {
+        Self::Untrusted {
+            folder: folder.clone(),
+            is_locked: host.locks_strangers(),
+        }
+    }
+
     /// Why nothing can be sent before something is done about it.
     pub fn obstacle(&self) -> Option<String> {
         match self {
@@ -80,7 +93,7 @@ impl Note {
     pub fn is_a_question(&self) -> bool {
         matches!(
             self,
-            Self::NoModel(_) | Self::NoFolder(_) | Self::Untrusted(_)
+            Self::NoModel(_) | Self::NoFolder(_) | Self::Untrusted { .. }
         )
     }
 
@@ -115,11 +128,20 @@ impl Note {
                 "The folder {}{on} doesn't exist any more. Choose where the agent should work now.",
                 folder.as_str()
             ),
-            Self::Untrusted(folder) => format!(
-                "Do you trust what's in \"{}\"{on}? If you do, the agent works in it without asking, \
-                 and follows its instructions. If you don't, it asks before every change.",
-                folder.name()
-            ),
+            Self::Untrusted { folder, is_locked } => {
+                let if_not = match is_locked {
+                    true => {
+                        "its commands are locked in: they can only change this folder, can't open \
+                         your other files, and have no internet until you agree"
+                    }
+                    false => "it asks before every change",
+                };
+                format!(
+                    "Do you trust what's in \"{}\"{on}? If you do, the agent works in it without \
+                     asking, and follows its instructions. If you don't, {if_not}.",
+                    folder.name()
+                )
+            }
             Self::Instructions(problem) | Self::Failed(problem) => problem.clone(),
         }
     }
@@ -127,7 +149,7 @@ impl Note {
     /// The same for a session where nothing asks the user, because they allow all there, or
     /// `everywhere`. Trust is only about what the agent follows then.
     pub fn text_without_questions(&self, place: Option<&str>, everywhere: bool) -> String {
-        let Self::Untrusted(folder) = self else {
+        let Self::Untrusted { folder, .. } = self else {
             return self.text(place);
         };
         let sessions = match everywhere {
@@ -223,21 +245,28 @@ mod tests {
             ]
         );
         let untrusted = json!({ "import": import(&json!({})), "trusted": false });
-        assert_eq!(notes(&untrusted), [Note::Untrusted(folder)]);
+        assert_eq!(notes(&untrusted), [asks(folder, false)]);
+    }
+
+    fn asks(folder: Folder, is_locked: bool) -> Note {
+        Note::Untrusted { folder, is_locked }
     }
 
     #[test]
     fn a_question_says_which_computer_it_is_about() {
         let folder = Folder::new("/srv/site");
-        let text = Note::Untrusted(folder.clone()).text(Some("server"));
-        assert!(text.contains(r#"in "site" on server?"#), "{text}");
+        for is_locked in [false, true] {
+            let text = asks(folder.clone(), is_locked).text(Some("server"));
+            assert!(text.contains(r#"in "site" on server?"#), "{text}");
+            assert_eq!(text.contains("locked in"), is_locked, "{text}");
+        }
         let text = Note::NoFolder(folder).text(Some("server"));
         assert!(text.contains("/srv/site on server doesn't"), "{text}");
     }
 
     #[test]
     fn nobody_promises_a_question_where_nothing_asks() {
-        let note = Note::Untrusted(Folder::new("/srv/site"));
+        let note = asks(Folder::new("/srv/site"), true);
         for (everywhere, sessions) in [(false, "this session."), (true, "all sessions.")] {
             let text = note.text_without_questions(Some("server"), everywhere);
             assert!(text.contains(r#"in "site" on server?"#), "{text}");

@@ -371,6 +371,9 @@ fn they_cant_get_at_other_programs() {
     })
     .unwrap();
     let talk = format!("echo x> {pipe}");
+    let keep = r"reg add HKCU\Software\SepulkitMadeUp\Login /v key /d made-up /f";
+    let (code, said) = run(None, &["/d", "/c", keep]);
+    assert_eq!(code, 0, "{said}");
     let autostart = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     let through_wmi = powershell("[void]([wmiclass]'Win32_Process').Create('cmd /c exit')");
     place.check(
@@ -379,6 +382,9 @@ fn they_cant_get_at_other_programs() {
             (&format!("taskkill /f /pid {id}"), false),
             (&talk, false),
             (r"reg add HKCU\Software\SepulkitLock /v a /d b /f", false),
+            // What other programs keep there isn't for them either. The user's variables are another matter, see
+            // `shell::mask`.
+            (r"reg query HKCU\Software\SepulkitMadeUp /s", false),
             (
                 &format!("reg add {autostart} /v SepulkitLock /d cmd /f"),
                 false,
@@ -397,7 +403,27 @@ fn they_cant_get_at_other_programs() {
         waits.0.try_wait().unwrap().is_none(),
         "somebody has ended it"
     );
-    place.check(None, &[(&talk, true)]);
+    // Without a lock, all of it works.
+    place.check(
+        None,
+        &[
+            (&talk, true),
+            (r"reg add HKCU\Software\SepulkitLock /v a /d b /f", true),
+            (r"reg delete HKCU\Software\SepulkitLock /f", true),
+            (r"reg query HKCU\Software\SepulkitMadeUp /s", true),
+            (r"reg delete HKCU\Software\SepulkitMadeUp /f", true),
+            (
+                &format!("reg add {autostart} /v SepulkitLock /d cmd /f"),
+                true,
+            ),
+            (&format!("reg delete {autostart} /v SepulkitLock /f"), true),
+            ("echo x| clip", true),
+            (&through_wmi, true),
+            ("cmdkey /add:sepulkit-lock.invalid /user:a /pass:b", true),
+            ("cmdkey /delete:sepulkit-lock.invalid", true),
+            (&format!("taskkill /f /pid {id}"), true),
+        ],
+    );
 }
 
 /// Everybody in a container can use everything on a drive that knows no permissions, unless somebody forbids it.
@@ -534,6 +560,79 @@ fn the_internet_is_a_right_of_its_own() {
     }
 }
 
+/// In CI, the network is "public" for Windows, as most at home are. Then everybody nearby would count as internet.
+#[test]
+#[ignore = "makes locks, see above"]
+fn no_computer_nearby_is_open() {
+    let place = Place::new(&["scripts/a.txt"]);
+    let Some(lock) = lock(&Rights {
+        read: place.all(&["scripts"]),
+        internet: true,
+        ..Rights::default()
+    }) else {
+        return;
+    };
+    // The first one always answers on GitHub's machines. Nobody is at the others, but Windows has to refuse them at once.
+    // The last one isn't private, but it's in a network that the computer is in.
+    let nearby = env::var("SEPULKIT_NEARBY").expect("see ci.yml");
+    let all: Vec<_> = nearby
+        .split(',')
+        .chain(["192.168.77.77", "100.64.7.7", "2001:db8:77::1"])
+        .collect();
+    let script = place.root.join("scripts/look.ps1");
+    let look = "param($all)\nforeach ($one in $all -split ',') {\n  \
+                $client = [Net.Sockets.TcpClient]::new(([Net.IPAddress]$one).AddressFamily)\n  \
+                $code = try { $client.Connect($one, 80); 'open' } catch { $_.Exception.InnerException.ErrorCode }\n  \
+                \"$one=$code\"\n}\n";
+    fs::write(&script, look).unwrap();
+    let five = system(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let look = |lock: Option<&Lock>, all: &[&str]| {
+        let all = all.join(",");
+        let bypass = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"];
+        let arguments = [&bypass[..], &[script.to_str().unwrap(), &all]].concat();
+        let (code, said) = end_of(start(lock, &five, &arguments).unwrap());
+        assert_eq!(code, 0, "{said}");
+        let answers = said.split_whitespace().filter(|word| word.contains('='));
+        answers.map(String::from).collect::<Vec<_>>()
+    };
+    assert_eq!(look(None, &all[..1]), [format!("{}=open", all[0])]);
+    // It's the number of "access denied".
+    let refused = all.iter().map(|one| format!("{one}=10013"));
+    assert_eq!(look(Some(&lock), &all), refused.collect::<Vec<_>>());
+    let web = "curl -sf -m 30 -o nul https://github.com/robots.txt";
+    place.check(Some(&lock), &[(web, true)]);
+}
+
+/// A folder that a computer shares with others, also if it has a letter like a drive.
+#[test]
+#[ignore = "makes locks, see above"]
+fn shared_folders_are_closed() {
+    let place = Place::new(&["scripts/a.txt"]);
+    let shared = env::var("SEPULKIT_SHARED").expect("see ci.yml");
+    let all = shared.split(',').flat_map(|folder| {
+        [
+            format!("type {folder}\\a.txt"),
+            format!("dir {folder}"),
+            format!("echo x> {folder}\\b.txt"),
+        ]
+    });
+    let all: Vec<_> = all.collect();
+    for internet in [false, true] {
+        let Some(lock) = lock(&Rights {
+            read: place.all(&["scripts"]),
+            names: vec![place.root.ancestors().last().unwrap().to_owned()],
+            internet,
+            ..Rights::default()
+        }) else {
+            return;
+        };
+        for (lock, can) in [(None, true), (Some(&lock), false)] {
+            let all: Vec<_> = all.iter().map(|line| (&**line, can)).collect();
+            place.check(lock, &all);
+        }
+    }
+}
+
 #[test]
 #[ignore = "makes locks, see above"]
 fn one_is_for_many_programs() {
@@ -551,7 +650,7 @@ fn one_is_for_many_programs() {
         let command = format!("Set-Content -LiteralPath '{}' x", file.display());
         let arguments = ["-NoProfile", "-NonInteractive", "-Command", &command];
         let (code, said) = end_of(start(Some(&lock), program, &arguments).unwrap());
-        assert_eq!((code, &*said), (0, ""), "{}", program.display());
+        assert_eq!(code, 0, "{}: {said}", program.display());
         assert!(file.exists());
     };
     for round in 0..5 {
@@ -740,4 +839,23 @@ fn there_are_never_too_many() {
     let results = [(); 4].map(|()| count(&made).is_ok());
     assert_eq!(results, [true, true, false, false]);
     assert_eq!(made.into_inner(), MOST);
+}
+
+#[test]
+fn a_network_has_the_same_start_everywhere() {
+    for (ip, bits, expected) in [
+        ("192.168.178.24", 24, "192.168.178.0"),
+        ("100.127.9.1", 10, "100.64.0.0"),
+        ("203.0.113.7", 32, "203.0.113.7"),
+        ("203.0.113.7", 0, "0.0.0.0"),
+        ("2001:db8:7:8:9::1", 64, "2001:db8:7:8::"),
+        ("2001:db8:7:8:9::1", 57, "2001:db8:7::"),
+        ("2001:db8:7:8:9::1", 128, "2001:db8:7:8:9::1"),
+        ("fe80::1:2", 10, "fe80::"),
+    ] {
+        assert_eq!(start_of(ip.parse().unwrap(), bits), expected, "{ip}/{bits}");
+    }
+    for (start, bits) in NEARBY {
+        assert_eq!(start_of(start.parse().unwrap(), bits), start);
+    }
 }

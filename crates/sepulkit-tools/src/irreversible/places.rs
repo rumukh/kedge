@@ -2,7 +2,7 @@
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Component, Path, PathBuf},
 };
 
@@ -91,6 +91,8 @@ pub struct Places<'a> {
     seen: RefCell<HashMap<PathBuf, Found>>,
     left: Cell<usize>,
     pub losses: RefCell<Losses>,
+    /// The reasons that are about something in the project.
+    pub inside: RefCell<BTreeSet<String>>,
 }
 
 impl<'a> Places<'a> {
@@ -102,6 +104,7 @@ impl<'a> Places<'a> {
             seen: RefCell::default(),
             left: Cell::new(LOOKS),
             losses: RefCell::default(),
+            inside: RefCell::default(),
         }
     }
 
@@ -147,6 +150,7 @@ impl<'a> Places<'a> {
             Harm::Forgets => Harm::Resets,
             harm => harm,
         };
+        let mut is_inside = false;
         let place = match spot {
             Spot::Nothing => return Ok(()),
             Spot::System => "",
@@ -164,7 +168,10 @@ impl<'a> Places<'a> {
                 }
             }
             Spot::Here(path, extent) => match self.judge_here(harm, &path, extent)? {
-                Some(place) => place,
+                Some(place) => {
+                    is_inside = self.look(&path).path.starts_with(self.situation.project);
+                    place
+                }
                 None => return Ok(()),
             },
         };
@@ -184,7 +191,11 @@ impl<'a> Places<'a> {
             Harm::Discards => ", to a folder for temporary files",
             _ => "",
         };
-        Err(format!("{program} {does} {path}{place}{end}."))
+        let reason = format!("{program} {does} {path}{place}{end}.");
+        if is_inside {
+            self.inside.borrow_mut().insert(reason.clone());
+        }
+        Err(reason)
     }
 
     /// The path if it's a file or a folder on this computer, and only that one.

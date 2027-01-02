@@ -72,7 +72,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use sepulkit_core::{agent::Limits, model::ModelProvider, tool::Tool};
 pub use sepulkit_extensions::Programs;
 use sepulkit_instructions::UserFolders;
-use sepulkit_tools::{Access, Commands, Ongoing};
+use sepulkit_tools::{Access, Commands, Locks, Ongoing};
 
 pub use self::{
     program::main,
@@ -97,6 +97,8 @@ pub struct Parts {
     pub tools: Vec<Arc<dyn Tool>>,
     /// What the tools have left in the background.
     pub ongoing: Ongoing,
+    /// Who knows which commands are locked in.
+    pub locks: Arc<Locks>,
     /// What runs commands, in words for a model.
     pub shell: &'static str,
     /// Sepulkit's own programs that build and run extensions.

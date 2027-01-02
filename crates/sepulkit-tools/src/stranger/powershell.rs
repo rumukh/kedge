@@ -62,14 +62,18 @@ pub fn news() -> String {
 }
 
 /// Gets it. Blocks until it's there or `stop` is fired.
-pub fn download(folder: &Path, stop: &Stop) -> Result<PathBuf, String> {
-    let (kind, size, hash) =
-        ARCHIVE.ok_or("There's no PowerShell for this kind of processor.".to_owned())?;
+pub fn download(folder: &Path, stop: &Stop) -> io::Result<PathBuf> {
+    let (kind, size, hash) = ARCHIVE
+        .ok_or_else(|| io::Error::other("there's no PowerShell for this kind of processor"))?;
     let url = format!(
         "https://github.com/PowerShell/PowerShell/releases/download/v{VERSION}/PowerShell-{VERSION}-win-{kind}.zip"
     );
-    get(folder, &url, size, hash, stop)
-        .map_err(|problem| format!("Can't get PowerShell: {problem}."))
+    get(folder, &url, size, hash, stop).map_err(|problem| {
+        io::Error::new(
+            problem.kind(),
+            format!("PowerShell can't be downloaded: {problem}"),
+        )
+    })
 }
 
 fn get(folder: &Path, url: &str, size: u64, hash: &str, stop: &Stop) -> io::Result<PathBuf> {
@@ -214,6 +218,7 @@ fn run(name: &str, arguments: &[&str], stop: &Stop) -> io::Result<()> {
     let ended = running.finish(b"", Duration::ZERO, |_| Progress::Starting, watch)?;
     match ended {
         Outcome::Finished(it) if it.end == End::Exited(0) => Ok(()),
+        Outcome::Finished(it) if it.end == End::Stopped => Err(io::ErrorKind::Interrupted.into()),
         // That's where its errors are.
         Outcome::Finished(it) => {
             let said = String::from_utf8_lossy(&it.notes);
