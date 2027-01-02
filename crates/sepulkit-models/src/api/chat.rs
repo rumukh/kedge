@@ -21,7 +21,7 @@ use super::{
     parts::Parts,
     sealed_tokens,
 };
-use crate::{access::Model, error::Complaint};
+use crate::{access::Model, company::Company, error::Complaint};
 
 #[derive(Serialize)]
 struct Body<'a> {
@@ -228,6 +228,7 @@ struct PromptDetails {
 
 pub(super) struct Reader {
     model: String,
+    company: Option<&'static Company>,
     /// See [`Model::mark`].
     mark: String,
     /// The fields of the message, including those that only this server knows.
@@ -247,6 +248,7 @@ impl Reader {
     pub fn new(model: &Model) -> Self {
         Self {
             model: model.info.id.clone(),
+            company: model.company,
             mark: model.mark(),
             fields: Map::new(),
             calls: BTreeMap::new(),
@@ -367,7 +369,7 @@ impl ReadReply for Reader {
         }
         let chunk: Chunk = parse(data)?;
         if let Some(reason) = chunk.error.filter(|reason| !reason.is_null()) {
-            return Err(Complaint::from_stream(&reason).into_error());
+            return Err(Complaint::from_stream(self.company, &reason).into_error());
         }
         // Every chunk has these, but only the last one has the real numbers.
         self.usage = chunk.usage.or(self.usage.take());

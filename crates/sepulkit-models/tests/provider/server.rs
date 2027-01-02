@@ -169,7 +169,8 @@ async fn serve(mut client: TcpStream, shared: Arc<Shared>) {
         headers: headers.to_owned(),
         body: Vec::new(),
     };
-    let length: usize = request.header("content-length").unwrap().parse().unwrap();
+    let length = request.header("content-length");
+    let length: usize = length.map_or(0, |length| length.parse().unwrap());
     while received.len() < length {
         client.read_buf(&mut received).await.unwrap();
     }

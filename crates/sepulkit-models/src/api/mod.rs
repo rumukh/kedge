@@ -107,6 +107,24 @@ impl Input<'_> {
         self.model.has_cache_options && !self.plain
     }
 
+    /// Whether the server should leave out thoughts that it can't check any more, instead of refusing all of it.
+    /// There shouldn't be any, because those from before this stretch [aren't sent](history::entries).
+    fn drops_thoughts(&self) -> bool {
+        self.model.binds_thoughts() && self.model.adaptive_thinking && !self.strict && !self.plain
+    }
+
+    /// Everybody who has a model keeps a cache of their own. With this, all requests of a conversation go to the
+    /// same one.
+    fn session(&self) -> Option<&str> {
+        self.model.is_sent_on().then_some(&*self.request.cache_key)
+    }
+
+    fn routing(&self) -> Option<Routing> {
+        self.model.is_sent_on().then_some(Routing {
+            data_collection: "deny",
+        })
+    }
+
     fn max_output(&self) -> u64 {
         self.request
             .max_output_tokens
@@ -114,10 +132,19 @@ impl Input<'_> {
     }
 }
 
+/// To whom OpenRouter may send a request on.
+#[derive(Serialize)]
+struct Routing {
+    /// Some companies keep what they get, or train their models with it. They're left out.
+    data_collection: &'static str,
+}
+
 /// A request that only needs an address.
 pub(crate) struct Prepared {
     pub body: Vec<u8>,
     pub strict: bool,
+    /// See [`Input::drops_thoughts`].
+    pub drops_thoughts: bool,
     /// Whether it says somewhere in the conversation that the effort has changed.
     pub changes_effort: bool,
     /// Whether every model knows everything that's in it.
@@ -161,8 +188,9 @@ pub(crate) fn prepare(input: &Input) -> Result<Prepared, ModelError> {
     Ok(Prepared {
         body,
         strict: input.strict,
+        drops_thoughts: input.drops_thoughts(),
         changes_effort,
-        plain: !changes_effort && !input.has_cache_options(),
+        plain: !changes_effort && !input.has_cache_options() && !input.drops_thoughts(),
         short_cache: input.request.short_cache,
     })
 }
@@ -264,6 +292,31 @@ struct Bill {
 impl Bill {
     fn cost(&self) -> Cost {
         Cost::credits(self.total_nano_aiu.max(0.0) as u64)
+    }
+}
+
+/// What OpenRouter takes for a request, in dollars. It's in the usage.
+#[derive(Default, Deserialize)]
+struct Charge {
+    #[serde(default, deserialize_with = "lenient")]
+    cost: Option<f64>,
+    /// The user has given OpenRouter a key of somebody who has the model. Then that one also gets something.
+    #[serde(default, deserialize_with = "lenient")]
+    is_byok: bool,
+    #[serde(default, deserialize_with = "lenient")]
+    cost_details: ChargeDetails,
+}
+
+#[derive(Default, Deserialize)]
+struct ChargeDetails {
+    upstream_inference_cost: Option<f64>,
+}
+
+impl Charge {
+    fn cost(&self) -> Option<Cost> {
+        let others = self.cost_details.upstream_inference_cost;
+        let others = others.filter(|_| self.is_byok).unwrap_or_default();
+        Some(Cost::dollars((self.cost? + others).max(0.0)))
     }
 }
 

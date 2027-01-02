@@ -1,11 +1,9 @@
-//! Models for the agent: GitHub Copilot's sign-in, its model list and the three model APIs.
-//!
-//! The parts are separate, so that later providers can reuse them:
+//! Models for the agent, from GitHub Copilot and from others, and the three model APIs.
 //!
 //! - [`Provider`] sends requests and reads the replies. It speaks the three APIs, but knows
-//!   nothing about Copilot.
-//! - [`Access`] says which models there are and how to call them.
-//!   [`Copilot`](copilot::Copilot) is the only one so far.
+//!   nothing about a sign-in.
+//! - [`Access`] says which models there are and how to call them. There's [`Copilot`](copilot::Copilot), and
+//!   [`Keyed`] for a [`Company`] where the user has a key.
 //!
 //! ```no_run
 //! # use std::{path::PathBuf, sync::Arc};
@@ -24,14 +22,20 @@
 
 mod access;
 mod api;
+mod company;
 pub mod copilot;
 mod error;
 mod estimate;
+mod family;
 mod http;
+mod keyed;
+mod prices;
 mod provider;
 mod sse;
 
 pub use access::{Access, Endpoint, Model};
 pub use api::Api;
+pub use company::{ANTHROPIC, Company, Key, OPENROUTER};
 pub use http::Limits;
+pub use keyed::{Keyed, Options as KeyedOptions};
 pub use provider::Provider;

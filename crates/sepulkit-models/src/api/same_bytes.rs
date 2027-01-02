@@ -21,7 +21,10 @@ use serde_json::{json, value::to_raw_value};
 use sha2::{Digest, Sha256};
 
 use super::{Api, Files, Input, Prepared, hears, prepare, simulation::Dice};
-use crate::access::{Endpoint, Model};
+use crate::{
+    access::{Endpoint, Model},
+    company::{ANTHROPIC, Company, OPENROUTER},
+};
 
 const CONVERSATIONS: u64 = 400;
 
@@ -33,20 +36,44 @@ const SUMS: [(Api, &str); 3] = [
     (Api::ChatCompletions, "5f76dc23d19d7e6c545b5c21c0244f9e"),
 ];
 
+/// The same for what goes to companies where the user has a key.
+const SUMS_OF_COMPANIES: [(Api, &Company, &str); 3] = [
+    (
+        Api::Messages,
+        &ANTHROPIC,
+        "714b38a5355310116d856a758b5a364c",
+    ),
+    (
+        Api::Messages,
+        &OPENROUTER,
+        "afc17c783adfe205d4589301088a8716",
+    ),
+    (
+        Api::Responses,
+        &OPENROUTER,
+        "6aabb35818b9b2ac53946896e4a42ea4",
+    ),
+];
+
 #[test]
 fn an_update_changes_no_request() {
-    for (api, expected) in SUMS {
+    let companies = SUMS_OF_COMPANIES.map(|(api, company, sum)| (api, Some(company), sum));
+    let all = SUMS.into_iter().map(|(api, sum)| (api, None, sum));
+    for (api, company, expected) in all.chain(companies) {
         let mut all = Sha256::new();
         for seed in 1..=CONVERSATIONS {
-            let sent = send(api, seed);
+            let sent = send(api, company, seed);
             all.update((sent.body.len() as u64).to_be_bytes());
             all.update(&sent.body);
             // These decide about the headers.
             all.update([sent.strict, sent.changes_effort].map(u8::from));
+            if company.is_some() {
+                all.update([u8::from(sent.drops_thoughts)]);
+            }
         }
         let sum = all.finalize();
         let sum: String = sum[..16].iter().map(|it| format!("{it:02x}")).collect();
-        assert_eq!(sum, expected, "{api:?}");
+        assert_eq!(sum, expected, "{api:?}, {company:?}");
     }
 }
 
@@ -71,10 +98,10 @@ const IDS: [&str; 6] = [
     "a_very_long_one_that_no_server_of_openai_takes_because_it_has_more_than_64_characters",
 ];
 
-fn send(api: Api, seed: u64) -> Prepared {
+fn send(api: Api, company: Option<&'static Company>, seed: u64) -> Prepared {
     let mut dice = Dice::new(seed);
-    let model = model(api, &mut dice);
-    let history = history(&mut dice);
+    let model = model(api, company, &mut dice);
+    let history = history(&mut dice, &model);
     let effort = any(
         &mut dice,
         &[None, Some("low"), Some("high"), Some("none"), Some("max")],
@@ -84,7 +111,7 @@ fn send(api: Api, seed: u64) -> Prepared {
         &mut dice,
         &["", "You are a test agent.", &own, THIS_SESSION],
     );
-    let request = ModelRequest {
+    let mut request = ModelRequest {
         model: "a".into(),
         effort: effort.map(str::to_owned),
         asked: asked(&mut dice, history.len()),
@@ -99,12 +126,16 @@ fn send(api: Api, seed: u64) -> Prepared {
         expected: Expected::default(),
     };
     let files = Files::load(&request.history, hears(&model), &Made).unwrap();
+    let (strict, plain) = (dice.chance(10), dice.chance(20));
+    if company.is_some() {
+        request.started_with = dice.roll(request.history.len());
+    }
     let input = Input {
         model: &model,
         request: &request,
         files: &files,
-        strict: dice.chance(10),
-        plain: dice.chance(20),
+        strict,
+        plain,
     };
     prepare(&input).unwrap_or_else(|reason| panic!("{api:?}, conversation {seed}: {reason}"))
 }
@@ -113,7 +144,7 @@ fn any<T: Copy>(dice: &mut Dice, all: &[T]) -> T {
     all[dice.roll(all.len())]
 }
 
-fn model(api: Api, dice: &mut Dice) -> Model {
+fn model(api: Api, company: Option<&'static Company>, dice: &mut Dice) -> Model {
     let efforts = match dice.chance(70) {
         true => EFFORTS.map(str::to_owned).to_vec(),
         false => Vec::new(),
@@ -131,14 +162,15 @@ fn model(api: Api, dice: &mut Dice) -> Model {
             accepts_audio: dice.chance(50),
             price_step: None,
             cache_minutes: None,
-            cache_minutes_from_start: None,
+            cache_minutes_from_start: company.is_none().then_some(12 * 60),
             cache_renews: false,
             short_cache_minutes: None,
             new_effort_price: None,
             cache_prices: None,
         },
         name_there: "a".into(),
-        origin: None,
+        origin: company.map(|company| company.id.into()),
+        company,
         endpoint: Endpoint::new(api, "http://localhost", [], vec![]).unwrap(),
         system_role: "developer",
         adaptive_thinking: dice.chance(70),
@@ -180,7 +212,7 @@ fn asked(dice: &mut Dice, messages: usize) -> Vec<Asked> {
     asked.collect()
 }
 
-fn history(dice: &mut Dice) -> Vec<Arc<Message>> {
+fn history(dice: &mut Dice, model: &Model) -> Vec<Arc<Message>> {
     let mut history = Vec::new();
     for _ in 0..1 + dice.roll(12) {
         for _ in 0..dice.roll(3) {
@@ -192,7 +224,7 @@ fn history(dice: &mut Dice) -> Vec<Arc<Message>> {
                 parts: parts(dice),
             }));
         }
-        let reply = reply(dice);
+        let reply = reply(dice, model);
         let calls = reply.parts.iter().filter_map(|part| match part {
             AssistantPart::ToolCall(call) => Some(call.id.clone()),
             _ => None,
@@ -250,7 +282,7 @@ fn parts(dice: &mut Dice) -> Vec<Part> {
     parts.collect()
 }
 
-fn reply(dice: &mut Dice) -> AssistantMessage {
+fn reply(dice: &mut Dice, model: &Model) -> AssistantMessage {
     let mut parts = Vec::new();
     if dice.chance(30) {
         parts.push(AssistantPart::Thinking("Let me see.".into()));
@@ -286,8 +318,12 @@ fn reply(dice: &mut Dice) -> AssistantMessage {
                 json!({ "role": "assistant", "content": said, "opaque": "abc" })
             }
         };
+        let is_own = api == model.endpoint.api;
         NativeReply {
-            api: api.name().into(),
+            api: match is_own {
+                true => model.mark(),
+                false => api.name().into(),
+            },
             body: to_raw_value(&body).unwrap().into(),
         }
     });

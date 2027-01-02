@@ -14,7 +14,7 @@ use serde_json::{
 };
 
 use super::{
-    Bill, Input, Progress, ReadReply, Sorted,
+    Bill, Charge, Input, Progress, ReadReply, Routing, Sorted,
     effort::{Change, Efforts},
     half_known,
     history::{Entry, File, Piece, entries, note},
@@ -25,7 +25,7 @@ use super::{
     sealed_tokens,
     thoughts::{Thoughts, Transformation},
 };
-use crate::{access::Model, error::Complaint};
+use crate::{access::Model, company::Company, error::Complaint};
 
 /// For the user. What the server says about this is for people who copy models.
 const NO_THOUGHTS: &str = "Claude doesn't say what it has thought, and this looked like a question \
@@ -46,6 +46,10 @@ struct Body<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     system: Vec<Block<'a>>,
     messages: Vec<Turn<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<Routing>,
 }
 
 #[derive(Serialize)]
@@ -256,6 +260,10 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
         input_schema: Sorted(&tool.parameters),
         eager_input_streaming: true,
     });
+    let on_mismatch = match input.strict {
+        true => Some("error"),
+        false => input.drops_thoughts().then_some("drop_block"),
+    };
     serde_json::to_vec(&Body {
         model: &input.model.name_there,
         max_tokens: input.max_output(),
@@ -263,14 +271,16 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
         thinking: input.model.adaptive_thinking.then(|| Thinking {
             r#type: "adaptive",
             display: "summarized",
-            block_binding: input.strict.then_some(BlockBinding {
-                prefix_mismatch_behavior: "error",
+            block_binding: on_mismatch.map(|behavior| BlockBinding {
+                prefix_mismatch_behavior: behavior,
             }),
         }),
         output_config: efforts.whole.map(|effort| OutputConfig { effort }),
         tools: tools.collect(),
         system,
         messages,
+        session_id: input.session(),
+        provider: input.routing(),
     })
 }
 
@@ -377,10 +387,13 @@ struct Counters {
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    #[serde(flatten)]
+    charge: Charge,
 }
 
 pub(super) struct Reader {
     model: String,
+    company: Option<&'static Company>,
     /// See [`Model::mark`].
     mark: String,
     tools: Arc<[ToolSpec]>,
@@ -422,6 +435,7 @@ impl Reader {
     pub fn new(model: &Model, tools: Arc<[ToolSpec]>, thoughts: Thoughts) -> Self {
         Self {
             model: model.info.id.clone(),
+            company: model.company,
             mark: model.mark(),
             tools,
             thoughts,
@@ -506,7 +520,11 @@ impl Reader {
             cache_read_input_tokens,
             cache_creation_input_tokens,
             output_tokens,
+            charge,
         } = usage;
+        if self.company.is_some() {
+            self.cost = charge.cost().or(self.cost);
+        }
         let known = &mut self.usage;
         known.input_tokens = input_tokens.or(known.input_tokens);
         known.cache_read_input_tokens = cache_read_input_tokens.or(known.cache_read_input_tokens);
@@ -594,7 +612,9 @@ impl ReadReply for Reader {
                 }
             }
             "message_stop" => self.ended = true,
-            "error" => return Err(Complaint::from_stream(&parse(data)?).into_error()),
+            "error" => {
+                return Err(Complaint::from_stream(self.company, &parse(data)?).into_error());
+            }
             "content_block_stop" => self.end(event.index),
             "ping" => {}
             other => tracing::debug!(event = other, "unknown event"),
