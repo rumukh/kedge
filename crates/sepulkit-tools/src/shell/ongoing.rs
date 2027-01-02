@@ -43,7 +43,7 @@ use super::{
     output::{self, Collected, Output, RECENT},
 };
 use crate::{
-    Hidden, checks,
+    Hidden, checks, paths,
     process::{Call, Effort, End, Limit, Packed, Paused, Stays, Stop, Thing, ThingRef, Watch},
 };
 
@@ -255,6 +255,12 @@ impl Ongoing {
         let of_session = all.values().filter(|command| command.session == session);
         let of_session = of_session.filter(|command| command.was_let_go());
         of_session.map(|command| command.call).collect()
+    }
+
+    /// Whether one of those is locked in.
+    pub(super) fn has_locked(&self, session: SessionId) -> bool {
+        let mut calls = self.of(session).into_iter();
+        calls.any(|call| self.get(call).is_some_and(|it| it.stranger.is_some()))
     }
 
     /// The sessions that have some.
@@ -573,6 +579,9 @@ struct Package {
     /// See [`Watched::expected`].
     #[serde(default)]
     expected: Option<Duration>,
+    /// See [`Watched::stranger`].
+    #[serde(default)]
+    stranger: Option<PathBuf>,
 }
 
 /// A command, from its start to its end.
@@ -611,6 +620,10 @@ pub(super) struct Watched {
     folder: Option<PathBuf>,
     /// Whether it stays until somebody stops it.
     pub is_server: bool,
+    /// If it's locked in: what its agent has to know if it fails. The next host doesn't know that any more.
+    pub about_lock: Option<&'static str>,
+    /// If it's locked in: the folder that the user doesn't trust.
+    pub stranger: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -659,6 +672,8 @@ impl Watched {
             place: None,
             folder,
             is_server: false,
+            about_lock: None,
+            stranger: None,
         })
     }
 
@@ -686,6 +701,7 @@ impl Watched {
             folder: self.folder.clone(),
             is_server: self.is_server,
             expected: self.expected,
+            stranger: self.stranger.clone(),
         }
     }
 
@@ -705,7 +721,11 @@ impl Watched {
             folder,
             is_server,
             expected,
+            stranger,
         } = package;
+        if let Some(folder) = stranger.as_deref().and_then(|it| paths::real(it).ok()) {
+            paths::git::strangers_are_in(&folder);
+        }
         let now = Instant::now();
         let output = Output::unpack(output, hidden);
         let command = Self {
@@ -714,6 +734,7 @@ impl Watched {
             has_begun: watch::Sender::new(true),
             remembered: Mutex::new(remembered),
             is_server,
+            stranger,
             place,
             expected: expected.or(limit),
             // It takes a moment until somebody measures that again.
@@ -1051,13 +1072,9 @@ mod tests {
         );
     }
 
-    /// This is how the first version packs a command that could do it. All later ones have to
-    /// understand that, and it has to understand them, because users can also go back.
-    #[test]
-    fn versions_understand_each_other() {
-        let folder = tempfile::tempdir().unwrap();
-        let file = folder.path().join("1.txt");
-        fs::write(&file, "one\nready\n 50%\r").unwrap();
+    /// This is how the first version packs a command that could do it.
+    fn first_package(file: &Path) -> Value {
+        fs::write(file, "one\nready\n 50%\r").unwrap();
         let time = |secs: u64| json!({ "secs": secs, "nanos": 5 });
         let parts = match cfg!(windows) {
             true => json!({
@@ -1073,7 +1090,7 @@ mod tests {
             }),
             false => json!({ "guardian": 4711, "program": 4712 }),
         };
-        let first = json!({
+        json!({
             "call": "019b6f3e-0000-7000-8000-000000000001",
             "session": "019b6f3e-0000-7000-8000-000000000002",
             "command": "npm run dev",
@@ -1103,7 +1120,15 @@ mod tests {
             "used": time(180),
             "programs": ["/sepulkit/versions/0.7.0"],
             "remembered": { "looks": 3 },
-        });
+        })
+    }
+
+    /// All later ones have to understand that, and it has to understand them, because users can also go back.
+    #[test]
+    fn versions_understand_each_other() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("1.txt");
+        let first = first_package(&file);
         let package = serde_json::from_value(first.clone()).unwrap();
         let (command, program) = Watched::unpack(package, &Hidden::default()).unwrap();
         let about = |time: Duration| time.as_secs() / 60;
@@ -1129,6 +1154,29 @@ mod tests {
         assert_eq!(written, b"one\nready\n 50%\r\xa9 100%\n");
         let now = serde_json::to_value(command.pack(program)).unwrap();
         assert!(has_all(&now, &first), "{now:#}");
+    }
+
+    /// What the last host has locked in still runs there. So this one has to hold the settings of the repository, too.
+    #[cfg(windows)]
+    #[test]
+    fn the_next_host_knows_where_strangers_are_at_work() {
+        use crate::testing::{are_settings_held, make_repository};
+
+        let folder = tempfile::tempdir().unwrap();
+        let top = paths::real(folder.path()).unwrap();
+        make_repository(&top);
+        let mut package = first_package(&top.join("1.txt"));
+        for (stranger, is_held) in [(None, false), (Some(folder.path()), true)] {
+            package["stranger"] = json!(stranger);
+            let (command, program) = Watched::unpack(
+                serde_json::from_value(package.clone()).unwrap(),
+                &Hidden::default(),
+            )
+            .unwrap();
+            assert_eq!(are_settings_held(&top), is_held);
+            // And so does the one after that.
+            assert_eq!(json!(command.pack(program))["stranger"], json!(stranger));
+        }
     }
 
     /// Whether everything is still there, with the same names and kinds.

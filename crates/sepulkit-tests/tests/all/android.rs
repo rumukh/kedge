@@ -273,6 +273,17 @@ impl Phone {
         });
     }
 
+    /// An emulator can be silent where a real phone isn't.
+    fn let_it_ring(&self) {
+        // After its very first start, Android is silent until somebody has gone through its setup. This one may have
+        // none, so this does the same to the status bar, and that's what Android waits for.
+        for is_on in ["true", "false"] {
+            self.shell(["cmd", "statusbar", "disable-for-setup", is_on]);
+        }
+        // Newer versions become silent if there are many notifications in a short time, and each run has many.
+        self.shell(["settings put system notification_cooldown_enabled 0"]);
+    }
+
     /// Android doesn't let each notification ring, but it writes down what it has done.
     fn wait_for_sound(&self, talk: &Talk) {
         let alerts = "logcat -b events -d -v raw notification_alert:I '*:S'";
@@ -904,8 +915,7 @@ async fn a_phone_in_a_pocket_rings() {
     let (server, line, mut there) = server().await;
     let phone = Phone::with_new_app(&limit);
     phone.allow_everything();
-    // Newer versions of Android become silent if there are many notifications in a short time, and each run has many.
-    phone.shell(["settings put system notification_cooldown_enabled 0"]);
+    phone.let_it_ring();
     phone.pair(&there, &line, "At once").await;
     // The first question comes while the app is still on the screen, but nobody looks at it any more.
     let home = SlowHome::new(&phone);

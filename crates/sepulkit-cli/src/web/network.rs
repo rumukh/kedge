@@ -6,16 +6,19 @@
 //! stranger could have given another answer in the meantime.
 
 use std::{
+    env,
     error::Error,
     fmt,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
+use if_addrs::IfAddr;
 use reqwest::{
     Response,
     dns::{Addrs, Name, Resolve, Resolving},
 };
+use sepulkit_link::FAR_MARK;
 use tokio::net::lookup_host;
 use url::Url;
 
@@ -23,6 +26,8 @@ use url::Url;
 pub struct Network {
     pub names: Arc<dyn Resolve>,
     pub is_near: fn(IpAddr) -> bool,
+    /// Whether not even the first address may be in the user's own network.
+    pub only_far: bool,
 }
 
 impl Default for Network {
@@ -30,6 +35,7 @@ impl Default for Network {
         Self {
             names: Arc::new(Names),
             is_near: is_near_address,
+            only_far: env::var_os(FAR_MARK).is_some(),
         }
     }
 }
@@ -149,8 +155,27 @@ fn is_near_address(address: IpAddr) -> bool {
             Some(ip) => is_near_address(ip.into()),
             None => {
                 let is_nowhere = ip == Ipv6Addr::UNSPECIFIED;
-                ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local() || is_nowhere
+                ip.is_loopback()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+                    || is_nowhere
+                    || is_neighbour(ip)
             }
         },
     }
+}
+
+/// Everybody at home has such an address in the internet, too. Only its beginning says that it's the same network.
+fn is_neighbour(address: Ipv6Addr) -> bool {
+    let own = if_addrs::get_if_addrs().unwrap_or_default();
+    own.iter().any(|own| match &own.addr {
+        IfAddr::V6(own) => have_same_start(own.ip, address, own.prefixlen),
+        IfAddr::V4(_) => false,
+    })
+}
+
+pub fn have_same_start(one: Ipv6Addr, other: Ipv6Addr, bits: u8) -> bool {
+    let same = (one.to_bits() ^ other.to_bits()).leading_zeros();
+    // With a few bits, it's no network but the way to all others.
+    bits >= 8 && same >= bits.into()
 }

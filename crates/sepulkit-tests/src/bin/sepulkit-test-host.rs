@@ -9,7 +9,7 @@ use std::{
 };
 
 use sepulkit_core::agent::Limits;
-use sepulkit_host::{Parts, Programs, Source};
+use sepulkit_host::{Parts, Programs, Source, for_strangers};
 use sepulkit_instructions::UserFolders;
 use sepulkit_link::place::Place;
 use sepulkit_supervisor::run::own_folder;
@@ -121,7 +121,13 @@ fn main() -> ExitCode {
         let crash = place.folder.join("crash");
         let leak = Leak::from_env(&probe).map(Arc::new);
         models.leak.clone_from(&leak);
-        let real = Tools::with_programs(Vec::new(), &[], Some(place.saved()), hidden.clone())?;
+        let mut strangers = for_strangers(place);
+        // Only for tests that say so, also if everybody has it one day: developers run these on their own computers.
+        let settings = std::fs::read(place.folder.join("settings.json")).unwrap_or_default();
+        let settings: serde_json::Value = serde_json::from_slice(&settings).unwrap_or_default();
+        strangers.are_wanted &= settings["lock"] == true;
+        let (saved, strangers) = (Some(place.saved()), Some(strangers));
+        let real = Tools::with_programs(Vec::new(), &[], saved, strangers, hidden.clone())?;
         let real = Arc::new(real);
         let ongoing = real.ongoing().clone();
         let shell = real.all().iter().find(|it| it.spec().name == "shell");
@@ -162,6 +168,7 @@ fn main() -> ExitCode {
             first_use: "Making up some models.",
             tools,
             ongoing,
+            locks: real.locks().clone(),
             shell: "none",
             // Not the ones of whoever runs the tests.
             user_folders: UserFolders {

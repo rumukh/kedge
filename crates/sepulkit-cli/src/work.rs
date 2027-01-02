@@ -1351,10 +1351,18 @@ pub fn describe_trust(link: &Link, talk: &Talk) -> Option<String> {
         true => " It also ignores the instructions and skills in there.",
         false => "",
     };
-    Some(format!(
-        "You don't trust this folder yet, so the agent asks before it changes anything or runs a \
-         command.{ignored}"
-    ))
+    Some(match extra.locked {
+        true => format!(
+            "You don't trust this folder yet, so its commands are locked in: they can only change this \
+             folder, can't open your other files, and have no internet connection of their own until you \
+             agree. That protects you from mistakes and from most harmful programs, but not from every \
+             one.{ignored}"
+        ),
+        false => format!(
+            "You don't trust this folder yet, so the agent asks before it changes anything or runs a \
+             command.{ignored}"
+        ),
+    })
 }
 
 /// Where an open session comes from, if that's another program.

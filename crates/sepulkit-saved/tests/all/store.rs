@@ -301,6 +301,42 @@ fn nothing_comes_back_through_a_link() {
     assert_eq!(read("other/a/a.txt"), b"a");
 }
 
+/// The same with a program that's still at work in there. Between a look at the folder and its end, there's only a moment.
+#[cfg(windows)]
+#[test]
+fn nobody_leads_a_file_elsewhere_at_the_last_moment() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let world = World::new();
+    for number in 0..300 {
+        world.write(&format!("shop/a/{number}.txt"), "made up");
+    }
+    assert_eq!(delete(&world, "shop/a").saved.len(), 300);
+    let [place, aside, link, theirs] =
+        ["shop/a", "shop/aside", "shop/link", "theirs"].map(|name| world.path(name));
+    fs::create_dir(&aside).unwrap();
+    fs::create_dir(&theirs).unwrap();
+    link_folder(&theirs, &link);
+    let is_over = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for number in 0.. {
+                let _ = fs::create_dir(&place);
+                let _ = fs::rename(&place, aside.join(number.to_string()));
+                let _ = fs::rename(&link, &place);
+                let _ = fs::rename(&place, &link);
+                if is_over.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        });
+        let back = bring_back(&world.store());
+        is_over.store(true, Ordering::Relaxed);
+        assert!(back.contains(&Back::Restored), "{:?}", back[0]);
+    });
+    assert_eq!(fs::read_dir(&theirs).unwrap().count(), 0);
+}
+
 #[test]
 fn nothing_is_overwritten_when_something_comes_back() {
     let world = World::new();

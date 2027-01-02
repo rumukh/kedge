@@ -595,6 +595,12 @@ impl Host {
         trusted.any(|trusted| self.paths.is_in(folder, &trusted))
     }
 
+    /// Whether commands are locked in there if the user doesn't trust the folder.
+    pub fn locks_strangers(&self) -> bool {
+        let about = self.about.as_ref();
+        about.is_some_and(|about| about.locks_strangers)
+    }
+
     /// Whether nothing asks in the sessions there, unless one of them says something else.
     pub fn allows_all(&self) -> bool {
         self.allows_all_in(&SessionExtra::default())

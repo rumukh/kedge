@@ -27,7 +27,10 @@ use sepulkit_extension_messages::{
     Answer, Author, Confirmation, Event, Failure, FailureKind, HookName, Listed, ListedStatus,
     ListedVersion, Manifest, Needs, PanelSpec, PanelState, Setback, Task, parts::Part, quoted,
 };
-use sepulkit_store::extensions::{Care, Extensions as Store, Installed, SavedState, VersionInfo};
+use sepulkit_store::{
+    Care,
+    extensions::{Extensions as Store, Installed, SavedState, VersionInfo},
+};
 use sepulkit_tools::{Access, Kept};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};

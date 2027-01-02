@@ -493,7 +493,7 @@ impl Ext {
                     false => Ok(None),
                 };
                 let mut reasons = Vec::new();
-                if !workplace.trusted && !tool.read_only {
+                if needs_trust(&tool, workplace) {
                     reasons.push(UNTRUSTED.to_owned());
                 }
                 match question {
@@ -586,6 +586,12 @@ impl Ext {
     }
 }
 
+/// Whether the user has to agree, because they don't trust the folder. If commands may use the internet there, they could
+/// send away what a tool has only read.
+fn needs_trust(tool: &ExtensionTool, place: &Workplace) -> bool {
+    !place.trusted && (!tool.read_only || place.internet)
+}
+
 /// What a tool wants the user to know before it runs. They have to see that this isn't from Sepulkit.
 /// Another version can mean something else with the same question.
 fn asked_by(version: &Version, question: &str) -> String {
@@ -652,7 +658,7 @@ impl Ext {
         let (name, tool_name) = (&*version.name, tool.name.as_str());
         let approved = context.approved.as_deref();
         // It may be another version than the one that was checked.
-        if !context.place.trusted && !tool.read_only && approved.is_none() {
+        if needs_trust(tool, &context.place) && approved.is_none() {
             return Some(failed(CHANGED));
         }
         let mut is_confirmed = false;

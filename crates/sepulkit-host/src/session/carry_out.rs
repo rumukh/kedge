@@ -21,7 +21,7 @@ use sepulkit_link::{
     extension::{self, Timing},
     files,
 };
-use sepulkit_store::StoreError;
+use sepulkit_store::{Care, StoreError};
 use uuid::Uuid;
 
 use super::open::Open;
@@ -119,7 +119,7 @@ impl Open {
         match action {
             StateAction::SessionTitleChanged(change) => {
                 let title: String = change.title.trim().chars().take(LONGEST_TITLE).collect();
-                self.agent.set_title(title)?;
+                self.agent.set_title(title, Care::Sync)?;
                 self.tell_session(action.clone());
             }
             StateAction::SessionIsReadChanged(change) => {

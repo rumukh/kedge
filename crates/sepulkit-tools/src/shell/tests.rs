@@ -169,15 +169,19 @@ async fn while_the_shell_is_elsewhere_the_other_tools_name_the_whole_path() {
         let change =
             |from: &str, to: &str| json!({ "path": "a.txt", "old_text": from, "new_text": to });
         let calls: [(&dyn Tool, Value, String); 5] = [
-            (&Read::new(Arc::default()), json!({ "path": "a.txt" }), read),
+            (
+                &Read::new(Arc::default(), Arc::default()),
+                json!({ "path": "a.txt" }),
+                read,
+            ),
             // Here, the call itself says it.
             (
-                &Read::new(Arc::default()),
+                &Read::new(Arc::default(), Arc::default()),
                 json!({ "path": a }),
                 "a.txt\n".into(),
             ),
             (
-                &Read::new(Arc::default()),
+                &Read::new(Arc::default(), Arc::default()),
                 json!({ "path": "b.txt" }),
                 missing,
             ),
@@ -238,7 +242,10 @@ async fn a_missing_file_can_be_close_by() {
     ];
     for (path, expected) in steps {
         let outcome = session
-            .call(&Read::new(Arc::default()), json!({ "path": path }))
+            .call(
+                &Read::new(Arc::default(), Arc::default()),
+                json!({ "path": path }),
+            )
             .await;
         let others = expected
             .iter()

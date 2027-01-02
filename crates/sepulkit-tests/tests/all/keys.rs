@@ -37,13 +37,13 @@ use crate::{
     sources::until_cost,
 };
 
-const KEY: &str = "sk-ant-api03-q7Zr_0mXw4TbN9cLhV2sYdKe8uJfGa1PoRi5-EnBtQxWzCk3MvHy6DlUgIjSAA";
+pub const KEY: &str = "sk-ant-api03-q7Zr_0mXw4TbN9cLhV2sYdKe8uJfGa1PoRi5-EnBtQxWzCk3MvHy6DlUgIjSAA";
 const NEXT_KEY: &str =
     "sk-ant-api03-Lw8Kp_2nRt5VxCz7BmQj4HgFd9SaYe3UiOo6-TyNrMkEbWqDlXhGv1JcZuPfIsAA";
 const ROUTER_KEY: &str = "sk-or-v1-5f0d93c1a7e24b86d8f31c09e5b7a2466cd1f08e3a9b7452";
 
 /// What stands for a key where there was one.
-const HIDDEN: &str = "<key hidden by Sepulkit>";
+pub const HIDDEN: &str = "<key hidden by Sepulkit>";
 
 const OPUS: &str = "anthropic/claude-opus-5.6";
 
@@ -67,7 +67,7 @@ fn enter(rig: &Rig, arguments: &[&str], key: &str) -> Done {
     end(command)
 }
 
-fn add(rig: &Rig, source: &str, key: &str) -> Done {
+pub fn add(rig: &Rig, source: &str, key: &str) -> Done {
     let done = enter(rig, &["source", "add", source], key);
     assert_eq!(done.code, 0, "{done:?}");
     done
@@ -114,7 +114,7 @@ fn parts_of(key: &str) -> Vec<String> {
 }
 
 #[track_caller]
-fn assert_has_no_key(what: &str, text: &str) {
+pub fn assert_has_no_key(what: &str, text: &str) {
     for key in [KEY, NEXT_KEY, ROUTER_KEY] {
         let found = parts_of(key).into_iter().find_map(|part| text.find(&part));
         if let Some(at) = found {
@@ -130,7 +130,7 @@ fn assert_has_no_key(what: &str, text: &str) {
 
 /// Every file in there, except for the one that's made for keys.
 #[track_caller]
-fn assert_no_file_has_a_key(folder: &Path) {
+pub fn assert_no_file_has_a_key(folder: &Path) {
     let mut open = vec![folder.to_owned()];
     let mut count = 0;
     while let Some(path) = open.pop() {
@@ -603,6 +603,10 @@ async fn a_key_that_an_agent_finds_is_seen_by_nobody() {
             assert_has_no_key("a command", &format!("{}{}", done.out, done.err));
         }
     }
+    // Somebody could have watched, too.
+    let events = format!("{:?}", client.events);
+    assert!(events.contains(HIDDEN));
+    assert_has_no_key("an event", &events);
     // What the companies got of it is only what they know us by.
     let asked = companies.asked();
     assert!(asked.iter().any(|it| it.rest.contains(HIDDEN)));

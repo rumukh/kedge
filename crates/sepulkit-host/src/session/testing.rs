@@ -76,6 +76,7 @@ impl Testing {
             first_use: "",
             tools: Vec::new(),
             ongoing: tools.ongoing().clone(),
+            locks: tools.locks().clone(),
             shell: "none",
             programs: Programs {
                 engine: folder.join("engine"),

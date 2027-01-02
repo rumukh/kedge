@@ -33,6 +33,13 @@ impl OwnPrograms {
         self.0.iter().map(PathBuf::from).collect()
     }
 
+    /// Those for commands that are locked in. `sepulkit` can't reach its host from there, so they don't get it.
+    pub fn in_lock(&self) -> Vec<PathBuf> {
+        let mut folders = self.folders();
+        folders.retain(|it| !it.join("sepulkit.exe").exists());
+        folders
+    }
+
     pub fn add_to(&self, variables: &mut Variables) {
         let path = variables.get("PATH").and_then(|path| self.behind(path));
         if let Some(path) = path {

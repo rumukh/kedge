@@ -815,7 +815,14 @@ impl Drop for Rig {
             #[cfg(windows)]
             {
                 check_the_real_ones(self.folder.path());
-                let left = hosts::left_behind(&self.place.folder);
+                let mut left = hosts::left_behind(&self.place.folder);
+                // A host can also end by itself while it creates a process. That's a matter for its supervisor, and
+                // most tests have none.
+                if !self.is_supervised {
+                    left.retain(|it| {
+                        !hosts::kill(it.number, Some(it.created), Path::new(&it.name))
+                    });
+                }
                 assert!(left.is_empty(), "nobody can wake these up: {left:?}");
             }
         }
@@ -946,6 +953,12 @@ impl Follower {
     pub async fn next(&mut self) {
         let event = self.incoming.recv().await;
         self.take(event.expect("the client goes on forever"));
+    }
+
+    /// Takes the next thing that has already happened. Returns whether there was one.
+    pub fn try_next(&mut self) -> bool {
+        let event = self.incoming.try_recv().ok();
+        event.map(|event| self.take(event)).is_some()
     }
 
     /// Waits until this finds something.

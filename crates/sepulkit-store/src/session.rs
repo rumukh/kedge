@@ -4,8 +4,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use sepulkit_core::{
     agent::{
-        Action, Agent, Changed, Entry, Event, Input, Output, Record, Refusal, Setup, Step, Taken,
-        Turn, TurnEnd,
+        Action, Agent, Changed, Entry, Event, Input, Kept, Output, Record, Refusal, Setup, Step,
+        Taken, Turn, TurnEnd,
     },
     id::{GrantId, PromptId},
     time::Timestamp,
@@ -13,8 +13,8 @@ use sepulkit_core::{
 use serde_json::Value;
 
 use crate::{
-    SessionInfo, Store, StoreError,
-    file::{SessionFile, read_turn},
+    Care, SessionInfo, Spent, Store, StoreError,
+    file::{SessionFile, read_cost, read_times_kept, read_turn},
     store::Ticket,
 };
 
@@ -26,7 +26,7 @@ pub struct Session {
     agent: Agent,
     file: SessionFile,
     info: SessionInfo,
-    /// Whether the index knows that there may be something to do.
+    /// Whether the index knows that there may be something to do, and a power cut doesn't change that.
     marked: bool,
     /// The time of the last change that the index knows.
     listed: Timestamp,
@@ -157,7 +157,7 @@ impl Session {
             info.grants = self.agent.grants();
             // In this order: a crash in between may leave a mark without a reason, but no reason
             // without a mark.
-            self.mark()?;
+            self.mark(Care::Sync)?;
             let records = &self.held_back.records;
             self.file.append(records, &info, is_unfinished, has_moved)?;
             self.held_back.records.clear();
@@ -181,10 +181,10 @@ impl Session {
         self.listed = self.info.changed;
     }
 
-    fn mark(&mut self) -> Result<(), StoreError> {
+    fn mark(&mut self, care: Care) -> Result<(), StoreError> {
         if !self.marked {
-            self.store.index().mark(self.info.id)?;
-            self.marked = true;
+            self.store.index().mark(self.info.id, care)?;
+            self.marked = care == Care::Sync;
         }
         Ok(())
     }
@@ -212,9 +212,9 @@ impl Session {
         &self.info
     }
 
-    pub fn set_title(&mut self, title: String) -> Result<(), StoreError> {
-        self.mark()?;
-        self.file.set_title(&title)?;
+    pub fn set_title(&mut self, title: String, care: Care) -> Result<(), StoreError> {
+        self.mark(care)?;
+        self.file.set_title(&title, care)?;
         self.info.title = title;
         self.show_info();
         Ok(())
@@ -244,9 +244,14 @@ impl Session {
     }
 
     /// Changes one of the [host's own values](SessionInfo::extra). `None` removes it.
-    pub fn set_extra(&mut self, key: &str, value: Option<Value>) -> Result<(), StoreError> {
-        self.mark()?;
-        self.file.set_extra(key, value.as_ref())?;
+    pub fn set_extra(
+        &mut self,
+        key: &str,
+        value: Option<Value>,
+        care: Care,
+    ) -> Result<(), StoreError> {
+        self.mark(care)?;
+        self.file.set_extra(key, value.as_ref(), care)?;
         match value {
             Some(value) => drop(self.info.extra.insert(key.to_owned(), value)),
             None => drop(self.info.extra.remove(key)),
@@ -255,10 +260,35 @@ impl Session {
         Ok(())
     }
 
+    /// Whether a power cut could still undo something that was [saved quickly](Care::Quick).
+    pub fn is_at_risk(&self) -> bool {
+        self.file.is_at_risk()
+    }
+
+    /// From now on, it can't any more. Waits for the disk, but not for anybody who has the file locked. Then it's for
+    /// later.
+    pub fn settle(&mut self) -> Result<(), StoreError> {
+        self.file.settle()
+    }
+
     fn show_info(&mut self) {
         // What's held back isn't in the file yet, so somebody has to look at it again.
-        self.marked = self.agent.is_unfinished() || !self.held_back.records.is_empty();
-        self.update_index();
+        let is_unfinished = self.agent.is_unfinished() || !self.held_back.records.is_empty();
+        self.store.update_index(&self.info, is_unfinished);
+        self.listed = self.info.changed;
+        self.marked &= is_unfinished;
+    }
+
+    /// The same as [`Reader::cost`](crate::Reader::cost), but it doesn't have to open the file for that. On Windows, a
+    /// virus scanner looks at a file again when somebody opens it after a change, and that takes much longer than the
+    /// rest.
+    pub fn cost(&self) -> Result<Option<Spent>, StoreError> {
+        read_cost(self.file.db())
+    }
+
+    /// The same as [`Reader::times_kept`](crate::Reader::times_kept).
+    pub fn times_kept(&self) -> Result<Vec<Kept>, StoreError> {
+        read_times_kept(self.file.db())
     }
 
     /// The running turn, including the reply that's still being written. Large outputs are left

@@ -61,6 +61,9 @@ pub struct Marks {
     /// whether it's one only depends on its folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<Project>,
+    /// The user has moved it, so it has done something in another folder before.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub moved: bool,
     /// The folder that Sepulkit has made for it when it was a chat, or for the one whose agent has started it. It stays
     /// the same if the session moves to another one. See [`Chats::of`].
     #[serde(skip_serializing_if = "Option::is_none")]

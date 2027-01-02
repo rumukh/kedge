@@ -1,5 +1,5 @@
-//! Writes a [FlatBuffer](https://flatbuffers.dev/internals/), as far as Windows wants one: tables with texts, lists of
-//! texts and a few numbers.
+//! Writes a [FlatBuffer](https://flatbuffers.dev/internals/), as far as Windows wants one: tables with texts, lists and
+//! a few numbers.
 
 /// What's in a field of a table.
 pub enum Value {
@@ -8,8 +8,9 @@ pub enum Value {
     Pair(u16, u16),
     Long(u64),
     Text(String),
-    Texts(Vec<String>),
     Table(Fields),
+    /// Each of them is a text or a table.
+    List(Vec<Value>),
 }
 
 /// By their places in the table. Whatever is missing has its usual value.
@@ -33,7 +34,7 @@ impl Value {
             Self::Byte(_) => (1, 1),
             Self::Pair(..) => (4, 2),
             Self::Long(_) => (8, 8),
-            Self::Text(_) | Self::Texts(_) | Self::Table(_) => (4, 4),
+            Self::Text(_) | Self::Table(_) | Self::List(_) => (4, 4),
         }
     }
 }
@@ -81,28 +82,25 @@ impl Buffer {
             let (Some(place), Some(value)) = (place, field) else {
                 continue;
             };
-            let at = table + place;
-            let to = match value {
-                Value::Byte(number) => {
-                    self.put(at, &[*number]);
-                    continue;
-                }
-                Value::Pair(first, second) => {
-                    self.put(at, &first.to_le_bytes());
-                    self.put(at + 2, &second.to_le_bytes());
-                    continue;
-                }
-                Value::Long(number) => {
-                    self.put(at, &number.to_le_bytes());
-                    continue;
-                }
-                Value::Text(text) => self.text(text),
-                Value::Texts(texts) => self.texts(texts),
-                Value::Table(fields) => self.table(fields),
-            };
-            self.lead(at, to);
+            self.value(table + place, value);
         }
         table
+    }
+
+    /// What doesn't fit there comes behind everything else.
+    fn value(&mut self, at: usize, value: &Value) {
+        let to = match value {
+            Value::Byte(number) => return self.put(at, &[*number]),
+            Value::Pair(first, second) => {
+                self.put(at, &first.to_le_bytes());
+                return self.put(at + 2, &second.to_le_bytes());
+            }
+            Value::Long(number) => return self.put(at, &number.to_le_bytes()),
+            Value::Text(text) => self.text(text),
+            Value::Table(fields) => self.table(fields),
+            Value::List(all) => self.list(all),
+        };
+        self.lead(at, to);
     }
 
     fn text(&mut self, text: &str) -> usize {
@@ -114,14 +112,13 @@ impl Buffer {
         at
     }
 
-    fn texts(&mut self, texts: &[String]) -> usize {
+    fn list(&mut self, all: &[Value]) -> usize {
         let at = self.align(4);
-        self.0.extend((texts.len() as u32).to_le_bytes());
+        self.0.extend((all.len() as u32).to_le_bytes());
         let first = self.0.len();
-        self.0.resize(first + 4 * texts.len(), 0);
-        for (index, text) in texts.iter().enumerate() {
-            let to = self.text(text);
-            self.lead(first + 4 * index, to);
+        self.0.resize(first + 4 * all.len(), 0);
+        for (index, value) in all.iter().enumerate() {
+            self.value(first + 4 * index, value);
         }
         at
     }
@@ -164,15 +161,23 @@ mod tests {
             str::from_utf8(&self.0[from..from + length]).unwrap()
         }
 
-        fn texts(&self, at: usize) -> Vec<&str> {
+        fn list(&self, at: usize) -> Vec<usize> {
             let places = (0..self.number(at, 4)).map(|index| at + 4 + 4 * index);
-            places.map(|at| self.text(self.follow(at))).collect()
+            places.map(|at| self.follow(at)).collect()
+        }
+
+        fn texts(&self, at: usize) -> Vec<&str> {
+            self.list(at).into_iter().map(|at| self.text(at)).collect()
         }
     }
 
     #[test]
     fn others_can_read_it() {
-        let texts = ["", "a", "C:\\Jürgen", "1234"].map(String::from);
+        let texts = ["", "a", "C:\\Jürgen", "1234"];
+        let list = |texts: &[&str]| {
+            let texts = texts.iter().map(|it| Value::Text((*it).into()));
+            Some(Value::List(texts.collect()))
+        };
         // Each length of the first text moves everything behind it.
         for length in 0..9 {
             let first = "x".repeat(length);
@@ -184,13 +189,17 @@ mod tests {
                     None,
                     Some(Value::Byte(7)),
                     Some(Value::Long(1 << 40)),
-                    Some(Value::Texts(texts.to_vec())),
-                    Some(Value::Texts(Vec::new())),
+                    list(&texts),
+                    list(&[]),
                     Some(Value::Table(vec![
                         None,
                         Some(Value::Table(vec![Some(Value::Byte(3))])),
                     ])),
                     None,
+                    Some(Value::List(vec![
+                        Value::Table(vec![Some(Value::Text("b".into()))]),
+                        Value::Table(vec![None, Some(Value::Byte(4))]),
+                    ])),
                 ],
             );
             assert_eq!(&bytes[4..8], b"TEST");
@@ -210,7 +219,13 @@ mod tests {
             let inner = reader.follow(reader.field(outer, 1).unwrap());
             assert_eq!(reader.number(reader.field(inner, 0).unwrap(), 1), 3);
             assert_eq!(reader.field(table, 8), None);
-            assert_eq!(reader.field(table, 9), None);
+            let [first, second] = *reader.list(reader.follow(field(9))) else {
+                panic!("there are two");
+            };
+            let text = reader.field(first, 0).unwrap();
+            assert_eq!(reader.text(reader.follow(text)), "b");
+            assert_eq!(reader.number(reader.field(second, 1).unwrap(), 1), 4);
+            assert_eq!(reader.field(table, 10), None);
         }
     }
 }

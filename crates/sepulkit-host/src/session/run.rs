@@ -29,7 +29,7 @@ use sepulkit_link::{
     automations::{RunEnd, RunResult, Waits, is_nothing},
     extension::Chain,
 };
-use sepulkit_store::{Reader, Store, StoreError};
+use sepulkit_store::{Care, Reader, Store, StoreError};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -342,8 +342,8 @@ impl Actor {
             // know that, too.
             open.set_read(false);
         }
-        // If the host dies after the prompt is saved, nobody comes here again.
-        if !open.save_marks() {
+        // If the host dies after the prompt is saved, nobody comes here again. They're on the disk with the prompt.
+        if !open.save_marks(Care::Quick) {
             return vec![not_taken(Trouble::NotSaved)];
         }
         let id = prompt.id;
@@ -413,8 +413,7 @@ impl Open {
     }
 
     /// What comes of the run that this session was made for stays with it, because its automation may be gone right
-    /// after that. Nobody waits until it's saved. If the host dies at that very moment, clients only know when the run
-    /// was.
+    /// after that. If the host dies at that very moment, clients only know when the run was.
     fn note_result(&mut self, news: &[News]) {
         let result = news.iter().find_map(|news| match news {
             News::Ended { how, said, .. } => result_of(how, said),
@@ -480,8 +479,9 @@ impl Open {
     /// What repeats here only goes on as long as the user wants this session. This comes last, because if the
     /// host dies right after it, the next one goes by what's saved here.
     pub fn tell_automations(&mut self, to: Whereabouts) {
-        if self.marks_due.is_some() {
-            self.save_marks();
+        // What the automations save is in another file, so this has to be on the disk first.
+        if self.marks_due.is_some() || self.agent.is_at_risk() {
+            self.save_marks(Care::Sync);
         }
         if let Some(names::Channel::Session(name)) = names::Channel::parse(&self.session_uri) {
             self.host.automations.has_moved(name, to);
@@ -1141,7 +1141,7 @@ mod tests {
         let first = prompt(Author::Sepulkit, Delivery::Queue);
         let work = Some(first.id);
         testing.turn_of(Prompt { work, ..first });
-        assert!(testing.open.save_marks());
+        assert!(testing.open.save_marks(Care::Quick));
         let Open { host, id, .. } = &testing.open;
         let saved = host.store.read(*id).unwrap().info().unwrap();
         let expected = RunResult {

@@ -16,7 +16,7 @@ use sepulkit_core::{
     time::Timestamp,
     tool::{CallCheck, ToolOutcome, ToolSpec},
 };
-use sepulkit_store::{NewSession, Session, Spent, Store, StoreError};
+use sepulkit_store::{Care, NewSession, Session, Spent, Store, StoreError};
 use serde_json::json;
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -617,8 +617,10 @@ fn the_list_of_sessions_can_be_rebuilt() {
     create(&store, 1);
     create(&store, 3);
     let mut session = create(&store, 2);
-    session.set_title("Better".into()).unwrap();
-    session.set_extra("read", Some(json!(true))).unwrap();
+    session.set_title("Better".into(), Care::Sync).unwrap();
+    session
+        .set_extra("read", Some(json!(true)), Care::Quick)
+        .unwrap();
     let later = NOW + Duration::from_secs(9);
     let grant = GrantId(Uuid::from_u128(7));
     session
@@ -649,6 +651,33 @@ fn the_list_of_sessions_can_be_rebuilt() {
     let again = store.delete(session_id(1));
     assert!(matches!(again, Err(StoreError::NotFound)));
     assert_eq!(store.list().unwrap().len(), 1);
+}
+
+/// If a host dies between the session and the list, it leaves the same behind as here, where the list refuses it.
+#[test]
+fn what_the_list_hasnt_heard_of_is_found_at_the_next_start() {
+    let folder = temporary_folder();
+    let store = open(folder.path());
+    let mut session = create(&store, 1);
+    let list = rusqlite::Connection::open(folder.path().join("index.db")).unwrap();
+    list.execute_batch(
+        "CREATE TRIGGER refuse BEFORE UPDATE OF info ON sessions
+         BEGIN SELECT RAISE(ABORT, 'The test wants it.'); END",
+    )
+    .unwrap();
+    session
+        .set_extra("read", Some(json!(true)), Care::Quick)
+        .unwrap();
+    drop((session, store));
+    list.execute_batch("DROP TRIGGER refuse").unwrap();
+    drop(list);
+
+    let store = open(folder.path());
+    assert!(!store.list().unwrap()[0].info.extra.contains_key("read"));
+    assert_eq!(store.unfinished().unwrap(), [session_id(1)]);
+    drop(reopen(&store, 1));
+    assert_eq!(store.list().unwrap()[0].info.extra["read"], true);
+    assert!(store.unfinished().unwrap().is_empty());
 }
 
 /// The host has to find them without opening every session, also if it died right after they came.

@@ -12,7 +12,7 @@ use sepulkit_core::{agent::Limits, blob::Blobs, model::ModelErrorKind};
 use sepulkit_extensions::{KEY_FILES, SECRET_FILES};
 use sepulkit_instructions::UserFolders;
 use sepulkit_link::{
-    place::{CHANGES, CHATS, DATA, Own, PRICES, PROGRAMS, Place},
+    place::{CHANGES, CHATS, DATA, Own, PRICES, PROGRAMS, Place, STRANGERS},
     sources::KeyPage,
     web::{Found, FoundPage},
 };
@@ -26,7 +26,7 @@ use sepulkit_tools::{Hidden, Tools};
 
 use crate::{
     Account, FORGET, KEEP_CONTENT, LINGER, LOOK_AT_CLOCK, OVERTIME, Offer, PATIENCE, Parts,
-    Programs, SILENCE, Search, SignedIn, User, start,
+    Programs, SILENCE, Search, SignedIn, User, settings::for_strangers, start,
 };
 
 pub fn main() -> ExitCode {
@@ -35,7 +35,7 @@ pub fn main() -> ExitCode {
 
 /// Whatever else is broken, an agent can repair it if it can run commands and change files.
 fn check(_: &Place) -> Result<(), String> {
-    Tools::with_programs(Vec::new(), &own_programs(), None, Hidden::default())?.try_out()
+    Tools::with_programs(Vec::new(), &own_programs(), None, None, Hidden::default())?.try_out()
 }
 
 fn parts(place: &Place, store: &Store, hidden: &Hidden) -> Result<Parts, String> {
@@ -49,8 +49,9 @@ fn parts(place: &Place, store: &Store, hidden: &Hidden) -> Result<Parts, String>
     let protected = move |files: Vec<PathBuf>| own.iter().cloned().chain(files).collect();
     let user_folders = UserFolders::of_current_user(place.folder.clone());
     let own_settings = protected(user_folders.files());
-    let saved = Some(place.saved());
-    let tools = Tools::with_programs(own_settings, &own_programs(), saved, hidden.clone())?;
+    let (saved, strangers) = (Some(place.saved()), Some(for_strangers(place)));
+    let hides = hidden.clone();
+    let tools = Tools::with_programs(own_settings, &own_programs(), saved, strangers, hides)?;
     let keys = [SECRET_FILES, KEY_FILES].into_iter().flatten();
     tools.guard_keys(keys.map(|name| place.folder.join(name)).collect());
     // Before any session opens. The store is open, so there's no other host.
@@ -72,6 +73,7 @@ fn parts(place: &Place, store: &Store, hidden: &Hidden) -> Result<Parts, String>
         first_use: FIRST_USE,
         tools: tools.all().to_vec(),
         ongoing: tools.ongoing().clone(),
+        locks: tools.locks().clone(),
         shell: tools.shell(),
         copilot: sepulkit_import::home(),
         user_folders,
@@ -130,7 +132,7 @@ pub fn offers(place: &Place, blobs: &Arc<dyn Blobs>, server: Option<&str>) -> Ve
 /// Everything in the folder, except the logs and where agents may write.
 fn own_files(folder: &Path) -> Vec<PathBuf> {
     let all = PROGRAMS.iter().chain(&DATA);
-    let all = all.filter(|own| !matches!(own, Own::Folder("logs" | "scratch" | CHATS)));
+    let all = all.filter(|own| !matches!(own, Own::Folder("logs" | "scratch" | CHATS | STRANGERS)));
     all.flat_map(Own::names)
         .map(|name| folder.join(name))
         .collect()
