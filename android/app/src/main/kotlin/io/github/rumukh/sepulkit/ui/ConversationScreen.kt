@@ -133,6 +133,7 @@ fun ConversationScreen(
         ModelSheet(models, about, conversation::use) { choosesModel = false }
     }
     if (isChosen) SessionMenu(chosen(session, about), phone, back) { isChosen = false }
+    BeforeDialog(phone, back)
     conversation.viewed?.let { Viewer(it, phone.pictures) { conversation.viewed = null } }
 }
 
@@ -208,7 +209,8 @@ private fun chosen(session: SessionKey, about: About): Chosen {
             else -> about.onlyWatched
         }
     // Whoever looks at it has seen it.
-    return Chosen(session, about.title, about.place, about.isNew, isRead = true, about.isArchived, refusal)
+    val (title, place) = about.title to about.place
+    return Chosen(session, title, place, about.isNew, isRead = true, about.isArchived, refusal, about.hasBelow)
 }
 
 /** Where a session is, or why what the user sees of it isn't the latest. */
@@ -253,6 +255,8 @@ fun Bar(
     note: String,
     back: (() -> Unit)?,
     isWarning: Boolean = false,
+    /** It isn't about another screen, but about something that ends. */
+    isOver: Boolean = false,
     actions: @Composable () -> Unit = {},
 ) {
     Column(Modifier.background(look.background).statusBarsPadding()) {
@@ -261,7 +265,8 @@ fun Bar(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (back != null) {
-                IconButton(back) { Picture(Icon.Back, "Back", size = 24.dp, color = look.text) }
+                val (icon, label) = if (isOver) Icon.Cross to "Close" else Icon.Back to "Back"
+                IconButton(back) { Picture(icon, label, size = 24.dp, color = look.text) }
             }
             val start = if (back == null) 16.dp else 0.dp
             Column(Modifier.weight(1f).padding(start = start, top = 6.dp, bottom = 6.dp)) {

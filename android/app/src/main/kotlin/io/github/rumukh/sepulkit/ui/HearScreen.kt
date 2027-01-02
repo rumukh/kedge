@@ -127,7 +127,7 @@ fun HearOptions(hears: Hears?, hosts: List<Host>, hasStopped: Boolean, choose: (
         val why =
             if (isStrict) "This phone stops this app while it's locked, and then nothing reaches you. "
             else "To save battery, Android may end this app. Then you'd hear later. "
-        val how = if (isVivo) "On the page that opens, choose \"Allow background power usage\"." else ""
+        val how = if (isVivo) "On the page that opens, choose “Allow background power usage”." else ""
         Obstacle((why + how).trim(), "Let it run") { open(allowed.askToRun()) }
     } else if (isStrict || hasStopped) {
         val text =

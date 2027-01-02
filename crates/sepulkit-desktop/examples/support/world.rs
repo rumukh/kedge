@@ -262,6 +262,150 @@ pub fn sessions(status: u32) -> Update {
     ])))
 }
 
+/// The agent of this session has started it.
+fn started(by: &str, title: &str, mut summary: Value) -> Value {
+    let starter = json!({ "session": format!("ahp-session:/{by}"), "title": title });
+    summary["_meta"] = json!({ "sepulkit": { "startedBy": starter } });
+    summary
+}
+
+/// Agents have started others, and some of them have left a lot behind. The user also asks things that have nothing
+/// to do with a project.
+pub fn families() -> Update {
+    let day = 24 * 60;
+    let plan = ("60", "Plan the next version");
+    let below_plan = |id: &str, title: &str, status: u32, minutes: u64| {
+        started(
+            plan.0,
+            plan.1,
+            summary(id, title, status, minutes, "sepulkit"),
+        )
+    };
+    let phone = ("62", "The list on the phone");
+    let below_phone = |id: &str, title: &str, status: u32, minutes: u64| {
+        started(
+            phone.0,
+            phone.1,
+            summary(id, title, status, minutes, "sepulkit"),
+        )
+    };
+    let hearing = ("70", "Which models can hear a recording?");
+    let tests = [
+        "Is the voice clear?",
+        "Write down what the two voices say",
+        "Which instrument plays first?",
+        "How many times does the bell ring?",
+        "Is there a noise behind the voice?",
+        "Which of the two songs is faster?",
+        "What language is that?",
+        "Is the voice clear? Once more, with noise",
+        "Where does the song change its key?",
+        "How long is the silence in the middle?",
+        "Is this the same voice as before?",
+        "What does the last line say?",
+    ];
+    let tests = tests.iter().zip(0..).map(|(title, number)| {
+        let (id, title) = (
+            format!("8{number}"),
+            format!("You can listen to audio. {title}"),
+        );
+        let test = summary(&id, &title, IDLE | READ, day + 20 + 7 * number, "sepulkit");
+        started(hearing.0, hearing.1, test)
+    });
+    let left = [
+        (
+            "90",
+            "Check the pictures of the start page",
+            IDLE | READ,
+            6 * day,
+        ),
+        (
+            "91",
+            "Does the search find all of it?",
+            IDLE | READ,
+            6 * day + 10,
+        ),
+        (
+            "92",
+            "Look for mistakes in the last change",
+            IDLE,
+            6 * day + 30,
+        ),
+    ];
+    let left = left.into_iter().map(|(id, title, status, minutes)| {
+        started(
+            "gone",
+            "A faster start page",
+            summary(id, title, status, minutes, "website"),
+        )
+    });
+    let chats = [
+        ("100", "How long do lentils have to cook?", IDLE, 34),
+        (
+            "101",
+            "A present for somebody who likes maps",
+            IDLE | READ,
+            5 * 60,
+        ),
+        (
+            "102",
+            "What does “idempotent” mean?",
+            IDLE | READ,
+            day + 100,
+        ),
+        (
+            "103",
+            "Compare three washing machines",
+            IDLE | READ,
+            3 * day,
+        ),
+    ];
+    let chats = chats.into_iter().map(|(id, title, status, minutes)| {
+        let mut chat = summary(id, title, status, minutes, "");
+        chat["project"] = Value::Null;
+        let folder = format!("file:///C:/Users/ada/AppData/Local/Sepulkit/chats/{id}");
+        chat["workingDirectories"] = json!([folder]);
+        chat
+    });
+    let own = [
+        summary(plan.0, plan.1, WORKS, 2, "sepulkit"),
+        below_plan("61", "The window for it", WORKS, 4),
+        below_plan(phone.0, phone.1, WORKS, 9),
+        below_phone("63", "Measure how it scrolls", ASKS, 6),
+        below_phone("64", "Look at it with large letters", IDLE | READ, 50),
+        below_plan("65", "What the host has to know for it", IDLE, 31),
+        below_plan("66", "Find out how others show it", FAILED, 80),
+        below_plan("67", "Words for the release notes", IDLE | READ, 3 * 60),
+        summary("1", "Drafts survive a crash", IDLE | READ, 3, "sepulkit"),
+        summary("4", "Why does the pipe close early?", IDLE, 48, "sepulkit"),
+        summary(hearing.0, hearing.1, IDLE | READ, day, "sepulkit"),
+        summary(
+            "8",
+            "Tidy up the tests of the store",
+            IDLE | READ,
+            day + 90,
+            "sepulkit",
+        ),
+        summary("20", "Move the site to static pages", IDLE, 70, "website"),
+        summary(
+            "21",
+            "The menu jumps on small screens",
+            IDLE | READ,
+            5 * day,
+            "website",
+        ),
+        summary(
+            "30",
+            "Sort the recipes by season",
+            IDLE | READ,
+            2 * day + 50,
+            "recipes",
+        ),
+    ];
+    let all = own.into_iter().chain(tests).chain(left).chain(chats);
+    Update::Sessions(from(all.collect()))
+}
+
 /// The same sessions, but all of them are Copilot's. That's what a new user has.
 pub fn sessions_of_copilot() -> Update {
     let mut update = sessions(IDLE | READ);

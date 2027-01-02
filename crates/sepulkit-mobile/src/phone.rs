@@ -510,18 +510,22 @@ impl Core {
             } => self.archive_all(&host, sessions, is_archived),
             Order::MarkRead { session, is_read } => self.mark_read(&session, is_read),
             Order::ReadAll { host, sessions } => self.read_all(&host, sessions),
+            Order::Ask { fate, sessions } => self.ask(fate, &sessions),
+            Order::Decide { fate, sessions } => self.decide(fate, &sessions),
             Order::Delete { session, is_unsent } => self.delete(&session, is_unsent),
             Order::List {
                 search,
                 most,
                 is_archive,
                 open_runs,
+                open,
             } => {
                 self.wanted = Wanted {
                     search,
                     most,
                     is_archive,
                     open_runs,
+                    open: open.into_iter().collect(),
                 };
                 self.list_news.note();
             }
@@ -1603,6 +1607,7 @@ fn about(
         scope: start::scope(host, session),
         is_new: false,
         is_archived: entry.is_some_and(|entry| entry.is_archived),
+        has_below: host.sessions.has_below(session),
         model: choice.map(|choice| describe(choice, host)),
         price: start::price(&extra),
         choice: choice.map(|choice| start::describe_choice(choice, host)),

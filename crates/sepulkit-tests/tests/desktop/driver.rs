@@ -499,11 +499,14 @@ impl Driver {
         })
     }
 
+    pub fn context(&self) -> &AsyncApp {
+        &self.cx
+    }
+
     pub fn frame_now<R>(&self, look: impl FnOnce(&Frame, &App) -> R) -> R {
         self.frame.read_with(&self.cx, |frame, cx| look(frame, cx))
     }
 
-    #[cfg_attr(not(windows), allow(dead_code, reason = "only for measuring"))]
     pub fn list(&self) -> Entity<List> {
         self.frame_now(|frame, _| frame.list().clone())
     }
@@ -875,6 +878,14 @@ impl Driver {
             window.render_frame(cx);
             scroll_to(&id, window, cx);
             window.click(id, cx);
+        });
+    }
+
+    /// With keys such as Ctrl held down.
+    pub fn click_with(&mut self, modifiers: Modifiers, id: impl Into<ElementId>) {
+        self.window(|window, cx| {
+            window.render_frame(cx);
+            window.click_with_modifiers(id, modifiers, cx);
         });
     }
 
