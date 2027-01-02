@@ -18,7 +18,7 @@ use sepulkit_desktop::{
     words,
     work::NoFolder,
 };
-use sepulkit_link::extension::{SessionExtra, select_model, with_context};
+use sepulkit_link::extension::{ModelExtra, SessionExtra, select_model, with_context};
 use tokio::time::sleep;
 
 use super::Core;
@@ -333,7 +333,8 @@ impl Core {
 
     pub(super) fn tell_models(&self, id: &HostId) {
         if let Some(host) = self.host(id) {
-            let models = host.models.iter().map(describe_model).collect();
+            let models = host.models.iter();
+            let models = models.map(|model| describe_model(model, host)).collect();
             self.tell(Show::Models {
                 host: id.clone(),
                 models,
@@ -392,14 +393,14 @@ fn explain(problem: NoFolder, on: &str) -> String {
     }
 }
 
-fn describe_model(model: &SessionModelInfo) -> Model {
+fn describe_model(model: &SessionModelInfo, host: &Host) -> Model {
     let tokens = model.max_prompt_tokens.or(model.max_context_window);
     let tokens = tokens.and_then(|tokens| u64::try_from(tokens).ok());
     let levels = host::levels(model).into_iter().map(str::to_owned);
     let contexts = host::contexts(model).into_iter();
     Model {
         id: model.id.clone(),
-        name: model.name.clone(),
+        name: host.name_of(model),
         size: tokens.map_or_else(String::new, |it| format!("{} tokens", words::tokens(it))),
         levels: levels.collect(),
         contexts: contexts
@@ -410,6 +411,7 @@ fn describe_model(model: &SessionModelInfo) -> Model {
                 is_default: context.is_default,
             })
             .collect(),
+        price: ModelExtra::of(model).prices.map(|prices| prices.words()),
     }
 }
 
@@ -506,7 +508,8 @@ pub(super) fn way(note: &Note) -> Way {
     match note {
         Note::Coming(_) => Way::None,
         Note::Untrusted { .. } => Way::Trust,
-        Note::NoModel(_) => Way::Model,
+        // Keys are only entered on computers.
+        Note::NoModel(_) | Note::NeedsKey { .. } => Way::Model,
         Note::NoFolder(_) => Way::Folder,
         Note::Old(_) | Note::NotImported(_) => Way::Again,
         Note::Incomplete(_) | Note::Instructions(_) | Note::Failed(_) => Way::Hide,

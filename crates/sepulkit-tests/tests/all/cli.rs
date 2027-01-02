@@ -804,7 +804,7 @@ fn a_session_goes_on_with_another_model_in_another_folder() {
     let refused = sepulkit(&rig, &["prompt", "old", "Go on"]);
     assert_eq!(refused.code, 1);
     for hint in [
-        "! Its model retired doesn't exist any more. `--model` chooses another one.\n",
+        "! Its model retired isn't there any more. `--model` chooses another one.\n",
         "! Its folder doesn't exist any more. `sepulkit move` chooses another one.\n",
         "\"retired\", doesn't exist any more. Choose another one first.\n",
     ] {

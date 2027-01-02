@@ -26,10 +26,12 @@ use sepulkit_link::{
     client::NOT_WELCOME,
     devices::{DEVICES, DevicesState, Rights},
     extension::{
-        self, CONTEXT_TIER, DEFAULT_CONTEXT, HostState, SessionExtra, THINKING_LEVEL, Welcome,
+        self, CONTEXT_TIER, DEFAULT_CONTEXT, HostState, ModelSource, SessionExtra, THINKING_LEVEL,
+        Welcome,
     },
     memory,
     remote::known,
+    sources::source_of,
 };
 use sepulkit_transcript::document::Document;
 
@@ -111,6 +113,8 @@ pub struct Host {
     /// How far it is on the way to the latest release.
     pub update: Progress,
     pub models: Vec<SessionModelInfo>,
+    /// See [`Self::take_found`].
+    found: Vec<SessionModelInfo>,
     /// The devices that get in there, as long as somebody wants to know that.
     pub guests: Option<DevicesState>,
     /// The prompts there that start by themselves. `None` until it says something about them.
@@ -195,6 +199,7 @@ impl Host {
             waiting: None,
             update: Progress::default(),
             models: Vec::new(),
+            found: Vec::new(),
             guests: None,
             automations: None,
             lacks_automations: false,
@@ -649,7 +654,53 @@ impl Host {
     // Models.
 
     pub fn model(&self, id: &str) -> Option<&SessionModelInfo> {
-        self.models.iter().find(|model| model.id == id)
+        let mut all = self.models.iter().chain(&self.found);
+        all.find(|model| model.id == id)
+    }
+
+    /// The user has taken this one from a search. Before a session has it, it isn't in the list.
+    pub fn take_found(&mut self, model: SessionModelInfo) {
+        if self.model(&model.id).is_none() {
+            self.found.push(model);
+        }
+    }
+
+    /// What people call a model. If that isn't enough to know where it's from, it says so.
+    pub fn name_of(&self, model: &SessionModelInfo) -> String {
+        let source = self.source_of(&model.id);
+        match source.filter(|_| self.has_several_sources()) {
+            Some(source) => format!("{} · {}", model.name, source.name),
+            None => model.name.clone(),
+        }
+    }
+
+    /// The source that a model is from, by its ID. `None` if that's GitHub Copilot.
+    pub fn source_of(&self, model: &str) -> Option<&ModelSource> {
+        source_of(&self.about.as_ref()?.sources, model)
+    }
+
+    /// Whether somebody has to know where a model is from, because there can be two with the same name.
+    pub fn has_several_sources(&self) -> bool {
+        let mut sources = self.models.iter().map(|model| self.source_of(&model.id));
+        let first = sources.next();
+        first.is_some_and(|first| sources.any(|source| source != first))
+    }
+
+    /// What a conversation calls each model, by its ID.
+    pub fn model_names(&self) -> impl Iterator<Item = (String, String)> {
+        let models = self.models.iter();
+        models.map(|model| (model.id.clone(), self.name_of(model)))
+    }
+
+    /// So many models aren't in the list, because their source has too many. Only a search finds them.
+    pub fn unlisted(&self) -> usize {
+        let sources = self.about.iter().flat_map(|about| &about.sources);
+        let unlisted = sources.map(|source| {
+            let models = self.models.iter();
+            let listed = models.filter(|model| self.source_of(&model.id) == Some(source));
+            (source.models as usize).saturating_sub(listed.count())
+        });
+        unlisted.sum()
     }
 
     /// The model that a session uses next, or the one for new sessions.
@@ -746,20 +797,16 @@ pub fn context<'a>(choice: &ModelSelection, model: &'a [Context]) -> Option<&'a 
     model.iter().find(|context| context.tier == tier)
 }
 
-/// A model, how hard it thinks, and whether it may take long conversations, in words.
+/// A model, where it's from, how hard it thinks, and whether it may take long conversations, in words.
 pub fn describe(choice: &ModelSelection, host: &Host) -> String {
     let model = host.model(&choice.id);
-    let name = model.map_or(&choice.id, |model| &model.name);
+    let name = model.map_or_else(|| choice.id.clone(), |model| host.name_of(model));
     let contexts = model.map(contexts).unwrap_or_default();
     let context = context(choice, &contexts);
     // Only one that may cost more is worth a word.
     let context = context.filter(|context| context.tier != DEFAULT_CONTEXT);
     let context = context.map(|context| context.label.to_lowercase());
-    let words = [
-        Some(name.clone()),
-        level(choice).map(str::to_owned),
-        context,
-    ];
+    let words = [Some(name), level(choice).map(str::to_owned), context];
     words.into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
@@ -976,6 +1023,55 @@ mod tests {
         let choice = extension::with_context(choice, "long_context");
         assert_eq!(context(&choice, &all), Some(&all[1]));
         assert_eq!(level(&choice), Some("high"));
+    }
+
+    /// Two companies can have the same model.
+    #[test]
+    fn a_model_has_the_name_of_its_source_only_if_there_are_several() {
+        let models = |ids: &[&str]| {
+            let models = ids
+                .iter()
+                .map(|id| json!({ "id": id, "provider": "sepulkit", "name": "Opus" }));
+            Update::Models(serde_json::from_value(models.collect()).unwrap())
+        };
+        let about = |sources: Value| {
+            let about = json!({
+                "instance": "018f0000-0000-7000-8000-000000000000", "version": "1", "process": 1,
+                "signIn": { "state": "unknown" }, "trustedFolders": [], "sources": sources,
+            });
+            Update::About(serde_json::from_value(about).unwrap())
+        };
+        let names = |host: &Host| {
+            let mut names: Vec<_> = host.model_names().map(|(_, name)| name).collect();
+            names.sort();
+            names
+        };
+        let mut host = host();
+        host.take(models(&["opus"]));
+        assert_eq!((names(&host), host.unlisted()), (vec!["Opus".into()], 0));
+
+        let one = json!({ "id": "one", "name": "One", "models": 1 });
+        let many = json!({ "id": "many", "name": "Many", "models": 300 });
+        host.take(about(json!([one, many])));
+        host.take(models(&["one/opus"]));
+        assert_eq!((names(&host), host.unlisted()), (vec!["Opus".into()], 300));
+
+        host.take(models(&["opus", "one/opus", "many/opus", "many/haiku"]));
+        let expected = ["Opus", "Opus · Many", "Opus · Many", "Opus · One"];
+        assert_eq!(names(&host), expected);
+        assert_eq!(host.unlisted(), 298);
+        let choice = extension::select_model("one/opus", Some("high"));
+        assert_eq!(describe(&choice, &host), "Opus · One · high");
+
+        // Nobody but a search has shown this one.
+        let choice = extension::select_model("many/rare", None);
+        assert_eq!(describe(&choice, &host), "many/rare");
+        let Update::Models(rare) = models(&["many/rare"]) else {
+            unreachable!()
+        };
+        rare.into_iter().for_each(|rare| host.take_found(rare));
+        assert_eq!(describe(&choice, &host), "Opus · Many");
+        assert_eq!(names(&host).len(), 4);
     }
 
     #[test]

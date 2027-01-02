@@ -74,11 +74,9 @@ impl Company {
     }
 }
 
-/// What the user hears if a company, by its ID and its name, has accepted the key until now.
-pub fn refused_key(id: &str, name: &str) -> String {
-    format!(
-        "{name} doesn't accept the key any more. Maybe it has expired. `sepulkit source add {id}` takes a new one."
-    )
+/// What the user hears if a company with this name has accepted the key until now.
+pub fn refused_key(name: &str) -> String {
+    format!("{name} doesn't accept the key any more. Maybe it has expired.")
 }
 
 /// What a company knows the user by. Printing it shows nothing.

@@ -2,16 +2,9 @@
 //! promises about keys. Nobody gets one back from the host. No command takes one. If a tool finds one, nobody sees it.
 //! And only the user decides which sources there are.
 
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-    process::Stdio,
-};
+use std::{collections::BTreeMap, fs, io::Write, path::PathBuf, process::Stdio};
 
 use ahp_types::state::{SessionModelInfo, ToolCallState, TurnState};
-use base64::{Engine, prelude::BASE64_STANDARD};
 use sepulkit_link::{
     AGENT_MARK, SESSION_MARK,
     client::Failure,
@@ -31,16 +24,13 @@ use uuid::Uuid;
 
 use crate::{
     cli::{self, Done, end, fine, sepulkit, start},
-    companies::{Companies, OTHERS},
+    companies::{
+        Companies, KEY, NEXT_KEY, OTHERS, ROUTER_KEY, assert_has_no_key, assert_no_file_has_a_key,
+    },
     extensions,
     rig::{Follower, Rig, calls, eventually, text, wait_until},
     sources::until_cost,
 };
-
-pub const KEY: &str = "sk-ant-api03-q7Zr_0mXw4TbN9cLhV2sYdKe8uJfGa1PoRi5-EnBtQxWzCk3MvHy6DlUgIjSAA";
-const NEXT_KEY: &str =
-    "sk-ant-api03-Lw8Kp_2nRt5VxCz7BmQj4HgFd9SaYe3UiOo6-TyNrMkEbWqDlXhGv1JcZuPfIsAA";
-const ROUTER_KEY: &str = "sk-or-v1-5f0d93c1a7e24b86d8f31c09e5b7a2466cd1f08e3a9b7452";
 
 /// What stands for a key where there was one.
 pub const HIDDEN: &str = "<key hidden by Sepulkit>";
@@ -100,55 +90,6 @@ fn models(client: &Follower) -> Vec<&str> {
         .flatten()
         .map(|it| it.id.as_str())
         .collect()
-}
-
-/// Something that no key has apart from these.
-fn parts_of(key: &str) -> Vec<String> {
-    let encoded = BASE64_STANDARD.encode(key);
-    let parts = [key, &encoded].map(|text| {
-        let text = text.trim_end_matches('=').as_bytes().windows(16);
-        text.map(|part| String::from_utf8(part.to_vec()).unwrap())
-            .collect::<Vec<_>>()
-    });
-    parts.concat()
-}
-
-#[track_caller]
-pub fn assert_has_no_key(what: &str, text: &str) {
-    for key in [KEY, NEXT_KEY, ROUTER_KEY] {
-        let found = parts_of(key).into_iter().find_map(|part| text.find(&part));
-        if let Some(at) = found {
-            let start = text.floor_char_boundary(at.saturating_sub(300));
-            let before: String = text[start..at]
-                .chars()
-                .filter(|it| !it.is_control())
-                .collect();
-            panic!("{what} has a part of a key, behind this: {before}");
-        }
-    }
-}
-
-/// Every file in there, except for the one that's made for keys.
-#[track_caller]
-pub fn assert_no_file_has_a_key(folder: &Path) {
-    let mut open = vec![folder.to_owned()];
-    let mut count = 0;
-    while let Some(path) = open.pop() {
-        if path.is_dir() {
-            open.extend(fs::read_dir(path).unwrap().map(|it| it.unwrap().path()));
-        } else if !path.ends_with("source-keys.json") {
-            // Somebody may have it only for themselves, or it's gone by now.
-            let Ok(content) = fs::read(&path) else {
-                continue;
-            };
-            assert_has_no_key(
-                &path.display().to_string(),
-                &String::from_utf8_lossy(&content),
-            );
-            count += 1;
-        }
-    }
-    assert!(count > 3, "only {count} files");
 }
 
 fn key_file(rig: &Rig) -> PathBuf {
@@ -304,7 +245,7 @@ async fn a_company_is_added_used_and_removed() {
     let asked = companies.asked().len();
     let refused = client.prompt(&talk, "late", "Hi").await.unwrap_err();
     let expected = format!(
-        "The model of this session, \"{OPUS}\", doesn't exist any more. Choose another one first."
+        "The model of this session, \"{OPUS}\", isn't there any more. Choose another one first."
     );
     assert_eq!(refused.to_string(), expected);
     assert_eq!(companies.asked().len(), asked);

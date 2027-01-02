@@ -53,10 +53,10 @@ class Take:
 
 
 def hide_account(picture):
-    """It's at the bottom left, between a symbol and the word "Keys"."""
+    """It's at the bottom left, between a symbol and the word "Shortcuts"."""
     top, bottom = picture.height - 32 * SCALE, picture.height - 6 * SCALE
     around = picture.getpixel((30 * SCALE, top))
-    ImageDraw.Draw(picture).rectangle((30 * SCALE, top, 106 * SCALE, bottom), fill=around)
+    ImageDraw.Draw(picture).rectangle((30 * SCALE, top, 84 * SCALE, bottom), fill=around)
 
 
 def story(marks):

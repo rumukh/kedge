@@ -27,6 +27,7 @@ use sepulkit_link::{
     },
     extension::{Cost, to_meta},
     mirror::Mirror,
+    sources::COPILOT,
     when,
 };
 use serde_json::json;
@@ -40,7 +41,7 @@ use crate::{
     once::{DONE, FAILED, STOPPED, follow as follow_turn, line, print_json, read_prompt},
     screen::Script,
     transcript::Progress,
-    work::{self, COPILOT, ago, is_agent, own_call, own_session, own_work, short_id, source_of},
+    work::{self, ago, is_agent, own_call, own_session, own_work, short_id, source_of},
 };
 
 /// How long to wait for the list of all automations if somebody wants something else. If the host can't read them,

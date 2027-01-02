@@ -14,7 +14,9 @@ use super::{Hint, Pane, composer::NEW_AUTOMATION};
 use crate::{
     note::Note,
     sessions::Entry,
-    view::{folder_picker::ask_for_another, icon::Icon, look::Look as _},
+    view::{
+        commands, folder_picker::ask_for_another, icon::Icon, look::Look as _, sources::EnterKey,
+    },
 };
 
 fn hide(id: (&'static str, usize)) -> Button {
@@ -48,10 +50,12 @@ fn line(icon: Svg, text: String, buttons: Vec<Button>, cx: &App) -> Div {
 
 impl Pane {
     pub(super) fn all_notes(&self, cx: &App) -> Vec<Note> {
-        if self.start.is_some() {
-            return Vec::new();
-        }
         let (host, session) = (self.host(cx), &self.key.session);
+        if self.start.is_some() {
+            let model = self.model(cx).filter(|_| host.can_change());
+            let note = model.and_then(|model| Note::about_key(host, &model.id));
+            return note.into_iter().collect();
+        }
         let mut notes = Note::all(host, session, &self.chat);
         if let Some(folder) = &self.trust {
             Note::ask_for_trust(&mut notes, folder, host, session);
@@ -100,7 +104,9 @@ impl Pane {
             Note::Coming(_) => (Icon::Clock, cx.quiet()),
             Note::Untrusted { .. } => (Icon::Shield, theme.warning),
             Note::Incomplete(_) | Note::Instructions(_) => (Icon::Warning, cx.quiet()),
-            Note::NoModel(_) | Note::NoFolder(_) => (Icon::Warning, theme.warning),
+            Note::NoModel(_) | Note::NeedsKey { .. } | Note::NoFolder(_) => {
+                (Icon::Warning, theme.warning)
+            }
             Note::Old(_) | Note::NotImported(_) | Note::Failed(_) => (Icon::Warning, theme.danger),
         };
         let button = |id: &'static str, label: &'static str| {
@@ -136,6 +142,13 @@ impl Pane {
                 button("model", "Choose a model")
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_models(window, cx))),
             ],
+            Note::NeedsKey { source, .. } => {
+                let (host, source) = (self.key.host.clone(), Some(source.clone()));
+                vec![
+                    button("key", "Enter another key…")
+                        .on_click(commands::run(EnterKey { host, source })),
+                ]
+            }
             Note::NoFolder(_) => vec![
                 button("folder", "Choose a folder")
                     .on_click(cx.listener(|this, _, window, cx| this.choose_folder(window, cx))),

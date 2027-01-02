@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 
 use crate::{
     cli::{fine, json, new_session, sepulkit},
-    companies::Companies,
-    keys::{HIDDEN, KEY, add, assert_has_no_key, assert_no_file_has_a_key},
+    companies::{Companies, KEY, assert_has_no_key, assert_no_file_has_a_key},
+    keys::{HIDDEN, add},
     real::Real,
     rig::{Rig, Talk, wait_until},
 };

@@ -30,6 +30,7 @@ use super::{
     pane::{self, Pane},
     preferences::Preferences,
     rest, sound,
+    sources::{self, EnterKey},
     system::Painter,
 };
 use crate::{
@@ -1241,6 +1242,11 @@ impl Frame {
             )
             .on_action(cx.listener(|this, _: &commands::ShowDevices, window, cx| {
                 this.show_devices(window, cx);
+            }))
+            .on_action(cx.listener(|this, wanted: &EnterKey, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    sources::enter(&this.hosts, wanted, window, cx);
+                }
             }))
     }
 

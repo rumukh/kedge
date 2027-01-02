@@ -337,7 +337,7 @@ async fn a_run_without_its_model_says_so_too() {
 
     let run = ran(&mut client, "old", 1).await;
     let problem =
-        "The model of this session, \"retired\", doesn't exist any more. Choose another one first.";
+        "The model of this session, \"retired\", isn't there any more. Choose another one first.";
     is_missing(&run, problem);
     let talk = talk_of(&run);
     assert_eq!(talk.session, imports::talk_of(&log).session);

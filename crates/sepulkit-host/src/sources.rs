@@ -62,7 +62,24 @@ struct Wanted {
     /// before the host did, because a moment later everything can be different.
     answered: u64,
     /// Why there are no models, as of the last answer.
-    problem: Option<String>,
+    problem: Option<Problem>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Problem {
+    /// For the user.
+    pub text: String,
+    /// See [`ModelSource::needs_key`].
+    pub needs_key: bool,
+}
+
+impl From<&str> for Problem {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            needs_key: false,
+        }
+    }
 }
 
 impl Default for Wanted {
@@ -102,7 +119,7 @@ impl Source {
             keys: Some(keys.clone()),
             models: Arc::new(Beside {
                 models,
-                refused: Some(refused_key(id, name)),
+                refused: Some(refused_key(name)),
                 ask: source.ask.clone(),
             }),
             ..source
@@ -139,8 +156,8 @@ impl Source {
     /// Whether it has said since then which models there are, and if that hasn't worked, why.
     pub fn answer(&self, turn: u64) -> Option<String> {
         let wanted = self.wanted();
-        let problem = wanted.problem.clone().unwrap_or_default();
-        (wanted.answered >= turn).then_some(problem)
+        let problem = wanted.problem.as_ref().map(|it| it.text.clone());
+        (wanted.answered >= turn).then(|| problem.unwrap_or_default())
     }
 
     /// The host is about to ask. Returns the number for [`Self::has_answered`].
@@ -150,7 +167,7 @@ impl Source {
         wanted.asked
     }
 
-    pub fn has_answered(&self, asked: u64, problem: Option<String>) {
+    pub fn has_answered(&self, asked: u64, problem: Option<Problem>) {
         let mut wanted = self.wanted();
         wanted.is_on_its_way = false;
         (wanted.answered, wanted.problem) = (asked, problem);
@@ -245,10 +262,12 @@ impl Sources {
         let others = self.others();
         let others = others.iter().filter_map(|it| {
             let models = memory.models_of(it.id.as_deref()).len();
+            let problem = it.wanted().problem.clone();
             Some(ModelSource {
                 id: it.id.clone()?,
                 name: it.name.clone(),
-                problem: it.wanted().problem.clone(),
+                needs_key: problem.as_ref().is_some_and(|it| it.needs_key),
+                problem: problem.map(|it| it.text),
                 models: u32::try_from(models).unwrap_or(u32::MAX),
                 keys: it.keys.clone(),
             })

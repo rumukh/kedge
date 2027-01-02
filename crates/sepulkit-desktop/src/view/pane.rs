@@ -677,6 +677,8 @@ impl Pane {
             }
             News::About => {
                 self.tell_device(cx);
+                // With another source, a name may not be enough any more.
+                self.tell_models(cx);
                 self.look_for_obstacles(cx);
                 cx.notify();
             }
@@ -806,9 +808,7 @@ impl Pane {
         let Some(transcript) = &self.transcript else {
             return;
         };
-        let models = self.host(cx).models.iter();
-        let models = models.map(|model| (model.id.clone(), model.name.clone()));
-        let models = models.collect();
+        let models = self.host(cx).model_names().collect();
         transcript.update(cx, |transcript, cx| transcript.set_models(models, cx));
     }
 

@@ -291,6 +291,7 @@ impl ModelProvider for ScriptedModel {
             short_cache_minutes: Some(if forgets { 1 } else { 5 }),
             new_effort_price: (!efforts.is_empty()).then_some(price(1_000)),
             cache_prices,
+            token_prices: None,
         };
         let mut models = vec![
             model(

@@ -1031,6 +1031,9 @@ pub struct Model {
     pub levels: Vec<String>,
     /// How long a conversation can get, if that makes a difference for its price.
     pub contexts: Vec<Context>,
+    /// What its tokens cost, if the user gets a bill for that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<String>,
 }
 
 /// The same as [`sepulkit_desktop::host::Context`].

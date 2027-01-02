@@ -172,6 +172,7 @@ pub(super) fn candidates(mut list: Value) -> Result<Vec<Candidate>, ModelError> 
                 short_cache_minutes: None,
                 new_effort_price: cache_prices.filter(|_| forgets).map(of_forgetting),
                 cache_prices,
+                token_prices: None,
                 accepts_audio: hears(&entry.id),
                 id: entry.id,
                 name: entry.name,

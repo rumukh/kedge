@@ -69,7 +69,7 @@ It's made for Windows. On Linux and macOS, it's a preview that nobody has worked
 
 - **Your Copilot sessions are already in the list,** and you can go on with them. Sepulkit makes a copy of each that you open, and never changes Copilot's files.
 - **Two things are up to you,** because they cost something while you do nothing: copying all of Copilot's sessions at once, which needs disk space, and keeping long conversations ready while you're away, which takes a few credits but saves many more when you come back. The first start asks for both and says what they cost. Until you answer, both are off. The settings (**Ctrl+,**) have them, too.
-- **Ctrl+N** starts a session, **Ctrl+T** a chat without a folder, for whatever isn't about a project, **Ctrl+K** finds one by its title or by what was said in it, **Ctrl+F** finds a text in the open one, and **F1** shows all commands and their keys.
+- **Ctrl+N** starts a session, **Ctrl+T** a chat without a folder, for whatever isn't about a project, **Ctrl+K** finds one by its title or by what was said in it, **Ctrl+F** finds a text in the open one, and **F1** shows all commands and their shortcuts.
 - **What an agent has started** is below its own session in the list. If you don't need some of that any more, select it with **Ctrl** or **Shift** and a click, and delete or archive all of it at once.
 - **Your other devices:** **Ctrl+Shift+D** pairs them with this one. Then their sessions are in the same list, **Ctrl+K** also finds what was said there, and **Ctrl+Shift+N** starts one there.
 - **While an agent works,** Enter gives it your prompt before its next step, and Alt+Enter after it's done. Escape, twice, stops it.

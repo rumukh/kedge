@@ -26,6 +26,9 @@ mod changes;
 #[path = "desktop/chats.rs"]
 mod chats;
 #[allow(dead_code)]
+#[path = "all/companies.rs"]
+mod companies;
+#[allow(dead_code)]
 #[path = "../../sepulkit-import/tests/import/copilot.rs"]
 mod copilot;
 #[cfg(windows)]
@@ -52,6 +55,8 @@ mod finding;
 #[cfg(windows)]
 #[path = "desktop/heavy.rs"]
 mod heavy;
+#[path = "desktop/keys.rs"]
+mod keys;
 #[cfg(windows)]
 #[path = "../../sepulkit-supervisor/tests/support/lists.rs"]
 mod lists;
@@ -117,6 +122,7 @@ fn main() {
             Some("chats") => chats::play(&part),
             Some("devices") => devices::play(&part),
             Some("families") => families::play(&part),
+            Some("keys") => keys::play(&part),
             Some("recordings") => recordings::play(&part),
             Some("runs") => runs::play(&part),
             _ => tests::play(&part),
@@ -136,6 +142,7 @@ fn main() {
         families::ALL,
         runs::ALL,
         recordings::ALL,
+        keys::ALL,
     ];
     match std::env::var(driver::ONE) {
         Ok(name) => driver::run_one(&name, &all, tests::ON_REQUEST),

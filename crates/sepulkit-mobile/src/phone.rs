@@ -1029,6 +1029,10 @@ impl Core {
                 }
                 News::About => {
                     self.hosts_news.note();
+                    if self.host(id).is_some_and(Host::has_several_sources) {
+                        // Only now it's certain what their names are.
+                        self.tell_models(id);
+                    }
                     self.tell_around(id);
                     self.note_talks(id);
                     self.settle(id);
@@ -1591,11 +1595,10 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 }
 
 fn set_around(talk: &mut Talk, host: &Host) {
-    let models = host.models.iter();
-    let models = models.map(|model| (model.id.clone(), model.name.clone()));
     let is_view_only = !host.can_change() || !talk.is_main();
     let offers_all = host.can_allow_all();
-    talk.set_around(host.place(), is_view_only, offers_all, models.collect());
+    let models = host.model_names().collect();
+    talk.set_around(host.place(), is_view_only, offers_all, models);
     talk.set_scope(start::scope(host, &talk.key.session));
 }
 
