@@ -87,7 +87,19 @@ class SessionsTest {
         var seen = emptyList<SessionKey>()
         var toTop by mutableStateOf(false)
         compose.setContent {
-            Theme { SessionsScreen(phone, {}, {}, {}, {}, {}, { seen = it }, toTop, { toTop = false }) }
+            Theme {
+                SessionsScreen(
+                    phone,
+                    {},
+                    {},
+                    {},
+                    {},
+                    {},
+                    see = { seen = it },
+                    toTop = toTop,
+                    isAtTop = { toTop = false },
+                )
+            }
         }
         val check = { expected: String ->
             compose.mainClock.advanceTimeBy(1_000)
