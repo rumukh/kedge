@@ -64,7 +64,7 @@ use uuid::Uuid;
 
 use self::rescue::Rescue;
 pub use self::{
-    here::{HostProgram, start_host},
+    here::{HostProgram, start_host, start_host_with},
     watcher::{Watched, Watcher, WatcherState},
 };
 use crate::{

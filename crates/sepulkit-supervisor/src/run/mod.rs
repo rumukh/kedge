@@ -34,7 +34,7 @@ use self::hosts::{Hosts, Variables};
 use crate::{
     launch,
     machine::{Action, Found, Input, Limits, Machine},
-    message::{self, Order, ToClient, ToHost, ToSupervisor},
+    message::{self, BY_HOST, Order, ToClient, ToHost, ToSupervisor},
     platform,
     state::{self, Known, Process, Request, StateFile, Version, now},
     version::{Versions, program},
@@ -103,6 +103,8 @@ struct Reason {
     is_service: bool,
     /// Another one wants it to take over.
     is_successor: bool,
+    /// See [`BY_HOST`].
+    is_by_host: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -149,6 +151,7 @@ pub fn main_with(options: Options) -> ExitCode {
     let mut reason = Reason {
         is_service: false,
         is_successor: false,
+        is_by_host: env::var_os(BY_HOST).is_some(),
     };
     for argument in env::args().skip(1) {
         match argument.as_str() {
@@ -267,8 +270,11 @@ async fn run(
     let mut must_ask = reason.is_service || reason.is_successor;
     loop {
         let lock = succession::enter(place, &own, must_ask).await?;
-        if reason.is_successor && !must_go_on(place).await {
-            // The last one didn't let go for this one. It has ended everything.
+        // Then the last one didn't let go for this one. It has ended everything.
+        let is_too_late = reason.is_successor && !must_go_on(place).await
+            || reason.is_by_host && succession::has_ended_all(place).await;
+        if is_too_late {
+            tracing::info!("everything has just ended, so nobody needs this supervisor");
             return Err(Problem::InUse);
         }
         let why = (reason, variables.clone());
@@ -1049,6 +1055,7 @@ mod tests {
             let reason = Reason {
                 is_service: false,
                 is_successor: true,
+                is_by_host: false,
             };
             let (options, why) = (Options::default(), (reason, Arc::default()));
             let supervisor = Supervisor::new(&place, &options, &current, Unfit::default(), why);
