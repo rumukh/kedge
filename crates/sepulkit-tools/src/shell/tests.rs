@@ -1591,8 +1591,31 @@ async fn a_call_can_be_told_to_let_go() {
                 break;
             }
         }
-        // Most commands end by themselves in the last second that they get. On a busy computer, some
-        // don't.
+        // One that has run for a while is hardly ever about to end. So whoever has something to say doesn't wait for
+        // that, unless the computer is busy.
+        let mut tries = 0;
+        loop {
+            let context = session.context(&shell);
+            let (call, detach) = (context.execution, context.detach.clone());
+            let told = async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                detach.cancel();
+                Instant::now()
+            };
+            let arguments = json!({ "command": on("Start-Sleep 600", "sleep 600") });
+            let (outcome, told) = tokio::join!(shell.run(arguments, context), told);
+            let waited = told.elapsed();
+            assert_eq!(outcome.background, Some(Background::Task));
+            shell.ongoing().stop(call);
+            end_of(&shell, call).await;
+            tries += 1;
+            if waited < Duration::from_millis(500) {
+                break;
+            }
+            assert!(tries < 20, "it has waited for {waited:?}");
+        }
+        // But one that has only just begun often ends by itself in the last second that it gets. On a busy computer,
+        // some don't.
         let mut tries = 0;
         let outcome = loop {
             let context = session.context(&shell);
@@ -2358,6 +2381,29 @@ async fn giving_up_too_early_does_no_harm() {
             end.contains("exit code 0: ") && end.contains("\ndone\n"),
             "{end}"
         );
+    }
+}
+
+/// On a busy computer, it can take seconds until PowerShell runs. If nobody waited for that, the command would end with its
+/// host.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_command_moves_although_its_shell_is_still_starting() {
+    let _turn = turn().await;
+    for shell in shells() {
+        let session = Session::new();
+        shell.interpreter.delay(Duration::from_millis(3500));
+        let context = session.context(&shell);
+        let call = context.execution;
+        // So the call returns after a second.
+        context.detach.cancel();
+        let arguments = json!({ "command": "Start-Sleep 600" });
+        let outcome = shell.run(arguments, context).await;
+        assert_eq!(outcome.background, Some(Background::Task));
+        let next = Ongoing::default();
+        move_over(shell.ongoing(), &next, call).await;
+        next.stop(call);
+        assert_eq!(next.end_of(call).await.unwrap().details["ended"], "stopped");
     }
 }
 

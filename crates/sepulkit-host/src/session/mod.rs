@@ -993,6 +993,17 @@ impl Actor {
                     let _ = open.stop_background(None, Stopped::HostEnds);
                     open.interrupt(Input::Interrupt);
                     self.ending = Some((Ending::Stop, Instant::now() + LONGEST_END));
+                    let (is_at_rest, is_saved) = (open.is_at_rest(), open.is_saved());
+                    let has_running = open.has_running();
+                    if !is_at_rest || !is_saved || has_running {
+                        tracing::info!(
+                            session = %self.id,
+                            is_at_rest,
+                            is_saved,
+                            has_running,
+                            "a session can't end at once"
+                        );
+                    }
                 }
             }
         }
@@ -1254,6 +1265,8 @@ impl Actor {
         }
         if let Some(open) = self.open.take() {
             open.changes.close();
+            drop(open);
+            tracing::debug!(session = %self.id, "closed a session");
         }
         let Ending::Delete { name, wishes } = ending else {
             return;

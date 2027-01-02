@@ -18,7 +18,7 @@ use sepulkit_link::{
 };
 use sepulkit_supervisor::{state::Version, version::program};
 use sepulkit_tests::{
-    FLAVOUR, FORGET, Flavour, PATIENCE, PROBATION, PROOF, REAL_TOOLS, SHORT_LIMIT,
+    FLAVOUR, FORGET, Flavour, LINGER, PATIENCE, PROBATION, PROOF, REAL_TOOLS, SHORT_LIMIT,
     script::{Step, call, prompt, say},
 };
 use serde_json::json;
@@ -26,7 +26,9 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::{
+    cli::{fine, new_session},
     extensions::notes,
+    notices::read,
     rig::{
         CLI, Follower, LAUNCHER, PROBE, Rig, SUPERVISOR, Talk, eventually, is_complete, text,
         wait_until,
@@ -829,6 +831,59 @@ async fn users_go_back_by_hand() {
     assert!(versions(&["back", "second"]).contains("the version second again"));
     let mut client = start(&rig).await;
     client.settles("second").await;
+}
+
+/// Nobody has a host from the end of the last one until the next one is there. So the last one doesn't tidy up, and what
+/// sessions have saved is in the logs next to their files then. That's the same for everybody, also in an earlier version.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_notices_what_the_last_host_hasnt_tidied_up() {
+    let rig = Rig::supervised();
+    rig.add_version("second", Flavour::Good);
+    // They're still open when it ends.
+    let mut client = start_with(&rig, &[(LINGER, "600000")]).await;
+    let sessions = [(); 4].map(|()| new_session(&rig));
+    for session in &sessions {
+        fine(&rig, &["prompt", session, "Are you there?"]);
+        // The next host looks at all others, and then it also tidies up.
+        read(&client, &Talk::named(session)).await;
+    }
+    let show = |session: &str| fine(&rig, &["show", session]);
+    let before = sessions.each_ref().map(|session| show(session));
+    let in_log = |session: &str| {
+        let log = rig.place.folder.join(format!("sessions/{session}.db-wal"));
+        fs::metadata(log).map_or(0, |log| log.len())
+    };
+
+    let id = client.want("second", None).await;
+    assert_eq!(client.end(id).await.problem, None);
+    client.settles("second").await;
+    for session in &sessions {
+        assert!(in_log(session) > 0, "{session} was tidied up");
+    }
+    let [archived, moved, deleted, idle] = &sessions;
+    fine(&rig, &["archive", archived]);
+    fine(
+        &rig,
+        &[
+            "move",
+            moved,
+            rig.place.folder.parent().unwrap().to_str().unwrap(),
+        ],
+    );
+    fine(&rig, &["delete", deleted]);
+    assert_eq!(show(archived), before[0]);
+    assert!(show(moved).starts_with(&before[1]), "{}", show(moved));
+    let left = fs::read_dir(rig.place.folder.join("sessions")).unwrap();
+    let mut left = left.map(|it| it.unwrap().file_name().into_string().unwrap());
+    assert_eq!(left.find(|name| name.starts_with(&**deleted)), None);
+
+    fine(&rig, &["versions", "back"]);
+    client.settles("first").await;
+    assert_eq!(show(idle), before[3]);
+    drop(client);
+    // Nobody waits for the next one.
+    fine(&rig, &["stop-host"]);
+    assert_eq!(in_log(idle), 0);
 }
 
 /// The hint says how to do that, so it has to work.

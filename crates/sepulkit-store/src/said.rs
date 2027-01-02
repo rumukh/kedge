@@ -18,7 +18,7 @@ use sepulkit_core::{id::SessionId, time::Timestamp};
 
 use crate::{
     StoreError,
-    disk::{Safety, begin, open_database, remove_database},
+    disk::{Hurry, Safety, begin, open_database, remove_database},
     file::parse_session_id,
 };
 
@@ -145,6 +145,14 @@ impl Said {
                 open_checked(self)
             }
             result => result,
+        }
+    }
+
+    /// Right before it's closed.
+    pub(crate) fn leave_log(&mut self, hurry: &Hurry) {
+        let db = self.db.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if let Some(db) = db {
+            hurry.leave_log(db);
         }
     }
 

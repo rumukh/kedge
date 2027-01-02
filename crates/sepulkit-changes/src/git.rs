@@ -9,8 +9,11 @@ use std::{
     fs::{self, File as RealFile, Metadata},
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{ChildStdout, Command, Stdio},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    process::{ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, SystemTime},
 };
@@ -70,32 +73,57 @@ pub enum Kind {
 
 /// Stops whoever looks. They've let go of everything as soon as they return.
 #[derive(Clone, Default)]
-pub struct Stop(Arc<Mutex<Looking>>);
+pub struct Stop(Arc<Looking>);
 
 #[derive(Default)]
 struct Looking {
-    has_to_stop: bool,
-    git: Option<Family>,
+    has_to_stop: AtomicBool,
+    /// Locked as long as somebody starts it.
+    git: Mutex<Option<Family>>,
 }
 
+type Pipes = (Option<ChildStdin>, Option<ChildStdout>, Option<ChildStderr>);
+
 impl Stop {
-    fn looking(&self) -> MutexGuard<'_, Looking> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn git(&self) -> MutexGuard<'_, Option<Family>> {
+        self.0.git.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Waits for nothing, also not for a Git that's just being started. On a busy computer, that can take seconds.
     pub fn stop(&self) {
-        let mut looking = self.looking();
-        looking.has_to_stop = true;
-        if let Some(git) = &mut looking.git {
+        self.0.has_to_stop.store(true, Ordering::SeqCst);
+        let mut git = match self.0.git.try_lock() {
+            Ok(git) => git,
+            Err(TryLockError::Poisoned(git)) => git.into_inner(),
+            // Whoever starts it finds out right after that.
+            Err(TryLockError::WouldBlock) => return,
+        };
+        if let Some(git) = &mut *git {
             git.end();
         }
     }
 
     fn check(&self) -> Result<(), Problem> {
-        match self.looking().has_to_stop {
+        match self.0.has_to_stop.load(Ordering::SeqCst) {
             true => Err(Problem::Stopped),
             false => Ok(()),
         }
+    }
+
+    /// Starts a Git that [`Self::stop`] can end.
+    fn start(
+        &self,
+        start: impl FnOnce() -> io::Result<Family>,
+    ) -> Result<io::Result<Pipes>, Problem> {
+        let mut git = self.git();
+        self.check()?;
+        let started = start().map(|started| git.insert(started).pipes());
+        drop(git);
+        // Whoever has stopped it by now didn't wait for this.
+        if self.check().is_err() {
+            self.stop();
+        }
+        Ok(started)
     }
 }
 
@@ -152,14 +180,8 @@ impl Checkout {
         };
         git.args(arguments).stdin(stdin);
         git.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let (given, output, complaints) = {
-            let mut looking = self.stop.looking();
-            if looking.has_to_stop {
-                return Err(Problem::Stopped);
-            }
-            let git = Family::spawn(git, Priority::Low).map_err(|problem| failed(&problem))?;
-            looking.git.insert(git).pipes()
-        };
+        let started = self.stop.start(|| Family::spawn(git, Priority::Low))?;
+        let (given, output, complaints) = started.map_err(|problem| failed(&problem))?;
         let (has_read, why) = thread::scope(|scope| {
             if let Some(mut given) = given {
                 // It may answer before it has heard everything.
@@ -170,7 +192,7 @@ impl Checkout {
             let has_read = output.map_or(Ok(()), |mut output| read(&mut output));
             (has_read, why.join().unwrap_or_default())
         });
-        let git = self.stop.looking().git.take();
+        let git = self.stop.git().take();
         let ended = git.map(|mut git| git.wait());
         self.stop.check()?;
         match (has_read, ended) {
@@ -505,4 +527,32 @@ fn blobs(answer: impl Read, count: usize) -> io::Result<Vec<State>> {
         states.push((kind == "blob").then_some(file));
     }
     Ok(states)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    /// On a busy computer, a program can need seconds to start, and the end of a host would have to wait for that.
+    #[test]
+    fn whoever_stops_a_git_doesnt_wait_until_it_has_started() {
+        let (sender, status) = mpsc::channel();
+        thread::spawn(move || {
+            let stop = Stop::default();
+            let started = stop.start(|| {
+                stop.stop();
+                // It waits for its input.
+                let mut git = Command::new("git");
+                git.args(["hash-object", "--stdin"]).stdin(Stdio::piped());
+                Family::spawn(git, Priority::Low)
+            });
+            let _input = started.unwrap().unwrap();
+            let git = stop.git().take();
+            let _ = sender.send(git.unwrap().wait().unwrap());
+        });
+        let status = status.recv_timeout(Duration::from_secs(60));
+        assert!(!status.expect("it goes on").success());
+    }
 }

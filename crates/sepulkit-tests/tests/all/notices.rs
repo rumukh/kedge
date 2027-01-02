@@ -70,7 +70,7 @@ pub async fn until(phone: &mut Follower, wanted: &[(NeedKind, &str)]) -> Vec<Nee
         .await
 }
 
-async fn read(client: &Follower, talk: &Talk) {
+pub async fn read(client: &Follower, talk: &Talk) {
     let seen = StateAction::SessionIsReadChanged(SessionIsReadChangedAction { is_read: true });
     client.client.dispatch(&talk.session, &seen).await.unwrap();
 }

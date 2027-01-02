@@ -16,7 +16,7 @@ use sepulkit_core::{id::SessionId, time::Timestamp};
 
 use crate::{
     Care, StoreError,
-    disk::{Safety, begin, open_database, set_aside, set_care},
+    disk::{Hurry, Safety, begin, open_database, set_aside, set_care},
 };
 
 // Later versions may only add columns with a default value and tables.
@@ -91,7 +91,15 @@ const REMOVED: &str = "
 pub struct Extensions {
     db: Mutex<Connection>,
     safety: Safety,
+    hurry: Hurry,
     problem: Option<String>,
+}
+
+impl Drop for Extensions {
+    fn drop(&mut self) {
+        let db = self.db.get_mut().unwrap_or_else(PoisonError::into_inner);
+        self.hurry.leave_log(db);
+    }
 }
 
 /// An extension and the version of it that counts.
@@ -179,7 +187,7 @@ pub struct Change<'a> {
 impl Extensions {
     /// Everything else in Sepulkit works without extensions. So whatever is wrong with the file, this
     /// only fails if nothing works any more.
-    pub(crate) fn open(path: &Path, safety: Safety) -> Result<Self, StoreError> {
+    pub(crate) fn open(path: &Path, safety: Safety, hurry: Hurry) -> Result<Self, StoreError> {
         let mut problem = None;
         let file = path.display();
         let opened = match open_checked(path, safety) {
@@ -208,6 +216,7 @@ impl Extensions {
         Ok(Self {
             db: Mutex::new(db?),
             safety,
+            hurry,
             problem,
         })
     }

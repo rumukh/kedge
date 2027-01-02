@@ -56,6 +56,10 @@ const LONGEST_WAIT: Duration = Duration::from_secs(30);
 /// [moves](heir::give) to the next host. Sessions give up a little earlier, and the supervisor later.
 const LONGEST_END: Duration = Duration::from_secs(31);
 
+/// How long it may take until nobody is in the middle of something in which a program can't end, such as starting another
+/// one on a busy computer. As long as somebody waits for that, everybody still has this host.
+const LONGEST_STEP: Duration = Duration::from_secs(10);
+
 /// If this can't be written, the disk is full or nobody may write there, and no host would work. In
 /// bytes.
 const LEAST_ROOM: usize = 1024 * 1024;
@@ -387,7 +391,7 @@ fn run(
     host.imports.start(&host);
     host.said.start(&host);
     handover::go_on(&host);
-    front.block_on(async {
+    let (prepared, cut_off, sessions, clients) = front.block_on(async {
         tokio::spawn(listen(host.clone(), listener));
         if let Some(link) = &link {
             link.finish();
@@ -448,11 +452,23 @@ fn run(
                 heir
             }
         };
-        let until = Instant::now() + LONGEST_END;
+        let wanted = Instant::now();
+        let until = wanted + LONGEST_END;
         let has_heir = heir.is_some();
+        let visits = {
+            let host = host.clone();
+            work.spawn_blocking(move || host.devices.save_visits())
+        };
         if let Some(heir) = heir {
             heir::give(&host, &heir).await;
+            host.looks.close();
+            let all = async { tokio::join!(visits, host.looks.wait()) };
+            let _ = timeout(LONGEST_STEP, all).await;
+            // From here on, nobody has a host until the next one is there.
+            host.store.leave_logs();
         }
+        let prepared = wanted.elapsed();
+        let cut_off = Instant::now();
         stop.cancel();
         host.sessions.tell_all(|| Job::Stop);
         let waiting = {
@@ -472,10 +488,12 @@ fn run(
         if !waiting.await.unwrap_or(false) {
             tracing::warn!("the host ends although some sessions haven't stopped");
         }
+        let sessions = cut_off.elapsed();
         watch.abort();
         // Whoever has just asked for something still gets the answer.
         host.connections.close();
         let _ = timeout(connection::LONGEST_GOODBYE, host.connections.wait()).await;
+        (prepared, cut_off, sessions, cut_off.elapsed())
     });
     // What's left are tools that nobody waits for.
     front.shutdown_timeout(Duration::from_secs(1));
@@ -484,7 +502,9 @@ fn run(
         // If the user wants this host to end, no other one should start.
         link.say_goodbye();
     }
-    tracing::info!("the host has ended");
+    // Everybody was cut off for as long as this took. The others say what it has waited for.
+    let took = cut_off.elapsed();
+    tracing::info!(?prepared, ?sessions, ?clients, ?took, "the host has ended");
     Ok(())
 }
 

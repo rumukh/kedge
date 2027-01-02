@@ -165,6 +165,8 @@ struct State {
     looking: Option<Looking>,
     /// The agent has done something since the last prompt.
     has_activity: bool,
+    /// See [`Watcher::look_no_more`].
+    looks_no_more: bool,
 }
 
 impl State {
@@ -261,7 +263,8 @@ impl Shared {
         loop {
             let mut state = self.state();
             let job = state.jobs.pop_front();
-            if job.is_none() && (!desk.wants_look() || !state.busy.is_empty()) {
+            let may_look = state.busy.is_empty() && !state.looks_no_more;
+            if job.is_none() && !(may_look && desk.wants_look()) {
                 state.desk = Some(desk);
                 return;
             }
@@ -422,13 +425,21 @@ impl Watcher {
         self.0.push(Job::Saved { turn, may_go_on });
     }
 
-    /// The host ends in an orderly way, and the next one goes on with everything. Blocks for a moment.
-    pub fn close(&self) {
-        let (sender, is_closed) = mpsc::channel();
+    /// The host is about to end, and the next one looks at the files itself. So nobody does that here any more, and then
+    /// nobody has to wait for it in [`Self::close`].
+    pub fn look_no_more(&self) {
         let mut state = self.0.state();
+        state.looks_no_more = true;
         if let Some(looking) = &state.looking {
             looking.stop.stop();
         }
+    }
+
+    /// The host ends in an orderly way, and the next one goes on with everything. Blocks for a moment.
+    pub fn close(&self) {
+        self.look_no_more();
+        let (sender, is_closed) = mpsc::channel();
+        let mut state = self.0.state();
         let at = state.now();
         let is_over = Job::Close {
             at,
@@ -876,7 +887,7 @@ impl Desk {
         let (stop, start) = (Stop::default(), Instant::now());
         let begun = {
             let mut state = shared.state();
-            if state.busy.iter().any(|call| Some(*call) != by) {
+            if state.looks_no_more || state.busy.iter().any(|call| Some(*call) != by) {
                 return;
             }
             state.looking = Some(Looking {

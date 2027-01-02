@@ -23,7 +23,7 @@ use serde_json::Value;
 use crate::{
     Care, Listed, NewSession, Reader, Session, SessionInfo, StoreError,
     blobs::BlobFiles,
-    disk::{Safety, remove_database, remove_folder, retry, sync_folder},
+    disk::{Hurry, Safety, remove_database, remove_folder, retry, sync_folder},
     extensions::Extensions,
     file::{SessionFile, parse_session_id},
     index::{Index, Listing},
@@ -57,8 +57,17 @@ pub(crate) struct Inner {
     /// Zero means random.
     seed: AtomicU64,
     safety: Safety,
+    pub hurry: Hurry,
     /// Released when the store is dropped or the process dies.
     _lock: File,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let index = self.index.get_mut().unwrap_or_else(PoisonError::into_inner);
+        index.leave_log(&self.hurry);
+        self.said.leave_log(&self.hurry);
+    }
 }
 
 impl Store {
@@ -98,6 +107,7 @@ impl Store {
             open: Mutex::default(),
             seed: AtomicU64::new(0),
             safety,
+            hurry: Hurry::default(),
             _lock: lock,
         })))
     }
@@ -114,6 +124,17 @@ impl Store {
         // Both handles share the lock, and nobody ever closes this one.
         std::mem::forget(self.0._lock.try_clone()?);
         Ok(())
+    }
+
+    /// From now on, nobody tidies up when a file is closed. That's for a process that's about to end, and that somebody
+    /// waits for who goes on with the same folder.
+    ///
+    /// What's saved is in a log next to each database first, and that's safe. Whoever closes a database as the last one
+    /// makes SQLite bring all of it into the database and delete the log, and that waits for the disk several times. On a
+    /// hard disk, it was half a second for each session. Without that, the folder is as after a crash: everything is there,
+    /// and it's tidied up when somebody closes the same database the next time.
+    pub fn leave_logs(&self) {
+        self.0.hurry.begin();
     }
 
     /// Creates a session, [on hold](sepulkit_core::agent::Input::Hold). The client may choose the ID, and can't use
@@ -278,7 +299,8 @@ impl Store {
 
     /// Opens the file with the extensions. One per store is enough.
     pub fn extensions(&self) -> Result<Extensions, StoreError> {
-        Extensions::open(&self.0.folder.join("extensions.db"), self.0.safety)
+        let path = self.0.folder.join("extensions.db");
+        Extensions::open(&path, self.0.safety, self.0.hurry.clone())
     }
 
     pub fn blobs(&self) -> Arc<dyn Blobs> {
@@ -365,11 +387,10 @@ impl Store {
             self.index().remove(id)?;
             return Err(StoreError::NotFound);
         }
-        match SessionFile::open(&path, self.0.safety)? {
-            Some(file) => Ok(file),
-            // Sepulkit died while creating it, and nobody was told that it exists.
-            None => Err(StoreError::NotFound),
-        }
+        // Sepulkit may have died while creating it, and then nobody was told that it exists.
+        let file = SessionFile::open(&path, self.0.safety)?.ok_or(StoreError::NotFound)?;
+        self.0.hurry.leave_log(file.db());
+        Ok(file)
     }
 
     fn set_aside_if_damaged(&self, id: SessionId, error: StoreError) -> StoreError {

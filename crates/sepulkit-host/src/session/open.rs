@@ -859,6 +859,7 @@ impl Open {
     pub fn let_go(&mut self) {
         self.report(Input::Hold);
         self.report(Input::Detach);
+        self.changes.watcher.look_no_more();
     }
 
     /// The calls whose commands go on without them. `None` as long as another one could still become one

@@ -1,6 +1,12 @@
 //! The store on a real disk.
 
-use std::{collections::BTreeMap, fs, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use sepulkit_core::{
     agent::{
@@ -157,6 +163,96 @@ fn end(session: &mut Session, work: &Work, text: &str) -> Output {
     };
     let call = work.call;
     session.handle(NOW, Input::Ran { call, outcome }).unwrap()
+}
+
+/// Everything that's in a session, as any SQLite finds it.
+fn rows(file: &Path) -> Vec<String> {
+    let db = rusqlite::Connection::open(file).unwrap();
+    let rows_of = |table| {
+        let mut statement = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let columns = 0..statement.column_count();
+        let rows = statement.query_map([], |row| {
+            let values = columns
+                .clone()
+                .map(|at| row.get::<_, rusqlite::types::Value>(at));
+            Ok(format!(
+                "{table}: {:?}",
+                values.collect::<Result<Vec<_>, _>>()?
+            ))
+        });
+        rows.unwrap().map(Result::unwrap).collect::<Vec<_>>()
+    };
+    let tables = ["info", "log", "turns", "prompts", "calls", "blobs"];
+    tables.into_iter().flat_map(rows_of).collect()
+}
+
+/// The next host was waiting when the last one ended, so that one hasn't tidied up. What it has saved is still in the logs
+/// next to the files, and nobody knows what happens to each session first.
+#[test]
+fn whatever_was_left_in_a_log_belongs_to_its_session() {
+    let folder = temporary_folder();
+    let file = |number| {
+        let name = format!("sessions/{}.db", session_id(number));
+        folder.path().join(name)
+    };
+    let log = |file: &Path| PathBuf::from(format!("{}-wal", file.display()));
+    let store = open(folder.path());
+    let mut sessions: Vec<_> = (1..=4).map(|number| create(&store, number)).collect();
+    for session in &mut sessions {
+        let output = session.handle(NOW, prompt(1, "How are you?")).unwrap();
+        answer(session, the_request(&output).0, say("Fine."));
+        session.set_title("Another".into(), Care::Quick).unwrap();
+    }
+    let extensions = store.extensions().unwrap();
+    let before = [1, 2, 3, 4].map(|number| rows(&file(number)));
+    let infos = |store: &Store| {
+        let listed = store.list().unwrap().into_iter();
+        listed.map(|it| it.info).collect::<Vec<_>>()
+    };
+    let listed = infos(&store);
+    store.leave_logs();
+    drop((sessions, extensions, store));
+    let others = ["index.db", "extensions.db"].map(|name| folder.path().join(name));
+    for file in (1..=4).map(file).chain(others) {
+        let size = fs::metadata(log(&file)).unwrap().len();
+        assert!(size > 0, "{} was tidied up", file.display());
+    }
+
+    // Somebody goes back to an earlier version right after that, and it knows nothing about it.
+    assert_eq!(rows(&file(1)), before[0]);
+
+    let store = open(folder.path());
+    assert_eq!(infos(&store), listed);
+    let (mut session, _) = reopen(&store, 2);
+    assert_eq!(rows(&file(2)), before[1]);
+    // The host archives one like this.
+    let archived = Some(json!(true));
+    session.set_extra("archived", archived, Care::Sync).unwrap();
+    let moved = session.move_to(NOW, "elsewhere".into(), setup(), BTreeMap::new());
+    moved.unwrap();
+    drop(session);
+    assert!(!log(&file(2)).exists(), "nobody has tidied up");
+    let info = store.read(session_id(2)).unwrap().info().unwrap();
+    assert_eq!(info.folder, Path::new("elsewhere"));
+    assert_eq!(info.extra["archived"], true);
+    let after = rows(&file(2));
+    let mut what_was_said = before[1].iter().filter(|row| row.starts_with("log"));
+    assert!(what_was_said.all(|row| after.contains(row)), "{after:?}");
+
+    store.delete(session_id(3)).unwrap();
+    let name = session_id(3).to_string();
+    let all = fs::read_dir(folder.path().join("sessions")).unwrap();
+    let mut all = all.map(|it| it.unwrap().file_name().into_string().unwrap());
+    assert_eq!(all.find(|it| it.starts_with(&name)), None);
+    drop(create(&store, 3));
+    let reader = store.read(session_id(3)).unwrap();
+    assert_eq!(reader.info().unwrap().title, "Session 3");
+    assert!(reader.heads(None, 9).unwrap().is_empty());
+
+    // It doesn't matter how long nobody needs it.
+    drop((reader, store));
+    drop(open(folder.path()));
+    assert_eq!(rows(&file(4)), before[3]);
 }
 
 /// Nobody has to read the outputs of all calls for that.

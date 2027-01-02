@@ -19,7 +19,7 @@ use sepulkit_core::id::SessionId;
 
 use crate::{
     Care, SessionInfo, StoreError,
-    disk::{Safety, begin, open_database, set_aside, set_care},
+    disk::{Hurry, Safety, begin, open_database, set_aside, set_care},
     file::parse_session_id,
 };
 
@@ -144,6 +144,11 @@ impl Index {
             .execute("DELETE FROM sessions WHERE id = ?1", [id.to_string()])
             .map(drop)
             .map_err(StoreError::from)
+    }
+
+    /// Right before it's closed.
+    pub fn leave_log(&self, hurry: &Hurry) {
+        hurry.leave_log(&self.db);
     }
 
     pub fn all(&self) -> Result<Vec<Listing>, StoreError> {

@@ -111,6 +111,9 @@ struct Launcher {
     /// Whether it's as if Windows were stuck.
     #[cfg(test)]
     acts_stuck: AtomicBool,
+    /// How much longer each start takes.
+    #[cfg(test)]
+    delay: Mutex<Duration>,
 }
 
 #[derive(Default)]
@@ -445,6 +448,11 @@ impl Interpreter {
         self.launcher.acts_stuck.store(is_stuck, Ordering::SeqCst);
     }
 
+    /// From now on, each start takes this much longer, as on a busy computer.
+    pub fn delay(&self, delay: Duration) {
+        *self.launcher.delay.lock().unwrap() = delay;
+    }
+
     pub fn kill_spares(&self) {
         for spare in &mut self.launcher.spares().waiting {
             spare.kill();
@@ -490,6 +498,8 @@ impl Launcher {
             is_stuck: false.into(),
             #[cfg(test)]
             acts_stuck: false.into(),
+            #[cfg(test)]
+            delay: Mutex::default(),
         }
     }
 
@@ -528,8 +538,12 @@ impl Launcher {
 
     fn try_to_start(&self) -> io::Result<Running> {
         #[cfg(test)]
-        if self.acts_stuck.load(Ordering::SeqCst) {
-            return Err(process::stuck());
+        {
+            if self.acts_stuck.load(Ordering::SeqCst) {
+                return Err(process::stuck());
+            }
+            let delay = *self.delay.lock().unwrap();
+            thread::sleep(delay);
         }
         Running::start(&Launch {
             is_plain: false,
