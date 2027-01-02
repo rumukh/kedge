@@ -12,7 +12,7 @@ use sepulkit_changes::{
     git::{Checkout, Problem, Stop},
     log::{Begun, Entry, Log, Place},
     look::{Observer, Project},
-    rules::{Blind, Edit, Evidence, Gap, Who},
+    rules::{self, Blind, Edit, Evidence, Gap, Who},
     span::Span,
     state::File,
 };
@@ -140,6 +140,52 @@ fn a_key_never_gets_in_there() {
     }
 }
 
+/// A new host opens the log and takes its first look in the same millisecond. From then on, it's there.
+#[test]
+fn whoever_is_back_misses_nothing_any_more() {
+    let folder = TempDir::new().unwrap();
+    let log = place(&folder);
+    let mut world = Fake::new(false);
+    let look = |world: &mut Fake, span: &mut Span| {
+        let (mut observer, wanted) = (span.observer.clone(), span.wanted());
+        let look = observer.look(world, &wanted.edited, wanted.since).unwrap();
+        span.look(look, observer);
+    };
+    world.write("a.txt", "one\n");
+    world.git(Git::Commit);
+    let begun = Begun {
+        top: Some("/project".into()),
+        ..begun(world.now().0)
+    };
+    let mut span = Span::new(begun, Observer::default(), Vec::new(), Some(&log));
+    look(&mut world, &mut span);
+    world.wait(1_000);
+    // It has crashed.
+    drop(span);
+    let mut span = Span::restore(&log, &|_| false, world.now()).unwrap();
+    look(&mut world, &mut span);
+
+    world.wait(5);
+    let command = rules::Command {
+        begun: world.now(),
+        call: Some("1".into()),
+        ..rules::Command::of_shell("rm a.txt")
+    };
+    span.command(command.clone());
+    world.wait(5);
+    world.delete("a.txt");
+    world.wait(30);
+    span.command(rules::Command {
+        ended: Some(world.now()),
+        ..command
+    });
+    look(&mut world, &mut span);
+    let evidence = rules::evidence(span.seen());
+    let [piece] = &evidence.files["a.txt"][..] else {
+        panic!("{evidence:?}");
+    };
+    assert_eq!(piece.who, Who::Command("rm a.txt".into()));
+}
 #[test]
 fn another_version_may_know_more() {
     let folder = TempDir::new().unwrap();

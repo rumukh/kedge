@@ -1162,10 +1162,10 @@ impl Seen {
         }
     }
 
-    /// Whether there was a crash between these two.
+    /// Whether there was a crash between these two. The next host is there from the last moment of it on.
     fn was_absent(&self, from: Timestamp, to: Timestamp) -> bool {
         let mut absences = self.absences.iter();
-        absences.any(|(since, until)| *since <= to && from <= *until)
+        absences.any(|(since, until)| *since <= to && from < *until)
     }
 
     /// For how long none of these ran between the two times.
