@@ -145,7 +145,7 @@ pub struct Pane {
     /// Notes that the user doesn't want to see any more.
     hidden: Vec<Note>,
     /// Whether the folder is trusted, as long as the user has neither said it nor sent anything.
-    trust: Option<Note>,
+    trust: Option<Folder>,
     placeholder: String,
     /// The user wants a new automation, and hasn't said it yet.
     hint: Option<Hint>,
@@ -374,6 +374,12 @@ impl Pane {
 
     pub fn is_new(&self) -> bool {
         self.start.is_some()
+    }
+
+    /// Whether it's new, and the user doesn't want any folder for it.
+    pub fn is_new_chat(&self, cx: &App) -> bool {
+        let place = self.start.as_ref().map(|start| start.read(cx).place());
+        place == Some(Some(&Workplace::Chat))
     }
 
     /// Whether the user can still say on which device this session should be.

@@ -16,7 +16,6 @@ use sepulkit_link::extension::{Cost, Together};
 
 use super::{Hint, Pane, When};
 use crate::{
-    folder::Workplace,
     host,
     sessions::Entry,
     view::{
@@ -49,7 +48,7 @@ impl Pane {
             format!("Alt+Y trusts the folder{on}, {no}")
         } else if wants_automation && !self.is_asking(cx) {
             NEW_AUTOMATION.into()
-        } else if start.is_some_and(|it| it.read(cx).place() == Some(&Workplace::Chat)) {
+        } else if self.is_new_chat(cx) {
             format!("What do you want to know or have done{on}?")
         } else if start.is_some() {
             format!("What should the agent do{on}?")

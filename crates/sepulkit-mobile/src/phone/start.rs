@@ -22,7 +22,10 @@ use sepulkit_link::extension::{SessionExtra, select_model, with_context};
 use tokio::time::sleep;
 
 use super::Core;
-use crate::message::{self, AllowsAll, Choice, Folders, Model, Scope, Show, Way};
+use crate::{
+    message::{self, AllowsAll, Choice, Folders, Model, Scope, Show, Way},
+    talk::Talk,
+};
 
 /// If a device says faster than this what's in a folder, nobody has to read that it's coming.
 const PATIENCE: Duration = Duration::from_millis(400);
@@ -135,7 +138,13 @@ impl Core {
     }
 
     /// The agent of a session that's there already works here from now on.
-    fn move_to(&self, session: &SessionKey, place: &Workplace) {
+    fn move_to(&mut self, session: &SessionKey, place: &Workplace) {
+        if let Some(talk) = self.talk(session) {
+            talk.moved_to = match place {
+                Workplace::Folder(folder) => Some(folder.clone()),
+                Workplace::Chat => None,
+            };
+        }
         let Some(host) = self.host(&session.host) else {
             return;
         };
@@ -276,7 +285,7 @@ impl Core {
         let Some(talk) = talks.find(|talk| talk.key == *session) else {
             return;
         };
-        let notes = Note::all(host, &session.session, &talk.chat);
+        let notes = notes(host, talk);
         let trust = notes
             .iter()
             .filter(|note| matches!(note, Note::Untrusted(_)));
@@ -446,6 +455,16 @@ pub(super) fn price(extra: &SessionExtra) -> Option<String> {
         let price = price.words();
         format!("Another level costs about {price}, because the model reads everything again.")
     })
+}
+
+/// What they should know before going on with one that's there.
+pub(super) fn notes(host: &Host, talk: &Talk) -> Vec<Note> {
+    let session = &talk.key.session;
+    let mut notes = Note::all(host, session, &talk.chat);
+    if let Some(folder) = &talk.moved_to {
+        Note::ask_for_trust(&mut notes, folder, host, session);
+    }
+    notes
 }
 
 /// What the user has to say before the first prompt of a new session can go out.

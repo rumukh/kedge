@@ -1396,7 +1396,7 @@ impl List {
                 .truncate()
                 .font_weight(FontWeight::NORMAL)
                 .text_color(cx.quiet())
-                .child(entry.project.name.clone())
+                .child(entry.about().to_owned())
         });
         div()
             .flex_1()

@@ -38,7 +38,7 @@ use crate::{
     host::{self, News},
     key::{HostId, SessionKey},
     link::Link,
-    sessions::Moment,
+    sessions::{CHAT, Moment},
     settings::Settings,
     several::{self, Fate},
     store::{self, Late, Loaded, Saved, State, Store},
@@ -784,7 +784,10 @@ impl Frame {
         let unsent = self.panes.iter().filter_map(|pane| {
             let pane = pane.read(cx);
             let is_shown = pane.is_new() && !pane.is_blank(cx);
-            let project = || pane.folder(cx).map(|folder| folder.name().to_owned());
+            let project = || match pane.is_new_chat(cx) {
+                true => Some(CHAT.to_owned()),
+                false => pane.folder(cx).map(|folder| folder.name().to_owned()),
+            };
             is_shown.then(|| Unsent {
                 key: pane.key.clone(),
                 title: pane.title(cx).unwrap_or_default(),

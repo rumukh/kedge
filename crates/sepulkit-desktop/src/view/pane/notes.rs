@@ -1,5 +1,6 @@
 //! How the [notes](Note) about a session look, and what can be done about them.
 
+use ahp_types::common::Uri;
 use gpui_kit::{
     App, Context, Div, ParentElement as _, Styled as _, Svg, Window,
     component::{
@@ -49,13 +50,10 @@ impl Pane {
         if self.start.is_some() {
             return Vec::new();
         }
-        let mut notes = Note::all(self.host(cx), &self.key.session, &self.chat);
-        // Choosing a model is already going on with a session, but the user hasn't answered yet.
-        if let Some(trust) = &self.trust
-            && !notes.contains(trust)
-            && self.extra(cx).trusted == Some(false)
-        {
-            notes.push(trust.clone());
+        let (host, session) = (self.host(cx), &self.key.session);
+        let mut notes = Note::all(host, session, &self.chat);
+        if let Some(folder) = &self.trust {
+            Note::ask_for_trust(&mut notes, folder, host, session);
         }
         let can_change = self.host(cx).can_change();
         let is_shown =
@@ -63,10 +61,15 @@ impl Pane {
         notes.into_iter().filter(is_shown).collect()
     }
 
+    /// If nobody has answered that yet, it stays. The user is about to choose a model, and for the host, that's
+    /// already going on with the session.
     pub(super) fn ask_for_trust(&mut self, cx: &App) {
         if self.trust.is_none() {
             let mut notes = self.all_notes(cx).into_iter();
-            self.trust = notes.find(|note| matches!(note, Note::Untrusted(_)));
+            self.trust = notes.find_map(|note| match note {
+                Note::Untrusted(folder) => Some(folder),
+                _ => None,
+            });
         }
     }
 
@@ -156,10 +159,13 @@ impl Pane {
     pub fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (hosts, host) = (self.hosts.clone(), self.key.host.clone());
         let missing = self.folder(cx).filter(|_| self.extra(cx).folder_missing);
-        let chosen = |this: &mut Self, folder, _: &mut Window, cx: &mut Context<Self>| {
-            let (link, session) = (this.host(cx).link.clone(), this.key.session.clone());
-            this.try_to(async move { link.move_session(&session, folder).await }, cx);
-        };
+        let chosen =
+            |this: &mut Self, folder: Option<Uri>, _: &mut Window, cx: &mut Context<Self>| {
+                let (link, session) = (this.host(cx).link.clone(), this.key.session.clone());
+                let paths = &this.host(cx).paths;
+                this.trust = folder.as_ref().and_then(|folder| paths.folder(folder));
+                this.try_to(async move { link.move_session(&session, folder).await }, cx);
+            };
         ask_for_another(hosts, host, missing, chosen, window, cx);
     }
 }

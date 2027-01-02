@@ -115,6 +115,8 @@ pub struct Chosen {
     rows: Vec<Row>,
     /// What else is below them.
     rest: Vec<SessionSummary>,
+    /// How many of them the user has named. They can name one twice, for example with its ID and its title.
+    named: usize,
 }
 
 impl Chosen {
@@ -128,7 +130,10 @@ impl Chosen {
             true => link.complete_list().await?,
             false => link.list().await?,
         };
-        let mut chosen = Self::default();
+        let mut chosen = Self {
+            named: named.len(),
+            ..Self::default()
+        };
         // The level of the one that's named, as long as the next ones are below it.
         let mut top = None;
         for (level, summary) in in_families(sessions.items) {
@@ -158,8 +163,8 @@ impl Chosen {
     }
 
     /// Whether the user hasn't named all of them.
-    pub fn has_more_than(&self, names: &[String]) -> bool {
-        self.rows.len() > names.len()
+    pub fn has_others(&self) -> bool {
+        self.rows.len() > self.named
     }
 
     pub fn describe(&self, link: &Link) -> Vec<String> {

@@ -121,7 +121,7 @@ pub fn line(evidence: &Evidence) -> Option<Line> {
         let shown = &unfinished[..unfinished.len().min(MOST_NAMES)];
         parts.push(format!("no result of {} yet", and(shown)));
     }
-    if evidence.blind.is_some() {
+    if evidence.blind.is_some_and(|why| why != Blind::Chat) {
         parts.push("without Git, nobody sees other changes".into());
     }
     if misses_some {
@@ -214,7 +214,8 @@ fn about_checks(
         let text = format!("{} {}, but {since}", old.called(), old.ended());
         return (Some(text), false);
     }
-    if !has_changes || !unfinished(evidence).is_empty() {
+    let is_chat = evidence.blind == Some(Blind::Chat);
+    if !has_changes || is_chat || !unfinished(evidence).is_empty() {
         return (None, false);
     }
     let away = evidence
@@ -305,6 +306,7 @@ pub fn list(evidence: &Evidence, around: &Surroundings) -> Changes {
             .push(it.shown(&names, evidence.blind.is_some(), around));
     }
     let blind = evidence.blind.map(|why| match why {
+        Blind::Chat => "Nobody knows what commands have changed in the folder of this chat.",
         Blind::NoRepository => {
             "This folder has no Git, so nobody knows what commands have changed in it."
         }

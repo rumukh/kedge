@@ -453,7 +453,7 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         } => {
             let chosen = Chosen::find(link, &sessions, recursive).await?;
             let files = chosen.files(link).await?;
-            if (chosen.has_more_than(&sessions) || files.is_some()) && !yes {
+            if (chosen.has_others() || files.is_some()) && !yes {
                 let lines = chosen.describe(link);
                 lines.iter().for_each(|it| Script.note(it));
                 // A script doesn't get to see the question.

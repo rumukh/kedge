@@ -110,7 +110,7 @@ fn names(app: &mut Driver) -> Vec<String> {
     rows.iter().map(|row| app.label(("name", *row))).collect()
 }
 
-async fn until_names(app: &mut Driver, names: &[&str]) {
+pub async fn until_names(app: &mut Driver, names: &[&str]) {
     let start = Instant::now();
     loop {
         let found = self::names(app);
@@ -279,7 +279,7 @@ const MOVE: Duration = Duration::from_millis(400);
 /// What's next to go, in the menu of a session and in the one of what's left over.
 const ARCHIVE: usize = 3;
 const ARCHIVE_BELOW: usize = 4;
-const DELETE: usize = 5;
+pub const DELETE: usize = 5;
 const DELETE_ALL: usize = 4;
 
 async fn go(app: &mut Driver) {

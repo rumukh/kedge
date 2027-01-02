@@ -38,7 +38,6 @@ use sepulkit_desktop::{
     link::{Connector, Engine, Update},
     memory::Notebook,
     message as prompts,
-    note::Note,
     notice::{self, Notice as Hurdle},
     outbox::{self, Destination, Ended, NewSession, Outcome},
     store::{self, Start as NewStart, State, Store},
@@ -1336,6 +1335,9 @@ impl Core {
         let usual = host.map(|host| usual(host, &session.session, chat.as_ref()));
         let desk = self.desk(session);
         desk.send(text, when, usual.unwrap_or_default(), chat.as_ref());
+        if let Some(talk) = self.talk(session) {
+            talk.moved_to = None;
+        }
         self.desk_changed(session);
         self.tell_attached(session, None);
         // It only gets a word if it takes a while.
@@ -1584,12 +1586,11 @@ fn about(
     // If somebody has just deleted it, the user still knows what it was.
     let title = title.or_else(|| Some(&talk.told.as_ref()?.title));
     let folder = entry.and_then(|entry| entry.folder.as_ref());
-    let project = entry.map(list::project);
     let turn = chat.and_then(|chat| Some(chat.active_turn.as_ref()?.id.clone()));
     let can_change = host.can_change();
     // This one can be different from all others, so before it's there, nobody knows.
     let allows_all = state.map_or(AllowsAll::No, |_| start::allows_all(host, &extra));
-    let notes = Note::all(host, session, &talk.chat).into_iter();
+    let notes = start::notes(host, talk).into_iter();
     let notes = notes.filter(|note| can_change || !note.is_a_question());
     let notes = notes.filter(|note| !talk.hidden.contains(&note.text(host.place())));
     let notes = notes.map(|note| message::Note {
@@ -1600,7 +1601,7 @@ fn about(
     let choice = extra.model.as_ref();
     message::Talk {
         title: title.cloned().unwrap_or_default(),
-        project,
+        project: entry.map(|entry| entry.about().to_owned()),
         place: host.place().unwrap_or_default().to_owned(),
         folder: folder.map(|folder| host.paths.show(folder)),
         is_trusted: extra.trusted,

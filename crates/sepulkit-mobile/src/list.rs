@@ -21,7 +21,7 @@ use sepulkit_desktop::{
     automations,
     host::Host,
     key::{HostId, SessionKey},
-    sessions::{self, Background, Entry, Family, Row, Shared, Wish, families, shared_starts},
+    sessions::{self, Background, CHAT, Entry, Family, Row, Shared, Wish, families, shared_starts},
     several::LEFT_OVER,
 };
 
@@ -94,17 +94,6 @@ impl From<sessions::State> for State {
     }
 }
 
-/// What's said instead of the name of a project.
-const CHAT: &str = "Chat";
-
-/// To what a session belongs.
-pub fn project(entry: &Entry) -> String {
-    match entry.is_chat() {
-        true => CHAT.to_owned(),
-        false => entry.project.name.clone(),
-    }
-}
-
 /// A row that's alone.
 fn show(entry: &Entry, host: &Host, desks: &[&Desk], now: Instant) -> Session {
     Session {
@@ -116,7 +105,7 @@ fn show(entry: &Entry, host: &Host, desks: &[&Desk], now: Instant) -> Session {
         below: None,
         section: section(entry),
         state: entry.state.into(),
-        project: Some(project(entry)),
+        project: Some(entry.about().to_owned()),
         place: host.place().unwrap_or_default().to_owned(),
         is_there: host.is_there(now),
         activity: entry.activity.clone(),

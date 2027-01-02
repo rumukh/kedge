@@ -166,8 +166,8 @@ impl Files {
         }
         Err(async move {
             let answers = asked.into_iter().map(|(link, sessions)| async move {
-                link.with_tokio(timeout(PATIENCE, link.goes_along(sessions)))
-                    .await
+                let asked = async { timeout(PATIENCE, link.goes_along(sessions)).await };
+                link.with_tokio(asked).await
             });
             let mut files = Self::default();
             let mut folders = Vec::new();

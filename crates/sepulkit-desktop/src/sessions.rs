@@ -307,6 +307,14 @@ impl Entry {
         self.project.key.is_empty()
     }
 
+    /// The name of its project, or what it is instead.
+    pub fn about(&self) -> &str {
+        match self.is_chat() {
+            true => CHAT,
+            false => &self.project.name,
+        }
+    }
+
     /// Whether an agent is at work in it, also one that waits for an answer.
     pub fn is_busy(&self) -> bool {
         matches!(self.state, State::Asks | State::Works)
@@ -770,6 +778,8 @@ impl Row {
 
 /// The group of sessions that don't belong to a project.
 const CHATS: &str = "Chats";
+/// A single one of them.
+pub const CHAT: &str = "Chat";
 
 /// A project shows so many sessions at first, so that others can be seen, too.
 const FEW: usize = 6;

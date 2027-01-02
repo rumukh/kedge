@@ -189,6 +189,8 @@ impl Frame {
                 let look = Button::new("look")
                     .outline()
                     .small()
+                    // The keys begin with "Cancel".
+                    .tab_index(1)
                     .label("Open this folder");
                 let look = look.on_click(move |_, _, cx| open_folder(&folder, cx));
                 div().flex().child(look)

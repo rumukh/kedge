@@ -2910,11 +2910,22 @@ async fn a_chat_on_the_phone_needs_no_folder() {
     app.order(Order::WorkIn {
         host,
         folder: server.project().to_string_lossy().into_owned(),
-        session: Some(session),
+        session: Some(session.clone()),
     });
-    app.until("work on a project", |screen| {
+    // Nobody has said anything about that folder.
+    app.until("the question whether it's trusted", |screen| {
         let about = &screen.talks[&talk.session].about;
-        (about.project.as_deref() == Some("project")).then_some(())
+        let is_there = about.project.as_deref() == Some("project");
+        let asks = about.notes.iter().any(|note| note.way == Way::Trust);
+        (is_there && asks).then_some(())
+    });
+    app.order(Order::Trust {
+        session,
+        is_trusted: true,
+    });
+    app.until("trust", |screen| {
+        let about = &screen.talks[&talk.session].about;
+        (about.is_trusted == Some(true) && about.notes.is_empty()).then_some(())
     });
     assert_eq!(app.screen.problems, [""; 0]);
 }

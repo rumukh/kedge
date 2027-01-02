@@ -11,6 +11,7 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use super::{Event, Pane, TURNS};
 use crate::{
+    note::Note,
     outbox::{Delay, Destination, Ended, NewSession, Outcome, Sending, Wish},
     store::Store,
 };
@@ -31,7 +32,7 @@ impl Pane {
         let is_command = order.is_some();
         match order {
             Some(order) => drop(self.early.insert(outgoing.id, order)),
-            None => self.hidden.extend(self.trust.take()),
+            None => self.hidden.extend(self.trust.take().map(Note::Untrusted)),
         }
         if let Some(transcript) = &self.transcript
             && outgoing.replaces.is_none()
