@@ -329,7 +329,7 @@ impl Host {
             is_chat,
             users_folder: match sent_from {
                 Some(it) => it.folder.as_deref(),
-                None => Some(folder).filter(|_| !is_chat),
+                None => (!is_chat).then_some(folder),
             },
             is_trusted: &|folder| self.is_trusted(folder),
             trusted_folders: &self.remembered.trusted_folders(),

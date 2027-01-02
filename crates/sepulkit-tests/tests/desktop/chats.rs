@@ -53,7 +53,7 @@ fn written(name: &str) -> [Step; 2] {
 
 async fn until_done(app: &mut Driver) {
     app.until_chat("its answer", |chat| {
-        last_words(chat).as_deref() == Some("Done.")
+        last_words(chat).as_deref() == Some("Done.") && chat.active_turn.is_none()
     })
     .await;
 }

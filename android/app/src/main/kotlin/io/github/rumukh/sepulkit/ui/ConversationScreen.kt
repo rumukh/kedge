@@ -235,7 +235,7 @@ private fun NewSession(
         Arrangement.spacedBy(14.dp),
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-            Picture(if (about.folder == null) Icon.Chats else Icon.Folder, null, size = 24.dp)
+            Picture(if (about.isChat) Icon.Chats else Icon.Folder, null, size = 24.dp)
             Column(Modifier.weight(1f)) {
                 Text(about.project ?: "No folder", style = look.line.copy(fontWeight = FontWeight.SemiBold))
                 val where = listOfNotNull(about.folder, about.place).joinToString(" · ")

@@ -120,12 +120,14 @@ fun FolderScreen(
         if (hosts.size > 1 && session == null) Devices(hosts, host) { chosen = it.id }
         SearchField(search, "Find a folder")
         val words = search.text.split(' ').filter(String::isNotBlank)
+        val isChat = session?.let { phone.conversation(it).about?.isChat } == true
+        val offersChat = host?.hasChats == true && !isChat
         val fits = { folder: Folder -> words.all { folder.shown.contains(it, ignoreCase = true) } }
         LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
             when (folders) {
                 null -> {}
                 is Folders.Recent -> {
-                    if (host?.hasChats == true && words.all { "no folder chat".contains(it, ignoreCase = true) }) {
+                    if (offersChat && words.all { "no folder chat".contains(it, ignoreCase = true) }) {
                         item("none") { Choice(Icon.Chats, "No folder", ABOUT_CHATS) { work("") } }
                     }
                     items(folders.folders.filter(fits), { it.path }) { FolderRow(it) { work(it.path) } }

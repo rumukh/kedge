@@ -814,6 +814,8 @@ pub enum InBackground {
 pub struct Talk {
     pub title: String,
     pub project: Option<String>,
+    /// It isn't about a project.
+    pub is_chat: bool,
     /// The device where the agent works.
     pub place: String,
     /// Where it works there, the way in which people write it.

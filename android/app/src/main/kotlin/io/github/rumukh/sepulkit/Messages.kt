@@ -764,6 +764,8 @@ enum class InBackground {
 data class About(
     val title: String = "",
     val project: String? = null,
+    /** It isn't about a project. */
+    val isChat: Boolean = false,
     val place: String = "",
     val folder: String? = null,
     val isTrusted: Boolean? = null,

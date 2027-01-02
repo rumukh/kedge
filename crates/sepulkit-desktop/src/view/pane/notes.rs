@@ -13,6 +13,7 @@ use gpui_kit::{
 use super::{Hint, Pane, composer::NEW_AUTOMATION};
 use crate::{
     note::Note,
+    sessions::Entry,
     view::{folder_picker::ask_for_another, icon::Icon, look::Look as _},
 };
 
@@ -166,6 +167,8 @@ impl Pane {
                 this.trust = folder.as_ref().and_then(|folder| paths.folder(folder));
                 this.try_to(async move { link.move_session(&session, folder).await }, cx);
             };
-        ask_for_another(hosts, host, missing, chosen, window, cx);
+        let entry = self.hosts.read(cx).entry(&self.key);
+        let is_chat = entry.is_some_and(Entry::is_chat);
+        ask_for_another(hosts, host, missing, is_chat, chosen, window, cx);
     }
 }

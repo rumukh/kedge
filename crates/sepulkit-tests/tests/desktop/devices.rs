@@ -622,14 +622,14 @@ fn is_on(name: &str) -> impl Fn(&Pane, &App) -> bool {
     move |pane, cx| place(pane, cx).as_deref() == Some(name)
 }
 
-/// Waits until so many folders have come. Before that, the list still has the ones from before, or
-/// nothing if it takes longer.
-async fn until_folders(app: &mut Driver, count: usize) {
+/// Waits until there are so many folders to choose from, or one less if "No folder" is above them. Before that, the
+/// list still has the ones from before, or nothing if it takes longer.
+async fn until_rows(app: &mut Driver, count: usize) {
     app.until_drawn(|window, _| {
         let is_there = |place: usize| window.try_find(("found", place)).is_some();
         match is_there(count - 1) && !is_there(count) {
             true => Ok(()),
-            false => Err(format!("there aren't {count} folders")),
+            false => Err(format!("there aren't {count} rows")),
         }
     })
     .await;
@@ -646,7 +646,7 @@ async fn look_before_it_answers(app: &mut Driver) {
         .await;
     app.picture("waits");
     tell_the_rig("waits");
-    until_folders(app, 3).await;
+    until_rows(app, 4).await;
     app.picture("there");
 }
 
@@ -658,15 +658,15 @@ async fn choose_website(app: &mut Driver) {
 }
 
 async fn find_website(app: &mut Driver) {
-    until_folders(app, 3).await;
+    until_rows(app, 4).await;
     app.press("down");
     app.press("down");
     app.press("enter");
-    until_folders(app, 2).await;
+    until_rows(app, 2).await;
     app.picture("work");
     app.press("down");
     app.press("enter");
-    until_folders(app, 1).await;
+    until_rows(app, 1).await;
     app.press("enter");
     app.until_pane("folder", |pane, cx| {
         let folder = pane.folder(cx);
@@ -845,7 +845,7 @@ async fn begin_there(app: &mut Driver) {
     app.write(&prompt("Begun from here", &[mark, say("Done")]));
     app.press("ctrl-shift-n");
     app.until_pane("page for the server", is_on("server")).await;
-    app.until_there(("found", 2_usize)).await;
+    app.until_there(("found", 3_usize)).await;
     app.picture("home");
     choose_website(app).await;
     app.press("enter");
@@ -873,7 +873,7 @@ async fn begin_there(app: &mut Driver) {
     app.until_it("lost connection", |frame, cx| !is_there(frame, cx))
         .await;
     app.press("ctrl-shift-n");
-    app.until_there(("found", 0_usize)).await;
+    app.until_there(("found", 1_usize)).await;
     app.picture("away");
     app.press("enter");
     app.until_editor().await;
@@ -901,7 +901,7 @@ async fn see_it_begin(app: &mut Driver) {
 
     // The app remembers that the user trusts this folder, so one more can wait.
     app.press("ctrl-shift-n");
-    app.until_there(("found", 0_usize)).await;
+    app.until_there(("found", 1_usize)).await;
     app.press("enter");
     app.until_editor().await;
     send(app, "Another one", &[say("Now")]).await;

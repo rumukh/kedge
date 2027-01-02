@@ -2892,7 +2892,11 @@ async fn a_chat_on_the_phone_needs_no_folder() {
     let write = call("write", json!({ "path": "a.txt", "content": "x" }));
     let steps = [write, say("It's done.")];
     app.send(&talk, &prompt("Ask", &steps), When::Now);
-    app.wait_for_words(&talk, "It's done.");
+    app.until("the end of its answer", |screen| {
+        let mut rows = screen.talks[&talk.session].rows.iter();
+        rows.find(|row| matches!(row.content, Content::Footer { .. }))
+            .map(drop)
+    });
     let row = app.until("it in the list", |screen| {
         let first = screen.list.sessions.first()?;
         (first.title == "Ask").then(|| first.clone())

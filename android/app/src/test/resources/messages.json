@@ -1279,6 +1279,7 @@
       "talk": {
         "title": "Fix the build",
         "project": "example",
+        "isChat": true,
         "place": "Server",
         "folder": "/home/example/code",
         "isTrusted": true,
@@ -1380,6 +1381,7 @@
       "talk": {
         "title": "",
         "project": null,
+        "isChat": false,
         "place": "",
         "folder": null,
         "isTrusted": null,
@@ -1415,6 +1417,7 @@
       "talk": {
         "title": "",
         "project": null,
+        "isChat": false,
         "place": "",
         "folder": null,
         "isTrusted": null,

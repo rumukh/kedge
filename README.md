@@ -69,7 +69,7 @@ It's made for Windows. On Linux and macOS, it's a preview that nobody has worked
 
 - **Your Copilot sessions are already in the list,** and you can go on with them. Sepulkit makes a copy of each that you open, and never changes Copilot's files.
 - **Two things are up to you,** because they cost something while you do nothing: copying all of Copilot's sessions at once, which needs disk space, and keeping long conversations ready while you're away, which takes a few credits but saves many more when you come back. The first start asks for both and says what they cost. Until you answer, both are off. The settings (**Ctrl+,**) have them, too.
-- **Ctrl+N** starts a session, **Ctrl+K** finds one by its title or by what was said in it, **Ctrl+F** finds a text in the open one, and **F1** shows all commands and their keys.
+- **Ctrl+N** starts a session, **Ctrl+T** a chat without a folder, for whatever isn't about a project, **Ctrl+K** finds one by its title or by what was said in it, **Ctrl+F** finds a text in the open one, and **F1** shows all commands and their keys.
 - **What an agent has started** is below its own session in the list. If you don't need some of that any more, select it with **Ctrl** or **Shift** and a click, and delete or archive all of it at once.
 - **Your other devices:** **Ctrl+Shift+D** pairs them with this one. Then their sessions are in the same list, and **Ctrl+Shift+N** starts one there.
 - **While an agent works,** Enter gives it your prompt before its next step, and Alt+Enter after it's done. Escape, twice, stops it.
@@ -91,6 +91,7 @@ It's made for Windows. On Linux and macOS, it's a preview that nobody has worked
 sepulkit                          # talk to an agent in this folder
 sepulkit new "Fix the tests"      # start a session, print the answer
 sepulkit prompt last "And now?"   # go on with it
+sepulkit chat "How do I …?"       # ask something that isn't about a project
 sepulkit changes last             # what it has changed, and which tests passed
 sepulkit list                     # also has the sessions of GitHub Copilot
 sepulkit find "rate limit"        # in which of them something was said, and when
@@ -112,6 +113,7 @@ sepulkit --help
 - **Allow all:** if you're tired of saying yes, `sepulkit --allow-all` or `/allow-all` lets the agent do everything in this session without asking, also what can't be undone. `sepulkit allow-all on` does that for all sessions, with the name of an automation for all of its runs, and `off` takes it back. No agent can switch it on.
 - **What has come of it:** `sepulkit changes SESSION` says what the last turn has changed, which tests, lints and builds have run, and what has changed since then. `--diff` shows the changes themselves, and `--all` those of the whole session. Agents use it, too, for example to look through the work of another one.
 - **Deleted files come back:** if an agent deletes or replaces a file that nobody has anywhere else, Sepulkit saves it for 14 days. `sepulkit saved` lists all of that, and `sepulkit saved --restore ID` brings it back.
+- **Chats** have an empty folder of their own, in which their agent may do everything without asking. It's deleted together with the chat, and `sepulkit delete` says before that what's in there. If one turns into work on a project, `sepulkit move SESSION FOLDER` takes it there.
 - **Extensions:** ask an agent for what you miss, such as "Add a panel with all TODO comments". It's there a moment later, and it stays. While you talk to an agent, `/panel` shows one, `/extensions` all of them, and `/back` returns to an earlier version. `sepulkit extension --help` has everything else.
 - **Automations:** tell an agent what you want, such as "Look at the new issues every weekday at 9" or "Go on as soon as the build is through". It sets that up with `sepulkit automation`, and asks you first if it repeats. A command can look first, so nothing costs anything as long as there's nothing to do. Each has a limit for a day, 200 credits unless you change it. An agent with nothing to report doesn't disturb you.
 - **Servers and long jobs** go on in the background when an agent starts them, also after it's done or was stopped, and while Sepulkit changes to another version. So does a command that takes longer than expected, as long as it's still at work. The window and the phone show them above the prompt, with what they print and a button that stops them. `sepulkit running` lists those of all sessions, and with `--stop ID`, it ends one. What .NET, Gradle, Kotlin and Bazel leave running so that the next build is fast stays, too, until nobody has built anything for a while or the session is over.

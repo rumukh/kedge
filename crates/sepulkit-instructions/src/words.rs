@@ -138,12 +138,13 @@ if you change something here, keep to the conventions that it describes.
 ";
 
 /// Also at the end, because the folder is there. Nobody has chosen it, so without this, models look for the user's
-/// files in it or all over the disk.
+/// files in it or all over the disk. And as long as it didn't name the scratch folder, Claude Haiku 5.5 put a table
+/// for the user in there.
 const CHAT: &str = "\
 The user has started this without a project, mostly to ask something or to have something small made. Your folder \
-was made only for this chat, and there's nothing of theirs in it. If they talk about a project or a file of \
-theirs and you don't know where it is, ask them where, instead of searching for it. What you make for them belongs \
-in your folder. Say where it is.
+was made only for this chat. It was empty at first, so nothing of theirs is in it. If they talk about a project or \
+a file of theirs and you don't know where it is, ask them where, instead of looking for it. What you make for them \
+belongs in your folder and not in the scratch folder, and your answer says where it is.
 ";
 
 /// Closer to the work counts more: that's how other agents do it, so people write their files for
@@ -191,7 +192,7 @@ pub fn system_prompt(
     _ = write!(text, "- Operating system: {system}\n- Shell: {shell}\n");
     let folder = format!("- Folder: {}\n", shown(situation.folder));
     if !situation.is_chat {
-        _ = write!(text, "{folder}- Git repository: {repository}\n");
+        _ = writeln!(text, "{folder}- Git repository: {repository}");
     }
     _ = writeln!(text, "- Date when this was written: {}", situation.date);
 

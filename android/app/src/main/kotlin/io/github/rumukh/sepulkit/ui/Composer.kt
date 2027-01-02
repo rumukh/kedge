@@ -212,7 +212,7 @@ private fun Field(
                                 when {
                                     about.isAsking -> "Or write what it should do instead"
                                     isWorking -> "Tell the agent something"
-                                    about.isNew && about.folder == null -> "What do you want to know?"
+                                    about.isNew && about.isChat -> "What do you want to know?"
                                     else -> "What should it do?"
                                 }
                             Text(text, style = look.body.copy(color = look.quiet))

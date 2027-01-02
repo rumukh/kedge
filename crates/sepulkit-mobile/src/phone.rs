@@ -40,6 +40,7 @@ use sepulkit_desktop::{
     message as prompts,
     notice::{self, Notice as Hurdle},
     outbox::{self, Destination, Ended, NewSession, Outcome},
+    sessions::Entry,
     store::{self, Start as NewStart, State, Store},
     waiting::{usual, waits_for},
     words,
@@ -1602,6 +1603,7 @@ fn about(
     message::Talk {
         title: title.cloned().unwrap_or_default(),
         project: entry.map(|entry| entry.about().to_owned()),
+        is_chat: entry.is_some_and(Entry::is_chat),
         place: host.place().unwrap_or_default().to_owned(),
         folder: folder.map(|folder| host.paths.show(folder)),
         is_trusted: extra.trusted,
@@ -1640,6 +1642,7 @@ fn about_new(host: &Host, desk: &Desk, start: &NewStart, now: Instant) -> messag
             false => "New session".into(),
         },
         project: folder.map(|folder| folder.name().to_owned()),
+        is_chat: start.is_chat,
         place: host.place().unwrap_or_default().to_owned(),
         folder: folder.map(|folder| host.paths.show(folder)),
         is_trusted: folder.map(|folder| start.has_trusted || host.trusts(folder)),

@@ -501,6 +501,7 @@ impl Pane {
             title?.clone().into()
         };
         Some(match title.is_empty() {
+            true if self.is_new_chat(cx) => "New chat".into(),
             true => "New session".into(),
             false => title,
         })

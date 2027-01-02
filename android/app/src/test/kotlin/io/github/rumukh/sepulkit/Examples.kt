@@ -198,6 +198,7 @@ val newChat =
         SessionKey(server.id, "ahp-session:/new-chat"),
         About(
             title = "New chat",
+            isChat = true,
             place = "server",
             isNew = true,
             model = "Example Large · high",

@@ -397,7 +397,7 @@ impl AutomationsPage {
         let chosen = move |this: &mut Self, folder, window: &mut Window, cx: &mut Context<Self>| {
             this.go_on_in(key.clone(), folder, window, cx);
         };
-        ask_for_another(hosts, host, near, chosen, window, cx);
+        ask_for_another(hosts, host, near, false, chosen, window, cx);
     }
 
     fn go_on_in(

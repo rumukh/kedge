@@ -805,7 +805,8 @@ pub struct Install {
 
 #[derive(Clone, Copy, Debug, clap::Args)]
 pub struct Uninstall {
-    /// Also delete all sessions, settings and drafts, and sign out. Nobody can bring them back.
+    /// Also delete all sessions, what's in the folders of chats, settings and drafts, and sign out. Nobody
+    /// can bring them back.
     #[arg(long)]
     pub with_data: bool,
     /// Don't ask first.

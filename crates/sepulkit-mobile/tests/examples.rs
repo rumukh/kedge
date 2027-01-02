@@ -619,6 +619,7 @@ fn shows() -> Vec<Show> {
     let talk = Talk {
         title: "Fix the build".into(),
         project: some("example"),
+        is_chat: true,
         place: "Server".into(),
         folder: some("/home/example/code"),
         is_trusted: Some(true),
