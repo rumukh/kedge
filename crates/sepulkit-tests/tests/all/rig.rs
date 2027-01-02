@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -43,7 +43,7 @@ use sepulkit_link::{
 use sepulkit_supervisor::platform::registry::OTHER_LISTS;
 use sepulkit_supervisor::{
     platform::{self, Leftovers},
-    state::{State, Version},
+    state::{Process, State, Version},
     version::{Manifest, Versions, program},
 };
 use sepulkit_tests::{
@@ -121,6 +121,8 @@ pub struct Rig {
     host: Mutex<Option<Child>>,
     /// Those that clients have started.
     started: Mutex<Hosts>,
+    /// What hosts leave behind whose supervisor was killed.
+    orphaned: Mutex<Vec<Leftovers>>,
     client_logs: PathBuf,
     /// Which programs start with Windows, and which are installed.
     #[cfg(windows)]
@@ -151,6 +153,7 @@ impl Rig {
             programs: None,
             host: Mutex::new(None),
             started: Mutex::default(),
+            orphaned: Mutex::default(),
             client_logs,
             #[cfg(windows)]
             lists: Lists::of_a_test(),
@@ -284,7 +287,7 @@ impl Rig {
         rig
     }
 
-    fn host(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
+    fn host(&self) -> MutexGuard<'_, Option<Child>> {
         self.host.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -366,11 +369,24 @@ impl Rig {
     }
 
     /// Kills the supervisor. Returns whether there was one.
+    ///
+    /// It can't tidy up after its hosts any more then. If one of them is just about to end, for example because the
+    /// next version has taken over, nobody else knows for sure what it leaves behind. So this remembers it.
     pub fn kill_supervisor(&self) -> bool {
         let process = self.state().process;
-        let process = process.filter(platform::lives);
-        process.iter().for_each(platform::kill);
-        process.is_some()
+        let Some(process) = process.filter(platform::lives) else {
+            return false;
+        };
+        let hosts = hosts::read(&self.place.folder).into_iter();
+        let hosts = hosts.map(|(number, started)| Process { number, started });
+        let left = hosts.map(|host| Leftovers::of(&host));
+        self.orphaned().extend(left);
+        platform::kill(&process);
+        true
+    }
+
+    fn orphaned(&self) -> MutexGuard<'_, Vec<Leftovers>> {
+        self.orphaned.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether a host or a supervisor is there.
@@ -755,6 +771,7 @@ impl Drop for Rig {
             thread::sleep(Duration::from_millis(300));
             self.kill_started_hosts();
         }
+        self.orphaned().iter().for_each(Leftovers::end);
         // For whoever wants to know what a test has done.
         if let Some(folder) = env::var_os("SEPULKIT_KEEP_LOGS") {
             let test = thread::current()
