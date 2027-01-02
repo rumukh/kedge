@@ -27,7 +27,8 @@ use sepulkit_core::{
     time::Timestamp,
 };
 use sepulkit_import::{
-    Client, FoundState, ImportError, Imported, Importer, News, Progress, Source, Totals, What,
+    Client, FoundState, ImportError, Imported, Importer, News, Progress, Source, Starter, Totals,
+    What,
 };
 use sepulkit_store::{Branch, Origin, Reader, Session, Store};
 use serde_json::{Value, json};
@@ -1721,6 +1722,68 @@ fn every_session_knows_its_repository() {
     app.execute_batch("UPDATE projects SET name = 'Tools'")
         .unwrap();
     assert_eq!(project(ids[1]).unwrap().1, "Tools");
+}
+
+/// That changes nothing in a session, so it's no reason for an import.
+#[test]
+fn a_look_finds_out_who_has_started_a_session() {
+    let copilot = Copilot::new();
+    let clients = ["github/autopilot", "github/autopilot", "github/cli"];
+    let mut number = 0;
+    let ids = clients.map(|client| {
+        number += 1;
+        let mut log = copilot.session(number);
+        log.prompt("Hi");
+        let about = format!("cwd: /work\nclient_name: {client}");
+        fs::write(log.folder.join("workspace.yaml"), about).unwrap();
+        log.id
+    });
+    let [parent, child, of_cli] = ids;
+    let app = copilot.database();
+    let sql = format!(
+        "ALTER TABLE workspaces ADD COLUMN creator_session_id TEXT;
+         INSERT INTO sessions VALUES ('{parent}', 'Parent', NULL), ('{child}', NULL, NULL),
+             ('{of_cli}', NULL, NULL);
+         INSERT INTO workspaces VALUES ('{child}', 'Child', NULL, '{parent}');",
+    );
+    app.execute_batch(&sql).unwrap();
+    let sepulkit = Sepulkit::new(&copilot);
+    let look = || {
+        let list = sepulkit.importer.list().unwrap();
+        let find = |id| list.sessions.iter().find(|it| it.id == id).unwrap();
+        ids.map(|id| {
+            let starter = find(id).started_by.clone()?;
+            Some((starter.session, starter.title))
+        })
+    };
+    let news = || sepulkit.importer.starters().take_news();
+    let by_parent = Some((parent, "Parent".to_owned()));
+    assert_eq!(look(), [None, by_parent.clone(), None]);
+    assert_eq!(news(), [child.to_string()].into());
+
+    // The app also knows this one, but not that somebody has started it.
+    let own = Starter {
+        session: SessionId(Uuid::from_u128(9)),
+        name: None,
+        title: "Own".into(),
+    };
+    let starters = sepulkit.importer.starters();
+    starters.note(&of_cli.to_string(), own.clone());
+    let by_own = Some((own.session, own.title));
+    assert_eq!(look(), [None, by_parent.clone(), by_own.clone()]);
+    assert_eq!(news(), [of_cli.to_string()].into());
+
+    sepulkit.import(child).unwrap();
+    app.execute_batch("UPDATE workspaces SET creator_session_id = NULL")
+        .unwrap();
+    // Without this table, it may be another version that keeps all of it somewhere else.
+    assert_eq!(look(), [None, by_parent, by_own.clone()]);
+    app.execute_batch("CREATE TABLE chat_parent_links (session_id TEXT, parent_session_id TEXT)")
+        .unwrap();
+    assert_eq!(look(), [None, None, by_own]);
+    assert_eq!(news(), [child.to_string()].into());
+    let found = sepulkit.importer.look_at(child).unwrap().unwrap();
+    assert_eq!(found.state, FoundState::Imported);
 }
 
 /// It's only the first prompt for as long as nobody has named the session.

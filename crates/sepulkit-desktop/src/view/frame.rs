@@ -1303,7 +1303,7 @@ impl Frame {
             true => Fate::TakeBack,
             false => Fate::Archive,
         };
-        if !several::below(host, &key.session, fate).is_empty() {
+        if several::has_below(host, &key.session, fate) {
             return self.ask(fate, vec![key], window, cx);
         }
         self.with_pane(cx, |pane, cx| pane.archive(fate == Fate::Archive, cx));

@@ -64,7 +64,7 @@ mod programs;
 pub use job::MARK;
 use job::{Family, is_alive};
 mod left;
-pub use left::{Left, LeftParts, Overview, Places};
+pub use left::{Left, LeftParts, Overview, Places, origin};
 
 /// How often to look for processes that have left the job of a program. Tests do it more often,
 /// because looking at the wrong moment once kept programs from starting.

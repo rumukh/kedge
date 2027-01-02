@@ -24,6 +24,9 @@ pub const MOST_PAGES: usize = 4;
 /// `sepulkit web` gives up much earlier.
 const LONGEST: Duration = Duration::from_secs(180);
 
+const NOT_WITHOUT_GITHUB: &str = "The search of the web comes from GitHub, and you aren't signed in there. \
+                                  Pages whose address you know can still be opened.";
+
 /// Finds pages.
 #[async_trait]
 pub trait Search: Send + Sync {
@@ -63,7 +66,12 @@ impl Asker {
 }
 
 pub async fn search(host: &Host, question: &str, asker: Asker) -> Result<Found, Fault> {
-    let find = async { host.search.find(question).await.map_err(Fault::internal) };
+    let find = async {
+        if !host.wants_copilot() {
+            return Err(Fault::internal(NOT_WITHOUT_GITHUB));
+        }
+        host.search.find(question).await.map_err(Fault::internal)
+    };
     asker.wait_for(host, find).await
 }
 

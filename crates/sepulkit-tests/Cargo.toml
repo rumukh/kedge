@@ -12,6 +12,9 @@ publish.workspace = true
 name = "sepulkit-test-cli"
 
 [[bin]]
+name = "sepulkit-test-copilot"
+
+[[bin]]
 name = "sepulkit-test-desktop"
 
 [[bin]]

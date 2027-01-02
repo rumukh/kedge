@@ -48,7 +48,7 @@ use crate::{
     sessions::{
         Background, Below, By, Counts, Entry, Lost, Member, Only, Row, Runs, State, Wish, arrange,
     },
-    several::{self as together, Fate, Mark},
+    several::{self as together, Fate, LEFT_OVER, Mark},
     words,
 };
 
@@ -64,13 +64,16 @@ const SIGN: f32 = 1.15;
 /// How much of a title is in a tooltip, in characters.
 const LONGEST_TITLE: usize = 80;
 
-/// Where a row begins, and how much further to the right the one of a session is that its agent has started. So its
-/// sign is below the name there. The same goes for a run of an automation.
+/// Where a row begins.
 const LEFT: f32 = 0.55;
-const INDENT: f32 = 1.65;
 
-/// Nobody would see much of the names on deeper levels.
-const DEEPEST: usize = 4;
+/// How much further to the right one begins that's below so many others: the runs of an automation, or what an agent has
+/// started. At first, its sign is below the name of the one above. With more levels, there wouldn't be enough room for
+/// the names.
+pub fn indent(level: usize) -> f32 {
+    let (first, others) = (level.min(2), level.clamp(2, 8) - 2);
+    1.65 * first as f32 + 0.8 * others as f32
+}
 
 /// For so long after the mouse has moved, the rows stay where they are.
 const STILL: Duration = Duration::from_millis(1_200);
@@ -83,6 +86,9 @@ const SMALL_LINE: f32 = 1.05;
 
 /// About how wide a letter is, as a multiple of its size.
 const LETTER: f32 = 0.52;
+
+/// What follows the name in a row needs about this much.
+const AFTER_A_NAME: f32 = 5.5;
 
 /// With less room than this, nobody would understand what has come of a run.
 const ENOUGH_OF_A_RESULT: f32 = 4.0;
@@ -156,6 +162,8 @@ pub struct List {
     /// When the mouse has last moved above them. They stay where they are for a moment then, or somebody could click
     /// on another one than they mean.
     touched: Option<Instant>,
+    /// The sessions that have rows or are hidden below one because the user wants to see them, and not because of others.
+    wanted: Vec<SessionKey>,
     /// Looks again once that's over.
     still: Option<Task<()>>,
     selecting: Option<several::Selecting>,
@@ -245,6 +253,7 @@ impl List {
             counts: Counts::default(),
             is_old: true,
             touched: None,
+            wanted: Vec::new(),
             still: None,
             selecting: None,
             current: None,
@@ -500,7 +509,9 @@ impl List {
         // What doesn't belong here any more goes at once. Most of all, that's what the user has just archived.
         let hosts = self.hosts.read(cx);
         let belongs = |key| hosts.entry(key).is_some_and(|it| self.wish.shows(it));
-        !self.rows.is_empty() && self.rows.iter().filter_map(Row::target).all(belongs)
+        let is_there = |key| hosts.entry(key).is_some();
+        let mut all = self.rows.iter().flat_map(Row::sessions);
+        !self.rows.is_empty() && self.wanted.iter().all(belongs) && all.all(is_there)
     }
 
     /// The user wants to see something else, and that doesn't wait.
@@ -521,6 +532,9 @@ impl List {
         self.rows = arrange(hosts.entries(), &self.wish, &now);
         let find = |key: &SessionKey| hosts.entry(key);
         self.mentions.add_to(&mut self.rows, &self.wish, find);
+        let shown = self.rows.iter().flat_map(Row::sessions);
+        let shown = shown.filter(|key| find(key).is_some_and(|it| self.wish.shows(it)));
+        self.wanted = shown.cloned().collect();
         self.counts = Counts::of(hosts.current_entries(), &self.wish, &now);
     }
 
@@ -598,9 +612,9 @@ fn toggles_runs(is_open: bool) -> &'static str {
     }
 }
 
-/// Those of several runs that are like this.
+/// Those of several runs that are like this, and of what's below them.
 fn those(runs: &Runs, host: &Host, are_like: impl Fn(&Entry) -> bool) -> Vec<SessionKey> {
-    let keys = runs.all.iter();
+    let keys = runs.all.iter().chain(&runs.below);
     let entries = keys.filter_map(|key| host.sessions.get(&key.session));
     let entries = entries.filter(|entry| are_like(entry));
     entries.map(|entry| entry.key.clone()).collect()
@@ -617,7 +631,7 @@ impl List {
                 // Nothing can be done with one that isn't there.
                 if items.len() > 2 {
                     let select = Choice::Select(Mark::Session(key.clone()));
-                    items.insert(1, ("Select", select));
+                    items.insert(items.len() - 1, ("Select", select));
                 }
                 items
             }
@@ -648,18 +662,29 @@ impl List {
         if host.is_none_or(|host| host.refusal(Instant::now()).is_some()) {
             return items;
         }
-        let select = Choice::Select(Mark::Shared(key.to_owned()));
         let (archive, fate) = match self.wish.shows_archived {
             true => ("Take all back from the archive…", Fate::TakeBack),
             false => ("Archive all…", Fate::Archive),
         };
         let ask = |fate| Choice::Want(Wanted::Ask(fate, lost.all.clone()));
+        let news = self.news_of(&lost.all, cx);
+        if !news.is_empty() {
+            let read = Choice::Want(Wanted::MarkRead(news, true));
+            items.push(("Mark all as read", read));
+        }
+        let select = Choice::Select(Mark::Shared(key.to_owned()));
         items.extend([
-            ("Select", select),
             (archive, ask(fate)),
+            ("Select", select),
             ("Delete all…", ask(Fate::Delete)),
         ]);
         items
+    }
+
+    fn news_of(&self, keys: &[SessionKey], cx: &App) -> Vec<SessionKey> {
+        let hosts = self.hosts.read(cx);
+        let is_news = |key: &&SessionKey| hosts.entry(key).is_some_and(Entry::is_news);
+        keys.iter().filter(is_news).cloned().collect()
     }
 
     /// What can be done with several runs at once.
@@ -691,11 +716,10 @@ impl List {
         } else if !done.is_empty() {
             items.push(("Archive all", Choice::PutAway(done)));
         }
-        let select = Choice::Select(Mark::Shared(key.to_owned()));
-        items.insert(1, ("Select", select));
         let all = runs.all.iter().chain(&runs.below).cloned().collect();
         let delete = Choice::Want(Wanted::Ask(Fate::Delete, all));
-        items.push(("Delete all…", delete));
+        let select = Choice::Select(Mark::Shared(key.to_owned()));
+        items.extend([("Select", select), ("Delete all…", delete)]);
         items
     }
 
@@ -738,7 +762,7 @@ impl List {
             true => Fate::TakeBack,
             false => Fate::Archive,
         };
-        let is_family = !together::below(host, &key.session, fate).is_empty();
+        let is_family = together::has_below(host, &key.session, fate);
         let archive = match (entry.is_archived, is_family) {
             (true, false) => "Take back from the archive",
             (true, true) => "Take back from the archive…",
@@ -749,17 +773,35 @@ impl List {
             true => Wanted::Ask(fate, vec![key.clone()]),
             false => Wanted::Archive(vec![key.clone()], !entry.is_archived),
         };
-        let mark = match entry.is_read {
-            true => "Mark as new",
-            false => "Mark as read",
+        let mut rows = self.rows.iter();
+        let hidden = rows.find_map(|row| match row {
+            Row::Session(member) | Row::Run(member) if member.key == *key => Some(member.hidden()),
+            _ => None,
+        });
+        // A closed row stands for everything below it.
+        let mut news = self.news_of(hidden.unwrap_or_default(), cx);
+        let (mark, marks) = match (news.is_empty(), entry.is_read) {
+            (true, true) => ("Mark as new", Wanted::MarkRead(vec![key.clone()], false)),
+            (true, false) => ("Mark as read", Wanted::MarkRead(vec![key.clone()], true)),
+            (false, is_read) => {
+                news.extend((!is_read).then(|| key.clone()));
+                ("Mark all as read", Wanted::MarkRead(news, true))
+            }
         };
-        vec![
+        let mut items = vec![
             open,
             ("Rename", Wanted::Rename(key.clone())),
-            (mark, Wanted::MarkRead(vec![key.clone()], !entry.is_read)),
+            (mark, marks),
             (archive, archives),
-            delete,
-        ]
+        ];
+        // It's only in the list because of them.
+        let is_above = entry.is_archived && !self.wish.shows_archived;
+        if is_above && together::has_below(host, &key.session, Fate::Archive) {
+            let archive = Wanted::Ask(Fate::Archive, vec![key.clone()]);
+            items.push(("Archive what's below it", archive));
+        }
+        items.push(delete);
+        items
     }
 
     /// Rows move whenever an agent starts or is done, and the kit's own menu would go away then.
@@ -896,14 +938,14 @@ impl List {
 
     /// Where a row on this level begins. While the user selects, the boxes have a column of their own.
     fn left(&self, level: usize) -> f32 {
-        let boxes = if self.is_selecting() { INDENT } else { 0.0 };
-        LEFT + boxes + INDENT * level.min(DEEPEST) as f32
+        let boxes = if self.is_selecting() { indent(1) } else { 0.0 };
+        LEFT + boxes + indent(level)
     }
 
     /// Lines that lead from a row to the ones that it's below.
     fn lines_up(&self, level: usize, cx: &App) -> Vec<Div> {
         let color = cx.theme().border;
-        let lines = (0..level.min(DEEPEST)).map(|level| {
+        let lines = (0..level).map(|level| {
             let middle = self.left(level) + SIGN / 2.0;
             let line = div().absolute().top_0().bottom_0().w(px(1.0));
             line.left(cx.space(middle)).bg(color)
@@ -1046,9 +1088,12 @@ impl List {
             Row::Session(member) | Row::Run(member) => (member.level, member.below.as_ref()),
             _ => (0, None),
         };
-        let from_agent = (level == 0).then(|| self.from_agent(index, entry, cx));
+        let from_agent = (level == 0).then(|| self.mark_of_agent(index, entry, cx));
         let below = below.map(|below| self.below_button(index, &entry.key, below, is_there, cx));
         let select = self.select_box(row, index, cx);
+        // Nobody expects one here. But a search finds it, and it's above what's below it.
+        let is_odd = entry.is_archived && !self.wish.shows_archived && !entry.is_busy();
+        let archived = is_odd.then(|| in_archive(index, cx));
         // What somebody has said has an age of its own.
         let changed = said.as_ref().map_or(entry.changed, |place| place.at);
         let (note, color) = warning(entry, is_there, cx)
@@ -1086,6 +1131,7 @@ impl List {
                     .font_weight(FontWeight::NORMAL)
             }))
             .children(in_background(background, cx).filter(|_| is_there))
+            .children(archived)
             .children(clock)
             .children(from_agent.flatten())
             .children(below)
@@ -1259,6 +1305,17 @@ impl List {
         let host = self.hosts.read(cx).get(&entry.key.host);
         let title = entry.title.clone();
         match row {
+            Row::Session(Member {
+                shared: Some(shared),
+                ..
+            }) => {
+                let rest = title.strip_prefix(&**shared);
+                let short = rest.map(|rest| format!("… {rest}"));
+                (
+                    Some(short.unwrap_or(title)),
+                    automations::result(host, entry),
+                )
+            }
             Row::Runs(runs) => {
                 let result = automations::last_result(host, runs);
                 (Some(automations::name(host, entry)), result)
@@ -1290,6 +1347,28 @@ impl List {
                 .child(result)
         });
         let line = cx.space(LINE);
+        let name = name.map(|name| {
+            let level = match row {
+                Row::Session(member) | Row::Run(member) => member.level,
+                _ => 0,
+            };
+            let is_cut = name != entry.title || !self.has_room_for(&name, level, cx);
+            let whole = match row {
+                Row::Runs(_) => name.clone(),
+                _ => entry.title.clone(),
+            };
+            div()
+                .id(("name", index))
+                .test_support()
+                .role(Role::Label)
+                .aria_label(whole)
+                .max_w_full()
+                .truncate()
+                .when(is_cut && !matches!(row, Row::Runs(_)), |it| {
+                    it.tooltip(explain(entry.title.clone()))
+                })
+                .child(name)
+        });
         // If there isn't enough room for the result, it goes into a second line, which nobody sees.
         let texts = div()
             .min_w_0()
@@ -1299,7 +1378,7 @@ impl List {
             .flex_wrap()
             .gap_x(cx.space(0.5))
             .when(result.is_some(), |texts| texts.flex_1())
-            .children(name.map(|name| div().max_w_full().truncate().child(name)))
+            .children(name)
             .children(result);
         // Then no other row says it.
         let is_alone = self.is_searching() || self.wish.only.is_some() || self.wish.by == By::Time;
@@ -1321,6 +1400,16 @@ impl List {
             .gap(cx.space(0.5))
             .child(texts)
             .children(project)
+    }
+
+    /// Whether all of this name can be seen, more or less.
+    fn has_room_for(&self, name: &str, level: usize, cx: &App) -> bool {
+        // Chinese characters and others like them are as wide as two letters.
+        let wide = name.chars().filter(|char| *char >= '\u{2e80}').count();
+        let letters = (name.chars().count() + wide) as f32;
+        let list = self.scroll.0.borrow().base_handle.bounds().size.width;
+        let room = list - cx.space(self.left(level) + SIGN + AFTER_A_NAME);
+        letters * LETTER * f32::from(cx.small()) < f32::from(room)
     }
 
     /// The clock of several runs. It shows all of them.
@@ -1429,7 +1518,7 @@ impl List {
     }
 
     /// Marks what an agent has started if nothing above it says so.
-    fn from_agent(&self, index: usize, entry: &Entry, cx: &App) -> Option<AnyElement> {
+    fn mark_of_agent(&self, index: usize, entry: &Entry, cx: &App) -> Option<AnyElement> {
         let starter = entry.starter.as_ref()?;
         let title = match starter.title.trim() {
             "" => "another session".to_owned(),
@@ -1469,7 +1558,14 @@ impl List {
         let hidden = if lost.is_open { &[][..] } else { &lost.all };
         let need = self.need_of(hidden, cx);
         let sessions = count(number, "session", "sessions");
-        let tip = format!("{sessions} whose agent was started by a session that you've deleted");
+        let whose = lost
+            .starter
+            .as_ref()
+            .map_or("a session".to_owned(), |title| {
+                format!("“{}”", safe::short(title, LONGEST_TITLE))
+            });
+        let tip =
+            format!("{sessions} that were started by the agent of {whose}, which was deleted");
         let tip = self.about_hidden(tip, hidden, cx);
         let (key, again) = (lost.key.clone(), lost.key.clone());
         let row = &self.rows[index - self.unsent.len()];
@@ -1497,10 +1593,14 @@ impl List {
             .child(boxed(Icon::Below.show(cx.space(0.95), cx.quiet()), cx))
             .child(
                 div()
+                    .id(("name", index))
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(LEFT_OVER)
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .child("Left over from deleted sessions"),
+                    .child(LEFT_OVER),
             )
             .child(button)
             .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
@@ -1821,6 +1921,19 @@ fn clock(index: usize, cx: &App) -> AnyElement {
         .role(Role::Image)
         .aria_label("From an automation")
         .child(Icon::Clock.show(cx.space(0.85), cx.quiet()))
+        .into_any_element()
+}
+
+/// Marks one that the user has archived, among others that they haven't.
+fn in_archive(index: usize, cx: &App) -> AnyElement {
+    div()
+        .id(("in-archive", index))
+        .test_support()
+        .flex_none()
+        .role(Role::Image)
+        .aria_label("In the archive")
+        .tooltip(explain("In the archive"))
+        .child(Icon::Archive.show(cx.space(0.85), cx.quiet()))
         .into_any_element()
 }
 

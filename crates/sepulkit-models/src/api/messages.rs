@@ -14,7 +14,7 @@ use serde_json::{
 };
 
 use super::{
-    Api, Bill, Input, Progress, ReadReply, Sorted,
+    Bill, Input, Progress, ReadReply, Sorted,
     effort::{Change, Efforts},
     half_known,
     history::{Entry, File, Piece, entries, note},
@@ -25,7 +25,7 @@ use super::{
     sealed_tokens,
     thoughts::{Thoughts, Transformation},
 };
-use crate::error::Complaint;
+use crate::{access::Model, error::Complaint};
 
 /// For the user. What the server says about this is for people who copy models.
 const NO_THOUGHTS: &str = "Claude doesn't say what it has thought, and this looked like a question \
@@ -257,7 +257,7 @@ pub(super) fn body(input: &Input, efforts: Efforts) -> serde_json::Result<Vec<u8
         eager_input_streaming: true,
     });
     serde_json::to_vec(&Body {
-        model: &request.model,
+        model: &input.model.name_there,
         max_tokens: input.max_output(),
         stream: true,
         thinking: input.model.adaptive_thinking.then(|| Thinking {
@@ -381,9 +381,11 @@ struct Counters {
 
 pub(super) struct Reader {
     model: String,
+    /// See [`Model::mark`].
+    mark: String,
     tools: Arc<[ToolSpec]>,
     thoughts: Thoughts,
-    /// See [`Model::keeps_thoughts`](crate::Model::keeps_thoughts).
+    /// See [`Model::keeps_thoughts`].
     keeps_thoughts: bool,
     blocks: BTreeMap<usize, OpenBlock>,
     /// So many of them are complete, and that's marked in `parts`.
@@ -417,17 +419,13 @@ impl OpenBlock {
 }
 
 impl Reader {
-    pub fn new(
-        model: String,
-        tools: Arc<[ToolSpec]>,
-        thoughts: Thoughts,
-        keeps_thoughts: bool,
-    ) -> Self {
+    pub fn new(model: &Model, tools: Arc<[ToolSpec]>, thoughts: Thoughts) -> Self {
         Self {
-            model,
+            model: model.info.id.clone(),
+            mark: model.mark(),
             tools,
             thoughts,
-            keeps_thoughts,
+            keeps_thoughts: model.keeps_thoughts,
             blocks: BTreeMap::new(),
             complete: 0,
             parts: Parts::default(),
@@ -615,7 +613,7 @@ impl ReadReply for Reader {
     fn finish(self: Box<Self>, shown: &mut Vec<ReplyEvent>) -> AssistantMessage {
         AssistantMessage {
             usage: self.usage(),
-            native: native(self.blocks.into_values()),
+            native: native(self.mark, self.blocks.into_values()),
             model: self.model,
             parts: self.parts.finish(shown),
             stop: self.stop.unwrap_or(StopReason::EndTurn),
@@ -648,18 +646,18 @@ impl ReadReply for Reader {
         AssistantMessage {
             model: self.model,
             parts: self.parts.finish(&mut Vec::new()),
-            native: native(blocks),
+            native: native(self.mark, blocks),
             stop: StopReason::made_way(),
             usage: Some(half_known(told, output)),
         }
     }
 }
 
-fn native(blocks: impl IntoIterator<Item = OpenBlock>) -> Option<NativeReply> {
+fn native(mark: String, blocks: impl IntoIterator<Item = OpenBlock>) -> Option<NativeReply> {
     let blocks: Vec<_> = blocks.into_iter().collect();
     let body = to_raw_value(&blocks).ok()?;
     Some(NativeReply {
-        api: Api::Messages.name().into(),
+        api: mark,
         body: body.into(),
     })
 }

@@ -177,10 +177,11 @@ fn start_chat(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
     .detach();
 }
 
-fn delete_family(frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
+/// The user wants to delete this session, and others are below it.
+fn delete_family(id: &str, frame: &mut Frame, window: &mut Window, cx: &mut Context<Frame>) {
     self::open(frame, window, cx);
-    let hearing = SessionKey::new(&HostId::here(), "ahp-session:/70");
-    frame.open(hearing, window, cx);
+    let session = SessionKey::new(&HostId::here(), &format!("ahp-session:/{id}"));
+    frame.open(session, window, cx);
     cx.spawn_in(window, async move |_, cx| {
         let _ = cx.update(|window, cx| {
             window.draw(cx).clear(cx);
@@ -1022,6 +1023,14 @@ const SCENES: &[Scene] = &[
         keys: &[],
     },
     Scene {
+        name: "families-alike",
+        updates: families,
+        there: nothing,
+        then: |frame, window, cx| open_families(&["70"], frame, window, cx),
+        typed: "",
+        keys: &[],
+    },
+    Scene {
         name: "families-select",
         updates: families,
         there: nothing,
@@ -1041,7 +1050,15 @@ const SCENES: &[Scene] = &[
         name: "families-delete-one",
         updates: families,
         there: nothing,
-        then: delete_family,
+        then: |frame, window, cx| delete_family("70", frame, window, cx),
+        typed: "",
+        keys: &[],
+    },
+    Scene {
+        name: "families-delete-busy",
+        updates: families,
+        there: nothing,
+        then: |frame, window, cx| delete_family("60", frame, window, cx),
         typed: "",
         keys: &[],
     },

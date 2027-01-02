@@ -358,6 +358,72 @@ async fn an_original_goes_back_to_its_own_api_only() {
     }
 }
 
+/// Two companies can have the same API, and even the same model. But only the one that has sealed a thought
+/// can open it again.
+#[tokio::test]
+async fn an_original_goes_back_to_its_own_source_only() {
+    for (api, name, mark) in [
+        (Api::Messages, "claude-thinking", "anthropic-messages"),
+        (Api::Responses, "gpt-tools", "openai-responses"),
+        (
+            Api::ChatCompletions,
+            "gemini-tools",
+            "openai-chat-completions",
+        ),
+    ] {
+        let ask = async |origin, history| {
+            let server = Server::start([Answer::stream(stream(name))]).await;
+            let access = TestAccess {
+                origin,
+                ..TestAccess::new(&server.url)
+            };
+            let model = access.id(api);
+            let provider = Provider::new(access, blobs()).unwrap();
+            let request = ModelRequest {
+                model,
+                ..request(api, history)
+            };
+            let reply = ask(&provider, request).await.unwrap();
+            (reply, server.requests().remove(0))
+        };
+        let hello = vec![says(Author::User, "Hello")];
+        let there = Some("elsewhere");
+        for (origin, other, id, mark) in [
+            (None, there, model_id(api).to_owned(), mark.to_owned()),
+            (
+                there,
+                None,
+                format!("elsewhere/{}", model_id(api)),
+                format!("{mark}@elsewhere"),
+            ),
+        ] {
+            let (reply, request) = ask(origin, hello.clone()).await;
+            let body = request.json();
+            assert_eq!(body["model"], model_id(api), "its server doesn't know more");
+            if api == Api::Responses {
+                let role = origin.map_or("developer", |_| "system");
+                assert_eq!(body["input"][0]["role"], role);
+            }
+            let original = reply.native.clone().unwrap();
+            assert_eq!((&reply.model, &original.api), (&id, &mark));
+
+            let sealed = original.body.get().trim_matches(['[', ']']).to_owned();
+            let call = reply.parts.iter().find_map(|part| match part {
+                AssistantPart::ToolCall(call) => Some(json!(call.id).to_string()),
+                _ => None,
+            });
+            let call = call.unwrap();
+            let history = [hello.clone(), with_results(reply)].concat();
+            for (to, is_same) in [(origin, true), (other, false)] {
+                let (_, request) = ask(to, history.clone()).await;
+                let body = String::from_utf8(request.body).unwrap();
+                assert_eq!(body.contains(&sealed), is_same, "{mark} to {to:?}");
+                assert!(body.contains(&call), "{mark} to {to:?}");
+            }
+        }
+    }
+}
+
 /// What there is in a request without its system prompt. A new effort is there by its name.
 fn outline(api: Api, messages: &[Value]) -> String {
     let field = |value: &Value, name| value[name].as_str().map(str::to_owned);

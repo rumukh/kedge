@@ -305,8 +305,11 @@ pub fn families() -> Update {
         "What does the last line say?",
     ];
     let tests = tests.iter().zip(0..).map(|(title, number)| {
-        let id = format!("8{number}");
-        let test = summary(&id, title, IDLE | READ, day + 20 + 7 * number, "sepulkit");
+        let (id, title) = (
+            format!("8{number}"),
+            format!("You can listen to audio. {title}"),
+        );
+        let test = summary(&id, &title, IDLE | READ, day + 20 + 7 * number, "sepulkit");
         started(hearing.0, hearing.1, test)
     });
     let left = [

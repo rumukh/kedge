@@ -21,11 +21,11 @@ use super::{Frame, all_of};
 use crate::{
     key::SessionKey,
     sessions::State,
-    several::{self, Fate, Known, ONLY_THIS, Question},
+    several::{self, About, Fate, ONLY_THIS, Question},
     store::Store,
     view::{
         commands,
-        list::{boxed, color, sign},
+        list::{boxed, color, indent, sign},
         look::Look as _,
         pane::Pane,
     },
@@ -107,7 +107,8 @@ impl Frame {
         Some(title)
     }
 
-    /// Asks before something happens to these sessions. If it's only one, everything below it can go the same way.
+    /// Asks before something happens to these sessions, unless it's harmless. If it's only one, everything below it can
+    /// go the same way.
     pub(super) fn ask(
         &mut self,
         fate: Fate,
@@ -116,23 +117,18 @@ impl Frame {
         cx: &mut Context<Self>,
     ) {
         let hosts = self.hosts.read(cx);
-        let known = |key: &SessionKey| {
-            let host = hosts.get(&key.host);
-            Some((host, host.sessions.get(&key.session)?))
-        };
-        let mut all: Vec<Known> = keys.iter().filter_map(known).collect();
-        let first = all.first().copied().filter(|_| keys.len() == 1);
-        all.extend(first.into_iter().flat_map(|(host, first)| {
-            let below = several::below(host, &first.key.session, fate);
-            below.into_iter().map(move |entry| (host, entry))
-        }));
+        let all = several::meant(fate, &keys, |id| Some(hosts.get(id)));
         let (question, keys) = match all.is_empty() {
             true => (self.before_deleting_new(&keys[0], cx), keys),
             false => (
-                Question::new(fate, &all, first.is_some(), Timestamp::now()),
+                Question::new(fate, &all, &keys, Timestamp::now()),
                 all.iter().map(|(_, entry)| entry.key.clone()).collect(),
             ),
         };
+        if question.is_harmless {
+            self.decide(fate, &keys, window, cx);
+            return self.focus_pane(window, cx);
+        }
         let (title, text) = (
             SharedString::from(question.title),
             SharedString::from(question.text),
@@ -208,6 +204,7 @@ impl Frame {
             all: Vec::new(),
             yes: "Delete".to_owned(),
             can_spare: false,
+            is_harmless: false,
         }
     }
 
@@ -278,20 +275,31 @@ impl Frame {
 }
 
 /// The sessions that a question is about.
-fn list_of(all: Rc<Vec<(State, String)>>, scroll: &UniformListScrollHandle, cx: &App) -> Div {
+fn list_of(all: Rc<Vec<About>>, scroll: &UniformListScrollHandle, cx: &App) -> Div {
     let count = all.len();
-    let line = |(state, title): &(State, String), cx: &App| {
-        let sign = sign(*state, cx.space(0.5), color(*state, cx));
+    let line = |it: &About, cx: &App| {
+        let color = color(it.state, cx);
+        let sign = sign(it.state, cx.space(0.5), color);
+        let quiet = it.state != State::Asks;
+        let note = it.note.map(|note| {
+            div()
+                .flex_none()
+                .text_size(cx.smaller())
+                .text_color(if quiet { cx.quiet() } else { color })
+                .child(note)
+        });
         div()
             .h(cx.space(LINE))
             .w_full()
             .px(cx.space(0.6))
+            .pl(cx.space(0.6 + indent(it.level)))
             .flex()
             .items_center()
             .gap(cx.space(0.5))
             .text_size(cx.small())
             .child(boxed(sign, cx))
-            .child(div().min_w_0().truncate().child(title.clone()))
+            .child(div().flex_1().min_w_0().truncate().child(it.title.clone()))
+            .children(note)
     };
     let lines = uniform_list("sessions", count, move |range: Range<usize>, _, cx| {
         let shown = all[range].iter();

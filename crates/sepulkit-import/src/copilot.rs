@@ -1,14 +1,14 @@
 //! Where Copilot keeps its sessions.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
 use memchr::memmem;
-use sepulkit_core::time::Timestamp;
+use sepulkit_core::{id::SessionId, time::Timestamp};
 use sepulkit_store::SessionInfo;
 use serde::{Deserialize, Serialize};
 
@@ -17,10 +17,12 @@ use crate::{
     database::{self, App, Details},
     event::parse_time,
     files::read_small,
+    names::first_id,
+    starters::Said,
     workspace,
 };
 
-const SESSIONS: &str = "session-state";
+pub(crate) const SESSIONS: &str = "session-state";
 /// Sessions that don't belong to a project have their folders in here.
 const CHATS: &str = "chats";
 const LOG: &str = "events.jsonl";
@@ -44,6 +46,17 @@ pub enum Client {
     Other,
 }
 
+impl Client {
+    /// By what's in `workspace.yaml`.
+    pub(crate) fn of(name: &str) -> Self {
+        match name {
+            "github/autopilot" => Self::Desktop,
+            "github/cli" => Self::Cli,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// A session, as far as one can know it without reading its log.
 #[derive(Clone, Debug)]
 pub(crate) struct Listed {
@@ -62,6 +75,7 @@ pub(crate) struct Listed {
     pub copy_of: Option<String>,
     pub project: Option<Project>,
     pub is_chat: bool,
+    pub started_by: Said,
     /// Something couldn't be read this time, so the title and the folder may be wrong.
     pub is_uncertain: bool,
 }
@@ -82,6 +96,7 @@ impl Listed {
             copy_of: source.copy_of,
             project: source.project,
             is_chat: source.is_chat,
+            started_by: Said::Nothing,
             is_uncertain: source.is_uncertain,
         }
     }
@@ -157,16 +172,31 @@ pub(crate) fn files_next_to(place: &Path) -> Vec<&'static str> {
     names.filter(is_there).collect()
 }
 
-/// All sessions with a history, in no particular order. `scratch` is a folder for short-lived files.
-///
-/// The second list says in words for the user what couldn't be read.
-pub(crate) fn list(home: &Path, scratch: &Path) -> io::Result<(Vec<Listed>, Vec<String>)> {
+/// Programs write titles with several lines, too.
+pub(crate) fn first_line(title: &str) -> &str {
+    let mut lines = title.lines().map(str::trim);
+    lines.find(|line| !line.is_empty()).unwrap_or_default()
+}
+
+/// What's there at one moment.
+pub(crate) struct Look {
+    /// All sessions with a history, in no particular order.
+    pub sessions: Vec<Listed>,
+    /// All that the desktop app knows, also if they have no history. Empty if nobody can read that.
+    pub in_app: HashSet<SessionId>,
+    /// What couldn't be read, in words for the user.
+    pub problems: Vec<String>,
+}
+
+/// `scratch` is a folder for short-lived files.
+pub(crate) fn look(home: &Path, scratch: &Path) -> io::Result<Look> {
     let mut problems = Vec::new();
     let app = database::read(home, scratch);
     let is_uncertain = app.is_err();
     let App {
-        sessions: mut details,
+        sessions: known,
         projects,
+        says_who,
     } = app.unwrap_or_else(|error| {
         tracing::warn!(%error, "couldn't read the titles of the Copilot app");
         problems.push(format!(
@@ -184,10 +214,22 @@ pub(crate) fn list(home: &Path, scratch: &Path) -> io::Result<(Vec<Listed>, Vec<
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        let details = details.remove(&name).unwrap_or_default();
+        let details = known.get(&name);
+        let started_by = details.and_then(|it| it.started_by.as_deref());
+        let started_by = started_by.map(|by| {
+            let title = known.get(by).and_then(|it| it.title.as_deref());
+            Said::by(by, title)
+        });
+        let is_known = says_who && details.is_some();
+        let details = details.cloned().unwrap_or_default();
         let found = look_at(name, entry.path(), details, &projects, is_uncertain);
         sessions.extend(found.map(|found| Listed {
             is_chat: found.project.is_none() && found.folder.starts_with(&chats),
+            started_by: started_by.unwrap_or(match found.client {
+                Client::Desktop if is_known => Said::Nobody,
+                // The app can also know a session of the CLI, but not who has started that.
+                _ => Said::Nothing,
+            }),
             ..found
         }));
     }
@@ -203,7 +245,11 @@ pub(crate) fn list(home: &Path, scratch: &Path) -> io::Result<(Vec<Listed>, Vec<
             ));
         }
     }
-    Ok((sessions, problems))
+    Ok(Look {
+        sessions,
+        in_app: known.keys().map(|name| first_id(name)).collect(),
+        problems,
+    })
 }
 
 /// `None` if there's nothing to import.
@@ -226,8 +272,6 @@ fn look_at(
     let time = |name| parse_time(about(name)?);
     let started = || fs::metadata(&place).ok()?.created().ok();
     let title = details.title.as_ref().or_else(|| about("name"));
-    // It may have several lines.
-    let title = title.and_then(|title| title.lines().map(str::trim).find(|it| !it.is_empty()));
     let repository = about("repository");
     let of_app = || projects.get(&repository?.to_lowercase()).cloned();
     // Without the app, nobody says where the main checkout is.
@@ -240,7 +284,7 @@ fn look_at(
     let project = details.project.clone();
     Some(Listed {
         project: project.or_else(of_app).or_else(of_folder),
-        title: title.unwrap_or_default().to_owned(),
+        title: title.map_or("", |title| first_line(title)).to_owned(),
         folder: about("cwd").map(|it| plain(it).into()).unwrap_or_default(),
         created: details
             .created
@@ -250,21 +294,19 @@ fn look_at(
             .changed
             .map_or(stamp.modified, |changed| changed.min(stamp.modified)),
         is_archived: details.is_archived,
-        client: match client {
-            "github/autopilot" => Client::Desktop,
-            "github/cli" => Client::Cli,
-            _ => Client::Other,
-        },
+        client: Client::of(client),
         stamp,
         copy_of: details.copy_of,
         is_chat: false,
+        started_by: Said::Nothing,
         is_uncertain,
         name,
         place,
     })
 }
 
-fn about(place: &Path) -> io::Result<BTreeMap<String, String>> {
+/// What's in `workspace.yaml`. Empty if that isn't there.
+pub(crate) fn about(place: &Path) -> io::Result<BTreeMap<String, String>> {
     match read_small(&place.join("workspace.yaml"), 1024 * 1024) {
         Ok(file) => Ok(workspace::parse(&String::from_utf8_lossy(&file))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),

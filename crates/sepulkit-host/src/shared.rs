@@ -162,10 +162,6 @@ impl About {
         self.change(hub, |state| state.sign_in = sign_in);
     }
 
-    pub fn set_preparing(&self, hub: &Hub, preparing: Option<String>) {
-        self.change(hub, |state| state.preparing = preparing);
-    }
-
     pub fn change(&self, hub: &Hub, change: impl FnOnce(&mut HostState)) {
         let action = HostState::changed;
         self.0

@@ -52,8 +52,7 @@ fn costs(cost: u64) -> News {
 fn turn_costs(turn: PromptId, cost: u64) -> News {
     News::Cost {
         turn,
-        cost,
-        is_estimate: false,
+        cost: Price::credits(cost),
         is_late: false,
     }
 }
@@ -445,26 +444,14 @@ impl World {
             let cost = |event| {
                 let Event::Heard {
                     from,
-                    news:
-                        News::Cost {
-                            turn,
-                            cost,
-                            is_estimate,
-                            ..
-                        },
+                    news: News::Cost { turn, cost, .. },
                     ..
                 } = event
                 else {
                     return None;
                 };
                 let session = from.unwrap_or(run.home());
-                let cost = Cost {
-                    session,
-                    turn,
-                    cost,
-                    is_estimate,
-                };
-                Some((run.id, cost))
+                Some((run.id, Cost::new(session, turn, cost)))
             };
             self.how_is(run).into_iter().filter_map(cost)
         });
@@ -1382,7 +1369,7 @@ fn a_higher_limit_brings_nothing_back_that_the_user_has_paused() {
             let it = world.host.find(id).unwrap();
             let last = it.runs[0].ended.as_ref();
             assert!(last.is_some_and(Ended::is_at_limit), "{how}: {last:?}");
-            (it.runs.len(), it.cost_of_day(world.now))
+            (it.runs.len(), it.cost_today(world.now).nanos)
         };
         let before = state(&world);
         world.pause(id);
@@ -1415,7 +1402,7 @@ fn a_higher_limit_brings_nothing_back_that_the_user_has_paused() {
         world.change(id, set_limit(Some(200)));
         world.go_on_until(world.at("2027-01-04T19:00"));
         let it = world.host.find(id).unwrap();
-        assert!(it.cost_of_day(world.now) > cost, "{how}");
+        assert!(it.cost_today(world.now).nanos > cost, "{how}");
         let last = it.runs[0].ended.as_ref().unwrap();
         assert_eq!((&last.how, it.definition.enabled), (&End::Completed, false));
     }
@@ -1901,7 +1888,7 @@ fn it_never_costs_more_than_it_may() {
     // Nine replies in the first run, and three in the second one.
     world.go_on(SignedDuration::from_hours(3));
     assert_eq!(world.talks.len(), 2);
-    assert_eq!(world.one().cost_of_day(world.now), 12 * CREDIT);
+    assert_eq!(world.one().cost_today(world.now).nanos, 12 * CREDIT);
     let left_out = world.one().left_out.clone().unwrap();
     assert_eq!(left_out.why, LeaveReason::Limit);
     assert!(world.one().definition.enabled);
@@ -1932,18 +1919,18 @@ fn it_never_costs_more_than_it_may() {
     world.change("a", set_limit(Some(20)));
     assert!(world.one().under_way().next().is_some());
     world.go_on(SignedDuration::from_hours(1));
-    assert_eq!(world.one().cost_of_day(world.now), 20 * CREDIT);
+    assert_eq!(world.one().cost_today(world.now).nanos, 20 * CREDIT);
 
     // The next day is a new one.
     world.go_on_until(world.at("2027-01-05T00:09"));
     let runs = world.talks.len();
     world.go_on(SignedDuration::from_hours(2));
-    assert_eq!(world.one().cost_of_day(world.now), 20 * CREDIT);
+    assert_eq!(world.one().cost_today(world.now).nanos, 20 * CREDIT);
     assert!(world.talks.len() > runs);
 
     world.change("a", set_limit(None));
     world.go_on(SignedDuration::from_hours(5));
-    assert!(world.one().cost_of_day(world.now) > 100 * CREDIT);
+    assert!(world.one().cost_today(world.now).nanos > 100 * CREDIT);
 }
 
 /// It has only this one run, so it shouldn't be lost.
@@ -2016,7 +2003,7 @@ fn a_single_one_never_starts_twice_because_of_its_limit() {
     });
     world.go_on(SignedDuration::from_hours(48));
     assert_eq!(
-        world.one().cost_of_day(world.at("2027-01-04T13:00")),
+        world.one().cost_today(world.at("2027-01-04T13:00")).nanos,
         10 * CREDIT
     );
     assert_eq!(world.talks.len(), 1);
@@ -2024,7 +2011,7 @@ fn a_single_one_never_starts_twice_because_of_its_limit() {
     world.change("a", |definition| definition.enabled = true);
     world.go_on(SignedDuration::from_hours(48));
     assert_eq!(
-        world.one().cost_of_day(world.at("2027-01-06T13:00")),
+        world.one().cost_today(world.at("2027-01-06T13:00")).nanos,
         10 * CREDIT
     );
     world.change("a", set_limit(None));
@@ -2122,7 +2109,11 @@ fn a_crash_loses_neither_a_higher_limit_nor_that_it_was_given_up() {
         world.change("a", set_limit(Some(50)));
         assert_eq!((world.dies, world.starts), (None, 1));
         world.go_on(SignedDuration::from_hours(1));
-        assert_eq!(world.one().cost_of_day(world.now), 9 * CREDIT, "{death:?}");
+        assert_eq!(
+            world.one().cost_today(world.now).nanos,
+            9 * CREDIT,
+            "{death:?}"
+        );
     }
     let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
     world.agent.how = End::Failed {
@@ -2749,7 +2740,7 @@ fn a_run_that_is_taken_up_in_its_session_still_counts() {
     world.go_on_until(world.at("2027-01-04T13:10"));
     let first = world.one().runs[0].clone();
     assert!(first.has_failed());
-    assert_eq!(world.one().cost_of_day(world.now), 6 * CREDIT);
+    assert_eq!(world.one().cost_today(world.now).nanos, 6 * CREDIT);
 
     // Until it's over, the next one doesn't begin.
     world.agent.how = End::Completed;
@@ -2760,11 +2751,11 @@ fn a_run_that_is_taken_up_in_its_session_still_counts() {
     assert_eq!((it.runs.len(), it.under_way().count()), (1, 1));
     let left_out = it.left_out.clone().unwrap();
     assert_eq!(left_out.why, LeaveReason::Running);
-    assert_eq!(it.cost_of_day(world.now), 57 * CREDIT);
+    assert_eq!(it.cost_today(world.now).nanos, 57 * CREDIT);
     world.go_on_until(world.at("2027-01-04T14:30"));
     let it = world.one();
     assert_eq!((it.runs.len(), it.under_way().count()), (1, 0));
-    assert_eq!(it.cost_of_day(world.now), 60 * CREDIT);
+    assert_eq!(it.cost_today(world.now).nanos, 60 * CREDIT);
 
     // Also if there's a newer one by then. What comes of the old one says nothing about the automation.
     world.agent.takes = SignedDuration::from_mins(2);
@@ -2777,7 +2768,7 @@ fn a_run_that_is_taken_up_in_its_session_still_counts() {
     world.go_on_until(world.at("2027-01-05T00:55"));
     let it = world.one();
     assert_eq!((it.runs[0].id, it.failures), (newest, 0));
-    assert_eq!(it.cost_of_day(world.now), (3 + 21) * CREDIT);
+    assert_eq!(it.cost_today(world.now).nanos, (3 + 21) * CREDIT);
 
     // Whoever does that while a new one is at work wants both.
     world.agent.how = End::Completed;
@@ -2789,7 +2780,7 @@ fn a_run_that_is_taken_up_in_its_session_still_counts() {
     world.go_on_until(world.at("2027-01-05T01:30"));
     let it = world.one();
     assert_eq!(it.under_way().count(), 0);
-    assert_eq!(it.cost_of_day(world.now), (3 + 21 + 2 * 11) * CREDIT);
+    assert_eq!(it.cost_today(world.now).nanos, (3 + 21 + 2 * 11) * CREDIT);
 }
 
 /// If the host dies right after the session has gone on, the next one finds that out.
@@ -2809,7 +2800,7 @@ fn the_next_host_knows_what_was_taken_up() {
     world.go_on_in_session(&run);
     world.start();
     world.go_on(SignedDuration::from_mins(40));
-    assert_eq!(world.one().cost_of_day(world.now), 10 * CREDIT);
+    assert_eq!(world.one().cost_today(world.now).nanos, 10 * CREDIT);
 
     // It only asks about the newest one. But if an old one costs something, it goes on.
     world.agent.how = End::Completed;
@@ -2821,7 +2812,7 @@ fn the_next_host_knows_what_was_taken_up() {
     world.go_on(SignedDuration::from_mins(2));
     let old = world.one().run(run.id).unwrap();
     assert!(old.ended.is_none(), "{old:?}");
-    assert_eq!(world.one().cost_of_day(world.now), (6 + 2) * CREDIT);
+    assert_eq!(world.one().cost_today(world.now).nanos, (6 + 2) * CREDIT);
 }
 
 /// A look can take two minutes. By then, somebody else may have taken over the automation.
@@ -3219,7 +3210,7 @@ fn the_next_host_asks_what_has_come_of_the_last_failure() {
     world.start();
     let ended = world.one().runs[0].ended.clone().unwrap();
     assert_eq!(ended.how, End::Completed);
-    let cost = world.one().cost_of_day(world.now);
+    let cost = world.one().cost_today(world.now).nanos;
     assert_eq!(cost, run.cost + 7 * CREDIT);
 
     // If it's still at work, what it costs is enough to know that.
@@ -3240,7 +3231,7 @@ fn the_next_host_asks_what_has_come_of_the_last_failure() {
     assert_eq!(world.one().under_way().count(), 0);
     hear(&mut world, run, costs(2 * CREDIT));
     assert_eq!(world.one().under_way().count(), 1);
-    assert_eq!(world.one().cost_of_day(world.now), 2 * CREDIT);
+    assert_eq!(world.one().cost_today(world.now).nanos, 2 * CREDIT);
 }
 
 /// Something may cost more after the turn, while the run waits or when it's over. That changes nothing about it.
@@ -3251,8 +3242,7 @@ fn what_comes_late_only_costs_something() {
     let run = due(&mut world, "2027-01-04T13:00");
     let late = |cost| News::Cost {
         turn: PromptId(Uuid::from_u128(1)),
-        cost,
-        is_estimate: false,
+        cost: Price::credits(cost),
         is_late: true,
     };
     hear(&mut world, run, costs(CREDIT));
@@ -3262,7 +3252,7 @@ fn what_comes_late_only_costs_something() {
     hear(&mut world, run, ended(End::Completed));
     hear(&mut world, run, late(3 * CREDIT));
     assert_eq!(world.one().under_way().count(), 0);
-    assert_eq!(world.one().cost_of_day(world.now), 3 * CREDIT);
+    assert_eq!(world.one().cost_today(world.now).nanos, 3 * CREDIT);
 }
 
 /// Two automations could start each other for ever, each time in a new session. So a run that an agent
@@ -3379,7 +3369,7 @@ fn a_run_that_is_woken_after_its_end_still_counts() {
     assert_eq!(left_out.why, LeaveReason::Running);
     let halt = hear(&mut world, run, costs(5 * CREDIT));
     assert_eq!(halt, [Action::Halt("a".into(), run)]);
-    assert_eq!(world.one().cost_of_day(world.now), 5 * CREDIT);
+    assert_eq!(world.one().cost_today(world.now).nanos, 5 * CREDIT);
 
     // What only runs once is gone after that, but not in the middle of it.
     let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
@@ -3522,7 +3512,7 @@ fn everything_counts_that_was_done_for_a_run() {
         let heard = Event::Heard { run, from, news };
         let actions = world.host.step(world.now, heard).unwrap();
         let run = &world.one().runs[0];
-        assert_eq!(world.one().cost_of_day(world.now), run.cost);
+        assert_eq!(world.one().cost_today(world.now).nanos, run.cost);
         (run.cost / CREDIT, !actions.is_empty())
     };
     // Two turns, and an agent that it has started in another session. The same number of a turn can
@@ -3564,14 +3554,16 @@ fn an_estimate_stays_one() {
             let today = it.plan.as_ref().unwrap().day(world.now);
             let is_estimate = it.estimated.contains(&today);
             assert_eq!(is_estimate, it.runs[0].is_estimate, "{id}");
-            (it.cost_of_day(world.now) / CREDIT, is_estimate)
+            (it.cost_today(world.now).nanos / CREDIT, is_estimate)
         })
     };
     assert_eq!(state(&world), [(1, false), (0, false)]);
     let estimate = |cost| News::Cost {
         turn: PromptId(Uuid::from_u128(1)),
-        cost,
-        is_estimate: true,
+        cost: Price {
+            is_estimate: true,
+            ..Price::credits(cost)
+        },
         is_late: false,
     };
     hear(&mut world, b, estimate(3 * CREDIT));
@@ -3596,6 +3588,57 @@ fn an_estimate_stays_one() {
     assert_eq!((it.estimated.len(), run.is_estimate), (1, false));
 }
 
+/// One limit is enough for both. The user reads what he has paid to whom, also after a restart.
+#[test]
+fn dollars_count_for_the_limit_and_stay_dollars() {
+    let costs = |cents: u64, is_dollars| News::Cost {
+        turn: PromptId(Uuid::from_u128(if is_dollars { 1 } else { 2 })),
+        cost: match is_dollars {
+            true => Price::dollars(cents as f64 / 100.0),
+            false => Price::credits(cents * CREDIT),
+        },
+        is_late: false,
+    };
+    for (own, limit) in [(0, "$0.10"), (3, "10 credits")] {
+        let mut world = World::new("2027-01-04T12:00:00+01:00[Europe/Berlin]");
+        world.add_with("a", "every day at 13:00", |extra| extra.limit = Some(10));
+        let a = due(&mut world, "2027-01-04T13:00");
+        world.set_up("a", "b", "today at 14:00", None);
+        let b = due(&mut world, "2027-01-04T14:00");
+        let state = |world: &World| {
+            ["a", "b"].map(|id| {
+                let it = world.host.find(id).unwrap();
+                let cost = it.cost_today(world.now);
+                assert_eq!(cost, it.runs[0].price(), "{id}");
+                (cost.nanos / CREDIT, cost.in_dollars / CREDIT)
+            })
+        };
+        hear(&mut world, a, costs(own, false));
+        assert_eq!(hear(&mut world, b, costs(4, true)), []);
+        assert_eq!(state(&world), [(own + 4, 4), (4, 4)]);
+
+        let saved = serde_json::to_string(&world.host.all).unwrap();
+        world.host = Machine::new(serde_json::from_str(&saved).unwrap(), Gone::default());
+        world.host.share_limits(world.now);
+        assert_eq!(hear(&mut world, b, costs(4, true)), []);
+        assert_eq!(state(&world), [(own + 4, 4), (4, 4)]);
+
+        assert_eq!(hear(&mut world, b, costs(10 - own, true)).len(), 2);
+        assert_eq!(state(&world), [(10, 10 - own), (10 - own, 10 - own)]);
+        let messages = ["a", "b"].map(|id| {
+            let it = world.host.find(id).unwrap();
+            it.reached_limit(world.now).unwrap().message.to_string()
+        });
+        let expected = [
+            format!("The automation \"a\" has reached its limit of {limit} a day."),
+            format!(
+                "The automation \"b\" shares the limit of \"a\" of {limit} a day, and that's used up."
+            ),
+        ];
+        assert_eq!(messages, expected);
+    }
+}
+
 /// The agent of a run sets up something for later, and nobody is asked about that. So the automation pays for it,
 /// also for what the agent of that one sets up. They share its limit, and whoever reaches it, all of them stop.
 #[test]
@@ -3616,7 +3659,7 @@ fn whatever_a_run_sets_up_by_itself_shares_its_limit() {
         ids.map(|id| {
             let it = world.host.find(id).unwrap();
             let left = it.left(world.now).unwrap().0;
-            (it.cost_of_day(world.now) / CREDIT, left / CREDIT)
+            (it.cost_today(world.now).nanos / CREDIT, left / CREDIT)
         })
     };
     // The same once more changes nothing.
@@ -3672,7 +3715,7 @@ fn whatever_a_run_sets_up_by_itself_shares_its_limit() {
     assert_eq!((state[0], state[3]), ((21, 0), (4, 2)));
     let halts = hear(&mut world, d, costs(6 * CREDIT));
     assert_eq!(halts, [Action::Halt("d".into(), d)]);
-    assert_eq!(world.one().cost_of_day(world.now), 21 * CREDIT);
+    assert_eq!(world.one().cost_today(world.now).nanos, 21 * CREDIT);
 }
 
 /// The agent of a run is alone. So it can change a lot, but what may be used up is for the user to say. And what
@@ -3838,7 +3881,7 @@ fn nobody_gets_around_a_limit_by_setting_up_the_next_one() {
     world.go_on_until(world.at("2027-01-04T23:00"));
     let spent = |world: &World| world.talks.values().map(Talk::cost).sum::<u64>() / CREDIT;
     assert_eq!(spent(&world), 10);
-    assert_eq!(world.one().cost_of_day(world.now), 10 * CREDIT);
+    assert_eq!(world.one().cost_today(world.now).nanos, 10 * CREDIT);
     let waits = world.host.find("d").unwrap();
     assert!(waits.runs.is_empty() && waits.is_visible() && waits.problem.is_none());
     let is_held_up = |id: &str| world.host.find(id).unwrap().is_held_up(world.now);
@@ -3855,7 +3898,7 @@ fn nobody_gets_around_a_limit_by_setting_up_the_next_one() {
     // The next day has a limit of its own, and that's still one for all of them.
     world.go_on_until(world.at("2027-01-05T10:00"));
     assert_eq!(spent(&world), 10 + 2 * 4);
-    assert_eq!(world.one().cost_of_day(world.now), 2 * 4 * CREDIT);
+    assert_eq!(world.one().cost_today(world.now).nanos, 2 * 4 * CREDIT);
     let left: Vec<&str> = world.host.all.iter().map(|it| &*it.id).collect();
     assert_eq!(left, ["a", "c"]);
     world.change("c", |definition| definition.enabled = true);
@@ -3972,7 +4015,7 @@ fn a_run_that_begins_again_has_cost_something_already() {
     // Its prompt is the same, and so is the ID of its turn.
     let halt = hear(&mut world, run, costs(2 * CREDIT));
     assert_eq!(halt, [Action::Halt("a".into(), run)]);
-    assert_eq!(world.one().cost_of_day(world.now), 5 * CREDIT);
+    assert_eq!(world.one().cost_today(world.now).nanos, 5 * CREDIT);
 }
 
 /// The same, but nobody notices that the session is gone before the run should go on there.
@@ -4030,7 +4073,7 @@ fn a_single_one_that_has_failed_waits_for_a_decision() {
                 assert_eq!(world.one().problem, None, "{how}");
                 // It still counts.
                 hear(&mut world, run, costs(CREDIT));
-                assert_eq!(world.one().cost_of_day(world.now), CREDIT);
+                assert_eq!(world.one().cost_today(world.now).nanos, CREDIT);
                 hear(&mut world, run, ended(End::Completed));
             }
         }
@@ -4157,12 +4200,7 @@ fn nothing_starts_before_everything_is_counted() {
     world.now = world.at("2027-01-04T14:00");
     let known: Vec<_> = world.one().to_catch_up().map(|run| run.id).collect();
     assert_eq!(known, [run]);
-    let cost = Cost {
-        session: other,
-        turn: PromptId::new(),
-        cost: 5 * CREDIT,
-        is_estimate: false,
-    };
+    let cost = Cost::new(other, PromptId::new(), Price::credits(5 * CREDIT));
     let costs = Event::Started(vec![(run, cost)]);
     let actions = world.host.step(world.now, costs).unwrap();
     let expected = [Action::Halt("a".into(), run), Action::Ask("a".into(), run)];
@@ -5188,7 +5226,7 @@ impl Families {
             );
 
             let limit = it.plan.as_ref().and_then(|plan| plan.limit);
-            if limit.is_none_or(|limit| it.cost_of_day(world.now) < limit) {
+            if limit.is_none_or(|limit| it.cost_today(world.now).nanos < limit) {
                 continue;
             }
             for id in self.of(&it.id).into_iter().chain([it.id.as_str()]) {

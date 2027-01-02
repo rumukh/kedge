@@ -285,7 +285,7 @@ impl Open {
             true => info.folder.clone(),
             false => real_or_same(&info.folder),
         };
-        let add = |extra: &mut SessionExtra| host.show_allow_all_in(&marks, extra);
+        let add = |extra: &mut SessionExtra| host.show_rest(&marks, source.as_ref(), extra);
         let summary = summary::summary(info, &marks, source.as_ref(), None, add);
         let branches = branches.iter().map(|branch| branches::show(&name, branch));
         let chats = [chat_summary(&chat)].into_iter();
@@ -1342,7 +1342,7 @@ impl Open {
         let source = self.source.as_ref();
         let add = |extra: &mut SessionExtra| {
             extra.background = self.in_background();
-            self.host.show_allow_all_in(&self.marks, extra);
+            self.host.show_rest(&self.marks, source, extra);
         };
         let info = self.agent.info();
         let mut summary = summary::summary(info, &self.marks, source, activity, add);
@@ -1647,7 +1647,8 @@ impl Open {
             time_zone: self.marks.zone.clone(),
             background: self.in_background(),
         };
-        self.host.show_allow_all_in(&self.marks, &mut extra);
+        let source = self.source.as_ref();
+        self.host.show_rest(&self.marks, source, &mut extra);
         extension::to_meta(&extra)
     }
 

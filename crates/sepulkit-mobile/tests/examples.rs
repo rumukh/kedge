@@ -9,16 +9,17 @@ use std::{collections::BTreeSet, fs, path::Path};
 use sepulkit_desktop::{
     key::{HostId, SessionKey},
     notice,
+    several::Fate,
     work::When,
 };
 use sepulkit_link::{remote::invitation::Invitation, versions::Decision};
 use sepulkit_mobile::{
     message::{
-        Alerts, AllowsAll, Answer, Attached, Change, Choice, Command, CommandName, Connection,
-        Context, Did, Field, Folder, Folders, Host, InBackground, InRuns, List, Model, Need, Note,
-        Notice, NoticeKind, Opened, Order, Page, Pairing, Panel, PanelKey, PanelName, Picture,
-        Piece, Place, Question, Ready, Runs, Scope, Section, Seen, Session, Show, State, Strip,
-        Talk, Waiting, Way, WayOut,
+        About, Alerts, AllowsAll, Answer, Attached, Before, Below, Change, Choice, Command,
+        CommandName, Connection, Context, Did, Field, Folder, Folders, Host, InBackground, InRuns,
+        List, Model, Need, Note, Notice, NoticeKind, Opened, Order, Page, Pairing, Panel, PanelKey,
+        PanelName, Picture, Piece, Place, Question, Ready, Runs, Scope, Section, Seen, Session,
+        Show, State, Strip, Talk, Waiting, Way, WayOut,
     },
     parts::{Board, Cell, Choice as PartChoice, Form, Lines, Node, Shape, Style, Tone},
     pictures::Image,
@@ -132,6 +133,15 @@ fn orders() -> Vec<Order> {
             most: 50,
             is_archive: true,
             open_runs: vec!["the key of some runs".into()],
+            open: vec![session.clone()],
+        },
+        Order::Ask {
+            fate: Fate::Archive,
+            sessions: vec![session.clone()],
+        },
+        Order::Decide {
+            fate: Fate::TakeBack,
+            sessions: vec![session.clone()],
         },
         Order::LookInto {
             host: host(),
@@ -452,6 +462,8 @@ fn kind_of_order(order: &Order) -> usize {
         Order::ArchiveAll { .. } => 58,
         Order::ReadAll { .. } => 59,
         Order::AttachFile { .. } => 60,
+        Order::Ask { .. } => 61,
+        Order::Decide { .. } => 62,
     }
 }
 
@@ -535,6 +547,22 @@ fn shows() -> Vec<Show> {
     let sessions = states.map(|(section, state)| Session {
         key: session.clone(),
         title: "Fix the build".into(),
+        short: (state == State::New).then(|| "… the build".into()),
+        from: (state == State::Asks).then(|| "Plan the release".into()),
+        level: usize::from(state == State::Quiet),
+        below: match state {
+            State::Works => Some(Below {
+                all: vec!["ahp-session:/3".into()],
+                state: Some(State::Asks),
+                is_open: false,
+            }),
+            State::Failed => Some(Below {
+                all: vec!["ahp-session:/3".into()],
+                state: None,
+                is_open: true,
+            }),
+            _ => None,
+        },
         section,
         state,
         project: some("example"),
@@ -556,7 +584,9 @@ fn shows() -> Vec<Show> {
         result: (state == State::New).then(|| "All tests pass.".into()),
         runs: (state == State::New).then(|| Runs {
             key: "the key of some runs".into(),
+            are_left_over: true,
             all: vec![session.session.clone(), "ahp-session:/2".into()],
+            below: vec!["ahp-session:/3".into()],
             new: 1,
             going_on: 1,
             is_open: true,
@@ -590,6 +620,7 @@ fn shows() -> Vec<Show> {
         scope: Scope::AllRuns,
         is_new: true,
         is_archived: true,
+        has_below: true,
         model: some("Example Large, high"),
         choice: Some(choice()),
         price: some("Another level costs about 2 credits."),
@@ -687,6 +718,31 @@ fn shows() -> Vec<Show> {
                 more: 12,
                 archived: 3,
                 is_coming: true,
+            },
+        },
+        Show::Before {
+            before: Before {
+                fate: Fate::Delete,
+                sessions: vec![session.clone()],
+                title: "Delete “Fix the build” and the session below it?".into(),
+                text: "Their conversations will be gone for good.".into(),
+                all: vec![
+                    About {
+                        state: State::Works,
+                        title: "Fix the build".into(),
+                        level: 0,
+                        note: some("still at work"),
+                    },
+                    About {
+                        state: State::Quiet,
+                        title: "Look it up".into(),
+                        level: 1,
+                        note: None,
+                    },
+                ],
+                yes: "Delete both".into(),
+                can_spare: true,
+                is_harmless: false,
             },
         },
         Show::Models {
@@ -898,6 +954,7 @@ fn kind_of_show(show: &Show) -> usize {
         Show::Asks { .. } => 24,
         Show::Copied { .. } => 25,
         Show::Forgotten { .. } => 26,
+        Show::Before { .. } => 27,
     }
 }
 
@@ -1483,8 +1540,8 @@ fn come_back<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(all:
 #[test]
 fn both_halves_have_the_same_examples() {
     let (orders, shows) = (orders(), shows());
-    assert!(has_all(orders.iter().map(kind_of_order), 60));
-    assert!(has_all(shows.iter().map(kind_of_show), 26));
+    assert!(has_all(orders.iter().map(kind_of_order), 62));
+    assert!(has_all(shows.iter().map(kind_of_show), 27));
     assert!(has_all(contents().iter().map(kind_of_content), 20));
     // The spacer is in a row.
     let nodes = nodes().iter().map(kind_of_node).collect::<Vec<_>>();

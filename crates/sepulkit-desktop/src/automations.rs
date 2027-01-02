@@ -15,7 +15,7 @@ use sepulkit_link::{
         difference, going_on_in, is_over, is_single, message, only_time, repeats, set_folder,
         set_when, standing,
     },
-    extension::{Cost, MessageExtra, SessionExtra, from_meta, grouped},
+    extension::{Cost, MessageExtra, SessionExtra, from_meta},
     when::{self, When},
 };
 use sepulkit_transcript::safe;
@@ -801,18 +801,17 @@ fn costs(extra: &EntryExtra, limit: Option<u32>, repeats: bool) -> Option<String
     if payer.is_none() && !repeats && !extra.has_used_up(limit) {
         return Some(format!("{} so far", month.or(day)?.words()));
     }
-    let today = day.map_or("0 credits".into(), Cost::words);
-    let own = limit.filter(|_| payer.is_none());
-    let today = match (own, today.rsplit_once(' ')) {
-        (Some(1), Some((number, _))) => format!("{number} of 1 credit"),
-        (Some(limit), Some((number, _))) => {
-            format!("{number} of {} credits", grouped(limit as usize))
-        }
-        _ => today,
+    let today = day.cloned().unwrap_or_else(|| Cost::credits(0));
+    let today = match limit.filter(|_| payer.is_none()) {
+        Some(limit) => today.words_of(limit),
+        None => today.words(),
     };
-    let month = month.filter(|month| Some(*month) != day).map(Cost::words);
-    let month = month.as_ref().and_then(|month| month.rsplit_once(' '));
-    let month = month.map(|(number, _)| format!(" · {number} in 30 days"));
+    let month = month.filter(|month| Some(*month) != day);
+    let month = month.map(|month| match month.words().rsplit_once(' ') {
+        // The unit is there already.
+        Some((number, _)) if month.in_dollars == 0 => format!(" · {number} in 30 days"),
+        _ => format!(" · {} in 30 days", month.words()),
+    });
     let end = match (payer, limit) {
         (Some(payer), _) => format!(", shares the limit of “{}”", safe::title(payer)),
         (None, Some(_)) => String::new(),
