@@ -30,7 +30,15 @@ fn has(names: &str, name: &str) -> bool {
     names.split_whitespace().any(|it| it == name)
 }
 
-/// Whether everything in a folder is like that. `names` are those of what's in it.
+/// Whether a command names a folder that only programs use, for example to clean up.
+pub fn are_named_in(text: &str) -> bool {
+    let is_end = |it: char| it.is_whitespace() || "/\\\"'`;,()[]{}*=|&<>".contains(it);
+    let mut words = text.split(is_end);
+    words.any(|word| has(NAMES, &word.to_lowercase()))
+}
+
+/// Whether everything in a folder is like that. `names` are those of what's in it. `is_ignored`: git doesn't want to
+/// know it.
 pub fn is_built(folder: &Path, names: &[OsString], is_ignored: bool) -> bool {
     let small = |name: &OsString| name.to_string_lossy().to_lowercase();
     let name = folder

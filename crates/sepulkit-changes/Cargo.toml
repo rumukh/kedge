@@ -13,6 +13,7 @@ ahp-types.workspace = true
 sepulkit-core.workspace = true
 sepulkit-link.workspace = true
 sepulkit-paths.workspace = true
+sepulkit-saved.workspace = true
 sepulkit-tools.workspace = true
 serde.workspace = true
 serde_json.workspace = true
