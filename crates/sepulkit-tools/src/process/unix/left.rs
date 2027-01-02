@@ -21,6 +21,8 @@ use std::{
 use libc::pid_t;
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "linux")]
+use super::super::Effort;
 use super::{
     super::{
         AboutCalls, Call, PATIENCE,
@@ -282,6 +284,15 @@ fn call_of(id: pid_t) -> Option<String> {
     })
 }
 
+/// See [`Origin`](super::super::Origin).
+pub fn origin(id: u32) -> Option<(SystemTime, Vec<String>)> {
+    let id = pid_t::try_from(id).ok()?;
+    let found = find(id).filter(|it| !it.is_over)?;
+    let variables = variables_of(id)?;
+    // In the meantime, another one may have got its number.
+    (find(id)?.process == found.process).then_some((found.since, variables))
+}
+
 #[cfg(target_os = "linux")]
 fn program_of(id: pid_t) -> Option<PathBuf> {
     fs::read_link(format!("/proc/{id}/exe")).ok()
@@ -349,6 +360,42 @@ impl Overview {
             .map(|it| it.used)
             .sum::<Duration>()
     }
+
+    /// The same with what they've read and written.
+    pub fn effort_below(&self, process: pid_t) -> Effort {
+        let below = self.below(process);
+        let all = below.iter().map(|it| it.process.id).chain([process]);
+        Effort {
+            time: self.used_below(process),
+            bytes: all.filter_map(bytes_of).fold(0, u64::saturating_add),
+        }
+    }
+
+    /// The servers of build tools that may be at work for something down there.
+    pub fn asks_below(&self, process: pid_t) -> Vec<&'static str> {
+        let below = self.below(process).into_iter().map(|it| it.process.id);
+        let asks = below.filter_map(|id| match known::asks(&program_of(id)?) {
+            all if all.is_empty() || what_is(id).is_some() => None,
+            all => Some(all),
+        });
+        let mut all: Vec<_> = asks.flatten().copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+}
+
+/// How much a process has read and written, and those that it has waited for. What it only gets from the network
+/// isn't there, but nearly everybody writes that to a file.
+#[cfg(target_os = "linux")]
+fn bytes_of(id: pid_t) -> Option<u64> {
+    let io = fs::read_to_string(format!("/proc/{id}/io")).ok()?;
+    let of = |name: &str| {
+        let mut lines = io.lines();
+        let bytes = lines.find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok());
+        bytes.unwrap_or(0)
+    };
+    Some(of("rchar:").saturating_add(of("wchar:")))
 }
 
 /// Here, each group is asked for on its own.

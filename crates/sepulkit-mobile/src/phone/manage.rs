@@ -1,18 +1,21 @@
-//! What the user can do with a whole session, and with what they've written for one that's gone.
+//! What the user can do with whole sessions, and with what they've written for one that's gone.
 
-use std::time::Instant;
+use std::{cmp::Reverse, collections::BTreeMap, time::Instant};
 
 use ahp_types::common::Uri;
 use futures_util::future::join_all;
+use jiff::Timestamp;
 use sepulkit_desktop::{
     automations::is_at_rest,
+    host::Host,
     key::{HostId, SessionKey},
     link::Link,
+    several::{Fate, Question, meant},
 };
 use sepulkit_link::client::Failure;
 
 use super::Core;
-use crate::message::Show;
+use crate::message::{About, Before, Show};
 
 impl Core {
     /// Changes something about a session, if its device can do that now. Hours later, nobody would
@@ -30,19 +33,74 @@ impl Core {
         }
     }
 
-    /// The same for several sessions of a device. All of it begins at once, and if it doesn't work, the user
-    /// only hears that once.
-    fn manage_all<F>(&self, id: &HostId, sessions: Vec<Uri>, change: impl Fn(Link, Uri) -> F)
+    /// The same for several sessions. All of it begins at once, and if it doesn't work, the user only hears that
+    /// once.
+    fn manage_all<F>(&self, sessions: &[SessionKey], change: impl Fn(Link, Uri) -> F)
     where
         F: Future<Output = Result<(), Failure>> + Send + 'static,
     {
-        let Some(host) = self.host(id) else { return };
-        if let Some(text) = host.refusal(Instant::now()) {
-            return self.tell(Show::Problem { text });
-        }
-        let link = || host.link.clone();
-        let all = join_all(sessions.into_iter().map(|session| change(link(), session)));
+        let Some(hosts) = self.hosts_of(sessions) else {
+            return;
+        };
+        let all = hosts.zip(sessions);
+        let all = all.map(|(host, key)| change(host.link.clone(), key.session.clone()));
+        let all = join_all(all);
         self.try_to(async move { all.await.into_iter().collect() });
+    }
+
+    /// The device of each of these, if something can be changed on all of them. If not, the user hears why.
+    fn hosts_of<'a>(
+        &'a self,
+        sessions: &'a [SessionKey],
+    ) -> Option<impl Iterator<Item = &'a Host>> {
+        let hosts = || sessions.iter().filter_map(|key| self.host(&key.host));
+        let now = Instant::now();
+        if let Some(text) = hosts().find_map(|host| host.refusal(now)) {
+            self.tell(Show::Problem { text });
+            return None;
+        }
+        (hosts().count() == sessions.len()).then(hosts)
+    }
+
+    /// Tells what the user should know before this happens to these sessions.
+    pub(super) fn ask(&self, fate: Fate, sessions: &[SessionKey]) {
+        if self.hosts_of(sessions).is_none() {
+            return;
+        }
+        let all = meant(fate, sessions, |id| self.host(id));
+        // Somebody else has just deleted them.
+        if all.is_empty() {
+            return;
+        }
+        let question = Question::new(fate, &all, sessions, Timestamp::now());
+        let about = question.all.into_iter().map(|it| About {
+            state: it.state.into(),
+            title: it.title,
+            level: it.level,
+            note: it.note.map(str::to_owned),
+        });
+        self.tell(Show::Before {
+            before: Before {
+                fate,
+                sessions: all.iter().map(|(_, entry)| entry.key.clone()).collect(),
+                title: question.title,
+                text: question.text,
+                all: about.collect(),
+                yes: question.yes,
+                can_spare: question.can_spare,
+                is_harmless: question.is_harmless,
+            },
+        });
+    }
+
+    pub(super) fn decide(&mut self, fate: Fate, sessions: &[SessionKey]) {
+        if fate == Fate::Delete {
+            return self.delete_all(sessions);
+        }
+        let is_archived = fate == Fate::Archive;
+        self.manage_all(sessions, |link, session| async move {
+            link.archive(&session, is_archived).await
+        });
     }
 
     pub(super) fn retitle(&self, session: &SessionKey, title: &str) {
@@ -70,7 +128,7 @@ impl Core {
             };
             sessions.retain(is_at_rest);
         }
-        self.manage_all(id, sessions, |link, session| async move {
+        self.manage_all(&keys(id, &sessions), |link, session| async move {
             link.archive(&session, is_archived).await
         });
     }
@@ -82,7 +140,7 @@ impl Core {
         for talk in self.talks.iter_mut().filter(|talk| talk.key.host == *id) {
             talk.stays_new &= !sessions.contains(&talk.key.session);
         }
-        self.manage_all(id, sessions, |link, session| async move {
+        self.manage_all(&keys(id, &sessions), |link, session| async move {
             link.mark_read(&session, true).await
         });
     }
@@ -169,6 +227,45 @@ impl Core {
             // list. What matters is that it doesn't go out any more.
             may_exist = false;
         }
+        let end = self.let_go(session);
+        if may_exist {
+            let name = session.session.clone();
+            self.manage(session, |link| async move {
+                // The host may just be creating it for the first prompt. That has to come first.
+                end.await;
+                link.delete(&name).await
+            });
+        }
+    }
+
+    /// The same for several that the devices know.
+    fn delete_all(&mut self, sessions: &[SessionKey]) {
+        let Some(hosts) = self.hosts_of(sessions) else {
+            return;
+        };
+        // What's below another one goes first. Otherwise, it would be left over for a moment.
+        let mut levels: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (host, key) in hosts.zip(sessions) {
+            let level = Reverse(host.sessions.level(&key.session));
+            let one = (host.link.clone(), key.session.clone());
+            levels.entry(level).or_default().push(one);
+        }
+        let ends: Vec<_> = sessions.iter().map(|key| self.let_go(key)).collect();
+        self.try_to(async move {
+            join_all(ends).await;
+            let mut result = Ok(());
+            for level in levels.into_values() {
+                let level = level.iter();
+                let all = level.map(|(link, session)| link.delete(session));
+                result = result.and(join_all(all).await.into_iter().collect());
+            }
+            result
+        });
+    }
+
+    /// Nothing about this session stays on the phone. What was on its way to it has come to an end when the result is
+    /// ready.
+    fn let_go(&mut self, session: &SessionKey) -> impl Future<Output = ()> + Send + use<> {
         let gone = self.desks.extract_if(.., |desk| desk.session == *session);
         let gone: Vec<_> = gone.collect();
         let mut ends = Vec::new();
@@ -186,15 +283,13 @@ impl Core {
         }
         self.shelf.remove(session);
         self.list_news.note();
-        if may_exist {
-            let name = session.session.clone();
-            self.manage(session, |link| async move {
-                // The host may just be creating it for the first prompt. That has to come first.
-                for end in ends {
-                    end.await;
-                }
-                link.delete(&name).await
-            });
+        async move {
+            join_all(ends).await;
         }
     }
+}
+
+fn keys(host: &HostId, sessions: &[Uri]) -> Vec<SessionKey> {
+    let keys = sessions.iter().map(|uri| SessionKey::new(host, uri));
+    keys.collect()
 }

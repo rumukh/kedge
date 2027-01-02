@@ -83,7 +83,7 @@ private fun describe(about: About): String {
     if (about.allowsAll == AllowsAll.Everywhere) {
         return "That's on for all sessions on ${about.place}, so nothing in this one asks you any more, $always " +
             "To switch it off for all of them, use the settings in the window of Sepulkit, or run " +
-            "\"sepulkit allow-all off\" on ${about.place}."
+            "“sepulkit allow-all off” on ${about.place}."
     }
     return when (about.scope) {
         Scope.Session -> "Nothing in this session asks you any more, $always"

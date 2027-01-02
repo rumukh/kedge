@@ -12,6 +12,17 @@
 $ProgressPreference = 'SilentlyContinue'
 if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 
+# Windows protects the folder of a process, and by itself, PowerShell leaves that one where it was when a command
+# goes to another folder. So nobody could delete the one in which the command has started, not even the command.
+# .NET also starts there with relative paths. Windows PowerShell has no way to change that.
+if ($PSVersionTable.PSVersion.Major -ge 7) {
+    $ExecutionContext.InvokeCommand.LocationChangedAction = {
+        try {
+            [Environment]::CurrentDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+        } catch { $Error.RemoveAt(0) }
+    }
+}
+
 # Everything of ours is in this one variable, so that commands don't run into it, and none of them
 # can remove it. The encoding replaces what isn't valid, such as half an emoji. By default that would
 # be an error.

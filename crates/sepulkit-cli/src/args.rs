@@ -20,6 +20,10 @@ macro_rules! session_help {
 /// What a command gets to name a session.
 const SESSION_HELP: &str = session_help!();
 
+/// What a command gets to do the same to several sessions at once.
+const RECURSIVE_HELP: &str =
+    "Also everything below them: what their agents have started, and so on.";
+
 /// What a command gets to name a waiting prompt.
 const WAITING_HELP: &str = "A waiting prompt: its number in the list, or a part of its ID that no other waiting prompt has.";
 
@@ -235,6 +239,9 @@ Exit codes:
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// List all sessions, the latest first. That includes those of GitHub Copilot.
+    ///
+    /// What an agent has started is right below its own session, and the latest one of them decides where
+    /// they are.
     #[command(visible_alias = "ls")]
     List {
         /// How many to show.
@@ -489,15 +496,20 @@ pub enum Command {
         #[arg(required = true)]
         title: Vec<String>,
     },
-    /// Put a session away. `sepulkit list` only shows it with `--archived`.
+    /// Put sessions away. `sepulkit list` only shows them with `--archived`, or if something below them is
+    /// still there.
     Archive {
-        #[arg(help = SESSION_HELP)]
-        session: String,
+        #[arg(required = true, help = SESSION_HELP)]
+        sessions: Vec<String>,
+        #[arg(short, long, help = RECURSIVE_HELP)]
+        recursive: bool,
     },
-    /// Take a session back out of the archive.
+    /// Take sessions back out of the archive.
     Unarchive {
-        #[arg(help = SESSION_HELP)]
-        session: String,
+        #[arg(required = true, help = SESSION_HELP)]
+        sessions: Vec<String>,
+        #[arg(short, long, help = RECURSIVE_HELP)]
+        recursive: bool,
     },
     /// Let the agent of a session work in another folder from now on. Sessions of GitHub Copilot
     /// often need this, because their worktree is gone.
@@ -511,9 +523,13 @@ pub enum Command {
     /// Sepulkit doesn't show them any more.
     #[command(visible_alias = "rm")]
     Delete {
-        #[arg(required = true)]
-        #[arg(help = SESSION_HELP)]
+        #[arg(required = true, help = SESSION_HELP)]
         sessions: Vec<String>,
+        #[arg(short, long, help = RECURSIVE_HELP)]
+        recursive: bool,
+        /// Don't ask before that deletes more than you've named.
+        #[arg(short, long)]
+        yes: bool,
     },
     /// Sign in to GitHub Copilot, to use its models. If another program such as the GitHub CLI
     /// has already done so, that isn't necessary.

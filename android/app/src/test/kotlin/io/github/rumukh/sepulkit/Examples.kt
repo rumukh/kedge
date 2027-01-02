@@ -246,6 +246,87 @@ fun runs(isOpen: Boolean): Sessions {
     return Sessions(listOf(row) + (if (isOpen) each else emptyList()) + others)
 }
 
+/**
+ * An agent has given work to others, and one of those to two more. Another one has tested something with many, and
+ * some are left over from a session that's gone.
+ */
+fun families(isOpen: Boolean): Sessions {
+    fun session(id: String, title: String, section: Section, state: State, ago: Long, level: Int = 0) =
+        Session(
+            key = SessionKey(server.id, "ahp-session:/$id"),
+            title = title,
+            level = level,
+            section = section,
+            state = state,
+            project = "sepulkit",
+            place = "server",
+            isThere = true,
+            activity = null,
+            isRead = state == State.Quiet,
+            isArchived = false,
+            changed = System.currentTimeMillis() - ago,
+            started = System.currentTimeMillis() - ago,
+            damage = null,
+        )
+    fun ids(vararg ids: String) = ids.map { "ahp-session:/$it" }
+    val work = Section.Working
+    val asks = session("scrolls", "Measure how it scrolls", Section.NeedsYou, State.Asks, MINUTE)
+    val failed = session("others", "Find out how others show it", Section.NeedsYou, State.Failed, 80 * MINUTE)
+    val plan = session("plan", "Plan the next version", work, State.Works, 2 * MINUTE)
+    val below = ids("window", "phone", "scrolls", "letters", "host", "others", "words")
+    val list = session("phone", "The list on the phone", work, State.Works, 9 * MINUTE, level = 1)
+    val open =
+        listOf(
+            session("window", "The window for it", work, State.Works, 4 * MINUTE, level = 1),
+            list.copy(below = Below(ids("scrolls", "letters"), isOpen = true)),
+            asks.copy(section = work, level = 2),
+            session("letters", "Look at it with large letters", work, State.Quiet, 50 * MINUTE, level = 2),
+            session("host", "What the host has to know for it", work, State.New, 31 * MINUTE, level = 1),
+            failed.copy(section = work, level = 1),
+            session("words", "Words for the release notes", work, State.Quiet, 3 * HOUR, level = 1),
+        )
+    val hearing = session("hearing", "Which models can hear a recording?", Section.Rest, State.Quiet, 20 * HOUR)
+    val tests = (1..12).map { "ahp-session:/test-$it" }
+    val left = session("left", "Left over from deleted sessions", Section.Rest, State.Quiet, 140 * HOUR)
+    return Sessions(
+        listOf(
+            asks.copy(from = "The list on the phone"),
+            failed.copy(from = "Plan the next version"),
+            plan.copy(below = Below(below, State.New.takeIf { !isOpen }, isOpen), activity = "Waiting for two others"),
+        ) +
+            (if (isOpen) open else emptyList()) +
+            listOf(
+                session("pipe", "Why does the pipe close early?", Section.New, State.New, 48 * MINUTE),
+                session("drafts", "Drafts survive a crash", Section.Rest, State.Quiet, 5 * HOUR),
+                hearing.copy(below = Below(tests)),
+                left.copy(
+                    project = null,
+                    runs = Runs("left", ids("left", "right", "middle"), 0, 0, isOpen = false, areLeftOver = true),
+                ),
+                session("menu", "The menu jumps on small screens", Section.Rest, State.Quiet, 150 * HOUR),
+            )
+    )
+}
+
+/** What the user reads before all of this goes. */
+val beforeDeleting =
+    Before(
+        Fate.Delete,
+        listOf("plan", "window", "phone", "scrolls", "letters").map { SessionKey(server.id, "ahp-session:/$it") },
+        "Delete “Plan the next version” and the 4 sessions below it on server?",
+        "Their conversations will be gone for good. Files that the agents have changed stay as they are.\n\n" +
+            "4 of them are still at work, and stop for that.",
+        listOf(
+            Before.One(State.Works, "Plan the next version", note = "still at work"),
+            Before.One(State.Works, "The window for it", level = 1, note = "still at work"),
+            Before.One(State.Works, "The list on the phone", level = 1, note = "still at work"),
+            Before.One(State.Asks, "Measure how it scrolls", level = 2, note = "waits for you"),
+            Before.One(State.Quiet, "Look at it with large letters", level = 2),
+        ),
+        yes = "Delete all 5",
+        canSpare = true,
+    )
+
 private fun sessions(): List<Session> {
     var count = 0
     fun session(
@@ -268,7 +349,7 @@ private fun sessions(): List<Session> {
             isThere = host.connection == Connection.There,
             activity = activity,
             unsent = unsent,
-            isRead = state != State.New,
+            isRead = state != State.New && state != State.Failed,
             isArchived = false,
             background = background,
             changed = System.currentTimeMillis() - ago,

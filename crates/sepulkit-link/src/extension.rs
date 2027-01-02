@@ -632,10 +632,11 @@ pub struct FromAgent {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Starter {
-    /// Its own session. Missing if that's on another device.
+    /// Its own session. Missing if that's on another device. It doesn't have to be there: it may have been
+    /// deleted, or another program has had it once and it was never imported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<Uri>,
-    /// What that was called at the time.
+    /// What that was called, as far as the host knows. It can be empty.
     pub title: String,
 }
 
@@ -987,7 +988,8 @@ pub struct SessionExtra {
     /// Missing if it's from Sepulkit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import: Option<ImportExtra>,
-    /// Missing if the user has started it, or if nobody knows.
+    /// Missing if the user has started it, or if nobody knows. For an [imported](Self::import) session, this can
+    /// come, change or go at any time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<Starter>,
     /// The names of the prompts that only go on once the user wants that, because they've stopped the agent,
@@ -1069,8 +1071,9 @@ pub struct InBackground {
     /// what somebody wanted from it isn't done yet.
     #[serde(default, skip_serializing_if = "is_false")]
     pub awaited: bool,
-    /// The agent doesn't wait for it any more, because it has done hardly anything for a long time.
-    /// Maybe it hangs, or it's a server after all. If it ends one day, the agent goes on all the same.
+    /// The agent doesn't wait for it any more, because it has done hardly anything for a long time, or
+    /// because it goes on for an hour longer than it should. Maybe it hangs, or it's a server after all. If
+    /// it ends one day, the agent goes on all the same.
     #[serde(default, skip_serializing_if = "is_false")]
     pub silent: bool,
     /// Missing as long as it's running. After that, it's only here until the agent knows it.
@@ -1101,7 +1104,7 @@ pub enum BackgroundEnd {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<i32>,
     },
-    /// It has reached the limit that the agent had given it.
+    /// It has reached the limit that the agent had given it, and did nothing any more.
     TimedOut,
     /// It had done hardly anything for a long time, and nothing had happened in the session either. So
     /// the host has stopped it.

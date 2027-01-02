@@ -10,7 +10,7 @@ use std::{
 use bytes::Bytes;
 use sepulkit_core::{
     blob::{BlobId, Blobs},
-    id::{ExecutionId, PromptId, SessionId},
+    id::{ExecutionId, PromptId, RequestId, SessionId},
     message::Part,
     tool::{FindInstructions, Instructions, Tool, ToolContext, ToolOutcome, Workplace},
 };
@@ -39,6 +39,7 @@ impl Session {
         Self {
             place: Workplace {
                 session: SessionId::new(),
+                request: RequestId::new(),
                 folder,
                 scratch,
                 trusted: true,
@@ -104,9 +105,17 @@ impl Session {
         }
     }
 
-    /// Does what the loop does: check, run, remember.
+    /// Does what the loop does with the only call of a reply: check, run, remember.
     pub async fn call(&mut self, tool: &dyn Tool, arguments: Value) -> ToolOutcome {
-        tool.check(&arguments, &self.place(tool)).unwrap();
+        self.place.request = RequestId::new();
+        self.call_too(tool, arguments).await
+    }
+
+    /// The same with another call of the last reply.
+    pub async fn call_too(&mut self, tool: &dyn Tool, arguments: Value) -> ToolOutcome {
+        if let Err(problem) = tool.check(&arguments, &self.place(tool)) {
+            return crate::failure(problem);
+        }
         let outcome = tool.run(arguments, self.context(tool)).await;
         if let Some(state) = &outcome.state {
             self.states.insert(tool.spec().name.clone(), state.clone());
