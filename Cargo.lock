@@ -6779,6 +6779,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "similar 3.3.0",
  "tempfile",
  "tokio",
  "tracing",
