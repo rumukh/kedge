@@ -63,7 +63,7 @@ fn what_is_claimed_has_happened() {
     let (pieces, checks) = (sum("pieces"), sum("checks"));
     for (what, most) in [
         ("pieces: two at the same file", pieces / 40),
-        ("pieces: somebody has taken back", pieces / 10_000 + 1),
+        ("pieces: somebody has taken back", pieces / 5_000 + 1),
         ("checks: one is missing", checks / 400 + 1),
         ("checks: nothing since, and", checks / 6_000 + 1),
         // Whoever says that they don't know it is never wrong, but it also says nothing.

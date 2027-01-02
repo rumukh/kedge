@@ -21,11 +21,13 @@ use crate::{
 };
 
 /// What somebody wants to have back as it was.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum What {
     /// Everything that the agent has done in a file.
     File,
     Spot(Spot),
+    /// What was taken back with this ID.
+    Undone(Box<str>),
 }
 
 /// What should be at the place of the file.
@@ -43,6 +45,7 @@ pub struct Plan {
     pub goal: Goal,
     /// What goes back with it. Empty if nobody can compare the file.
     pub spots: Vec<Spot>,
+    pub puts_back: Option<Box<str>>,
 }
 
 /// Why nothing happens.
@@ -67,6 +70,8 @@ pub enum No {
     IsGone,
     /// The file was gone, and now there's another one.
     IsThere,
+    /// It's a link, or it was one.
+    IsLink,
     /// It has changed since, and nobody can compare it, because it isn't text or it's too large.
     NotText,
     /// Nobody knows what was in it.
@@ -91,6 +96,7 @@ impl Plan {
             name: name.into(),
             at,
             spots: self.spots,
+            puts_back: self.puts_back,
             before: without_text(before),
             after: without_text(after),
             difference,
@@ -106,8 +112,9 @@ pub fn undone<'a>(all: &'a [Undone], name: &str) -> impl Iterator<Item = &'a Und
     all_of_it.filter(move |it| it.puts_back.is_none() && !is_back(&it.id))
 }
 
-/// Takes back what the agent has done in a turn. `now` is what's in the file, and `None` if it isn't there.
-pub fn take_back(
+/// What has to become of a file. `now` is what's in it, and `None` if it isn't there. Everything about this turn has to be
+/// in `contents` already.
+pub fn decide(
     evidence: &Evidence,
     name: &str,
     what: &What,
@@ -115,6 +122,17 @@ pub fn take_back(
     now: Option<&[u8]>,
     contents: &mut Contents,
 ) -> Result<Plan, No> {
+    if let What::Undone(id) = what {
+        let all = &evidence.undone;
+        let it = all.iter().find(|it| it.id == *id && *it.name == *name);
+        let it = it.ok_or(No::NotThere)?;
+        let mut still = undone(all, name);
+        let is_out = still.any(|still| still.id == it.id);
+        return match is_out {
+            true => put_back(it, now, contents),
+            false => Err(No::Done),
+        };
+    }
     let pieces = evidence.files.get(name).ok_or(No::NotOwn)?;
     let mut out = BTreeSet::new();
     for it in undone(&evidence.undone, name) {
@@ -126,8 +144,8 @@ pub fn take_back(
     plan(pieces, what, &out, is_sure, now, contents)
 }
 
-/// The way back from that.
-pub fn put_back(undone: &Undone, now: Option<&[u8]>, contents: &mut Contents) -> Result<Plan, No> {
+/// The way back from that. It's the same, only the other way round.
+fn put_back(undone: &Undone, now: Option<&[u8]>, contents: &mut Contents) -> Result<Plan, No> {
     let pieces = [Piece {
         who: Who::Edit,
         before: undone.before.clone(),
@@ -135,7 +153,13 @@ pub fn put_back(undone: &Undone, now: Option<&[u8]>, contents: &mut Contents) ->
         at: Some(undone.at),
         differences: undone.difference.clone().into_iter().collect(),
     }];
-    plan(&pieces, &What::File, &BTreeSet::new(), true, now, contents)
+    let nothing = BTreeSet::new();
+    let plan = plan(&pieces, &What::File, &nothing, true, now, contents)?;
+    Ok(Plan {
+        spots: Vec::new(),
+        puts_back: Some(undone.id.clone()),
+        ..plan
+    })
 }
 
 /// A part of what the agent has done, and which pieces it's about.
@@ -156,6 +180,10 @@ fn plan(
     let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else {
         return Err(No::NotOwn);
     };
+    let mut states = pieces.iter().flat_map(|it| [&it.before, &it.after]);
+    if states.any(|it| it.as_ref().is_some_and(|file| file.is_link)) {
+        return Err(No::IsLink);
+    }
     let all = seen(pieces);
     let is_own = |it: &Seen| pieces[it.pieces.clone()].iter().all(|it| it.who.is_own());
     let mut wanted: Vec<Part> = match what {
@@ -171,6 +199,7 @@ fn plan(
             let parts = parts(spot.difference, it);
             parts.filter(|part| part.spot == *spot).collect()
         }
+        What::Undone(_) => return Err(No::NotThere),
     };
     let is_whole = matches!(what, What::File);
     match is_whole {
@@ -225,6 +254,7 @@ fn plan(
     Ok(Plan {
         goal,
         spots: spots.collect(),
+        puts_back: None,
     })
 }
 

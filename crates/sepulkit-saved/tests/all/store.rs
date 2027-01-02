@@ -165,6 +165,96 @@ fn a_file_comes_back_as_it_was() {
     fs::set_permissions(&file, rights).unwrap();
 }
 
+/// The next content can begin with this one. For a command, nothing would be lost then.
+#[test]
+fn whoever_replaces_a_file_can_keep_exactly_what_was_in_it() {
+    let world = World::new();
+    let (store, path) = (world.store(), world.path("other/a.txt"));
+    world.write("other/a.txt", "old\n");
+    store.keep_content(about(1), &path, b"old\n").unwrap();
+    world.write("other/a.txt", "old\nand more\n");
+    let versions = store.versions(&path);
+    let contents = versions.iter().map(|it| fs::read(&it.place).unwrap());
+    assert_eq!(contents.collect::<Vec<_>>(), [b"old\n"]);
+    assert!(store.versions(&world.path("other/b.txt")).is_empty());
+    assert_eq!(bring_back(&store), [Back::Exchanged]);
+    assert_eq!(fs::read(&path).unwrap(), b"old\n");
+
+    // If nothing comes of it, nothing stays.
+    let before = store.list().len();
+    let entry = store.keep_content(about(2), &path, b"old\n").unwrap();
+    store.delete(&entry);
+    assert_eq!(store.list().len(), before);
+    assert!(
+        store
+            .keep_content(about(3), &world.path("other/b.txt"), b"")
+            .is_err()
+    );
+    assert_eq!(store.list().len(), before);
+}
+
+#[test]
+fn a_file_goes_away_in_one_step() {
+    for name in ["other/a.txt", "drives/x/a.txt"] {
+        let world = World::new();
+        let (store, path) = (world.store(), world.path(name));
+        world.write(name, "a");
+        let taken = store.take(about(1), &path, |content| content == b"a");
+        assert!(taken.unwrap().is_some() && !path.exists());
+        assert_eq!(store.versions(&path).len(), 1);
+        assert_eq!(bring_back(&store), [Back::Restored]);
+        assert_eq!(fs::read(&path).unwrap(), b"a");
+        assert!(store.list().is_empty());
+
+        // Somebody was faster.
+        let taken = store.take(about(2), &path, |content| content == b"b");
+        assert!(taken.unwrap().is_none() && store.list().is_empty());
+        assert_eq!(fs::read(&path).unwrap(), b"a");
+
+        // And then once more.
+        let taken = store.take(about(3), &path, |_| {
+            world.write(name, "c");
+            false
+        });
+        assert!(taken.unwrap().is_none());
+        assert_eq!(fs::read(&path).unwrap(), b"c");
+        let kept = store.versions(&path);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(fs::read(&kept[0].place).unwrap(), b"a");
+
+        assert!(
+            store
+                .take(about(4), &world.path("other/none"), |_| true)
+                .is_err()
+        );
+        assert!(
+            store
+                .take(about(5), path.parent().unwrap(), |_| true)
+                .is_err()
+        );
+        assert_eq!(store.list().len(), 1);
+    }
+}
+
+/// On Unix, nobody can hold on to a name.
+#[cfg(windows)]
+#[test]
+fn a_file_that_a_program_needs_stays() {
+    let world = World::new();
+    world.write("other/a.txt", "a");
+    let path = world.path("other/a.txt");
+    let in_use = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let mut options = fs::OpenOptions::new();
+        options.read(true).share_mode(FILE_SHARE_READ).open(&path)
+    };
+    assert!(world.store().take(about(1), &path, |_| true).is_err());
+    drop(in_use);
+    assert_eq!(fs::read(&path).unwrap(), b"a");
+    assert!(world.store().list().is_empty());
+}
+
 /// `index.ts` is only the one that's here, although others have the same name.
 #[test]
 fn a_name_means_the_file_that_it_leads_to() {

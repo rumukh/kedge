@@ -10,11 +10,14 @@ use std::{
 };
 
 use sepulkit_changes::{
+    disk::{self, Disk, Wish},
     git::{self, Checkout, Problem, Stop},
-    look::{Commit, Name, OnDisk, Project, Status, Times, Written},
+    look::{Commit, Name, OnDisk, Project, Status, Times, Written, name_of},
+    rules::Undone,
     state::State,
 };
 use sepulkit_core::time::Timestamp;
+use sepulkit_saved::Store;
 use tempfile::TempDir;
 
 use crate::world::{Git, World};
@@ -23,7 +26,9 @@ pub struct Real {
     checkout: Checkout,
     top: PathBuf,
     commits: Vec<String>,
-    _folder: TempDir,
+    /// The safety net.
+    net: Store,
+    _folders: [TempDir; 2],
 }
 
 /// Git with no settings but those of the repository.
@@ -40,10 +45,11 @@ pub fn git() -> git::Git {
 impl Real {
     /// `on_windows` makes Git write `\r\n` to the disk, which works everywhere.
     pub fn new(on_windows: bool) -> Self {
-        let folder = match env::var_os("SEPULKIT_WORLDS") {
+        let folder = || match env::var_os("SEPULKIT_WORLDS") {
             Some(place) => TempDir::new_in(place).unwrap(),
             None => TempDir::new().unwrap(),
         };
+        let (folder, saved) = (folder(), folder());
         let top = sepulkit_paths::real(folder.path()).unwrap();
         let run = |arguments: &[&str]| run(&top, arguments);
         run(&["init", "-q", "-b", "main", "--template="]);
@@ -59,7 +65,8 @@ impl Real {
             checkout,
             top,
             commits: Vec::new(),
-            _folder: folder,
+            net: Store::new(saved.path().join("saved")),
+            _folders: [folder, saved],
         }
     }
 
@@ -166,6 +173,32 @@ impl World for Real {
 
     fn delete_folder(&mut self, name: &str) {
         fs::remove_dir_all(self.path(name)).unwrap();
+    }
+
+    fn top(&self) -> String {
+        name_of(&self.top, &self.top).into()
+    }
+
+    fn undo(&mut self, wish: &Wish) -> Option<Result<Undone, disk::Problem>> {
+        let (path, before) = (self.path(wish.name), self.text(wish.name));
+        let disk = Disk {
+            git: git(),
+            net: &self.net,
+        };
+        let done = disk.undo(wish);
+        // It can only be saved if it was there.
+        let kept = self.net.list().into_iter().find(|it| {
+            let id = done.as_ref().map(|done| &*done.id);
+            id.is_ok_and(|id| it.about.id == *id)
+        });
+        let kept = kept.as_ref().and_then(|it| it.files().next());
+        let kept = kept.map(|it| fs::read_to_string(&it.place).unwrap());
+        assert!(
+            done.is_err() || kept == before,
+            "{}: {kept:?}",
+            path.display()
+        );
+        Some(done)
     }
 
     fn git(&mut self, what: Git) {

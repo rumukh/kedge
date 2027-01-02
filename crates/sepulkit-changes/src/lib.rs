@@ -13,6 +13,7 @@ mod caches;
 pub mod clock;
 pub mod compare;
 pub mod contents;
+pub mod disk;
 pub mod git;
 mod kinds;
 pub mod log;

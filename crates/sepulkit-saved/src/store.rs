@@ -280,9 +280,8 @@ impl Store {
             };
             return Err(io::Error::other(why));
         }
-        let name = simple(file.path.file_name().unwrap_or_default());
+        let place = part.place_of(&file.path);
         let number = part.list.files.len();
-        let place = part.folder.join(format!("{number}-{name}"));
         let link = part.folder.join(format!("{number}-moved"));
         let most = if file.is_guess { LARGEST_GUESS } else { copied };
         let alone = self.names.lock();
@@ -346,6 +345,117 @@ impl Store {
         })
     }
 
+    /// Keeps what was in a file, as somebody has read it who replaces it now. If nothing comes of that, somebody has to
+    /// [delete](Self::delete) this again.
+    pub fn keep_content(&self, about: About, path: &Path, content: &[u8]) -> io::Result<Entry> {
+        let now = fs::metadata(path)?;
+        let mut part = self.begin(path, self.drives.number(path)?, &about)?;
+        let size = content.len() as u64;
+        let mut keep = || {
+            let (_, bytes, copied) = part.left;
+            if size > bytes.min(copied) {
+                return Err(io::Error::other("too much to save"));
+            }
+            let place = part.place_of(path);
+            fs::write(&place, content)?;
+            fs::set_permissions(&place, now.permissions())?;
+            let mut hasher = DefaultHasher::new();
+            hasher.write(content);
+            part.list.files.push(Kept {
+                path: path.into(),
+                place,
+                size,
+                modified: now.modified().ok().and_then(millis),
+                names: 1,
+                hash: Some(hasher.finish()),
+                link: None,
+                is_copy: true,
+                is_unsafe: false,
+            });
+            part.list.is_over = true;
+            part.write()
+        };
+        if let Err(error) = keep() {
+            self.delete_part(&part);
+            return Err(error);
+        }
+        self.add_size(&part);
+        Ok(Entry {
+            about,
+            parts: vec![part],
+        })
+    }
+
+    /// Takes a file away, and keeps it. Whatever is there at that moment goes in one step, and only then, `is_right`
+    /// looks at it. So nobody can have written something in between that gets lost. If it isn't the right one, it goes
+    /// back to its place, and this returns `None`.
+    pub fn take(
+        &self,
+        about: About,
+        path: &Path,
+        is_right: impl FnOnce(&[u8]) -> bool,
+    ) -> io::Result<Option<Entry>> {
+        let now = fs::symlink_metadata(path)?;
+        if !now.is_file() {
+            return Err(io::Error::other("this isn't an ordinary file"));
+        }
+        let mut part = self.begin(path, self.drives.number(path)?, &about)?;
+        let place = part.place_of(path);
+        part.list.files.push(Kept {
+            path: path.into(),
+            place: place.clone(),
+            size: now.len(),
+            modified: now.modified().ok().and_then(millis),
+            names: system::look(path).map_or(1, |it| it.names),
+            hash: None,
+            link: None,
+            is_copy: false,
+            is_unsafe: false,
+        });
+        // Before it goes, or nobody would find it if the computer stops right now.
+        let taken = part
+            .write()
+            .and_then(|()| patiently(|| fs::rename(path, &place)));
+        if let Err(error) = taken {
+            self.delete_part(&part);
+            return Err(error);
+        }
+        let is_right = fs::read(&place).is_ok_and(|content| is_right(&content));
+        if !is_right {
+            // Without a second name, somebody could lose what they have put there by now.
+            let has_gone_back = match patiently(|| fs::hard_link(&place, path)) {
+                Err(_) if fs::symlink_metadata(path).is_err() => fs::rename(&place, path),
+                linked => linked,
+            };
+            if has_gone_back.is_ok() {
+                self.delete_part(&part);
+                return Ok(None);
+            }
+        }
+        part.list.is_over = true;
+        // If this fails, somebody else brings it to an end later.
+        let _ = part.write();
+        self.add_size(&part);
+        Ok(is_right.then(|| Entry {
+            about,
+            parts: vec![part],
+        }))
+    }
+
+    /// Everything that's kept of one file, the latest first.
+    pub fn versions(&self, path: &Path) -> Vec<Kept> {
+        let all = self.list().into_iter().flat_map(|entry| entry.parts);
+        let all = all.flat_map(|part| part.list.files);
+        all.filter(|kept| kept.path == path).collect()
+    }
+
+    fn add_size(&self, part: &Part) {
+        let above = part.folder.parent().unwrap_or(&part.folder);
+        let mut sizes = self.sizes.lock().unwrap_or_else(PoisonError::into_inner);
+        let size = sizes.get_mut(above);
+        size.into_iter().for_each(|size| *size += part.size());
+    }
+
     /// Once a command is over. What's still at its place loses its second name, or that would change together
     /// with the file.
     pub fn settle(&self, pending: Pending) -> Settled {
@@ -357,10 +467,7 @@ impl Store {
             self.finish(&mut part, &mut settled.not_saved);
             let saved = part.list.files.iter().map(|kept| kept.path.clone());
             settled.saved.extend(saved);
-            let above = part.folder.parent().unwrap_or(&part.folder);
-            let mut sizes = self.sizes.lock().unwrap_or_else(PoisonError::into_inner);
-            let size = sizes.get_mut(above);
-            size.into_iter().for_each(|size| *size += part.size());
+            self.add_size(&part);
         }
         let missed = pending.missed.into_iter().filter(Missed::is_gone);
         settled.not_saved.extend(missed.map(|it| it.what));
@@ -656,6 +763,13 @@ impl Part {
             list,
             left: (0, 0, 0),
         })
+    }
+
+    /// Where the next file goes.
+    fn place_of(&self, path: &Path) -> PathBuf {
+        let name = simple(path.file_name().unwrap_or_default());
+        self.folder
+            .join(format!("{}-{name}", self.list.files.len()))
     }
 
     /// Whoever reads it sees the old list or the new one.

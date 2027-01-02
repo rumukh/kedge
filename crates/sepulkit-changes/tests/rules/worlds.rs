@@ -19,7 +19,7 @@ use sepulkit_changes::{
     },
     span::{Span, Wanted},
     state::{File, State},
-    undo::{Goal, No, Plan, What, put_back, take_back},
+    undo::{Goal, No, What, decide},
 };
 use sepulkit_core::{id::PromptId, time::Timestamp};
 use sepulkit_tools::diff::Diff;

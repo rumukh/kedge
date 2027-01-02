@@ -4,9 +4,10 @@ use std::{fmt::Debug, path::PathBuf};
 
 use sepulkit_changes::{
     clock::Clock,
+    disk::{Problem, Wish},
     log::Begun,
     look::{Look, Name, Observer, Project},
-    rules::{Blind, Check, Command, Edit, Evidence, Place},
+    rules::{Blind, Check, Command, Edit, Evidence, Place, Undone},
     span::{Span, Wanted},
     state::File,
 };
@@ -33,6 +34,14 @@ pub trait World: Project<Error: Debug> {
     /// With everything that's in there.
     fn delete_folder(&mut self, name: &str);
     fn git(&mut self, what: Git);
+    /// The top of the project, with `/`.
+    fn top(&self) -> String {
+        "/project".into()
+    }
+    /// Takes something back on the disk, if there's a real one.
+    fn undo(&mut self, _wish: &Wish) -> Option<Result<Undone, Problem>> {
+        None
+    }
     /// Fills an empty one. The next one with the same name may get a copy of it.
     fn prepare(&mut self, _name: &'static str, fill: &dyn Fn(&mut Self)) {
         fill(self);
