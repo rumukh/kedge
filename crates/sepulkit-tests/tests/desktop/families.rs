@@ -103,10 +103,11 @@ fn session(row: usize) -> (&'static str, usize) {
     ("session", row)
 }
 
-/// What's in the list, from top to bottom. The first row has the name of the project.
+/// What's in the list, from top to bottom, without what isn't painted yet. The first row has the name of the project.
 fn names(app: &mut Driver) -> Vec<String> {
     let rows = 1..app.list().read_with(app.context(), |list, _| list.count());
-    rows.map(|row| app.label(("name", row))).collect()
+    let rows: Vec<_> = rows.filter(|row| app.is_there(("name", *row))).collect();
+    rows.iter().map(|row| app.label(("name", *row))).collect()
 }
 
 async fn until_names(app: &mut Driver, names: &[&str]) {
