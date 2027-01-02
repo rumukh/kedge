@@ -23,6 +23,8 @@ mod boards;
 #[allow(dead_code)]
 #[path = "all/changes.rs"]
 mod changes;
+#[path = "desktop/chats.rs"]
+mod chats;
 #[allow(dead_code)]
 #[path = "../../sepulkit-import/tests/import/copilot.rs"]
 mod copilot;
@@ -112,6 +114,7 @@ fn main() {
         return match part.split_once('/').map(|(group, _)| group) {
             Some("allow") => allow::play(&part),
             Some("automations") => automations::play(&part),
+            Some("chats") => chats::play(&part),
             Some("devices") => devices::play(&part),
             Some("families") => families::play(&part),
             Some("recordings") => recordings::play(&part),
@@ -129,6 +132,7 @@ fn main() {
         automations::ALL,
         automations::allowed::ALL,
         automations::gone::ALL,
+        chats::ALL,
         families::ALL,
         runs::ALL,
         recordings::ALL,

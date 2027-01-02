@@ -19,7 +19,7 @@ pub enum Note {
     NoModel(String),
     /// This folder doesn't exist any more.
     NoFolder(Folder),
-    /// It's from another program, and the user has never said whether the folder is trusted.
+    /// The user has never said whether this folder is trusted.
     Untrusted(Folder),
     /// The agent can't follow some of its instructions, or doesn't know some skills.
     Instructions(String),
@@ -65,6 +65,20 @@ impl Note {
             notes.push(Self::Instructions(problems.join(" ")));
         }
         notes
+    }
+
+    /// Adds the question about this folder, as long as the agent works there and nobody trusts it. The user has
+    /// chosen it, or has begun to go on there, but they haven't said anything about that yet.
+    pub fn ask_for_trust(notes: &mut Vec<Self>, folder: &Folder, host: &Host, session: &str) {
+        let entry = host.sessions.get(session);
+        let is_there = entry.is_some_and(|entry| entry.folder.as_ref() == Some(folder));
+        let trusted = host
+            .session(session)
+            .map(|state| host::extra(state).trusted);
+        let note = Self::Untrusted(folder.clone());
+        if is_there && trusted == Some(Some(false)) && !notes.contains(&note) {
+            notes.push(note);
+        }
     }
 
     /// Why nothing can be sent before something is done about it.

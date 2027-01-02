@@ -90,7 +90,10 @@ pub fn on_the_way(
     // The system prompt has looked at these. If the project isn't the user's, it says nothing about them.
     let is_own = |folder: &Path| project.folders.iter().any(|it| it.path == folder);
     let is_in_prompt = |folder: &Path| project.is_users && is_own(folder);
-    let is_elsewhere = |folder: &&Path| !is_in_prompt(folder) && is_trusted(folder);
+    // In the folder of a chat, there's only what its agent has put there.
+    let is_of_chat = |folder: &Path| situation.is_chat && folder == situation.folder;
+    let is_elsewhere =
+        |folder: &&Path| !is_in_prompt(folder) && !is_of_chat(folder) && is_trusted(folder);
     // Each folder comes before those in it.
     let folders: BTreeSet<&Path> = places
         .iter()

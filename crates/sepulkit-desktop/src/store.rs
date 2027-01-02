@@ -27,7 +27,7 @@ use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 use crate::{
-    folder::Folder,
+    folder::{Folder, Workplace},
     host::Skill,
     image_file,
     key::{HostId, SessionKey},
@@ -233,11 +233,35 @@ pub struct Saved {
 #[serde(default)]
 pub struct Start {
     pub folder: Option<Folder>,
+    /// They don't want any folder.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_chat: bool,
     /// The user doesn't want to trust the folder.
     pub has_declined: bool,
     /// The user trusts it, but the host didn't know that yet.
     pub has_trusted: bool,
     pub model: Option<ModelSelection>,
+}
+
+impl Start {
+    pub fn at(place: Workplace) -> Self {
+        Self {
+            is_chat: place == Workplace::Chat,
+            folder: match place {
+                Workplace::Folder(folder) => Some(folder),
+                Workplace::Chat => None,
+            },
+            ..Self::default()
+        }
+    }
+
+    /// `None` if they haven't chosen anything yet.
+    pub fn place(&self) -> Option<Workplace> {
+        match self.is_chat {
+            true => Some(Workplace::Chat),
+            false => self.folder.clone().map(Workplace::Folder),
+        }
+    }
 }
 
 impl Saved {

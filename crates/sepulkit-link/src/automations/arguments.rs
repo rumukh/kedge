@@ -49,6 +49,8 @@ pub struct Details {
     pub here: bool,
     pub session: Option<String>,
     pub folder: Option<String>,
+    /// Each run is a chat without a project.
+    pub chat: bool,
     /// Only new sessions can have one.
     pub model: Option<String>,
     pub zone: Option<String>,
@@ -96,6 +98,10 @@ impl Arguments {
                 }
                 "--here" if given.is_none() => {
                     details.here = true;
+                    continue;
+                }
+                "--chat" if given.is_none() => {
+                    details.chat = true;
                     continue;
                 }
                 "--on" => &mut on,
@@ -161,7 +167,8 @@ impl Details {
     /// something that it waits for, or that it wants to do later. In a new session, nobody would know
     /// what that's about, and small models forget to say `--here`.
     pub fn is_here(&self, new: &AutomationDefinition) -> bool {
-        let is_elsewhere = self.session.is_some() || self.folder.is_some() || self.model.is_some();
+        let has_place = self.session.is_some() || self.folder.is_some() || self.chat;
+        let is_elsewhere = has_place || self.model.is_some();
         self.here || !is_elsewhere && !repeats(new)
     }
 

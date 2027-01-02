@@ -78,6 +78,8 @@ fun SessionMenu(
     leave: () -> Unit,
     /** Begins to select several, with this one. */
     select: (() -> Unit)? = null,
+    /** Leads to where the user chooses another folder for it. */
+    move: (() -> Unit)? = null,
     close: () -> Unit,
 ) {
     val gate = LocalGate.current
@@ -90,11 +92,11 @@ fun SessionMenu(
             phone.ask(fate, listOf(chosen.key))
         }
     }
-    val begin = select?.let { { close(); it() } }
+    val first = { then: (() -> Unit)? -> then?.let { { close(); it() } } }
     when (step) {
         Step.Menu ->
             ModalBottomSheet(close, containerColor = look.background) {
-                SessionActions(chosen, { step = Step.Rename }, ask, begin) {
+                SessionActions(chosen, { step = Step.Rename }, ask, first(select), first(move)) {
                     close()
                     phone.order(it)
                     if (it is Order.Archive && it.isArchived) {
@@ -197,13 +199,14 @@ private fun Name(chosen: Chosen) {
     Text(chosen.title, place, style = style, maxLines = 2, overflow = TextOverflow.Ellipsis)
 }
 
-/** [select] begins to select several. That's only possible in the list. */
+/** [select] begins to select several, which is only possible in the list. [move] is only in the conversation. */
 @Composable
 fun SessionActions(
     chosen: Chosen,
     rename: () -> Unit,
     ask: (Fate) -> Unit,
     select: (() -> Unit)?,
+    move: (() -> Unit)?,
     order: (Order) -> Unit,
 ) {
     Column(Modifier.navigationBarsPadding().padding(bottom = 8.dp)) {
@@ -228,6 +231,7 @@ fun SessionActions(
                 Action(Icon.Archive, archive) { order(Order.Archive(chosen.key, !chosen.isArchived)) }
             }
             if (select != null) Action(Icon.Check, "Select", act = select)
+            if (move != null) Action(Icon.Folder, "Work in another folder", act = move)
         }
         Action(Icon.Delete, "Delete…", look.danger) { ask(Fate.Delete) }
     }

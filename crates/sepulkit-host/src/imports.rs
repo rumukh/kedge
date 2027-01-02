@@ -346,7 +346,7 @@ impl Imports {
             let own = own.get(&id);
             let summary = match own {
                 Some(summary) => summary.clone(),
-                None => summary::found(&found, state.failed.get(&id).cloned()),
+                None => summary::found(&host.chats, &found, state.failed.get(&id).cloned()),
             };
             let new = Known {
                 found,
@@ -448,7 +448,7 @@ impl Imports {
         if let Some(known) = state.known.get_mut(&session)
             && !is_in_store
         {
-            let summary = summary::found(&known.found, Some(problem));
+            let summary = summary::found(&host.chats, &known.found, Some(problem));
             tell_changes(host, &known.summary, &summary);
             known.summary = summary;
         }

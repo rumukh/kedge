@@ -20,6 +20,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performMouseInput
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -478,6 +480,63 @@ class ConversationTest {
         compose.waitForIdle()
         assertEquals(1, orders.count { it is Order.WorkIn })
         assertEquals(listOf(new.session), begun)
+    }
+
+    /** Whoever only wants to ask something taps once in the list. The computer that's there gets it. */
+    @Test
+    fun `a chat begins without a folder`() {
+        val orders = mutableListOf<Order>()
+        val phone = phone(orders = orders)
+        val begun = mutableListOf<Pair<SessionKey, String>>()
+        val open = { session: SessionKey, folder: String -> begun += session to folder }
+        compose.setContent { Theme { SessionsScreen(phone, {}, {}, {}, {}, {}, begun = open) } }
+        repeat(2) { compose.onNodeWithContentDescription("New chat").performClick() }
+        val order = orders.filterIsInstance<Order.WorkIn>().single()
+        assertEquals("" to null, order.folder to order.session)
+        val new = SessionKey(order.host, "ahp-session:/new")
+        compose.runOnIdle { phone.take(Show.Begun(new, "")) }
+        compose.waitForIdle()
+        assertEquals(listOf(new to ""), begun)
+
+        // An older one can't do that.
+        val older = phone.hosts!!.map { it.copy(hasChats = false) }
+        compose.runOnIdle { phone.take(Show.Hosts(older)) }
+        compose.onNodeWithContentDescription("New chat").assertDoesNotExist()
+        compose.onNodeWithContentDescription("New session").assertExists()
+    }
+
+    /** It's the first choice, and a search for a folder hides it. */
+    @Test
+    fun `who is asked for a folder can do without one`() {
+        val orders = mutableListOf<Order>()
+        val phone = phone(orders = orders)
+        compose.setContent { Theme { FolderScreen(phone, null, {}) { _, _ -> } } }
+        compose.runOnIdle { phone.take(recentFolders) }
+        val chat = compose.onNodeWithText("No folder")
+        compose.onNodeWithText("Find a folder").performTextInput("web")
+        chat.assertDoesNotExist()
+        compose.onNodeWithText("web").performTextReplacement("chat")
+        compose.onNodeWithText("website").assertDoesNotExist()
+        chat.performClick()
+        assertEquals("", orders.filterIsInstance<Order.WorkIn>().single().folder)
+    }
+
+    /** One that works without a project already only needs that if its own folder is gone. */
+    @Test
+    fun `a chat without its folder can go on in a new one`() {
+        val session = SessionKey("server", "ahp-session:/chat")
+        val orders = mutableListOf<Order>()
+        val phone = phone(orders = orders)
+        phone.take(Show.Talk(session, About(isChat = true)))
+        compose.setContent { Theme { FolderScreen(phone, session, {}) { _, _ -> } } }
+        compose.runOnIdle { phone.take(recentFolders) }
+        val chat = compose.onNodeWithText("No folder")
+        compose.onNodeWithText("website").assertExists()
+        chat.assertDoesNotExist()
+        compose.runOnIdle { phone.take(Show.Talk(session, About(isChat = true, lacksFolder = true))) }
+        chat.performClick()
+        val order = orders.filterIsInstance<Order.WorkIn>().single()
+        assertEquals("" to session, order.folder to order.session)
     }
 
     /** One screen comes, and the other one fades out for a moment. It's the last to say something. */

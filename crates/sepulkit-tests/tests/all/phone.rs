@@ -2873,6 +2873,81 @@ async fn a_session_can_start_on_the_phone() {
     assert_eq!(app.screen.problems, [""; 0]);
 }
 
+/// Somebody only wants to ask something. Later, it becomes work on a project.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_on_the_phone_needs_no_folder() {
+    let (server, line) = server().await;
+    let mut app = App::paired(&server, &line, Rights::Full).await;
+    let host = app.until("a computer with chats", |screen| {
+        let host = screen.hosts.first().filter(|host| host.has_chats)?;
+        Some(host.id.clone())
+    });
+    app.order(Order::WorkIn {
+        host: host.clone(),
+        folder: String::new(),
+        session: None,
+    });
+    let (session, folder) = app.until("a new chat", |screen| screen.begun.clone());
+    assert_eq!(folder, "");
+    let talk = Talk::named(session.session.rsplit('/').next().unwrap());
+    app.order(Order::Open {
+        session: session.clone(),
+        folder: Some(folder),
+        chat: None,
+    });
+    app.until("what it means", |screen| {
+        let about = &screen.talks.get(&talk.session)?.about;
+        let [note] = &about.notes[..] else {
+            return None;
+        };
+        (about.title == "New chat" && !note.is_obstacle).then_some(())
+    });
+    // Nobody has trusted anything, and it still doesn't ask.
+    let write = call("write", json!({ "path": "a.txt", "content": "x" }));
+    let steps = [write, say("It's done.")];
+    app.send(&talk, &prompt("Ask", &steps), When::Now);
+    app.until("the end of its answer", |screen| {
+        let mut rows = screen.talks[&talk.session].rows.iter();
+        rows.find(|row| matches!(row.content, Content::Footer { .. }))
+            .map(drop)
+    });
+    let row = app.until("it in the list", |screen| {
+        let first = screen.list.sessions.first()?;
+        (first.title == "Ask").then(|| first.clone())
+    });
+    assert_eq!(row.project.as_deref(), Some("Chat"));
+
+    app.order(Order::Ask {
+        fate: Fate::Delete,
+        sessions: vec![session.clone()],
+    });
+    let before = app.until("the question", |screen| screen.before.clone());
+    let goes = "What's in its folder goes with it: a.txt.";
+    assert!(before.text.contains(goes), "{}", before.text);
+
+    app.order(Order::WorkIn {
+        host,
+        folder: server.project().to_string_lossy().into_owned(),
+        session: Some(session.clone()),
+    });
+    // Nobody has said anything about that folder.
+    app.until("the question whether it's trusted", |screen| {
+        let about = &screen.talks[&talk.session].about;
+        let is_there = about.project.as_deref() == Some("project");
+        let asks = about.notes.iter().any(|note| note.way == Way::Trust);
+        (is_there && asks).then_some(())
+    });
+    app.order(Order::Trust {
+        session,
+        is_trusted: true,
+    });
+    app.until("trust", |screen| {
+        let about = &screen.talks[&talk.session].about;
+        (about.is_trusted == Some(true) && about.notes.is_empty()).then_some(())
+    });
+    assert_eq!(app.screen.problems, [""; 0]);
+}
+
 /// Somebody has an idea in the underground. Android ends the app twice before they're outside again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_session_without_a_connection_starts_once() {
@@ -2927,7 +3002,10 @@ async fn a_new_session_without_a_connection_starts_once() {
     app.wait_until_saved(|text| text.contains("An idea"));
 
     app.restart();
-    app.until("the device", |screen| screen.hosts.first().map(drop));
+    app.until("the device", |screen| {
+        // Whoever only wants to ask something can do that, too.
+        screen.hosts.first().filter(|it| it.has_chats).map(drop)
+    });
     app.order(open.clone());
     app.until("the draft", |screen| {
         (screen.talks.get(&talk.session)?.draft == "An idea").then_some(())

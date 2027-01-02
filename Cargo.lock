@@ -7188,6 +7188,7 @@ version = "0.9.1"
 dependencies = [
  "bytes",
  "rusqlite",
+ "rustix",
  "sepulkit-core",
  "serde",
  "serde_json",

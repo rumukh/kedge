@@ -26,7 +26,7 @@ use sepulkit_link::{
 };
 
 use crate::{
-    folder::{Folder, Paths},
+    folder::{Folder, Paths, Workplace},
     key::{HostId, SessionKey},
     mentions::Place,
     words::Period,
@@ -73,6 +73,8 @@ pub struct Entry {
     pub result: Option<RunResult>,
     /// Where the agent works.
     pub folder: Option<Folder>,
+    /// The one that the host has made for it, if it's a chat or was one.
+    pub chat_folder: Option<Uri>,
     pub project: Project,
     /// What the agent is doing, if the host says so.
     pub activity: Option<String>,
@@ -209,6 +211,7 @@ impl Entry {
             only_run: false,
             result: None,
             folder: None,
+            chat_folder: None,
             project: Project::default(),
             activity: summary.activity,
             created: time(&summary.created_at),
@@ -253,6 +256,10 @@ impl Entry {
 
     fn set_extra(&mut self, meta: Option<&JsonObject>) {
         let extra: SessionExtra = extension::from_meta(meta).unwrap_or_default();
+        if extra.is_chat {
+            self.project = Project::default();
+        }
+        self.chat_folder = extra.chat_folder.clone();
         self.will_go_on = extra.will_go_on();
         self.for_agents = extra.for_agents;
         self.starter = extra.started_by;
@@ -290,7 +297,8 @@ impl Entry {
 
     fn collect_words(&mut self, place: Option<&str>) {
         let folder = self.folder.as_ref().map(Folder::as_str);
-        let (title, project) = (&self.title, &self.project.name);
+        let (title, project) = (&self.title, self.project.name.as_str());
+        let project = if self.is_chat() { CHATS } else { project };
         let (folder, place) = (folder.unwrap_or_default(), place.unwrap_or_default());
         self.words = format!("{title}\n{project}\n{folder}\n{place}").to_lowercase();
     }
@@ -299,6 +307,19 @@ impl Entry {
     fn moment_after(&self, before: State) -> Option<Moment> {
         let moment = Moment::of(before, self.state);
         moment.filter(|moment| *moment != Moment::Done || !self.for_agents)
+    }
+
+    /// Whether it belongs to no project.
+    pub fn is_chat(&self) -> bool {
+        self.project.key.is_empty()
+    }
+
+    /// The name of its project, or what it is instead.
+    pub fn about(&self) -> &str {
+        match self.is_chat() {
+            true => CHAT,
+            false => &self.project.name,
+        }
     }
 
     /// Whether an agent is at work in it, also one that waits for an answer.
@@ -527,9 +548,10 @@ impl Sessions {
     }
 
     /// Folders for a new session, the latest first. Copilot gives each of its sessions a copy of
-    /// the project or an empty folder. So for those, it's the project itself.
+    /// the project or an empty folder. So for those, it's the project itself. The folder of a chat is only for that.
     pub fn folders(&self) -> Vec<Folder> {
-        let mut entries: Vec<&Entry> = self.all.values().collect();
+        let entries = self.all.values();
+        let mut entries: Vec<&Entry> = entries.filter(|it| !it.is_chat()).collect();
         entries.sort_by_key(|entry| Reverse(entry.started));
         let mut seen = HashSet::new();
         let folders = entries.into_iter().filter_map(|entry| match &entry.import {
@@ -611,8 +633,8 @@ pub enum Row {
         /// How many sessions it has, also those that aren't shown.
         count: usize,
         is_open: bool,
-        /// For a project: where a new session would work.
-        folder: Option<(HostId, Folder)>,
+        /// Where a new session would work, if all of them work there.
+        place: Option<(HostId, Workplace)>,
         /// The host of all these sessions, if they have the same one.
         host: Option<HostId>,
     },
@@ -758,6 +780,8 @@ impl Row {
 
 /// The group of sessions that don't belong to a project.
 const CHATS: &str = "Chats";
+/// A single one of them.
+pub const CHAT: &str = "Chat";
 
 /// A project shows so many sessions at first, so that others can be seen, too.
 const FEW: usize = 6;
@@ -798,16 +822,19 @@ pub fn arrange<'a>(entries: impl Iterator<Item = &'a Entry>, wish: &Wish, now: &
         let key = line.part.clone();
         let group = *places.entry(key.clone()).or_insert_with(|| {
             let host = (wish.by == By::Project).then(|| entry.key.host.clone());
-            let name = match (&host, entry.project.key.is_empty()) {
+            let name = match (&host, entry.is_chat()) {
                 (None, _) => key.clone(),
                 (Some(_), true) => CHATS.to_owned(),
                 (Some(_), false) => entry.project.name.clone(),
             };
-            let folder = host.clone().zip(entry.project.folder.clone());
+            let place = match entry.is_chat() {
+                true => Some(Workplace::Chat),
+                false => entry.project.folder.clone().map(Workplace::Folder),
+            };
             groups.push(Group {
                 key,
                 name,
-                folder,
+                place: host.clone().zip(place),
                 host,
                 lines: Vec::new(),
             });
@@ -823,7 +850,7 @@ pub fn arrange<'a>(entries: impl Iterator<Item = &'a Entry>, wish: &Wish, now: &
             name: group.name,
             count: group.lines.iter().map(|line| line.members().count()).sum(),
             is_open,
-            folder: group.folder,
+            place: group.place,
             host: group.host,
         });
         let is_full = wish.by == By::Time || wish.full.contains(&group.key);
@@ -853,7 +880,7 @@ fn latest_first(a: (Timestamp, &SessionKey), b: (Timestamp, &SessionKey)) -> Ord
 struct Group<'a> {
     key: String,
     name: String,
-    folder: Option<(HostId, Folder)>,
+    place: Option<(HostId, Workplace)>,
     host: Option<HostId>,
     lines: Vec<Line<'a>>,
 }

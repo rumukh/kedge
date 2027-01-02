@@ -393,12 +393,37 @@ impl Open {
 
     // The folder.
 
-    pub fn move_to(&mut self, folder: &Path) -> Result<Accepted, Trouble> {
+    /// Without a folder, it's a chat from then on.
+    pub fn move_to(&mut self, folder: Option<&Path>) -> Result<Accepted, Trouble> {
+        let Some(folder) = folder else {
+            return self.become_chat();
+        };
         let folder = files::real_path(folder)
             .ok()
             .filter(|folder| folder.is_dir())
             .ok_or_else(|| Fault::invalid(format!("There's no folder {}.", folder.display())))?;
         self.enter(folder)
+    }
+
+    fn become_chat(&mut self) -> Result<Accepted, Trouble> {
+        if self.is_chat() {
+            self.update_instructions();
+            if !self.is_folder_missing {
+                return Ok(Accepted::Already);
+            }
+        }
+        // It may have been one before.
+        let mut before = self.host.chats.of(self.agent.info()).into_iter();
+        if let Some(folder) = before.find(|folder| folder.is_dir()) {
+            return self.enter(folder);
+        }
+        let new = self.host.new_chat_folder()?;
+        let entered = self.enter(new.path().to_owned());
+        // If it can't be saved now, that comes later.
+        if !matches!(entered, Err(Trouble::Refused(_))) {
+            new.keep();
+        }
+        entered
     }
 
     // Questions.

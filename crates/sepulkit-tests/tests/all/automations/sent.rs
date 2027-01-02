@@ -26,7 +26,7 @@ async fn an_automation_of_an_agent_does_not_vouch_for_its_folder() {
     for (id, folder) in [("there", &clone), ("here", &rig.project())] {
         let look = prompt("Look", &[say("It's fine.")]);
         let mut definition = define(&rig, id, "every hour", &look);
-        set_folder(&mut definition, files::uri(folder));
+        set_folder(&mut definition, Some(files::uri(folder)));
         let new = AutomationCreateRequestedAction {
             resource: format!("{AUTOMATION}{id}"),
             definition,
@@ -51,7 +51,7 @@ async fn an_automation_of_an_agent_does_not_vouch_for_its_folder() {
         let mut new = old.clone();
         new.title = "Another name".into();
         if let Some(folder) = folder {
-            set_folder(&mut new, files::uri(&folder));
+            set_folder(&mut new, Some(files::uri(&folder)));
         }
         let changes = automations::difference(&old, new);
         update(&client, "there", changes).await.unwrap();

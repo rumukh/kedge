@@ -260,7 +260,7 @@ impl Frame {
         let title = self.pane().filter(|_| input.is_none()).map(|pane| {
             let pane = pane.read(cx);
             let project = self.hosts.read(cx).entry(&pane.key);
-            let project = project.map(|entry| entry.project.name.clone());
+            let project = project.map(|entry| entry.about().to_owned());
             div()
                 .min_w_0()
                 .flex()
@@ -479,6 +479,7 @@ fn session_menu(menu: PopupMenu, is_here: bool, can_change: bool) -> PopupMenu {
         true => menu.menu("Open the folder", Box::new(commands::OpenFolder)),
         false => menu,
     };
+    let menu = menu.menu("Work in another folder…", Box::new(commands::MoveSession));
     copy(menu)
         .separator()
         .menu("Delete…", Box::new(commands::Delete))

@@ -68,7 +68,12 @@ impl Work {
         let mut words = words.into_iter();
         let whom = match (words.next(), words.next()) {
             // Without a prompt, it's only a new session.
-            (Some("new"), Some(_)) => Whom::New(id),
+            (Some("new" | "chat"), Some(_)) => Whom::New(id),
+            // Or a conversation that begins in a new one.
+            (Some("chat"), None) => match in_talk("", input)? {
+                "" => Whom::New(id),
+                elsewhere => Whom::Of(elsewhere.into()),
+            },
             // Without one, `sepulkit` refuses it. But this may stand for several words.
             (Some("prompt"), Some(session)) if session.contains(UNKNOWN) || words.len() > 0 => {
                 Whom::Of(session.into())
@@ -135,6 +140,8 @@ mod tests {
             ("prompt|--on|server|abc|Go", Some("server: abc")),
             ("--on=server|new|Go", Some("server: +")),
             ("new|Go", Some("+")),
+            ("chat|Go", Some("+")),
+            ("--on|server|chat|--id|abc|-", Some("server: +abc")),
             ("new|-f|../x|--no-wait|--id=abc|Go", Some("+abc")),
             ("prompt|--attach|a=b.ogg|abc|--attach=c|Go", Some("abc")),
             ("--allow-all|new|-", Some("+")),
@@ -151,6 +158,7 @@ mod tests {
             ("new|--id|\0|Go", Some("+\0")),
             // Nobody gets anything from these.
             ("new", None),
+            ("chat", None),
             ("new|--id|abc|-f|x", None),
             ("prompt|abc", None),
             ("prompt", None),
@@ -181,6 +189,9 @@ mod tests {
             ),
             ("open|abc", &["\0"], Some("abc")),
             ("open|abc", &["/open other\nGo"], Some("\0")),
+            ("chat|--id|abc", &["Go"], Some("+abc")),
+            ("chat", &["/open other\nGo"], Some("\0")),
+            ("chat", &["/quit"], None),
             ("open|abc", &[r"/wait\nGo"], Some("abc")),
             ("", &["Go"], Some("last")),
             ("--json|--yolo", &["Go"], Some("last")),

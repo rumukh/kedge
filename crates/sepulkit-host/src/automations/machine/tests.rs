@@ -2350,6 +2350,7 @@ fn what_only_comes_once_does_not_get_lost_with_its_session() {
         let lost = Lost {
             folder: Some("/work".into()),
             sent_from: Some(sent_from),
+            ..Lost::default()
         };
         world.is_deleted = true;
         world.never_looks = Some(DELETED.into());

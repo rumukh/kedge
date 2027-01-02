@@ -250,6 +250,9 @@ pub struct Automation {
 /// The session where it went on isn't there any more.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lost {
+    /// It was a chat, so it had no folder but its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_chat: bool,
     /// Where its agent has worked. `None` if nobody knows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,

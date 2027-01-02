@@ -265,6 +265,7 @@ fn entry(it: &Automation, all: &[Automation], now: Timestamp) -> AutomationEntry
             allows_all: said.map(|said| said.on),
             only_session: it.only_session().map(names::session_uri),
             lost_session: it.lost.as_ref().map(|lost| LostSession {
+                is_chat: lost.is_chat,
                 folder: lost.folder.as_deref().map(files::uri),
             }),
         }),

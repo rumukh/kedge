@@ -18,7 +18,9 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AutomationCall, KnownAutomations, WorkCall, blocking,
+    AutomationCall, KnownAutomations, WorkCall,
+    automations::STARTS_AGENTS,
+    blocking,
     files::{self, explain},
     irreversible::{Found, Language, Situation, Start, in_time, read_settings, why_ask},
     paths,
@@ -289,10 +291,17 @@ impl Access {
         }
         let (access, folder, command) = (self.clone(), program.folder.clone(), command.join(" "));
         // It's only about the words, and bash has the simplest way to write them.
-        in_time(move || access.check(Language::Bash, &command, &folder)).unwrap_or_else(Some)
+        in_time(move || access.check(Language::Bash, &command, &folder, false)).unwrap_or_else(Some)
     }
 
-    fn check(&self, language: Language, command: &str, folder: &Path) -> Option<String> {
+    /// `is_look` stands for a command that the host runs again and again.
+    fn check(
+        &self,
+        language: Language,
+        command: &str,
+        folder: &Path,
+        is_look: bool,
+    ) -> Option<String> {
         let project = paths::real(folder).unwrap_or_else(|_| folder.into());
         let variable = |name: &str| self.variables.get(name)?.to_str().map(Into::into);
         why_ask(
@@ -319,16 +328,17 @@ impl Access {
                     };
                     // The host runs that one in the shell.
                     self.automations.why_ask(&call, |command, folder| {
-                        self.check(LANGUAGE, command, folder)
+                        self.check(LANGUAGE, command, folder, true)
                     })
                 },
-                work: &|is_remote, arguments, input| {
-                    self.automations.why_ask_for_work(&WorkCall {
+                work: &|is_remote, arguments, input| match is_look {
+                    true => Some(STARTS_AGENTS.into()),
+                    false => self.automations.why_ask_for_work(&WorkCall {
                         session: None,
                         is_remote,
                         arguments,
                         input,
-                    })
+                    }),
                 },
             },
         )

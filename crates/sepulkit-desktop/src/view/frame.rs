@@ -19,7 +19,7 @@ use super::{
     automations::AutomationsPage,
     commands,
     devices::DevicesPage,
-    files::{is_choosing, show_in_folder},
+    files::{is_choosing, open_folder},
     first_run::FirstRun,
     hosts::{Changed, Hosts, Show},
     icon::Icon,
@@ -34,11 +34,11 @@ use super::{
 };
 use crate::{
     change::{self, Notable},
-    folder::Folder,
+    folder::Workplace,
     host::{self, News},
     key::{HostId, SessionKey},
     link::Link,
-    sessions::Moment,
+    sessions::{CHAT, Moment},
     settings::Settings,
     several::{self, Fate},
     store::{self, Late, Loaded, Saved, State, Store},
@@ -121,6 +121,8 @@ pub struct Frame {
     picker: Option<picker::Picker>,
     viewer: Option<viewer::Open>,
     renaming: Option<session::Renaming>,
+    /// It's finding out what the user has to know before something is deleted.
+    asking: Option<Task<()>>,
     /// Why nothing gets to the disk.
     not_saved: Option<String>,
     /// It's taking the place of another window, and nobody sees it yet.
@@ -220,6 +222,7 @@ impl Frame {
             picker: None,
             viewer: None,
             renaming: None,
+            asking: None,
             not_saved: None,
             is_coming: false,
             is_leaving: false,
@@ -418,7 +421,7 @@ impl Frame {
                 let mention = mention.clone();
                 self.with_pane(cx, |pane, cx| pane.go_to_mention(mention, window, cx));
             }
-            Wanted::Start(host, folder) => self.start(host, folder.clone(), window, cx),
+            Wanted::Start(host, place) => self.start(host, place.clone(), window, cx),
             Wanted::Leave => self.focus_pane(window, cx),
             Wanted::Look => self.save_soon(cx),
             Wanted::Rename(key) => {
@@ -553,19 +556,28 @@ impl Frame {
     pub fn start(
         &mut self,
         host: &HostId,
-        folder: Option<Folder>,
+        place: Option<Workplace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.start_quietly(host, folder, window, cx);
+        self.start_quietly(host, place, window, cx);
         self.focus_pane(window, cx);
+    }
+
+    /// The same without a folder. If the user is asked for one at the moment, this is the answer.
+    fn start_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.pane().cloned();
+        let is_one = pane.is_some_and(|pane| pane.update(cx, |pane, cx| pane.become_chat(cx)));
+        if !is_one {
+            self.start(&HostId::here(), Some(Workplace::Chat), window, cx);
+        }
     }
 
     /// The same, but the keys go on to where they went before.
     fn start_quietly(
         &mut self,
         host: &HostId,
-        folder: Option<Folder>,
+        place: Option<Workplace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -575,7 +587,7 @@ impl Frame {
         });
         let key = SessionKey::fresh(host);
         let hosts = self.hosts.clone();
-        let pane = cx.new(|cx| Pane::start(hosts, key, folder, window, cx));
+        let pane = cx.new(|cx| Pane::start(hosts, key, place, window, cx));
         self.follow(&pane, window, cx);
         self.tell_known_skills(&pane, cx);
         self.show(pane, window, cx);
@@ -639,7 +651,7 @@ impl Frame {
         let place = self.state.place_in(&key, &chat);
         let pane = cx.new(|cx| {
             let mut pane = match start {
-                Some(start) => Pane::start(hosts, key, start.folder, window, cx),
+                Some(start) => Pane::start(hosts, key, start.place(), window, cx),
                 None => Pane::open(hosts, key, chat, window, cx),
             };
             pane.go_to(place, cx);
@@ -775,7 +787,10 @@ impl Frame {
         let unsent = self.panes.iter().filter_map(|pane| {
             let pane = pane.read(cx);
             let is_shown = pane.is_new() && !pane.is_blank(cx);
-            let project = || pane.folder(cx).map(|folder| folder.name().to_owned());
+            let project = || match pane.is_new_chat(cx) {
+                true => Some(CHAT.to_owned()),
+                false => pane.folder(cx).map(|folder| folder.name().to_owned()),
+            };
             is_shown.then(|| Unsent {
                 key: pane.key.clone(),
                 title: pane.title(cx).unwrap_or_default(),
@@ -1080,6 +1095,9 @@ impl Frame {
             .on_action(cx.listener(|this, _: &commands::NewSession, window, cx| {
                 this.start(&HostId::here(), None, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &commands::NewChat, window, cx| {
+                this.start_chat(window, cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &commands::NewSessionThere, window, cx| {
                     this.start_there(window, cx);
@@ -1195,6 +1213,9 @@ impl Frame {
                 }
             }))
             .on_action(cx.listener(|this, _: &commands::OpenFolder, _, cx| this.open_folder(cx)))
+            .on_action(cx.listener(|this, _: &commands::MoveSession, window, cx| {
+                this.move_session(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &commands::CopyId, _, cx| this.copy_id(cx)))
             .on_action(cx.listener(|this, _: &commands::OpenSettings, window, cx| {
                 if !window.has_active_dialog(cx) {
@@ -1314,6 +1335,12 @@ impl Frame {
         self.with_pane(cx, Pane::mark_unread);
     }
 
+    fn move_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_change_this(window, cx) {
+            self.with_pane(cx, |pane, cx| pane.choose_folder(window, cx));
+        }
+    }
+
     /// Only for one on this computer.
     fn open_folder(&self, cx: &mut Context<Self>) {
         let Some(pane) = self.pane().map(|pane| pane.read(cx)) else {
@@ -1321,7 +1348,7 @@ impl Frame {
         };
         let folder = pane.folder(cx);
         if let Some(path) = folder.as_ref().and_then(|it| it.here(&pane.key.host)) {
-            show_in_folder(path, cx);
+            open_folder(path, cx);
         }
     }
 

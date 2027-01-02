@@ -119,6 +119,7 @@ fun Main(
                                 pair = { from.to(Screen.Pair) },
                                 showSettings = showSettings,
                                 start = { from.to(Screen.Folder(null)) },
+                                begun = { session, folder -> from.to(Screen.Conversation(session, folder)) },
                             ) {
                                 val chooseHow = { from.to(Screen.Hear) }
                                 News(phone, wishes, background.pulse, chooseHow, showDevices, showSettings)

@@ -32,6 +32,7 @@ import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.Button
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -120,6 +121,8 @@ fun SessionsScreen(
     pair: () -> Unit,
     showSettings: () -> Unit,
     start: () -> Unit,
+    /** Gets a chat that's just been begun here. */
+    begun: (SessionKey, String) -> Unit = { _, _ -> },
     openMention: (Mention) -> Unit = { open(it.session) },
     search: TextFieldState = rememberTextFieldState(),
     news: @Composable () -> Unit = {},
@@ -161,6 +164,7 @@ fun SessionsScreen(
         snapshotFlow { Order.List(words(), most, isArchive, openRuns, open, hasMentions = true, fullParts()) }
             .collect(phone::order)
     }
+    val begin = beginning(phone, begun)
     // Each of them stays where it was.
     val (usual, archive) = rememberLazyListState() to rememberLazyListState()
     // Whoever goes through what was found needs the room.
@@ -194,7 +198,8 @@ fun SessionsScreen(
         val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         val isSearching = search.text.isNotBlank()
         Box(Modifier.fillMaxSize().imePadding()) {
-            val space = PaddingValues(bottom = bottom + 96.dp)
+            val forChats = forChats(phone)
+            val space = PaddingValues(bottom = bottom + (if (forChats == null) 96 else 152).dp)
             LazyColumn(Modifier.fillMaxSize(), if (isArchive) archive else usual, space) {
                 item("search") { SearchField(search, "Find a session or what was said") }
                 if (!isArchive) {
@@ -268,13 +273,24 @@ fun SessionsScreen(
             }
             if (!isArchive && !isSearching && !isSelecting && hosts.any { it.canChange }) {
                 OnFloor(Modifier.align(Alignment.BottomEnd).padding(bottom = bottom)) {
-                    FloatingActionButton(
-                        start,
+                    Column(
                         Modifier.padding(end = 16.dp, bottom = 16.dp),
-                        containerColor = look.accent,
-                        contentColor = look.onAccent,
+                        Arrangement.spacedBy(12.dp),
+                        Alignment.CenterHorizontally,
                     ) {
-                        Picture(Icon.Add, "New session", size = 26.dp, color = look.onAccent)
+                        // There's nothing to choose first, so it's only one tap.
+                        if (forChats != null) {
+                            SmallFloatingActionButton(
+                                { begin(Order.WorkIn(forChats.id, "", session = null)) },
+                                containerColor = look.surface,
+                                contentColor = look.accent,
+                            ) {
+                                Picture(Icon.Chats, "New chat", size = 22.dp, color = look.accent)
+                            }
+                        }
+                        FloatingActionButton(start, containerColor = look.accent, contentColor = look.onAccent) {
+                            Picture(Icon.Add, "New session", size = 26.dp, color = look.onAccent)
+                        }
                     }
                 }
             }
@@ -283,10 +299,10 @@ fun SessionsScreen(
     chosen?.let { session ->
         val it = chosen(session, hosts?.find { it.id == session.key.host }, isArchive)
         val close = { chosen = null }
-        val begin = { select(session.standsFor()) }
+        val several = { select(session.standsFor()) }
         when (val runs = session.runs) {
-            null -> SessionMenu(it, phone, leave = {}, begin, close)
-            else -> RunsMenu(it, runs, phone, { toggle(session) }, begin, close)
+            null -> SessionMenu(it, phone, leave = {}, several, close = close)
+            else -> RunsMenu(it, runs, phone, { toggle(session) }, several, close)
         }
     }
     BeforeDialog(phone, endSelecting)
