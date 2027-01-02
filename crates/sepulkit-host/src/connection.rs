@@ -50,9 +50,9 @@ use sepulkit_link::{
     devices::{self, ChangeDevice, RemoveDevice, Rights, StartPairing, StopPairing},
     extension::{
         self, AddFile, AllowAll, AskBuildServers, BuildServer, BuildServers, Dispatched, FindCalls,
-        FindFiles, FindPrompts, FindText, FoundFiles, FoundText, GiveWork, ImportSessions,
-        Introduction, MoveSession, NewSession, ReadBackground, ReadImage, Resume, StartSignIn,
-        StopBackground, StopHost, TrustFolder, UseModel, Welcome, ZoneChanged,
+        FindFiles, FindPrompts, FindText, FoundFiles, FoundText, GiveWork, GoesAlong,
+        ImportSessions, Introduction, MoveSession, NewSession, ReadBackground, ReadImage, Resume,
+        StartSignIn, StopBackground, StopHost, TrustFolder, UseModel, Welcome, ZoneChanged,
     },
     files::STYLE,
     frugal::Frugal,
@@ -933,10 +933,19 @@ impl Client {
             extension::MOVE_SESSION => {
                 let params: MoveSession = rpc::params(params)?;
                 let session = names::session_id(session_name(&params.channel)?);
-                let folder = folder(&params.folder)?;
+                let folder = params.folder.as_deref().map(folder).transpose()?;
                 if let Some(reply) = reply.take() {
                     self.give(session, Job::MoveTo(folder, reply));
                 }
+            }
+            extension::GOES_ALONG => {
+                let params: GoesAlong = rpc::params(params)?;
+                let sessions = params.sessions.iter();
+                let sessions = sessions.map(|uri| session_name(uri).map(names::session_id));
+                let sessions = sessions.collect::<Result<Vec<_>, _>>()?;
+                answer_later(&self.host, reply, move || {
+                    Ok(host.what_goes_along(&sessions))
+                });
             }
             extension::STOP_BACKGROUND => {
                 let params: StopBackground = rpc::params(params)?;

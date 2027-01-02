@@ -20,7 +20,7 @@ mod work;
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         mpsc::{self, Receiver, RecvTimeoutError},
@@ -124,8 +124,8 @@ pub enum Job {
         answer: Answer,
     },
     UseModel(ModelSelection, Reply),
-    /// From now on, the agent works in this folder.
-    MoveTo(PathBuf, Reply),
+    /// From now on, the agent works in this folder. See [`Open::move_to`].
+    MoveTo(Option<PathBuf>, Reply),
     /// See [`Open::allow_all`].
     AllowAll {
         on: Option<bool>,
@@ -371,7 +371,7 @@ impl Answer {
 /// A new session.
 struct Create {
     name: String,
-    /// `None` means the user's home folder.
+    /// `None` means that it's a chat.
     folder: Option<PathBuf>,
     client: Option<(SessionActiveClient, ConnectionId)>,
     /// Empty if the first prompt says what it's about.
@@ -723,7 +723,7 @@ impl Actor {
             }
             Job::MoveTo(folder, reply) => {
                 let done = match self.open() {
-                    Ok(open) => open.move_to(&folder),
+                    Ok(open) => open.move_to(folder.as_deref()),
                     Err(fault) => Err(fault.into()),
                 };
                 self.answer(Answer::Reply(reply), done);
@@ -1044,8 +1044,16 @@ impl Actor {
         if host.stop.is_cancelled() {
             return Err(Fault::internal("The host is about to end."));
         }
-        let folder = folder.or_else(std::env::home_dir);
-        let folder = folder.ok_or_else(|| Fault::invalid("The session needs a folder."))?;
+        // For the first list of models, that can take long.
+        let model = model.map_or_else(|| host.default_model(), Ok)?;
+        // Otherwise, the folder of a chat could go in this moment.
+        let _held = host.chats.hold();
+        let chat = match &folder {
+            None => Some(host.new_chat_folder()?),
+            Some(_) => None,
+        };
+        let of_chat = || chat.as_ref().map(|chat| chat.path().to_owned());
+        let folder = folder.or_else(of_chat).unwrap_or_default();
         let real = files::real_path(&folder).ok();
         let folder = match real.filter(|folder| folder.is_dir()) {
             Some(folder) => folder,
@@ -1059,16 +1067,15 @@ impl Actor {
             id: self.id,
             title,
             folder: folder.clone(),
-            model: model.map_or_else(|| host.default_model(), Ok)?,
+            model,
         };
         let created = host.store.create(new, host.setup(None), now());
         let sent_from = match &started_by {
             Some(agent) => host.sent_from(agent.session.as_deref(), &folder),
             None => sent_from,
         };
-        let marks = Marks {
+        let mut marks = Marks {
             name: Some(name).filter(|name| names::is_special(name)),
-            project: Some(summary::project_of(&folder)),
             // Until the run has something to say, there's nothing in here for the user.
             read: run.is_some(),
             chat_read: run.is_some(),
@@ -1081,11 +1088,15 @@ impl Actor {
             allow_all_in_run: like.in_run,
             ..Marks::default()
         };
+        host.chats.mark(&mut marks, &folder);
         if matches!(created, Err(StoreError::AlreadyExists)) {
             self.mark_again(marks)?;
             return Err(StoreError::AlreadyExists.into());
         }
         let mut agent = created?;
+        if let Some(chat) = chat {
+            chat.keep();
+        }
         agent.set_extra(Marks::KEY, Some(marks.to_json()))?;
         let mut open = Open::new(host.clone(), agent, self.reports.clone())?;
         open.look_at_allow_all();
@@ -1206,18 +1217,29 @@ impl Actor {
         let Ending::Delete { name, replies, .. } = ending else {
             return;
         };
-        let info = self.host.store.read(self.id).and_then(|it| it.info());
-        let lost = info.map(|info| Lost {
-            sent_from: Marks::of(&info).sent_from,
-            folder: Some(info.folder).filter(|folder| !folder.as_os_str().is_empty()),
-        });
+        let info = self.host.store.read(self.id).and_then(|it| it.info()).ok();
         self.host.ongoing.release_build_servers(self.id);
+        let host = self.host.clone();
+        let held = host.chats.hold();
+        let has_one = info.as_ref().is_some_and(|it| host.chats.of(it).is_some());
+        let chat_folder = match has_one {
+            true => host.chat_folders_to_delete(&[self.id]).pop(),
+            false => None,
+        };
         // They can have something open in there, also those of other sessions.
         #[cfg(windows)]
-        self.host
-            .ongoing
-            .free([&*self.host.store.scratch_path(self.id)]);
-        let deleted = self.delete_now();
+        {
+            let scratch = host.store.scratch_path(self.id);
+            let folders = [Some(&*scratch), chat_folder.as_deref()];
+            host.ongoing.free(folders.into_iter().flatten());
+        }
+        let deleted = self.delete_now(chat_folder.as_deref());
+        drop(held);
+        let lost = info.map(|info| Lost {
+            sent_from: Marks::of(&info).sent_from,
+            is_chat: Marks::of(&info).is_chat,
+            folder: Some(info.folder).filter(|folder| !folder.as_os_str().is_empty()),
+        });
         if let Some(coming) = self.coming.take() {
             for job in coming.end(deleted.is_ok()) {
                 self.do_now(job);
@@ -1232,8 +1254,17 @@ impl Actor {
         }
     }
 
-    fn delete_now(&self) -> Result<(), Fault> {
+    /// `folder` goes, too. Nobody else has it.
+    fn delete_now(&self, folder: Option<&Path>) -> Result<(), Fault> {
         let (store, imports) = (&self.host.store, &self.host.imports);
+        if let Some(folder) = folder {
+            store.delete_folder(folder).map_err(|error| {
+                let folder = folder.display();
+                let problem =
+                    format!("Can't delete {folder}, and it belongs to this session: {error}");
+                Fault::internal(problem)
+            })?;
+        }
         // This comes first. Otherwise the next import could bring the session back.
         let is_known = imports.leave_out(store, self.id);
         let is_known = is_known.map_err(|error| Fault::internal(error.to_string()))?;

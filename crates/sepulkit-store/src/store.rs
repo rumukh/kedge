@@ -253,6 +253,11 @@ impl Store {
         }
     }
 
+    /// Deletes a folder that only one session has, before that one goes.
+    pub fn delete_folder(&self, folder: &Path) -> Result<(), StoreError> {
+        remove_folder(folder)
+    }
+
     /// Whether the session has a file here. Somebody may be about to delete it.
     pub fn has(&self, id: SessionId) -> bool {
         self.path(id).exists()

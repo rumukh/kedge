@@ -1,0 +1,181 @@
+//! Sessions that aren't about a project.
+
+use std::{fs, path::PathBuf, process::Command};
+
+use sepulkit_link::{AGENT_MARK, SESSION_MARK, extension::SessionExtra, files};
+use sepulkit_tests::{
+    REAL_TOOLS,
+    script::{call, prompt, say},
+};
+use serde_json::{Value, json};
+
+use crate::{
+    cli::{Done, end, fine, json as json_of, new_session, sepulkit, start, talk},
+    rig::{Rig, Talk},
+};
+
+fn with_real_tools() -> Rig {
+    let rig = Rig::new();
+    rig.start_host_with(&[(REAL_TOOLS, "1")]);
+    rig
+}
+
+/// Starts a chat with this ID. Its agent writes a file, and that needs no yes.
+fn chat(rig: &Rig, id: &str) {
+    let write = call("write", json!({ "path": "poem.txt", "content": id }));
+    let said = prompt(id, &[write, say("Done.")]);
+    assert_eq!(fine(rig, &["chat", "--id", id, &said]), "Done.\n\n");
+}
+
+/// As if the agent of this session did it.
+fn agent(rig: &Rig, session: &str, arguments: &[&str]) -> Done {
+    let mut command: Command = rig.sepulkit(arguments);
+    end(start(
+        command.env(AGENT_MARK, "1").env(SESSION_MARK, session),
+    ))
+}
+
+/// What the list says about the session with this ID.
+fn listed(rig: &Rig, id: &str) -> Value {
+    let list = json_of(rig, &["list", "--archived"]);
+    let mut list = list.as_array().unwrap().iter();
+    let uri = Talk::named(id).session;
+    list.find(|it| it["resource"] == *uri).unwrap().clone()
+}
+
+fn folder(session: &Value) -> PathBuf {
+    files::path(session["workingDirectories"][0].as_str().unwrap()).unwrap()
+}
+
+fn extra(session: &Value) -> SessionExtra {
+    serde_json::from_value(session["_meta"]["sepulkit"].clone()).unwrap_or_default()
+}
+
+/// Each has a folder of its own, and that goes with it.
+#[test]
+fn a_chat_needs_no_folder_and_no_trust() {
+    let rig = with_real_tools();
+    chat(&rig, "one");
+    chat(&rig, "two");
+    let [one, two] = ["one", "two"].map(|id| listed(&rig, id));
+    for (chat, id) in [(&one, "one"), (&two, "two")] {
+        assert_eq!(chat.get("project"), None, "{chat}");
+        let written = fs::read_to_string(folder(chat).join("poem.txt"));
+        assert_eq!(written.unwrap(), id);
+        assert_eq!(extra(chat).chat_folder, Some(files::uri(&folder(chat))));
+    }
+    let chats = rig.place.folder.join("chats");
+    assert_eq!(folder(&one).parent(), Some(&*chats));
+    assert_ne!(folder(&one), folder(&two));
+    let list = fine(&rig, &["list"]);
+    assert_eq!(list.matches("(chat)\n").count(), 2, "{list}");
+
+    // The same command again is still the same chat.
+    let again = fine(&rig, &["chat", "--id", "one", "--json"]);
+    assert!(again.contains("\"one\""), "{again}");
+    assert_eq!(fs::read_dir(&chats).unwrap().count(), 2);
+    let refused = sepulkit(&rig, &["new", "--id", "one"]);
+    assert!(refused.err.contains("it works in"), "{refused:?}");
+
+    fine(&rig, &["delete", "one"]);
+    assert!(!folder(&one).exists() && folder(&two).exists());
+}
+
+/// It's the same for them, and the files stay as long as somebody needs them.
+#[test]
+fn the_folder_of_a_chat_goes_with_the_last_one_who_needs_it() {
+    let rig = with_real_tools();
+    chat(&rig, "first");
+    let place = folder(&listed(&rig, "first"));
+    let helper = [
+        "new",
+        "--id",
+        "helper",
+        "--folder",
+        place.to_str().unwrap(),
+        "Hi",
+    ];
+    let started = agent(&rig, "first", &helper);
+    assert_eq!(started.code, 0, "{started:?}");
+    let helper = listed(&rig, "helper");
+    assert_eq!(
+        (helper.get("project"), folder(&helper)),
+        (None, place.clone())
+    );
+    let daily = [
+        "automation",
+        "add",
+        "Daily",
+        "--when",
+        "every day at 9:00",
+        "--folder",
+        place.to_str().unwrap(),
+        "Hi",
+    ];
+    fine(&rig, &daily);
+    fine(&rig, &["delete", "first"]);
+    assert!(place.join("poem.txt").exists());
+    fine(&rig, &["delete", "helper"]);
+    assert!(
+        place.join("poem.txt").exists(),
+        "the automation still works there"
+    );
+    chat(&rig, "last");
+    let place = folder(&listed(&rig, "last"));
+    fine(&rig, &["delete", "last"]);
+    assert!(!place.exists());
+}
+
+#[test]
+fn a_chat_becomes_work_on_a_project_and_back() {
+    let rig = with_real_tools();
+    chat(&rig, "idea");
+    let before = folder(&listed(&rig, "idea"));
+    let project = rig.project();
+    fine(&rig, &["move", "idea", project.to_str().unwrap()]);
+    let moved = listed(&rig, "idea");
+    assert_eq!(moved["project"]["displayName"], "project", "{moved}");
+    assert_eq!(extra(&moved).chat_folder, Some(files::uri(&before)));
+    assert!(before.join("poem.txt").exists());
+    // There, it's as if it had begun there.
+    let write = call("write", json!({ "path": "a.txt", "content": "" }));
+    let asks = ["prompt", "idea", &prompt("Write", &[write, say("Done.")])];
+    assert_eq!(
+        sepulkit(&rig, &asks).code,
+        3,
+        "nobody has trusted this folder"
+    );
+    fine(&rig, &["stop", "idea"]);
+
+    let back = fine(&rig, &["move", "idea", "--chat"]);
+    assert_eq!(back, "It's a chat without a project now.\n");
+    let back = listed(&rig, "idea");
+    assert_eq!((back.get("project"), folder(&back)), (None, before.clone()));
+    fine(&rig, &["move", "idea", project.to_str().unwrap()]);
+    fine(&rig, &["delete", "idea"]);
+    assert!(!before.exists() && project.exists());
+
+    // For the folder of a project that's gone, a chat is another way out.
+    let own = new_session(&rig);
+    fine(&rig, &["move", &own, "--chat"]);
+    let own = folder(&listed(&rig, &own));
+    assert!(own.starts_with(rig.place.folder.join("chats")), "{own:?}");
+}
+
+/// Whoever opens one only to close it again doesn't find it in the list.
+#[test]
+fn an_empty_chat_goes_again() {
+    let rig = Rig::new();
+    let done = talk(&rig, &["chat"], &["/quit"]);
+    assert!(done.err.contains(" without a project"), "{done:?}");
+    assert_eq!(fine(&rig, &["list"]), "");
+    let done = talk(&rig, &["chat"], &["/chat", "Hello", "/quit"]);
+    assert_eq!(done.code, 0, "{done:?}");
+    assert_eq!(fine(&rig, &["list"]).lines().count(), 1);
+    assert_eq!(
+        fs::read_dir(rig.place.folder.join("chats"))
+            .unwrap()
+            .count(),
+        1
+    );
+}

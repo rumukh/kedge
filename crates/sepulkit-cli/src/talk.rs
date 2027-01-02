@@ -36,7 +36,7 @@ use uuid::Uuid;
 
 use crate::{
     allow_all,
-    args::{Allow, PanelAction},
+    args::{Allow, How, PanelAction},
     automations, calls, changes, choices, editor, extensions,
     families::{self, Chosen},
     images,
@@ -73,6 +73,7 @@ Write a prompt and press Enter. If the agent is working, it starts nothing else 
   /sessions       list the latest sessions
   /open SESSION   switch to another session
   /new [FOLDER]   start a new session
+  /chat           start one that isn't about a project
   /rename TITLE   give this session another title
   /delete         delete this session
   /move FOLDER    let the agent work in another folder from now on
@@ -133,6 +134,8 @@ struct Input {
 struct Chatting {
     link: Link,
     talk: Talk,
+    /// A chat that was created from here, as long as nobody has left it.
+    new_chat: Option<Talk>,
     progress: Progress,
     console: Console,
     is_terminal: bool,
@@ -234,14 +237,30 @@ pub async fn latest(link: &mut Link) -> Result<Talk> {
             "This is a new session. {of_copilot} /sessions lists them, and /open goes on with one."
         ));
     }
-    work::create(link, &here, None).await
+    work::create(link, Some(&here), None).await
+}
+
+/// One that isn't about a project.
+pub async fn new_chat(link: &mut Link, how: &How) -> Result<Talk> {
+    if how.allow_all {
+        allow_all::check(link)?;
+    }
+    let talk = work::create(link, None, how.id.as_deref()).await?;
+    if how.allow_all {
+        allow_all::change(link, &talk.session, Some(true)).await?;
+    }
+    if let Some(model) = &how.model {
+        work::use_model(link, Some(&talk), model).await?;
+    }
+    Ok(talk)
 }
 
 pub fn has_terminal() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal()
 }
 
-pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
+/// `is_new_chat` if the session was just created for this, and isn't about a project.
+pub async fn run(mut link: Link, talk: Talk, is_new_chat: bool) -> Result<u8> {
     let is_terminal = has_terminal();
     link.is_patient = is_terminal;
     let ask = match link.there() {
@@ -256,6 +275,7 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
         versions: versions::Heard::now(link.host()),
         link,
         talk: talk.clone(),
+        new_chat: is_new_chat.then(|| talk.clone()),
         progress: Progress::default(),
         console: Console::new(above),
         is_terminal,
@@ -351,6 +371,7 @@ pub async fn run(mut link: Link, talk: Talk) -> Result<u8> {
             if let Some(told) = chatting.seen.told.take() {
                 let _ = timeout(MOMENT, told).await;
             }
+            chatting.leave_new_chat().await;
             return Ok(DONE);
         }
     }
@@ -382,12 +403,16 @@ impl Chatting {
         }
         self.is_gone = false;
         if talk != self.talk {
+            self.leave_new_chat().await;
             let old = std::mem::replace(&mut self.talk, talk);
             self.link.close(&old);
         }
         let session = self.link.session(&self.talk)?;
         let folder = session.working_directories.iter().flatten().next();
-        let folder = folder.map(|uri| format!(" in {}", self.link.path(uri)));
+        let folder = folder.map(|uri| match session.project {
+            Some(_) => format!(" in {}", self.link.path(uri)),
+            None => " without a project".into(),
+        });
         let device = self.link.there().map(|name| format!(" on {name}"));
         let model = work::current_model(&self.link, Some(&self.talk));
         let model = model.map(|it| format!(", with {}", it.id));
@@ -422,6 +447,23 @@ impl Chatting {
             self.console.note(IMPORTING);
         }
         Ok(())
+    }
+
+    /// If it's still empty, nobody needs it in their list.
+    async fn leave_new_chat(&mut self) {
+        let is_empty = |chat: &ChatState| {
+            let waiting = chat.queued_messages.as_ref();
+            chat.turns.is_empty()
+                && chat.active_turn.is_none()
+                && chat.steering_message.is_none()
+                && waiting.is_none_or(Vec::is_empty)
+        };
+        let Some(talk) = self.new_chat.take_if(|talk| *talk == self.talk) else {
+            return;
+        };
+        if self.link.chat(&talk).is_ok_and(is_empty) {
+            let _ = timeout(MOMENT, self.link.delete(&talk)).await;
+        }
     }
 
     /// What the user should know before the agent works in the folder of this session.
@@ -832,18 +874,24 @@ impl Chatting {
                 self.open(talk).await?;
             }
             "new" => {
+                let is_chat = link.session(talk)?.project.is_none();
                 let folder = match rest {
-                    "" => session_folder(link, talk)?,
-                    folder => work::folder(link, Some(Path::new(folder))).await?,
+                    "" if is_chat => None,
+                    "" => Some(session_folder(link, talk)?),
+                    folder => Some(work::folder(link, Some(Path::new(folder))).await?),
                 };
-                let talk = work::create(link, &folder, None).await?;
+                let talk = work::create(link, folder.as_deref(), None).await?;
                 self.open(talk).await?;
+            }
+            "chat" => {
+                let talk = work::create(link, None, None).await?;
+                self.open(talk.clone()).await?;
+                self.new_chat = Some(talk);
             }
             "rename" if !rest.is_empty() => work::rename(link, talk, rest).await?,
             "move" if !rest.is_empty() => {
-                let folder = work::move_to(link, talk, Path::new(rest)).await?;
-                self.console
-                    .note(&format!("The agent works in {folder} now."));
+                let folder = work::move_to(link, talk, Some(Path::new(rest))).await?;
+                self.console.note(&work::describe_move(folder.as_deref()));
                 self.describe_folder();
             }
             "delete" => {

@@ -1,6 +1,6 @@
 //! What the user can do with whole sessions: give one another name, and archive or delete one or several.
 
-use std::{cmp::Reverse, collections::BTreeMap, ops::Range, rc::Rc};
+use std::{cmp::Reverse, collections::BTreeMap, ops::Range, path::Path, rc::Rc};
 
 use futures_util::future::join_all;
 use gpui_kit::{
@@ -21,10 +21,11 @@ use super::{Frame, all_of};
 use crate::{
     key::SessionKey,
     sessions::State,
-    several::{self, About, Fate, ONLY_THIS, Question},
+    several::{self, About, Fate, Files, ONLY_THIS, Question},
     store::Store,
     view::{
         commands,
+        files::open_folder,
         list::{boxed, color, indent, sign},
         look::Look as _,
         pane::Pane,
@@ -118,10 +119,44 @@ impl Frame {
     ) {
         let hosts = self.hosts.read(cx);
         let all = several::meant(fate, &keys, |id| Some(hosts.get(id)));
+        let files = match fate {
+            Fate::Delete => Files::find(&all),
+            Fate::Archive | Fate::TakeBack => Ok(Files::default()),
+        };
+        match files {
+            Ok(files) => self.ask_with(fate, keys, &files, window, cx),
+            Err(find) => {
+                let find = cx.background_spawn(find);
+                cx.spawn_in(window, async move |this, cx| {
+                    let files = find.await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.ask_with(fate, keys, &files, window, cx);
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn ask_with(
+        &mut self,
+        fate: Fate,
+        keys: Vec<SessionKey>,
+        files: &Files,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hosts = self.hosts.read(cx);
+        let all = several::meant(fate, &keys, |id| Some(hosts.get(id)));
+        let folder = files.folder.as_ref().zip(all.first());
+        let folder = folder.and_then(|(uri, (host, _))| {
+            let folder = host.paths.folder(uri)?;
+            folder.here(&host.id).map(Path::to_owned)
+        });
         let (question, keys) = match all.is_empty() {
             true => (self.before_deleting_new(&keys[0], cx), keys),
             false => (
-                Question::new(fate, &all, &keys, Timestamp::now()),
+                Question::new(fate, &all, &keys, files, Timestamp::now()),
                 all.iter().map(|(_, entry)| entry.key.clone()).collect(),
             ),
         };
@@ -149,9 +184,19 @@ impl Frame {
                     this.decide(fate, keys, window, cx);
                 });
             });
+            // Maybe they want to keep something.
+            let look = folder.clone().map(|folder| {
+                let look = Button::new("look")
+                    .outline()
+                    .small()
+                    .label("Open this folder");
+                let look = look.on_click(move |_, _, cx| open_folder(&folder, cx));
+                div().flex().child(look)
+            });
             let dialog = dialog
                 .title(title.clone())
                 .description(text.clone())
+                .children(look)
                 .children((!all.is_empty()).then(|| list_of(all.clone(), &scroll, cx)));
             if !can_spare {
                 return dialog

@@ -929,7 +929,10 @@ impl Owner {
         let (folder, sent_from) = match (&plan.place, &it.lost) {
             (Place::New(folder), _) => (folder.clone(), it.sent_from.clone()),
             // That one is gone, so the run has one of its own.
-            (Place::Session(_), Some(lost)) => (lost.folder.clone(), lost.sent_from.clone()),
+            (Place::Session(_), Some(lost)) => {
+                let folder = lost.folder.clone().filter(|_| !lost.is_chat);
+                (folder, lost.sent_from.clone())
+            }
             (Place::Session(_), None) => (None, None),
         };
         let new = run.is_own.then(|| {

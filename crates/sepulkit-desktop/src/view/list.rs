@@ -40,7 +40,7 @@ use super::{
 };
 use crate::{
     automations,
-    folder::Folder,
+    folder::Workplace,
     host::{Host, News, PATIENCE},
     key::{HostId, SessionKey},
     link::Connection,
@@ -99,7 +99,7 @@ pub enum Wanted {
     /// The user has found something in this chat of a session.
     OpenAt(SessionKey, Uri, Mention),
     /// A new session on this host, maybe in this folder.
-    Start(HostId, Option<Folder>),
+    Start(HostId, Option<Workplace>),
     /// The user is done with the search.
     Leave,
     Rename(SessionKey),
@@ -974,7 +974,7 @@ impl List {
             key,
             name,
             is_open,
-            folder,
+            place: new,
             host,
             ..
         } = row
@@ -991,11 +991,17 @@ impl List {
             Some(place(host.place()?, cx).font_weight(FontWeight::NORMAL))
         });
         let hosts = self.hosts.read(cx);
-        let new = folder
-            .clone()
-            .filter(|(host, _)| hosts.get(host).can_change());
-        let new = new.map(|(host, folder)| {
-            let tooltip = format!("New session in {name}{}", hosts.get(&host).on());
+        let new = new.clone().filter(|(host, place)| {
+            let host = hosts.get(host);
+            host.can_change() && (*place != Workplace::Chat || host.has_chats() != Some(false))
+        });
+        let new = new.map(|(host, place)| {
+            let on = hosts.get(&host).on();
+            let tooltip = match place {
+                Workplace::Chat if host.is_here() => tip("New chat", &commands::NewChat),
+                Workplace::Chat => format!("New chat{on}").into(),
+                Workplace::Folder(_) => format!("New session in {name}{on}").into(),
+            };
             Button::new(("new-in", index))
                 .icon(Icon::New.in_button())
                 .xsmall()
@@ -1004,7 +1010,7 @@ impl List {
                 .tooltip(tooltip)
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
-                    cx.emit(Wanted::Start(host.clone(), Some(folder.clone())));
+                    cx.emit(Wanted::Start(host.clone(), Some(place.clone())));
                 }))
         });
         let head = self

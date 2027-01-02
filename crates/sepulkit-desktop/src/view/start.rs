@@ -105,13 +105,28 @@ const WITHOUT_QUESTIONS: Words = Words {
 const ABOUT_CHATS: &str = "The agent can do the same as anywhere else, but it knows nothing of your projects. What it \
                            makes is in a folder of its own, and goes together with the chat when you delete it.";
 
+/// Why there can't be a chat without a folder on this device, or not yet.
+pub fn chat_obstacle(host: &Host) -> Option<String> {
+    let place = host.place().unwrap_or("the host");
+    match host.has_chats() {
+        Some(true) => None,
+        Some(false) => Some(format!(
+            "Sepulkit{} is too old for a chat without a folder. Update it first, or choose a folder.",
+            host.on()
+        )),
+        None => Some(format!(
+            "Wait until {place} is there. It knows whether it can do that without a folder."
+        )),
+    }
+}
+
 impl EventEmitter<Event> for Start {}
 
 impl Start {
     pub fn new(
         hosts: Entity<Hosts>,
         host: HostId,
-        folder: Option<Folder>,
+        place: Option<Workplace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -130,18 +145,14 @@ impl Start {
                 cx.notify();
             }),
             cx.subscribe(&picker, |this, _, Picked(place), cx| {
-                this.place = Some(place.clone());
-                this.has_declined = false;
-                this.has_trusted = false;
-                cx.emit(Event::Chosen);
-                cx.notify();
+                this.choose(place.clone(), cx);
             }),
         ];
         let first_run = cx.new(|cx| FirstRun::new(hosts.clone(), host.clone(), cx));
         Self {
             hosts,
             host,
-            place: folder.map(Workplace::Folder),
+            place,
             picker,
             has_declined: false,
             has_trusted: false,
@@ -152,6 +163,24 @@ impl Start {
             step: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// `None` if the user hasn't chosen anything yet.
+    pub fn place(&self) -> Option<&Workplace> {
+        self.place.as_ref()
+    }
+
+    /// The user doesn't want any folder.
+    pub fn choose_chat(&mut self, cx: &mut Context<Self>) {
+        self.choose(Workplace::Chat, cx);
+    }
+
+    fn choose(&mut self, place: Workplace, cx: &mut Context<Self>) {
+        self.place = Some(place);
+        self.has_declined = false;
+        self.has_trusted = false;
+        cx.emit(Event::Chosen);
+        cx.notify();
     }
 
     /// `None` if the user hasn't chosen anything yet, or doesn't want any.
@@ -218,11 +247,15 @@ impl Start {
         if let Some(watched) = host.only_watched() {
             return Some(watched);
         }
-        if self.place.is_none() {
-            let text = "Choose the folder first in which the agent should work, or \"No folder\".";
-            return Some(text.into());
-        }
-        let folder = self.folder()?;
+        let folder = match &self.place {
+            None => {
+                let text =
+                    "Choose the folder first in which the agent should work, or \"No folder\".";
+                return Some(text.into());
+            }
+            Some(Workplace::Chat) => return chat_obstacle(host),
+            Some(Workplace::Folder(folder)) => folder,
+        };
         self.is_open(cx).then(|| match self.is_asking(cx) {
             true => {
                 let (name, on) = (folder.name(), host.on());

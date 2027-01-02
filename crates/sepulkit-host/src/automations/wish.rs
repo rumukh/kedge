@@ -202,7 +202,7 @@ async fn is_trusted(host: &Arc<Host>, folder: PathBuf) -> bool {
     let host = host.clone();
     let is_trusted = spawn_blocking(move || {
         let real = files::real_path(&folder).unwrap_or(folder);
-        host.remembered.is_trusted(&real)
+        host.is_trusted(&real)
     });
     is_trusted.await.unwrap_or(false)
 }

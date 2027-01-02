@@ -152,10 +152,10 @@ impl Pane {
         cx.notify();
     }
 
-    /// The old folder doesn't exist any more.
-    fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The old folder may not exist any more, or the user wants to go on somewhere else.
+    pub fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (hosts, host) = (self.hosts.clone(), self.key.host.clone());
-        let missing = self.folder(cx);
+        let missing = self.folder(cx).filter(|_| self.extra(cx).folder_missing);
         let chosen = |this: &mut Self, folder, _: &mut Window, cx: &mut Context<Self>| {
             let (link, session) = (this.host(cx).link.clone(), this.key.session.clone());
             this.try_to(async move { link.move_session(&session, folder).await }, cx);

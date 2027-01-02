@@ -72,7 +72,7 @@ pub struct Times {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {
-    /// A new session in this folder for each run. `None` is the user's home folder.
+    /// A new session in this folder for each run. Without one, each is a [chat](crate::chats).
     New(Option<PathBuf>),
     /// The session with this name.
     Session(String),

@@ -75,7 +75,9 @@ impl Arguments {
         let allows_all = arguments.allow_all;
         let has_place_for_that = match &mut arguments.command {
             None | Some(Command::Open { .. }) => true,
-            Some(Command::New { how, .. } | Command::Prompt { how, .. }) => {
+            Some(
+                Command::New { how, .. } | Command::Chat { how, .. } | Command::Prompt { how, .. },
+            ) => {
                 how.allow_all |= allows_all;
                 true
             }
@@ -265,6 +267,18 @@ pub enum Command {
         /// have to say it, and it starts in your home folder there.
         #[arg(short, long)]
         folder: Option<PathBuf>,
+        #[command(flatten)]
+        how: How,
+        /// The first prompt. `-` reads it from the standard input.
+        prompt: Vec<String>,
+    },
+    /// Ask something that isn't about a project, without choosing a folder. Prints the answer, or opens a
+    /// conversation if you leave the prompt out.
+    ///
+    /// The agent can do the same as anywhere else, but it knows nothing of your projects. What it makes is in a
+    /// folder of its own. That's deleted together with the chat. If this becomes work on a project, `sepulkit
+    /// move` takes it there.
+    Chat {
         #[command(flatten)]
         how: How,
         /// The first prompt. `-` reads it from the standard input.
@@ -512,12 +526,16 @@ pub enum Command {
         recursive: bool,
     },
     /// Let the agent of a session work in another folder from now on. Sessions of GitHub Copilot
-    /// often need this, because their worktree is gone.
+    /// often need this, because their worktree is gone. A chat can become work on a project like that.
     Move {
         #[arg(help = SESSION_HELP)]
         session: String,
         /// The new folder. It has to exist. On another device, it starts in your home folder there.
-        folder: PathBuf,
+        #[arg(required_unless_present = "chat")]
+        folder: Option<PathBuf>,
+        /// It isn't about a project any more, so the agent gets an empty folder of its own.
+        #[arg(long, conflicts_with = "folder")]
+        chat: bool,
     },
     /// Delete sessions with everything in them. Those of GitHub Copilot stay where they are, but
     /// Sepulkit doesn't show them any more.
@@ -1063,6 +1081,10 @@ pub struct AutomationHow {
     /// another device, you have to say it, and it starts in your home folder there.
     #[arg(short, long)]
     pub folder: Option<PathBuf>,
+    /// Each run is a chat that isn't about a project, with an empty folder of its own. The command of `--if`
+    /// then runs in your home folder.
+    #[arg(long, conflicts_with_all = ["here", "session", "folder"])]
+    pub chat: bool,
     /// The model for new sessions, for example `name` or `name:high`. Otherwise it's the one that you've
     /// chosen last.
     #[arg(short, long)]

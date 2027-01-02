@@ -91,7 +91,7 @@ impl Pane {
         let start = self.start.as_ref().and_then(|start| {
             let start = start.read(cx);
             Some(NewSession {
-                folder: start.folder()?.clone(),
+                place: start.place()?.clone(),
                 is_trusted: start.has_trusted(),
             })
         });

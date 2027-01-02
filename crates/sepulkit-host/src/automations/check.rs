@@ -48,7 +48,7 @@ impl Automations for Check {
             is_trusted: &|folder| {
                 // Nobody looks at another computer before the user has agreed to that.
                 sepulkit_paths::other_computer(folder, &[call.session_folder]).is_none()
-                    && files::real_path(folder).is_ok_and(|it| host.remembered.is_trusted(&it))
+                    && files::real_path(folder).is_ok_and(|it| host.is_trusted(&it))
             },
             counts: &|place| match place {
                 Place::Session(name) => host.find_called(name).there,
@@ -294,7 +294,8 @@ impl World<'_> {
             true => self.of_repeating(start, &new, place),
             false => self.of_single(call, start, place),
         };
-        let has_place = details.here || details.session.is_some() || details.folder.is_some();
+        let has_place =
+            details.here || details.chat || details.session.is_some() || details.folder.is_some();
         if known.is_some() && details.look.is_none() && !has_place && !goes_on {
             // The command that looks first was checked before.
             return effect;
@@ -323,7 +324,7 @@ impl World<'_> {
         let of_known = |it: &AutomationEntry| DefinitionExtra::of(&it.definition).session;
         let session = match &details.session {
             _ if details.here => return None,
-            None if details.folder.is_none() => known.and_then(of_known),
+            None if details.folder.is_none() && !details.chat => known.and_then(of_known),
             session => session.clone(),
         };
         match session {
@@ -424,8 +425,11 @@ impl World<'_> {
         if let Some(folder) = &details.folder {
             return Folder::Here(sepulkit_paths::absolute(current, folder));
         }
-        let Some(known) = known else {
-            return Folder::Here(current.to_owned());
+        let Some(known) = known.filter(|_| !details.chat) else {
+            let home = details
+                .chat
+                .then(|| std::env::home_dir().unwrap_or_default());
+            return Folder::Here(home.unwrap_or_else(|| current.to_owned()));
         };
         // What's there already stays where it is.
         if let Some(session) = DefinitionExtra::of(known).session {

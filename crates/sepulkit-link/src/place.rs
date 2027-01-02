@@ -37,6 +37,9 @@ const SAVED: &str = "saved";
 /// What's known about a version, in its folder.
 pub const ABOUT_VERSION: &str = "version.json";
 
+/// The folder with those of all chats: sessions that aren't about a project.
+pub const CHATS: &str = "chats";
+
 /// The folder for what an agent is just changing in several files at once. The next host finishes it if this one dies.
 pub const CHANGES: &str = "changes";
 
@@ -72,10 +75,11 @@ pub const PROGRAMS: [Own; 15] = [
 ];
 
 /// What belongs to the user: everything they've done, wanted and allowed.
-pub const DATA: [Own; 24] = [
+pub const DATA: [Own; 25] = [
     Own::Content("automations.json"),
     Own::Folder("blobs"),
     Own::Folder("branches"),
+    Own::Folder(CHATS),
     Own::Content("cli-history.txt"),
     Own::Folder("copilot"),
     Own::Folder("desktop"),

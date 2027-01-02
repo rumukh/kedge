@@ -240,6 +240,8 @@ pub enum WayOut {
     GiveLimit,
     /// The session where it went on was deleted. Each run can get a new one instead.
     NewSessions {
+        /// That one was a chat, so the others don't need a folder either.
+        is_chat: bool,
         /// Where that one has worked. If nobody knows it, the user has to choose a folder.
         folder: Option<Folder>,
         /// That's probably close to this one. See [`About::in_another_folder`].
@@ -337,7 +339,14 @@ fn stopped(text: String) -> Doing {
 }
 
 /// Its session was deleted, and this is how it can go on.
-fn describe_lost(folder: Option<&Folder>, once: bool) -> String {
+fn describe_lost(is_chat: bool, folder: Option<&Folder>, once: bool) -> String {
+    if is_chat {
+        let how = match once {
+            true => "It can still run in a new chat",
+            false => "It can go on in new chats",
+        };
+        return format!("{DELETED} {how}.");
+    }
     let how = match once {
         true => "It can still run in a new session",
         false => "It can go on in new sessions",
@@ -388,14 +397,13 @@ impl About {
             // Whatever else there is about it, it can only fail before it has another place.
             it if is_lost(&it) => {
                 can_go_on = false;
-                let folder = extra
-                    .lost_session
-                    .as_ref()
-                    .and_then(|it| it.folder.as_ref());
-                let folder = folder.and_then(|uri| host.paths.folder(uri));
-                let once = about.once;
-                let text = describe_lost(folder.as_ref(), once);
+                let lost = extra.lost_session.clone().unwrap_or_default();
+                let (is_chat, once) = (lost.is_chat, about.once);
+                let folder = lost.folder.filter(|_| !is_chat);
+                let folder = folder.and_then(|uri| host.paths.folder(&uri));
+                let text = describe_lost(is_chat, folder.as_ref(), once);
                 way_out = Some(WayOut::NewSessions {
+                    is_chat,
                     folder,
                     near: None,
                     once,
@@ -563,8 +571,11 @@ impl About {
     /// The same after its host has refused the folder of the session that it has lost, for example because that's gone,
     /// too.
     pub fn in_another_folder(mut self) -> Self {
-        if let Some(WayOut::NewSessions { folder, near, once }) = &mut self.way_out {
-            let [before, after] = [folder.as_ref(), None].map(|it| describe_lost(it, *once));
+        if let Some(WayOut::NewSessions {
+            folder, near, once, ..
+        }) = &mut self.way_out
+        {
+            let [before, after] = [folder.as_ref(), None].map(|it| describe_lost(false, it, *once));
             self.now = self
                 .now
                 .map(|(state, text)| (state, text.replace(&before, &after)));
@@ -652,11 +663,21 @@ impl Place {
         let has_look = about.look.is_some();
         let end = has_look.then_some("but only if this prints something new:");
         let Some(session) = &about.session else {
-            let folders = definition.session.working_directories.iter().flatten();
-            let folder = folders.filter_map(|uri| host.paths.folder(uri)).next();
-            let folder = folder.as_ref().map(|folder| safe::line(folder.name()));
-            let folder = folder.map(|name| format!("the folder {name}"));
-            let folder = folder.unwrap_or_else(|| "your home folder".into());
+            let uri = definition
+                .session
+                .working_directories
+                .iter()
+                .flatten()
+                .next();
+            let mut sessions = host.sessions.iter();
+            let chat = uri.and_then(|uri| sessions.find(|it| it.chat_folder.as_ref() == Some(uri)));
+            let folder = uri.and_then(|uri| host.paths.folder(uri));
+            let folder = match (chat, folder) {
+                (Some(chat), _) => format!("the folder of “{}”", safe::line(&chat.title)),
+                (None, Some(folder)) => format!("the folder {}", safe::line(folder.name())),
+                (None, None) if repeats(definition) => "a new chat each time".into(),
+                (None, None) => "a new chat".into(),
+            };
             return Self {
                 start: format!("{start}{folder}"),
                 session: None,
@@ -735,7 +756,13 @@ impl Last {
 ///
 /// If the user has paused it, or if its only time is over and it hasn't begun with anything then, it just gets that
 /// place. What it does next is something for them.
-pub fn go_on_in(entry: &AutomationEntry, folder: Uri, now: Timestamp) -> AutomationDefinitionPatch {
+///
+/// Without a folder, each of them is a chat.
+pub fn go_on_in(
+    entry: &AutomationEntry,
+    folder: Option<Uri>,
+    now: Timestamp,
+) -> AutomationDefinitionPatch {
     let mut new = entry.definition.clone();
     set_folder(&mut new, folder);
     let is_due = |run: &AutomationRunSummary| matches!(run.origin, AutomationRunOrigin::Trigger(_));
@@ -1755,6 +1782,7 @@ mod tests {
         entry.definition.enabled = false;
         let about = About::new(&entry, &host(&[]), &now());
         let expected = WayOut::NewSessions {
+            is_chat: false,
             folder: None,
             near: None,
             once: false,
@@ -1802,7 +1830,14 @@ mod tests {
             assert_eq!(about.when, when);
             let folder = folder.map(|uri| host(&[]).paths.folder(uri).unwrap());
             let once = when != "every day at 9:00";
-            let way_out = |folder, near| Some(WayOut::NewSessions { folder, near, once });
+            let way_out = |folder, near| {
+                Some(WayOut::NewSessions {
+                    is_chat: false,
+                    folder,
+                    near,
+                    once,
+                })
+            };
             assert_eq!(about.way_out, way_out(folder.clone(), None));
             assert_eq!((about.is_on, about.can_go_on), (false, false), "{when}");
             assert_eq!(about.place, Place::default(), "it says that already");
@@ -1815,6 +1850,33 @@ mod tests {
             here.take(all(vec![entry]));
             assert_eq!(count([&here].into_iter()), (1, 1), "{when}");
         }
+    }
+
+    /// Nobody has chosen a folder for that one, so nobody has to do it now.
+    #[test]
+    fn one_from_a_chat_goes_on_in_new_chats() {
+        let own = json!({ "problem": DELETED, "lostSession": { "isChat": true } });
+        let mut entry = lost("every day at 9:00", None, own);
+        let about = About::new(&entry, &host(&[]), &now());
+        let text = "Its session was deleted. It can go on in new chats.";
+        assert_eq!(about.now.unwrap().1, text);
+        let way_out = Some(WayOut::NewSessions {
+            is_chat: true,
+            folder: None,
+            near: None,
+            once: false,
+        });
+        assert_eq!(about.way_out, way_out);
+        let changes = go_on_in(&entry, None, now().timestamp());
+        assert_eq!(changes.enabled, Some(true));
+        entry.definition.meta = changes.meta;
+        entry.definition.enabled = true;
+        entry.meta = None;
+        let about = About::new(&entry, &host(&[]), &now());
+        assert_eq!(
+            about.place.start,
+            "Next: tomorrow at 9:00, in a new chat each time"
+        );
     }
 
     #[test]
@@ -1865,7 +1927,7 @@ mod tests {
     #[test]
     fn with_another_place_it_goes_on() {
         let changes = |entry: &AutomationEntry| {
-            let changes = go_on_in(entry, WEBSITE.into(), now().timestamp());
+            let changes = go_on_in(entry, Some(WEBSITE.into()), now().timestamp());
             let session = changes.session.clone().unwrap();
             assert_eq!(session.working_directories.unwrap(), [WEBSITE]);
             let mut changed = entry.definition.clone();

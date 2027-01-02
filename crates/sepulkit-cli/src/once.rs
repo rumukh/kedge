@@ -116,45 +116,10 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             how,
             prompt,
         } => {
-            if how.allow_all {
-                allow_all::check(link)?;
-            }
-            // If one is missing, there shouldn't be an empty session afterwards.
-            let attachments = attach::read(&how.attach).await?;
             let folder = work::folder(link, folder.as_deref()).await?;
-            let talk = work::create(link, &folder, how.id.as_deref()).await?;
-            if how.allow_all {
-                allow_all::change(link, &talk.session, Some(true)).await?;
-            }
-            if prompt.is_empty() {
-                if let Some(model) = &how.model {
-                    work::use_model(link, Some(&talk), model).await?;
-                }
-                match json {
-                    true => print_json(&json!({ "session": talk.id() })),
-                    false => line(talk.id()),
-                }
-                return Ok(DONE);
-            }
-            if !json {
-                Script.note(&format!("Session {}", talk.id()));
-                link.open(&talk, 1).await?;
-                if let Some(warning) = work::describe_trust(link, &talk) {
-                    let (program, folder) = (link.program(), link.path(&folder));
-                    let folder = match link.there() {
-                        Some(_) if is_quotable(&folder) => format!(" \"{folder}\""),
-                        Some(_) => " FOLDER".into(),
-                        None => String::new(),
-                    };
-                    Script.note(&format!(
-                        "{warning} `{program} trust{folder}` changes that."
-                    ));
-                }
-                let problems = work::describe_problems(link, &talk);
-                problems.iter().for_each(|line| Script.note(line));
-            }
-            return prompt_and_wait(link, &talk, &prompt, attachments, false, how, json).await;
+            return begin(link, Some(&folder), how, &prompt, json).await;
         }
+        Command::Chat { how, prompt } => return begin(link, None, how, &prompt, json).await,
         Command::Prompt {
             session,
             steer,
@@ -443,12 +408,14 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
             sessions,
             recursive,
         } => archive(link, &sessions, recursive, false).await?,
-        Command::Move { session, folder } => {
+        Command::Move {
+            session, folder, ..
+        } => {
             let talk = work::find_session(link, &session).await?;
-            let folder = work::move_to(link, &talk, &folder).await?;
+            let folder = work::move_to(link, &talk, folder.as_deref()).await?;
             match json {
                 true => print_json(&json!({ "session": talk.id(), "folder": folder })),
-                false => line(&format!("The agent works in {folder} now.")),
+                false => line(&work::describe_move(folder.as_deref())),
             }
         }
         Command::Import => {
@@ -538,6 +505,54 @@ pub async fn run(link: &mut Link, command: Command, json: bool) -> Result<u8> {
         | Command::StopHost => {}
     }
     Ok(DONE)
+}
+
+/// Starts a session in this folder, or a chat.
+async fn begin(
+    link: &mut Link,
+    folder: Option<&str>,
+    how: How,
+    prompt: &[String],
+    json: bool,
+) -> Result<u8> {
+    if how.allow_all {
+        allow_all::check(link)?;
+    }
+    // If one is missing, there shouldn't be an empty session afterwards.
+    let attachments = attach::read(&how.attach).await?;
+    let talk = work::create(link, folder, how.id.as_deref()).await?;
+    if how.allow_all {
+        allow_all::change(link, &talk.session, Some(true)).await?;
+    }
+    if prompt.is_empty() {
+        if let Some(model) = &how.model {
+            work::use_model(link, Some(&talk), model).await?;
+        }
+        match json {
+            true => print_json(&json!({ "session": talk.id() })),
+            false => line(talk.id()),
+        }
+        return Ok(DONE);
+    }
+    if !json {
+        Script.note(&format!("Session {}", talk.id()));
+        link.open(&talk, 1).await?;
+        if let Some(warning) = work::describe_trust(link, &talk) {
+            let program = link.program();
+            let folder = folder.map(|folder| link.path(folder)).unwrap_or_default();
+            let folder = match link.there() {
+                Some(_) if is_quotable(&folder) => format!(" \"{folder}\""),
+                Some(_) => " FOLDER".into(),
+                None => String::new(),
+            };
+            Script.note(&format!(
+                "{warning} `{program} trust{folder}` changes that."
+            ));
+        }
+        let problems = work::describe_problems(link, &talk);
+        problems.iter().for_each(|line| Script.note(line));
+    }
+    prompt_and_wait(link, &talk, prompt, attachments, false, how, json).await
 }
 
 async fn archive(

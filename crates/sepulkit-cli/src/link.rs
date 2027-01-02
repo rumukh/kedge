@@ -632,10 +632,13 @@ impl Link {
     pub async fn create(
         &mut self,
         talk: &Talk,
-        folder: &str,
+        folder: Option<&str>,
         from: Option<FromAgent>,
     ) -> Result<bool> {
-        let mut params = json!({ "channel": talk.session, "workingDirectories": [folder] });
+        let mut params = json!({ "channel": talk.session });
+        if let Some(folder) = folder {
+            params["workingDirectories"] = json!([folder]);
+        }
         if from.is_some() {
             params["_meta"] = json!(extension::to_meta(&NewSession { from }));
         }

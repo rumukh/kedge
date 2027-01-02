@@ -43,7 +43,7 @@ use super::{
     start::{self, Start},
 };
 use crate::{
-    folder::Folder,
+    folder::{Folder, Workplace},
     host::{self, Host, News, Skill},
     key::{HostId, SessionKey},
     message,
@@ -222,20 +222,20 @@ impl Pane {
     pub fn start(
         hosts: Entity<Hosts>,
         key: SessionKey,
-        folder: Option<Folder>,
+        place: Option<Workplace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let chat = key.chat();
         let mut pane = Self::new(hosts, key, chat, window, cx);
-        pane.begin(folder, window, cx);
+        pane.begin(place, window, cx);
         pane
     }
 
     /// Asks where the agent should work.
-    fn begin(&mut self, folder: Option<Folder>, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin(&mut self, place: Option<Workplace>, window: &mut Window, cx: &mut Context<Self>) {
         let (hosts, host) = (self.hosts.clone(), self.key.host.clone());
-        let start = cx.new(|cx| Start::new(hosts, host, folder, window, cx));
+        let start = cx.new(|cx| Start::new(hosts, host, place, window, cx));
         let heard = cx.subscribe_in(&start, window, |this, _, event, window, cx| {
             this.look_for_obstacles(cx);
             let start = this.start.as_ref();
@@ -379,8 +379,17 @@ impl Pane {
     /// Whether the user can still say on which device this session should be.
     pub fn can_move(&self, cx: &App) -> bool {
         let start = self.start.as_ref();
-        let has_folder = start.is_none_or(|start| start.read(cx).folder().is_some());
-        !has_folder && !self.is_locked() && !self.is_restoring
+        let has_place = start.is_none_or(|start| start.read(cx).place().is_some());
+        !has_place && !self.is_locked() && !self.is_restoring
+    }
+
+    /// The user wants a chat. If this is a new session that has no folder yet, it becomes one, with whatever they have
+    /// already written.
+    pub fn become_chat(&self, cx: &mut Context<Self>) -> bool {
+        let start = self.start.clone().filter(|_| self.can_move(cx));
+        let Some(start) = start else { return false };
+        start.update(cx, |start, cx| start.choose_chat(cx));
+        true
     }
 
     /// The session should be on another device. What the user has already written goes there, too.
@@ -494,7 +503,7 @@ impl Pane {
     /// Where keys go when the user comes here.
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         match &self.start {
-            Some(start) if start.read(cx).folder().is_none() => {
+            Some(start) if start.read(cx).place().is_none() => {
                 let start = start.clone();
                 start.update(cx, |start, cx| start.focus(window, cx));
             }
@@ -1212,6 +1221,7 @@ impl Pane {
             let start = start.read(cx);
             store::Start {
                 folder: start.folder().cloned(),
+                is_chat: start.place() == Some(&Workplace::Chat),
                 has_declined: start.has_declined(),
                 has_trusted: start.has_trusted(),
                 model: self.model.clone(),

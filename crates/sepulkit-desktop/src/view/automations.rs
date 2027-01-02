@@ -380,10 +380,17 @@ impl AutomationsPage {
     /// Its own session was deleted. If nobody knows where that has worked, the user chooses a folder first.
     fn use_new_sessions(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
         let way_out = self.about(&key, cx).and_then(|about| about.way_out);
-        let Some(WayOut::NewSessions { folder, near, .. }) = way_out else {
+        let Some(WayOut::NewSessions {
+            is_chat,
+            folder,
+            near,
+            ..
+        }) = way_out
+        else {
             return;
         };
-        if let Some(folder) = folder.as_ref().and_then(Folder::uri) {
+        let folder = folder.as_ref().and_then(Folder::uri);
+        if is_chat || folder.is_some() {
             return self.go_on_in(key, folder, window, cx);
         }
         let (hosts, host) = (self.hosts.clone(), key.host.clone());
@@ -393,7 +400,13 @@ impl AutomationsPage {
         ask_for_another(hosts, host, near, chosen, window, cx);
     }
 
-    fn go_on_in(&mut self, key: Key, folder: Uri, window: &mut Window, cx: &mut Context<Self>) {
+    fn go_on_in(
+        &mut self,
+        key: Key,
+        folder: Option<Uri>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.go_to_next_button(&key, window, cx);
         let host = self.hosts.read(cx).get(&key.host);
         // It may have taken the user a while to choose one.
@@ -460,6 +473,7 @@ enum What {
     NewSessions {
         /// It only needs a single one.
         once: bool,
+        is_chat: bool,
         /// The user has to choose a folder for them first.
         asks: bool,
     },
@@ -479,8 +493,14 @@ impl What {
             Self::RaiseLimit => ("limit", "Raise the limit…"),
             Self::GiveLimit => ("limit", "Give it a limit…"),
             Self::Unarchive => ("unarchive", "Take it out of the archive"),
-            Self::NewSessions { once, asks } => {
+            Self::NewSessions {
+                once,
+                is_chat,
+                asks,
+            } => {
                 let label = match (once, asks) {
+                    (false, _) if is_chat => "Use new chats",
+                    (true, _) if is_chat => "Use a new chat",
                     (false, false) => "Use new sessions",
                     (false, true) => "Use new sessions…",
                     (true, false) => "Use a new session",
@@ -721,9 +741,18 @@ impl AutomationsPage {
             (None, Some(WayOut::RaiseLimit)) => What::RaiseLimit,
             (None, Some(WayOut::GiveLimit)) => What::GiveLimit,
             (None, Some(WayOut::Unarchive(_))) => What::Unarchive,
-            (None, Some(WayOut::NewSessions { folder, once, .. })) => What::NewSessions {
+            (
+                None,
+                Some(WayOut::NewSessions {
+                    is_chat,
+                    folder,
+                    once,
+                    ..
+                }),
+            ) => What::NewSessions {
                 once: *once,
-                asks: folder.is_none(),
+                is_chat: *is_chat,
+                asks: folder.is_none() && !is_chat,
             },
             (None, Some(WayOut::GoOn) | None) => What::Run,
         };

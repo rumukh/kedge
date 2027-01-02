@@ -56,9 +56,16 @@ pub struct Marks {
     /// A prompt that the user hasn't sent yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft: Option<Message>,
-    /// See [`project_of`]. `None` if that's the same as what the import says.
+    /// See [`project_of`]. `None` if that's the same as what the import says, or if it's a chat.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<Project>,
+    /// See [`chats`](crate::chats).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_chat: bool,
+    /// The folder that Sepulkit has made for it, or for the chat whose agent has started it. It stays the same if the
+    /// session moves to another one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_folder: Option<PathBuf>,
     /// If it was made for a run of an automation, which one that was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<RunOf>,
@@ -263,7 +270,7 @@ fn repository(folder: &Path) -> Option<PathBuf> {
 fn project(info: &SessionInfo, marks: &Marks, source: Option<&Source>) -> Option<ProjectInfo> {
     let imported = || source.and_then(|source| source.project.clone());
     let project = marks.project.clone().or_else(imported);
-    if project.is_none() && source.is_some_and(|source| source.is_chat) {
+    if project.is_none() && (marks.is_chat || source.is_some_and(|source| source.is_chat)) {
         return None;
     }
     // The list of all sessions shouldn't wait for the disk. When somebody opens this one, the
@@ -302,6 +309,8 @@ pub fn summary(
     let is_archived = marks.is_archived(info, source);
     let mut extra = SessionExtra {
         import: source.map(|source| import(info, source)),
+        is_chat: marks.is_chat,
+        chat_folder: marks.chat_folder.as_deref().map(files::uri),
         started_by: marks.started_by.clone(),
         for_agents: marks.for_agents,
         allows_all: marks.allow_all.map(|said| said.on),
@@ -393,6 +402,8 @@ fn listed_with(
         summary.status = SessionStatus::Error.bits();
         summary.meta = extension::to_meta(&SessionExtra {
             damaged: Some(problem.clone()),
+            is_chat: known.is_chat,
+            chat_folder: known.chat_folder,
             import: known.import,
             started_by: known.started_by,
             ..SessionExtra::default()

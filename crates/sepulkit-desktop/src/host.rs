@@ -608,6 +608,14 @@ impl Host {
         said.unwrap_or_default()
     }
 
+    /// Whether a session can go without a folder there. `None` if nobody knows that yet.
+    pub fn has_chats(&self) -> Option<bool> {
+        // On this computer, both are from the same version.
+        let is_certain = self.id.is_here().then_some(true);
+        let about = self.about.as_ref();
+        about.map(|about| about.has_chats).or(is_certain)
+    }
+
     /// Whether the user can choose that there. An older host doesn't know it yet.
     pub fn can_allow_all(&self) -> bool {
         let about = self.about.as_ref();

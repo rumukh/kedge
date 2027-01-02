@@ -113,28 +113,32 @@ struct Taking {
 impl EventEmitter<Picked> for FolderPicker {}
 
 /// Asks where the agent should work from now on. If the folder from before isn't there any more, the user starts
-/// next to it.
+/// next to it. Without a folder, it's a chat from then on.
 pub fn ask_for_another<T: 'static>(
     hosts: Entity<Hosts>,
     host: HostId,
     missing: Option<Folder>,
-    chosen: impl Fn(&mut T, Uri, &mut Window, &mut Context<T>) + 'static,
+    chosen: impl Fn(&mut T, Option<Uri>, &mut Window, &mut Context<T>) + 'static,
     window: &mut Window,
     cx: &mut Context<T>,
 ) {
     let on = hosts.read(cx).get(&host).on();
     let title = format!("Where should the agent work now{on}?");
     let picker = cx.new(|cx| FolderPicker::new(hosts, host, window, cx));
+    picker.update(cx, |picker, cx| picker.offer_chat(cx));
     // It ends with the picker.
     cx.subscribe_in(
         &picker,
         window,
         move |this, _, Picked(place), window, cx| {
             window.close_dialog(cx);
-            if let Workplace::Folder(folder) = place
-                && let Some(folder) = folder.uri()
-            {
-                chosen(this, folder, window, cx);
+            match place {
+                Workplace::Chat => chosen(this, None, window, cx),
+                Workplace::Folder(folder) => {
+                    if let Some(folder) = folder.uri() {
+                        chosen(this, Some(folder), window, cx);
+                    }
+                }
             }
         },
     )
@@ -267,7 +271,8 @@ impl FolderPicker {
                 self.rows = fitting.cloned().map(Row::Recent).collect();
             }
         }
-        let is_chat = self.offers_chat && is_about_chats(&text);
+        let has_chats = self.offers_chat && self.host(cx).has_chats() != Some(false);
+        let is_chat = has_chats && is_about_chats(&text);
         if is_chat && self.rows.first() != Some(&Row::Chat) {
             self.rows.insert(0, Row::Chat);
         }

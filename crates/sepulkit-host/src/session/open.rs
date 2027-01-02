@@ -225,9 +225,9 @@ impl Open {
         let mut marks = Marks::of(info);
         let source = Source::of(info);
         // It's from an older version, or the host has died right after creating it.
-        let has_no_project = marks.project.is_none() && source.is_none();
+        let has_no_project = marks.project.is_none() && source.is_none() && !marks.is_chat;
         if has_no_project {
-            marks.project = Some(summary::project_of(&info.folder));
+            host.chats.mark(&mut marks, &info.folder);
         }
         let name = summary::name(info, &marks);
         let running = agent.running_turn()?;
@@ -710,7 +710,7 @@ impl Open {
             trusted: self.is_trusted(),
             time_zone: self.marks.zone.clone(),
             work: self.agent.agent().work_of_turn().flatten(),
-            trusted_folder: self.host.remembered.trusted_folder(&self.folder),
+            trusted_folder: self.host.trusted_folder(&self.folder),
             state,
             shell_folder: shell.and_then(sepulkit_tools::shell_folder),
             temporary: sepulkit_tools::temporary_folder(shell),
@@ -741,7 +741,7 @@ impl Open {
     }
 
     fn is_trusted(&self) -> bool {
-        self.host.remembered.is_trusted(&self.folder)
+        self.host.is_trusted(&self.folder)
     }
 
     fn scratch(&mut self) -> Result<PathBuf, StoreError> {
@@ -930,7 +930,7 @@ impl Open {
         let setup = self.host.setup(Some(prompt));
         let output = self.agent.move_to(now(), folder.clone(), setup);
         // Even if it isn't saved yet, the agent is there from now on.
-        self.marks.project = Some(summary::project_of(&folder));
+        self.host.chats.mark(&mut self.marks, &folder);
         self.marks.sent_from = None;
         self.marks_have_changed();
         self.folder = folder;
@@ -1632,6 +1632,8 @@ impl Open {
             damaged: None,
             model_missing: self.is_model_missing(),
             folder_missing: self.is_folder_missing,
+            is_chat: self.marks.is_chat,
+            chat_folder: self.marks.chat_folder.as_deref().map(files::uri),
             import,
             started_by: self.marks.started_by.clone(),
             held: self.held(),

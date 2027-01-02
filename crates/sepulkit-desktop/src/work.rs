@@ -15,7 +15,7 @@ use ahp_types::{
         ContentEncoding, ResourceListResult, ResourceReadParams, ResourceReadResult,
         ResourceResolveResult, ResourceType, RunAutomationParams,
     },
-    common::Uri,
+    common::{ROOT_RESOURCE_URI, Uri},
     errors::{
         ahp_error_codes::{CONFLICT, NOT_FOUND, SESSION_ALREADY_EXISTS, SESSION_NOT_FOUND},
         json_rpc_error_codes::{INTERNAL_ERROR, METHOD_NOT_FOUND},
@@ -34,9 +34,9 @@ use sepulkit_link::{
         Rights, STOP_PAIRING, StartPairing, StopPairing, TakenBack,
     },
     extension::{
-        self, ALLOW_ALL, AllowAll, BackgroundOutput, FindFiles, FoundFiles, FoundText, HOST,
-        ImportSessions, MoveSession, ReadBackground, ReadImage, SmallerImage, StartSignIn,
-        StillTrusted, StopBackground, TrustFolder, UseModel,
+        self, ALLOW_ALL, AllowAll, Along, BackgroundOutput, FindFiles, FoundFiles, FoundText,
+        GoesAlong, HOST, ImportSessions, MoveSession, ReadBackground, ReadImage, SmallerImage,
+        StartSignIn, StillTrusted, StopBackground, TrustFolder, UseModel,
     },
     files,
     remote::key::DeviceId,
@@ -147,9 +147,12 @@ pub async fn insist<F: Future<Output = Done>>(
 /// Sessions.
 impl Link {
     /// It's fine if there's one with this name already. This may have created it before the
-    /// connection broke.
-    pub async fn create(&self, session: &str, folder: &str) -> Done {
-        let params = json!({ "channel": session, "workingDirectories": [folder] });
+    /// connection broke. Without a folder, it's a chat.
+    pub async fn create(&self, session: &str, folder: Option<&str>) -> Done {
+        let mut params = json!({ "channel": session });
+        if let Some(folder) = folder {
+            params["workingDirectories"] = json!([folder]);
+        }
         match self.request::<Value>("createSession", params).await {
             Err(failure) if failure.code() == Some(SESSION_ALREADY_EXISTS) => Ok(()),
             done => done.map(drop),
@@ -179,8 +182,17 @@ impl Link {
         self.dispatch(session, &action(change)).await.map(drop)
     }
 
-    /// From now on, the agent works in this folder. Only while it isn't working.
-    pub async fn move_session(&self, session: &str, folder: Uri) -> Done {
+    /// What would be deleted together with these sessions.
+    pub async fn goes_along(&self, sessions: Vec<Uri>) -> Result<Along, Failure> {
+        let params = GoesAlong {
+            channel: ROOT_RESOURCE_URI.into(),
+            sessions,
+        };
+        self.request(extension::GOES_ALONG, params).await
+    }
+
+    /// From now on, the agent works in this folder. Without one, it's a chat. Only while it isn't working.
+    pub async fn move_session(&self, session: &str, folder: Option<Uri>) -> Done {
         let params = MoveSession {
             channel: session.to_owned(),
             folder,
