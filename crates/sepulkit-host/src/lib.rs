@@ -78,7 +78,7 @@ use sepulkit_tools::{Access, Commands, Locks, Ongoing};
 
 pub use self::{
     keys::{Offer, Open},
-    program::{main, offers},
+    program::{key_files, main, offers},
     settings::for_strangers,
     sign_in::{Account, SignedIn, User},
     sources::Source,

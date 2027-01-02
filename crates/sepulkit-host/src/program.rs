@@ -52,8 +52,7 @@ fn parts(place: &Place, store: &Store, hidden: &Hidden) -> Result<Parts, String>
     let (saved, strangers) = (Some(place.saved()), Some(for_strangers(place)));
     let hides = hidden.clone();
     let tools = Tools::with_programs(own_settings, &own_programs(), saved, strangers, hides)?;
-    let keys = [SECRET_FILES, KEY_FILES].into_iter().flatten();
-    tools.guard_keys(keys.map(|name| place.folder.join(name)).collect());
+    tools.guard_keys(key_files(place));
     // Before any session opens. The store is open, so there's no other host.
     for note in tools.finish_changes(place.folder.join(CHANGES)) {
         tracing::warn!("the last host died while it changed files: {note}");
@@ -127,6 +126,12 @@ pub fn offers(place: &Place, blobs: &Arc<dyn Blobs>, server: Option<&str>) -> Ve
     ]
     .map(offer)
     .into()
+}
+
+/// The files with keys and passwords of the user. No agent reads one of them without a question.
+pub fn key_files(place: &Place) -> Vec<PathBuf> {
+    let names = [SECRET_FILES, KEY_FILES].into_iter().flatten();
+    names.map(|name| place.folder.join(name)).collect()
 }
 
 /// Everything in the folder, except the logs and where agents may write.

@@ -834,6 +834,24 @@ async fn only_the_user_decides_about_sources() {
     assert_eq!(sources(&client_of(&rig).await).len(), 1);
 }
 
+/// Somebody who wants it gets around this. But nobody should open that file by accident.
+#[test]
+fn an_agent_asks_before_it_reads_the_file_with_keys() {
+    let companies = Companies::new(&[KEY]);
+    let rig = start_with(&companies, &[(REAL_TOOLS, "1")]);
+    add(&rig, "anthropic", KEY);
+    fine(&rig, &["trust", rig.project().to_str().unwrap()]);
+    let file = key_file(&rig).display().to_string();
+    for step in [
+        call("read", json!({ "path": file })),
+        call("shell", json!({ "command": format!("cat '{file}'") })),
+    ] {
+        let done = sepulkit(&rig, &["new", &prompt("Look", &[step, say("Fine.")])]);
+        let why = "This reads keys or passwords that you've given to Sepulkit.";
+        assert!(done.code == 3 && done.err.contains(why), "{done:?}");
+    }
+}
+
 /// OpenRouter has hundreds of models. Nobody needs all of them in every window.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_list_is_there_for_whoever_searches() {

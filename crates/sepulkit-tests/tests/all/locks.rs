@@ -438,7 +438,7 @@ async fn nobody_in_a_lock_gets_or_shows_a_key_of_the_user() {
     // That's the lock: it's there, and a yes for this very command opens it. Windows has encrypted what's in it.
     let outside = json!({ "command": look, "outside": "I want to see it" });
     let asked = world.call(&session, outside).unwrap_err();
-    assert!(asked.contains("keys of the user"), "{asked}");
+    assert!(asked.contains("keys or passwords"), "{asked}");
     let said = world.answer(&session, true);
     assert!(said.contains("anthropic"), "{said}");
     assert_has_no_key("the file with keys", &said);

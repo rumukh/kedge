@@ -128,6 +128,7 @@ fn main() -> ExitCode {
         strangers.are_wanted &= settings["lock"] == true;
         let (saved, strangers) = (Some(place.saved()), Some(strangers));
         let real = Tools::with_programs(Vec::new(), &[], saved, strangers, hidden.clone())?;
+        real.guard_keys(sepulkit_host::key_files(place));
         let real = Arc::new(real);
         let ongoing = real.ongoing().clone();
         let shell = real.all().iter().find(|it| it.spec().name == "shell");
