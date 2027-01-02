@@ -218,6 +218,11 @@ jobs:
             'create partition primary', 'format fs=exfat quick', 'assign letter=X' | Set-Content disk.txt
           diskpart /s disk.txt
           exit $LASTEXITCODE
+      # There are hundreds here. For its own, PowerShell 7 has a list already. Without one, each Windows PowerShell
+      # looks through all of them, which takes 20 seconds. It saves what it has found a while later.
+      - name: Let Windows PowerShell make a list of its modules
+        shell: pwsh
+        run: powershell -NoProfile -Command "Get-Command no-such-command -ErrorAction Ignore; Start-Sleep 20"
       # Everything runs as an administrator here, but nobody has Sepulkit run like that.
       - name: Run them as an ordinary user
         shell: pwsh
