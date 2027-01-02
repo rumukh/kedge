@@ -256,6 +256,9 @@ pub const ALL: &[Test] = &[
     (
         "a_turn_ends_with_what_it_has_changed",
         outcome::a_turn_ends_with_what_it_has_changed,
+    ),
+    (
+        "what_an_agent_has_changed_can_be_taken_back",
         outcome::what_an_agent_has_changed_can_be_taken_back,
     ),
     ("what_was_written_outlives_its_session", || {

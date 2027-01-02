@@ -211,33 +211,39 @@ impl File<'_> {
     }
 
     /// For everything that the agent has changed in it. `changes` are those that have a row of their own, and
-    /// `has_more` says whether there are others. `None` if nobody needs it, because there's only one.
+    /// `has_more` says whether there are others. `None` if nobody needs it, because there's only one. Otherwise it stays
+    /// there, whatever somebody takes back, so nothing below it moves.
     pub fn whole(&self, changes: &[Part], has_more: bool) -> Option<Offer> {
-        let has_own_row = |it: &&Undone| matches!(&it.parts[..], [only] if changes.contains(only));
         let all = changes.len();
+        let several = |count: usize| match count {
+            2 if all == 2 => "both changes".to_owned(),
+            _ if count == all => format!("all {} changes", words::grouped(count)),
+            1 => "the other change".to_owned(),
+            _ => format!("the other {} changes", words::grouped(count)),
+        };
+        let are_back = |count: usize| match count {
+            0 | 1 => "Taken back".to_owned(),
+            2 if all == 2 => "Both changes are taken back".to_owned(),
+            _ if count == all => format!("All {} changes are taken back", words::grouped(count)),
+            _ => format!("{} changes are taken back", words::grouped(count)),
+        };
+        let has_own_row = |it: &&Undone| matches!(&it.parts[..], [only] if changes.contains(only));
         if let Some(undone) = self.file.undone.iter().rev().find(|it| !has_own_row(it)) {
-            let done = match undone.parts.len() {
-                0 | 1 => "Taken back".to_owned(),
-                2 if all == 2 => "Both changes are taken back".to_owned(),
-                many if many == all => {
-                    format!("All {} changes are taken back", words::grouped(many))
-                }
-                many => format!("{} changes are taken back", words::grouped(many)),
-            };
+            let done = are_back(undone.parts.len());
             return Some(self.offer(None, Some((undone, done)), Some(PUT_BACK.into())));
         }
         let left = changes.iter().filter(|it| !self.is_undone(it)).count();
-        let button = match left {
-            _ if !self.file.can_undo => return None,
-            _ if has_more => "Take back all changes".to_owned(),
-            0 if all == 0 => TAKE_BACK.to_owned(),
-            // That one has a row of its own.
-            0 | 1 => return None,
-            2 if all == 2 => "Take back both changes".to_owned(),
-            many if many == all => format!("Take back all {} changes", words::grouped(many)),
-            many => format!("Take back the other {} changes", words::grouped(many)),
+        let (done, button) = match left {
+            _ if has_more => (None, Some(format!("{TAKE_BACK} all changes"))),
+            _ if all == 1 => return None,
+            0 if all == 0 => (None, Some(TAKE_BACK.to_owned())),
+            // Each of them has gone on its own, and only comes back like that.
+            0 => (Some(are_back(all)), None),
+            left => (None, Some(format!("{TAKE_BACK} {}", several(left)))),
         };
-        Some(self.offer(None, None, Some(button)))
+        let mut offer = self.offer(None, None, button.filter(|_| self.file.can_undo));
+        offer.done = done;
+        (offer.done.is_some() || self.file.can_undo).then_some(offer)
     }
 }
 

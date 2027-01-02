@@ -6,7 +6,7 @@ use gpui_kit::App;
 use sepulkit_desktop::view::pane::Pane;
 use sepulkit_tests::{
     REAL_TOOLS,
-    script::{call, say},
+    script::{Step, call, say},
 };
 use sepulkit_transcript::{call::Detail, document::Content};
 use serde_json::json;
@@ -80,7 +80,11 @@ async fn take_back(app: &mut Driver) {
             "write",
             json!({ "path": "more.rs", "content": "fn more() {}\n" }),
         ),
-        call("shell", json!({ "command": "echo Its >> notes.txt" })),
+        // Somebody has to look at the files before that. With a real model, there's always enough time.
+        Step {
+            pause: 2_000,
+            ..call("shell", json!({ "command": "echo Its >> notes.txt" }))
+        },
         say("Done."),
     ];
     send(app, "Rename both", &steps).await;
@@ -92,7 +96,11 @@ async fn take_back(app: &mut Driver) {
     app.picture("back-1-before");
 
     app.click_label("Take back the change at line 2");
-    until_undos(app, &["Take back", "Put back"]).await;
+    until_undos(
+        app,
+        &["Take back the other change", "Put back", "Take back"],
+    )
+    .await;
     assert_eq!(
         fs::read_to_string(file("main.rs")).unwrap(),
         long("a", "newer")

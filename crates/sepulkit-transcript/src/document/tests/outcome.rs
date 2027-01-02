@@ -526,9 +526,18 @@ fn each_change_and_each_file_can_be_taken_back() {
         (
             own("a.rs", 3, &[&[1], &[0]]),
             &[
+                "[Take back the other change]",
                 "Taken back [Put back]",
                 "⋯ Taken back [Put back]",
                 "⋯ [Take back]",
+            ],
+        ),
+        (
+            own("a.rs", 2, &[&[1], &[0]]),
+            &[
+                "Both changes are taken back",
+                "Taken back [Put back]",
+                "⋯ Taken back [Put back]",
             ],
         ),
         // What has gone together only comes back together.
@@ -562,8 +571,11 @@ fn each_change_and_each_file_can_be_taken_back() {
         // Whoever may only watch sees the same, without the buttons.
         let changes = follower.document.set_view_only(true);
         follower.apply(changes);
-        let buttons = |row: &String| row.contains('[');
-        assert!(!follower.undos().iter().any(buttons));
+        let without = |row: &&str| row.split('[').next().unwrap().trim().to_owned();
+        assert_eq!(
+            follower.undos(),
+            expected.iter().map(without).collect::<Vec<_>>()
+        );
         assert_eq!(follower.undo(0, false), None);
         let changes = follower.document.set_view_only(false);
         follower.apply(changes);
@@ -724,16 +736,15 @@ fn taking_something_back_has_an_answer() {
     assert_eq!(
         follower.undos(),
         [
+            "[Take back the other change]",
             "Taken back [Put back] Done Took back one change in a.rs.",
             "⋯ [Take back]"
         ]
     );
-    // Only the row for all changes isn't needed any more.
-    let mut after = keys(&follower);
-    after.insert(3, before[3]);
-    assert_eq!(before, after);
+    // Nothing has moved.
+    assert_eq!(keys(&follower), before);
 
-    let order = follower.undo(0, false).unwrap();
+    let order = follower.undo(1, false).unwrap();
     let wanted = order.params(String::new());
     let expected = (true, Some("a.rs 0".to_owned()), None);
     assert_eq!((wanted.puts_back, wanted.undone, wanted.part), expected);
@@ -741,7 +752,7 @@ fn taking_something_back_has_an_answer() {
 
     // Whoever goes on doesn't have to read it again later.
     follower.click(".  > quiet: b.rs (+1 −0)");
-    assert_eq!(follower.undos()[0], "Taken back [Put back]");
+    assert_eq!(follower.undos()[1], "Taken back [Put back]");
 
     // Somebody else has taken something back, and the client has lost the connection for a while.
     undo::has_new_list(&mut chat.state, order.turn(), "x:/list?2", None);
