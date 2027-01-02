@@ -17,8 +17,8 @@ use sepulkit_core::{agent::Limits, id::SessionId, model::ModelInfo};
 use sepulkit_store::Store;
 
 use crate::{
-    Background, Found, FoundState, ImportError, Imported, List, Log, LogPlace, Models, News,
-    Progress, Project, Recent, Source, What,
+    Background, Beginnings, Begun, Found, FoundState, ImportError, Imported, List, Log, LogPlace,
+    Models, News, Progress, Project, Recent, Source, Starters, What,
     attempts::Attempts,
     background,
     choice::Choice,
@@ -47,6 +47,7 @@ struct Inner {
     scratch: PathBuf,
     models: Mutex<Models>,
     memory: Mutex<Memory>,
+    starters: Starters,
     attempts: Mutex<Attempts>,
     /// What the last look has found, by the IDs of all copies, and which one that is.
     known: Mutex<HashMap<SessionId, (Arc<Listed>, u32)>>,
@@ -132,6 +133,7 @@ impl Importer {
             scratch,
             models: Mutex::default(),
             memory: Mutex::new(Memory::open(folder.join("import.json"))?),
+            starters: Starters::open(folder),
             attempts: Mutex::new(Attempts::open(folder.join("attempts.json"))),
             known: Mutex::default(),
             results: Mutex::default(),
@@ -145,13 +147,31 @@ impl Importer {
         lock(&self.0.models).0 = models.to_vec();
     }
 
+    /// Who has started which session.
+    pub fn starters(&self) -> &Starters {
+        &self.0.starters
+    }
+
+    /// The sessions of the CLI that have begun since the last time, as soon as it's clear who has them open.
+    /// Somebody should look about once a second while there may be new ones.
+    pub fn begun(&self, last: &mut Beginnings) -> Vec<Begun> {
+        last.look(&self.0.home).unwrap_or_else(|error| {
+            tracing::debug!(%error, "couldn't look for new sessions of the CLI");
+            Vec::new()
+        })
+    }
+
     /// Looks for sessions. That takes a few tenths of a second, because it doesn't read any logs.
     pub fn list(&self) -> Result<List, ImportError> {
-        let (listed, problems) = copilot::list(&self.0.home, &self.0.scratch)?;
+        let look = copilot::look(&self.0.home, &self.0.scratch)?;
         let imported = self.imported()?;
+        let is_gone = |name: &str| {
+            !imported.contains_key(name) && !copilot::place(&self.0.home, name).exists()
+        };
+        self.0.starters.hear(&look.sessions, &look.in_app, is_gone);
         let mut known = HashMap::new();
         let mut sessions = Vec::new();
-        for listed in listed {
+        for listed in look.sessions {
             let listed = Arc::new(listed);
             let newest = imported.get(&listed.name);
             let copy = newest.map(|newest| newest.copy);
@@ -170,12 +190,16 @@ impl Importer {
         }
         sessions.sort_by_key(|found| std::cmp::Reverse((found.changed, found.id)));
         *lock(&self.0.known) = known;
-        Ok(List { sessions, problems })
+        Ok(List {
+            sessions,
+            problems: look.problems,
+        })
     }
 
     fn found(&self, id: SessionId, listed: &Listed, newest: Option<&Source>) -> Found {
         Found {
             id,
+            name: listed.name.clone(),
             title: listed.title.clone(),
             folder: listed.folder.clone(),
             created: listed.created,
@@ -183,6 +207,7 @@ impl Importer {
             is_archived: listed.is_archived,
             project: listed.project.clone(),
             is_chat: listed.is_chat,
+            started_by: self.0.starters.of(&listed.name),
             client: listed.client,
             size: listed.stamp.size,
             is_left_out: !self.is_wanted(&listed.name, newest),
@@ -555,7 +580,7 @@ impl Drop for Running<'_> {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // None of them is ever left half changed.
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
