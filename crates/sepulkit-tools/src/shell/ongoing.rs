@@ -132,7 +132,7 @@ pub struct Look {
     pub silence: Duration,
     /// How much processor time it has used, together with everything that it has started, and with the
     /// servers of build tools that may work for it. The next host doesn't know what those have done before,
-    /// so this can also be less after a while. `None` if nobody can say that.
+    /// so this can also be less after a while. `None` as long as nobody has measured it.
     pub used: Option<Duration>,
     /// How many bytes it has read and written, without those servers. The same goes for this.
     pub moved: Option<u64>,

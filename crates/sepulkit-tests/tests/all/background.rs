@@ -484,10 +484,6 @@ async fn a_command_survives_a_crash_of_its_session() {
 /// Nobody has said anything for a day, and the command hasn't done anything either.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_everybody_has_forgotten_is_stopped() {
-    // On macOS, nobody can say how much a command computes.
-    if cfg!(target_os = "macos") {
-        return;
-    }
     let rig = Rig::new();
     rig.start_host_with(&[(FORGET, "4800")]);
     let mut client = rig.client().await;
@@ -732,9 +728,7 @@ fn a_command_that_is_at_work_goes_on_after_its_limit() {
     let first = turns[0].to_string();
     let said = "It's still at work after its limit of 2 s: its last output came ";
     let (_, rest) = first.split_once(said).unwrap();
-    // On macOS, nobody knows more than that.
-    let knows_more = rest.contains(" s ago, and in the last ");
-    assert_eq!(knows_more, !cfg!(target_os = "macos"), "{first}");
+    assert!(rest.contains(" s ago, and in the last "), "{first}");
     let second = turns[1]["message"]["text"].as_str().unwrap();
     assert!(second.contains(" with exit code 0: "), "{second}");
     assert_eq!(
