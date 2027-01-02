@@ -1407,6 +1407,7 @@ fn deciding_for_the_user() {
         sepulkit settings keep-cache on                            ## changes what Sepulkit does by itself
         sepulkit --on server settings import-all off               ## changes what Sepulkit does by itself
         echo "/settings keep-cache on" | sepulkit open last        ## changes what Sepulkit does by itself
+        sepulkit changes --undo a.txt --sure                       ## `sepulkit changes --sure` can also take back what somebody else has written.
         sepulkit delete old                                        ## `sepulkit delete` deletes sessions with everything in them.
         sepulkit rm old older                                      ## deletes sessions
         sepulkit stop-host                                         ## stops what all agents are doing

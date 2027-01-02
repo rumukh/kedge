@@ -131,6 +131,7 @@ fn everything_behind_the_line_comes_with_a_click() {
         by: by.into(),
         diff,
         content,
+        ..Difference::default()
     };
     let whole = WholeSession {
         files: 5,

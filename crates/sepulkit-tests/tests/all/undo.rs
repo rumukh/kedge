@@ -3,7 +3,7 @@
 
 use std::{fs, thread};
 
-use ahp_types::state::{ResponsePart, Turn};
+use ahp_types::state::{ResponsePart, ToolCallState, Turn};
 use sepulkit_link::{
     changes::{Changes, Part, Summary, UNDO, Undid, Undo},
     extension::{self, NoteExtra},
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::{
     real::Real,
-    rig::{Talk, wait_until},
+    rig::{Follower, Talk, calls, wait_until},
 };
 
 /// What's in the project before an agent begins.
@@ -227,8 +227,8 @@ fn the_agent_hears_what_was_taken_back() {
     assert_eq!(it.0.notes(), [note, again]);
 }
 
-/// It knows that it has done it, so nobody has to tell it. And only the user can agree to lose what somebody else may have
-/// done.
+/// It knows that it has done it, so nobody has to tell it. And it can't say by itself that it's fine to lose what somebody
+/// else may have done.
 #[test]
 fn an_agent_takes_back_its_own_work() {
     let it = Project::new();
@@ -240,7 +240,7 @@ fn an_agent_takes_back_its_own_work() {
         shell("sepulkit changes --redo text.txt"),
         shell("sepulkit changes"),
         shell("echo one > made.txt"),
-        shell("sepulkit changes --undo made.txt --sure"),
+        shell("sepulkit changes --undo made.txt"),
         say("Done."),
     ];
     it.0.fine(&["new", "--id", "one", &prompt("Write", &steps)]);
@@ -255,8 +255,8 @@ fn an_agent_takes_back_its_own_work() {
     let list = "1 file changed +1 −1 · no check seen\n  text.txt +1 −1\n";
     assert!(results[5].starts_with(list), "{}", results[5]);
     let asks = "`made.txt` has changed while `echo one > made.txt` ran, or just before that. So some of this can be \
-                from somebody else, and that would be taken back, too. Only the user can say whether that's fine. So \
-                ask them, or change the file yourself.\nExit code: 3";
+                from somebody else, and that would be taken back, too. Only the user can say whether that's fine. \
+                With `--sure`, this asks them.\nExit code: 3";
     assert_eq!(results[7], asks);
     assert_eq!(it.read("text.txt").unwrap(), WRITTEN.replace("two", "2"));
 
@@ -277,19 +277,76 @@ fn an_agent_takes_back_its_own_work() {
     let refused = "That's the work of another agent. Only that one can take it back, or the user.";
     assert!(it.0.results()[0].contains(refused), "{:?}", it.0.results());
 
-    // The user can say yes, and everything can be put back, also what the agent itself had taken back in its turn.
+    // Everything can be put back, also what the agent itself had taken back in its turn.
     assert_eq!(it.redo("one", "text.txt").0, 0);
     assert_eq!(it.redo("one", "text.txt").0, 0);
     assert_eq!(it.read("text.txt").unwrap(), WRITTEN);
+    // The user can say yes themselves, or to the agent.
     let (code, asks) = it.undo("one", "made.txt");
     assert!(
         code == 3 && asks.ends_with("`--sure` takes it back all the same."),
         "{asks}"
     );
-    assert!(it.read("made.txt").is_some());
     let sure = ["changes", "one", "--undo", "made.txt", "--sure"];
     assert_eq!(it.sepulkit(&sure).0, 0);
     assert_eq!(it.read("made.txt"), None);
+    assert_eq!(it.redo("one", "made.txt").0, 0);
+    let steps = [
+        shell("sepulkit changes --undo made.txt --sure"),
+        say("Done."),
+    ];
+    let (code, asks) = it.sepulkit(&["prompt", "one", &prompt("And the other one", &steps)]);
+    let why = "can also take back what somebody else has written";
+    assert!(code == 3 && asks.contains(why), "{asks}");
+    assert!(it.read("made.txt").is_some());
+    let question: Value = serde_json::from_str(&it.0.fine(&["question", "one", "--json"])).unwrap();
+    let call = question["call"].as_str().unwrap();
+    it.0.fine(&["approve", "one", "--call", call]);
+    it.0.fine(&["wait", "one"]);
+    assert_eq!(it.read("made.txt"), None);
+}
+
+/// An agent that hides it from the question gets nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_call_that_the_user_has_seen_is_sure() {
+    let it = Project::new();
+    let go = it.0.rig.project().with_file_name("go");
+    let wait = match cfg!(windows) {
+        true => "while (!(Test-Path ../go)) { Start-Sleep -Milliseconds 50 }",
+        false => "until [ -e ../go ]; do sleep 0.05; done",
+    };
+    // Nobody can say what a command has changed if nobody has looked before it.
+    let steps = [
+        shell("sepulkit changes"),
+        shell("echo one > made.txt"),
+        say("Done."),
+    ];
+    it.0.fine(&["new", "--id", "one", &prompt("Write", &steps)]);
+    let text = prompt("Wait", &[shell(wait), say("Done.")]);
+    let id = it.0.fine(&["prompt", "one", "--no-wait", &text]);
+    let mut client = it.0.rig.client().await;
+    let talk = Talk::named("one");
+    client.open(&talk, None).await;
+    let running = |it: &Follower| {
+        let turn = it.mirror.chats.get(&talk.chat)?.active_turn.as_ref()?;
+        match calls(&turn.response_parts).next()? {
+            ToolCallState::Running(call) => Some(call.tool_call_id.clone()),
+            _ => None,
+        }
+    };
+    let call = client.until("a command that runs", running).await;
+    let wish = Undo {
+        channel: talk.session.clone(),
+        file: "made.txt".into(),
+        is_sure: true,
+        call: Some(call),
+        ..Undo::default()
+    };
+    let answer = client.client.request::<Undid>(UNDO, &wish).await.unwrap();
+    assert!(matches!(answer, Undid::Asks { .. }), "{answer:?}");
+    assert!(it.read("made.txt").is_some());
+    fs::write(go, "").unwrap();
+    it.0.fine(&["wait", "one", id.trim()]);
 }
 
 /// Some files are only changed by an agent if the user agrees, such as the instructions for all agents. Here, nobody would
@@ -314,6 +371,7 @@ fn an_agent_takes_nothing_back_where_it_has_to_ask() {
     let (code, said) = it.undo("one", name);
     assert!(code == 0 && !file.exists(), "{said}");
 }
+
 /// It's possible at any time with what an earlier turn has done. Only the one that's still running belongs to the agent.
 #[test]
 fn an_agent_can_be_at_work_meanwhile() {

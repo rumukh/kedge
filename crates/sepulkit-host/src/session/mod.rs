@@ -246,8 +246,11 @@ pub enum Job {
         call: Option<ExecutionId>,
         answer: mpsc::Sender<Option<UntilNow>>,
     },
-    /// Where the agent works, and whether nobody is asked before its calls.
-    Place(mpsc::Sender<(Workplace, bool)>),
+    /// Where the agent works, and whether the user has agreed to this call of it, or to all.
+    Place {
+        call: ExecutionId,
+        answer: mpsc::Sender<(Workplace, bool)>,
+    },
     /// Somebody has taken back something that the agent had done, or has put it back again. The answer is whether
     /// that's saved.
     Undone {
@@ -924,10 +927,11 @@ impl Actor {
                     open.changes.watcher.show(call, answer);
                 }
             }
-            Job::Place(answer) => {
+            Job::Place { call, answer } => {
                 if let Ok(open) = self.open() {
                     let place = open.place(RequestId::new(), None);
-                    let _ = answer.send((place, open.allowed.is_some()));
+                    let is_allowed = open.allowed.is_some() || open.agent.agent().is_approved(call);
+                    let _ = answer.send((place, is_allowed));
                 }
             }
             Job::Undone { done, answer } => {

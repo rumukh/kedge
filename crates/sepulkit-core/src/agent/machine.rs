@@ -631,6 +631,12 @@ impl Agent {
             })
     }
 
+    /// Whether this call runs because the user has agreed to it.
+    pub fn is_approved(&self, call: ExecutionId) -> bool {
+        let mut calls = self.state.calls.iter().filter(|it| it.id == call);
+        calls.any(|it| matches!(it.phase, Phase::Started { approved: true, .. }))
+    }
+
     /// The calls that need the user's approval.
     pub fn questions(&self) -> Vec<Call> {
         let calls = self.state.calls.iter();
