@@ -51,7 +51,7 @@ use crate::{
     outbox::{OnItsWay, Outbox, PATIENCE, Packed},
     settings::Settings,
     store::{self, Saved, Store},
-    work::{Undone, When},
+    work::When,
 };
 
 mod asks;
@@ -964,22 +964,13 @@ impl Pane {
             }
             Want::Undo(order) => {
                 let session = self.key.session.clone();
-                let done = {
+                let answer = {
                     let order = order.clone();
-                    cx.background_spawn(async move { link.undo(&order, &session, &chat).await })
+                    cx.background_spawn(async move { link.undo(&order, &session).await })
                 };
                 cx.spawn(async move |_, cx| {
-                    let done = done.await;
+                    let answer = answer.await.map_err(|problem| problem.to_string());
                     let _ = transcript.update(cx, |transcript, cx| {
-                        let answer = match done {
-                            Ok(Undone { answer, list }) => {
-                                if let Some((read, content)) = list {
-                                    transcript.loaded(&read, Ok(content), cx);
-                                }
-                                Ok(answer)
-                            }
-                            Err(problem) => Err(problem.to_string()),
-                        };
                         transcript.undone(&order, answer, cx);
                     });
                 })

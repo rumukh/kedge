@@ -407,6 +407,37 @@ class ConversationTest {
         assertTrue("${below()}", below() >= list.layoutInfo.viewportEndOffset / 3)
     }
 
+    /** What the host says about it also changes the line above, and that may get longer. */
+    @Test
+    fun `a button stays below the finger`() {
+        val told = scene("taken-back")
+        val session = (told.first() as Show.Talk).session
+        val rows = told.filterIsInstance<Show.Rows>().first().changes.single().rows
+        val phone = phone(told)
+        compose.setContent { Theme { ConversationScreen(phone, session, null, {}, {}, {}, {}) } }
+        compose.waitForIdle()
+        val list = phone.conversation(session).list
+        val button = rows.first { (it.content as? Content.Undo)?.edge != null }.id
+        val top = { list.layoutInfo.visibleItemsInfo.first { it.key == button }.offset }
+        val at = rows.indexOfLast { (it.content as? Content.Line)?.title?.text?.startsWith("4 files") == true }
+        val changeLine = { lines: Int ->
+            val line = (rows[at].content as Content.Line).copy(note = "Another line. ".repeat(lines * 4))
+            val change = Change(at, 1, listOf(rows[at].copy(content = line)))
+            compose.runOnIdle { phone.take(Show.Rows(session, false, listOf(change), null)) }
+            compose.waitForIdle()
+        }
+        val before = top()
+        compose.onNodeWithContentDescription("Put back the change at line 43").performClick()
+        for (lines in listOf(4, 5)) {
+            changeLine(lines)
+            assertEquals(before, top())
+        }
+        // Once they've gone somewhere else, it's like everywhere.
+        compose.runOnIdle { phone.conversation(session).hasMoved = true }
+        changeLine(6)
+        assertTrue("${top()} after $before", top() > before)
+    }
+
     /** Each change has a button of its own. For people who can't see that, they say which one it is. */
     @Test
     fun `changes can be taken back`() {

@@ -23,6 +23,8 @@ pub struct Offer {
     /// What stays as it is.
     pub hint: &'static str,
     pub state: State,
+    /// The list that it's in is out of date, and the new one is still on its way.
+    pub is_old: bool,
     undo: Undo,
 }
 
@@ -46,8 +48,8 @@ pub enum State {
     Ready,
     /// The host is at it.
     UnderWay,
-    /// The host has done it, and says this.
-    Done(Rich),
+    /// The host has done it, and says this. The second one is where the list is that knows it.
+    Done(Rich, Option<Uri>),
     /// It isn't certain that all of it was the agent. So somebody has to want it all the same.
     Asks(Rich),
     /// Nothing has happened, and this is why.
@@ -75,7 +77,7 @@ impl State {
     pub(crate) fn of(answer: Result<Undid, String>) -> Self {
         let says = |text: &str| Rich::sentence(&sentence::with_clear_quotes(&safe::message(text)));
         match answer {
-            Ok(Undid::Done { text, .. }) => Self::Done(says(&text)),
+            Ok(Undid::Done { text, list }) => Self::Done(says(&text), list),
             Ok(Undid::Asks { text }) => Self::Asks(says(&text)),
             Ok(Undid::Stopped { text, .. }) => Self::Stopped(says(&text)),
             Err(problem) => Self::Stopped(Rich::literal(&safe::message(&problem))),
@@ -85,8 +87,17 @@ impl State {
     /// What the host says about it.
     pub fn text(&self) -> Option<&Rich> {
         match self {
-            Self::Done(text) | Self::Asks(text) | Self::Stopped(text) => Some(text),
+            Self::Done(text, _) | Self::Asks(text) | Self::Stopped(text) => Some(text),
             Self::Ready | Self::UnderWay => None,
+        }
+    }
+
+    /// Whether it still counts as soon as this is the list. Everything else was about the last one.
+    pub(crate) fn is_about(&self, list: &str) -> bool {
+        match self {
+            Self::UnderWay => true,
+            Self::Done(_, new) => new.as_deref() == Some(list),
+            Self::Ready | Self::Asks(_) | Self::Stopped(_) => false,
         }
     }
 }
@@ -107,13 +118,14 @@ impl Offer {
         has_gap || self.done.is_some() || self.button.is_some()
     }
 
+    /// Whether its buttons count at the moment.
+    pub fn is_ready(&self) -> bool {
+        !self.is_old && self.state != State::UnderWay
+    }
+
     /// What the host has to do if somebody presses the button, or if they say that they want it all the same.
     pub(crate) fn order(&self, is_sure: bool) -> Option<Undo> {
-        let can_press = match self.state {
-            State::UnderWay => false,
-            State::Asks(_) => is_sure,
-            State::Ready | State::Done(_) | State::Stopped(_) => !is_sure,
-        };
+        let can_press = self.is_ready() && matches!(self.state, State::Asks(_)) == is_sure;
         (can_press && self.button.is_some()).then(|| Undo {
             is_sure,
             ..self.undo.clone()
@@ -148,6 +160,7 @@ impl File<'_> {
             done: undone.map(|(_, done)| done),
             button: button.filter(|_| !self.is_view_only),
             state: State::Ready,
+            is_old: false,
             undo: Undo {
                 turn: Some(self.turn.to_owned()),
                 file: self.file.name.clone(),

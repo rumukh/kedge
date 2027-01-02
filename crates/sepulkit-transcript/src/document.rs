@@ -277,6 +277,14 @@ impl Document {
         new.any(|rows| rows.start <= last && first < rows.end)
     }
 
+    /// Whether one of these changes, which have just been made, is in the same part of its turn.
+    pub fn is_beside(&self, key: Key, changes: &[Change]) -> bool {
+        let mut new = changes
+            .iter()
+            .flat_map(|it| &self.rows[it.old.start..it.old.start + it.new]);
+        new.any(|row| (row.key.turn, row.key.part) == (key.turn, key.part))
+    }
+
     /// The last row of a box around code that starts with this row.
     pub fn end_of_box(&self, first: usize) -> usize {
         let rest = self.rows[first + 1..].iter();
@@ -389,10 +397,9 @@ impl Document {
             turn.is_stale |= has_changed || turn.is_live() && is_active_elsewhere;
             if has_changed && turn.take_new_list() {
                 has_new_list = true;
-                // What the host has said was about the old one. Only what it still has to say is about this one.
-                let number = turn.number;
+                let list = turn.outcome().map_or("", |it| &it.summary.list);
                 let undos = &mut self.around.undos;
-                undos.retain(|it, state| it.turn != number || *state == undo::State::UnderWay);
+                undos.retain(|it, state| it.turn != turn.number || state.is_about(list));
             }
         }
         if has_new_list {
@@ -512,7 +519,7 @@ impl Document {
         self.set_undo(key, undo::State::Ready)
     }
 
-    /// What has come of it, or why nobody knows. If something has changed, the chat has to say where the new list is.
+    /// What has come of it, or why nobody knows. If something has changed, the chat says where the new list is.
     pub fn undone(&mut self, order: &undo::Order, answer: Result<Undid, String>) -> Vec<Change> {
         self.set_undo(order.key, undo::State::of(answer))
     }

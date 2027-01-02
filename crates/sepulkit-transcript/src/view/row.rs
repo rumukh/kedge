@@ -240,7 +240,11 @@ impl RowView {
     /// Does what a spot is for.
     pub(super) fn act(&self, spot: Spot) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         let (transcript, key) = (self.shared.transcript.clone(), self.row.key);
-        move |_, window, cx| {
+        move |click, window, cx| {
+            // The host may have been faster than the second click of two. By then, the button says something else.
+            if matches!(spot, Spot::Undo | Spot::UndoAnyway) && click.click_count() > 1 {
+                return;
+            }
             // It's gone if the window is closing.
             let _ = transcript.update(cx, |transcript, cx| {
                 transcript.click(key, spot, window, cx);
@@ -1019,7 +1023,7 @@ impl RowView {
             self.label(text, Class::Code).text_color(palette.muted)
         });
         let says = match &offer.state {
-            undo::State::Done(text) => Some(self.text(text, Class::Small)),
+            undo::State::Done(text, _) => Some(self.text(text, Class::Small)),
             _ => offer
                 .done
                 .clone()
@@ -1035,8 +1039,8 @@ impl RowView {
                 Some(_) => button.xsmall().ghost(),
                 None => button.small().outline(),
             };
-            let is_ready = offer.state != undo::State::UnderWay;
-            self.button(button, Spot::Undo, is_ready).flex_none()
+            self.button(button, Spot::Undo, offer.is_ready())
+                .flex_none()
         });
         let line = div()
             .w_full()

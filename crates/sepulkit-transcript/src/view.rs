@@ -217,6 +217,9 @@ pub struct Transcript {
     /// What the user has opened last. Until they go somewhere else, which the second one says in the same
     /// way, they also want to see what's still being loaded for that.
     opened: Option<(Key, usize)>,
+    /// The row with the button that the user has pressed last, if that also changes what's above it. It stays below the
+    /// mouse until they go somewhere else, and the second one says that, too.
+    stays: Option<(Key, usize)>,
     /// What was at the top of the view in the last picture, and which share of it was above that.
     /// The second one is [`Self::is_going`].
     last_place: (Option<(Key, f32)>, bool, usize),
@@ -349,6 +352,7 @@ impl Transcript {
             scale: 1.0,
             going_to: None,
             opened: None,
+            stays: None,
             last_place: (None, false, 0),
             focus: cx.focus_handle().tab_stop(true),
             last_look: None,
@@ -601,6 +605,12 @@ impl Transcript {
         if changes.is_empty() {
             return;
         }
+        if let Some((key, moves)) = self.stays
+            && moves == self.scroll.moves()
+            && self.document.is_beside(key, changes)
+        {
+            self.hold(key);
+        }
         let rows = self.document.rows();
         self.scroll.change(changes, |index| {
             let row = &rows[index];
@@ -628,6 +638,11 @@ impl Transcript {
         self.look_through_soon(cx);
         self.go_on_to_hit(cx);
         self.selection_changed(cx);
+    }
+
+    fn hold(&mut self, key: Key) {
+        self.scroll.hold(key);
+        self.stays = Some((key, self.scroll.moves()));
     }
 
     /// A content has been loaded, see [`Want::Read`].
@@ -742,8 +757,7 @@ impl Transcript {
     }
 
     /// What has come of it if somebody wanted to take something back, see [`Want::Undo`]. If the host has done it, the
-    /// chat has to say where the new list is, see [`Document::undone`]. That list should be [loaded](Self::loaded)
-    /// before that, or the old one is gone until the new one is there.
+    /// chat says where the new list is.
     pub fn undone(
         &mut self,
         order: &undo::Order,
@@ -973,7 +987,11 @@ impl Transcript {
             return;
         }
         // Everything else can only happen once, or does no harm.
-        if is_new || !matches!(spot, Spot::Link(_) | Spot::SignIn | Spot::Recording(_)) {
+        let needs_press = matches!(
+            spot,
+            Spot::Link(_) | Spot::SignIn | Spot::Recording(_) | Spot::Undo
+        );
+        if is_new || !needs_press {
             self.act(key, spot, cx);
         }
     }
@@ -1034,7 +1052,8 @@ impl Transcript {
             (Spot::Toggle, _) => {
                 let key = Document::opener(key);
                 let index = self.document.find(key).unwrap_or(index);
-                self.scroll.hold(self.document.held_by(index));
+                let held = self.document.held_by(index);
+                self.scroll.hold(self.document.rows()[held].key);
                 let changes = self.document.toggle(key);
                 self.apply(&changes, cx);
                 self.show_opened(key);
@@ -1066,6 +1085,8 @@ impl Transcript {
             }
             (Spot::Undo | Spot::UndoAnyway, _) => {
                 let is_sure = spot == Spot::UndoAnyway;
+                // What's above it says something else then, and may need another line for that.
+                self.hold(key);
                 let (order, changes) = self.document.undo(key, is_sure);
                 self.apply(&changes, cx);
                 if let Some(order) = order {

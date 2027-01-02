@@ -174,6 +174,7 @@ impl Outcome {
         };
         let mut rows = Rows {
             around,
+            is_old,
             made: vec![(Place::Line, Gap::Medium, 0, Content::Line(line))],
         };
         if is_open(Place::Line) {
@@ -192,6 +193,8 @@ impl Outcome {
 
 struct Rows<'a, 'b> {
     around: &'a mut Surroundings<'b>,
+    /// There's a newer list, but it's still on its way.
+    is_old: bool,
     made: Vec<Made>,
 }
 
@@ -220,6 +223,7 @@ impl Rows<'_, '_> {
         let place = Place::Detail(section, number);
         if let Detail::Undo(offer) = &mut detail {
             offer.state = (self.around.undo)(place).unwrap_or_default();
+            offer.is_old = self.is_old;
         }
         let gap = match detail.goes_on() {
             Some(true) => Gap::None,

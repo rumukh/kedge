@@ -136,6 +136,9 @@ fn show_content(content: &Content) -> String {
             ] {
                 shown.extend(it.iter().map(|it| format!(" {it}")));
             }
+            if offer.is_old {
+                shown += " Old";
+            }
             match &offer.state {
                 undo::State::Ready => shown,
                 state => {

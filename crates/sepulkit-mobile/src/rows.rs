@@ -935,7 +935,7 @@ fn from_offer(offer: &Offer) -> Content {
             .map(|done| Text::from(&Rich::title(done)))
     };
     let (done, problem) = match &offer.state {
-        State::Done(text) => (Some(text.into()), None),
+        State::Done(text, _) => (Some(text.into()), None),
         State::Asks(text) | State::Stopped(text) => (done(), Some(text.into())),
         State::Ready | State::UnderWay => (done(), None),
     };
@@ -947,7 +947,7 @@ fn from_offer(offer: &Offer) -> Content {
         done,
         button: offer.button.clone(),
         name: offer.name(),
-        is_under_way: offer.state == State::UnderWay,
+        is_under_way: !offer.is_ready(),
         problem,
         asks: matches!(offer.state, State::Asks(_)),
     }

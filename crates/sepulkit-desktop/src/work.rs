@@ -123,15 +123,6 @@ fn action(action: Value) -> StateAction {
 
 type Done = Result<(), Failure>;
 
-/// What has come of it if somebody wanted to take something back.
-#[derive(Debug)]
-pub struct Undone {
-    pub answer: Undid,
-    /// The new list of that turn, so that nobody sees the old one go before this one is there. `None` if nothing has
-    /// changed, or if it couldn't be loaded.
-    pub list: Option<(Read, ResourceReadResult)>,
-}
-
 /// Goes on with something until the host has saved it or doesn't want it. Tells `trouble` why that
 /// takes a while.
 ///
@@ -410,25 +401,9 @@ impl Link {
 
     /// Takes back something that an agent has done, or puts it back again. Nobody wants that to happen hours later, so
     /// this doesn't wait for a connection.
-    pub async fn undo(
-        &self,
-        order: &undo::Order,
-        session: &str,
-        chat: &str,
-    ) -> Result<Undone, Failure> {
-        let wish = order.params(session.to_owned());
-        let answer: Undid = self.request_now(UNDO, wish).await?;
-        let mut undone = Undone { answer, list: None };
-        if let Undid::Done {
-            list: Some(list), ..
-        } = &undone.answer
-        {
-            let read = Read::whole(list, None);
-            let content = self.request_now("resourceRead", read.params(chat.to_owned()));
-            // It's done, also if this doesn't work.
-            undone.list = content.await.ok().map(|content| (read, content));
-        }
-        Ok(undone)
+    pub async fn undo(&self, order: &undo::Order, session: &str) -> Result<Undid, Failure> {
+        self.request_now(UNDO, order.params(session.to_owned()))
+            .await
     }
 
     /// All of a content that isn't text, such as a recording. It comes in pieces, because everything else on

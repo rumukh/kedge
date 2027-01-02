@@ -47,7 +47,7 @@ use sepulkit_desktop::{
     store::{self, Start as NewStart, State, Store},
     waiting::{usual, waits_for},
     words,
-    work::{Undone, When},
+    work::When,
 };
 use sepulkit_link::{
     automations::AUTOMATIONS,
@@ -61,7 +61,7 @@ use sepulkit_link::{
     },
 };
 use sepulkit_text::find::Words;
-use sepulkit_transcript::{document::Mention, undo, want::Want};
+use sepulkit_transcript::{document::Mention, want::Want};
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -684,7 +684,7 @@ impl Core {
                 answer,
             } => {
                 if let Some(talk) = self.looked_at(&session) {
-                    talk.undo(row, answer);
+                    talk.undo(row, answer, Instant::now());
                 }
                 self.carry_out_all(&session);
             }
@@ -1352,11 +1352,16 @@ impl Core {
             Want::Draw(order) => self.draw(&session, order),
             Want::Undo(order) => {
                 let work = {
-                    let (order, name, chat) =
-                        (order.clone(), session.session.clone(), chat.clone());
-                    async move { link.undo(&order, &name, &chat).await }
+                    let (order, name) = (order.clone(), session.session.clone());
+                    async move { link.undo(&order, &name).await }
                 };
-                self.begin(work, move |core, done| core.undone(&session, &order, done));
+                self.begin(work, move |core, answer| {
+                    // By now, the chat may say where the new list is.
+                    if let Some(talk) = core.looked_at(&session) {
+                        let answer = answer.map_err(|problem| problem.to_string());
+                        talk.undone(&order, answer, Instant::now());
+                    }
+                });
             }
             // Kotlin asks for images, and it opens links by itself.
             // It can't look for anything yet, and it can't play anything.
@@ -1405,20 +1410,6 @@ impl Core {
                     }
                 });
             }
-        }
-    }
-
-    /// What has come of it if the user wanted to take something back.
-    fn undone(&mut self, session: &SessionKey, order: &undo::Order, done: Result<Undone, Failure>) {
-        let (answer, list) = match done {
-            Ok(Undone { answer, list }) => (Ok(answer), list),
-            Err(problem) => (Err(problem.to_string()), None),
-        };
-        if let (Some((read, content)), Some(talk)) = (list, self.talk(session)) {
-            talk.loaded(&read, Ok(content));
-        }
-        if let Some(talk) = self.looked_at(session) {
-            talk.undone(order, answer);
         }
     }
 

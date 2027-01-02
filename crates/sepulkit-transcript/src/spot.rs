@@ -79,12 +79,9 @@ pub fn spots(content: &Content) -> Vec<Spot> {
         }
         Content::Line(line) if line.is_open.is_some() => spots = vec![Spot::Toggle],
         Content::Detail(Detail::Fold(_) | Detail::Toggle { .. }) => spots.push(Spot::Toggle),
-        Content::Detail(Detail::Undo(offer)) => match offer.state {
+        Content::Detail(Detail::Undo(offer)) if offer.is_ready() => match offer.state {
             State::Asks(_) => spots.extend([Spot::Leave, Spot::UndoAnyway]),
-            State::UnderWay => {}
-            State::Ready | State::Done(_) | State::Stopped(_) => {
-                spots.extend(offer.button.is_some().then_some(Spot::Undo));
-            }
+            _ => spots.extend(offer.button.is_some().then_some(Spot::Undo)),
         },
         Content::Drawn(drawn) if drawn.shows_code.is_some() => spots.push(Spot::Toggle),
         Content::Choice(choice) => {

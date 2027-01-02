@@ -716,7 +716,7 @@ fn taking_something_back_has_an_answer() {
         "[Take back] Stopped There's no connection."
     );
 
-    // The list is there before the chat says that it's the new one. So nobody sees the old one go.
+    // The chat says that there's a new list. Until that has come, the old one stays, but its buttons don't count any more.
     let order = follower.undo(1, false).unwrap();
     let keys = |follower: &Follower| -> Vec<Key> {
         let rows = follower.document.rows().iter();
@@ -732,26 +732,22 @@ fn taking_something_back_has_an_answer() {
         files: vec![own("a.rs", 2, &[&[0]]), own("b.rs", 1, &[])],
         ..Changes::default()
     };
-    let read = Read::whole(&new.list, None);
-    let changes = follower.document.loaded(
-        &read,
-        Ok(ResourceReadResult {
-            data: serde_json::to_string(&list).unwrap(),
-            encoding: ContentEncoding::Utf8,
-            content_type: None,
-            size: None,
-        }),
-    );
-    follower.apply(changes);
     assert!(new.clone().put_into(&mut chat.state));
     follower.update(&chat);
-    // What the host says about it is still on its way.
-    assert_eq!(follower.undos()[1], "Taken back [Put back] UnderWay");
+    assert_eq!(follower.undos()[1], "[Take back] Old UnderWay");
     let done = Undid::Done {
         text: "Took back one change in `a.rs`.".into(),
-        list: Some(new.list),
+        list: Some(new.list.clone()),
     };
     follower.undone(&order, Ok(done));
+    assert_eq!(
+        follower.undos()[1],
+        "[Take back] Old Done Took back one change in a.rs."
+    );
+    for number in 0..follower.undos().len() {
+        assert_eq!(follower.undo(number, false), None);
+    }
+    follower.answer_list(&new.list, &list);
     assert_eq!(follower.document.take_wanted(), []);
     assert_eq!(
         show(&follower.document)[1],
@@ -791,6 +787,7 @@ fn taking_something_back_has_an_answer() {
     follower.update(&chat);
     let after = show(&follower.document);
     assert_eq!(after[1], "#v quiet: Some files changed (no check seen)");
+    let after: Vec<String> = after.iter().map(|row| row.replace(" Old", "")).collect();
     assert_eq!(after[2..], before[2..]);
     let list = Changes {
         summary: Some(newest.clone()),
@@ -799,6 +796,22 @@ fn taking_something_back_has_an_answer() {
     };
     follower.answer_list(&newest.list, &list);
     assert_eq!(follower.undos()[1], "[Take back]");
+
+    // The answer can be faster than what the chat says.
+    let order = follower.undo(1, false).unwrap();
+    let last = Summary {
+        list: "x:/Some files changed?3".into(),
+        ..newest.clone()
+    };
+    let done = Undid::Done {
+        text: "Took back one change.".into(),
+        list: Some(last.list.clone()),
+    };
+    follower.undone(&order, Ok(done));
+    assert!(last.put_into(&mut chat.state));
+    follower.update(&chat);
+    let row = "[Take back] Old Done Took back one change.";
+    assert_eq!(follower.undos()[1], row);
 
     let other = Summary {
         list: "x:/another turn".into(),

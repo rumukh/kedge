@@ -164,14 +164,14 @@ async fn take_back(app: &mut Driver) {
     app.picture("back-5-done");
 }
 
-/// What the buttons say that take something back.
+/// What the buttons say that take something back. Without those that don't count yet.
 fn undos(pane: &Pane, cx: &App) -> Vec<String> {
     let rows = pane.transcript().map(|it| it.read(cx).document().rows());
     let buttons = rows
         .into_iter()
         .flatten()
         .filter_map(|row| match &*row.content {
-            Content::Detail(Detail::Undo(offer)) => offer.button.clone(),
+            Content::Detail(Detail::Undo(offer)) if offer.is_ready() => offer.button.clone(),
             _ => None,
         });
     buttons.collect()

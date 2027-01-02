@@ -1028,7 +1028,12 @@ async fn a_turn_on_the_phone_ends_with_what_it_has_changed() {
     let undo = |screen: &Screen| {
         let rows = screen.talks[&talk.session].rows.iter();
         let mut undos = rows.filter_map(|row| match &row.content {
-            Content::Undo { button, done, .. } => {
+            Content::Undo {
+                button,
+                done,
+                is_under_way: false,
+                ..
+            } => {
                 let done = done.as_ref().map(|done| done.text.clone());
                 Some((row.id, button.clone(), done.unwrap_or_default()))
             }
@@ -1057,6 +1062,8 @@ async fn a_turn_on_the_phone_ends_with_what_it_has_changed() {
             let (row, offered, _) = undo(screen)?;
             (offered.as_deref() == Some(button)).then_some(row)
         });
+        // Right after the last answer, it would be the second tap of two.
+        std::thread::sleep(Duration::from_secs(1));
         app.order(Order::Undo {
             session: app.key(&talk),
             row,
