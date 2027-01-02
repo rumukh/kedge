@@ -452,6 +452,8 @@ fn run(
         let has_heir = heir.is_some();
         if let Some(heir) = heir {
             heir::give(&host, &heir).await;
+            // From here on, nobody has a host until the next one is there.
+            host.store.leave_logs();
         }
         stop.cancel();
         host.sessions.tell_all(|| Job::Stop);

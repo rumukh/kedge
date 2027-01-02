@@ -4,6 +4,10 @@ use std::{
     fs::{self, OpenOptions},
     io,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -11,6 +15,7 @@ use std::{
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior,
     backup::{Backup, StepResult},
+    config::DbConfig,
 };
 
 use crate::StoreError;
@@ -184,6 +189,25 @@ pub(crate) fn set_care(db: &Connection, safety: Safety, care: Care) -> rusqlite:
     }
 }
 
+/// Whether somebody is waiting for the end of this process, see [`Store::leave_logs`](crate::Store::leave_logs).
+#[derive(Clone, Default)]
+pub(crate) struct Hurry(Arc<AtomicBool>);
+
+impl Hurry {
+    pub fn begin(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// For a database that's about to be closed.
+    pub fn leave_log(&self, db: &Connection) {
+        if self.0.load(Ordering::Relaxed)
+            && let Err(error) = db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        {
+            tracing::warn!(%error, "somebody has to wait until a database is tidied up");
+        }
+    }
+}
+
 /// Opens a database for writing.
 ///
 /// If something else has the file locked at this moment, SQLite opens it read-only without saying
@@ -276,6 +300,9 @@ pub(crate) fn publish(unfinished: &Path, path: &Path, safety: Safety) -> Result<
             Err(StoreError::Damaged(_)) => remove_database(path)?,
             Err(error) => return Err(error),
         }
+    } else {
+        // If somebody has deleted it by hand, its log may still be there, and would count for the new one.
+        remove_database(path)?;
     }
     if safety == Safety::PowerCut {
         let file = retry(|| OpenOptions::new().write(true).open(unfinished))?;

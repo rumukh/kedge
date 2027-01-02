@@ -16,7 +16,7 @@ use sepulkit_core::{
     time::Timestamp,
 };
 use sepulkit_store::{
-    Branch, Import, Origin, Reader, Recording, SessionInfo, Since, Store, StoreError,
+    Branch, Import, Origin, Reader, Recording, Session, SessionInfo, Since, Store, StoreError,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -122,6 +122,54 @@ fn first_import(store: &Store) {
     session.add(&turn(1)).unwrap();
     session.add(&[turn_end(1, TurnEnd::Completed)]).unwrap();
     session.finish(&info(SESSION, "A"), &json!(1)).unwrap();
+}
+
+fn setup() -> Setup {
+    Setup {
+        system: "You are Sepulkit.".into(),
+        trust: Default::default(),
+        tools: Arc::from([]),
+        earlier: Arc::default(),
+        limits: Limits::default(),
+    }
+}
+
+/// An agent can go on with this one. Returns the number of its last record.
+fn first_import_for_an_agent(store: &Store) -> i64 {
+    let import = store.import(SESSION).unwrap();
+    let mut session = import.new_session().unwrap();
+    session.add(&turn(1)).unwrap();
+    let summary = "What happened so far.".to_owned();
+    let stretch = Stretch::summarised_elsewhere(summary, Usage::default(), model("m"));
+    let record = Record::StretchStarted(Box::new(stretch));
+    session.add(&[Entry { at: NOW, record }]).unwrap();
+    session.add(&[turn_end(1, TurnEnd::Completed)]).unwrap();
+    let last = session.last().unwrap();
+    session.finish(&info(SESSION, "A"), &json!(1)).unwrap();
+    last
+}
+
+fn an_agent_goes_on(store: &Store) -> Session {
+    let (mut session, _) = store.session(SESSION, setup(), NOW).unwrap();
+    session.handle(NOW, Input::Release).unwrap();
+    let prompt = Prompt {
+        id: prompt_id(7),
+        message: UserMessage {
+            author: Author::User,
+            parts: vec![Part::Text("Go on.".into())],
+        },
+        delivery: Delivery::Queue,
+        model: None,
+        extra: Value::Null,
+        work: None,
+        from_agent: false,
+        by: None,
+        ended: None,
+        silent: None,
+        missing: None,
+    };
+    session.handle(NOW, Input::Prompt(prompt)).unwrap();
+    session
 }
 
 fn go_on(import: &Import) -> Recording<'_> {
@@ -297,19 +345,10 @@ fn readers_see_all_of_an_import_or_nothing() {
 fn an_import_knows_what_an_agent_has_added() {
     let folder = temporary_folder();
     let store = open(folder.path());
+    let last = first_import_for_an_agent(&store);
     let import = store.import(SESSION).unwrap();
-    let mut session = import.new_session().unwrap();
-    session.add(&turn(1)).unwrap();
-    let summary = "What happened so far.".to_owned();
-    let stretch = Stretch::summarised_elsewhere(summary, Usage::default(), model("m"));
-    let record = Record::StretchStarted(Box::new(stretch.clone()));
-    session.add(&[Entry { at: NOW, record }]).unwrap();
-    session.add(&[turn_end(1, TurnEnd::Completed)]).unwrap();
-    let newest = session.newest_stretch().unwrap().unwrap();
-    assert_eq!(newest.summary_text(), stretch.summary_text());
+    let newest = go_on(&import).newest_stretch().unwrap().unwrap();
     assert_eq!(newest.summary_text(), Some("What happened so far."));
-    let last = session.last().unwrap();
-    session.finish(&info(SESSION, "A"), &json!(1)).unwrap();
     drop(import);
     let since = || {
         let import = store.import(SESSION).unwrap();
@@ -317,13 +356,6 @@ fn an_import_knows_what_an_agent_has_added() {
     };
     assert_eq!(since(), Since::Nothing);
 
-    let setup = || Setup {
-        system: "You are Sepulkit.".into(),
-        trust: Default::default(),
-        tools: Arc::from([]),
-        earlier: Arc::default(),
-        limits: Limits::default(),
-    };
     let (mut session, _) = store.session(SESSION, setup(), NOW).unwrap();
     assert!(is_in_use(&store));
     session.handle(NOW, Input::Release).unwrap();
@@ -333,26 +365,7 @@ fn an_import_knows_what_an_agent_has_added() {
     drop(session);
     assert_eq!(since(), Since::Model(model("o")));
 
-    let (mut session, _) = store.session(SESSION, setup(), NOW).unwrap();
-    session.handle(NOW, Input::Release).unwrap();
-    let prompt = Prompt {
-        id: prompt_id(7),
-        message: UserMessage {
-            author: Author::User,
-            parts: vec![Part::Text("Go on.".into())],
-        },
-        delivery: Delivery::Queue,
-        model: None,
-        extra: Value::Null,
-        work: None,
-        from_agent: false,
-        by: None,
-        ended: None,
-        silent: None,
-        missing: None,
-    };
-    session.handle(NOW, Input::Prompt(prompt)).unwrap();
-    drop(session);
+    drop(an_agent_goes_on(&store));
     assert_eq!(since(), Since::More);
 }
 
@@ -364,6 +377,53 @@ fn branch(number: u128, origin: Origin) -> Branch {
         created: Timestamp(number as u64),
         changed: NOW,
     }
+}
+
+/// The next host was waiting when the last one ended. So what an agent had added is only in the log next to the file, and
+/// nobody has opened it since.
+#[test]
+fn an_import_knows_what_was_left_in_a_log() {
+    let after_that = |work: &dyn Fn(&Store, &Path)| {
+        let folder = temporary_folder();
+        let [file, log] = ["db", "db-wal"].map(|kind| {
+            let name = format!("sessions/{SESSION}.{kind}");
+            folder.path().join(name)
+        });
+        let store = open(folder.path());
+        first_import_for_an_agent(&store);
+        let session = an_agent_goes_on(&store);
+        store.leave_logs();
+        drop((session, store));
+        assert!(fs::metadata(&log).unwrap().len() > 0, "it was tidied up");
+        work(&open(folder.path()), &file);
+        assert!(!log.exists(), "nobody has tidied up");
+    };
+    after_that(&|store, _| {
+        let import = store.import(SESSION).unwrap();
+        let turns = go_on(&import).turns().unwrap();
+        assert_eq!(turns, [1, 7].map(prompt_id));
+    });
+    after_that(&|store, _| {
+        let import = store.import(SESSION).unwrap();
+        let kept = branch(2, Origin::Left { after: None });
+        import.keep(None, &kept, &[]).unwrap();
+        let copy = store.branch(SESSION, kept.id).unwrap();
+        let heads = copy.heads(None, 9).unwrap().into_iter();
+        let both = heads.map(|head| head.id).collect::<Vec<_>>();
+        assert_eq!(both, [1, 7].map(prompt_id));
+    });
+    let replace = |store: &Store| {
+        first_import(store);
+        let reader = store.read(SESSION).unwrap();
+        assert_eq!(reader.info().unwrap(), info(SESSION, "A"));
+        assert_eq!(turns(&reader), [(1, 1, Some(TurnEnd::Completed))]);
+    };
+    after_that(&|store, _| replace(store));
+    // Somebody has deleted the file by hand, but not its log.
+    after_that(&|store, file| {
+        fs::remove_file(file).unwrap();
+        replace(store);
+    });
 }
 
 #[test]

@@ -46,6 +46,12 @@ struct HeldBack {
     has_moved: bool,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.store.0.hurry.leave_log(self.file.db());
+    }
+}
+
 impl Session {
     pub(crate) fn new(
         store: Store,
