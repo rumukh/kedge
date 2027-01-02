@@ -501,7 +501,7 @@ async fn a_key_that_is_refused_has_nothing_to_do_with_github() {
     assert_eq!(reason.kind, ModelErrorKind::SignInNeeded);
     assert_eq!(
         reason.message,
-        "Anthropic doesn't accept the key any more. `sepulkit source add anthropic` takes a new one."
+        "Anthropic doesn't accept the key any more. Maybe it has expired. `sepulkit source add anthropic` takes a new one."
     );
     assert_eq!(
         keys.server.requests().len(),
