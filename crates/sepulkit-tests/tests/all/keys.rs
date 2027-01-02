@@ -367,7 +367,8 @@ async fn no_key_stays_without_its_source() {
     // That's where it would be written to first.
     let obstacle = memory.with_extension("new");
     let fails = |key: &str| {
-        fs::create_dir(&obstacle).unwrap();
+        // The host may just be writing there.
+        wait_until("a free place", || fs::create_dir(&obstacle).is_ok());
         let done = enter(&rig, &["source", "add", "anthropic"], key);
         assert_eq!((done.code, &*done.out), (1, ""), "{done:?}");
         fs::remove_dir(&obstacle).unwrap();
